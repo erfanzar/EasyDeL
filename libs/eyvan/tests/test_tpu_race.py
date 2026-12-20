@@ -55,6 +55,7 @@ class FakeQueue:
             self.created.append((zone, name, body))
             if not plan.get("refuse"):
                 self.requests[(zone, name)] = {
+                    "body": body,
                     "states": list(plan.get("states", ["WAITING_FOR_RESOURCES"])),
                     "refuse_deletes": plan.get("refuse_deletes", 0),
                 }
@@ -64,7 +65,13 @@ class FakeQueue:
         zone = name.split("/")[3]
         if self.plans[zone].get("refuse"):
             message = "User does not have permission to submit requests into this queue"
-            return 200, {"name": name, "done": True, "error": {"code": 7, "message": message}}
+            target = name.replace("/operations/op-", "/queuedResources/")
+            return 200, {
+                "name": name,
+                "done": True,
+                "metadata": {"target": target},
+                "error": {"code": 7, "message": message},
+            }
         return 200, {"name": name, "done": True}
 
     def get(self, project, zone, name):
@@ -76,7 +83,7 @@ class FakeQueue:
                 return 404, {}
             states = request["states"]
             state = states.pop(0) if len(states) > 1 else states[0]
-        return 200, {"state": {"state": state}}
+        return 200, {**request.get("body", {}), "state": {"state": state}}
 
     def delete(self, project, zone, name):
         with self.lock:
@@ -370,10 +377,19 @@ def test_keep_first_prints_how_to_attach_and_delete_the_grant(cli, tmp_path) -> 
     assert f"queued-resources delete {name} --zone {zone}" in result.output
 
 
+def _seed_owned_request(queue: FakeQueue, run_id: str) -> None:
+    zone = "us-east5-b"
+    queue.requests[zone, tpu_race.request_name(run_id, zone)] = {
+        "body": {"tpu": {"nodeSpec": [{"node": {"labels": {tpu_race.RACE_LABEL: run_id}}}]}},
+        "states": ["ACTIVE"],
+        "refuse_deletes": 0,
+    }
+
+
 def test_sweep_deletes_leftovers_and_spares_nothing_unless_kept(cli) -> None:
     race_command, queue, _ = cli
     run_id = "0a1b2c3d"
-    queue.requests[("us-east5-b", f"eyvan-race-{run_id}-us-east5-b")] = {"states": ["ACTIVE"], "refuse_deletes": 0}
+    _seed_owned_request(queue, run_id)
     queue.requests[("us-east5-b", "someone-elses-tpu")] = {"states": ["ACTIVE"], "refuse_deletes": 0}
 
     result = CliRunner().invoke(race_command.race, ["sweep", run_id, "--project", PROJECT, "--zone", "us-east5-b"])
@@ -402,7 +418,7 @@ def test_the_module_never_runs_gcloud_config() -> None:
 def test_sweep_accepts_receipt_inherits_account_and_lists_zones_when_omitted(cli, tmp_path) -> None:
     race_command, queue, accounts = cli
     run_id = "deadbeef"
-    queue.requests[("us-east5-b", f"eyvan-race-{run_id}-us-east5-b")] = {"states": ["ACTIVE"], "refuse_deletes": 0}
+    _seed_owned_request(queue, run_id)
     receipt = tmp_path / "race.json"
     receipt.write_text(
         json.dumps(
@@ -424,7 +440,7 @@ def test_sweep_accepts_receipt_inherits_account_and_lists_zones_when_omitted(cli
 
     # Printed recovery hint (`eyvan race sweep <run_id> --project <project>` without --zone) uses list_zones.
     run_id2 = "cafebabe"
-    queue.requests[("us-east5-b", f"eyvan-race-{run_id2}-us-east5-b")] = {"states": ["ACTIVE"], "refuse_deletes": 0}
+    _seed_owned_request(queue, run_id2)
     res2 = CliRunner().invoke(race_command.race, ["sweep", run_id2, "--project", PROJECT])
     assert res2.exit_code == 0, res2.output
     assert json.loads(res2.stdout)["clean"] is True
@@ -451,7 +467,7 @@ def test_cleaner_sweep_waits_for_async_node_deletion_until_404() -> None:
         del project, zone, name
         if remaining_polls[0] > 0:
             remaining_polls[0] -= 1
-            return 200, {"state": "DELETING"}
+            return 200, {"state": "DELETING", "labels": {tpu_race.RACE_LABEL: run_id}}
         return 404, {}
 
     queue.list_nodes = list_nodes  # type: ignore[method-assign]
@@ -477,14 +493,15 @@ def test_cleaner_delete_reissues_promptly_after_leaving_provisioning() -> None:
 
     queue.get = counting_get  # type: ignore[method-assign]
     queue.requests[("us-east5-b", "eyvan-race-aaaa1111-us-east5-b")] = {
-        "states": ["PROVISIONING", "WAITING_FOR_RESOURCES"],
+        "body": {"labels": {tpu_race.RACE_LABEL: "aaaa1111"}},
+        "states": ["PROVISIONING", "PROVISIONING", "WAITING_FOR_RESOURCES"],
         "refuse_deletes": 1,
     }
     cleaner = tpu_race._Cleaner(queue, PROJECT, FAST, time.monotonic)
-    status = cleaner.delete("us-east5-b", "eyvan-race-aaaa1111-us-east5-b")
+    status = cleaner.delete("us-east5-b", "eyvan-race-aaaa1111-us-east5-b", run_id="aaaa1111")
     assert status == "deleted"
     assert len(queue.refused_deletes) == 1
-    assert get_calls[0] <= 4, f"expected prompt re-DELETE after leaving PROVISIONING, saw {get_calls[0]} get calls"
+    assert get_calls[0] == 5  # two ownership reads, two state polls, one 404
 
 
 def test_race_zone_fails_fast_on_non_200_operation_poll() -> None:
@@ -594,7 +611,7 @@ def test_cleaner_emits_teardown_transitions_and_reissues_delete_immediately_on_s
 
     events: list[tuple[str, str]] = []
     delete_calls = [0]
-    get_states = ["SUSPENDING", "SUSPENDED"]
+    get_states = ["ACTIVE", "SUSPENDING", "SUSPENDED"]
     get_calls = [0]
 
     class _SuspendingQueue(FakeQueue):
@@ -609,14 +626,14 @@ def test_cleaner_emits_teardown_transitions_and_reissues_delete_immediately_on_s
             if delete_calls[0] >= 2:
                 return 404, {}
             state = get_states.pop(0) if get_states else "SUSPENDED"
-            return 200, {"state": {"state": state}}
+            return 200, {"labels": {tpu_race.RACE_LABEL: "aaaa1111"}, "state": {"state": state}}
 
     queue = _SuspendingQueue({"us-east5-b": {}})
     cleaner = tpu_race._Cleaner(queue, PROJECT, FAST, time.monotonic, on_event=lambda z, m: events.append((z, m)))
-    result = cleaner.delete("us-east5-b", "eyvan-race-aaaa1111-us-east5-b")
+    result = cleaner.delete("us-east5-b", "eyvan-race-aaaa1111-us-east5-b", run_id="aaaa1111")
     assert result == "deleted"
     assert delete_calls == [2]
-    assert get_calls[0] <= 3, f"expected immediate re-DELETE on SUSPENDED, saw {get_calls[0]} get calls"
+    assert get_calls[0] == 5  # two ownership reads, two state polls, one 404
     assert events == [("us-east5-b", "deleting: suspending"), ("us-east5-b", "deleting: suspended")]
 
 
@@ -637,12 +654,12 @@ def test_cleaner_stuck_suspended_qr_honors_poll_sleep_and_cleanup_timeout(monkey
 
         def get(self, project, zone, name):
             del project, zone, name
-            return 200, {"state": {"state": "SUSPENDED"}}
+            return 200, {"labels": {tpu_race.RACE_LABEL: "bbbb2222"}, "state": {"state": "SUSPENDED"}}
 
     monkeypatch.setattr(tpu_race.time, "sleep", fake_sleep)
     timing = RaceTiming(timeout_s=5.0, cleanup_timeout_s=0.05, poll_s=0.02, operation_poll_s=0.01, stagger_s=0.0)
     cleaner = tpu_race._Cleaner(_StuckSuspendedQueue({"us-east5-b": {}}), PROJECT, timing, lambda: now[0])
-    outcome = cleaner.delete("us-east5-b", "eyvan-race-bbbb2222-us-east5-b")
+    outcome = cleaner.delete("us-east5-b", "eyvan-race-bbbb2222-us-east5-b", run_id="bbbb2222")
     assert outcome.startswith("delete_timeout"), outcome
     assert sleeps == [0.02, 0.02, 0.02]
     assert delete_calls[0] <= 5, f"expected bounded deletes honoring poll_s and timeout, got {delete_calls[0]}"

@@ -388,7 +388,12 @@ def build_replica_runtime_payload(
 def select_candidate_pools(
     pools: tp.Sequence[rec.CapacityPoolRecord], deployment: rec.InferenceDeploymentRecord
 ) -> list[rec.CapacityPoolRecord]:
-    policy = deployment.capacity_policy
+    return serving_pools(pools, deployment.org_id, deployment.capacity_policy)
+
+
+def serving_pools(
+    pools: tp.Sequence[rec.CapacityPoolRecord], org_id: str, policy: rec.InferenceCapacityPolicy
+) -> list[rec.CapacityPoolRecord]:
     allowed = {policy.capacity_class} | (
         {rec.CapacityClass.ON_DEMAND}
         if not policy.spot_strict and policy.capacity_class is rec.CapacityClass.SPOT
@@ -400,6 +405,7 @@ def select_candidate_pools(
             p
             for p in pools
             if p.enabled
+            and p.owner_org_id in (None, org_id)
             and (not policy.fleet or p.fleet_name == policy.fleet)
             and p.accelerator_type == policy.shape
             and p.capacity_class in allowed

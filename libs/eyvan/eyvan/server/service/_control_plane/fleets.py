@@ -6,8 +6,12 @@
 from __future__ import annotations
 
 from eyvan._internal import fleet_init_script
-from eyvan.records import ResourceLimits, scale_resources
+from eyvan.capacity.automatic import overlaps_automatic_quota
+from eyvan.domain.models import ResourceVector
+from eyvan.records import ResourceLimits
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.reservation_calendar import holds_cell
+from eyvan.server.service.scheduling import automatic, to_core_lease
 
 _TERMINAL_LEASE_STATES = frozenset({s.LeaseState.RELEASED, s.LeaseState.EXPIRED})
 _DISCARDABLE_OUTBOX_STATES = frozenset({s.OutboxState.PENDING, s.OutboxState.PROCESSING, s.OutboxState.FAILED})
@@ -15,6 +19,11 @@ _DISCARDABLE_OUTBOX_STATES = frozenset({s.OutboxState.PENDING, s.OutboxState.PRO
 
 def _fleet_pool_declaration(pool: s.rec.CapacityPoolRecord) -> s.JsonObject:
     return {**s._pool_declaration(pool), "demand_below_supply_since": None}
+
+
+def _require_manual_pool(pool: s.rec.CapacityPoolRecord, previous: s.rec.CapacityPoolRecord | None = None) -> None:
+    if automatic(pool) or (previous is not None and automatic(previous)):
+        raise s.ConflictError("automatic capacity pools may only be disabled by an operator")
 
 
 def init_script_unsupported_reason(pool: s.rec.CapacityPoolRecord) -> str | None:
@@ -58,6 +67,48 @@ async def _require_fleet_pools(tx, fleet_name: str) -> list[s.rec.CapacityPoolRe
     return pools
 
 
+async def _manual_declaration_members(
+    tx: s.RepositorySession, fleet_name: str, supplied: s.tp.Sequence[s.rec.CapacityPoolRecord]
+) -> list[s.rec.CapacityPoolRecord]:
+    # Quota ownership is global, even when the automatic policy is no longer configured.
+    pools = await tx.list_capacity_pools()
+    for existing in pools:
+        if automatic(existing) and any(overlaps_automatic_quota(existing, pool) for pool in supplied):
+            raise s.ConflictError("capacity quota conflicts with automatic capacity")
+    return [pool for pool in pools if pool.fleet_name == fleet_name]
+
+
+async def _lock_fleet_pools(
+    tx: s.RepositorySession, fleet_name: str, supplied: s.tp.Sequence[s.rec.CapacityPoolRecord] = ()
+) -> dict[str, s.rec.CapacityPoolRecord]:
+    # Listing doesn't lock. Serialize even omitted pools with booking, and use
+    # the current declarations rather than overwriting a concurrent change.
+    members = (
+        await _manual_declaration_members(tx, fleet_name, supplied)
+        if supplied
+        else await tx.list_capacity_pools(fleet_name=fleet_name)
+    )
+    ids = {p.id for p in members}
+    ids.update(p.id for p in supplied)
+    existing = {}
+    for pid in sorted(ids):
+        pool = await tx.get_capacity_pool(pid)
+        if pool is not None:
+            if pool.fleet_name != fleet_name:
+                raise s.ConflictError(f"capacity pool {pid!r} already belongs to fleet {pool.fleet_name!r}")
+            existing[pid] = pool
+    if not existing and not supplied:
+        raise s.NotFoundError(f"fleet {fleet_name!r} was not found")
+    return existing
+
+
+async def _require_pool_unreserved(tx: s.RepositorySession, pool_id: str) -> None:
+    rows = await tx.list_cell_reservations(pool_id=pool_id)
+    now = s.utcnow()
+    if any(holds_cell(row, now) for row in rows):
+        raise s.ConflictError(f"capacity pool {pool_id!r} has reserved cells")
+
+
 async def _check_cell_fences(tx, cell: s.CellRecord, exp_cell_gen: int | None, exp_pool_gen: int | None) -> None:
     if exp_cell_gen is not None and cell.generation != exp_cell_gen:
         raise s.ConflictError("cell generation changed before capacity mutation")
@@ -69,6 +120,18 @@ async def _check_cell_fences(tx, cell: s.CellRecord, exp_cell_gen: int | None, e
 
 class FleetsMixin:
     """Transactional fleets operations."""
+
+    @staticmethod
+    async def _lock_capacity_declaration(
+        tx: s.RepositorySession, fleet_name: str | None = None, pool_ids: s.tp.Iterable[str] = ()
+    ) -> None:
+        # Two first inserts can share quota without sharing a fleet or pool ID.
+        # Always lock global membership before fleet, sorted pool IDs, then rows.
+        await tx.get_idempotency("fleet", "capacity.declaration", "global")
+        if fleet_name is not None:
+            await tx.get_idempotency("fleet", "fleet.identifier", fleet_name)
+        for pid in sorted(set(pool_ids)):
+            await tx.get_idempotency("fleet", "capacity_pool.identifier", pid)
 
     @staticmethod
     async def _require_cell_empty(tx, cell_id: str) -> None:
@@ -94,6 +157,8 @@ class FleetsMixin:
             replayed = await self._replay_or_none(
                 tx, "fleet", "capacity-pool.upsert", key, fp, tx.get_capacity_pool, "capacity pool"
             )
+            if replayed is None:
+                await self._lock_capacity_declaration(tx, pool.fleet_name, (pool.id,))
             existing = await tx.get_capacity_pool(pool.id)
             self._require_capacity_administration(
                 principal,
@@ -104,12 +169,14 @@ class FleetsMixin:
                 self._auth(principal, s.Permission.MANAGE_FLEET)
             if replayed is not None:
                 return replayed, True
+            _require_manual_pool(pool, existing)
+            members = await _manual_declaration_members(tx, pool.fleet_name, (pool,))
+            for member in members:
+                _require_manual_pool(member)
+            if existing is not None:
+                await _require_pool_unreserved(tx, pool.id)
             if group := pool.quota_group:
-                peers = [
-                    p
-                    for p in await tx.list_capacity_pools(fleet_name=pool.fleet_name)
-                    if p.quota_group == group and p.id != pool.id
-                ]
+                peers = [p for p in members if p.quota_group == group and p.id != pool.id]
                 try:
                     s.rec.validate_capacity_pool_quota_groups([*peers, pool])
                 except ValueError as exc:
@@ -156,16 +223,21 @@ class FleetsMixin:
         async with self.repository.transaction() as tx:
             if await self._idempotent_resource(tx, "fleet", "fleet.apply", key, fp) is not None:
                 return await tx.list_capacity_pools(fleet_name=fleet_name), True
-            existing = {p.id: p for p in await tx.list_capacity_pools(fleet_name=fleet_name)}
-            for pool in pools:
-                if (g := await tx.get_capacity_pool(pool.id)) is not None and g.fleet_name != fleet_name:
-                    raise s.ConflictError(f"capacity pool {pool.id!r} already belongs to fleet {g.fleet_name!r}")
-            now = s.utcnow()
             supplied_ids = {p.id for p in pools}
+            await self._lock_capacity_declaration(tx, fleet_name, supplied_ids)
+            existing = await _lock_fleet_pools(tx, fleet_name, pools)
+            # Omission disables a pool in a manual apply. Protect even disabled
+            # automatic members before writing any part of the declaration.
+            for member in existing.values():
+                _require_manual_pool(member)
+            now = s.utcnow()
             for pool in (_carry_init_script(p, existing.get(p.id)) for p in pools):
                 prev = existing.get(pool.id)
+                _require_manual_pool(pool)
                 if prev is not None and prev.enabled and _fleet_pool_declaration(prev) == _fleet_pool_declaration(pool):
                     continue
+                if prev is not None:
+                    await _require_pool_unreserved(tx, pool.id)
                 if (
                     prev is not None
                     and prev.enabled
@@ -189,6 +261,7 @@ class FleetsMixin:
                 await tx.put_capacity_pool(pool.model_copy(update=upd))
             for pool_id, prev in existing.items():
                 if pool_id not in supplied_ids and prev.enabled:
+                    await _require_pool_unreserved(tx, pool_id)
                     await tx.put_capacity_pool(_disabled_pool(prev, now))
             ev = {"capacity_pools": sorted(supplied_ids)}
             await self._finish_fleet_op(tx, principal, "fleet.apply", key, fp, "fleet", fleet_name, "fleet.applied", ev)
@@ -226,9 +299,9 @@ class FleetsMixin:
         key, fp = self._idemp_key_fp(idempotency_key, {"fleet_name": fleet_name, "script": normalized})
         async with self.repository.transaction() as tx:
             existing_key = await self._idempotent_resource(tx, "fleet", "fleet.init_script", key, fp)
-            pools = await _require_fleet_pools(tx, fleet_name)
             replayed = existing_key is not None
             if not replayed:
+                pools = (await _lock_fleet_pools(tx, fleet_name)).values()
                 if normalized and (unsupported := [r for p in pools if (r := init_script_unsupported_reason(p))]):
                     raise s.InputError("; ".join(unsupported))
                 now = s.utcnow()
@@ -237,6 +310,8 @@ class FleetsMixin:
                     commands = fleet_init_script.with_script(pool.runtime.init_commands, normalized or None)
                     if commands == pool.runtime.init_commands:
                         continue
+                    _require_manual_pool(pool)
+                    await _require_pool_unreserved(tx, pool.id)
                     try:
                         upd = {
                             "runtime": pool.runtime.model_copy(update={"init_commands": commands}),
@@ -260,9 +335,8 @@ class FleetsMixin:
 
     async def list_submit_fleets(self, principal: s.Principal, *, org_id: str, project_id: str) -> list[str]:
         """Return sorted runnable fleet names without exposing pool topology."""
-        self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
-        async with self._read_session() as tx:
-            return sorted({p.fleet_name for p in await tx.list_capacity_pools() if p.enabled and p.max_cells > 0})
+        pools = await self.list_capacity(principal, org_id=org_id, project_id=project_id)
+        return sorted({p.fleet_name for p in pools})
 
     async def list_capacity_pools(
         self, principal: s.Principal, *, fleet_name: str | None = None
@@ -288,7 +362,7 @@ class FleetsMixin:
         """Return enabled pools a caller may submit to, optionally filtered by shape."""
         self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
         async with self._read_session() as tx:
-            pools = await tx.list_capacity_pools()
+            pools = await self._visible_capacity(tx, principal, org_id, project_id)
         return [
             p
             for p in pools
@@ -311,6 +385,7 @@ class FleetsMixin:
             )
             if existing_key is not None:
                 return pool, True
+            await _require_pool_unreserved(tx, pool_id)
             stored = _disabled_pool(pool, s.utcnow())
             await tx.put_capacity_pool(stored)
             ev = {"fleet_name": stored.fleet_name, "node_type": stored.node_type}
@@ -327,33 +402,54 @@ class FleetsMixin:
         key, fp = self._idemp_key_fp(idempotency_key, {"fleet_name": fleet_name, "enabled": False})
         async with self.repository.transaction() as tx:
             existing_key = await self._idempotent_resource(tx, "fleet", "fleet.disable", key, fp)
-            pools = await _require_fleet_pools(tx, fleet_name)
             if existing_key is not None:
-                return pools, True
+                return await _require_fleet_pools(tx, fleet_name), True
+            pools = (await _lock_fleet_pools(tx, fleet_name)).values()
             now = s.utcnow()
             for pool in pools:
                 if pool.enabled or pool.max_cells != 0:
+                    await _require_pool_unreserved(tx, pool.id)
                     await tx.put_capacity_pool(_disabled_pool(pool, now))
             await self._finish_fleet_op(tx, principal, "fleet.disable", key, fp, "fleet", fleet_name, "fleet.disabled")
             return await tx.list_capacity_pools(fleet_name=fleet_name), False
 
     @staticmethod
-    def _annotate_cell_occupancy(cells: list[s.CellRecord], leases: list[s.LeaseRecord]) -> list[s.CellRecord]:
+    async def _annotate_cell_occupancy(tx: s.RepositorySession, cells: list[s.CellRecord]) -> list[s.CellRecord]:
         by_cell: dict[str, list[s.LeaseRecord]] = {}
-        for ls in leases:
-            if ls.state in s.ACTIVE_LEASE_STATES:
-                by_cell.setdefault(ls.cell_id, []).append(ls)
+        for ls in await tx.list_leases(states=s.ACTIVE_LEASE_STATES):
+            by_cell.setdefault(ls.cell_id, []).append(ls)
+        jobs: dict[str, s.WorkloadRecord | None] = {}
         annotated = []
         for cell in cells:
             held = by_cell.get(cell.id, ())
-            scaled = [scale_resources(ls.resources.per_replica, ls.resources.replicas) for ls in held]
-            custom: dict[str, float] = {}
-            for r in scaled:
-                for name, amt in r.custom.items():
-                    custom[name] = custom.get(name, 0.0) + amt
-            totals = {k: sum(getattr(r, k) for r in scaled) for k in ("cpu", "memory_gib", "gpu", "tpu")}
+            total = ResourceVector()
+            allocated = None
+            for ls in held:
+                if ls.cell_generation != cell.generation:
+                    break
+                gang = ls.resources
+                # With a single worker, or a gang already filling the entire
+                # slice, no additional worker multiplier can apply.
+                if cell.worker_count == 1 or gang.per_replica.tpu * gang.replicas == cell.allocatable.tpu > 0:
+                    total += ResourceVector(s.resource_quantities(gang.per_replica)).scale(gang.replicas)
+                    continue
+                if ls.workload_id not in jobs:
+                    jobs[ls.workload_id] = await tx.get_workload(ls.workload_id)
+                job = jobs[ls.workload_id]
+                if job is None or (job.org_id, job.project_id) != (ls.org_id, ls.project_id):
+                    break  # Unknown worker scope: don't claim the remainder is idle.
+                total += to_core_lease(ls, job, landed_worker_count=cell.worker_count).resources
+            else:
+                quantities = total.as_dict()
+                allocated = ResourceLimits(
+                    cpu=float(quantities.pop("cpu", 0)),
+                    memory_gib=float(quantities.pop("memory_gib", 0)),
+                    tpu=int(quantities.pop("tpu", 0)),
+                    gpu=int(quantities.pop("gpu", 0)),
+                    custom={name: float(qty) for name, qty in quantities.items()},
+                )
             upd = {
-                "allocated": ResourceLimits(**totals, custom=custom),
+                "allocated": allocated,
                 "active_workloads": len({ls.workload_id for ls in held}),
                 "active_projects": tuple(sorted({f"{ls.org_id}/{ls.project_id}" for ls in held})),
             }
@@ -363,13 +459,13 @@ class FleetsMixin:
     async def list_cells(self, principal: s.Principal) -> list[s.CellRecord]:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self._read_session() as tx:
-            return self._annotate_cell_occupancy(await tx.list_cells(), await tx.list_leases())
+            return await self._annotate_cell_occupancy(tx, await tx.list_cells())
 
     async def get_cell(self, principal: s.Principal, cell_id: str) -> s.CellRecord:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self._read_session() as tx:
             cell = s.require_record(await tx.get_cell(cell_id), "cell", cell_id)
-            return self._annotate_cell_occupancy([cell], await tx.list_leases())[0]
+            return (await self._annotate_cell_occupancy(tx, [cell]))[0]
 
     async def drain_cell(
         self, principal: s.Principal, cell_id: str, *, idempotency_key: str, **opts: s.tp.Any
@@ -455,6 +551,19 @@ class FleetsMixin:
                     raise s.ConflictError("execution no longer owns ready capacity")
             if existing_key is not None:
                 return cell, True
+            if not force and cell.state in {s.CellState.DELETING, s.CellState.DELETED}:
+                if target is s.CellState.DRAINING:
+                    raise s.ConflictError(f"cannot drain a {cell.state.value} cell")
+                # Another client may retry with a fresh key. Do not rotate the
+                # fence of an outstanding release: the agent needs that exact
+                # generation to settle a create whose reply was lost.
+                releases = await tx.list_outbox_for_aggregates(
+                    "cell", {cell.id: cell.generation}, topic="capacity.release"
+                )
+                if cell.state is s.CellState.DELETED or any(c.state in _DISCARDABLE_OUTBOX_STATES for c in releases):
+                    await self._finish_fleet_op(tx, principal, operation, key, fp, "cell", cell.id)
+                    return cell, False
+            await self._require_cell_unreserved(tx, cell_id)
             if require_empty:
                 await self._require_cell_empty(tx, cell_id)
             now = s.utcnow()

@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+from eyvan.domain import Infeasibility, InfeasibilityCode
 from eyvan.domain.governance import requested_tpu_units
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.local_limits import LocalLimits
+from eyvan.server.service.scheduling import automatic, resolved_for_pool
 
 _NON_TERMINAL_STATES = frozenset(st for st in s.WorkloadState if st not in s.TERMINAL_WORKLOAD_STATES)
 _GUARANTEE_USAGE_STATES = _NON_TERMINAL_STATES - {s.WorkloadState.PENDING}
@@ -48,6 +51,139 @@ def _partition_guaranteed(workloads, guaranteed_by_user: dict[str, int]):
 class SchedulingMixin:
     """Transactional scheduling operations."""
 
+    async def _automatic_submitter(
+        self, tx: s.RepositorySession, subject: str, org_id: str, project_id: str
+    ) -> s.rec.UserRecord | None:
+        """Return the enabled account with durable submit authority, independent of request credentials."""
+        user = await tx.get_user(subject)
+        if user is None or user.disabled:
+            return None
+        roles = await tx.list_role_grants(subject=subject)
+        now = s.utcnow()
+        grants = tuple(r.grant for r in roles if r.active_at(now))
+        if not grants:
+            return None
+        live = s.Principal(subject=subject, grants=grants)
+        return user if self._allows(live, s.Permission.SUBMIT, org_id, project_id) else None
+
+    async def _automatic_access(self, tx, subject, org, project, pools):
+        """Resolve live authority from the repository, not a queued principal or a fleet label."""
+        if self.automatic_capacity is None:
+            return {}
+        matching = [
+            p
+            for p in pools
+            if p.enabled
+            and p.max_cells
+            and automatic(p)
+            and p.owner_org_id == org
+            and p.automatic_project_id == project
+            and p.capacity_class is s.rec.CapacityClass.SPOT
+            and self.automatic_capacity.allows(p, org, project)
+        ]
+        if not matching:
+            return {}
+        try:
+            await self._require_registered_scope(tx, org, project)
+        except s.ConflictError:
+            return {}
+        policy = await tx.get_policy(org, project)
+        user = await self._automatic_submitter(tx, subject, org, project)
+        if user is None:
+            return {}
+        return {
+            p.id: p
+            for p in matching
+            if (user.allowed_fleets is None or p.fleet_name in user.allowed_fleets)
+            and (
+                policy is None
+                or (
+                    (not policy.allowed_providers or p.provider in policy.allowed_providers)
+                    and (not policy.allowed_regions or p.region in policy.allowed_regions)
+                    and (not policy.allowed_capacity_classes or p.capacity_class in policy.allowed_capacity_classes)
+                    and p.accelerator_type not in policy.denied_accelerator_types
+                )
+            )
+        }
+
+    async def _visible_capacity(self, tx, principal, org, project):
+        pools = await tx.list_capacity_pools()
+        allowed = await self._automatic_access(tx, principal.subject, org, project, pools)
+        return [p for p in pools if not automatic(p) or p.id in allowed]
+
+    async def _require_automatic_placement(self, tx, job, cells):
+        """Fence commits and dispatch even when no scheduler ran (e.g. direct lease or retry)."""
+        if job.resolved_pool_id is None:
+            if any(automatic(c) for c in cells):
+                raise s.ConflictError("automatic placement requires an admitted request")
+            for pid in sorted({c.pool_id for c in cells if c.pool_id}):
+                if (parent := await tx.get_capacity_pool(pid)) and automatic(parent):
+                    raise s.ConflictError("missing automatic cell ownership")
+            return
+        pool = await tx.get_capacity_pool(job.resolved_pool_id)
+        if (
+            pool is None
+            or not pool.enabled
+            or not resolved_for_pool(job, pool)
+            or any(not s.cap_plan.cell_matches_pool(c, pool) for c in cells)
+            or (
+                automatic(pool)
+                and not await self._automatic_access(tx, job.created_by, job.org_id, job.project_id, [pool])
+            )
+        ):
+            raise s.ConflictError("reviewed capacity is unavailable for this workload")
+
+    async def _screen_supply(self, tx, cells):
+        # Keep leased cells for accounting, but don't schedule against stale or
+        # partially restored templates, even if the labels still look current.
+        if not any(c.pool_id or automatic(c) for c in cells):
+            return cells
+        pools = {p.id: p for p in await tx.list_capacity_pools() if automatic(p)}
+        screened = []
+        for cell in cells:
+            pool = pools.get(cell.pool_id)
+            if cell.state is s.CellState.READY and (pool is not None or automatic(cell)):
+                if pool is None or not pool.enabled or not s.cap_plan.cell_matches_pool(cell, pool):
+                    cell = cell.model_copy(update={"state": s.CellState.DRAINING})
+            screened.append(cell)
+        return screened
+
+    async def _screen_local_queue(self, tx, workloads, policies, *, users=None):
+        """Before either scheduler backend, suppress only ineligible pending jobs for this pass."""
+        view = await LocalLimits.load(tx, self.authorizer, now=s.utcnow()) if self.governance_enabled else None
+        resolved = [w for w in workloads if w.state is s.WorkloadState.PENDING and w.resolved_pool_id is not None]
+        if not resolved and not (view and view.subjects):
+            return workloads, {}
+        users = users if users is not None else await tx.list_users()
+        blocked = view.refusals(workloads, users, policies) if view else {}
+        owners = {u.subject: u for u in users}
+        if resolved:
+            pools = {p.id: p for p in await tx.list_capacity_pools()}
+            access = {}
+            by_scope = {(p.org_id, p.project_id): p for p in policies}
+            for job in resolved:
+                key = (job.created_by, job.org_id, job.project_id)
+                pool = pools.get(job.resolved_pool_id)
+                if pool and automatic(pool):
+                    if key not in access:
+                        access[key] = await self._automatic_access(tx, *key, pools.values())
+                    pool = access[key].get(job.resolved_pool_id)
+                try:
+                    if pool is None or not pool.enabled or not resolved_for_pool(job, pool):
+                        raise s.ConflictError("reviewed capacity is unavailable for this workload")
+                    if policy := by_scope.get((job.org_id, job.project_id)):
+                        if view:
+                            allowance = view.resolve(owners.get(job.created_by), job.org_id, job.project_id, job.spec)
+                            policy = allowance.policy(policy)
+                        self._validate_workload_policy(job.spec, policy)
+                except (s.ConflictError, s.InputError) as exc:
+                    blocked[job.id] = Infeasibility(job.id, InfeasibilityCode.HARD_CONSTRAINT, str(exc))
+        failures = {w.id: blocked[w.id] for w in workloads if w.schedulable and w.id in blocked}
+        eligible = [
+            view.planning_record(w, owners.get(w.created_by)) if view else w for w in workloads if w.id not in blocked
+        ]
+        return eligible, failures
+
     @staticmethod
     def _lease_from_proposal(wl, prop, cell, expires_at: s.datetime, **extra) -> s.LeaseRecord:
         return s.LeaseRecord(
@@ -66,8 +202,14 @@ class SchedulingMixin:
             **extra,
         )
 
-    async def _load_policy_context(self, tx, *, budgets=None, quotas=None, policies=None) -> dict[str, s.tp.Any]:
+    async def _load_policy_context(
+        self, tx, *, budgets=None, quotas=None, policies=None, now=None
+    ) -> dict[str, s.tp.Any]:
+        moment = now or s.utcnow()
+        calendar = await self._reservation_calendar(tx, moment)
         return {
+            "now": moment,
+            **({"calendar": calendar} if calendar is not None else {}),
             "budgets": await tx.list_budgets() if budgets is None else budgets,
             "quotas": await tx.list_quotas() if quotas is None else quotas,
             "policies": await tx.list_policies() if policies is None else policies,
@@ -75,6 +217,67 @@ class SchedulingMixin:
             "quota_grants": await tx.list_quota_grants() if self.plane_id else [],
             "plane_id": self.plane_id,
         }
+
+    async def _load_scheduling_snapshot(self, tx):
+        """Use the same queue and accounting for fleet reconciliation and a late apply fence."""
+        leases = await tx.list_leases(states=s.ACTIVE_LEASE_STATES)
+        by_id = {w.id: w for w in await tx.list_workloads(states=_NON_TERMINAL_STATES)}
+        for wid in sorted({ls.workload_id for ls in leases} - by_id.keys()):
+            if owner := await tx.get_workload(wid):
+                by_id[wid] = owner
+        ctx = await self._load_policy_context(tx)
+        workloads, blocked = await self._screen_local_queue(tx, list(by_id.values()), ctx["policies"])
+        calendar = ctx.get("calendar")
+        # A claim (including a no-show) cannot be satisfied by virtual supply.
+        claimants = {w.id for w in by_id.values() if calendar.claim(w) is not None} if calendar else set()
+        return {
+            "policy_context": ctx,
+            "claimants": claimants,
+            "demand_workloads": [w for w in workloads if w.id not in claimants] if claimants else workloads,
+            "pools": await tx.list_capacity_pools(),
+            "leases": leases,
+            "workloads": workloads,
+            "local_blocks": blocked,
+            "cells": await tx.list_cells(),
+        }
+
+    def _simulate_schedule(self, snap, cells, now):
+        ctx = snap["policy_context"]
+        calendar = ctx.get("calendar")
+        # Don't consume a named pool's free-supply counter with a held cell.
+        # Keep leased cells for accounting, and expose real READY holds only
+        # to the calendar-aware scheduler (including proven backfill).
+        held = set(calendar.held) - {ls.cell_id for ls in snap["leases"]} if calendar else set()
+        sim = s.cap_plan.CapacitySimulation.build(
+            tuple(snap["pools"]),
+            tuple(c for c in cells if c.id not in held) if held else tuple(cells),
+            tuple(snap["demand_workloads"]),
+            tuple(snap["leases"]),
+            now,
+            policies=tuple(ctx["policies"]),
+        )
+        supply = sim.cells
+        if held:
+            supply += tuple(c for c in cells if c.id in held and c.state is s.CellState.READY)
+        assert self.scheduler is not None
+        result = self.scheduler.schedule(snap["workloads"], supply, leases=snap["leases"], **{**ctx, "now": now})
+        return sim, result
+
+    def _plan_capacity(self, snap, cells, now, *, race_width=1):
+        pools = tuple(snap["pools"])
+        cells_by_pool = {p.id: [] for p in pools}
+        for cell in cells:
+            if cell.pool_id in cells_by_pool:
+                cells_by_pool[cell.pool_id].append(cell)
+        sim, result = self._simulate_schedule(snap, cells, now)
+        demand = sim.demand(pools, tuple(snap["leases"]), result, tuple(snap["demand_workloads"]), now, race_width)
+        if calendar := snap["policy_context"].get("calendar"):
+            held = set(calendar.held)
+            for pid, members in cells_by_pool.items():
+                if reserved := held.intersection(c.id for c in members):
+                    demand[pid] = s.replace(demand[pid], real_cell_ids=demand[pid].real_cell_ids | reserved)
+        planner = s.cap_plan.CapacityPlanner(pools, cells_by_pool, now)
+        return sim, planner, planner.plan(demand)
 
     async def _schedule_for_group(self, tx, wanted: set[str], *, auth_principal=None, live_cells_only: bool = False):
         assert self.scheduler is not None
@@ -87,8 +290,10 @@ class SchedulingMixin:
             elif wl.state is not s.WorkloadState.PENDING or wl.preemption_id is None:
                 cands.append(wl)
         cells = [c for c in await tx.list_cells() if not live_cells_only or c.state is not s.CellState.DELETED]
+        cells = await self._screen_supply(tx, cells)
         leases = await tx.list_leases()
         policy_ctx = await self._load_policy_context(tx)
+        cands, _ = await self._screen_local_queue(tx, cands, policy_ctx["policies"])
         return self.scheduler.schedule(cands, cells, leases=leases, **policy_ctx), {c.id: c for c in cells}
 
     async def schedule_once(
@@ -130,18 +335,30 @@ class SchedulingMixin:
                 return s.SchedulingResult(placements=(), infeasibilities=(), preemptions=(), considered_order=())
             if preloaded is None:
                 cells = await tx.list_cells(states=_NON_DELETED_CELL_STATES)
+            cells = await self._screen_supply(tx, cells)
             policy_ctx = await self._load_policy_context(tx)
             users = await tx.list_users() if self.governance_enabled else []
+            workloads, blocked = await self._screen_local_queue(tx, workloads, policy_ctx["policies"], users=users)
+        result = self._plan_queue(workloads, cells, leases, policy_ctx, users)
+        if blocked:
+            result = s.replace(result, infeasibilities=result.infeasibilities + tuple(blocked.values()))
+        return result
+
+    def _plan_queue(self, workloads, cells, leases, policy_ctx, users):
+        """Use identical guarantee ordering for reconciliation and a contested lease commit."""
+        result = None
         if self.governance_enabled and users:
             if guaranteed_by_user := {
                 u.subject: u.guaranteed_tpu_units for u in users if (u.guaranteed_tpu_units or 0) > 0
             }:
                 non_pending, guaranteed_pending, borrowing_pending = _partition_guaranteed(workloads, guaranteed_by_user)
                 if borrowing_pending and any(requested_tpu_units(w.spec) > 0 for w in guaranteed_pending):
-                    return self._schedule_guaranteed_before_borrowed(
+                    result = self._schedule_guaranteed_before_borrowed(
                         non_pending, guaranteed_pending, borrowing_pending, cells, leases, policy_ctx
                     )
-        return self.scheduler.schedule(workloads, cells, leases=leases, **policy_ctx)
+        if result is None:
+            result = self.scheduler.schedule(workloads, cells, leases=leases, **policy_ctx)
+        return result
 
     def _schedule_guaranteed_before_borrowed(
         self, non_pending, guaranteed_pending, borrowing_pending, cells, leases, policy_ctx
@@ -225,9 +442,16 @@ class SchedulingMixin:
                 c for c in await tx.list_workloads() if c.state is not s.WorkloadState.PENDING or c.preemption_id is None
             ]
             cells = [c for c in await tx.list_cells() if c.state is not s.CellState.DELETED]
+            cells = await self._screen_supply(tx, cells)
             leases = await tx.list_leases()
             policy_ctx = await self._load_policy_context(tx)
-            pools = await tx.list_capacity_pools()
+            workloads, blocked = await self._screen_local_queue(tx, workloads, policy_ctx["policies"])
+            if wl.id in blocked:
+                failure = blocked[wl.id]
+                return s.rec.WorkloadExplanation(
+                    **s._explain_base(wl), placeable=False, code=failure.code, message=failure.message
+                )
+            pools = await self._visible_capacity(tx, principal, wl.org_id, wl.project_id)
         exp = s._explain_from_scheduling_result(
             wl, self.scheduler.schedule(workloads, cells, leases=leases, **policy_ctx)
         )

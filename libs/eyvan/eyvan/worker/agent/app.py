@@ -141,6 +141,7 @@ def create_agent_app(
         ("POST", f"{c}/workloads", "submit", {}),
         ("POST", f"{gc}/workload-gangs", "submit_gang", {}),
         ("GET", w, "workload", {}),
+        ("POST", f"{w}/device-metrics", "device_metrics", {}),
         ("POST", f"{w}/stop", "stop", {}),
         ("POST", f"{w}/retire", "retire", {}),
         ("POST", f"{w}/checkpoint", "checkpoint", {}),

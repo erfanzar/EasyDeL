@@ -839,7 +839,7 @@ impl<'a> Pass<'a> {
 
         let mut best_preempt: Option<PreemptionCandidate> = None;
         let mut unsafe_preempt = false;
-        if w.tpu_chip_count.is_none() {
+        if w.may_preempt && w.tpu_chip_count.is_none() {
             for &ci in &budget_ok {
                 let (cand, is_unsafe) = self.preemption_candidate(w, req, ci, &dur_h, &res_h);
                 unsafe_preempt |= is_unsafe;
@@ -2189,6 +2189,7 @@ mod tests {
             checkpoint_policy: CheckpointPolicy::default(),
             estimated_duration_seconds: 3600,
             revocable: true,
+            may_preempt: true,
             cell_group_count: 1,
             worker_count: 1,
             worker_resource_scope: WorkerResourceScope::AtomicCell,

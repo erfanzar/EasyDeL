@@ -8,6 +8,9 @@ import {
   configuredScope,
   invalidateRefusedLocalCredential,
   isDemoMode,
+  isOidcConfigured,
+  isTeamMode,
+  isTeamSession,
   rejectSession,
   type AuthScope,
 } from "../auth/oidc";
@@ -17,9 +20,34 @@ import type * as T from "../types";
 
 type MockModule = typeof import("./mockData");
 type Sig = AbortSignal;
+export type ReservationSpec = {
+  org_id: string;
+  project_id: string;
+  workload_id: string;
+  expected_generation: number;
+  pool_id: string;
+  cell_ids: string[];
+  starts_at: string;
+  ends_at: string;
+  deadline: string;
+  grace_seconds: number;
+  cold_start_seconds: number;
+  best_effort: boolean;
+  reason: string;
+};
+export type ReservationRow = Omit<ReservationSpec, "expected_generation" | "reason"> & {
+  generation: number;
+  owner: string;
+  template_fingerprint: string;
+  status: string;
+  revision: number;
+};
+export type Reservation = ReservationRow & { reservation_id: string };
 type Dict = T.AnyMap;
 type QueryMap = Record<string, string | number | boolean | undefined>;
-type SendOpts = { signal?: Sig; timeoutMs?: number; idempotency?: string | boolean };
+type CookieAuth = { teamCookieOnly?: boolean; oidcCookieOnly?: boolean };
+type SendOpts = CookieAuth & { signal?: Sig; timeoutMs?: number; idempotency?: string | boolean };
+type ApiRequestInit = RequestInit & CookieAuth;
 type InfRec = T.InferenceDeploymentRecord;
 type InfKey = T.InferenceApiKeyResponse;
 type RunOptKey = {
@@ -448,6 +476,53 @@ function appendQuery(path: string, params?: QueryMap): string {
   return qs ? `${path}${path.includes("?") ? "&" : "?"}${qs}` : path;
 }
 
+function isDevicePage(page: unknown, points: number): page is T.WorkloadDeviceMetrics {
+  const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const text = (v: unknown) => typeof v === "string";
+  const reading = (v: unknown) => v === null || Number.isFinite(v);
+  if (!record(page) || !Array.isArray(page.devices)) return false;
+  return (
+    text(page.workload_id) &&
+    Number.isSafeInteger(page.attempt) &&
+    text(page.as_of) &&
+    (page.state === "available" || page.state === "partial" || page.state === "unavailable") &&
+    (page.reason === null || text(page.reason)) &&
+    (page.latest_at === null || text(page.latest_at)) &&
+    Number.isFinite(page.window_s) &&
+    Number.isFinite(page.bucket_s) &&
+    (page.next_offset === null || Number.isSafeInteger(page.next_offset)) &&
+    page.devices.every((device: unknown) => {
+      if (!record(device) || !record(device.latest) || !record(device.reasons) || !Array.isArray(device.series))
+        return false;
+      const { latest } = device;
+      return (
+        [device.cell_id, device.host_id, device.device_id, device.platform, device.source].every(text) &&
+        (device.latest_at === null || text(device.latest_at)) &&
+        typeof device.stale === "boolean" &&
+        [latest.available, latest.throttled].every((v) => v === null || typeof v === "boolean") &&
+        [
+          latest.hbm_used_bytes,
+          latest.hbm_total_bytes,
+          latest.duty_cycle_percent,
+          latest.power_watts,
+          latest.temperature_celsius,
+          latest.errors,
+        ].every(reading) &&
+        Object.values(device.reasons).every(text) &&
+        device.series.length <= points &&
+        device.series.every(
+          (p: unknown) =>
+            p === null ||
+            (record(p) &&
+              Number.isSafeInteger(p.samples) &&
+              reading(p.duty_cycle_percent) &&
+              reading(p.hbm_used_bytes)),
+        )
+      );
+    })
+  );
+}
+
 export class EyvanApiClient {
   private cur: AuthScope;
   constructor(
@@ -498,7 +573,7 @@ export class EyvanApiClient {
   }
   private reachError = (e: unknown) =>
     new ApiError(e instanceof Error ? `Unable to reach Eyvan API: ${e.message}` : "Unable to reach Eyvan API");
-  private request = <R>(p: string, init: RequestInit = {}, ms: number = TO.ctrl) =>
+  private request = <R>(p: string, init: ApiRequestInit = {}, ms: number = TO.ctrl) =>
     this.requestBody(this.cleanPath(p), init, ms, async (r) => (await r.json()) as R);
   private requestEmpty = (p: string, init: RequestInit = {}, ms: number = TO.ctrl) =>
     this.requestBody(this.cleanPath(p), init, ms, async () => undefined);
@@ -529,6 +604,8 @@ export class EyvanApiClient {
         headers: key ? { "Idempotency-Key": key } : undefined,
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         signal: o.signal,
+        teamCookieOnly: o.teamCookieOnly,
+        oidcCookieOnly: o.oidcCookieOnly,
       },
       o.timeoutMs,
     );
@@ -601,10 +678,19 @@ export class EyvanApiClient {
   }
   private async requestBody<R>(
     path: string,
-    init: RequestInit,
+    { teamCookieOnly, oidcCookieOnly, ...init }: ApiRequestInit,
     ms: number,
     read: (r: Response) => Promise<R>,
   ): Promise<R> {
+    const url = `${this.baseUrl}${path}`;
+    const cookieOnly = teamCookieOnly || oidcCookieOnly;
+    if (
+      cookieOnly &&
+      ((teamCookieOnly && !isTeamSession()) || new URL(url, location.href).origin !== location.origin)
+    ) {
+      throw new ApiError(`A same-origin ${teamCookieOnly ? "team" : "OIDC"} session is required`, 403);
+    }
+    const key = cookieOnly && new Headers(init.headers).get("Idempotency-Key");
     const ctrl = new AbortController();
     const ext = init.signal;
     const cancel = () => ctrl.abort();
@@ -612,9 +698,20 @@ export class EyvanApiClient {
     else ext?.addEventListener("abort", cancel, { once: true });
     const timer = globalThis.setTimeout(cancel, ms);
     try {
-      const res = await fetch(`${this.baseUrl}${path}`, {
+      const res = await fetch(url, {
         ...init,
-        headers: this.requestHeaders(init.headers),
+        ...(cookieOnly
+          ? {
+              mode: "same-origin",
+              credentials: "same-origin",
+              redirect: "error",
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/json",
+                ...(key ? { "Idempotency-Key": key } : {}),
+              },
+            }
+          : { headers: this.requestHeaders(init.headers) }),
         signal: ctrl.signal,
       });
       if (!res.ok) throw await this.refusal(path, res);
@@ -677,6 +774,115 @@ export class EyvanApiClient {
         { signal, idempotency: true },
       ),
     );
+  // Account-wide, never include the dashboard's selected org/project.
+  getTeamCapacity = (signal: Sig) =>
+    this.live("Team capacity requires a live session", 400, () =>
+      this.request<T.TeamCapacitySnapshot>("/team/me/capacity", { signal, cache: "no-store" }),
+    );
+  previewTeamReclaim = (target: T.ReclaimTarget, signal: Sig) =>
+    this.live("Team capacity requires a live session", 400, () =>
+      this.request<T.ReclaimPreview>(appendQuery("/team/reclaim/plan", target), { signal, cache: "no-store" }),
+    );
+  issueTeamReclaim = (body: T.ReclaimRequest, key: string, signal: Sig) =>
+    this.live("Team capacity requires a live session", 400, () =>
+      this.request<T.ReclaimReceipt>("/team/reclaim", {
+        method: "POST",
+        headers: { "Idempotency-Key": key },
+        body: JSON.stringify(body),
+        signal,
+        cache: "no-store",
+      }),
+    );
+  private grantWrite(path: string, body: unknown, key: string, signal: Sig) {
+    return this.live("Local grants require a live session", 400, () =>
+      this.request<T.LocalGrantResult>(`/team/local-grants${path}`, {
+        method: "POST",
+        headers: { "Idempotency-Key": key },
+        body: JSON.stringify(body),
+        signal,
+        teamCookieOnly: true,
+      }),
+    );
+  }
+  readonly localGrants = {
+    admin: (signal: Sig) =>
+      this.live("Local grants require a live session", 400, async () => {
+        const session = await this.request<{ subject: string; global_permissions: string[] }>(
+          this.scope("/session", this.cur),
+          { signal, cache: "no-store", teamCookieOnly: true },
+        );
+        return session.global_permissions?.includes("manage_fleet") ? session.subject : null;
+      }),
+    list: (subject: string, signal: Sig) =>
+      this.live("Local grants require a live session", 400, () =>
+        this.request<{ grants: T.LocalGrant[] }>(`/team/local-grants?subject=${enc(subject)}`, {
+          signal,
+          cache: "no-store",
+          teamCookieOnly: true,
+        }),
+      ),
+    preview: (spec: T.LocalGrantSpec, signal: Sig) =>
+      this.live("Local grants require a live session", 400, () =>
+        this.post<unknown>("/team/local-grants/preview", spec, { signal, teamCookieOnly: true }),
+      ),
+    issue: (spec: T.LocalGrantSpec, expected_subject: string, key: string, signal: Sig) =>
+      this.grantWrite("", { spec, expected_subject }, key, signal),
+    revoke: (grant: T.LocalGrant, expected_subject: string, key: string, signal: Sig) =>
+      this.grantWrite(`/${enc(grant.id)}/revoke`, { expected_revision: grant.revision, expected_subject }, key, signal),
+  };
+  private reservationWrite(path: string, body: unknown, key: string, signal: Sig) {
+    return this.live("Reservations require a live session", 400, () =>
+      this.request<Reservation & { replayed: boolean }>(`/team/reservations${path}`, {
+        method: "POST",
+        headers: { "Idempotency-Key": key },
+        body: JSON.stringify(body),
+        signal,
+        teamCookieOnly: true,
+      }),
+    );
+  }
+  readonly reservations = {
+    admin: this.localGrants.admin,
+    list: (org_id: string, project_id: string, offset: number, limit: number, signal: Sig) =>
+      this.live("Reservations require a live session", 400, () =>
+        this.request<{ items: Reservation[]; next_offset: number | null; enabled: boolean }>(
+          appendQuery("/team/reservations", { org_id, project_id, offset, limit }),
+          { signal, cache: "no-store", teamCookieOnly: true },
+        ),
+      ),
+    preview: (spec: ReservationSpec, signal: Sig) =>
+      this.live("Reservations require a live session", 400, () =>
+        this.post<ReservationRow & { enabled: boolean }>("/team/reservations/preview", spec, {
+          signal,
+          teamCookieOnly: true,
+        }),
+      ),
+    create: (
+      spec: ReservationSpec,
+      expected_subject: string,
+      expected_template_fingerprint: string,
+      key: string,
+      signal: Sig,
+    ) =>
+      this.reservationWrite(
+        "",
+        { ...spec, expected_subject, expected_template_fingerprint, confirm: true },
+        key,
+        signal,
+      ),
+    cancel: (
+      { reservation_id, org_id, project_id, revision }: Reservation,
+      expected_subject: string,
+      key: string,
+      signal: Sig,
+    ) =>
+      this.reservationWrite(
+        `/${enc(reservation_id)}/cancel`,
+        { org_id, project_id, expected_subject, expected_revision: revision, confirm: true },
+        key,
+        signal,
+      ),
+  };
   listTeamUsers = (sig?: Sig) => this.liveList<T.TeamUser>("/api/v1/team/users", "users", sig);
   getGovernanceSummary = (sig?: Sig): Promise<T.GovernanceSummary | null> =>
     this.forceDemo ? Promise.resolve(null) : this.optGet("/api/v1/governance/summary", [403, 404, 405, 501], sig);
@@ -786,11 +992,17 @@ export class EyvanApiClient {
     this.live("Research plan not found", 404, () => this.get<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}`, sig));
   approveResearchPlan = (id: string) =>
     this.live("Demo mode has no research plan to approve", 400, () =>
-      this.post<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}/approve`),
+      // AuthGate also allows OIDC on team planes. The server verifies the cookie;
+      // never retry with development credentials if the interactive session expired.
+      this.post<T.ResearchPlan>(
+        `/api/v1/research/plans/${enc(id)}/approve`,
+        undefined,
+        isOidcConfigured() && !isTeamSession() ? { oidcCookieOnly: true } : { teamCookieOnly: isTeamMode() },
+      ),
     );
   stopResearchPlan = (id: string, reason = "") =>
     this.live("Demo mode has no research plan to stop", 400, () =>
-      this.post<T.ResearchPlan>(`/api/v1/research/plans/${enc(id)}/stop`, { reason }),
+      this.post<T.ResearchStopResult>(`/api/v1/research/plans/${enc(id)}/stop`, { reason }),
     );
   listTeamRequests = (sig?: Sig) => this.liveList<T.TeamRequest>("/api/v1/team/requests", "requests", sig);
   fileTeamRequest = (kind: T.TeamRequest["kind"], summary: string, s = this.cur) =>
@@ -955,6 +1167,47 @@ export class EyvanApiClient {
     }));
   }
 
+  // ---- Personal workload watches ----
+
+  private watchRequest = <R>(path: string, signal: Sig, init: RequestInit = {}) =>
+    this.live("Personal watches require a live session", 400, () =>
+      this.request<R>(path, { ...init, signal, cache: "no-store" }),
+    );
+  listWatches = (scope: AuthScope, workloadId: string | undefined, cursor: string | undefined, signal: Sig) =>
+    this.watchRequest<T.WatchPage>(
+      appendQuery(this.scope("/watches", scope), { workload_id: workloadId, cursor, limit: 10 }),
+      signal,
+    );
+  createWatch = (s: AuthScope, workloadId: string, destinationId: string, key: string, signal: Sig) =>
+    this.watchRequest<T.WorkloadWatch>("/watches", signal, {
+      method: "POST",
+      headers: { "Idempotency-Key": key },
+      body: JSON.stringify({
+        org_id: s.orgId,
+        project_id: s.projectId,
+        workload_id: workloadId,
+        destination_id: destinationId,
+      }),
+    });
+  changeWatchDelivery = (s: AuthScope, id: string, action: T.WatchDeliveryAction, signal: Sig) =>
+    this.watchRequest<T.WorkloadWatch>(`/watches/${enc(id)}/delivery`, signal, {
+      method: "POST",
+      body: JSON.stringify({ org_id: s.orgId, project_id: s.projectId, action }),
+    });
+  stopWatch = (scope: AuthScope, id: string, signal: Sig) =>
+    this.watchRequest<T.WorkloadWatch>(this.scope(`/watches/${enc(id)}`, scope), signal, { method: "DELETE" });
+  listWatchAlerts = (scope: AuthScope, watchId: string, cursor: string | undefined, signal: Sig) =>
+    this.watchRequest<T.WatchAlertPage>(
+      appendQuery(this.scope("/alerts", scope), { watch_id: watchId, cursor, limit: 10 }),
+      signal,
+    );
+  acknowledgeAlert = (scope: AuthScope, id: string, signal: Sig) =>
+    this.watchRequest<{ alert_id: string; acknowledged: boolean; replayed: boolean }>(
+      this.scope(`/alerts/${enc(id)}/ack`, scope),
+      signal,
+      { method: "POST" },
+    );
+
   // ---- Workloads ----
 
   async listWorkloads(f: WorkloadFilters = {}, scope = this.cur, sig?: Sig) {
@@ -1046,6 +1299,37 @@ export class EyvanApiClient {
   workloadProcessStatus = (id: string, s = this.cur, sig?: Sig) => {
     this.snap(s);
     return this.get<T.WorkloadProcessStatus>(`/workloads/${enc(id)}/process-status`, sig);
+  };
+  getWorkloadDeviceMetrics = async (id: string, options: T.DeviceMetricsQuery = {}, signal?: Sig) => {
+    const { attempt, window_s = 300, points = 6, offset = 0, end_at } = options;
+    if (this.forceDemo) throw new ApiError("Device metrics are unavailable in demo mode");
+    if (
+      (attempt !== undefined && (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 2147483647)) ||
+      (end_at !== undefined && !Number.isFinite(Date.parse(end_at))) ||
+      !Number.isSafeInteger(window_s) ||
+      window_s < 60 ||
+      window_s > 600 ||
+      !Number.isSafeInteger(points) ||
+      points < 1 ||
+      points > 10 ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > 64
+    )
+      throw new RangeError("Invalid device metrics query");
+    const path = appendQuery(`/workloads/${enc(id)}/device-metrics`, { attempt, window_s, points, offset, end_at });
+    const page = await this.request<unknown>(path, { signal, cache: "no-store" });
+    if (
+      !isDevicePage(page, points) ||
+      page.workload_id !== id ||
+      page.attempt < 1 ||
+      (end_at !== undefined && page.as_of !== end_at) ||
+      (attempt !== undefined && page.attempt !== attempt) ||
+      page.window_s !== window_s ||
+      (page.next_offset !== null && page.next_offset <= offset)
+    )
+      throw new ApiError("Device metrics do not match the requested page");
+    return page;
   };
   async getWorkloadCost(id: string, s = this.cur, sig?: Sig): Promise<T.WorkloadSpend> {
     this.snap(s);
@@ -1523,7 +1807,9 @@ export class EyvanApiClient {
   private wfSend = <R>(m: "POST" | "PATCH", p: string, b: unknown, s: AuthScope, signal?: Sig, idempotency?: string) =>
     this.scopedSend<R>(m, p, b, s, { signal, timeoutMs: TO.track, idempotency });
   private inf = <R>(m: "POST" | "PATCH" | "DELETE", p: string, verb: string, signal?: Sig, b?: unknown) =>
-    this.live(`Demo mode cannot ${verb}`, 400, () => this.send<R>(m, p, b, { signal, timeoutMs: TO.track }));
+    this.live(`Demo mode cannot ${verb}`, 400, () =>
+      this.send<R>(m, p, b, { signal, timeoutMs: TO.track, teamCookieOnly: isTeamMode() }),
+    );
 
   getEasyDeLCatalog = this.demoGet("/easydel/catalog", (m) => m.demoEasyDeLCatalog(), TO.track);
   getEasyDeLTrainerSchema = (id: string, sig?: Sig) =>
@@ -1593,14 +1879,53 @@ export class EyvanApiClient {
     this.forceDemo
       ? ({ workflow_id: id, launches: [] } as T.WorkflowLaunchesResponse)
       : this.trackGet<T.WorkflowLaunchesResponse>(`/workflows/${enc(id)}/launches`, s, sig, { limit });
-  kickoffEvaluation = (i: T.EvalKickoffRequest, s = this.cur, sig?: Sig) =>
+  previewEvaluation = (i: T.EvalKickoffRequest, s = this.cur, signal?: Sig) =>
+    this.live("Demo mode cannot preflight evaluations", 400, async () => {
+      // Correlate otherwise indistinguishable live targets without echoing their URLs or secret references.
+      const reviewId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+        n.toString(16).padStart(2, "0"),
+      ).join("");
+      const result = await this.request<T.EvaluationPreflight>(
+        "/workflows/eval-kickoff/preview",
+        {
+          method: "POST",
+          headers: { "X-Eyvan-Review-Id": reviewId },
+          body: JSON.stringify({ ...i, org_id: s.orgId, project_id: s.projectId }),
+          signal,
+          cache: "no-store",
+        },
+        TO.track,
+      );
+      this.assertScope(result, s, "Evaluation preview");
+      if (result.review_id !== reviewId) throw new ApiError("Mismatched evaluation preview", 409);
+      return result;
+    });
+  kickoffEvaluation = (i: T.EvalKickoffRequest, key: string, s = this.cur, signal?: Sig) =>
     this.live("Demo mode cannot launch evaluation kickoffs", 400, () =>
-      this.wfSend<T.EvalKickoffResponse>("POST", "/workflows/eval-kickoff", i, s, sig, "eval-kickoff"),
+      this.request<T.EvalKickoffResponse>(
+        "/workflows/eval-kickoff",
+        {
+          method: "POST",
+          headers: { "Idempotency-Key": key },
+          body: JSON.stringify({ ...i, org_id: s.orgId, project_id: s.projectId }),
+          signal,
+          cache: "no-store",
+        },
+        TO.track,
+      ),
     );
   listEvaluations = async (o: { limit?: number } = {}, s = this.cur, sig?: Sig) =>
     this.forceDemo
       ? ({ items: [], total: 0 } as T.EvaluationListResponse)
       : this.trackGet<T.EvaluationListResponse>("/evaluations", s, sig, o);
+  getEvaluation = (id: string, s = this.cur, signal?: Sig) =>
+    this.live("Evaluation not found", 404, () =>
+      this.request<T.EvaluationRunDetail>(
+        this.scope(`/evaluations/${enc(id)}`, s),
+        { signal, cache: "no-store" },
+        TO.track,
+      ),
+    );
   listInferenceDeployments = async (s: AuthScope | null = this.cur, sig?: Sig) =>
     this.forceDemo
       ? ([] as T.InferenceDeploymentListItem[])
@@ -1617,9 +1942,30 @@ export class EyvanApiClient {
         TO.track,
       ),
     );
+  approveInferenceDeployment = (spec: T.InferenceApprovalRequest, s: AuthScope, sig?: Sig) =>
+    this.live("Demo mode cannot approve inference deployments", 400, () =>
+      this.scopedSend<T.InferenceApprovalReceipt>("POST", "/inference/deployment-approvals", spec, s, {
+        signal: sig,
+        timeoutMs: TO.track,
+        teamCookieOnly: true,
+      }),
+    );
+  approveInferenceLifecycle = (change: T.InferenceLifecycleRequest, s: AuthScope, sig?: Sig) =>
+    this.live("Demo mode cannot approve deployment changes", 400, () =>
+      this.scopedSend<T.InferenceLifecycleReceipt>("POST", "/inference/lifecycle-approvals", change, s, {
+        signal: sig,
+        timeoutMs: TO.track,
+        teamCookieOnly: true,
+      }),
+    );
   createInferenceDeployment = (i: T.InferenceDeploymentCreateRequest, s = this.cur, sig?: Sig) =>
     this.live("Demo mode cannot create inference deployments", 400, () =>
-      this.wfSend<T.InferenceDeploymentCreateResponse>("POST", "/inference/deployments", i, s, sig, "inference-create"),
+      this.scopedSend<T.InferenceDeploymentCreateResponse>("POST", "/inference/deployments", i, s, {
+        signal: sig,
+        timeoutMs: TO.track,
+        idempotency: "inference-create",
+        teamCookieOnly: isTeamMode(),
+      }),
     );
   updateInferenceDeployment = (id: string, b: T.InferenceDeploymentUpdateRequest, sig?: Sig) =>
     this.inf<InfRec>("PATCH", `/inference/deployments/${enc(id)}`, "update inference deployments", sig, b);

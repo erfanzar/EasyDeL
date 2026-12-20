@@ -65,11 +65,14 @@ protocol fork.
 
 ### 2. `eyvan-tracker` (experiment tracking daemon)
 
-- **HTTP surface (16 endpoints under `/api/v1/tracking/*`):**
-  `health`, `runs`, `runs/{run_id}`, `series`, `histograms`, `episodes`,
+- **HTTP surface (17 endpoints under `/api/v1/tracking/*`):**
+  `health`, `runs`, `runs/{run_id}`, `series`, `samples`, `histograms`, `episodes`,
   `episodes/curve`, `episodes/breakdown`, `rollouts`, `rollouts/{id}`,
   `completions`, `completions/stats`, `completions/{id}`, `tables`, `media`,
   and `blobs/{sha256}`.
+- **Scalar reads:** `series` is for charts. For [raw metric pages](mcp.md#read-raw-metric-samples),
+  `runs/{run_id}/samples` returns up to 100 rows for one key, in segment and line order.
+  Check the segment revision before joining pages. Raw rows preserve rank, attempt and duplicate steps.
 - **Auth and response headers:** constant-time bearer auth via
   `EYVAN_TRACKER_TOKEN`, gzip response compression, credential-free error
   redaction, and exact `X-Eyvan-Run-Visibility`, `X-Eyvan-Run-Owner`, and

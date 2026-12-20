@@ -33,9 +33,9 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 
 use crate::executor::{
-    atomic_write_json, bad_cfg, build_checkpoint_spec, build_diagnostic_env,
+    atomic_write_json, bad_cfg, build_checkpoint_spec, build_diagnostic_env, checkpoint_rank,
     format_cross_region_ban_message, init_private_dirs, internal, json_object, load_json_object,
-    parse_submission_spec, random_token_hex, read_checkpoint_receipt_uri, record_bool,
+    parse_submission_spec, random_token_hex, rank_uri, read_checkpoint_receipt_uri, record_bool,
     record_env_map, record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
     rewrite_workload_entrypoint, scrubbed_inherited_env, setsid_pre_exec, supersede_timing,
     validate_record_fence, wrap_reclaim_safe_shell_entrypoint, BoxFuture, DurableStateStore,
@@ -1014,7 +1014,6 @@ impl ExecutionBackend for LocalProcessExecutor {
     ) -> BoxFuture<'a, Result<String, ExecutorError>> {
         let remote_id_owned = remote_id.to_string();
         let hook_owned = hook.to_string();
-        let output_uri_owned = output_uri.map(str::to_string);
         Box::pin(async move {
             if hook_owned.trim().is_empty() {
                 return Err(bad_cfg("native-local checkpoint hook must be non-empty"));
@@ -1025,11 +1024,12 @@ impl ExecutionBackend for LocalProcessExecutor {
                 )));
             };
             validate_record_fence(&remote_id_owned, &source, &context, "local execution")?;
+            let rank = checkpoint_rank(&record_env_map(&source));
             let env = BTreeMap::from([
                 ("EYVAN_SOURCE_JOB_ID".into(), remote_id_owned.clone()),
                 (
                     "EYVAN_CHECKPOINT_URI".into(),
-                    output_uri_owned.unwrap_or_default(),
+                    rank_uri(output_uri, None, rank),
                 ),
             ]);
             let spec =
@@ -1302,6 +1302,67 @@ mod tests {
             fencing_token: tok.to_string(),
             correlation_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn local_checkpoint_scopes_output_without_inheriting_source_env() {
+        let tmp = unique_dir("checkpoint");
+        let exec = LocalProcessExecutor::new(tmp.clone(), None, None).unwrap();
+        let base = Some("gs://bucket/ckpt/");
+        let ranked = json!({
+            "EYVAN_DISTRIBUTED_PROCESS_ID": "0",
+            "JAX_PROCESS_ID": "7",
+            "JAX_COORDINATOR_ADDRESS": "host:1234",
+            "SOURCE_ONLY": "private",
+        });
+        for (key, source_env, output, expected) in [
+            ("rank0", ranked.clone(), base, "gs://bucket/ckpt/rank-0"),
+            (
+                "rank1",
+                json!({"JAX_PROCESS_ID": "1"}),
+                base,
+                "gs://bucket/ckpt/rank-1",
+            ),
+            ("single", json!({}), base, "gs://bucket/ckpt/"),
+            ("missing", ranked.clone(), None, ""),
+            ("empty", ranked, Some(""), ""),
+        ] {
+            let mut spec = base_spec(":", &format!("source-{key}"));
+            spec.insert("environment".into(), source_env);
+            let source = exec.submit(spec, ctx(key, 1, "token")).await.unwrap();
+            let hook = exec
+                .checkpoint(&source, ":", output, ctx(&format!("hook-{key}"), 1, "token"))
+                .await
+                .unwrap();
+            let env = record_env_map(&exec.store.read_record_locked(&hook).unwrap().unwrap());
+            assert_eq!(env["EYVAN_SOURCE_JOB_ID"], source);
+            assert_eq!(env["EYVAN_CHECKPOINT_URI"], expected, "{key}");
+            assert!(!env.contains_key("EYVAN_DISTRIBUTED_PROCESS_ID"));
+            assert!(!env.contains_key("JAX_PROCESS_ID"));
+            assert!(!env.contains_key("JAX_COORDINATOR_ADDRESS"));
+            assert!(!env.contains_key("SOURCE_ONLY"));
+        }
+        exec.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn local_checkpoint_rejects_stale_source_fence_before_submission() {
+        let tmp = unique_dir("checkpoint-fence");
+        let exec = LocalProcessExecutor::new(tmp.clone(), None, None).unwrap();
+        let source = exec
+            .submit(base_spec(":", "source"), ctx("submit", 1, "token"))
+            .await
+            .unwrap();
+        for stale in [ctx("hook", 2, "token"), ctx("hook", 1, "wrong")] {
+            assert!(matches!(
+                exec.checkpoint(&source, ":", None, stale).await,
+                Err(ExecutorError::StaleMutation(_))
+            ));
+        }
+        assert!(exec.store.read_record_locked("hook").unwrap().is_none());
+        exec.shutdown().await;
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

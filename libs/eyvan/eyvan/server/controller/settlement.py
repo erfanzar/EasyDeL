@@ -139,9 +139,14 @@ class _ControllerSettlement:
     async def _audit_workload(
         self, tx: _Tx, wl: _WL, action: str, new_state: str | None = None, *, payload: JsonObject | None = None
     ) -> None:
-        extra = {"previous_state": wl.state.value, "new_state": new_state} if new_state is not None else {}
-        await self._audit(
-            tx, "workload", wl.id, action, org_id=wl.org_id, project_id=wl.project_id, payload=payload, **extra
+        await self.service._audit(
+            tx,
+            self._principal,
+            wl,
+            action,
+            payload,
+            previous_state=wl.state.value if new_state is not None else None,
+            new_state=new_state,
         )
 
     async def _audit_lease(self, tx: _Tx, lease: _Lease, action: str, *, new_state: str) -> None:
@@ -165,6 +170,7 @@ class _ControllerSettlement:
         aggregate_type: str | None = None,
         check_attempts: bool = False,
         label: str,
+        snapshot_started_at: datetime | None = None,
     ) -> _Cmd:
         cur = await tx.get_outbox(cmd.id)
         agg = aggregate_type or cmd.aggregate_type
@@ -174,7 +180,7 @@ class _ControllerSettlement:
             != (topic, agg, cmd.aggregate_id, cmd.generation, rec.OutboxState.PROCESSING, self.worker_id)
             or (check_attempts and cur.attempts != cmd.attempts)
             or cur.claimed_until is None
-            or cur.claimed_until <= utcnow()
+            or cur.claimed_until <= (snapshot_started_at or utcnow())
         ):
             raise _sup.StaleOutboxCommand(f"{label} command {cmd.id!r} claim expired or moved to another worker")
         return cur
@@ -215,7 +221,9 @@ class _ControllerSettlement:
         action: str,
         *,
         failure_reason: str | None = None,
+        retries_exhausted: bool = False,
         expected_dispatch_command: _Cmd | None = None,
+        expected_reclaim_command: _Cmd | None = None,
     ) -> None:
         if wl.lease_id != lease.id:
             raise _sup.StaleOutboxCommand(f"lease {lease.id!r} no longer owns workload {wl.id!r}")
@@ -226,10 +234,12 @@ class _ControllerSettlement:
             target,
             action=action,
             failure_reason=failure_reason,
+            retries_exhausted=retries_exhausted,
             expected_generation=wl.generation,
             expected_lease_id=lease.id,
             expected_state=wl.state,
             expected_dispatch_command=expected_dispatch_command,
+            expected_reclaim_command=expected_reclaim_command,
         )
 
     async def _archive_terminal_logs(self, wl: _WL) -> None:
@@ -689,6 +699,29 @@ class _ControllerSettlement:
                 changed += 1
         return changed
 
+    async def expire_training_evaluations_once(self) -> int:
+        """Retire queued evaluations without touching a running or possibly dispatched attempt."""
+        now = utcnow()
+        expired = 0
+        for wl in await self._cached_pending_workloads():
+            if wl.training_output is None or not wl.training_output.expired(now):
+                continue
+            try:
+                await self.service.settle_terminal_workload(
+                    self._principal,
+                    wl.id,
+                    _WS.FAILED,
+                    action="workload.failed",
+                    failure_reason="Training evaluation approval expired before placement",
+                    expected_generation=wl.generation,
+                    expected_state=_WS.PENDING,
+                )
+            except (ConflictError, NotFoundError):
+                # Another controller, a cancellation or placement won this generation.
+                continue
+            expired += 1
+        return expired
+
     async def settle_coordinator_workloads_once(self) -> int:
         settled = 0
         non_svc = {None, rec.CoordinationKind.SERVICE}
@@ -856,6 +889,7 @@ class _ControllerSettlement:
             ("outbox", s.outbox_retention_s, "prune_outbox"),
             ("audit_events", s.audit_retention_s, "prune_events"),
             ("idempotency_keys", s.idempotency_retention_s, "prune_idempotency"),
+            ("workload_watches", s.idempotency_retention_s, "prune_workload_watches"),
             ("deleted_cells", s.cell_retention_s, "prune_deleted_cells"),
         ):
             if retention_s <= 0:

@@ -24,9 +24,9 @@ use serde_json::{json, Map, Value};
 
 use crate::executor::{
     atomic_write_bytes, atomic_write_json, bad_cfg, build_checkpoint_spec, build_diagnostic_env,
-    format_cross_region_ban_message, init_private_dirs, internal, json_object, load_json_object,
-    parse_submission_spec, read_checkpoint_receipt_uri, record_bool, record_env_map,
-    record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
+    checkpoint_rank, format_cross_region_ban_message, init_private_dirs, internal, json_object,
+    load_json_object, parse_submission_spec, rank_uri, read_checkpoint_receipt_uri, record_bool,
+    record_env_map, record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
     rewrite_workload_entrypoint, sanitize_slug, setsid_pre_exec, supersede_timing,
     validate_record_fence, validate_strict_env_entry, wrap_reclaim_safe_shell_entrypoint,
     BoxFuture, DurableStateStore, ExecutionBackend, ExecutorError, FenceInspection, FileLock,
@@ -1598,25 +1598,6 @@ enum UnitOutcome {
     Present,
     Missing,
     Unavailable,
-}
-
-fn checkpoint_rank(env: &BTreeMap<String, String>) -> Option<u64> {
-    ["EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"]
-        .into_iter()
-        .find_map(|key| env.get(key)?.trim().parse::<u64>().ok())
-}
-
-fn rank_uri(output_uri: Option<&str>, sub: Option<&str>, rank: Option<u64>) -> String {
-    let Some(uri) = output_uri.filter(|s| !s.is_empty()) else {
-        return String::new();
-    };
-    let trimmed = uri.trim_end_matches('/');
-    match (sub, rank) {
-        (Some(s), Some(r)) => format!("{trimmed}/{s}/rank-{r}"),
-        (Some(s), None) => format!("{trimmed}/{s}"),
-        (None, Some(r)) => format!("{trimmed}/rank-{r}"),
-        (None, None) => uri.to_string(),
-    }
 }
 
 fn parse_optional_i64(value: Option<&String>) -> Option<i64> {

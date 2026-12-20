@@ -20,10 +20,14 @@ import typing as tp
 from dataclasses import dataclass
 from pathlib import Path
 
+_CREDENTIAL_DIRECTORIES = frozenset((".claude", ".codex", ".cursor", ".eyvan", ".xerxes"))
 DEFAULT_WORKSPACE_EXCLUDES: frozenset[str] = frozenset(
     (
+        *_CREDENTIAL_DIRECTORIES,
         ".DS_Store",
         ".aws",
+        ".claude.json",
+        ".config",
         ".env",
         ".env.local",
         ".envrc",
@@ -32,6 +36,7 @@ DEFAULT_WORKSPACE_EXCLUDES: frozenset[str] = frozenset(
         ".gnupg",
         ".hg",
         ".ipynb_checkpoints",
+        ".mcp.json",
         ".mypy_cache",
         ".netrc",
         ".npmrc",
@@ -44,12 +49,17 @@ DEFAULT_WORKSPACE_EXCLUDES: frozenset[str] = frozenset(
         ".venv",
         "__pycache__",
         "credentials.json",
+        "head.env",
         "id_dsa",
         "id_ecdsa",
         "id_ed25519",
         "id_rsa",
+        "local-development-credential",
+        "mcp.json",
         "node_modules",
+        "plane.env",
         "service-account.json",
+        "team-credentials.json",
         "venv",
     )
 )
@@ -89,7 +99,10 @@ class WorkspaceArchive:
 
 def _part_is_excluded(folded_part: str, folded_excludes: frozenset[str]) -> bool:
     return (
-        folded_part in folded_excludes or folded_part.startswith(".env.") or folded_part.endswith(_FOLDED_DIR_SUFFIXES)
+        folded_part in folded_excludes
+        # Include the private temporary files used by MCP's atomic config writer.
+        or folded_part.startswith((".env.", ".claude.json.backup", "..claude.json-", ".mcp.json-", "..mcp.json-"))
+        or folded_part.endswith(_FOLDED_DIR_SUFFIXES)
     )
 
 
@@ -351,7 +364,14 @@ def build_workspace(
     directory = Path(root).expanduser().resolve()
     if not directory.is_dir():
         raise WorkspaceError(f"workspace root {directory} is not a directory")
+    # Relative member filters cannot see a credential directory above the chosen root.
+    if any(part.casefold() in _CREDENTIAL_DIRECTORIES for part in directory.parts) or any(
+        p.name.casefold() == "eyvan" and p.parent.name.casefold() == ".config" for p in (directory, *directory.parents)
+    ):
+        raise WorkspaceError("refusing to bundle an Eyvan or agent credential directory")
     excludes = DEFAULT_WORKSPACE_EXCLUDES | {str(item) for item in extra_excludes}
+    if directory.name.casefold() == ".config":
+        excludes = excludes | {"eyvan"}
     members = _collect(
         directory,
         excludes=excludes,
@@ -359,6 +379,15 @@ def build_workspace(
         max_files=max_files,
         respect_gitignore=respect_gitignore,
     )
+    # Codex supports a relocated home. Do not exclude unrelated project config.toml files.
+    if custom_home := os.environ.get("CODEX_HOME"):
+        codex_home = Path(custom_home).expanduser().resolve()
+        members = [
+            (name, path)
+            for name, path in members
+            if path.parent != codex_home
+            or not path.name.casefold().startswith(("config.toml", "auth.json", ".config.toml-"))
+        ]
     if not members:
         on_disk = sum(1 for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
         if on_disk:

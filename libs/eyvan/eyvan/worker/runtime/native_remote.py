@@ -22,6 +22,8 @@ from eyvan.capacity.drivers.base import (
 )
 from eyvan.identity.mtls import MutualTlsFiles
 from eyvan.worker.agent import models as _m
+from eyvan.worker.device_metrics import DeviceSample, DeviceScope
+from eyvan.worker.device_probe import DeviceProbeRequest, decode_samples
 from eyvan.worker.runtime._runtime_common import HTTP_ERRORS, HTTP_PROTOCOL_ERRORS, build_mtls_httpx_client, env_float
 from eyvan.worker.runtime.log_records import LogPage, log_page_from_json
 from eyvan.worker.runtime.stage_executor import AssetStageResult, AssetStageVerdict
@@ -171,6 +173,23 @@ class NativeRemoteExecutor:
                     detail = f"omitted status; {detail}"
             raise ValueError(f"{detail}invalid native worker observation: {exc}") from exc
         return ExecutionWorkloadObservation(obs.remote_id, obs.status, obs.message)
+
+    def device_metrics(
+        self, remote_id: str, scopes: list[DeviceScope], *, fencing_token: str, rank: int = 0
+    ) -> list[DeviceSample]:
+        request = DeviceProbeRequest.for_target(remote_id, scopes)
+        if any(s.host_id != f"rank:{rank}" for s in request.scopes):
+            return []
+        try:
+            response = self._send(
+                "POST",
+                f"/api/v1/workloads/{remote_id}/device-metrics",
+                json={**model_json(request), "fencing_token": fencing_token},
+                timeout=5.0 if self._owns_client else None,
+            )
+        except HTTP_ERRORS:
+            return []
+        return decode_samples(request.scopes, response.content) if response.status_code == 200 else []
 
     def stop(self, remote_id: str, context: MutationContext) -> None:
         self._ok(

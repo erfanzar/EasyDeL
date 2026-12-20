@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Exact TPU requests
+
+`eyvan run --tpu TYPE --zone ZONE --spot`, Python `execute` and MCP workload
+drafts can select capacity without naming a fleet. Preview with `--dry-run`,
+`POST /api/v1/capacity/resolve` or MCP `preflight_workload`. Missing GCP Spot
+pools can be added during admission only under the opt-in
+[automatic capacity policy](docs/operate.md#automatic-spot-tpu-capacity).
+
 ### Upgrade note: team mode is a flag now
 
 `EYVAN_TEAM_MODE` is gone. Turn team mode on with `eyvan-server --team` (also

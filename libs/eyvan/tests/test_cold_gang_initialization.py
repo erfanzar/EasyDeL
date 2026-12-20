@@ -343,18 +343,13 @@ def test_the_lost_gang_reason_is_identical_after_a_controller_restart() -> None:
     assert message.startswith(f"{GANG_NEVER_FORMED_REASON}:")
 
 
-def test_a_nonfatal_gang_asks_no_host_for_an_exit_status() -> None:
-    """With no fatal hook no rank can carry the evidence, so nothing is asked for.
-
-    The cost argument survives the fatal-by-default flip: an operator who turns
-    fatality off gives up the per-rank evidence, and the controller must not
-    pay one request per host to learn nothing.
-    """
-
-    paths: list[str] = []
+def test_nonfatal_gang_checks_for_transfer_bans_but_ignores_initialization_exits() -> None:
+    """Exit 95 still matters on every host even when the fatal initialization hook is off."""
+    probes: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        paths.append(request.url.path)
+        if request.url.path.endswith("/process-status"):
+            probes.append(str(request.url))
         return _terminal_worker(exit_status=GANG_INITIALIZATION_DEADLINE_EXIT_CODE)(request)
 
     report = _gang_status(
@@ -364,8 +359,9 @@ def test_a_nonfatal_gang_asks_no_host_for_an_exit_status() -> None:
 
     message = report["message"]
     assert isinstance(message, str)
+    assert report["status"] is ExecutionWorkloadStatus.FAILED
     assert GANG_NEVER_FORMED_REASON not in message
-    assert [path for path in paths if path.endswith("/process-status")] == []
+    assert sorted(probes) == sorted(f"{host}/api/v1/workloads/gang-job/process-status" for host in _GANG_ENDPOINTS)
 
 
 def test_a_slice_that_never_formed_reports_the_same_distinct_reason() -> None:

@@ -53,18 +53,19 @@ def _spec_labels(uid: str = "uid-1", cell: str = "cell-a"):
     )
 
 
-def test_an_unlabelled_active_queued_resource_is_not_declared_foreign() -> None:
-    """Use the fenced recorded QR ID as ownership evidence when Cloud TPU omits labels and metadata."""
+def test_a_recorded_id_does_not_authorize_an_unlabelled_active_queued_resource() -> None:
+    """An ID persisted before create cannot prove which cell owns the live resource."""
 
-    from eyvan.capacity.providers.gcp.queued_resources import GcloudTpuProvider
+    from eyvan.capacity.providers.gcp.queued_resources import GcloudError, GcloudTpuProvider
 
     bare = _qr({"name": "qr-1", "tpu": {"nodeSpec": [{"node": {"acceleratorType": "v5p-16"}}]}})
 
-    GcloudTpuProvider._validate_qr(bare, _spec_labels(), recorded_qr_id="qr-1")
+    with pytest.raises(GcloudError, match="not owned"):
+        GcloudTpuProvider._validate_qr(bare, _spec_labels(), recorded_qr_id="qr-1")
 
 
 def test_an_unlabelled_queued_resource_we_never_recorded_is_still_refused() -> None:
-    """The fallback is our own record, not "assume everything is ours"."""
+    """An unexpected resource ID is also refused."""
 
     from eyvan.capacity.providers.gcp.queued_resources import GcloudError, GcloudTpuProvider
 
@@ -95,31 +96,26 @@ def test_a_labelled_matching_queued_resource_is_accepted() -> None:
     GcloudTpuProvider._validate_qr(ours, _spec_labels(), recorded_qr_id="qr-1")
 
 
-def test_an_active_queued_resource_can_still_be_released(monkeypatch) -> None:
-    """Why ACTIVE v5p-128 queued resources survived for days doing nothing.
-
-    Cloud TPU stops echoing labels and metadata once a queued resource is
-    provisioned, and ``delete`` required them. Cells released while still
-    WAITING went away cleanly; every one that reached ACTIVE became undeletable
-    *by Eyvan* at the exact moment it became usable -- and therefore billable.
-
-    Refusing there protects nothing. The caller is deleting an id recorded on
-    its own fenced cell record.
-    """
+@pytest.mark.parametrize("marked", [False, True])
+def test_releasing_an_active_queued_resource_requires_ownership_marks(monkeypatch, marked: bool) -> None:
+    """The requested node can prove ownership even when the QR has no top-level labels."""
 
     import subprocess
 
     from eyvan.capacity.providers.gcp import queued_resources as module
 
     provider = module.GcloudTpuProvider()
-    bare = _qr({"name": "qr-1", "tpu": {"nodeSpec": [{"node": {"acceleratorType": "v5p-16"}}]}})
+    node = {"acceleratorType": "v5p-16"}
+    if marked:
+        node["labels"] = _spec_labels().labels
+    qr = _qr({"name": "qr-1", "tpu": {"nodeSpec": [{"node": node}]}})
     # Present for the ownership check, gone once the delete has been issued --
     # otherwise the removal poll waits out its full timeout.
     seen: list[int] = []
 
     def _describe(self, *args, **kwargs):
         seen.append(1)
-        return bare if len(seen) == 1 else None
+        return qr if len(seen) == 1 else None
 
     issued: list[tuple[str, ...]] = []
 
@@ -130,8 +126,13 @@ def test_an_active_queued_resource_can_still_be_released(monkeypatch) -> None:
     monkeypatch.setattr(module.GcloudTpuProvider, "describe_qr", _describe)
     monkeypatch.setattr(module.GcloudTpuProvider, "_run", _record)
 
-    provider.delete("qr-1", project="p", zone="z", management_uid="uid-1")
+    if not marked:
+        with pytest.raises(module.GcloudError, match="refusing to delete"):
+            provider.delete("qr-1", project="p", zone="z", management_uid="uid-1")
+        assert not issued
+        return
 
+    provider.delete("qr-1", project="p", zone="z", management_uid="uid-1")
     assert any("delete" in args for args in issued), "an ACTIVE resource must still be releasable"
 
 

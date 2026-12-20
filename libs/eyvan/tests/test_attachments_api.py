@@ -101,6 +101,7 @@ def test_public_dashboard_config_describes_local_attachment_capability() -> None
         "client_id": None,
         "audience": "eyvan",
         "development_auth": "explicit",
+        "local_credential_required": False,
         "local_attachments_available": True,
         "default_org": "default",
         "default_project": "default",

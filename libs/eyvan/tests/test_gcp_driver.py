@@ -12,7 +12,7 @@ import typing as tp
 import pytest
 
 from eyvan._internal.json_types import JsonObject, is_json_object
-from eyvan.capacity.drivers.base import CapacityStatus, MutationContext, StaleMutationError
+from eyvan.capacity.drivers.base import CapacityProviderError, CapacityStatus, MutationContext, StaleMutationError
 from eyvan.capacity.drivers.gcp import GcpTpuCapacityDriver
 from eyvan.capacity.fleet_state import FleetCellRecord, FleetStateStore, LocalBackend
 from eyvan.capacity.providers.gcp import ProviderObservation
@@ -61,9 +61,10 @@ class FakeProvider:
         project: str,
         zone: str,
         management_uid: str | None = None,
-    ) -> None:
+    ) -> bool:
         self.deleted.append((qr_id, project, zone))
         self.deleted_ownership_uids.append(management_uid)
+        return True
 
 
 class FakeNativeWorkerSecrets:
@@ -735,7 +736,8 @@ def test_reconcile_durably_requeues_terminal_capacity(tmp_path) -> None:
     assert "recreate_intent" not in record.metadata
 
 
-def test_reconcile_resumes_a_crashed_capacity_recreate_intent(tmp_path) -> None:
+@pytest.mark.parametrize("replay_apply", [False, True])
+def test_reconcile_resumes_a_crashed_capacity_recreate_intent(tmp_path, replay_apply) -> None:
     state, provider, driver = make_driver(tmp_path)
     driver.apply_capacity("cell", desired(), context("create"))
 
@@ -751,11 +753,38 @@ def test_reconcile_resumes_a_crashed_capacity_recreate_intent(tmp_path) -> None:
 
     state.mutate_record("cell", interrupted)
 
-    observation = driver.reconcile("cell", context("reconcile"))
+    observation = (
+        driver.apply_capacity("cell", desired(), context("create"))
+        if replay_apply
+        else driver.reconcile("cell", context("reconcile"))
+    )
 
     assert observation.state is CapacityStatus.WAITING
     assert provider.deleted == [("cell-r1", "project-a", "us-central2-b")]
+    assert provider.ensured[-1].qr_id == "cell-r2"
     assert "recreate_intent" not in state.get("cell").metadata
+
+
+@pytest.mark.parametrize("change", [{"project": "project-b"}, {"zone": "us-central1-a"}])
+def test_apply_cannot_relocate_owned_capacity_after_create_reply_recovered(tmp_path, change) -> None:
+    def lose_reply(record):
+        raise TimeoutError("reply lost")
+
+    state, provider, driver = make_driver(tmp_path, FakeProvider(on_ensure=lose_reply))
+    with pytest.raises(TimeoutError):
+        driver.apply_capacity("cell", desired(), context("create"))
+    moved = desired() | change
+    with pytest.raises(CapacityProviderError):
+        driver.apply_capacity("cell", moved, context("move", generation=2))
+    driver.apply_capacity("cell", desired(), context("create"))
+    assert "gcp_pending_create" not in state.get("cell").metadata
+    with pytest.raises(CapacityProviderError):
+        driver.apply_capacity("cell", moved, context("move", generation=2))
+    assert len(provider.ensured) == 2
+    driver.release("cell", context("release", generation=3))
+    assert provider.deleted == [("cell-r1", "project-a", "us-central2-b")]
+    driver.apply_capacity("cell", moved, context("move", generation=4))
+    assert (state.get("cell").project, state.get("cell").zone) == (moved["project"], moved["zone"])
 
 
 def test_release_during_recreate_deletes_source_and_target_capacity(tmp_path) -> None:

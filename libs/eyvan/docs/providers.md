@@ -100,6 +100,81 @@ ABI 1.0 exposes no plugin capability field. Multi-worker atomic planning needs
 an in-tree capability entry and a pool factory that supports the shape;
 a plugin declaration alone cannot enable it.
 
+## Slurm: opt-in site adapter (offline only)
+
+`eyvan.capacity.drivers.slurm` provides a single-node allocation state machine,
+**not a qualified Slurm integration**. It ships no transport, site credentials,
+bootstrap script, default registration or new settings. A trusted site must
+provide `SlurmSite` and an exact `SlurmProfile` in operator-controlled code.
+For example, with an approved `site_adapter`, `state` and `settings`:
+
+```python
+from eyvan.capacity.drivers.registry import CapacityBackendRegistry
+from eyvan.capacity.drivers.slurm import SlurmPlugin, SlurmProfile
+
+profile = SlurmProfile(
+    site="lab", profile="worker-v1", cluster="test", account="research",
+    partition="gpu", qos="normal", node_count=1, gpu_count=8,
+    accelerator_type="a3-highgpu-8g", time_limit_minutes=60,
+)
+plugin = SlurmPlugin(profile, site_adapter)
+registry = CapacityBackendRegistry()
+registry.register("slurm", plugin.create)
+driver = registry.create("slurm", state=state, settings=settings)
+```
+
+This example registers only in that registry. Alternatively the site's
+allowlisted ABI 1.0 entry point can resolve to the configured plugin instance.
+Use `provider` and `capacity_backend` **slurm**, executor **eyvan-native**,
+capacity class **on-demand**, and top-level `accelerator_type`. Supply the
+other nine profile fields together in `provider_options` (or `provider_config`,
+not both). The example shape is a catalog description, not a claim about a
+site's inventory. One worker, one node and the exact positive GPU count for
+that shape are required. The site must validate the mapping to physical GPUs,
+authorize account/partition/QoS and enforce the approved positive wall time.
+No caller scripts, arbitrary scheduler flags, multi-node jobs, arrays, automatic
+requeue, checkpointing or workload execution transport are provided.
+
+### Site contract and recovery
+
+- Use one durable, shared, fenced fleet store across restarts. A fresh request
+  records a unique ownership ID, cell, provider generation and immutable profile
+  **before** the only submit attempt. The site must durably bind this identity
+  to at most one allocation and return its stable opaque job ID. Never derive
+  ownership from the numeric ID, a name or an untrusted label.
+- Bound every call, including lookups. Report ambiguity as `None` or
+  `TimeoutError`; return only independently verified `SlurmJob` evidence matching
+  the entire request, including the actual allocation. `lookup` must resolve
+  by ownership even without a returned job ID, reject duplicates, and cover
+  terminal history. A lost submit reply, crash before dispatch, empty queue
+  or expired accounting record does **not** authorize a second submit or prove
+  cleanup. Unresolvable intents require site investigation, not a blind retry.
+- Map scheduling to `SCHEDULED`, allocation to `RUNNING`, and irreversible
+  completion, cancellation, failure, time limit and preemption to their respective
+  terminal states. A running allocation alone does not establish health. Only
+  set `verified_worker_endpoint` after verifying the native worker's identity,
+  readiness, allocation binding and trusted network destination on each report
+  (HTTP(S) host and explicit port, no credentials or paths). No endpoint is
+  recovered from a previous observation.
+- Drain suppresses readiness without cancelling. Release records `DELETING`
+  before lookup. After fresh evidence and a lease/record check, `cancel` must
+  atomically condition on **both** the request ownership and job ID, be safe to
+  repeat, and distinguish acknowledgement from terminal confirmation. If the
+  site cannot enforce that condition, do not enable this adapter. Retry release
+  or reconcile under the current fence after restart; only matching terminal
+  evidence permits removal. Finish release before applying a newer generation.
+
+### Qualification still required
+
+`tests/test_slurm_driver.py` exercises deterministic fakes only. Before claiming
+support, obtain site approval and a bounded disposable allocation budget. Run
+the provider conformance suite and record the exact driver, adapter, profile
+and site versions. Verify queue/accounting visibility, isolation and actual GPU
+and time limits; prove worker authentication and reachability. Exercise lost
+replies, restarts, stale fences, ID reuse, preemption, timeout and cancellation
+races. Independently confirm terminal accounting and zero residual allocations
+or workers, and retain redacted evidence with the candidate receipt.
+
 ## Qualification
 
 Host and disposable-PostgreSQL suites exercise the core with fake providers;

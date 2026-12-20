@@ -57,6 +57,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "demo": ("demo", "Run a disposable CPU callable through a private loopback fleet; no cloud access."),
     "doctor": ("doctor", "Check credentials, connectivity, and fleet readiness before submitting."),
     "down": ("fleets", "Drain and release every cell managed by FLEET_OR_CONFIG (fleet name or config YAML)."),
+    "evaluations": ("evaluations", "Discover benchmarks, preview, start and inspect evaluations."),
     "events": ("operations", "List ordered audit events for a project."),
     "experiments": ("track", "Manage collaborative experiments, speedruns, and leaderboards."),
     "federation": ("federation", "Administer peer control planes and the budget slices issued to them."),
@@ -95,7 +96,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "status": ("fleets", "Show server-side pool and cell status for a fleet."),
     "storage": ("storage", "Configure and query Eyvan regional GCS storage and the default monitoring bucket."),
     "system-reconcile": ("governance", "Run one scheduling reconcile pass on the leader."),
-    "team": ("team_up", "Run a team-mode Eyvan plane on this machine."),
+    "team": ("team_up", "Manage a team-mode Eyvan plane and inspect the project calendar."),
     "tokens": ("team", "Your personal API tokens (team mode)."),
     "track": ("track", "Start or inspect the run tracker and replay locally spilled metrics."),
     "up": ("fleets", "Create a declared fleet, or select a generated autoscale fleet when omitted."),
@@ -266,9 +267,13 @@ def main(
         raise click.ClickException(str(exc)) from exc
     active_context = context_config.active or _attr("discover_node_context")()
     overrides = _attr("ContextOverrides")(base_url=url, org_id=org, project_id=project)
-    endpoint = _attr("ControlPlaneEndpoint").parse(
-        url or (active_context.base_url if active_context else _DEFAULT_BASE_URL)
-    )
+    base_url = url or (active_context.base_url if active_context else _DEFAULT_BASE_URL)
+    if ctx.invoked_subcommand == "mcp":
+        from eyvan.sdk.commands.mcp import mcp_endpoint
+
+        endpoint = mcp_endpoint(base_url)
+    else:
+        endpoint = _attr("ControlPlaneEndpoint").parse(base_url)
     org_id = org or (active_context.org_id if active_context else None)
     project_id = project or (active_context.project_id if active_context else None)
 

@@ -14,6 +14,7 @@ import { EasyDeLModelAndDataInspector } from "./EasyDeLModelAndDataInspector";
 import { EasyDeLPipelineGraph, nodeIdForIssuePath, type WorkflowNodeId } from "./EasyDeLPipelineGraph";
 import { EasyDeLTrainerInspector } from "./EasyDeLTrainerInspector";
 import { Alert, pairs, type Path, plural } from "./inspectorFields";
+import { quantizationControls } from "./quantization";
 import * as Y from "./yamlSync";
 
 export type StudioViewMode = "graph" | "split" | "raw";
@@ -153,8 +154,6 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   const [showIssues, setShowIssues] = useState(false);
 
   const lastYamlRef = useRef(yaml);
-  const rawTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
-  useEffect(() => () => void (rawTimerRef.current && globalThis.clearTimeout(rawTimerRef.current)), []);
   useEffect(() => {
     if (yaml === lastYamlRef.current) return;
     lastYamlRef.current = yaml;
@@ -180,10 +179,10 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
     };
   }, [draft.secretMounts, env, hw, parseErr, rt, validateWorkflow, yaml]);
 
-  const errs = useMemo(
-    () => collectErrors(parseErr, secrets, hw, serverVal?.errors),
-    [hw, parseErr, secrets, serverVal?.errors],
-  );
+  const errs = useMemo(() => {
+    const { issues } = quantizationControls(cfg, catalog);
+    return collectErrors(parseErr, secrets, hw, [...issues, ...(serverVal?.errors ?? [])]);
+  }, [cfg, catalog, hw, parseErr, secrets, serverVal?.errors]);
   const warns = useMemo(() => serverVal?.warnings ?? [], [serverVal?.warnings]);
   useEffect(() => {
     onValidationChange?.({ valid: !errs.length, errorCount: errs.length, warningCount: warns.length });
@@ -192,11 +191,29 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   const patch = (u: Partial<EasyDeLWorkflowDraft>) => onChangeDraft({ ...draft, ...u });
   const commit = (elargeConfig: Record<string, unknown>, elargeYaml: string, extra?: Partial<EasyDeLWorkflowDraft>) => {
     lastYamlRef.current = elargeYaml;
-    setRawText(elargeYaml);
+    setRawText(rawTab === "json" ? `${JSON.stringify(elargeConfig, null, 2)}\n` : elargeYaml);
     setParseErr(null);
     patch({ ...extra, elargeConfig, elargeYaml });
   };
-  const setPath = (p: Path, v: unknown) => commit(Y.setAtPath(cfg, p, v), Y.setYamlPath(yaml, p, v));
+  const setPath = (p: Path, v: unknown) => {
+    // Commit linked quantization keys together, but patch only changed YAML
+    // leaves so unrelated settings (including legacy text and comments) survive.
+    if (p.at(-1) === "quantization") {
+      const before = U.asMap(Y.getAtPath(cfg, p));
+      const after = U.asMap(v);
+      let text = yaml;
+      for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (before[key] === after[key]) continue;
+        const path = [...p, key];
+        if (!(key in after)) text = Y.deleteYamlPath(text, path);
+        else if (before[key] && (key === "model" || key === "kv_cache"))
+          text = Y.setYamlPath(text, [...path, "dtype"], U.asMap(after[key]).dtype);
+        else text = Y.setYamlPath(text, path, after[key]);
+      }
+      return commit(Y.setAtPath(cfg, p, v), text);
+    }
+    commit(Y.setAtPath(cfg, p, v), Y.setYamlPath(yaml, p, v));
+  };
   const delPath = (p: Path) => commit(Y.deleteAtPath(cfg, p), Y.deleteYamlPath(yaml, p));
   const applyMode = (nextMode: T.EasyDeLWorkflowMode) => {
     if (readOnly) return;
@@ -205,16 +222,14 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   };
   const onRawChange = (nextText: string) => {
     setRawText(nextText);
-    if (rawTimerRef.current) globalThis.clearTimeout(rawTimerRef.current);
-    rawTimerRef.current = globalThis.setTimeout(() => {
-      const parsed = Y.parseYamlDocument(nextText);
-      if (parsed.error || !parsed.value)
-        return setParseErr(parsed.error ?? { message: "Invalid YAML/JSON mapping", line: 1, column: 1 });
-      setParseErr(null);
-      const canonical = rawTab === "json" ? `${Y.serializeYaml(parsed.value)}\n` : nextText;
-      lastYamlRef.current = canonical;
-      patch({ elargeConfig: parsed.value, elargeYaml: canonical });
-    }, 200);
+    // Debounce server validation, not the source of truth for split-view edits.
+    const parsed = Y.parseYamlDocument(nextText);
+    if (parsed.error || !parsed.value)
+      return setParseErr(parsed.error ?? { message: "Invalid YAML/JSON mapping", line: 1, column: 1 });
+    setParseErr(null);
+    const canonical = rawTab === "json" ? `${Y.serializeYaml(parsed.value)}\n` : nextText;
+    lastYamlRef.current = canonical;
+    patch({ elargeConfig: parsed.value, elargeYaml: canonical });
   };
   const switchTab = (tab: RawCodeTab) => {
     setRawTab(tab);
@@ -245,7 +260,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
 
   const launcher = props.previewLauncherPython ?? buildLocalLauncherPreview(rt);
   const health = computeHealth(serverVal?.sizing, hw, errs.length, warns.length);
-  const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly };
+  const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly: readOnly || !!parseErr };
   const infra = { hardware: hw, tracking: draft.tracking, secretMounts: draft.secretMounts };
   const rawTabs: Array<[RawCodeTab, string]> = [
     ["yaml", "eLarge YAML"],

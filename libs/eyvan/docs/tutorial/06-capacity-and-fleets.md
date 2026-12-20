@@ -5,6 +5,18 @@ Source: `eyvan/capacity/` — `fleet_config.py`, `planning.py`, `fleet_state.py`
 The release reference is `docs/reference/capacity-and-providers.md`; this part is
 the guided tour.
 
+## Do I need to create a fleet?
+
+Not for every job. On a team plane, try
+`eyvan run --tpu v6e-8 --zone us-east5-a --spot --dry-run -- python train.py`.
+`reuse` means the configuration exists, not necessarily a warm TPU.
+`would_create` means admission could add a pool under the
+[operator's policy](../operate.md#automatic-spot-tpu-capacity). `blocked`
+means stop and address the reported constraint. None of these outcomes
+acquires a device. [Submit the job](../reference/sdk-and-cli.md#3-execute--init-contracts)
+only after checking the price and the code that will run. The controller below
+handles both automatically added pools and explicitly applied fleets.
+
 ## A fleet config becomes pools
 
 `EyvanFleetConfig` (`fleet_config.py`) is a Pydantic model loaded with

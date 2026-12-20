@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from math import isfinite
+from urllib.parse import urlsplit
 
 from eyvan.server.service._control_plane import shared as s
 from eyvan.server.service.webhooks import WebhookTargetRefused
@@ -23,12 +24,17 @@ class WebhooksMixin:
         project_id: str,
         url: str,
         secret: str,
+        watch_subject: str | None = None,
         entity_types: tuple[str, ...] = (),
         actions: tuple[str, ...] = (),
         allow_private_targets: bool = False,
     ) -> s.rec.WebhookRecord:
         """Register a project lifecycle webhook starting from the current ledger head."""
         self._auth(principal, s.Permission.MANAGE_PROJECT, org_id, project_id)
+        if watch_subject is not None:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or parsed.username is not None or parsed.fragment or entity_types or actions:
+                raise s.InputError("A personal receiver needs HTTPS, no credentials or fragment, and no audit filters")
         try:
             s.validate_webhook_target(url, allow_private=allow_private_targets)
         except WebhookTargetRefused as exc:
@@ -41,6 +47,7 @@ class WebhooksMixin:
                 project_id=project_id,
                 url=url,
                 secret=secret,
+                watch_subject=watch_subject,
                 entity_types=entity_types,
                 actions=actions,
                 delivered_sequence=latest[0].sequence if latest else 0,

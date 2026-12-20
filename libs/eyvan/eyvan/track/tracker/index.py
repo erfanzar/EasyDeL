@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
@@ -23,13 +24,13 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
+from eyvan._internal.json_types import JsonObject, is_json_object
 from eyvan.track._format import STREAMS, SegmentName, decode_segment, decode_value, encode_json, ensure, validate_run_id
 from eyvan.track._store import TrackingStore, TrackingStoreError
 from eyvan.track.tracker import phase3
 
 _DROP_KEYS = ("keys", "rate", "invalid", "queue")
-_PRESERVE_IF_NONE = frozenset(("workload_id", "owner", "visibility", "experiment"))
-_IMMUTABLE_FIRST = frozenset(("owner", "visibility"))
+_IMMUTABLE_FIRST = frozenset(("owner", "visibility", "workload_id"))
 _MAX_LATEST = 256
 _MAX_I64 = 2**63 - 1
 _SCAN_BATCH_SEGMENTS = 256
@@ -38,6 +39,18 @@ _BULK_ROWS = 512 if sqlite3.sqlite_version_info >= (3, 32, 0) else 128
 _FLOAT_TYPE_SET = frozenset((float,))
 _RECORD_STATS_TABLES = ("scalar_records", "histogram_records", "episode_records", "content_records")
 _SegIdent = tuple[str, str, str, str, SegmentName]
+_Writer = tuple[int, int, str]  # attempt, rank, writer token within one run
+
+
+def _metadata_object(payload: str) -> JsonObject:
+    # Missing starts are legal; unreadable ones cannot establish visibility.
+    try:
+        value = json.loads(payload)
+    except ValueError as exc:
+        raise sqlite3.DatabaseError("Invalid tracking metadata") from exc
+    if not is_json_object(value):
+        raise sqlite3.DatabaseError("Invalid tracking metadata")
+    return value
 
 
 def _record_stats_sql(by_run: bool) -> str:
@@ -54,12 +67,41 @@ def _record_stats_sql(by_run: bool) -> str:
 _RUN_RECORD_STATS_SQL = _record_stats_sql(by_run=False)
 _PROJECT_RECORD_STATS_SQL = _record_stats_sql(by_run=True)
 
+# Match workflow_routes score precedence before the generic cap, as in Rust metric_priority.
 _LATEST_PRI = (
-    "CASE WHEN metric LIKE 'grad_norm/parameters/%' OR metric LIKE 'parameters/%' OR metric LIKE 'weights/%' "
+    "CASE WHEN metric GLOB 'eval/?*/*' AND substr(metric, 6, 1) != '/' THEN "
+    "CASE substr(metric, 6 + instr(substr(metric, 6), '/')) "
+    "WHEN 'score' THEN -7 WHEN 'avg_at_k' THEN -6 WHEN 'pass_rate' THEN -5 WHEN 'pass_at_k' THEN -4 "
+    "WHEN 'acc_norm' THEN -3 WHEN 'acc' THEN -2 WHEN 'exact_match' THEN -1 ELSE 0 END "
+    "WHEN metric LIKE 'grad_norm/parameters/%' OR metric LIKE 'parameters/%' OR metric LIKE 'weights/%' "
     "OR metric LIKE 'activations/%' THEN 3 WHEN metric LIKE 'grad_norm/%' THEN 2 "
     "WHEN metric LIKE 'train/%' OR metric LIKE 'eval/%' OR metric LIKE 'val/%' OR metric LIKE 'rl/%' "
     "OR metric LIKE 'reward%' OR metric LIKE 'loss%' THEN 0 ELSE 1 END"
 )
+
+
+def _latest_metrics_sql(*, single_run: bool) -> str:
+    # Reserve the best score per (run, benchmark) before filling slots with extras.
+    run_filter = "AND run=?" if single_run else ""
+    columns = "metric, value" if single_run else "run, metric, value"
+    return f"""
+        WITH ranked AS (
+            SELECT run, metric, value, ROW_NUMBER() OVER (PARTITION BY run, metric ORDER BY rank) AS rrn
+            FROM latest_scalars WHERE org=? AND project=? {run_filter}
+        ), prioritized AS (
+            SELECT run, metric, value, {_LATEST_PRI} AS priority FROM ranked WHERE rrn=1
+        ), scored AS (
+            SELECT *, MIN(priority) OVER (
+                PARTITION BY run, CASE WHEN priority < 0 THEN substr(metric, 6, instr(substr(metric, 6), '/') - 1) END
+            ) AS best FROM prioritized
+        ), capped AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY run ORDER BY (priority < 0 AND priority = best) DESC, priority, metric
+            ) AS mrn FROM scored
+        )
+        SELECT {columns} FROM capped WHERE mrn<=? ORDER BY run, mrn
+    """
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS segments (segment TEXT PRIMARY KEY, org TEXT NOT NULL, project TEXT NOT NULL,
@@ -340,6 +382,7 @@ class TrackingIndex(phase3._RichQueryMixin):
         self.db_path = Path(db_path) if self._is_memory else Path(db_path).expanduser().resolve()
         self._lock = threading.RLock()
         self._scan_lock = threading.Lock()
+        self._snapshot = threading.local()
         self._read_pool_lock = threading.Lock()
         self._memory_conn: sqlite3.Connection | None = None
         self._max_read_connections = m
@@ -469,7 +512,23 @@ class TrackingIndex(phase3._RichQueryMixin):
                 conn.close()
 
     @contextmanager
+    def read_snapshot(self) -> tp.Iterator[None]:
+        """Share one SQLite read across synchronous queries on the calling thread."""
+        if hasattr(self._snapshot, "db"):
+            yield
+            return
+        with self._read_connection() as db:
+            self._snapshot.db = db
+            try:
+                yield
+            finally:
+                del self._snapshot.db
+
+    @contextmanager
     def _read_connection(self) -> tp.Iterator[sqlite3.Connection]:
+        if hasattr(self._snapshot, "db"):
+            yield self._snapshot.db
+            return
         if self._is_memory:
             with self._lock:
                 ensure(not self._closed, "Cannot operate on a closed database.", sqlite3.ProgrammingError)
@@ -600,15 +659,17 @@ class TrackingIndex(phase3._RichQueryMixin):
     def _apply_start(
         ident: dict[str, tp.Any], omap: dict[str, tuple[tp.Any, ...]], rec: dict[str, tp.Any], order: tuple[tp.Any, ...]
     ) -> None:
+        # Metrics are aggregated by run, not workload. Bind even an unscoped first
+        # start (run-id fallback), using logical order rather than scan order.
         for k in ident:
-            if k not in rec:
+            if k != "workload_id" and k not in rec:
                 continue
-            val = rec[k]
+            val = rec.get(k)
             if k in _IMMUTABLE_FIRST:
-                if val is not None and (k not in omap or order < omap[k]):
+                if (k == "workload_id" or val is not None) and (k not in omap or order < omap[k]):
                     ident[k] = val
                     omap[k] = order
-            elif (val is not None or k not in _PRESERVE_IF_NONE) and order > omap.get(k, ()):
+            elif (val is not None or k != "experiment") and order > omap.get(k, ()):
                 ident[k] = val
                 omap[k] = order
 
@@ -620,7 +681,7 @@ class TrackingIndex(phase3._RichQueryMixin):
             q = (
                 "SELECT m.t, m.line, m.payload, s.attempt, s.rank, s.writer, s.seq "
                 "FROM metadata m JOIN segments s USING(segment) "
-                "WHERE s.org=? AND s.project=? AND s.run=? AND m.op='start' "
+                "WHERE s.org=? AND s.project=? AND s.run=? AND s.error IS NULL AND m.op='start' "
                 "ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer"
             )
             meta = db.execute(q, sc).fetchall()
@@ -630,7 +691,7 @@ class TrackingIndex(phase3._RichQueryMixin):
             self._apply_start(
                 ident,
                 omap,
-                json.loads(r["payload"]),
+                _metadata_object(r["payload"]),
                 (r["attempt"], r["t"], r["seq"], r["line"], r["rank"], r["writer"]),
             )
         return ident
@@ -640,7 +701,7 @@ class TrackingIndex(phase3._RichQueryMixin):
         and_r, pre = (" AND s.run = ?", "") if single else ("", "s.run, ")
         meta_q = (
             f"SELECT {pre}m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq "
-            f"FROM segments s JOIN metadata m USING(segment) WHERE s.org=? AND s.project=?{and_r} "
+            f"FROM segments s JOIN metadata m USING(segment) WHERE s.org=? AND s.project=?{and_r} AND s.error IS NULL "
             f"ORDER BY {pre}m.t, s.attempt, s.seq, m.line, s.rank, s.writer"
         )
         stat_q = (
@@ -658,8 +719,25 @@ class TrackingIndex(phase3._RichQueryMixin):
             s_map.setdefault(r[0], []).append(r[1:])
         return m_map, s_map
 
-    def list_runs(self, org: str, project: str, status: str | None = None, limit: int = 200) -> list[dict[str, tp.Any]]:
-        """Return scoped run summaries, newest first, optionally filtered by status."""
+    @staticmethod
+    def _scalar_writers(cur: sqlite3.Cursor, scope: tuple[str, ...]) -> dict[str, set[_Writer]]:
+        # A writer may have uploaded scalars before its start segment arrived.
+        # Check segment identities, not individual samples or only the latest winners.
+        query = (
+            "SELECT DISTINCT run, attempt, rank, writer FROM segments "
+            "WHERE org=? AND project=? AND stream='scalars' AND error IS NULL"
+        )
+        if len(scope) == 3:
+            query += " AND run=?"
+        writers: dict[str, set[_Writer]] = {}
+        for run, attempt, rank, writer in cur.execute(query, scope):
+            writers.setdefault(run, set()).add((attempt, rank, writer))
+        return writers
+
+    def list_runs(
+        self, org: str, project: str, status: str | None = None, limit: int = 200, *, workload_id: str | None = None
+    ) -> list[dict[str, tp.Any]]:
+        """Return scoped summaries, applying workload and status filters before the page limit."""
         scope = self._scope(org, project)
         ensure(not isinstance(limit, bool) and isinstance(limit, int) and limit >= 1, "limit must be a positive integer")
         now = time.time()
@@ -672,23 +750,20 @@ class TrackingIndex(phase3._RichQueryMixin):
             if not atts_by_run:
                 return []
             m_by_run, s_by_run = self._fetch_run_meta_stats(cur, scope, single=False)
+            writers = self._scalar_writers(cur, scope)
             k_cnt = dict(
                 cur.execute("SELECT run, COUNT(*) FROM run_metrics WHERE org=? AND project=? GROUP BY run", scope)
             )
-            latest_q = (
-                "SELECT run, metric, value FROM (SELECT run, metric, value, ROW_NUMBER() OVER ("
-                f"PARTITION BY run ORDER BY {_LATEST_PRI}, metric) AS mrn FROM ("
-                "SELECT ls.run, ls.metric, ls.value, ROW_NUMBER() OVER ("
-                "PARTITION BY ls.run, ls.metric ORDER BY ls.rank) AS rrn "
-                "FROM latest_scalars ls WHERE ls.org=? AND ls.project=?) WHERE rrn=1) WHERE mrn<=? ORDER BY run, mrn"
-            )
+            latest_q = _latest_metrics_sql(single_run=False)
             l_by_run: dict[str, list[tuple[str, float]]] = {}
             for run, mn, val in cur.execute(latest_q, (*scope, _MAX_LATEST)):
                 l_by_run.setdefault(run, []).append((mn, val))
         sel = []
         for run, atts in atts_by_run.items():
             args = ((org, project, run), atts, m_by_run.get(run, ()), s_by_run.get(run, ()))
-            rec = self._build_summary(*args, k_cnt.get(run, 0), l_by_run.get(run, ()), now)[0]
+            rec = self._build_summary(*args, k_cnt.get(run, 0), l_by_run.get(run, ()), now, writers.get(run, ()))[0]
+            if workload_id is not None and (rec.get("workload_id") or run) != workload_id:
+                continue
             if status is None or rec["status"] == status:
                 sel.append(rec)
         sel.sort(key=lambda r: (-(r["updated_at"] if r["updated_at"] is not None else -math.inf), r["run_id"]))
@@ -703,6 +778,7 @@ class TrackingIndex(phase3._RichQueryMixin):
         kcnt: int,
         lrows: tp.Sequence[tp.Any],
         now: float,
+        scalar_writers: tp.Iterable[_Writer],
     ) -> tuple[tp.Any, ...]:
         org, project, run = sc
         base = {"started_at": None, "first_step": None, "last_step": None, "status": None}
@@ -716,14 +792,24 @@ class TrackingIndex(phase3._RichQueryMixin):
         summary = {}
         c_ord = ()
         id_ord = {}
+        workload_conflict = False
         ident: dict[str, tp.Any] = {"name": run, "group": None, "tags": [], "workload_id": None}
         ident.update(owner=None, visibility="team", experiment=None)
-        wstats: dict[tuple[int, int, str], dict[str, tp.Any]] = {}
+        wstats: dict[_Writer, dict[str, tp.Any]] = {}
+        started: set[_Writer] = set()
+        contributors = set(scalar_writers)
         for tv, ln, op, payload, a, rk, wr, sq in meta:
-            rec = json.loads(payload)
+            rec = _metadata_object(payload)
             ord_k = (a, tv, sq, ln, rk, wr)
             times[a].append(tv)
+            if op in {"summary", "finish", "config"}:
+                contributors.add((a, rk, wr))
             if op == "start":
+                started.add((a, rk, wr))
+                # Summary and scalar rows are run-wide, not attributable to a
+                # workload once two writers disagree, even in one attempt.
+                if "workload_id" in id_ord and rec.get("workload_id") != ident["workload_id"]:
+                    workload_conflict = True
                 TrackingIndex._apply_start(ident, id_ord, rec, ord_k)
             elif op == "config" and ord_k > c_ord:
                 config = rec["config"]
@@ -751,6 +837,8 @@ class TrackingIndex(phase3._RichQueryMixin):
         res = {"run_id": run, "org_id": org, "project_id": project, **ident, "status": status, "attempts": len(attempts)}
         res.update(started_at=st, updated_at=upd, duration_s=dur, last_step=max(lsteps) if lsteps else None)
         res.update(keys_count=kcnt, summary=summary, latest_metrics=lmet)
+        if workload_conflict or not contributors.issubset(started):
+            res["workload_conflict"] = True
         return res, attempts, config, wstats
 
     def run_detail(self, org: str, project: str, run_id: str) -> dict[str, tp.Any] | None:
@@ -767,14 +855,13 @@ class TrackingIndex(phase3._RichQueryMixin):
             meta, sstats = self._fetch_run_meta_stats(cur, scope, single=True)
             q_k = "SELECT metric FROM run_metrics WHERE org=? AND project=? AND run=? ORDER BY metric"
             keys = [r[0] for r in cur.execute(q_k, scope)]
-            lat_q = (
-                "SELECT ls.metric, ls.value FROM latest_scalars ls WHERE ls.org=? AND ls.project=? AND ls.run=? "
-                "AND ls.rank=(SELECT MIN(rank) FROM latest_scalars WHERE org=ls.org AND project=ls.project "
-                f"AND run=ls.run AND metric=ls.metric) ORDER BY {_LATEST_PRI}, ls.metric LIMIT ?"
-            )
+            lat_q = _latest_metrics_sql(single_run=True)
             lrows = cur.execute(lat_q, (*scope, _MAX_LATEST)).fetchall()
             att_it = (r[1] for r in segs)
-            res, atts, cfg, ws = self._build_summary((org, project, run_id), att_it, meta, sstats, len(keys), lrows, now)
+            writers = self._scalar_writers(cur, scope).get(run_id, ())
+            res, atts, cfg, ws = self._build_summary(
+                (org, project, run_id), att_it, meta, sstats, len(keys), lrows, now, writers
+            )
             ax_q = (
                 "SELECT st.axes_keys FROM segments s JOIN segment_record_stats st USING(segment) "
                 "WHERE s.org=? AND s.project=? AND s.run=? AND s.stream='scalars' AND st.axes_keys IS NOT NULL"
@@ -801,6 +888,45 @@ class TrackingIndex(phase3._RichQueryMixin):
         out.update(attempt_list=[atts[a] for a in sorted(atts)], stats=stats)
         out["errors"] = [{"segment": s, "error": e} for s, _, e in segs if e]
         return out
+
+    def samples(
+        self, org: str, project: str, run_id: str, key: str, limit: int = 50, offset: int = 0
+    ) -> dict[str, object] | None:
+        """Page raw metric rows and fingerprint all scalar segments in the same read snapshot."""
+        phase3.metric(key)
+        phase3.integer(limit, minimum=1, maximum=100)
+        phase3.integer(offset, minimum=0, maximum=2**53 - 1)
+        segments = (
+            "SELECT segment FROM segments WHERE org=? AND project=? AND run=? AND stream='scalars' AND error IS NULL"
+        )
+        with self._scoped_db(org, project, run_id) as ctx:
+            if ctx is None:
+                return None
+            db, scope = ctx
+            revision = hashlib.sha256()
+            for (segment,) in db.execute(f"{segments} ORDER BY segment COLLATE BINARY ASC", scope):
+                revision.update(segment.encode("utf-8"))
+                revision.update(b"\n")
+
+            # Walk the segment and (segment, metric, line) primary keys in order
+            # rather than sorting the entire joined sample set for deep offsets.
+            query = (
+                "SELECT s.attempt, s.rank, v.step, v.t, v.value FROM segments s JOIN scalars v USING(segment) "
+                f"WHERE s.segment IN ({segments}) AND v.metric=? "
+                "ORDER BY s.segment COLLATE BINARY ASC, v.line ASC LIMIT ? OFFSET ?"
+            )
+            rows = db.execute(query, (*scope, key, limit + 1, offset)).fetchall()
+        return {
+            "run_id": run_id,
+            "key": key,
+            "offset": offset,
+            "samples": [
+                [attempt, rank, step, t, value if value is not None and math.isfinite(value) else None]
+                for attempt, rank, step, t, value in rows[:limit]
+            ],
+            "has_more": len(rows) > limit,
+            "revision": revision.hexdigest(),
+        }
 
     def series(
         self,

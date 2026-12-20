@@ -22,6 +22,7 @@ import typing as tp
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack
 from pathlib import Path
 
 from eyvan._internal.plane_tls import control_plane_urlopen_options
@@ -221,10 +222,7 @@ def main(environ: tp.Mapping[str, str] | None = None) -> int:
             if (cp_url and workload_id and workload_token)
             else None
         )
-        if watcher is not None:
-            watcher.start()
         stop_event = threading.Event()
-        proc = subprocess.Popen([sub(p) for p in raw_command], env=child_env, cwd=child_cwd, start_new_session=True)
 
         def _forward_signal(signum: int, _frame: object) -> None:
             stop_event.set()
@@ -234,33 +232,36 @@ def main(environ: tp.Mapping[str, str] | None = None) -> int:
                 except ProcessLookupError:
                     pass
 
-        for sig in (signal.SIGTERM, signal.SIGINT, *((signal.SIGUSR1,) if hasattr(signal, "SIGUSR1") else ())):
-            signal.signal(sig, _forward_signal)
-        reg_thread: threading.Thread | None = None
-        if rank == 0 and cp_url and workload_id and workload_token:
-            reg_thread = threading.Thread(
-                target=_wait_and_register_endpoint,
-                args=(
-                    stop_event,
-                    cp_url,
-                    workload_id,
-                    workload_token,
-                    _detect_advertise_host(child_env),
-                    port,
-                    health_path,
-                    api_key,
-                ),
-                daemon=True,
-            )
-            reg_thread.start()
-        try:
-            return proc.wait()
-        finally:
-            stop_event.set()
+        with ExitStack() as cleanup:
             if watcher is not None:
-                watcher.stop(timeout_s=3.0)
-            if reg_thread is not None:
-                reg_thread.join(timeout=2.0)
+                watcher.start()
+                cleanup.callback(watcher.stop, timeout_s=3.0)
+            proc = subprocess.Popen([sub(p) for p in raw_command], env=child_env, cwd=child_cwd, start_new_session=True)
+            for sig in (signal.SIGTERM, signal.SIGINT, *((signal.SIGUSR1,) if hasattr(signal, "SIGUSR1") else ())):
+                # Python cannot restore a handler installed by a native caller.
+                if signal.getsignal(sig) is None:
+                    continue
+                previous = signal.signal(sig, _forward_signal)
+                cleanup.callback(signal.signal, sig, previous if previous is not None else signal.SIG_DFL)
+            if rank == 0 and cp_url and workload_id and workload_token:
+                reg_thread = threading.Thread(
+                    target=_wait_and_register_endpoint,
+                    args=(
+                        stop_event,
+                        cp_url,
+                        workload_id,
+                        workload_token,
+                        _detect_advertise_host(child_env),
+                        port,
+                        health_path,
+                        api_key,
+                    ),
+                    daemon=True,
+                )
+                reg_thread.start()
+                cleanup.callback(reg_thread.join, timeout=2.0)
+            cleanup.callback(stop_event.set)
+            return proc.wait()
     finally:
         if config_dir is not None:
             shutil.rmtree(config_dir, ignore_errors=True)

@@ -3,17 +3,21 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Administrative reclaim of a running workload: notice, checkpoint, stop, requeue."""
+"""Administrative reclaim of a running workload: checkpoint, notice, stop, requeue."""
 
 from __future__ import annotations
 
 import typing as tp
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from eyvan import records as rec
+from eyvan.capacity import CapacityStatus
 from eyvan.capacity.drivers.base import ExecutionWorkloadStatus
+from eyvan.domain import ProvisionOutcome
+from eyvan.domain.governance import reclaim_grace
 from eyvan.server.controller import _support as _sup
 from eyvan.server.persistence.base import RepositorySession
+from eyvan.server.service.errors import ConflictError
 from eyvan.server.service.state import ensure_workload_transition
 from eyvan.worker.agent import models as _am
 from eyvan.worker.agent.client import CellAgentStaleMutationError
@@ -22,77 +26,120 @@ _WS = rec.WorkloadState
 _LS = rec.LeaseState
 _PO = _sup._PreemptionVictimOutcome
 _Members = tuple[tuple[rec.LeaseRecord, rec.CellRecord], ...]
+_P = tp.ParamSpec("_P")
+_R = tp.TypeVar("_R")
+# Allow one heartbeat race locally, then yield to the durable outbox backoff.
+_CLAIM_TRIES = 2
 
 
 class _ControllerReclaim:
     """Deliver ``workload.reclaim``: checkpoint, stop, then requeue or stop one workload."""
 
     async def _dispatch_reclaim(self, command: rec.OutboxRecord) -> None:
-        wl, members = await self._load_reclaim_state(command)
+        command, wl, members = await self._load_reclaim_state(command)
         status, message, uri = await self._reclaim_remote_status(wl, members)
         if status in _sup._PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
             await self._settle_reclaim(command, status, message, checkpoint_uri=uri)
             return
 
+        # Status I/O can outlive the claim or even the entire reclaim decision.
+        command, wl, members = await self._load_reclaim_state(command)
+        if wl.state is _WS.CHECKPOINTING:
+            await self._record_reclaim_checkpoint(command, await self._run_reclaim_checkpoint(command, wl, members))
+            command, wl, members = await self._load_reclaim_state(command)
+
+        # Native workers can exit on notice. Never signal them until the required hook has succeeded.
         grace_s = self._reclaim_grace_seconds(command, wl)
         noticed = await self._deliver_reclaim_notice(command, wl, members, grace_s=grace_s) if grace_s > 0 else False
-        if wl.state is _WS.CHECKPOINTING:
-            wl = await self._record_reclaim_checkpoint(command, await self._run_reclaim_checkpoint(command, wl, members))
-
         status, message, uri = await self._reclaim_remote_status(wl, members)
         if status not in _sup._PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
             exited = False
             if noticed and grace_s > 0:
                 status, message, uri, exited = await self._wait_for_graceful_reclaim_exit(wl, members, timeout_s=grace_s)
             if not exited and status not in _sup._PREEMPTION_TERMINAL_WORKLOAD_STATUSES:
+                # Cancellation or claim transfer during the grace wait supersedes this stop.
+                command, wl, members = await self._load_reclaim_state(command)
                 await self._stop_reclaimed_workload(command, wl, members)
                 status, message, uri = await self._wait_for_reclaim_terminal(wl, members)
         await self._settle_reclaim(command, status, message, checkpoint_uri=uri)
 
-    @staticmethod
-    def _reclaim_lease_ids(cmd: rec.OutboxRecord) -> tuple[str, ...]:
-        raw = cmd.payload.get("lease_ids")
-        if not isinstance(raw, list) or not raw or not all(isinstance(i, str) and i for i in raw):
-            raise _sup.StaleOutboxCommand("reclaim command has an invalid lease set")
-        return tuple(str(i) for i in raw)
-
     async def _owned_reclaim_records(
         self, tx: RepositorySession, cmd: rec.OutboxRecord
     ) -> tuple[rec.WorkloadRecord, tuple[rec.LeaseRecord, ...]] | None:
-        lids = self._reclaim_lease_ids(cmd)
         wl = await tx.get_workload(cmd.aggregate_id)
-        leases = [await tx.get_lease(lid) for lid in lids]
-        if wl is None or any(ls is None for ls in leases):
+        if wl is None:
             return None
-        concrete = tuple(ls for ls in leases if ls is not None)
-        if (
-            wl.generation != cmd.generation
-            or wl.state not in _sup._PREEMPT_WL_STATES
-            or wl.preemption_id is not None
-            or self._workload_lease_ids(wl) != lids
-            or any(
-                ls.workload_id != wl.id
-                or ls.generation != cmd.generation
-                or ls.revocation_reason != "preemption"
-                or ls.state not in _sup._PREEMPT_LEASE_STATES
-                for ls in concrete
-            )
-        ):
+        try:
+            leases = await self.service._reclaim_leases(tx, wl, cmd)
+        except ConflictError:
             return None
-        return wl, concrete
+        return wl, leases
 
-    async def _load_reclaim_state(self, cmd: rec.OutboxRecord) -> tuple[rec.WorkloadRecord, _Members]:
-        async with self._read_session() as tx:
-            if (owned := await self._owned_reclaim_records(tx, cmd)) is None:
-                raise _sup.StaleOutboxCommand("reclaim command no longer owns the workload generation and its leases")
-            wl, leases = owned
-            cells = [await tx.get_cell(ls.cell_id) for ls in leases]
+    async def _require_reclaim_claim(
+        self, tx: RepositorySession, cmd: rec.OutboxRecord, *, snapshot_started_at: datetime | None = None
+    ) -> rec.OutboxRecord:
+        current = await self._owned_outbox_command(
+            tx,
+            cmd,
+            topic="workload.reclaim",
+            aggregate_type="workload",
+            check_attempts=True,
+            label="reclaim",
+            snapshot_started_at=snapshot_started_at,
+        )
+        if "aborted_reason" in current.payload:
+            raise _sup.StaleOutboxCommand("reclaim command was aborted")
+        return current
+
+    async def _load_reclaim_state(self, cmd: rec.OutboxRecord) -> tuple[rec.OutboxRecord, rec.WorkloadRecord, _Members]:
+        for _ in range(_CLAIM_TRIES):
+            # The heartbeat may renew while even the first get_outbox is in flight.
+            # A claim expired before this snapshot is stale; one expiring during
+            # it needs a fresh snapshot. Never use the earlier time for a write.
+            started = rec.utcnow()
+            async with self._read_session() as tx:
+                claim = await self._require_reclaim_claim(tx, cmd, snapshot_started_at=started)
+                if not self._owns_live_claim(claim, rec.utcnow()):
+                    continue
+                if (owned := await self._owned_reclaim_records(tx, cmd)) is None:
+                    raise _sup.StaleOutboxCommand("reclaim no longer owns the workload generation and its leases")
+                wl, leases = owned
+                cells = [await tx.get_cell(ls.cell_id) for ls in leases]
+            if self._owns_live_claim(claim, rec.utcnow()):
+                break
+        else:
+            raise _sup.ReclaimClaimTimeout("reclaim claim repeatedly expired during member lookup")
         concrete = tuple(c for c in cells if c is not None)
         if len(concrete) != len(leases):
             raise RuntimeError(f"reclaim of {wl.id!r} references a missing execution cell")
         if wl.remote_id is None:
             raise RuntimeError(f"reclaim of {wl.id!r} has no remote execution to stop")
-        return wl, tuple(zip(leases, concrete, strict=True))
+        return claim, wl, tuple(zip(leases, concrete, strict=True))
+
+    async def _run_reclaim_mutation(
+        self,
+        claim: rec.OutboxRecord,
+        wl: rec.WorkloadRecord,
+        fn: tp.Callable[_P, _R],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> _R:
+        # Waiting for the executor can outlast the claim. Check inside the worker, not just
+        # before enqueueing. Wrap the result because the agent itself may return None.
+        def invoke() -> tuple[_R] | None:
+            if not self._owns_live_claim(claim, rec.utcnow()):
+                return None
+            return (fn(*args, **kwargs),)
+
+        for attempt in range(_CLAIM_TRIES):
+            if attempt:
+                # A heartbeat may have extended the same attempt. Never retry a sent RPC.
+                claim, current, _ = await self._load_reclaim_state(claim)
+                if current.state is not wl.state or current.remote_id != wl.remote_id:
+                    raise _sup.StaleOutboxCommand("reclaim phase changed while waiting for the agent")
+            if (result := await self._run_blocking(invoke)) is not None:
+                return result[0]
+        raise _sup.ReclaimClaimTimeout("reclaim claim repeatedly expired waiting for the agent executor")
 
     def _reclaim_grace_seconds(self, cmd: rec.OutboxRecord, wl: rec.WorkloadRecord) -> int:
         raw = cmd.payload.get("reclaim_grace_seconds")
@@ -101,9 +148,7 @@ class _ControllerReclaim:
         legacy = cmd.payload.get("grace_period_seconds")
         if isinstance(legacy, int) and not isinstance(legacy, bool) and legacy > 0:
             return legacy
-        if wl.spec.checkpoint_grace_seconds > 0:
-            return wl.spec.checkpoint_grace_seconds
-        return self.settings.default_reclaim_grace_s if self.settings.default_reclaim_grace_s >= 0 else 600
+        return reclaim_grace(wl.spec, self.settings.default_reclaim_grace_s)
 
     async def _deliver_reclaim_notice(
         self, cmd: rec.OutboxRecord, wl: rec.WorkloadRecord, members: _Members, *, grace_s: int
@@ -136,7 +181,8 @@ class _ControllerReclaim:
                 ),
                 **common,
             )
-            return (await self._run_blocking(notifier, coord_ls.cell_id, wl.id, remote_id, req)) is not None
+            notice = await self._run_reclaim_mutation(cmd, wl, notifier, coord_ls.cell_id, wl.id, remote_id, req)
+            return notice is not None
         ls, cell = members[0]
         if not callable(notifier := getattr(self._agent_factory(cell), "reclaim_notice", None)):
             return False
@@ -146,7 +192,7 @@ class _ControllerReclaim:
             ),
             **common,
         )
-        return (await self._run_blocking(notifier, cell.id, remote_id, sreq)) is not None
+        return (await self._run_reclaim_mutation(cmd, wl, notifier, cell.id, remote_id, sreq)) is not None
 
     async def _reclaim_remote_status(
         self, wl: rec.WorkloadRecord, members: _Members
@@ -214,8 +260,8 @@ class _ControllerReclaim:
                 gm = self._gang_members(
                     ordered, idempotency_prefix=f"{cmd.idempotency_key}:checkpoint", correlation_id=cmd.correlation_id
                 )
-                obs = await self._run_blocking(
-                    ckpt_gang, coord_ls.cell_id, wl.id, remote_id, gm, hook=hook, output_uri=output_uri
+                obs = await self._run_reclaim_mutation(
+                    cmd, wl, ckpt_gang, coord_ls.cell_id, wl.id, remote_id, gm, hook=hook, output_uri=output_uri
                 )
                 await self._wait_for_checkpoint(agent, coord_ls.cell_id, obs.remote_id, timeout_s=timeout_s)
             else:
@@ -230,23 +276,25 @@ class _ControllerReclaim:
                     hook=hook,
                     output_uri=output_uri,
                 )
-                obs = await self._run_blocking(agent.checkpoint, s_cell.id, remote_id, req)
+                obs = await self._run_reclaim_mutation(cmd, wl, agent.checkpoint, s_cell.id, remote_id, req)
                 hook_id = obs.remote_id
                 await self._wait_for_checkpoint(agent, s_cell.id, obs.remote_id, timeout_s=timeout_s)
-        except (_sup.StaleOutboxCommand, CellAgentStaleMutationError):
+        except (_sup.StaleOutboxCommand, _sup.ReclaimClaimTimeout, CellAgentStaleMutationError):
             raise
         except Exception as exc:
-            errs = (
-                await self._retire_checkpoint_hooks(
-                    cmd, [_sup._LaunchedCheckpointHook(s_cell, hook_id, s_ls.id, s_ls.generation, s_ls.fencing_token)]
-                )
-                if not is_gang and hook_id is not None
-                else []
-            )
+            errs = []
+            if not is_gang and hook_id is not None:
+                # Polling can outlast the attempt. A successor may still need this hook.
+                cmd, current, _ = await self._load_reclaim_state(cmd)
+                if current.state is not _WS.CHECKPOINTING or current.remote_id != wl.remote_id:
+                    raise _sup.StaleOutboxCommand("reclaim no longer owns its checkpoint hook") from None
+                launched = _sup._LaunchedCheckpointHook(s_cell, hook_id, s_ls.id, s_ls.generation, s_ls.fencing_token)
+                errs = await self._retire_checkpoint_hooks(cmd, [launched], reclaim=current)
             reason = "; ".join([f"checkpoint failed: {exc}", *errs])
             if await self._abort_reclaim(cmd, reason):
-                raise _sup.StaleOutboxCommand(f"reclaim aborted: {reason}") from exc
-            raise _sup.StaleOutboxCommand("reclaim lost ownership during its checkpoint phase") from exc
+                # The outbox logs stale commands at INFO. Keep agent output in the redacted abort record only.
+                raise _sup.StaleOutboxCommand("reclaim aborted: checkpoint failed") from None
+            raise _sup.StaleOutboxCommand("reclaim lost ownership during its checkpoint phase") from None
         return obs.checkpoint_uri or output_uri or ""
 
     async def _stop_reclaimed_workload(self, cmd: rec.OutboxRecord, wl: rec.WorkloadRecord, members: _Members) -> None:
@@ -259,17 +307,19 @@ class _ControllerReclaim:
                 )
             )
             coord_ls, coord_cell = ordered[0]
-            await self._run_blocking(self._agent_factory(coord_cell).stop_gang, coord_ls.cell_id, wl.id, rid, greq)
+            await self._run_reclaim_mutation(
+                cmd, wl, self._agent_factory(coord_cell).stop_gang, coord_ls.cell_id, wl.id, rid, greq
+            )
             return
         ls, cell = members[0]
         req = self._lease_mutation_req(
             cmd, lease_id=ls.id, generation=ls.generation, fencing_token=ls.fencing_token, suffix="stop"
         )
-        await self._run_blocking(self._agent_factory(cell).stop, cell.id, rid, req)
+        await self._run_reclaim_mutation(cmd, wl, self._agent_factory(cell).stop, cell.id, rid, req)
 
     async def _record_reclaim_checkpoint(self, cmd: rec.OutboxRecord, ckpt_uri: str) -> rec.WorkloadRecord:
         async with self.repository.transaction() as tx:
-            await self._require_live_outbox(tx, cmd.id, "reclaim")
+            await self._require_reclaim_claim(tx, cmd)
             await self.service._lock_settlement(tx, cmd.aggregate_id)
             owned = await self._owned_reclaim_records(tx, cmd)
             if owned is None or owned[0].state is not _WS.CHECKPOINTING:
@@ -293,18 +343,19 @@ class _ControllerReclaim:
                 "workload.reclaim_checkpointed",
                 previous_state=wl.state.value,
                 new_state=updated.state.value,
-                payload={"checkpoint_uri": recorded, "command_id": cmd.id},
+                payload={"checkpoint_recorded": bool(recorded), "command_id": cmd.id},
             )
             return updated
 
     async def _abort_reclaim(self, cmd: rec.OutboxRecord, reason: str) -> bool:
         async with self.repository.transaction() as tx:
-            cur = await self._require_live_outbox(tx, cmd.id, "reclaim")
+            cur = await self._require_reclaim_claim(tx, cmd)
             await self.service._lock_settlement(tx, cmd.aggregate_id)
             owned = await self._owned_reclaim_records(tx, cmd)
             if owned is None or owned[0].state is not _WS.CHECKPOINTING:
                 return False
             wl, leases = owned
+            reason = _sup.redact_for_workload(wl, reason)
             await self.service._lock_admission_scope(tx, wl.org_id, wl.project_id)
             ensure_workload_transition(wl.state, _WS.RUNNING)
             now = rec.utcnow()
@@ -336,26 +387,22 @@ class _ControllerReclaim:
                 new_state=restored.state.value,
                 payload={"reason": reason[:1000], "command_id": cmd.id},
             )
+            # A subsequent reclaim can reuse this generation and lease set. Retire this command in
+            # the same commit that restores them, even if the controller dies before _finish_outbox.
             await tx.put_outbox(
-                cur.model_copy(update={"payload": {**cur.payload, "aborted_reason": reason[:1000]}, "updated_at": now})
+                cur.model_copy(
+                    update={
+                        "state": rec.OutboxState.SUCCEEDED,
+                        "claimed_by": None,
+                        "claimed_until": None,
+                        "last_error": None,
+                        "failure_code": None,
+                        "payload": {**cur.payload, "aborted_reason": reason[:1000]},
+                        "updated_at": now,
+                    }
+                )
             )
             return True
-
-    async def _clear_reclaim_markers(
-        self, workload_id: str, *, expected_generation: int | None = None, scheduling_reason: str | None = None
-    ) -> None:
-        async with self.repository.transaction() as tx:
-            cur = await tx.get_workload(workload_id)
-            if cur is None or (expected_generation is not None and cur.generation != expected_generation):
-                return
-            upd: dict[str, tp.Any] = {
-                "reclaim_deadline_at": None,
-                "reclaim_requested_by": None,
-                "updated_at": rec.utcnow(),
-            }
-            if scheduling_reason is not None:
-                upd["scheduling_reason"] = scheduling_reason
-            await tx.put_workload(cur.model_copy(update=upd))
 
     async def _settle_reclaim(
         self,
@@ -365,12 +412,26 @@ class _ControllerReclaim:
         *,
         checkpoint_uri: str | None = None,
     ) -> None:
-        outcome = self._preemption_outcome(status)
-        wl, members = await self._load_reclaim_state(cmd)
-        ls = members[0][0]
-        uri = checkpoint_uri or wl.checkpoint_uri
+        cmd, wl, members = await self._load_reclaim_state(cmd)
+        try:
+            await self._apply_reclaim_outcome(
+                cmd, wl, members[0][0], self._preemption_outcome(status), message, checkpoint_uri or wl.checkpoint_uri
+            )
+        except ConflictError:
+            # Report a superseded command as stale, but don't swallow unrelated settlement failures.
+            await self._load_reclaim_state(cmd)
+            raise
+
+    async def _apply_reclaim_outcome(
+        self,
+        cmd: rec.OutboxRecord,
+        wl: rec.WorkloadRecord,
+        ls: rec.LeaseRecord,
+        outcome: _PO,
+        message: str | None,
+        uri: str | None,
+    ) -> None:
         if outcome in {_PO.SUCCEEDED, _PO.FAILED}:
-            await self._clear_reclaim_markers(wl.id, expected_generation=wl.generation)
             ok = outcome is _PO.SUCCEEDED
             await self._release_terminal(
                 wl,
@@ -378,49 +439,119 @@ class _ControllerReclaim:
                 _WS.SUCCEEDED if ok else _WS.FAILED,
                 "workload.succeeded_during_reclaim" if ok else "workload.failed_during_reclaim",
                 failure_reason=None if ok else (message or "execution backend reported failure during reclaim"),
+                expected_reclaim_command=cmd,
             )
             return
         actor = str(cmd.payload.get("actor") or "an administrator")
         reason = str(cmd.payload.get("reason") or "no reason given")
         policy = str(cmd.payload.get("reclaim_policy") or wl.spec.reclaim_policy or "requeue")
         if policy == "stop":
-            await self._clear_reclaim_markers(
-                wl.id,
-                expected_generation=cmd.generation,
-                scheduling_reason=f"reclaimed by {actor}: {reason}; stopped with checkpoint preserved",
-            )
             await self.service.settle_terminal_workload(
                 self._principal,
                 wl.id,
                 _WS.CANCELLED,
                 action="workload.reclaimed_stopped",
                 checkpoint_uri=uri,
+                reclaim_stop_reason=f"reclaimed by {actor}: {reason}; stopped with checkpoint preserved",
+                expected_reclaim_command=cmd,
                 expected_generation=cmd.generation,
                 expected_lease_id=ls.id,
                 expected_state=wl.state,
             )
             return
         is_gov = bool(cmd.payload.get("governance_reclaim")) or actor.startswith("reclaim:")
-        await self._clear_reclaim_markers(wl.id, expected_generation=cmd.generation)
-        resumed, _, _ = await self.service.settle_preempted_workload(
+        await self.service.settle_preempted_workload(
             self._principal,
             wl.id,
             checkpoint_uri=uri,
             scheduling_reason=f"reclaimed by {actor}: {reason}; waiting to resume",
             action="workload.reclaimed",
+            expected_reclaim_command=cmd,
             expected_generation=cmd.generation,
             expected_lease_id=ls.id,
             expected_state=wl.state,
             require_preemption_owner=True,
             provider_preempted=not is_gov,
         )
-        if resumed.reclaim_deadline_at is not None or resumed.reclaim_requested_by is not None:
-            await self._clear_reclaim_markers(resumed.id, expected_generation=resumed.generation)
+
+    async def _reclaim_fence_changes(
+        self, tx: RepositorySession, leases: tuple[rec.LeaseRecord, ...], detail: str
+    ) -> list[tuple[rec.CellRecord, rec.CellRecord]] | None:
+        changes = []
+        for ls in leases:
+            cell = await tx.get_cell(ls.cell_id)
+            if cell is None:
+                return None
+            if cell.generation != ls.cell_generation or cell.state not in {
+                rec.CellState.REGISTERING,
+                rec.CellState.READY,
+                rec.CellState.UNAVAILABLE,
+            }:
+                continue
+            updated = self._unavailable_cell_copy(
+                cell,
+                phase=CapacityStatus.NEEDS_RECREATE,
+                reason="agent_fence_conflict",
+                detail=detail[:2048],
+                outcome=ProvisionOutcome.INTERRUPTED,
+                now=rec.utcnow(),
+            )
+            changes.append((cell, updated))
+        return changes
 
     async def _recover_stale_reclaim_command(self, cmd: rec.OutboxRecord, *, diagnostic: str) -> None:
-        async with self._read_session() as tx:
-            owned = await self._owned_reclaim_records(tx, cmd)
-        if owned is None:
-            await self._discard_outbox(cmd, provider_diagnostic=diagnostic)
-        else:
-            await self._recover_stale_workload_command(cmd, expected_state=owned[0].state, diagnostic=diagnostic)
+        try:
+            async with self._read_session() as tx:
+                await self._require_reclaim_claim(tx, cmd)
+                observed = await self._owned_reclaim_records(tx, cmd)
+            if observed is not None:
+                await self._best_effort_archive_logs(observed[0])
+
+            # The workload, leases and even their states can be reused during log I/O. Lock the
+            # original attempt again and commit its discard, cell fences and settlement together.
+            detail = f"workload {cmd.aggregate_id!r} {cmd.topic} fence conflict: {diagnostic}"
+            async with self.repository.transaction() as tx:
+                cur = await self._require_reclaim_claim(tx, cmd)
+                await self.service._lock_settlement(tx, cmd.aggregate_id)
+                owned = await self._owned_reclaim_records(tx, cmd)
+                await tx.put_outbox(
+                    cur.model_copy(
+                        update={
+                            "state": rec.OutboxState.DISCARDED,
+                            "claimed_by": None,
+                            "claimed_until": None,
+                            "last_error": (cur.last_error if cur.last_error is not None else diagnostic)[:2000],
+                            "updated_at": rec.utcnow(),
+                        }
+                    )
+                )
+                if observed is None or owned is None or owned[0].state is not observed[0].state:
+                    return
+                wl, leases = owned
+                await self.service._lock_admission_scope(tx, wl.org_id, wl.project_id)
+                changes = await self._reclaim_fence_changes(tx, leases, detail)
+                if changes is None:
+                    return
+                if not self._owns_live_claim(cur, rec.utcnow()):
+                    raise _sup.StaleOutboxCommand("reclaim claim expired while locking settlement")
+                for _, updated in changes:
+                    await tx.put_cell(updated)
+                failed = await self.service._transition_workload(
+                    tx,
+                    self._principal,
+                    wl,
+                    _WS.FAILED,
+                    "workload.agent_fence_conflict",
+                    updates={
+                        "failure_reason": f"cell-agent reclaim fence conflict: {diagnostic}",
+                        "reclaim_deadline_at": None,
+                        "reclaim_requested_by": None,
+                    },
+                )
+                await self.service._settle_workload_leases(tx, self._principal, failed, leases, _WS.FAILED.value)
+        except _sup.StaleOutboxCommand:
+            # Even discarding by worker ID alone could retire a later attempt on this worker.
+            return
+        for before, after in changes:
+            self._capacity_lifecycle.transition(before, after, reason=detail)
+        await self.reconcile_unmanaged_capacity_recoveries_once()

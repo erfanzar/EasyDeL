@@ -38,6 +38,7 @@ from eyvan.capacity.providers._common import (
     validate_str_list,
     validate_str_map,
     validate_trimmed_str,
+    wait_for_deletion,
 )
 from eyvan.capacity.providers.gcp.native_worker_ingress import NativeWorkerEndpointMode, endpoint_mode_from_metadata
 
@@ -354,13 +355,43 @@ def _runner(args: tp.Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 def _node_specs(raw: JsonObject) -> list[JsonObject]:
     specs = tpu.get("nodeSpec") if is_json_object(tpu := raw.get("tpu")) else None
-    return [s for s in specs if is_json_object(s)] if isinstance(specs, list) else []
+    if specs is None:
+        return []
+    nodes = [s for s in specs if is_json_object(s)] if isinstance(specs, list) else []
+    if not isinstance(specs, list) or len(nodes) != len(specs):
+        raise GcloudError("queued resource returned an invalid TPU nodeSpec")
+    return nodes
 
 
-class GcloudTpuProvider(GcloudProviderBase):
-    """Idempotent TPU queued-resource lifecycle without a Ray dependency."""
+class GcloudCapacityProvider(GcloudProviderBase):
+    """Capacity deletes distinguish acknowledged removal from idempotent absence."""
 
     _error_cls = GcloudError
+
+    def _delete_owned(self, args: tp.Sequence[str], exists: tp.Callable[[], bool], label: str, fallback: str) -> bool:
+        try:
+            result = self._run(args)
+        except GcloudError:
+            if self._recover_on_error and not exists():
+                return False
+            raise
+        if result.returncode != 0:
+            if exists():
+                raise GcloudError(gcloud_failed_detail(result, fallback))
+            return False
+        wait_for_deletion(
+            exists,
+            timeout_s=self.delete_wait_timeout_s,
+            label=label,
+            error_cls=GcloudError,
+            transient_errors=self._transient_delete_errors,
+        )
+        return True
+
+
+class GcloudTpuProvider(GcloudCapacityProvider):
+    """Idempotent TPU queued-resource lifecycle without a Ray dependency."""
+
     _default_runner = staticmethod(_runner)
     _transient_delete_errors = (GcloudError,)
     _recover_on_error = True
@@ -444,9 +475,12 @@ class GcloudTpuProvider(GcloudProviderBase):
         )
 
     def create(self, spec: QueuedResourceSpec, *, qr_id: str, recorded_qr_id: str | None = None) -> QueuedResource:
+        if recorded_qr_id is not None and recorded_qr_id != qr_id:
+            raise GcloudError(f"queued resource {qr_id!r} does not match the recorded resource")
+
         def describe_validated() -> QueuedResource | None:
             if (found := self.describe_qr(qr_id, project=spec.project, zone=spec.zone)) is not None:
-                self._validate_qr(found, spec, recorded_qr_id=recorded_qr_id)
+                self._validate_qr(found, spec, recorded_qr_id=qr_id)
             return found
 
         def check_queue_denied(diag: str) -> None:
@@ -468,19 +502,12 @@ class GcloudTpuProvider(GcloudProviderBase):
         )
 
     @staticmethod
-    def _exposes_ownership_fields(qr: QueuedResource) -> bool:
-        return is_json_object(qr.raw.get("labels")) or any(
-            is_json_object(s.get("node")) and is_json_object(tp.cast(JsonObject, s["node"]).get("labels"))
-            for s in _node_specs(qr.raw)
-        )
-
-    @staticmethod
     def _validate_qr(qr: QueuedResource, spec: QueuedResourceSpec, *, recorded_qr_id: str | None = None) -> None:
+        # A deterministic ID is persisted before create. It can rule out a
+        # different incarnation, but cannot prove who owns this one.
         uid = spec.labels.get("eyvan-uid")
-        if not uid or (
-            not GcloudTpuProvider._has_ownership_labels(qr, management_uid=uid, cell_id=spec.labels.get("eyvan-cell"))
-            if GcloudTpuProvider._exposes_ownership_fields(qr)
-            else recorded_qr_id != qr.qr_id
+        if (recorded_qr_id is not None and recorded_qr_id != qr.qr_id) or not GcloudTpuProvider._has_ownership_labels(
+            qr, management_uid=uid, cell_id=spec.labels.get("eyvan-cell")
         ):
             raise GcloudError(f"queued resource {qr.qr_id!r} is not owned by this Eyvan cell")
         if qr.accelerator_type is not None and qr.accelerator_type != spec.accelerator_type:
@@ -500,37 +527,49 @@ class GcloudTpuProvider(GcloudProviderBase):
             raise GcloudError(f"queued resource {qr.qr_id!r} does not own the expected TPU node prefix")
 
     @staticmethod
-    def _has_ownership_labels(qr: QueuedResource, *, management_uid: str, cell_id: str | None = None) -> bool:
-        def ok(lbl: JsonValue | None) -> bool:
+    def _has_ownership_labels(qr: QueuedResource, *, management_uid: str | None, cell_id: str | None = None) -> bool:
+        if not isinstance(management_uid, str) or not management_uid.strip():
+            return False
+
+        def matches(resource: JsonObject, *, require_labels: bool) -> bool:
+            metadata = resource.get("metadata")
+            if metadata is not None and (
+                not is_json_object(metadata)
+                or metadata.get("eyvan-uid", management_uid) != management_uid
+                or (cell_id is not None and metadata.get("eyvan-cell", cell_id) != cell_id)
+            ):
+                return False
+            labels = resource.get("labels")
+            if labels is None:
+                return not require_labels
             return (
-                is_json_object(lbl)
-                and lbl.get("eyvan-uid") == management_uid
-                and (cell_id is None or lbl.get("eyvan-cell") == cell_id)
+                is_json_object(labels)
+                and labels.get("eyvan-uid") == management_uid
+                and (cell_id is None or labels.get("eyvan-cell") == cell_id)
             )
 
-        top = qr.raw.get("labels")
-        node_lbls = [
-            tp.cast(JsonObject, s["node"]).get("labels") for s in _node_specs(qr.raw) if is_json_object(s.get("node"))
-        ]
-        if is_json_object(top):
-            return ok(top) and all(not is_json_object(lbl) or ok(lbl) for lbl in node_lbls)
-        return bool(node_lbls) and all(ok(lbl) for lbl in node_lbls)
+        # gcloud may expose --labels on the QR or on each requested node.
+        # Never discard an unmarked slice when checking the latter form.
+        specs = _node_specs(qr.raw)
+        if not matches(qr.raw, require_labels=not specs):
+            return False
+        require_node_labels = qr.raw.get("labels") is None
+        for spec in specs:
+            node = spec.get("node")
+            if node is None and not require_node_labels:
+                continue
+            if not is_json_object(node) or not matches(node, require_labels=require_node_labels):
+                return False
+        return True
 
-    def delete(self, qr_id: str, *, project: str, zone: str, management_uid: str | None = None) -> None:
-        def verify_owner(existing: QueuedResource) -> None:
-            if (
-                not isinstance(management_uid, str)
-                or not management_uid
-                or (
-                    self._exposes_ownership_fields(existing)
-                    and not self._has_ownership_labels(existing, management_uid=management_uid)
-                )
-            ):
-                raise GcloudError(f"refusing to delete queued resource {qr_id!r} without its Eyvan ownership UID")
+    def delete(self, qr_id: str, *, project: str, zone: str, management_uid: str | None = None) -> bool:
+        existing = self.describe_qr(qr_id, project=project, zone=zone)
+        if existing is None:
+            return False
+        if existing.qr_id != qr_id or not self._has_ownership_labels(existing, management_uid=management_uid):
+            raise GcloudError(f"refusing to delete queued resource {qr_id!r} without its Eyvan ownership UID")
 
-        self._idempotent_delete(
-            lambda: self.describe_qr(qr_id, project=project, zone=zone),
-            verify_owner,
+        return self._delete_owned(
             (
                 "compute",
                 "tpus",
@@ -544,6 +583,7 @@ class GcloudTpuProvider(GcloudProviderBase):
                 "--quiet",
                 "--force",
             ),
+            lambda: self.describe_qr(qr_id, project=project, zone=zone) is not None,
             f"queued resource {qr_id!r}",
             f"could not delete {qr_id}",
         )
@@ -693,7 +733,7 @@ class GcloudTpuProvider(GcloudProviderBase):
         uid = spec.labels["eyvan-uid"]
         qr_id = record.qr_id or record.next_qr_id()
         if (qr := self.describe_qr(qr_id, project=spec.project, zone=spec.zone)) is not None:
-            self._validate_qr(qr, spec, recorded_qr_id=record.qr_id)
+            self._validate_qr(qr, spec, recorded_qr_id=qr_id)
         else:
             if record.state not in {CapacityStatus.UNOBSERVED, CapacityStatus.RECREATING}:
                 return ProviderObservation(CapacityStatus.NEEDS_RECREATE, "queued resource is absent")
@@ -711,7 +751,7 @@ class GcloudTpuProvider(GcloudProviderBase):
         nodes: list[TpuNodeObservation] = []
         for nid in node_ids:
             if (node := self.describe_node(nid, project=spec.project, zone=spec.zone)) is not None:
-                self._validate_node(node, record, uid, owned_qr_node=nid in qr.node_ids)
+                self._validate_node(node, record, uid)
                 nodes.append(self._observe_node(nid, node, record, endpoint_mode=endpoint_mode))
         if qr.state is GcpQueuedResourceState.ACTIVE and len(nodes) < spec.node_count:
             return ProviderObservation(
@@ -793,9 +833,10 @@ class GcloudTpuProvider(GcloudProviderBase):
         return ProviderObservation(CapacityStatus.UNAVAILABLE, f"{prefix}GCP reports queued resource {qr.state}")
 
     @staticmethod
-    def _validate_node(
-        node: JsonObject, record: FleetCellRecord, management_uid: str, *, owned_qr_node: bool = False
-    ) -> None:
+    def _validate_node(node: JsonObject, record: FleetCellRecord, management_uid: str) -> None:
+        # A QR names the requested node, not necessarily the live VM now using
+        # that name. _spec sends our UID in both labels and metadata; the VM
+        # must expose at least one of those marks and no conflicting marks.
         owned = False
         expected_cell = record.name.replace("_", "-").lower()
         for marks in (node.get("labels"), node.get("metadata")):
@@ -808,7 +849,7 @@ class GcloudTpuProvider(GcloudProviderBase):
                     raise GcloudError(f"TPU node {record.name!r} is not owned by this Eyvan cell")
                 owned = True
         accel = node.get("acceleratorType")
-        if not owned and not (owned_qr_node and accel == record.accelerator_type):
+        if not owned:
             raise GcloudError(f"TPU node {record.name!r} is not owned by this Eyvan cell")
         if accel is not None and not isinstance(accel, str):
             raise GcloudError(f"TPU node {record.name!r} returned an invalid accelerator type")

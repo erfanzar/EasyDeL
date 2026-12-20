@@ -20,6 +20,7 @@ from pydantic import ConfigDict, Field, model_serializer, model_validator
 
 from eyvan import records as _rec
 from eyvan._internal.compat import StrEnum
+from eyvan.capacity.intent import CapacityIntent
 from eyvan.server.api._http import ApiModel, ScopedApiModel
 from eyvan.server.api.server_startup import ServerControllerMode
 from eyvan.server.service.batch import DEFAULT_MAX_FAN_OUT
@@ -41,7 +42,31 @@ class PlatformAgentNotConfiguredError(ValueError):
     """Raised when a pool omits routing and the platform has no default agent."""
 
 
-class WorkloadSubmitRequest(ScopedApiModel):
+class CapacityResolveRequest(ScopedApiModel):
+    capacity: CapacityIntent
+
+
+class _CapacitySubmission(ScopedApiModel):
+    capacity: CapacityIntent | None = None
+    capacity_fingerprint: _OptId128 = None
+
+    @model_validator(mode="after")
+    def require_capacity_intent(self) -> tp.Self:
+        if self.capacity_fingerprint is not None and self.capacity is None:
+            raise ValueError("capacity_fingerprint requires a capacity intent")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _wire_document(self, handler: tp.Any) -> dict[str, tp.Any]:
+        doc: dict[str, tp.Any] = handler(self)
+        if self.capacity is None:
+            doc.pop("capacity", None)
+        if self.capacity_fingerprint is None:
+            doc.pop("capacity_fingerprint", None)
+        return doc
+
+
+class WorkloadSubmitRequest(_CapacitySubmission):
     spec: _rec.WorkloadDefinition
     parent_workload_id: str | None = Field(default=None, max_length=96)
 
@@ -68,6 +93,12 @@ class GroupSubmitRequest(ScopedApiModel):
 class GroupSubmitResponse(ApiModel):
     parent: _rec.WorkloadRecord
     members: list[_rec.WorkloadRecord]
+
+
+class RestoreReportRequest(ApiModel):
+    rank: int = Field(strict=True, ge=0)
+    attempt: int = Field(strict=True, ge=1)
+    restore: _rec.ApplicationRestoreReport
 
 
 class ProgressReportRequest(ApiModel):
@@ -117,7 +148,7 @@ class DagSubmitResponse(ApiModel):
     nodes: list[_rec.WorkloadRecord]
 
 
-class _PoolSubmitBase(ScopedApiModel):
+class _PoolSubmitBase(_CapacitySubmission):
     pods: int = Field(default=1, ge=1)
     name: str | None = Field(default=None, min_length=1, max_length=200)
     environment: dict[str, str] = Field(default_factory=dict)
@@ -154,7 +185,7 @@ class PoolWorkloadSubmitRequest(_PoolSubmitBase):
 
     @model_serializer(mode="wrap")
     def _wire_document(self, handler: tp.Any) -> dict[str, tp.Any]:
-        doc: dict[str, tp.Any] = handler(self)
+        doc = super()._wire_document(handler)
         if self.reclaim_policy == "requeue":
             doc.pop("reclaim_policy", None)
         for key in ("tpu_chips", "setup", "cross_region_transfer_policy"):
@@ -171,7 +202,7 @@ class PoolCallableSubmitRequest(_PoolSubmitBase):
 
     @model_serializer(mode="wrap")
     def _wire_document(self, handler: tp.Any) -> dict[str, tp.Any]:
-        doc: dict[str, tp.Any] = handler(self)
+        doc = super()._wire_document(handler)
         if self.cross_region_transfer_policy is None:
             doc.pop("cross_region_transfer_policy", None)
         return doc
@@ -270,6 +301,7 @@ class CapacityPoolUpsertRequest(_CapacityBase):
 class WebhookCreateRequest(ScopedApiModel):
     url: str = Field(min_length=1, max_length=2048)
     secret: str = Field(min_length=16, max_length=256)
+    watch_subject: str | None = Field(default=None, pattern=_rec.TEAM_SUBJECT_PATTERN)
     entity_types: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
 

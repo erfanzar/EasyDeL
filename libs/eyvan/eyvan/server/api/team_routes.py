@@ -8,20 +8,41 @@
 from __future__ import annotations
 
 import typing as tp
+from datetime import datetime, timedelta
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from pydantic import Field
+from fastapi.encoders import jsonable_encoder
+from pydantic import Field, field_validator
 
 from eyvan.config import EyvanSettings
 from eyvan.identity.team_secrets import TEAM_SESSION_COOKIE, SignInThrottle
-from eyvan.records import ApiTokenRecord, InviteRecord, Permission, Principal, Role, RoleGrant, TeamTier, UserRecord
-from eyvan.server.api._http import IdempotencyHeader, StrictModel, iso_or_none
-from eyvan.server.api.auth import authenticated_principal, require_dashboard_origin, team_session_cookie_name
+from eyvan.records import (
+    TEAM_SUBJECT_PATTERN,
+    ApiTokenRecord,
+    InviteRecord,
+    LocalGrantRecord,
+    Permission,
+    Principal,
+    Role,
+    RoleGrant,
+    TeamTier,
+    UserRecord,
+)
+from eyvan.server.api._http import IdempotencyHeader, SafePathId, ScopeQuery, StrictModel, iso_or_none
+from eyvan.server.api.auth import (
+    authenticated_principal,
+    interactive_principal,
+    require_dashboard_origin,
+    team_session_cookie_name,
+)
+from eyvan.server.service._control_plane.local_grants import LocalGrantSpec
+from eyvan.server.service.errors import InputError, NotFoundError
 
 if tp.TYPE_CHECKING:
     from eyvan.server.service import ControlPlaneService
 
 _Principal = tp.Annotated[Principal, Depends(authenticated_principal)]
+_Interactive = tp.Annotated[Principal, Depends(interactive_principal)]
 
 
 def require_team_mode(request: Request) -> None:
@@ -31,6 +52,68 @@ def require_team_mode(request: Request) -> None:
 
 
 _On = tp.Annotated[None, Depends(require_team_mode)]
+
+
+async def capacity_snapshot(service: ControlPlaneService, principal: Principal) -> dict[str, object]:
+    result = await service.team_tpu_cap(principal, include_share=True)
+    if result is None:
+        raise NotFoundError("Team capacity is not configured for this account")
+    return result
+
+
+def _validate_reclaim_target(compatible_pool_ids: list[str] | None, required_accelerator_type: str | None) -> None:
+    if compatible_pool_ids is not None:
+        if (
+            not isinstance(compatible_pool_ids, list)
+            or not 1 <= len(compatible_pool_ids) <= 64
+            or any(not isinstance(pool, str) or not pool.strip() or len(pool) > 192 for pool in compatible_pool_ids)
+        ):
+            raise InputError("Pass 1 to 64 non-empty pool IDs")
+        if required_accelerator_type is not None:
+            raise InputError("Choose a list of compatible pools or an accelerator type, not both")
+    if required_accelerator_type is not None and not required_accelerator_type.strip():
+        raise InputError("Pass a non-empty accelerator type")
+
+
+async def reclaim_preview(
+    service: ControlPlaneService,
+    principal: Principal,
+    tpu_units: int,
+    *,
+    compatible_pool_ids: list[str] | None = None,
+    required_accelerator_type: str | None = None,
+) -> dict[str, object]:
+    """The same visibility boundary for REST and MCP; no cross-user detail for members."""
+    _validate_reclaim_target(compatible_pool_ids, required_accelerator_type)
+    plan = await service.plan_reclaim_for(
+        principal,
+        tpu_units=tpu_units,
+        compatible_pool_ids=compatible_pool_ids,
+        required_accelerator_type=required_accelerator_type,
+    )
+    doc: dict[str, object] = {
+        "allowed": plan.allowed,
+        "reason": plan.reason,
+        "freed_tpu_units": plan.freed_tpu_units,
+        "requester_usage": plan.requester_usage,
+        "requester_guarantee": plan.requester_guarantee,
+        "remaining_guarantee_tpu_units": max(0, (plan.requester_guarantee or 0) - plan.requester_usage),
+        "default_grace_seconds": service.default_reclaim_grace_s,
+        "preview_id": plan.preview_id,
+        "checkpoint_ready": plan.checkpoint_ready,
+        "can_requeue": plan.can_requeue,
+        "grace_seconds_min": min(plan.grace_seconds, default=None),
+        "grace_seconds_max": max(plan.grace_seconds, default=None),
+        "deadline_at": None,
+        "issued": False,
+        "choices": ["wait", "request_reclaim"]
+        if plan.allowed and plan.checkpoint_ready and plan.can_requeue
+        else ["wait"],
+        "note": "Deadline starts on issuance. A checkpoint hook does not guarantee a save, restore or placement.",
+    }
+    if service.authorizer.allows(principal, Permission.MANAGE_FLEET):
+        doc.update(victims=list(plan.victims), borrowed_by=dict(plan.borrowed_by or {}))
+    return doc
 
 
 class LoginBody(StrictModel):
@@ -81,9 +164,132 @@ class RulesBody(StrictModel):
     can_borrow: bool | None = Field(default=None, strict=True)
 
 
+CALENDAR_MAX_OFFSET = 1_000_000
+CALENDAR_MAX_LIMIT = 100
+_ScopeId = tp.Annotated[str, Field(pattern=r"\S", max_length=128)]
+_CellId = tp.Annotated[str, Field(pattern=r"\S", max_length=96)]
+
+
+class ReservationSpec(StrictModel):
+    """Reservation inputs shared with MCP, without caller-controlled scope."""
+
+    workload_id: _CellId
+    expected_generation: int = Field(strict=True, ge=1)
+    pool_id: str = Field(pattern=r"\S", max_length=192)
+    cell_ids: tuple[_CellId, ...] = Field(min_length=1)
+    starts_at: datetime
+    ends_at: datetime
+    deadline: datetime
+    grace_seconds: int = Field(strict=True, ge=1)
+    cold_start_seconds: int = Field(default=0, strict=True, ge=0)
+    best_effort: bool = Field(default=False, strict=True)
+    reason: str = Field(pattern=r"\S", max_length=512)
+
+    @field_validator("starts_at", "ends_at", "deadline", mode="before")
+    @classmethod
+    def _utc_timestamp(cls, value: object) -> datetime:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime) or value.utcoffset() != timedelta(0):
+            raise ValueError("An ISO 8601 UTC timestamp is required")
+        return value
+
+    @field_validator("cell_ids")
+    @classmethod
+    def _distinct_cells(cls, cells: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(cells)) != len(cells):
+            raise ValueError("cell_ids must be distinct")
+        return cells
+
+
+class ReservationPreviewBody(ReservationSpec):
+    org_id: _ScopeId
+    project_id: _ScopeId
+
+
+class ReservationReview(StrictModel):
+    expected_subject: str = Field(pattern=r"\S", max_length=256)
+    confirm: tp.Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def _explicit_confirmation(cls, value: object) -> tp.Literal[True]:
+        if value is not True:
+            raise ValueError("Set confirm to true after review")
+        return True
+
+
+class CreateReservationBody(ReservationPreviewBody, ReservationReview):
+    expected_template_fingerprint: _ScopeId
+
+
+class CancelReservationBody(ReservationReview):
+    org_id: _ScopeId
+    project_id: _ScopeId
+    expected_revision: int = Field(strict=True, ge=1)
+
+
+def public_reservation(result: tp.Mapping[str, object]) -> dict[str, object]:
+    """Private justifications must not appear even in nested receipts or calendar entries."""
+
+    def redact(value: object) -> None:
+        if isinstance(value, dict):
+            value.pop("reason", None)
+            value.pop("private_reason", None)
+            for item in value.values():
+                redact(item)
+        elif isinstance(value, list):
+            for item in value:
+                redact(item)
+
+    document = jsonable_encoder(result)
+    redact(document)
+    return document
+
+
+class IssueLocalGrantBody(StrictModel):
+    spec: LocalGrantSpec
+    expected_subject: str = Field(min_length=1, max_length=256)
+
+
+class RevokeLocalGrantBody(StrictModel):
+    expected_revision: int = Field(strict=True, ge=1)
+    expected_subject: str = Field(min_length=1, max_length=256)
+
+
+class LocalGrantReceipt(StrictModel):
+    grant: LocalGrantRecord
+    replayed: bool
+
+
 class ReclaimBody(StrictModel):
-    tpu_units: int = Field(ge=1, le=1_000_000)
+    tpu_units: int = Field(strict=True, ge=1, le=1_000_000)
     reason: str = Field(default="", max_length=400)
+    compatible_pool_ids: list[str] | None = Field(default=None, min_length=1, max_length=64)
+    required_accelerator_type: str | None = Field(default=None, min_length=1, max_length=128)
+    preview_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+async def issue_team_reclaim(
+    service: ControlPlaneService, principal: Principal, body: ReclaimBody, idempotency_key: str
+) -> dict[str, object]:
+    _validate_reclaim_target(body.compatible_pool_ids, body.required_accelerator_type)
+    plan, issued = await service.reclaim_borrowed(principal, idempotency_key=idempotency_key, **body.model_dump())
+    doc: dict[str, object] = {
+        "allowed": plan.allowed,
+        "freed_tpu_units": plan.freed_tpu_units,
+        "reclaimed": len(issued),
+        "issued": True,
+        "receipt_id": plan.receipt_id,
+        "preview_id": plan.preview_id,
+        "deadline_at": plan.deadline_at,
+        "idempotency_key": idempotency_key,
+        "replayed": plan.replayed,
+        "note": "Checkpoint and requeue requested, not proof of release. Deadline is the latest requested deadline.",
+    }
+    if service.authorizer.allows(principal, Permission.MANAGE_FLEET):
+        doc["victims"] = issued
+    return doc
 
 
 class WorkloadReclaimBody(StrictModel):
@@ -220,6 +426,123 @@ def register_team_routes(app: FastAPI, *, settings: EyvanSettings, service: Cont
             "fleet_admin": fleet_admin,
         }
 
+    @app.get("/api/v1/team/me/capacity", tags=["team"])
+    async def team_capacity(principal: _Principal, _on: _On) -> dict[str, object]:
+        """Account totals only, never other users' jobs or private resource names."""
+        return await capacity_snapshot(service, principal)
+
+    @app.get("/api/v1/team/reservations", tags=["team"])
+    async def queue_calendar(
+        principal: _Principal,
+        _on: _On,
+        org_id: ScopeQuery,
+        project_id: ScopeQuery,
+        offset: tp.Annotated[int, Query(ge=0, le=CALENDAR_MAX_OFFSET)] = 0,
+        limit: tp.Annotated[int, Query(ge=1, le=CALENDAR_MAX_LIMIT)] = 25,
+    ) -> dict[str, object]:
+        return public_reservation(
+            await service.queue_calendar(principal, org_id=org_id, project_id=project_id, offset=offset, limit=limit)
+        )
+
+    @app.post("/api/v1/team/reservations/preview", tags=["team"])
+    async def preview_reservation(body: ReservationPreviewBody, principal: _Principal, _on: _On) -> dict[str, object]:
+        return public_reservation(await service.preview_reservation(principal, **body.model_dump()))
+
+    def require_reservation_review(principal: Principal, body: ReservationReview, key: str) -> None:
+        service.authorizer.require(principal, Permission.MANAGE_FLEET)
+        if body.expected_subject != principal.subject:
+            raise HTTPException(status_code=403, detail="Authenticated subject does not match expected_subject")
+        if not key.strip():
+            raise InputError("Pass a non-empty Idempotency-Key")
+
+    @app.post("/api/v1/team/reservations", tags=["team"])
+    async def create_reservation(
+        body: CreateReservationBody,
+        request: Request,
+        _on: _On,
+        principal: _Interactive,
+        idempotency_key: IdempotencyHeader,
+    ) -> dict[str, object]:
+        require_reservation_review(principal, body, idempotency_key)
+        return public_reservation(
+            await service.create_reservation(
+                principal,
+                **body.model_dump(exclude={"confirm"}),
+                credential_grants=request.state.credential_grants,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @app.post("/api/v1/team/reservations/{reservation_id}/cancel", tags=["team"])
+    async def cancel_reservation(
+        reservation_id: SafePathId,
+        body: CancelReservationBody,
+        request: Request,
+        _on: _On,
+        principal: _Interactive,
+        idempotency_key: IdempotencyHeader,
+    ) -> dict[str, object]:
+        require_reservation_review(principal, body, idempotency_key)
+        return public_reservation(
+            await service.cancel_reservation(
+                principal,
+                reservation_id=reservation_id,
+                **body.model_dump(exclude={"confirm"}),
+                credential_grants=request.state.credential_grants,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    @app.get("/api/v1/team/local-grants", tags=["team"])
+    async def list_local_grants(
+        principal: _Principal,
+        _on: _On,
+        subject: tp.Annotated[str | None, Query(pattern=TEAM_SUBJECT_PATTERN)] = None,
+    ) -> dict[str, list[LocalGrantRecord]]:
+        """List your own grants, or a specific team member's grants as a fleet admin."""
+        return {"grants": await service.list_local_grants(principal, subject=subject or principal.subject)}
+
+    @app.post("/api/v1/team/local-grants/preview", tags=["team"])
+    async def preview_local_grant(body: LocalGrantSpec, principal: _Principal, _on: _On) -> dict[str, object]:
+        """Show the temporary change to admission limits without issuing a grant."""
+        return await service.preview_local_grant(principal, body)
+
+    @app.post("/api/v1/team/local-grants", tags=["team"])
+    async def issue_local_grant(
+        body: IssueLocalGrantBody,
+        request: Request,
+        _on: _On,
+        principal: _Interactive,
+        idempotency_key: IdempotencyHeader,
+    ) -> LocalGrantReceipt:
+        grant, replayed = await service.issue_local_grant(
+            principal,
+            body.spec,
+            expected_subject=body.expected_subject,
+            credential_grants=request.state.credential_grants,
+            idempotency_key=idempotency_key,
+        )
+        return LocalGrantReceipt(grant=grant, replayed=replayed)
+
+    @app.post("/api/v1/team/local-grants/{grant_id}/revoke", tags=["team"])
+    async def revoke_local_grant(
+        grant_id: SafePathId,
+        body: RevokeLocalGrantBody,
+        request: Request,
+        _on: _On,
+        principal: _Interactive,
+        idempotency_key: IdempotencyHeader,
+    ) -> LocalGrantReceipt:
+        grant, replayed = await service.revoke_local_grant(
+            principal,
+            grant_id,
+            expected_revision=body.expected_revision,
+            expected_subject=body.expected_subject,
+            credential_grants=request.state.credential_grants,
+            idempotency_key=idempotency_key,
+        )
+        return LocalGrantReceipt(grant=grant, replayed=replayed)
+
     @app.post("/api/v1/team/tokens", status_code=201, tags=["team"])
     async def create_team_token(body: TokenBody, principal: _Principal, _on: _On) -> dict[str, tp.Any]:
         """Mint a personal API token; the raw value is returned only here."""
@@ -319,39 +642,32 @@ def register_team_routes(app: FastAPI, *, settings: EyvanSettings, service: Cont
 
     @app.get("/api/v1/team/reclaim/plan", tags=["team"])
     async def plan_team_reclaim(
-        principal: _Principal, _on: _On, tpu_units: tp.Annotated[int, Query(ge=1, le=1_000_000)]
+        principal: _Principal,
+        _on: _On,
+        tpu_units: tp.Annotated[int, Query(ge=1, le=1_000_000)],
+        compatible_pool_ids: tp.Annotated[list[str] | None, Query()] = None,
+        required_accelerator_type: tp.Annotated[str | None, Query(max_length=128)] = None,
     ) -> dict[str, tp.Any]:
         """Compute what reclaiming ``tpu_units`` for the caller would take."""
-        plan = await service.plan_reclaim_for(principal, tpu_units=tpu_units)
-        doc: dict[str, tp.Any] = {
-            "allowed": plan.allowed,
-            "reason": plan.reason,
-            "freed_tpu_units": plan.freed_tpu_units,
-            "requester_usage": plan.requester_usage,
-            "requester_guarantee": plan.requester_guarantee,
-        }
-        if service.authorizer.allows(principal, Permission.MANAGE_FLEET):
-            doc.update(victims=list(plan.victims), borrowed_by=dict(plan.borrowed_by or {}))
-        return doc
+        return await reclaim_preview(
+            service,
+            principal,
+            tpu_units,
+            compatible_pool_ids=compatible_pool_ids,
+            required_accelerator_type=required_accelerator_type,
+        )
 
     @app.post("/api/v1/team/reclaim", tags=["team"])
     async def reclaim_team_borrowed(
         body: ReclaimBody,
+        response: Response,
         principal: _Principal,
         _on: _On,
         idempotency_key: tp.Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=160)],
     ) -> dict[str, tp.Any]:
         """Take back borrowed capacity for the caller, checkpointing each victim first."""
-        plan, issued = await service.reclaim_borrowed(
-            principal, tpu_units=body.tpu_units, reason=body.reason, idempotency_key=idempotency_key
-        )
-        doc: dict[str, tp.Any] = {
-            "allowed": plan.allowed,
-            "freed_tpu_units": plan.freed_tpu_units,
-            "reclaimed": len(issued),
-        }
-        if service.authorizer.allows(principal, Permission.MANAGE_FLEET):
-            doc["victims"] = issued
+        doc = await issue_team_reclaim(service, principal, body, idempotency_key)
+        response.headers["Idempotent-Replay"] = "true" if doc["replayed"] else "false"
         return doc
 
     @app.post("/api/v1/team/workloads/{workload_id}/reclaim", tags=["team"])

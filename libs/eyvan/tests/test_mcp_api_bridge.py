@@ -18,9 +18,10 @@ from __future__ import annotations
 import asyncio
 import json
 import typing as tp
+from dataclasses import replace
 
 import pytest
-from fastapi import Depends, Header, Request
+from fastapi import Depends, FastAPI, Header, Request, Response
 from starlette.testclient import TestClient
 
 from eyvan.config import EyvanSettings
@@ -110,6 +111,7 @@ def test_a_viewer_gets_the_routes_own_403_where_a_submitter_succeeds() -> None:
     failed, created = _submit(http, submitter, idempotency_key="sub-1")
     assert not failed, created
     assert created["status"] == 201 and created["idempotency_key"] == "sub-1"
+    assert created["replayed"] is False
     workload = created["body"]
     assert workload["created_by"] == "sam"
     stored = http.get(f"/api/v1/workloads/{workload['id']}", headers=ADMIN).json()
@@ -140,6 +142,49 @@ def test_a_viewer_gets_the_routes_own_403_where_a_submitter_succeeds() -> None:
         headers=submitter,
     )
     assert failed and invalid["status"] == 422 and "spec" in invalid["error"]
+
+
+def test_query_scope_never_combines_explicit_and_inherited_values() -> None:
+    http = _client()
+    alice = _bearer(http, "alice")
+    for query in ({"org_id": "acme"}, {"project_id": "r"}, {"org_id": "acme", "project_id": None}):
+        failed, error = _bridge(http, "GET", "/api/v1/workloads", alice, query=query)
+        assert failed and error["status"] == 400
+        assert "org_id" in error["error"] and "project_id" in error["error"]
+
+
+def test_org_only_filters_do_not_inherit_a_project() -> None:
+    app = FastAPI(dependencies=[Depends(authenticated_principal)])
+    app.dependency_overrides[authenticated_principal] = lambda: None
+
+    @app.get("/api/v1/orgs")
+    async def organizations(request: Request, org_id: str) -> dict:
+        return dict(request.query_params)
+
+    @app.get("/api/v1/usage")
+    async def usage(request: Request, org_id: str, project_id: str | None = None) -> dict:
+        return dict(request.query_params)
+
+    request = Request({"type": "http", "app": app, "headers": []})
+    explicit = {"org_id": "explicit"}
+    defaults = {"org_id": "default-org", "project_id": "default-project"}
+    for path, query, expected in (
+        ("/api/v1/orgs", explicit, explicit),
+        ("/api/v1/usage", explicit, explicit),
+        # Null and empty-list values are omitted, so both defaults still apply.
+        ("/api/v1/usage", {"org_id": None, "project_id": []}, defaults),
+    ):
+        result = asyncio.run(
+            mcp_api_bridge.dispatch(
+                request,
+                method="GET",
+                path=path,
+                dev_auth=False,
+                query=query,
+                default_scope=("default-org", "default-project"),
+            )
+        )
+        assert result["body"] == expected
 
 
 def test_another_tenant_is_refused_by_the_route() -> None:
@@ -315,6 +360,50 @@ def test_no_result_echoes_the_callers_token() -> None:
     assert "eyv_" + "z" * 43 not in mcp_routes.redact_secrets("t=eyv_" + "z" * 43)
 
 
+def test_bridge_never_returns_launch_material_or_unfiltered_log_pages() -> None:
+    http = _client()
+    alice = _bearer(http, "alice")
+    spec = {"name": "trial", "execution": {"kind": "command", "command": "echo private-command"}}
+    body = {"org_id": "acme", "project_id": "r", "spec": spec}
+    failed, created = _bridge(http, "POST", "/api/v1/workloads", alice, body=body)
+    assert not failed, created
+    wid = created["body"]["id"]
+    for path in ("/api/v1/workloads", f"/api/v1/workloads/{wid}"):
+        reply = http.post(
+            "/api/v1/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "eyvan_api_get", "arguments": {"path": path}},
+            },
+            headers={**ACCEPT, "MCP-Protocol-Version": "2025-06-18", **alice},
+        )
+        result = reply.json()["result"]
+        assert not result["isError"] and wid in json.dumps(result["structuredContent"])
+        assert "private-command" not in reply.text and "private-command" not in json.dumps(created)
+    failed, error = _bridge(http, "GET", f"/api/v1/workloads/{wid}/log-page", alice)
+    assert failed and error["status"] == 403
+
+
+def test_explanation_requires_a_matching_selected_project_even_as_admin() -> None:
+    http = _client()
+    failed, created = _submit(http, ADMIN)
+    assert not failed, created
+    args = {"workload_id": created["body"]["id"], "org_id": "acme", "project_id": "r"}
+    failed, result = _call(http, "explain_workload", args, headers=ADMIN)
+    assert not failed, result
+    failed, result = _call(http, "explain_workload", args | {"project_id": "elsewhere"}, headers=ADMIN)
+    assert failed and result["status"] == 404
+
+
+def test_nested_signed_locations_are_redacted_independently_of_field_name() -> None:
+    for value in ("https://media.example.test/file?sig=private-marker", "https://bob:private-marker@host.example.test"):
+        doc = {"unexpected": [{"detail": "failed: " + value}], "ref": "gs://example/checkpoint"}
+        text = mcp_routes.bounded_text(doc)
+        assert "private-marker" not in text and "gs://example/checkpoint" in text
+
+
 def test_listing_children_is_bridged_while_submitting_one_is_not() -> None:
     http = _client()
     alice = _bearer(http, "alice")
@@ -327,7 +416,7 @@ def test_listing_children_is_bridged_while_submitting_one_is_not() -> None:
     assert failed and refused["status"] == 403 and "refused" in refused["error"]
 
 
-def test_a_failed_write_returns_its_idempotency_key_and_says_retrying_is_safe() -> None:
+def test_a_failed_write_returns_the_key_sent_without_promising_a_replay() -> None:
     http = _client()
     alice = _bearer(http, "alice")
     failed, invalid = _call(
@@ -337,7 +426,7 @@ def test_a_failed_write_returns_its_idempotency_key_and_says_retrying_is_safe() 
         headers=alice,
     )
     assert failed and invalid["status"] == 422
-    assert invalid["idempotency_key"].startswith("mcp-") and "safe" in invalid["error"]
+    assert invalid["idempotency_key"].startswith("mcp-") and "safe" not in invalid["error"]
     failed, chosen = _call(
         http,
         "eyvan_api_call",
@@ -385,8 +474,95 @@ def test_a_write_that_times_out_keeps_running_and_reports_its_key(monkeypatch) -
     error = asyncio.run(run())
     assert error.status == 504
     assert error.idempotency_key is not None and error.idempotency_key.startswith("mcp-")
-    assert "unknown" in error.message and "safe" in error.message and error.idempotency_key in error.message
+    assert "unknown" in error.message and "safe" not in error.message
+    assert "eyvan_api_get" in error.message and "same" in error.message
     assert finished == [error.idempotency_key]
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+@pytest.mark.parametrize(
+    "content,media,status,expected",
+    [
+        (b"not json", "text/plain", 201, 415),
+        (b"{broken", "application/json", 200, 502),
+        (b"NaN", "application/json", 200, 502),
+        (b"", "application/json", 200, 502),
+        (b"x" * 100, "application/json", 201, 413),
+        (b'{"detail":"private"}', "application/json", 500, 500),
+    ],
+)
+def test_uncertain_writes_keep_only_the_sent_key_and_explain_reconciliation(
+    monkeypatch, keyed, content, media, status, expected
+) -> None:
+    app = FastAPI()
+    app.dependency_overrides[authenticated_principal] = lambda: None
+    received = []
+
+    async def write(request: Request) -> Response:
+        received.append(request.headers.get("Idempotency-Key"))
+        headers = {"Idempotent-Replay": "true"} if keyed and status == 201 else {}
+        return Response(content, status_code=status, media_type=media, headers=headers)
+
+    async def with_key(idempotency_key: tp.Annotated[str, Header(alias="Idempotency-Key")]) -> None:
+        pass
+
+    deps = [Depends(authenticated_principal)]
+    if keyed:
+        deps.append(Depends(with_key))
+    app.add_api_route("/api/v1/change", write, methods=["POST"], dependencies=deps)
+    monkeypatch.setattr(mcp_api_bridge, "MAX_RESPONSE_BYTES", 64)
+    request = Request({"type": "http", "app": app, "headers": []})
+    with pytest.raises(mcp_api_bridge.ApiBridgeError) as raised:
+        asyncio.run(
+            mcp_api_bridge.dispatch(
+                request, method="POST", path="/api/v1/change", dev_auth=False, idempotency_key="chosen-1"
+            )
+        )
+    err = raised.value
+    assert received == [err.idempotency_key] == (["chosen-1"] if keyed else [None])
+    assert err.status == expected and err.kind == "WriteOutcomeUnknown"
+    assert err.replayed is (True if keyed and status == 201 else None)
+    assert "unknown" in err.message and "eyvan_api_get" in err.message
+    assert "safe" not in err.message and "private" not in err.message
+    assert ("same" in err.message) if keyed else ("do not retry" in err.message.lower())
+
+
+def test_unkeyed_timeout_ignores_unsent_key_and_never_advises_retry(monkeypatch) -> None:
+    app = FastAPI(dependencies=[Depends(authenticated_principal)])
+    app.dependency_overrides[authenticated_principal] = lambda: None
+
+    @app.post("/api/v1/change")
+    async def write() -> None:
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(mcp_api_bridge, "DISPATCH_TIMEOUT_S", 0.01)
+    request = Request({"type": "http", "app": app, "headers": []})
+    with pytest.raises(mcp_api_bridge.ApiBridgeError) as raised:
+        asyncio.run(
+            mcp_api_bridge.dispatch(request, method="POST", path="/api/v1/change", dev_auth=False, idempotency_key="x")
+        )
+    error = raised.value
+    assert error.status == 504 and error.idempotency_key is None
+    assert "do not retry" in error.message and "eyvan_api_get" in error.message and "safe" not in error.message
+
+
+def test_write_replay_from_body_and_no_content_header() -> None:
+    app = FastAPI(dependencies=[Depends(authenticated_principal)])
+    app.dependency_overrides[authenticated_principal] = lambda: None
+
+    @app.post("/api/v1/reclaim")
+    async def reclaim(idempotency_key: tp.Annotated[str, Header(alias="Idempotency-Key")]) -> dict:
+        return {"replayed": True, "received": idempotency_key}
+
+    @app.delete("/api/v1/reclaim")
+    async def delete(idempotency_key: tp.Annotated[str, Header(alias="Idempotency-Key")]) -> Response:
+        return Response(status_code=204, headers={"Idempotent-Replay": "true"})
+
+    request = Request({"type": "http", "app": app, "headers": []})
+    result = asyncio.run(mcp_api_bridge.dispatch(request, method="POST", path="/api/v1/reclaim", dev_auth=False))
+    assert result["replayed"] is True and result["idempotency_key"] == result["body"]["received"]
+    result = asyncio.run(mcp_api_bridge.dispatch(request, method="DELETE", path="/api/v1/reclaim", dev_auth=False))
+    assert result["replayed"] is True and result["body"] is None
 
 
 def test_the_denylist_and_catalogue_agree_with_the_app() -> None:
@@ -567,6 +743,14 @@ def test_the_operation_listing_is_filtered_and_bounded() -> None:
     assert not any("/team/tokens" in item or item.endswith(" /api/v1/mcp") for item in everything["operations"])
     assert "workloads" in everything["areas"]
 
+    failed, first = _call(http, "eyvan_api_operations", {"limit": 2}, headers=alice)
+    assert not failed and first["operations"] == everything["operations"][:2]
+    args = {"limit": 2, "cursor": first["next_cursor"]}
+    failed, second = _call(http, "eyvan_api_operations", args, headers=alice)
+    assert not failed and second["operations"] == everything["operations"][2:4]
+    failed, error = _call(http, "eyvan_api_operations", {**args, "search": "cancel"}, headers=alice)
+    assert failed and error["status"] == 400 and "cursor" in error["error"]
+
     failed, area = _call(http, "eyvan_api_operations", {"area": "governance"}, headers=alice)
     assert not failed and area["total"] > 0
     assert all(item["area"] == "governance" for item in area["operations"])
@@ -594,3 +778,500 @@ def test_the_operation_listing_is_filtered_and_bounded() -> None:
     assert described["total"] == 1
     assert described["operations"][0]["path"] == "/api/v1/workloads/{workload_id}/cancel"
     assert isinstance(described["operations"][0], dict)  # a narrow match is described in full
+
+
+def test_operations_pages_bind_filters_and_catalogue_without_losing_rows() -> None:
+    app = _client().app
+    expected = [op.compact() for op in mcp_api_bridge.catalogue(app).operations]
+    page = mcp_api_bridge.list_operations(app, limit=7)
+    first_cursor = page["next_cursor"]
+    seen = []
+    while True:
+        assert page["total"] == len(expected) and 0 < page["shown"] == len(page["operations"]) <= 7
+        seen.extend(page["operations"])
+        if not (cursor := page.get("next_cursor")):
+            break
+        assert len(cursor) <= 128 and len(seen) < len(expected)
+        page = mcp_api_bridge.list_operations(app, cursor=cursor, limit=7)
+    assert seen == expected
+    changed = first_cursor[:-1] + ("0" if first_cursor[-1] != "0" else "1")
+    for bad in ["", "x" * 2000, True, 1, first_cursor + "z", changed]:
+        with pytest.raises(mcp_api_bridge.ApiBridgeError, match="cursor") as raised:
+            mcp_api_bridge.list_operations(app, cursor=bad)
+        assert raised.value.status == 400
+    for limit in [True, 1.2, "5", -1, 0, 1000000]:
+        with pytest.raises(mcp_api_bridge.ApiBridgeError, match="limit"):
+            mcp_api_bridge.list_operations(app, limit=limit)
+    for filters in [{"search": "/api/v1/"}, {"area": "workloads"}]:
+        with pytest.raises(mcp_api_bridge.ApiBridgeError, match="cursor"):
+            mcp_api_bridge.list_operations(app, cursor=first_cursor, **filters)
+    old = mcp_api_bridge.catalogue(app)
+    app.state.mcp_api_catalogue = replace(old, operations=old.operations[1:])
+    with pytest.raises(mcp_api_bridge.ApiBridgeError, match="stale"):
+        mcp_api_bridge.list_operations(app, cursor=first_cursor)
+
+
+def test_oversized_schemas_do_not_stall_paging_or_drop_operations() -> None:
+    app = _client().app
+    old = mcp_api_bridge.catalogue(app)
+    huge = "x" * (mcp_api_bridge.LISTING_BUDGET_CHARS + 1)
+    first = replace(old.operations[0], parameters=({"schema": huge},), body_schema={"default": huge})
+    ops = (first, replace(old.operations[1], body_schema={"default": huge}), old.operations[2])
+    app.state.mcp_api_catalogue = replace(old, operations=ops)
+    cursor = None
+    for op in ops:
+        page = mcp_api_bridge.list_operations(app, limit=1, cursor=cursor)
+        assert page["shown"] == 1 and len(json.dumps(page)) < mcp_routes.MAX_RESULT_CHARS
+        [item] = page["operations"]
+        assert (item["method"], item["path"]) == (op.method, op.path)
+        cursor = page.get("next_cursor")
+    assert cursor is None
+
+
+def _detail_app() -> FastAPI:
+    app = FastAPI(dependencies=[Depends(authenticated_principal)])
+
+    @app.post("/api/v1/details/{item_id}", tags=["details"], description="Detailed operation.")
+    def detail(item_id: str, body: dict, count: int = 1) -> dict:
+        return body
+
+    @app.get("/api/v1/details/{item_id}", tags=["details"])
+    def read(item_id: str) -> dict:
+        return {}
+
+    @app.post("/api/v1/team/tokens")
+    def denied() -> dict:
+        return {}
+
+    @app.get("/api/v1/hidden", include_in_schema=False)
+    def hidden() -> dict:
+        return {}
+
+    return app
+
+
+def test_detail_lookup_is_exact_catalogued_and_sectioned() -> None:
+    app = _detail_app()
+    path = "/api/v1/details/{item_id}"
+    full = mcp_api_bridge.list_operations(app, method="pOsT", path=path)
+    assert full["total"] == full["shown"] == 1 and full["next_cursor"] is None
+    [item] = full["operations"]
+    assert item["method"] == "POST" and item["body_required"] is True
+    assert {p["name"] for p in item["parameters"]} == {"item_id", "count"}
+    assert mcp_api_bridge.list_operations(app, method="POST", path=path, section="all") == full
+    base = {"method", "path", "area", "tool", "read_only", "destructive"}
+    for section, present, absent in (
+        ("summary", {"summary", "description"}, {"parameters", "body_schema", "body_required"}),
+        ("parameters", {"parameters"}, {"summary", "description", "body_schema", "body_required"}),
+        ("body", {"body_schema", "body_required"}, {"summary", "description", "parameters"}),
+    ):
+        [part] = mcp_api_bridge.list_operations(app, method="post", path=path, section=section)["operations"]
+        assert base | present <= part.keys() and not absent & part.keys()
+    for unknown in (
+        "/api/v1/details/123",
+        path + "/",
+        "/api/v1/DETAILS/{item_id}",
+        "/api/v1/team/tokens",
+        "/api/v1/hidden",
+        "/does-not-exist",
+    ):
+        result = mcp_api_bridge.list_operations(app, path=unknown)
+        assert result["operations"] == [] and result["total"] == 0
+    assert mcp_api_bridge.list_operations(app, method="DELETE", path=path)["total"] == 0
+    assert mcp_api_bridge.list_operations(app, path=path)["total"] == 2
+    assert mcp_api_bridge.list_operations(app, method="GET")["total"] == 1
+    assert mcp_api_bridge.list_operations(app, method="POST", path=path, area="other")["total"] == 0
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("method", ""),
+        ("method", "GET POST"),
+        ("method", "CONNECT"),
+        ("method", " GET "),
+        ("method", True),
+        pytest.param("method", "x" * 20000, id="method-too-long"),
+        ("section", ""),
+        ("section", "ALL"),
+        ("section", "unknown"),
+        ("section", False),
+        pytest.param("section", "x" * 20000, id="section-too-long"),
+    ],
+)
+def test_detail_filters_reject_invalid_values_with_bounded_errors(field: str, bad: object) -> None:
+    with pytest.raises(mcp_api_bridge.ApiBridgeError, match=field) as raised:
+        mcp_api_bridge.list_operations(_detail_app(), **{field: bad})
+    assert raised.value.status == 400 and len(raised.value.message) < 200
+
+
+def test_detail_cursor_binds_new_filters_and_sections_without_gaps() -> None:
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    source = next(op for op in old.operations if op.method == "POST")
+    ops = tuple(replace(source, path=f"/api/v1/details/{i:03d}") for i in range(32))
+    app.state.mcp_api_catalogue = replace(old, operations=ops)
+    page = mcp_api_bridge.list_operations(app, method="post", section="parameters", limit=1)
+    first_cursor = page["next_cursor"]
+    for filters in (
+        {"method": "GET", "section": "parameters"},
+        {"section": "parameters"},
+        {"method": "POST", "section": "body"},
+        {"method": "POST"},
+        {"method": "POST", "section": "parameters", "path": ops[0].path},
+    ):
+        with pytest.raises(mcp_api_bridge.ApiBridgeError, match="cursor"):
+            mcp_api_bridge.list_operations(app, cursor=first_cursor, **filters)
+    seen = []
+    while True:
+        assert 0 < page["shown"] <= 7
+        seen.extend(item["path"] for item in page["operations"])
+        if not page["next_cursor"]:
+            break
+        page = mcp_api_bridge.list_operations(
+            app,
+            method="POST",
+            section="parameters",
+            cursor=page["next_cursor"],
+            limit=7,
+        )
+    assert seen == [op.path for op in ops]
+
+
+def test_schema_constraints_and_reference_siblings_are_preserved() -> None:
+    schema = {"$ref": "#/components/schemas/Body", "maxProperties": 3}
+    target = {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": False,
+        "properties": {
+            "name": {"type": "string", "minLength": 2, "maxLength": 12, "pattern": "^[a-z]+$", "enum": ["aa", "bb"]},
+            "count": {"type": "integer", "minimum": 1, "maximum": 4},
+        },
+    }
+    bounded = mcp_api_bridge._bounded_schema(schema, {"Body": target})
+    assert bounded == {**target, "maxProperties": 3}
+
+
+@pytest.mark.parametrize(
+    "schema,comps",
+    [
+        ({"$ref": "#/components/schemas/Missing"}, {}),
+        ({"$ref": "https://example.invalid/schema"}, {}),
+        (
+            {"$ref": "#/components/schemas/Loop"},
+            {"Loop": {"properties": {"child": {"$ref": "#/components/schemas/Loop"}}}},
+        ),
+    ],
+)
+def test_partial_references_are_flagged_in_schema_and_document(schema: dict, comps: dict) -> None:
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    bounded = mcp_api_bridge._bounded_schema(schema, comps)
+    assert bounded["x-eyvan-partial"] is True
+    source = next(op for op in old.operations if op.method == "POST")
+    app.state.mcp_api_catalogue = replace(old, operations=(replace(source, body_schema=bounded),))
+    [item] = mcp_api_bridge.list_operations(app, section="body")["operations"]
+    assert item["schema_partial"] is True
+
+
+def test_oversized_body_preserves_required_names_and_flags_reduction() -> None:
+    required = [f"field_{i}" for i in range(70)]
+    target = {
+        "type": "object",
+        "required": required,
+        "properties": {name: {"type": "string", "enum": ["x" * 5000]} for name in required},
+    }
+    bounded = mcp_api_bridge._bounded_schema({"$ref": "#/components/schemas/Big"}, {"Big": target})
+    assert bounded["required"] == required and bounded["x-eyvan-partial"] is True
+    assert mcp_api_bridge._jlen(bounded) <= mcp_api_bridge.MAX_SCHEMA_CHARS
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    source = next(op for op in old.operations if op.method == "POST")
+    oversized = replace(source, body_schema=target)
+    app.state.mcp_api_catalogue = replace(old, operations=(oversized,))
+    [item] = mcp_api_bridge.list_operations(app, method="POST", path=source.path)["operations"]
+    assert item["schema_partial"] is True
+    assert item["body_schema"]["required"] == required
+    assert mcp_api_bridge._jlen(item) <= mcp_api_bridge.LISTING_BUDGET_CHARS
+
+
+def test_required_parameter_names_survive_listing_reduction() -> None:
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    source = next(op for op in old.operations if op.method == "POST")
+    params = tuple(
+        {"name": f"p_{i}", "in": "query", "required": True, "schema": {"type": "string", "enum": ["x" * 15000]}}
+        for i in range(40)
+    )
+    app.state.mcp_api_catalogue = replace(old, operations=(replace(source, parameters=params),))
+    [item] = mcp_api_bridge.list_operations(app, section="parameters")["operations"]
+    assert item["schema_partial"] is True
+    assert [p["name"] for p in item["parameters"] if p["required"]] == [p["name"] for p in params]
+    assert mcp_api_bridge._jlen(item) <= mcp_api_bridge.LISTING_BUDGET_CHARS
+
+
+def test_schema_reduction_removes_annotations_before_validation_constraints() -> None:
+    schema = {
+        "type": "object",
+        "description": "x" * 10000,
+        "required": ["name"],
+        "additionalProperties": False,
+        "properties": {"name": {"type": "string", "minLength": 2, "pattern": "^[a-z]+$"}},
+    }
+    bounded = mcp_api_bridge._bounded_schema(schema, {})
+    assert bounded == {k: v for k, v in schema.items() if k != "description"} | {"x-eyvan-partial": True}
+
+
+def test_reference_sibling_conflicts_are_conjunctive_and_literal_constraints_unchanged() -> None:
+    literal = {"title": "keep", "$ref": "#/components/schemas/NotAReference"}
+    schema = {"$ref": "#/components/schemas/Scalar", "minimum": 5, "enum": [literal]}
+    bounded = mcp_api_bridge._bounded_schema(schema, {"Scalar": {"type": "integer", "minimum": 1}})
+    assert bounded == {"allOf": [{"type": "integer", "minimum": 1}, {"minimum": 5, "enum": [literal]}]}
+
+
+def test_schema_depth_limit_marks_partial_and_retains_nested_required_names() -> None:
+    comps = {
+        f"Level{i}": {
+            "type": "object",
+            "required": [f"child{i}"],
+            "properties": {f"child{i}": {"$ref": f"#/components/schemas/Level{i + 1}"}},
+        }
+        for i in range(10)
+    }
+    bounded = mcp_api_bridge._bounded_schema({"$ref": "#/components/schemas/Level0"}, comps)
+    assert bounded["x-eyvan-partial"] is True
+    assert bounded["required"] == ["child0"]
+    assert bounded["properties"]["child0"]["required"] == ["child1"]
+
+
+def test_omitted_body_and_unrepresentable_required_names_are_explicit() -> None:
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    source = next(op for op in old.operations if op.method == "POST")
+    body = {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
+    doc = replace(source, body_schema=body).document(with_body=False)
+    assert doc["schema_partial"] is True and doc["body_schema"]["required"] == ["name"]
+    huge = replace(source, body_schema={"type": "object", "required": ["name" * 4000]})
+    app.state.mcp_api_catalogue = replace(old, operations=(huge,))
+    with pytest.raises(mcp_api_bridge.ApiBridgeError) as raised:
+        mcp_api_bridge.list_operations(app, section="body")
+    assert raised.value.status == 413 and len(raised.value.message) < 200
+    assert mcp_api_bridge.list_operations(app, section="summary")["shown"] == 1
+
+
+def test_non_json_body_is_not_silently_reported_as_absent() -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["paths"]["/api/v1/details/{item_id}"]["post"]["requestBody"] = {
+        "required": True,
+        "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+    }
+    [item] = mcp_api_bridge.list_operations(
+        app,
+        method="POST",
+        path="/api/v1/details/{item_id}",
+        section="body",
+    )["operations"]
+    assert item["body_required"] is True and item["schema_partial"] is True
+    assert item["body_schema"]["x-eyvan-partial"] is True
+
+
+def test_detail_pages_split_on_budget_without_omitting_bodies_or_rows() -> None:
+    app = _detail_app()
+    old = mcp_api_bridge.catalogue(app)
+    source = next(op for op in old.operations if op.method == "POST")
+    body = {"type": "string", "enum": ["x" * 2400]}
+    ops = tuple(replace(source, path=f"/api/v1/details/{i:03d}", body_schema=body) for i in range(32))
+    app.state.mcp_api_catalogue = replace(old, operations=ops)
+    seen = []
+    cursor = None
+    while True:
+        page = mcp_api_bridge.list_operations(app, method="POST", section="all", limit=200, cursor=cursor)
+        assert 0 < page["shown"] < 10
+        assert mcp_api_bridge._jlen(page["operations"]) <= mcp_api_bridge.LISTING_BUDGET_CHARS
+        for item in page["operations"]:
+            assert item["body_schema"] == body and "schema_partial" not in item
+            seen.append(item["path"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert len(seen) < len(ops)
+    assert seen == [op.path for op in ops]
+
+
+def test_parameter_reference_partial_flag_is_scoped_to_the_requested_section() -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["paths"]["/api/v1/details/{item_id}"]["post"]["parameters"][0]["schema"] = {
+        "$ref": "#/components/schemas/Missing",
+    }
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="parameters")["operations"]
+    assert item["schema_partial"] is True
+    assert item["parameters"][0]["schema"]["x-eyvan-partial"] is True
+    [summary] = mcp_api_bridge.list_operations(app, method="POST", section="summary")["operations"]
+    assert "schema_partial" not in summary
+
+
+def test_detail_lookup_never_exposes_unauthenticated_routes() -> None:
+    app = FastAPI()
+
+    @app.get("/api/v1/public", summary="Private catalogue metadata")
+    def public() -> dict:
+        return {}
+
+    result = mcp_api_bridge.list_operations(app, method="GET", path="/api/v1/public", section="all")
+    assert result["operations"] == [] and "Private catalogue metadata" not in json.dumps(result)
+
+
+def test_referenced_path_items_preserve_discovery_and_dispatch() -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    path = "/api/v1/details/{item_id}"
+    target = schema["paths"][path]
+    target["parameters"] = [{"name": "scope", "in": "query", "required": True, "schema": {"type": "string"}}]
+    schema["components"]["pathItems"] = {"Alias": {"$ref": "#/components/pathItems/Details"}, "Details": target}
+    schema["paths"][path] = {"$ref": "#/components/pathItems/Alias"}
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="parameters")["operations"]
+    assert {p["name"] for p in item["parameters"] if p["required"]} == {"item_id", "scope"}
+    assert "schema_partial" not in item
+    op = mcp_api_bridge.resolve(app, "POST", "/api/v1/details/example")
+    assert op.query_names == {"count", "scope"} and op.path == path
+    assert mcp_api_bridge.resolve(app, "GET", "/api/v1/details/example").query_names == {"scope"}
+
+
+@pytest.mark.parametrize("reference", ["#/components/pathItems/Loop", "https://example.invalid/pathItems/Details"])
+def test_unresolved_path_items_cannot_supply_dispatch_parameters(reference: str) -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["components"]["pathItems"] = {"Loop": {"$ref": "#/components/pathItems/Loop"}}
+    schema["paths"]["/api/v1/details/{item_id}"] = {
+        "$ref": reference,
+        "post": {"parameters": [{"name": "unresolved", "in": "query"}]},
+    }
+    assert mcp_api_bridge.list_operations(app, method="POST")["operations"] == []
+    with pytest.raises(mcp_api_bridge.ApiBridgeError, match="not available"):
+        mcp_api_bridge.resolve(app, "POST", "/api/v1/details/example")
+
+
+def test_inherited_parameters_resolve_local_references_and_operation_overrides() -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    path = schema["paths"]["/api/v1/details/{item_id}"]
+    schema["components"]["parameters"] = {
+        "Scope/~": {"name": "scope", "in": "query", "required": True, "schema": {"type": "string"}},
+        "Alias": {"$ref": "#/components/parameters/Scope~1~0"},
+        "Key": {"name": "Idempotency-Key", "in": "header", "required": True, "schema": {"type": "string"}},
+        "Count": {"name": "count", "in": "query", "required": False, "schema": {"type": "integer"}},
+    }
+    path["post"]["parameters"] = [
+        p for p in path["post"]["parameters"] if (p["in"], p["name"]) != ("query", "count")
+    ] + [{"$ref": "#/components/parameters/Count"}]
+    path["parameters"] = [
+        {"$ref": "#/components/parameters/Alias"},
+        {"name": "count", "in": "query", "required": True, "schema": {"type": "integer", "minimum": 5}},
+        {"name": "item_id", "in": "query", "required": True, "schema": {"type": "string"}},
+        {"$ref": "#/components/parameters/Key"},
+    ]
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="parameters")["operations"]
+    params = {(p["in"], p["name"]): p for p in item["parameters"]}
+    assert params[("query", "scope")]["required"] is True
+    assert params[("query", "item_id")]["required"] is True
+    assert params[("path", "item_id")]["required"] is True
+    assert params[("query", "count")]["required"] is False
+    assert "minimum" not in params[("query", "count")]["schema"]
+    assert len(params) == len(item["parameters"]) == 4
+    assert item["idempotency_key"] == "required" and "schema_partial" not in item
+    op = next(op for op in mcp_api_bridge.catalogue(app).operations if op.method == "POST")
+    assert op.query_names == {"count", "scope", "item_id"}
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "#/components/parameters/Missing",
+        "#/components/parameters/Loop",
+        "#/components/parameters/Deep0",
+        "#/components/parameters/Bad~2Escape",
+        "#/components/schemas/NotAParameter",
+        "https://example.invalid/parameters/Scope",
+    ],
+)
+def test_unresolved_parameter_objects_are_explicit_and_never_allowlisted(reference: str, inherited: bool) -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["components"]["parameters"] = {
+        "Loop": {"$ref": "#/components/parameters/Loop"},
+        **{f"Deep{i}": {"$ref": f"#/components/parameters/Deep{i + 1}"} for i in range(40)},
+        "Bad~2Escape": {"name": "unsafe", "in": "query", "schema": {}},
+    }
+    schema["components"]["schemas"]["NotAParameter"] = {"name": "unsafe", "in": "query", "schema": {}}
+    path = schema["paths"]["/api/v1/details/{item_id}"]
+    owner = path if inherited else path["post"]
+    owner.setdefault("parameters", []).append({"$ref": reference, "name": "unsafe", "in": "query", "required": True})
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="parameters")["operations"]
+    assert item["schema_partial"] is True
+    assert "unsafe" not in {p["name"] for p in item.get("parameters", [])}
+    op = next(op for op in mcp_api_bridge.catalogue(app).operations if op.method == "POST")
+    assert op.query_names == {"count"}
+    [summary] = mcp_api_bridge.list_operations(app, method="POST", section="summary")["operations"]
+    assert "schema_partial" not in summary
+
+
+def test_document_only_sensitive_headers_and_cookies_never_enter_bridge_allowlists() -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["components"]["parameters"] = {
+        "Secret": {"name": "Authorization", "in": "header", "required": True, "schema": {"type": "string"}},
+    }
+    schema["paths"]["/api/v1/details/{item_id}"]["parameters"] = [
+        {"$ref": "#/components/parameters/Secret"},
+        {"name": "session", "in": "cookie", "required": True, "schema": {"type": "string"}},
+    ]
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="parameters")["operations"]
+    assert item["schema_partial"] is True
+    assert {p["name"] for p in item["parameters"]} == {"item_id", "count"}
+    op = next(op for op in mcp_api_bridge.catalogue(app).operations if op.method == "POST")
+    assert op.query_names == {"count"} and op.idempotency is None
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+@pytest.mark.parametrize(
+    "reference",
+    ["#/components/requestBodies/Body", "#/components/requestBodies/Missing", "https://example.invalid/body"],
+)
+def test_request_body_object_references_are_resolved_or_flagged(resolved: bool, reference: str) -> None:
+    app = _detail_app()
+    schema = app.openapi()
+    schema["components"]["requestBodies"] = {
+        "Body": {
+            "required": True,
+            "content": {"application/json": {"schema": {"type": "object", "required": ["name"]}}},
+        }
+        if resolved
+        else {"$ref": "#/components/requestBodies/Body"},
+    }
+    schema["paths"]["/api/v1/details/{item_id}"]["post"]["requestBody"] = {
+        "$ref": reference,
+    }
+    [item] = mcp_api_bridge.list_operations(app, method="POST", section="body")["operations"]
+    if resolved and reference == "#/components/requestBodies/Body":
+        assert item["body_required"] is True and item["body_schema"]["required"] == ["name"]
+        assert "schema_partial" not in item
+    else:
+        assert item["schema_partial"] is True and item["body_schema"]["x-eyvan-partial"] is True
+
+
+def test_operations_cursor_is_bound_to_caller_context() -> None:
+    app = _detail_app()
+    context = ("alice", "acme", "project", "policy-1")
+    first = mcp_api_bridge.list_operations(app, limit=1, cursor_context=context)
+    cursor = first["next_cursor"]
+    assert cursor is not None
+    next_page = mcp_api_bridge.list_operations(app, limit=2, cursor=cursor, cursor_context=context)
+    assert next_page["shown"] == 1 and next_page["next_cursor"] is None
+    for changed in ((), ("bob", *context[1:]), (*context[:-1], "policy-2"), tuple(reversed(context))):
+        with pytest.raises(mcp_api_bridge.ApiBridgeError, match="cursor") as raised:
+            mcp_api_bridge.list_operations(app, cursor=cursor, cursor_context=changed)
+        assert raised.value.kind == "InvalidCursor"

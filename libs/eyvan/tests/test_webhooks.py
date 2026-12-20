@@ -24,6 +24,7 @@ integration looks exactly like a quiet fleet.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 
@@ -404,22 +405,33 @@ async def test_delivery_diagnostics_never_copy_signed_target_credentials(
     assert stored is not None
     assert stored.delivered_sequence == 0
     assert credential not in caplog.text
-    if failure == "unexpected":
-        assert stored.enabled
-        assert stored.consecutive_failures == 0
-        assert len(sent) == 12
-    else:
-        assert not stored.enabled
-        assert stored.consecutive_failures == 10
-        assert len(sent) == 10
-        assert stored.disabled_reason
-        assert credential not in stored.disabled_reason
-        assert (
-            "HTTPStatusError" in stored.disabled_reason
-            if failure == "status"
-            else "ConnectError" in stored.disabled_reason
-        )
+    assert not stored.enabled
+    assert stored.consecutive_failures == 10
+    assert len(sent) == 10
+    assert stored.disabled_reason
+    assert credential not in stored.disabled_reason
+    categories = {"status": "HTTPStatusError", "transport": "ConnectError", "unexpected": "UnexpectedSendError"}
+    assert categories[failure] in stored.disabled_reason
     assert all(target == url for target in sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_cancellation_and_cursor_write_errors_do_not_count_as_receiver_failures(monkeypatch, cancelled):
+    repository = InMemoryRepository()
+    plane = _Plane(repository)
+    webhook = await _seed(repository)
+    _patch_transport(monkeypatch, plane)
+    error = asyncio.CancelledError if cancelled else RuntimeError
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(plane, "_post" if cancelled else "_advance", fail)
+    with pytest.raises(error):
+        await plane._deliver_one(webhook)
+    async with repository.transaction() as tx:
+        assert await tx.get_webhook(webhook.id) == webhook
 
 
 @pytest.mark.asyncio

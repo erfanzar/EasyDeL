@@ -47,7 +47,52 @@ this page.)_
 
 ## 3. `execute` / `init` contracts
 
-_(partial.)
+To run a script in an existing team project, use a context without a default
+fleet. `--dry-run` checks capacity and estimated cost only. It doesn't upload a
+workspace, validate the script, submit work or reserve hardware.
+
+```bash
+eyvan run --tpu v6e-8 --zone us-east5-a --spot --dry-run -- python train.py
+eyvan run --tpu v6e-8 --zone us-east5-a --spot --workspace . --no-wait -- python train.py
+```
+
+Use `--workspace .` only from a reviewed, credential-free directory. Omit it
+if the worker already has the script. `--duration-s` sets the estimate (default
+3,600 seconds); it is not a deadline. The second command rechecks capacity,
+prints a receipt and returns without waiting. Keep the workload ID. To constrain
+the search to a declared fleet, use `research/v6e-8` instead of `--tpu v6e-8`.
+An active CLI fleet requires an explicit fleet selection for `--spot`.
+
+For Python use a callable-enabled project, the same Python minor version as the
+worker, and an account with the necessary resource allowances. Serialization
+and workspace handling stay in the SDK.
+
+```python
+import eyvan
+
+eyvan.init()
+
+@eyvan.execute(tpu="v6e-8", zone="us-east5-a", spot=True)
+def train():
+    return "running on the requested TPU"
+
+job = train.submit()
+print(job.id)
+```
+
+Equivalent forms: `@eyvan.execute("v6e-8", zone="us-east5-a", capacity_class="spot")`
+or `@eyvan.execute(eyvan.TpuConfig(type="v6e-8", zone="us-east5-a", capacity_class=eyvan.CapacityClass.SPOT))`.
+With an exact zone the class must be explicit. A named fleet constrains lookup;
+it never authorizes adding a pool. No exact zone? Existing selection rules apply.
+
+REST clients can `POST /api/v1/capacity/resolve` with `org_id`, `project_id`
+and `capacity` (e.g. `{"accelerator_type":"v6e-8","zone":"us-east5-a","capacity_class":"spot"}`).
+For `reuse` or `would_create`, pass the original `capacity` and the response's
+`fingerprint` as `capacity_fingerprint` on the existing submission route, with
+an `Idempotency-Key`. Don't use the resolved fleet as a new input to the
+original intent. `blocked` includes reasons, not a reservation. On conflict,
+check for an earlier submission before reviewing a fresh preview. See the
+[operator prerequisites](../operate.md#automatic-spot-tpu-capacity).
 
 ## 4. `EyvanJob` handle lifecycle
 
@@ -119,6 +164,237 @@ _(partial; see `jobs.py`, `callables.py`, and the workload command modules.)_
 _(partial.)
 
 ## 8. CLI reference
+
+### Connect an MCP client
+
+On a team plane, sign in with `eyvan login` first. Check the CLI identity and
+preview the redacted entry before writing client configuration:
+
+```bash
+eyvan mcp doctor
+eyvan mcp config --client codex
+eyvan mcp install --client codex --expires-in-days 30
+```
+
+Choose `xerxes`, `claude-code`, `codex` or `cursor`. Quit Claude Code before
+installing because it rewrites its config. If the scope is ambiguous, put
+`--org ORG --project PROJECT` before `mcp` on each command. Doctor checks
+`initialize`, `tools/list` and `get_context`, not an installed agent's token.
+
+Install creates a personal token on team planes (default 90 days; development
+auth needs no team token). Protect the config like a password. Replacing an
+entry with `--yes` does not revoke the previous token. Use `eyvan tokens list`
+and `eyvan tokens revoke TOKEN_ID` to retire it. See the [MCP guide](mcp.md)
+for the first checks to run from the client.
+
+### Run an evaluation
+
+Use your signed-in CLI identity and select both organization and project.
+No MCP client installation is needed. List canonical task IDs, then preview
+without submitting:
+
+```bash
+eyvan --org acme --project lab evaluations benchmarks --search aime --limit 5 --json
+eyvan --org acme --project lab evaluations preview --file eval.json --json
+```
+
+`--file` takes the **spec itself**, a UTF-8 JSON object, or `-` for stdin.
+For example, `{"inference_workflow_id":"wf_example","benchmarks":["aime25"]}`
+selects a saved serving workflow. Use `--cursor` with the same catalog filters
+to continue a page. An optional `--precision-file` supplies a separate JSON
+profile to preview only. Review eligibility, hardware, setup and estimated USD
+cost including retries. This is a snapshot, not a reservation; null cost means
+unknown. Pin the returned integer `inference_version` in the same spec before
+starting. For [approved live targets](mcp.md), use `live_endpoint` instead of
+both workflow fields. Protect the file and use mount references, not credentials.
+
+After approval, save a fresh non-secret key for this request, then run:
+
+```bash
+eyvan --org acme --project lab evaluations start --file eval.json --confirm \
+  --idempotency-key "$REQUEST_KEY" --json
+eyvan --org acme --project lab evaluations get "$WORKLOAD_ID" --json
+```
+
+Use the receipt's exact `workload_id`. After a lost reply, check state and retry
+only with the same identity, scope, key and unchanged spec. Do not refresh the
+version during recovery. Output is a summary, not the raw response. `get` reports
+numeric metrics when visible; missing scores are not zero. Exit 0 means the call
+succeeded, not that the job finished. Exit 1 indicates an API/response failure,
+2 invalid CLI input, and 3 a failed or cancelled workload on `get`.
+
+### Review a temporary local grant
+
+`eyvan users local-grants list` shows your own grants, including revocations.
+Fleet admins can add `--subject USER` to inspect another person's grants.
+**`issue` and `revoke` prepare a human review, not a write.** Exit 0 means the
+CLI verified a fresh preview or list. With `--json`, the handoff reports
+`status: "dashboard_review_required"`, `changed: false`, the action, scope and
+steps. It is not a receipt. No dashboard link, credential or draft is passed
+to the browser.
+
+For a different user, choose timezone-qualified ISO 8601 timestamps. Start
+within seven days and set a future expiry at most seven days after the start.
+Keep the reason free of secrets: it is visible to the recipient and admins.
+
+```bash
+eyvan --org acme --project lab users local-grants issue bob \
+  --fleet west --shape v6e-8 --tpu-quota-delta 8 --reason "Deadline" \
+  --starts-at "$START" --expires-at "$END" --json
+```
+
+Use `preview` with the same arguments to see the projected limits and vetoes.
+You can set `--priority-ceiling` (0–1000) instead of or alongside a positive
+TPU quota delta. `issue` previews again and stops on a veto or mismatched target.
+
+To prepare a revocation, use the exact ID and revision from the current list:
+
+```bash
+eyvan users local-grants list --subject bob --json
+eyvan --org acme --project lab users local-grants revoke "$GRANT_ID" \
+  --subject bob --revision "$REVISION" --json
+```
+
+`revoke` reads the list again and checks recipient, scope, ID, revision,
+expiry and revocation. If anything changed, list again and review from scratch.
+
+In a fleet admin session on the same plane, open **Settings → Team & tokens**
+(Users page) **→ Temporary local grants** and select the same **Grant subject**.
+For issue, re-enter the scope, limits, UTC window and reason, then choose
+**Review grant**. Check the preview and signed-in admin before **Issue grant**.
+For revoke, match the scope, ID and revision, choose **Revoke** for that ID,
+then check the details before **Confirm revoke**. Only the dashboard's
+confirmation establishes a write. If the result is unclear, list again before
+retrying. Never copy session cookies; bearer tokens and MCP cannot write grants.
+
+### Preview a handoff and recover a receipt
+
+```bash
+eyvan users capacity --json
+eyvan users reclaim-plan 8 --accelerator v5p-8 --json
+```
+
+Only after reviewing a preview that offers `request_reclaim`, save a fresh
+key and the returned preview ID. Use the same filters as the preview:
+
+```bash
+eyvan users reclaim 8 --accelerator v5p-8 --preview-id "$PREVIEW_ID" \
+  --reason "Return my guaranteed share" --idempotency-key "$REQUEST_KEY" --json
+```
+
+After a timeout, retry with **identical** arguments and the saved key. The
+receipt confirms the request, not that the borrower has stopped. A changed
+plan requires a fresh review. Administrative `reclaim-workload` is different:
+it can interrupt work without a checkpoint.
+
+### Review and change queue priority
+
+Use the exact ID of a pending, unreserved workload. Priority edits change queue
+order only, not the submitted execution. J02 requires project management permission.
+Choose an integer `--intra-band-priority` from 0 to 1000 within the project ceiling.
+An edit does not preempt running jobs or reserve capacity.
+Set `EXPIRES_AT` to a future ISO 8601 timestamp with a timezone and use the same
+value for preview and confirmation. The server checks the limits again at write time.
+
+| Band | Maximum submitted runtime estimate for the edit | Expiry from now |
+| --- | --- | --- |
+| `debug` | 15 minutes | Required, up to 15 minutes |
+| `short` | 30 minutes | Required, up to 30 minutes |
+| `interactive` | 1 hour | Required, up to 1 hour |
+| `production` (also requires fleet management permission) | No additional limit | Required, up to 7 days |
+| `batch` | No additional limit | Optional, up to 7 days |
+
+Preview without changing the workload:
+
+```bash
+eyvan workload priority-preview "$WORKLOAD_ID" --band interactive \
+  --expires-at "$EXPIRES_AT" \
+  --intra-band-priority 100 --reason 'Release deadline'
+```
+
+Compare `current` with `proposed`. Only if you approve, copy `generation` and
+`revision` from that preview and choose a new key for this edit:
+
+```bash
+eyvan workload reprioritize "$WORKLOAD_ID" --band interactive \
+  --expires-at "$EXPIRES_AT" \
+  --intra-band-priority 100 --reason 'Release deadline' \
+  --expected-generation "$GENERATION" --expected-revision "$REVISION" \
+  --idempotency-key "$EDIT_KEY" --confirm
+```
+
+The receipt shows the
+applied band, priority, revision and `replayed`. After a lost reply, retry the
+exact write with the original key and versions. On a stale version, preview
+again and review before confirming a new edit with a fresh key.
+
+### Read the reservation calendar (J03)
+
+```bash
+eyvan team calendar --org acme --project research --offset 0 --limit 25 --json
+```
+
+This read-only command uses the selected scope unless overridden. It sends one
+`GET /api/v1/team/reservations` with `org_id`, `project_id` (nonblank, up to 128
+characters each), `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25).
+Project `READ` permission is required. `--json` preserves the public page,
+including `as_of`, `enabled`, `items` and `next_offset`, without private reasons.
+Pass the returned offset to `--offset` until null; a size cap can shorten pages.
+
+In team mode, `reservations_enabled` defaults to false. It gates **new bookings**,
+not calendar reads, previews or enforcement of existing reservations. A human
+team identity with `MANAGE_FLEET` can check a proposal via
+`POST /api/v1/team/reservations/preview` with `org_id`, `project_id` and the
+[preview fields](mcp.md#inspect-whole-cell-reservations-j03). A preview does
+not reserve anything. See [dashboard review](dashboard.md#reservation-calendar-j03)
+for interactive writes. There is no CLI booking or cancellation command.
+
+* Reserve the complete atomic group of 1–64 distinct, compatible, exclusive
+  whole cells in one current pool template for the exact pending generation.
+  Occupied cells are rejected. No substitution occurs if a cell becomes unavailable.
+* Use UTC times with `starts_at < deadline <= ends_at`. Without a committed
+  lease in `[starts_at, min(deadline, starts_at + grace_seconds))`, status becomes
+  `no_show` **at** the cutoff. The cells become available to others, but that
+  generation cannot launch late. Cancel the missed reservation before rebooking.
+  `ready` is not admission. An `active` reservation expires at `ends_at` without
+  stopping a live lease.
+* `hold_from = starts_at - cold_start_seconds` must not be in the past. A
+  positive cold lead must cover startup latency and requires `best_effort: true`;
+  registering cells need that explicit lead. Spot, flex-start and a later window
+  sharing cells with an outstanding earlier window also require best effort.
+  Even a `local_hold` guarantees neither provider supply nor placement or timing.
+* Scheduling and lease commit both check the calendar. Ordinary admission and
+  quota checks still apply. Before `hold_from`, backfill requires trusted proof
+  that startup, enforced runtime or bounded forced reclaim, and cleanup fit by
+  the hold. Estimates, lease expiry and checkpoint requests are not proof.
+
+### Follow a workload after disconnecting
+
+```bash
+eyvan workload watch "$WORKLOAD_ID" --idempotency-key "$WATCH_KEY"
+eyvan workload alerts "$WATCH_ID" --limit 20
+eyvan workload ack-alert "$ALERT_ID"
+eyvan workload alerts "$WATCH_ID" --cursor "$CURSOR"
+eyvan workload unwatch "$WATCH_ID"
+```
+
+Save `watch_id` from the first command. Pass `next_cursor` to drain a page,
+then `resume_cursor` to poll after reconnect. Acknowledgment only marks your
+copy. See [inbox filters and history gaps](mcp.md#follow-a-workload-across-sessions).
+
+`eyvan workload watches` recovers your active watches and lists approved
+destinations. For [optional offline forwarding](mcp.md#optional-offline-delivery),
+use a fresh key, then control delivery using the new watch ID:
+
+```bash
+eyvan workload watch "$WORKLOAD_ID" --destination-id "$RECEIVER_ID" --idempotency-key "$RELAY_KEY"
+eyvan workload watches --workload-id "$WORKLOAD_ID"
+eyvan workload delivery "$RELAY_WATCH_ID" mute
+eyvan workload delivery "$RELAY_WATCH_ID" unmute
+```
+
+Use `eyvan workload delivery "$RELAY_WATCH_ID" retry` only after resolving a
+delivery failure. None of these commands pauses or retries the workload itself.
 
 _(partial; this page is not a complete option reference.
 Run `eyvan <command> --help` against

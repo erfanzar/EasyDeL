@@ -31,6 +31,11 @@ RUNTIME_OWNED_ENVIRONMENT_NAMES = (
 )
 
 
+def rank_checkpoint_uri(output_uri: str | None, rank: int | None) -> str:
+    """Use the same address for the writer, native resume environment and restore receipt."""
+    return f"{output_uri.rstrip('/')}/rank-{rank}" if output_uri and rank is not None else (output_uri or "")
+
+
 def is_distributed_topology_environment_name(name: str) -> bool:
     """Return whether Eyvan, JAX, or GCP owns a topology or locality-policy variable."""
     return name in DISTRIBUTED_TOPOLOGY_ENVIRONMENT_NAMES or name.startswith(
@@ -299,6 +304,7 @@ __all__ = (
     "is_gpu_topology_environment_name",
     "is_runtime_owned_environment_name",
     "plan_gpu_devices",
+    "rank_checkpoint_uri",
     "remove_gce_tpu_topology_overrides",
     "tpu_chip_environment",
     "without_distributed_topology_overrides",

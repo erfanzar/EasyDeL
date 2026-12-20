@@ -478,6 +478,7 @@ class WorkloadSpec:
     allowed_label_combinations: tuple[tuple[tuple[str, str], ...], ...] = ()
     tpu_chip_count: int | None = None
     tpu_chip_indexes: tuple[int, ...] | None = None
+    may_preempt: bool = True  # Claimant permission, independent of whether its own lease is revocable.
     _pref_cell_ranks: dict[str, int] = field(init=False, compare=False, hash=False, repr=False)
     _cap_class_ranks: dict[CapacityClass, int] = field(init=False, compare=False, hash=False, repr=False)
 

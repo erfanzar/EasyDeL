@@ -17,12 +17,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from eyvan import records as rec
+from eyvan.capacity.hardware_catalog import shape_for
+from eyvan.capacity.intent import CapacityIntent
 from eyvan.records import Principal
 from eyvan.server.api import assistant_stream as st
 from eyvan.server.service.errors import EyvanServiceError
 
 if tp.TYPE_CHECKING:
     from eyvan.config import EyvanSettings
+    from eyvan.server.api.mcp_routes import McpScope
     from eyvan.server.service import ControlPlaneService
 
 logger = logging.getLogger(__name__)
@@ -43,7 +46,7 @@ Do not draft until they have answered. Then validate_easydel_arguments, fix flag
 easydel_trainer, trainer_arguments and easydel_launch; size_job and list_capacity choose tpu_chips/accelerator.
 Research mode: for multi-run exploration, agree the jobs and ASK for a budget (max jobs, chip-hours, wall-clock \
 time, rounds), then call propose_research_plan. State nothing runs until approved; get_research_plan reports progress. \
-You cannot submit anything; draft_workload requires user confirmation. Only file_request to fleet admins when asked. \
+You cannot submit workloads or file team requests. Draft requests as text for the user to review and send. \
 Be brief and concrete."""
 
 
@@ -80,14 +83,27 @@ _LSPEC = (
     "content_field:s tokenizer:s reference_model:s reward_model:s teacher_model:s target_model:s num_devices:i dtype:s"
 )
 _LAUNCH_SCH = _schema(_LSPEC, extra={"sharding": _schema("axis_dims:[i] axis_names:[s]", strict=False)}, strict=False)
-_BUDGET = _schema("*max_jobs:i *max_chip_hours:n *max_wall_seconds:i max_rounds:i", strict=False)
+_BUDGET = _schema("*max_jobs:i *max_chip_hours:n *max_wall_seconds:i max_rounds:i max_cost_usd:n")
+_EXACT_FIELDS = frozenset({"zone", "pods", "estimated_duration_seconds", "fleet_name"})
+_CAPACITY_PROPERTIES = CapacityIntent.model_json_schema()["properties"]
+# Only command inputs, with an inline enum so nested tool schemas need no root $defs.
+COMMAND_CAPACITY_SCHEMA = _schema(
+    extra={
+        "*accelerator_type": _CAPACITY_PROPERTIES["accelerator_type"],
+        "*zone": _CAPACITY_PROPERTIES["zone"],
+        "*capacity_class": tuple(i.value for i in rec.CapacityClass),
+        "pods": _CAPACITY_PROPERTIES["pods"],
+        "estimated_duration_seconds": {**_CAPACITY_PROPERTIES["estimated_duration_seconds"], "minimum": 1},
+        "fleet_name": _CAPACITY_PROPERTIES["fleet_name"],
+    }
+)
 _TOOL_EXTRAS: dict[str, _Obj] = {
     "draft_workload": {
         "easydel_launch": _LAUNCH_SCH,
-        "capacity_class": tuple(i.value for i in rec.CapacityClass),
+        **COMMAND_CAPACITY_SCHEMA["properties"],
         "priority_band": tuple(i.value for i in rec.PriorityBand),
     },
-    "propose_research_plan": {"*budget": _BUDGET},
+    "propose_research_plan": {"*budget": _BUDGET, "objective": rec.ResearchObjective.model_json_schema()},
 }
 _TOOL_TABLE = """
 list_fleets;;;;Fleets this user may submit to in the current org/project.
@@ -95,6 +111,8 @@ list_capacity;;accelerator_type:s capacity_class:s;;Enabled capacity pools this 
 list_capacity_pools;;fleet_name:s;;Every capacity pool in detail (fleet admins only).
 get_quota;;;;Quotas that apply to this user in the current org/project, and whether any binds.
 list_workloads;;state:s;;This project's most recent workloads, optionally filtered by state.
+supervisory_proposal;;*workload_id:s run_id:s attempt:i;;Recommend a human review only. Optional run_id and attempt \
+are independent profile evidence. Never grants approval, changes resources, or executes a proposal.
 explain_workload;;*workload_id:s;;Why one workload is or is not placeable right now.
 size_job;;model_config:o parameters:n dtype:bfloat16|float16|float32 optimizer:adamw|adafactor|lion|sgd|none \
 trainer:pretrain|sft|dpo|orpo|grpo|inference sequence_length:i global_batch_size:i gradient_checkpointing:b \
@@ -102,14 +120,14 @@ lora_rank:i generation_tokens:i num_generations:i accelerator_types:[s];;Estimat
 list_easydel_trainers;;;;Every EasyDeL trainer with summary and arguments to confirm.
 describe_easydel_trainer;;*trainer:s query:s include_inherited:b;;Args of one EasyDeL trainer config (query filters).
 validate_easydel_arguments;;*trainer:s *arguments:o;;Check trainer args: unknown names, choices, types, missing.
-draft_workload;;*name:s command:s easydel_trainer:s trainer_arguments:o accelerator_type:s tpu_chips:i \
-replicas:i checkpointable:b max_preemption_retries:i dependencies:[s];;Prepare (NOT submit) a workload for confirmation.
+draft_workload;;*name:s command:s easydel_trainer:s trainer_arguments:o tpu_chips:i \
+replicas:i checkpointable:b max_preemption_retries:i dependencies:[s];;Prepare (NOT submit) a workload for review. \
+For exact capacity pass accelerator_type, zone and capacity_class together; pods are workers, not replicas.
 list_my_requests;;state:open|approved|declined|withdrawn;;Capacity/approval requests (yours; admins see all).
-file_request;;*kind:capacity|approval *summary:s details:o;;File a capacity or approval request to fleet admins.
 propose_research_plan;;*title:s goal:s *jobs:[o] iterate:b;;Propose (NOT start) a budgeted multi-job research plan.
 list_research_plans;;state:proposed|approved|running|stopping|finished|stopped|failed|over_budget;;\
 Research plans with state, budget and spend.
-get_research_plan;;*plan_id:s;;One research plan: job states, failures, spend against budget, notes.
+get_research_plan;;*plan_id:s;;One research plan: trial states, workload IDs and spend against budget.
 """
 _ROWS = (line.split(";;") for line in _TOOL_TABLE.strip().splitlines())
 TOOL_SPECS: tuple[_Obj, ...] = tuple(
@@ -118,6 +136,30 @@ TOOL_SPECS: tuple[_Obj, ...] = tuple(
 TOOL_NAMES = frozenset(spec["name"] for spec in TOOL_SPECS)
 _DK = "command accelerator_type capacity_class tpu_chips replicas priority_band checkpointable max_preemption_retries "
 _DRAFT_KEYS = frozenset((_DK + "easydel_trainer trainer_arguments easydel_launch dependencies").split())
+
+
+def command_capacity_fields(capacity: CapacityIntent) -> _Obj:
+    """One whole TPU slice per worker, all in a single atomic cell."""
+    fields: _Obj = {
+        "accelerator_type": capacity.accelerator_type,
+        "capacity_class": capacity.capacity_class,
+        "allowed_zones": (capacity.zone,),
+        "estimated_duration_seconds": capacity.estimated_duration_seconds,
+        "worker_count": capacity.pods,
+        "cell_group_count": 1,
+    }
+    if capacity.pods > 1:
+        shape = shape_for(capacity.accelerator_type)
+        if shape is None or shape.kind != "tpu":
+            raise ValueError("multi-worker commands require a catalogued TPU shape")
+        # Do not impose host CPU/memory constraints before the pool is known.
+        fields.update(
+            provider="gcp",
+            required_executor="eyvan-native",
+            worker_resource_scope=rec.WorkerResourceScope.PER_WORKER,
+            gang=rec.ResourceGang(per_replica=rec.ResourceVector(tpu=shape.chips, cpu=0, memory_gib=0)),
+        )
+    return fields
 
 
 class ToolOutcome(tp.NamedTuple):
@@ -134,6 +176,7 @@ class AssistantTools:
         self.drafts: list[_Obj] = []
         self.requests: list[rec.TeamRequestRecord] = []
         self.plans: list[_Obj] = []
+        self.evidence_scope: McpScope | None = None
         self.team_mode, self.provider_id, self.model = False, tp.cast(str | None, None), tp.cast(str | None, None)
 
     @classmethod
@@ -154,6 +197,13 @@ class AssistantTools:
 
     async def _dispatch(self, name: str, args: _Obj) -> tp.Any:
         svc, p, org, proj = self.service, self.principal, self.org_id, self.project_id
+        if name == "supervisory_proposal":
+            from eyvan.server.api.mcp_supervision import supervisory_proposal
+            from eyvan.server.service.errors import AuthorizationError
+
+            if self.evidence_scope is None or self.evidence_scope.require() != (org, proj):
+                raise AuthorizationError("An authenticated project scope is required")
+            return await supervisory_proposal(svc, p, self.evidence_scope, args)
         if name == "list_fleets":
             return await svc.list_submit_fleets(p, org_id=org, project_id=proj, **args)
         if name == "list_capacity":
@@ -189,26 +239,48 @@ class AssistantTools:
             inc = args.get("include_inherited", True)
             return ed.describe_trainer(args["trainer"], query=args.get("query"), include_inherited=inc)
         if name == "draft_workload":
+            capacity = None
+            if _EXACT_FIELDS.intersection(args):
+                if "tpu_chips" in args or "replicas" in args:
+                    raise ValueError("exact capacity uses whole workers; omit tpu_chips and replicas")
+                try:
+                    capacity = CapacityIntent.model_validate(
+                        {k: v for k, v in args.items() if k in COMMAND_CAPACITY_SCHEMA["properties"]}
+                    )
+                except ValidationError:
+                    raise ValueError("invalid capacity; provide accelerator_type, zone and capacity_class") from None
+                if not capacity.estimated_duration_seconds:
+                    raise ValueError("estimated_duration_seconds must be positive")
+                args = {k: v for k, v in args.items() if k not in _EXACT_FIELDS}
             outcome, draft = self._render_draft(**args)
             if draft is not None:
+                if capacity is not None:
+                    draft["capacity"] = capacity.model_dump(mode="json", exclude_none=True)
+                    spec = rec.WorkloadDefinition.model_validate(draft["spec"] | command_capacity_fields(capacity))
+                    draft["spec"] = spec.model_dump(mode="json", exclude_unset=True)
                 self.drafts.append(draft)
             return outcome
         if "research_plan" in name:
             if name == "propose_research_plan":
                 return await self._propose_research_plan(**args)
-            from eyvan.server.api.research_routes import plan_document, plan_summary
+            from eyvan.server.api.research_routes import plan_progress
 
+            grants = self.evidence_scope.credential_grants if self.evidence_scope else None
             if name == "list_research_plans":
-                return [plan_summary(pl) for pl in await svc.list_research_plans(p, **args)]
-            plan, plan_wls = await svc.describe_research_plan(p, **args)
-            return plan_document(plan, plan_wls)
+                return [
+                    plan_progress(pl)
+                    for pl in await svc.list_research_plans(p, credential_grants=grants, **args)
+                    if (pl.org_id, pl.project_id) == (org, proj)
+                ]
+            plan, plan_wls = await svc.describe_research_plan(p, credential_grants=grants, **args)
+            if (plan.org_id, plan.project_id) != (org, proj):
+                return {"error": "research plan not found"}
+            return plan_progress(plan, plan_wls)
         if not self.team_mode:
             return {"error": "requests need team mode on this plane"}
         if name == "list_my_requests":
             return await svc.list_team_requests(p, **args)
-        req = await svc.file_team_request(p, org_id=org, project_id=proj, **args)
-        self.requests.append(req)
-        return {"filed": True, "id": req.id, "state": req.state}
+        raise ValueError(f"unsupported assistant tool {name!r}")
 
     def _render_draft(self, name: str, **kw: tp.Any) -> tuple[_Obj, _Obj | None]:
         if unknown := set(kw) - _DRAFT_KEYS:
@@ -260,9 +332,15 @@ class AssistantTools:
         return outcome, draft
 
     async def _propose_research_plan(
-        self, title: str, jobs: list[tp.Any], budget: _Obj, goal: str = "", iterate: bool = False
+        self,
+        title: str,
+        jobs: list[tp.Any],
+        budget: _Obj,
+        goal: str = "",
+        iterate: bool = False,
+        objective: _Obj | None = None,
     ) -> tp.Any:
-        from eyvan.server.api.research_routes import plan_summary
+        from eyvan.server.api.research_routes import plan_payers, plan_summary
 
         if not isinstance(jobs, list) or not jobs:
             raise ValueError("jobs must be a non-empty list")
@@ -282,14 +360,21 @@ class AssistantTools:
                 return {"proposed": False, "job": idx, **outcome}
             planned.append({"name": str(job["name"]), "spec": draft["spec"]})
         meta: _Obj = {"title": title, "goal": goal, "org_id": self.org_id, "project_id": self.project_id}
-        meta |= {"jobs": planned, "budget": budget, "iterate": iterate}
+        meta |= {"jobs": planned, "budget": budget, "iterate": iterate, "objective": objective}
         if iterate:
             meta |= {"provider_id": self.provider_id, "model": self.model}
         plan = await self.service.propose_research_plan(self.principal, **meta)
         self.plans.append(plan_summary(plan))
-        note = "nothing runs until the user approves this plan (dashboard or `eyvan research approve`)"
+        note = "nothing runs until the owner reviews and approves this plan outside the agent in the dashboard"
         res = {"proposed": True, "approved": False, "plan_id": plan.id, "jobs": len(plan.jobs)}
-        return res | {"budget": plan.budget.model_dump(mode="json"), "note": note}
+        return res | {
+            "budget": plan.budget.model_dump(mode="json"),
+            "note": note,
+            "objective": plan.objective.model_dump(mode="json") if plan.objective else None,
+            "provider_id": plan.provider_id,
+            "model": plan.model,
+            **plan_payers(plan),
+        }
 
 
 def size_request(**options: tp.Any) -> _Obj:
@@ -411,6 +496,7 @@ def register_assistant_routes(app: FastAPI, *, settings: EyvanSettings, service:
 
     from eyvan.server.api.assistant_presets import provider_creation_fields, register_assistant_preset_routes
     from eyvan.server.api.auth import authenticated_principal as auth_p
+    from eyvan.server.api.auth import interactive_principal
     from eyvan.server.api.team_routes import require_team_mode
 
     register_assistant_preset_routes(app, settings=settings, service=service)
@@ -452,9 +538,19 @@ def register_assistant_routes(app: FastAPI, *, settings: EyvanSettings, service:
     async def _prepare(
         body: _ScopedChatBody, req: Request, p: Principal
     ) -> tuple[rec.AssistantProviderRecord, str, st.ChatModel, AssistantTools]:
+        from eyvan.server.api.mcp_routes import McpScope
+
         record, model, key = await service.resolve_assistant_provider(p, provider_id=body.provider_id, model=body.model)
         tools = AssistantTools(service, p, org_id=body.org_id, project_id=body.project_id)
         tools.team_mode, tools.provider_id, tools.model = settings.team_mode, record.id, model
+        tools.evidence_scope = McpScope(
+            body.org_id,
+            body.project_id,
+            settings.team_mode,
+            settings=settings,
+            request=req,
+            credential_grants=getattr(req.state, "credential_grants", None),
+        )
         return record, model, chat_model_for(record, model, key, req), tools
 
     @_a("GET", "/status")
@@ -600,8 +696,14 @@ def register_assistant_routes(app: FastAPI, *, settings: EyvanSettings, service:
         return {"requests": [r.model_dump(mode="json") for r in await service.list_team_requests(p, state=state)]}
 
     @_t("POST", "/{request_id}/resolve")
-    async def resolve_team_request(request_id: str, body: ResolveBody, p: Principal = auth) -> _Obj:
-        return (await service.resolve_team_request(p, request_id, **body.model_dump())).model_dump(mode="json")
+    async def resolve_team_request(request_id: str, body: ResolveBody, req: Request) -> _Obj:
+        # A decision can release or cancel a held workload. Personal tokens
+        # may withdraw the filer's own request, never act as its reviewer.
+        p = await auth_p(req) if body.resolution == "withdrawn" else await interactive_principal(req)
+        resolved = await service.resolve_team_request(
+            p, request_id, credential_grants=req.state.credential_grants, **body.model_dump()
+        )
+        return resolved.model_dump(mode="json")
 
 
 __all__ = (

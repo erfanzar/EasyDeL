@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import typing as tp
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from eyvan import records as rec
@@ -17,10 +17,11 @@ from eyvan.assistant_knowledge.security import DEFAULT_ALLOWED_GIT_HOSTS, DnsRes
 from eyvan.server.persistence.base import Repository, RepositorySession
 from eyvan.server.service import _workflow_helpers as _wh
 from eyvan.server.service._control_plane import shared as _sh
+from eyvan.server.service._training_output import TrainingHandoff, prepare_handoff
 from eyvan.server.service._workflow_helpers import (
     _UNSET,
-    EvaluationRunRow,
     RefResolverFn,
+    WorkflowDetailView,
     WorkflowLaunchEnrichment,
     WorkflowSummaryItem,
 )
@@ -28,48 +29,13 @@ from eyvan.server.service.authz import Authorizer
 
 
 @dataclass(frozen=True, slots=True)
-class WorkflowDetailView:
-    workflow: rec.WorkflowRecord
-    latest_revision: rec.WorkflowRevisionRecord
-    can_manage: bool
-    fork_parent: dict[str, tp.Any] | None
-    forks: list[dict[str, tp.Any]]
-    recent_launches: list[WorkflowLaunchEnrichment]
-
-
-def _wf_event(
-    actor: str, wf: rec.WorkflowRecord, action: str, payload: dict[str, tp.Any] | None = None
-) -> rec.AuditEvent:
-    return _sh.build_audit_event(
-        actor=actor,
-        org_id=wf.org_id,
-        project_id=wf.project_id,
-        entity_type="workflow",
-        entity_id=wf.id,
-        action=action,
-        payload=payload,
-    )
-
-
-def _wf_launched_event(actor: str, wf: rec.WorkflowRecord, launch: rec.WorkflowLaunchRecord, ver: int) -> rec.AuditEvent:
-    return _wf_event(
-        actor,
-        wf,
-        "workflow.launched",
-        {
-            "launch_id": launch.id,
-            "workload_id": launch.workload_id,
-            "version": ver,
-            "fleet": launch.fleet,
-            "shape": launch.shape,
-            "pods": launch.pods,
-        },
-    )
-
-
-def _check_limit(limit: int) -> None:
-    if limit < 1 or limit > 200:
-        raise _sh.InputError("limit must be between 1 and 200")
+class EvaluationPlan:
+    launch: _wh.LaunchPlan
+    workflow: rec.WorkflowRecord | None
+    revision: rec.WorkflowRevisionRecord | None
+    handoff: TrainingHandoff | None
+    transport_key: str | None
+    replay_only: bool = False
 
 
 class WorkflowsMixin:
@@ -81,6 +47,12 @@ class WorkflowsMixin:
         allowed_git_hosts: tuple[str, ...]
         ref_resolver: RefResolverFn | None
         dns_resolver: DnsResolver | None
+        training_handoff_enabled: bool
+        approved_evaluation_endpoints: frozenset[tuple[str, str, str, str]]
+
+        async def read_managed_artifact(
+            self, *, org_id: str, project_id: str, uri: str, record_access: bool = True, preview: bool = False
+        ) -> bytes: ...
 
         async def _require_registered_scope(
             self, tx: RepositorySession, org_id: str, project_id: str | None
@@ -163,16 +135,38 @@ class WorkflowsMixin:
     ) -> None:
         await tx.put_workflow(wf)
         await tx.put_workflow_revision(rev)
-        await tx.append_event(_wf_event(actor, wf, action, payload))
+        await tx.append_event(_wh.workflow_event(actor, wf, action, payload))
 
     @staticmethod
     async def _wf_put_idem(
-        tx: RepositorySession, scope: str, op: str, key: str | None, fp: str, rtype: str, rid: str
+        tx: RepositorySession,
+        scope: str,
+        op: str,
+        key: str | None,
+        fp: str,
+        rtype: str,
+        rid: str,
+        *,
+        default_name: str | None = None,
+        default_inference_version: int | None = None,
     ) -> None:
         if key is not None:
+            # Another launch can finish while we resolve refs. Never let a
+            # first-writer-wins receipt silently orphan a second admission.
+            if prior := await tx.get_idempotency(scope, op, key):
+                if prior.fingerprint != fp or prior.resource_id != rid:
+                    raise _sh.ConflictError("Idempotency-Key was already used with a different request")
+                return
             await tx.put_idempotency(
                 rec.IdempotencyRecord(
-                    scope=scope, operation=op, key=key, fingerprint=fp, resource_type=rtype, resource_id=rid
+                    scope=scope,
+                    operation=op,
+                    key=key,
+                    fingerprint=fp,
+                    resource_type=rtype,
+                    resource_id=rid,
+                    default_workload_name=default_name,
+                    default_inference_version=default_inference_version,
                 )
             )
 
@@ -188,22 +182,20 @@ class WorkflowsMixin:
             for_launch=for_launch,
         )
 
-    async def _wf_submit_plan(
+    async def _wf_render_plan(
         self,
-        principal: rec.Principal,
         plan: _wh.LaunchPlan,
         force_resolve: bool,
         action_label: str,
         render_err: str,
-    ) -> tuple[rec.WorkloadRecord, bool, rec.EasyDeLRuntimeSpec, dict[str, tp.Any], str]:
+    ) -> tuple[dict[str, object], rec.EasyDeLRuntimeSpec, dict[str, tp.Any], str]:
+        """Resolve external refs before opening the admission and receipt transaction."""
         hosts = self._allowed_git_hosts()
         norm_cfg, canon_yaml = _wh.validate_workflow_doc(plan.config, plan.rt, plan.hw, plan.env, plan.secrets, hosts)
         res_rt, warnings = await self._wf_resolve_refs(plan.rt, force=force_resolve, for_launch=True)
         _wh.require_resolved_easydel_commit(res_rt, warnings, action_label)
-        wl, replayed = await self.submit_pool_workload(
-            principal, **_wh.build_pool_submit_kwargs(plan, norm_cfg, res_rt, hosts, render_err)
-        )
-        return wl, replayed, res_rt, norm_cfg, canon_yaml
+        inputs = _wh.build_pool_submit_kwargs(plan, norm_cfg, res_rt, hosts, render_err)
+        return inputs, res_rt, norm_cfg, canon_yaml
 
     async def _wf_enrich_launches(
         self, tx: RepositorySession, wf: rec.WorkflowRecord, launches: Sequence[rec.WorkflowLaunchRecord]
@@ -218,7 +210,9 @@ class WorkflowsMixin:
                 WorkflowLaunchEnrichment(launch, None, None, None, None)
                 if wl is None
                 else WorkflowLaunchEnrichment(
-                    launch, *_wh.compute_workload_telemetry(wl, await tx.list_leases(workload_id=wl.id), now=now)
+                    launch,
+                    *_wh.compute_workload_telemetry(wl, await tx.list_leases(workload_id=wl.id), now=now),
+                    workload_generation=wl.generation,
                 )
             )
         return out
@@ -415,7 +409,7 @@ class WorkflowsMixin:
         project_id: str | None = None,
         limit: int = 50,
     ) -> tuple[rec.WorkflowRecord, list[WorkflowLaunchEnrichment]]:
-        _check_limit(limit)
+        _wh.check_workflow_list_limit(limit)
         async with _sh.read_view(self.repository) as tx:
             wf = await self._wf_load_visible(tx, principal, workflow_id, org_id=org_id, project_id=project_id)
             return wf, await self._wf_enrich_launches(tx, wf, await tx.list_workflow_launches(wf.id, limit=limit))
@@ -533,7 +527,7 @@ class WorkflowsMixin:
                 payload = {"fields": sorted(k for k in updates if k != "updated_at")}
                 rev_out = await self._wf_require_rev(tx, cur.id, cur.latest_version)
                 created = False
-            await tx.append_event(_wf_event(principal.subject, updated_wf, action, payload))
+            await tx.append_event(_wh.workflow_event(principal.subject, updated_wf, action, payload))
             return updated_wf, rev_out, created
 
     async def delete_workflow(
@@ -555,12 +549,14 @@ class WorkflowsMixin:
                         f"workflow {workflow_id!r} has launch history and cannot be hard-deleted; archive it instead"
                     )
                 await tx.delete_workflow(wf.id)
-                await tx.append_event(_wf_event(principal.subject, wf, "workflow.deleted", {"hard": True}))
+                await tx.append_event(_wh.workflow_event(principal.subject, wf, "workflow.deleted", {"hard": True}))
                 return wf.id, False, True
             if not wf.archived:
                 archived_wf = wf.model_copy(update={"archived": True, "updated_at": rec.utcnow()})
                 await tx.put_workflow(archived_wf)
-                await tx.append_event(_wf_event(principal.subject, archived_wf, "workflow.archived", {"hard": False}))
+                await tx.append_event(
+                    _wh.workflow_event(principal.subject, archived_wf, "workflow.archived", {"hard": False})
+                )
             return wf.id, True, False
 
     async def fork_workflow(
@@ -619,6 +615,7 @@ class WorkflowsMixin:
         version: int | None = None,
         name: str | None = None,
         fleet: str | None = None,
+        require_latest: bool = False,
         shape: str | None = None,
         pods: int | None = None,
         zone: str | None = None,
@@ -643,20 +640,32 @@ class WorkflowsMixin:
                 raise _sh.ConflictError(f"workflow {wf.id!r} is archived; unarchive it before launching")
             rev = await self._wf_require_rev(tx, wf.id, version if version is not None else wf.latest_version)
             scope = _sh._scope(wf.org_id, wf.project_id)
+            # An omitted display name was derived from the workflow at admission.
+            # Reuse the original default even after a metadata-only rename.
+            if explicit_key and not _wh._clean_opt(name):
+                receipt = await tx.get_idempotency(scope, "workflow.launch", explicit_key)
+                if receipt and receipt.default_workload_name is not None:
+                    ov = {**ov, "name": receipt.default_workload_name}
             plan = _wh.prepare_launch_plan(wf, rev, principal.subject, scope, explicit_key, ov)
             if (prior := await self._wf_check_idem(tx, scope, "workflow.launch", explicit_key, plan.fp)) is not None:
                 prior_wl = await tx.get_workload(prior.resource_id)
                 prior_launch = await tx.get_workflow_launch_by_workload(prior.resource_id)
                 if prior_wl is not None and prior_launch is not None:
                     return prior_launch, prior_wl, True
+                raise _sh.ConflictError("Original workflow receipt is unavailable")
+            if require_latest and rev.version != wf.latest_version:
+                raise _sh.ConflictError("Workflow revision changed; preview again")
 
-        wl, replayed, res_rt, _, _ = await self._wf_submit_plan(
-            principal, plan, ref_override is not None, "launch workflow", "EasyDeL workflow launch"
+        inputs, res_rt, _, _ = await self._wf_render_plan(
+            plan, ref_override is not None, "launch workflow", "EasyDeL workflow launch"
         )
-        now = rec.utcnow()
         async with self.repository.transaction() as tx:
+            wl, replayed = await self.submit_pool_workload(
+                principal, tx=tx, expected_workflow=(wf.id, rev.version) if require_latest else None, **inputs
+            )
             if (existing := await tx.get_workflow_launch_by_workload(wl.id)) is not None:
                 return existing, wl, True
+            now = rec.utcnow()
             launch = _wh.build_launch_record(plan, wf.id, rev.version, wl.id, res_rt.resolved_commit, now)
             await tx.put_workflow_launch(launch)
             event_wf = wf
@@ -670,8 +679,17 @@ class WorkflowsMixin:
                     }
                 )
                 await tx.put_workflow(event_wf)
-            await self._wf_put_idem(tx, scope, "workflow.launch", explicit_key, plan.fp, "workflow_launch", wl.id)
-            await tx.append_event(_wf_launched_event(principal.subject, event_wf, launch, rev.version))
+            await self._wf_put_idem(
+                tx,
+                scope,
+                "workflow.launch",
+                explicit_key,
+                plan.fp,
+                "workflow_launch",
+                wl.id,
+                default_name=plan.name if not _wh._clean_opt(name) else None,
+            )
+            await tx.append_event(_wh.workflow_launched_event(principal.subject, event_wf, launch, rev.version))
         return launch, wl, replayed
 
     async def kickoff_evaluation(
@@ -683,6 +701,10 @@ class WorkflowsMixin:
         name: str | None = None,
         inference_workflow_id: str | None = None,
         inference_version: int | None = None,
+        training_output: rec.TrainingOutputApproval | Mapping[str, object] | None = None,
+        require_latest: bool = False,
+        require_approved_endpoint: bool = False,
+        validate_admission: Callable[[], None] | None = None,
         live_endpoint: Mapping[str, tp.Any] | None = None,
         benchmarks: Sequence[str],
         eval_options: Mapping[str, tp.Any] | None = None,
@@ -709,6 +731,66 @@ class WorkflowsMixin:
         list[str],
         bool,
     ]:
+        prepared = await self._prepare_evaluation(
+            principal, locals(), require_latest=require_latest, key=idempotency_key
+        )
+        plan = prepared.launch
+        explicit_key = prepared.transport_key
+        target_org, target_project = plan.org_id, plan.project_id
+        scope = _sh._scope(target_org, target_project)
+        if explicit_key:
+            async with _sh.read_view(self.repository) as tx:
+                prior = await self._wf_check_idem(tx, scope, "evaluation.kickoff", explicit_key, plan.fp)
+                if prior is not None:
+                    prior_wl = await tx.get_workload(prior.resource_id)
+                    if prior_wl is None or prior_wl.created_by != principal.subject:
+                        raise _sh.ConflictError("Original evaluation receipt is unavailable")
+                    sw_id = prior_wl.spec.metadata.get("eyvan.workflow_id")
+                    return (
+                        prior_wl,
+                        await tx.get_workflow(sw_id) if sw_id else None,
+                        await tx.get_workflow_launch_by_workload(prior_wl.id) if sw_id else None,
+                        copy.deepcopy(plan.config),
+                        list(plan.benchmarks),
+                        True,
+                    )
+        if prepared.replay_only:
+            raise _sh.ConflictError("Original evaluation receipt is unavailable")
+        if validate_admission is not None:
+            validate_admission()
+        # A legacy unpinned request may recover its existing receipt above,
+        # but a new reviewed submission must name the exact previewed revision.
+        if require_latest and prepared.revision is not None and inference_version is None:
+            raise _sh.InputError("Pass the inference_version returned by preview_evaluation")
+        handoff = await self._validate_evaluation_dependencies(
+            prepared, preview=False, require_approved_endpoint=require_approved_endpoint
+        )
+        if handoff is not None:
+            require_latest = True
+        return await self._launch_evaluation(
+            principal,
+            prepared,
+            handoff,
+            require_latest=require_latest,
+            default_name=not _wh._clean_opt(name),
+            default_version=inference_version is None,
+        )
+
+    async def _prepare_evaluation(
+        self,
+        principal: rec.Principal,
+        ov: Mapping[str, tp.Any],
+        *,
+        require_latest: bool,
+        key: str | None = None,
+        preview: bool = False,
+    ) -> EvaluationPlan:
+        """Resolve one visible source and the same effective launch inputs for preview and submission."""
+        org_id, project_id = ov.get("org_id"), ov.get("project_id")
+        inference_workflow_id = ov.get("inference_workflow_id")
+        inference_version = ov.get("inference_version")
+        live_endpoint = ov.get("live_endpoint")
+        training_output = ov.get("training_output")
         has_inf = bool(inference_workflow_id and inference_workflow_id.strip())
         has_live = live_endpoint is not None
         if has_inf == has_live:
@@ -719,18 +801,47 @@ class WorkflowsMixin:
                 if not has_inf
                 else "inference_version must be >= 1"
             )
-        ov = locals()
-        explicit_key = _sh._validate_idempotency_key(idempotency_key) if idempotency_key is not None else None
+        explicit_key = _sh._validate_idempotency_key(key) if key is not None else None
         src_wf: rec.WorkflowRecord | None = None
         src_rev: rec.WorkflowRevisionRecord | None = None
+        replay_only = False
+        handoff = None
+        if training_output is not None:
+            if not self.training_handoff_enabled:
+                raise _sh.UnavailableError("Verified training output handoff is not enabled on this plane")
+            if not has_inf or inference_version is None or (not preview and not explicit_key):
+                raise _sh.InputError("Training evaluation requires a pinned inference workflow and Idempotency-Key")
+            if ov["save_as_workflow"] or ov.get("runtime") is not None or ov.get("secret_mounts_override") is not None:
+                raise _sh.InputError("Training evaluation uses the reviewed runtime and cannot create a workflow")
+            # Only the sealed revision and benchmark list are reviewed. Even a
+            # seemingly equivalent override must not silently change the grant.
+            overrides = (
+                "name",
+                "eval_options",
+                "fleet",
+                "shape",
+                "pods",
+                "zone",
+                "tpu_chips",
+                "priority_band",
+                "estimated_duration_seconds",
+                "experiment_id",
+                "run_group",
+                "run_tags",
+            )
+            if any(ov.get(k) is not None for k in overrides) or ov["visibility"] != rec.WorkflowVisibility.PRIVATE:
+                raise _sh.ConflictError("Training evaluation requires private defaults and no overrides")
+            require_latest = True
         async with _sh.read_view(self.repository) as tx:
             if has_inf:
                 assert inference_workflow_id is not None
-                src_wf = await self._wf_load_visible(tx, principal, inference_workflow_id.strip())
-                if src_wf.archived:
-                    raise _sh.ConflictError(
-                        f"workflow {src_wf.id!r} is archived; unarchive it before launching evaluations"
-                    )
+                src_wf = await self._wf_load_visible(
+                    tx,
+                    principal,
+                    inference_workflow_id.strip(),
+                    org_id=org_id if require_latest else None,
+                    project_id=project_id if require_latest else None,
+                )
                 target_org = org_id or src_wf.org_id
                 target_project = project_id or src_wf.project_id
             else:
@@ -740,34 +851,131 @@ class WorkflowsMixin:
                 target_project = project_id
             self.authorizer.require(principal, rec.Permission.SUBMIT, org_id=target_org, project_id=target_project)
             await self._require_registered_scope(tx, target_org, target_project)
-            if src_wf is not None:
-                src_rev = await self._wf_require_rev(tx, src_wf.id, inference_version or src_wf.latest_version)
             scope = _sh._scope(target_org, target_project)
+            if src_wf is not None:
+                version = inference_version or src_wf.latest_version
+                if require_latest and (src_wf.org_id, src_wf.project_id) != (target_org, target_project):
+                    raise _sh.NotFoundError("Inference workflow not found in this project")
+                # Validate the full fingerprint (including the subject) after applying defaults.
+                if explicit_key and (receipt := await tx.get_idempotency(scope, "evaluation.kickoff", explicit_key)):
+                    # Never submit with recovered defaults if the receipt expires between reads.
+                    replay_only = True
+                    original = await tx.get_workload(receipt.resource_id)
+                    if original is None or original.created_by != principal.subject:
+                        raise _sh.ConflictError("Original evaluation receipt is unavailable")
+                    if original.spec.metadata.get("eyvan.inference_workflow_id") != src_wf.id:
+                        raise _sh.ConflictError("Idempotency-Key was already used with a different request")
+                    if not _wh._clean_opt(ov.get("name")):
+                        if receipt.default_workload_name is not None:
+                            ov = {**ov, "name": receipt.default_workload_name}
+                        elif _wh.legacy_evaluation_default(src_wf, original, ov["benchmarks"]):
+                            ov = {**ov, "name": original.spec.name}
+                    if inference_version is None:
+                        if receipt.default_inference_version is not None:
+                            version = receipt.default_inference_version
+                        elif (
+                            receipt.default_workload_name is None
+                            and receipt.resource_type == "evaluation_kickoff"
+                            and original.spec.metadata.get("eyvan.eval_kickoff") == "true"
+                            and "eyvan.inference_version_pinned" not in original.spec.metadata
+                        ):
+                            # Before defaults were recorded, even a custom-named evaluation
+                            # could select latest. The full effective fingerprint must still match.
+                            stored = original.spec.metadata.get("eyvan.inference_workflow_version", "")
+                            if stored.isdecimal() and len(stored) <= 18 and 0 < int(stored) < version:
+                                version = int(stored)
+                elif src_wf.archived:
+                    raise _sh.ConflictError(
+                        f"workflow {src_wf.id!r} is archived; unarchive it before launching evaluations"
+                    )
+                elif require_latest and version != src_wf.latest_version:
+                    raise _sh.ConflictError("Inference workflow revision changed")
+                src_rev = await self._wf_require_rev(tx, src_wf.id, version)
             plan = _wh.assemble_eval_kickoff_plan(
                 ov, principal.subject, target_org, target_project, scope, src_wf, src_rev, explicit_key
             )
-            _wh.validate_secret_mounts_policy(plan.secrets, await tx.get_policy(target_org, target_project))
-            if (
-                prior := await self._wf_check_idem(tx, scope, "evaluation.kickoff", explicit_key, plan.fp)
-            ) is not None and (prior_wl := await tx.get_workload(prior.resource_id)) is not None:
-                sw_id = prior_wl.spec.metadata.get("eyvan.workflow_id")
-                return (
-                    prior_wl,
-                    await tx.get_workflow(sw_id) if sw_id else None,
-                    await tx.get_workflow_launch_by_workload(prior_wl.id) if sw_id else None,
-                    copy.deepcopy(plan.config),
-                    list(plan.benchmarks),
-                    True,
+            if require_latest and src_rev is not None:
+                source_config = src_rev.elarge_config
+                if not any(
+                    _wh.infer_workflow_mode(doc) is rec.EasyDeLWorkflowMode.SERVE
+                    for doc in (source_config, _wh.unwrap_elarge_config(source_config))
+                ):
+                    raise _sh.InputError("Select a saved serving revision, not another evaluation or model recipe")
+            if training_output is not None:
+                plan, handoff = await prepare_handoff(
+                    tx,
+                    self.authorizer,
+                    principal,
+                    plan,
+                    rec.TrainingOutputApproval.model_validate(training_output),
+                    explicit_key or "",
                 )
+        return EvaluationPlan(plan, src_wf, src_rev, handoff, explicit_key, replay_only)
 
-        wl, replayed, res_rt, norm_cfg, canon_yaml = await self._wf_submit_plan(
-            principal, plan, False, "kick off evaluation", "EasyDeL evaluation kickoff"
+    async def _validate_evaluation_dependencies(
+        self, prepared: EvaluationPlan, *, preview: bool, require_approved_endpoint: bool
+    ) -> TrainingHandoff | None:
+        """Check execution policy only for previews and fresh admissions, not receipt reads."""
+        handoff, plan = prepared.handoff, prepared.launch
+        if require_approved_endpoint and plan.live_openai:
+            ref = plan.secrets.get("EVAL_API_KEY")
+            for url in (plan.live_openai, plan.live_anthropic):
+                if url and (
+                    not ref or (plan.org_id, plan.project_id, url, ref) not in self.approved_evaluation_endpoints
+                ):
+                    raise _sh.AuthorizationError("Endpoint and secret reference not approved for this project")
+        if plan.secrets:
+            async with _sh.read_view(self.repository) as tx:
+                _wh.validate_secret_mounts_policy(plan.secrets, await tx.get_policy(plan.org_id, plan.project_id))
+        if handoff is None:
+            return None
+        payload = await self.read_managed_artifact(
+            org_id=plan.org_id, project_id=plan.project_id, uri=handoff.manifest_uri, preview=preview
         )
-        now = rec.utcnow()
+        return handoff.verify_manifest(payload, plan)
+
+    async def _launch_evaluation(
+        self,
+        principal: rec.Principal,
+        prepared: EvaluationPlan,
+        handoff: TrainingHandoff | None,
+        *,
+        require_latest: bool,
+        default_name: bool,
+        default_version: bool,
+    ) -> tuple[
+        rec.WorkloadRecord,
+        rec.WorkflowRecord | None,
+        rec.WorkflowLaunchRecord | None,
+        dict[str, tp.Any],
+        list[str],
+        bool,
+    ]:
+        plan, src_wf, src_rev = prepared.launch, prepared.workflow, prepared.revision
+        target_org, target_project = plan.org_id, plan.project_id
+        scope = _sh._scope(target_org, target_project)
+        # With both inputs explicit neither frozen default is present. Distinguish
+        # these admissions from legacy unpinned receipts without changing their fingerprint.
+        if src_rev and not default_version and not default_name and prepared.transport_key:
+            plan.wl_meta["eyvan.inference_version_pinned"] = "true"
+        inputs, res_rt, norm_cfg, canon_yaml = await self._wf_render_plan(
+            plan, False, "kick off evaluation", "EasyDeL evaluation kickoff"
+        )
         saved_wf: rec.WorkflowRecord | None = None
         saved_launch: rec.WorkflowLaunchRecord | None = None
         async with self.repository.transaction() as tx:
-            if save_as_workflow and plan.saved_wf_id and plan.launch_id:
+            wl, replayed = await self.submit_pool_workload(
+                principal,
+                tx=tx,
+                expected_workflow=(src_wf.id, src_rev.version) if require_latest and src_wf and src_rev else None,
+                handoff=handoff,
+                **inputs,
+            )
+            if handoff is not None:
+                # The handoff writes both replay keys, the artifact reference and launch event.
+                return wl, None, None, norm_cfg, list(plan.benchmarks), replayed
+            now = rec.utcnow()
+            if plan.saved_wf_id and plan.launch_id:
                 ex_wf = await tx.get_workflow(plan.saved_wf_id)
                 ex_launch = await tx.get_workflow_launch_by_workload(wl.id)
                 if ex_wf is not None and ex_launch is not None:
@@ -787,8 +995,18 @@ class WorkflowsMixin:
                         {"version": 1, "mode": saved_wf.mode.value, "benchmarks": list(plan.benchmarks)},
                     )
                     await tx.put_workflow_launch(saved_launch)
-                    await tx.append_event(_wf_launched_event(principal.subject, saved_wf, saved_launch, 1))
-            await self._wf_put_idem(tx, scope, "evaluation.kickoff", explicit_key, plan.fp, "evaluation_kickoff", wl.id)
+                    await tx.append_event(_wh.workflow_launched_event(principal.subject, saved_wf, saved_launch, 1))
+            await self._wf_put_idem(
+                tx,
+                scope,
+                "evaluation.kickoff",
+                prepared.transport_key,
+                plan.fp,
+                "evaluation_kickoff",
+                wl.id,
+                default_name=plan.name if src_rev and default_name else None,
+                default_inference_version=src_rev.version if src_rev and default_version else None,
+            )
             if not replayed:
                 await tx.append_event(
                     _sh.build_audit_event(
@@ -802,7 +1020,7 @@ class WorkflowsMixin:
                             "workload_id": wl.id,
                             "workflow_id": saved_wf.id if saved_wf else None,
                             "inference_workflow_id": src_wf.id if src_wf else None,
-                            "live_endpoint_url": plan.live_openai,
+                            "live_endpoint": plan.live_openai is not None,
                             "benchmarks": list(plan.benchmarks),
                             "fleet": plan.hw.fleet,
                             "shape": plan.hw.shape,
@@ -811,66 +1029,6 @@ class WorkflowsMixin:
                     )
                 )
         return wl, saved_wf, saved_launch, norm_cfg, list(plan.benchmarks), replayed
-
-    async def list_evaluation_runs(
-        self, principal: rec.Principal, *, org_id: str, project_id: str, limit: int = 50
-    ) -> tuple[list[EvaluationRunRow], int]:
-        self.authorizer.require(principal, rec.Permission.READ, org_id=org_id, project_id=project_id)
-        _check_limit(limit)
-        now = rec.utcnow()
-        async with _sh.read_view(self.repository) as tx:
-            wfs: dict[str, rec.WorkflowRecord | None] = {}
-            pools: dict[str, rec.CapacityPoolRecord | None] = {}
-
-            async def _get_wf(wid: str | None) -> rec.WorkflowRecord | None:
-                if not wid:
-                    return None
-                if wid not in wfs:
-                    wfs[wid] = await tx.get_workflow(wid)
-                return wfs[wid]
-
-            matched: list[tuple[rec.WorkloadRecord, rec.WorkflowRecord | None]] = []
-            for wl in sorted(
-                await tx.list_workloads(org_id=org_id, project_id=project_id),
-                key=lambda w: (_wh.aware_utc(w.created_at), w.id),
-                reverse=True,
-            ):
-                lwf = await _get_wf(wl.spec.metadata.get("eyvan.workflow_id"))
-                if _wh.is_eval_workload(wl, lwf):
-                    matched.append((wl, lwf))
-
-            rows: list[EvaluationRunRow] = []
-            for wl, lwf in matched[:limit]:
-                meta = wl.spec.metadata
-                launch = await tx.get_workflow_launch_by_workload(wl.id)
-                pid = meta.get("eyvan_pool") if (launch is None or not launch.fleet or not launch.shape) else None
-                if pid and pid not in pools:
-                    pools[pid] = await tx.get_capacity_pool(pid)
-                inf_id = meta.get("eyvan.inference_workflow_id") or None
-                inf_wf = await _get_wf(inf_id)
-                raw_b = meta.get("eyvan.eval_benchmarks")
-                benches = tuple(s.strip() for s in raw_b.split(",") if s.strip()) if raw_b else ()
-                if not benches and lwf is not None and _wh.can_view_workflow(self.authorizer, principal, lwf):
-                    rv = meta.get("eyvan.workflow_version")
-                    if (
-                        rev := await tx.get_workflow_revision(
-                            lwf.id, int(rv) if rv and rv.isdigit() else lwf.latest_version
-                        )
-                    ) is not None:
-                        benches = _wh.extract_eval_benchmarks_from_config(rev.elarge_config)
-                rows.append(
-                    _wh.build_eval_run_row(
-                        wl,
-                        await tx.list_leases(workload_id=wl.id),
-                        launch,
-                        pools.get(pid) if pid else None,
-                        inf_id,
-                        inf_wf.name if inf_wf and _wh.can_view_workflow(self.authorizer, principal, inf_wf) else None,
-                        benches,
-                        now,
-                    )
-                )
-            return rows, len(matched)
 
 
 __all__ = ("WorkflowDetailView", "WorkflowsMixin")

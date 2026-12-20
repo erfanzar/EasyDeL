@@ -16,6 +16,50 @@ export type AnyMap = Record<string, unknown>;
 
 export type PriorityBand = "production" | "interactive" | "batch";
 export type Severity = "info" | "success" | "warning" | "critical";
+
+export type WatchDeliveryAction = "mute" | "unmute" | "retry";
+export interface WorkloadWatch {
+  watch_id: string;
+  workload_id: string;
+  destination_id: string;
+  event_types: string[];
+  source_sequence: number;
+  attempt: number;
+  expires_at: string;
+  active: boolean;
+  replayed: boolean;
+  delivery: {
+    status: "inbox" | "ready" | "retrying" | "muted" | "dead_letter" | "sending" | "stopped";
+    attempts: number;
+    next_attempt_at: string | null;
+    last_error: string | null;
+    delivered_sequence: number;
+  };
+}
+export interface WatchPage {
+  watches: WorkloadWatch[];
+  destination_ids: string[];
+  next_cursor: string | null;
+}
+export interface WatchAlert {
+  alert_id: string;
+  sequence: number;
+  action: string;
+  signals: string[];
+  restore_confirmed?: boolean;
+  timestamp: string;
+  attempt: number | null;
+  state: string | null;
+  acknowledged: boolean;
+}
+export interface WatchAlertPage {
+  watch_id: string;
+  workload_id: string;
+  alerts: WatchAlert[];
+  next_cursor: string | null;
+  resume_cursor: string;
+}
+
 export type SessionPermission =
   | "read"
   | "submit"
@@ -135,6 +179,26 @@ export type TeamTier = "admin" | "trusted" | "user";
 export type ReclaimPolicy = "requeue" | "stop";
 export type CrossRegionTransferPolicy = "allow" | "warn" | "ban";
 
+export interface LocalGrantSpec extends OrgScope {
+  subject: string;
+  fleet: string;
+  shape: string;
+  reason: string;
+  starts_at: string;
+  expires_at: string;
+  tpu_quota_delta: number;
+  priority_ceiling: number | null;
+}
+export interface LocalGrant extends LocalGrantSpec {
+  id: string;
+  issuer: string;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_by: string | null;
+  revision: number;
+}
+export type LocalGrantResult = { grant: LocalGrant; replayed: boolean };
+
 export interface TeamUserRules
   extends Record<
     "approval_tpu_threshold" | "guaranteed_tpu_units" | "max_tpu_units" | "max_cpu_units" | "max_gpu_units",
@@ -150,6 +214,46 @@ export interface TeamUser extends Record<"subject" | "email" | "display_name" | 
   trusted?: boolean;
   can_borrow?: boolean | null;
 }
+export interface TeamCapacitySnapshot
+  extends Pick<TeamUserRules, "guaranteed_tpu_units" | "max_tpu_units" | "approval_tpu_threshold"> {
+  scope: "account";
+  active_tpu_units: number;
+  active_tpu_by_priority: Partial<Record<PriorityBand, number>>;
+  borrowed_tpu_units: number;
+  remaining_guarantee_tpu_units: number;
+  tpu_units_in_use_or_queued: number;
+  cap_headroom_tpu_units: number | null;
+  can_borrow: boolean;
+  approval_exempt: boolean;
+}
+
+export type ReclaimTarget = { tpu_units: number; required_accelerator_type?: string };
+export type ReclaimRequest = ReclaimTarget & { preview_id: string };
+
+// Only account-level fields belong here, even when the caller can manage the fleet.
+export interface ReclaimPreview {
+  allowed: boolean;
+  issued: boolean;
+  choices: ("wait" | "request_reclaim")[];
+  preview_id: string | null;
+  remaining_guarantee_tpu_units: number;
+  freed_tpu_units: number;
+  checkpoint_ready: boolean;
+  can_requeue: boolean;
+  grace_seconds_min: number | null;
+  grace_seconds_max: number | null;
+}
+
+export interface ReclaimReceipt {
+  allowed: boolean;
+  issued: boolean;
+  replayed: boolean;
+  preview_id: string;
+  idempotency_key: string;
+  receipt_id: string;
+  deadline_at: string;
+}
+
 export interface GovernanceUserSummary
   extends Pick<TeamUserRules, "guaranteed_tpu_units" | "max_tpu_units" | "can_borrow"> {
   subject: string;
@@ -562,6 +666,47 @@ export interface WorkloadProcessStatus {
   [key: string]: unknown;
 }
 
+export type DeviceMetricsQuery = {
+  attempt?: number;
+  window_s?: number;
+  points?: number;
+  offset?: number;
+  end_at?: string;
+};
+export interface DeviceObservation {
+  cell_id: string;
+  host_id: string;
+  device_id: string;
+  platform: string;
+  source: string;
+  latest_at: string | null;
+  stale: boolean;
+  latest: {
+    available: boolean | null;
+    hbm_used_bytes: number | null;
+    hbm_total_bytes: number | null;
+    duty_cycle_percent: number | null;
+    power_watts: number | null;
+    temperature_celsius: number | null;
+    throttled: boolean | null;
+    errors: number | null;
+  };
+  reasons: Record<string, string>;
+  series: Array<null | { samples: number; duty_cycle_percent: number | null; hbm_used_bytes: number | null }>;
+}
+export interface WorkloadDeviceMetrics {
+  workload_id: string;
+  attempt: number;
+  as_of: string;
+  state: "available" | "partial" | "unavailable";
+  reason: string | null;
+  window_s: number;
+  bucket_s: number;
+  latest_at: string | null;
+  next_offset: number | null;
+  devices: DeviceObservation[];
+}
+
 // ---- Tracking & Runs ----
 
 export type RunStatus = "running" | "finished" | "failed" | "crashed" | "cancelled" | "killed" | "aborted" | "unknown";
@@ -590,6 +735,7 @@ export interface RunSummary
   tags: string[];
   status: RunStatus;
   workload_id: string | null;
+  workload_conflict?: boolean;
   last_step: number | null;
   summary: Record<string, unknown>;
   visibility?: RunVisibility;
@@ -903,9 +1049,34 @@ export type AssistantModelDiscovery = { models: string[]; source: "live" | "sugg
 export type OpenRouterSignInStart = { authorize_url: string; expires_at: string };
 export type AssistantMessage = { role: "user" | "assistant"; content: string };
 export type AssistantDraft = OrgScope & { spec: Record<string, unknown> & { name: string } };
-export type ResearchSpend = { chip_hours: number; jobs_submitted: number; rounds: number };
+export type ResearchSpend = {
+  chip_hours: number;
+  jobs_submitted: number;
+  rounds: number;
+  reserved_chip_hours?: number | null;
+  reserved_cost_usd?: number | null;
+  settled_cost_usd?: number | null;
+  price_coverage_complete?: boolean;
+};
 export type ResearchBudget = Record<"max_jobs" | "max_chip_hours" | "max_wall_seconds", number> & {
   max_rounds: number | null;
+  max_cost_usd?: number | null;
+};
+type ResearchAmounts = { chip_hours?: number | null; cost_usd?: number | null };
+export type ResearchObjective = {
+  metric: "loss" | "accuracy" | "eval_loss" | "eval_accuracy";
+  direction: "min" | "max";
+  target: number | null;
+  plateau_rounds: number | null;
+  min_delta: number;
+};
+export type ResearchScore = {
+  job_index: number;
+  value: number;
+  source: "progress_report" | "training_log";
+  attempt: number;
+  step: number | null;
+  rank: number | null;
 };
 export type ResearchPlanNote = { t: string | null; kind: string; text: string };
 export type ResearchPlanState =
@@ -972,10 +1143,16 @@ export interface ResearchPlanSummary
   subject: string;
   state: ResearchPlanState;
   iterate: boolean;
+  payer?: "project_workload_budget";
+  iteration_payer?: "configured_provider_account" | null;
   current_round: number;
   jobs_planned: number;
   budget: ResearchBudget;
   spent: ResearchSpend;
+  objective?: ResearchObjective | null;
+  committed?: ResearchAmounts;
+  remaining?: ResearchAmounts & { jobs?: number };
+  measured_overshoot?: { chip_hours?: number | null; settled_cost_usd?: number | null };
 }
 export interface ResearchPlanJob {
   index: number;
@@ -984,17 +1161,23 @@ export interface ResearchPlanJob {
   spec: Record<string, unknown>;
   state: string;
   workload_id?: string;
+  is_evaluation?: boolean;
   failure_reason?: string | null;
   error?: string | null;
   submitted_at?: string | null;
+  loss?: { final: number | null } | null;
+  score?: ResearchScore | null;
 }
 export interface ResearchPlan extends ResearchPlanSummary {
   goal: string;
   jobs: ResearchPlanJob[];
   workload_ids: string[];
-  remaining: { jobs: number; chip_hours: number };
+  remaining: ResearchAmounts & { jobs: number };
   notes: ResearchPlanNote[];
 }
+// Owners can stop a plan even after losing READ. The receipt grants no access to its details.
+export type ResearchStopReceipt = Pick<ResearchPlanSummary, "id" | "state">;
+export type ResearchStopResult<T extends ResearchPlanSummary = ResearchPlan> = T | ResearchStopReceipt;
 
 type AssistantArtifacts = { drafts: AssistantDraft[]; requests: TeamRequest[]; plans?: ResearchPlanSummary[] };
 type AssistantTurnCore = AssistantArtifacts & {
@@ -1461,6 +1644,26 @@ export interface EvalKickoffRequest extends LaunchHardwareOverrides {
   save_as_workflow?: boolean;
   visibility?: WorkflowVisibility;
 }
+export interface EvaluationPreflight extends OrgScope {
+  review_id: string;
+  submitted: false;
+  target: "workflow" | "live_endpoint";
+  inference_workflow_id: string | null;
+  inference_version: number | null;
+  benchmarks: string[];
+  hardware: { fleet: string; shape: string; pods: number; zone: string | null };
+  eligibility: { approval_required: boolean; placeable_now: boolean | null; requires_preemption?: boolean };
+  locality: {
+    named_asset_count: number;
+    preferred_cell_count: number;
+    cross_region_transfer_policy: "allow" | "warn" | "ban";
+  };
+  estimated_duration_seconds: number;
+  max_retries: number;
+  estimated_cost: number | null;
+  estimated_cost_with_retries: number | null;
+  budget_blocked: boolean | null;
+}
 export type EvalKickoffResponse = {
   workload: WorkloadDetail | AnyMap;
   workflow: WorkflowRecord | null;
@@ -1481,6 +1684,12 @@ export interface EvaluationRunSummary
   raw_metrics: AnyMap;
 }
 export type EvaluationListResponse = { items: EvaluationRunSummary[]; total: number };
+export interface EvaluationRunDetail extends EvaluationRunSummary {
+  launch_id: string | null;
+  inference_version: number | null;
+  tracker: "available" | "unconfigured" | "unavailable";
+  missing_benchmarks: string[];
+}
 
 // ---- Managed Inference ----
 
@@ -1571,6 +1780,7 @@ export interface InferenceDeploymentRecord
     Record<"id" | "slug" | "name" | "description" | "owner", string>,
     Record<"coordinator_workload_id" | "api_key_prefix" | "api_key_rotated_at", string> {
   state: InferenceDeploymentState;
+  reviewed_hourly_limit?: number | null;
   desired_replicas: number;
   revision: number;
   engine_spec: InferenceEngineSpec;
@@ -1634,6 +1844,30 @@ export type InferenceDeploymentDetailResponse = InferenceDeploymentListItem & {
 
 type EngineSpecPatch = Partial<InferenceEngineSpec> & { engine: InferenceEngineKind; model?: string };
 type CapacityPolicyPatch = Partial<InferenceCapacityPolicy> & { shape: string };
+export interface InferenceApprovalSpec {
+  slug: string;
+  name: string;
+  max_hourly_cost: number;
+  evaluation?: { workload_id: string; generation: number };
+  engine_spec: { workflow_id: string; workflow_version: number };
+  capacity_policy: { fleet: string; shape: string; pods: number };
+  autoscale_policy: Pick<InferenceAutoscalePolicy, "min_replicas" | "target_replicas" | "max_replicas">;
+}
+export type InferenceLifecycleChange = { deployment_id: string; revision: number; updated_at: string } & (
+  | { action: "scale"; desired_replicas: number; replica_id?: never }
+  | { action: "drain"; replica_id: string; desired_replicas?: never }
+  | { action: "pause" | "resume" | "retire"; desired_replicas?: never; replica_id?: never }
+);
+export type InferenceApprovalRequest = InferenceApprovalSpec & { expected_subject: string };
+export type InferenceLifecycleRequest = InferenceLifecycleChange & { expected_subject: string };
+export interface InferenceLifecycleReceipt {
+  approval_id: string;
+  expires_at: string;
+}
+export interface InferenceApprovalReceipt extends InferenceLifecycleReceipt {
+  max_pods: number;
+}
+
 export interface InferenceDeploymentUpdateRequest {
   name?: string;
   description?: string;

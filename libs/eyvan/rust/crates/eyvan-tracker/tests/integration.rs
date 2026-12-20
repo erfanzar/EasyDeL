@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! In-process integration tests for GCS store, SQLite WAL index, and all 16 Axum routes.
+//! In-process integration tests for GCS store, SQLite WAL index, and Axum routes.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -21,7 +21,7 @@ use url::Url;
 
 use eyvan_tracker::api::{build_router, AppState};
 use eyvan_tracker::format::{blob_key, encode_segment, SegmentName};
-use eyvan_tracker::index::TrackingIndex;
+use eyvan_tracker::index::{RunScope, TrackingIndex};
 use eyvan_tracker::store::{
     GcsAuthMode, GcsTrackingStore, LocalTrackingStore, StoreError, TrackingStore,
 };
@@ -167,6 +167,15 @@ async fn test_gcs_store_pagination_token_caching_redaction_and_size_limit() {
     assert_eq!(scan.ingested_segments, 2);
     assert_eq!(scan.errors, 0);
 
+    // The in-memory index has only the writer connection. Reading headers must
+    // not try to acquire its mutex again while the page holds the read guard.
+    let mut router = build_router(AppState::new(store, index, None));
+    let uri = "/api/v1/tracking/runs/run/samples?org_id=org&project_id=project&key=loss";
+    let (status, headers, _) = send_req(&mut router, uri, None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-eyvan-run-visibility"], "private");
+    assert_eq!(headers["x-eyvan-run-owner"], "alice@example.com");
+
     // Verify 403 error message never leaks token.
     *fail_status.lock().unwrap() = Some(403);
     let err = gcs.list("").await.unwrap_err().to_string();
@@ -197,7 +206,93 @@ async fn test_gcs_store_pagination_token_caching_redaction_and_size_limit() {
 }
 
 #[tokio::test]
-async fn test_all_16_routes_auth_headers_gzip_and_blobs() {
+async fn delayed_private_start_is_visible_without_local_scan_invalidation() {
+    let dir = std::env::temp_dir().join(format!("eyvan-tracker-late-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let root = dir.join("store");
+    let run = root.join("org/project/run");
+    std::fs::create_dir_all(run.join("scalars")).unwrap();
+    let seg = SegmentName::new(1, 0, "bbbbbbbbbbbb".into(), 0)
+        .unwrap()
+        .filename();
+    std::fs::write(
+        run.join("scalars").join(&seg),
+        encode_segment(&[json!({"step":1, "t":2.0, "v":{"loss":0.25}})]).unwrap(),
+    )
+    .unwrap();
+    let store = TrackingStore::Local(LocalTrackingStore::new(&root).unwrap());
+    let path = dir.join("index.sqlite3");
+    let reader = Arc::new(TrackingIndex::open_with_pool_size(&path, 1).unwrap());
+    let writer = Arc::new(TrackingIndex::open(&path).unwrap());
+    assert_eq!(writer.scan(&store).await.unwrap().ingested_segments, 1);
+    let mut router = build_router(AppState::new(store.clone(), Arc::clone(&reader), None));
+    let scope = RunScope("org", "project", "run");
+    let access = || reader.run_access_metadata(scope).unwrap().unwrap();
+    assert_eq!(access().visibility, "team");
+    let uri = "/api/v1/tracking/runs/run/samples?org_id=org&project_id=project&key=loss";
+    let (status, headers, before) = send_req(&mut router, uri, None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-eyvan-run-visibility"], "team");
+
+    // A commit is observable before (or without) any scan-completion callback
+    // on the reader. A metadata-only segment does not change scalar revision.
+    std::fs::create_dir(run.join("meta")).unwrap();
+    std::fs::write(
+        run.join("meta").join(seg),
+        encode_segment(&[json!({
+            "op": "start", "t": 1.0, "owner": "alice smith",
+            "visibility": "private", "workload_id": "wl/42"
+        })])
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(writer.scan(&store).await.unwrap().ingested_segments, 1);
+    let (status, headers, after) = send_req(&mut router, uri, None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after, before);
+    assert_eq!(headers["x-eyvan-run-visibility"], "private");
+    assert_eq!(headers["x-eyvan-run-owner"], "alice%20smith");
+    assert_eq!(headers["x-eyvan-workload-id"], "wl%2F42");
+    assert_eq!(access().visibility, "private");
+
+    // Missing metadata is supported; an unreadable start must not become team-visible.
+    for payload in ["{", "[]"] {
+        let changed = rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE metadata SET payload=?1 WHERE op='start'", [payload])
+            .unwrap();
+        assert_eq!(changed, 1);
+        for endpoint in [
+            uri,
+            "/api/v1/tracking/runs/run?org_id=org&project_id=project",
+            "/api/v1/tracking/runs?org_id=org&project_id=project",
+        ] {
+            let (status, headers, body) = send_req(&mut router, endpoint, None, false).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!headers.keys().any(|key| key.as_str().starts_with("x-eyvan-")));
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error, json!({"detail": "Tracking index query failed"}));
+        }
+    }
+
+    // A readable page is not a successful response if access lookup fails.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE metadata RENAME TO unavailable_metadata")
+        .unwrap();
+    assert!(reader.samples(scope, "loss", 1, 0).unwrap().is_some());
+    let (status, headers, body) = send_req(&mut router, uri, None, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!headers.contains_key("x-eyvan-run-visibility"));
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["detail"], "Tracking index query failed");
+    assert!(error.get("samples").is_none());
+    drop((router, writer, reader));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn test_all_routes_auth_headers_gzip_and_blobs() {
     let dir =
         std::env::temp_dir().join(format!("eyvan-tracker-api-int-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -236,7 +331,7 @@ async fn test_all_16_routes_auth_headers_gzip_and_blobs() {
     );
     write_seg(
         "scalars",
-        vec![json!({"step": 1, "t": 102.0, "v": {"loss": 0.25}, "x": {"frames": 10}})],
+        vec![json!({"step": 1, "t": 102.0, "v": {"loss": 0.25}, "x": {"frames": 10}}); 51],
     );
     write_seg(
         "hist",
@@ -317,11 +412,12 @@ async fn test_all_16_routes_auth_headers_gzip_and_blobs() {
     assert_eq!(headers.get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
     assert!(!String::from_utf8_lossy(&body).contains("synthetic-secret"));
 
-    // 3. All 15 authenticated routes return 200 + X-Eyvan-* headers on /runs/{run_id}*
+    // 3. All authenticated routes return 200 + X-Eyvan-* headers on /runs/{run_id}*
     let routes = [
         format!("/api/v1/tracking/runs?{scope}"),
         format!("/api/v1/tracking/runs/run?{scope}"),
         format!("/api/v1/tracking/runs/run/series?{scope}&key=loss"),
+        format!("/api/v1/tracking/runs/run/samples?{scope}&key=loss"),
         format!("/api/v1/tracking/runs/run/histograms?{scope}&key=adv"),
         format!("/api/v1/tracking/runs/run/episodes?{scope}"),
         format!("/api/v1/tracking/runs/run/episodes/curve?{scope}"),
@@ -344,6 +440,40 @@ async fn test_all_16_routes_auth_headers_gzip_and_blobs() {
             assert_eq!(headers.get("x-eyvan-workload-id").unwrap(), "wl%2F42");
         }
     }
+
+    let samples = format!("/api/v1/tracking/runs/run/samples?{scope}");
+    let uri = format!("{samples}&key=loss");
+    let (st, _, _) = send_req(&mut router, &uri, None, false).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, body) = send_req(&mut router, &uri, auth, false).await;
+    assert_eq!(st, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page["samples"].as_array().unwrap().len(), 50);
+    assert_eq!(page["offset"], 0);
+    assert_eq!(page["has_more"], true);
+    for query in [
+        "",
+        "&key=",
+        "&key=bad%20key",
+        "&key=loss&key=loss",
+        "&key=loss&limit=0",
+        "&key=loss&limit=101",
+        "&key=loss&limit=1.5",
+        "&key=loss&limit=%2B1",
+        "&key=loss&limit=%D9%A1",
+        "&key=loss&offset=%2B1",
+        "&key=loss&offset=-1",
+        "&key=loss&offset=9007199254740992",
+        "&key=loss&offset=1.0",
+        "&key=loss&rank=0",
+        "&key=loss&revision=abc",
+    ] {
+        let (st, _, _) = send_req(&mut router, &format!("{samples}{query}"), auth, false).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let (st, headers, _) = send_req(&mut router, &uri.replace("=org", "=other"), auth, false).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(!headers.contains_key("x-eyvan-run-visibility"));
 
     // 4. Blob security headers + content
     let (st, headers, body) = send_req(

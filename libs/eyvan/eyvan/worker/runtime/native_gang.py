@@ -28,6 +28,7 @@ from eyvan.worker.distributed_environment import (
     GpuDevicePlan,
     GpuRankLayout,
     plan_gpu_devices,
+    rank_checkpoint_uri,
 )
 from eyvan.worker.runtime import _native_fanout as _nf
 from eyvan.worker.runtime import _runtime_common as _rc
@@ -100,6 +101,7 @@ class _GangWorker:
     gpu_devices: int | None = None
     gpu_model: str | None = None
     jax_cluster_detection: JaxClusterDetectionMode = JaxClusterDetectionMode.EXPLICIT
+    cell_rank: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,8 +169,8 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
             raise ValueError("native gang execution requires at least two execution cells")
         if len({m.cell_id for m in ordered}) != len(ordered):
             raise ValueError("native gang execution cell IDs must be unique")
-        flattened = [(m, ci, ep.rstrip("/")) for ci, m in enumerate(ordered) for ep in m.endpoints]
-        endpoints = tuple(ep for _, _, ep in flattened)
+        flattened = [(m, ci, r, ep.rstrip("/")) for ci, m in enumerate(ordered) for r, ep in enumerate(m.endpoints)]
+        endpoints = tuple(ep for _, _, _, ep in flattened)
         self._coordinator_host, self._coordinator_address = _nf._validate_fanout_endpoints(
             endpoints,
             clients,
@@ -201,10 +203,11 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
                 m.gpu_devices_per_host,
                 m.gpu_model,
                 m.jax_cluster_detection,
+                cell_rank=r,
             )
-            for (m, ci, ep), c in zip(flattened, clients or (None,) * len(flattened), strict=True)
+            for (m, ci, r, ep), c in zip(flattened, clients or (None,) * len(flattened), strict=True)
         )
-        gpu_devs = [m.gpu_devices_per_host for m, _, _ in flattened if m.gpu_devices_per_host is not None]
+        gpu_devs = [m.gpu_devices_per_host for m, _, _, _ in flattened if m.gpu_devices_per_host is not None]
         self.gpu_plan: GpuDevicePlan | None = (
             plan_gpu_devices(gpu_devs, rank_hosts=rank_hosts if all(rank_hosts) else None) if all(declared_gpu) else None
         )
@@ -267,6 +270,7 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
             initialization=self.initialization,
             label="native gang",
             member_cell_id=worker.cell_id,
+            cell_rank=worker.cell_rank,
             strip_gpu=self.gpu_plan is not None,
             extra_env=extra,
         )
@@ -294,7 +298,7 @@ class NativeGangExecutor(_nf._NativeFanoutBase):
                 r,
                 w,
                 _nf._observe_worker(w.executor, remote_id, w.endpoint),
-                None if ckpt_base is None else _rc.rank_checkpoint_uri(ckpt_base, r),
+                None if ckpt_base is None else rank_checkpoint_uri(ckpt_base, r),
             )
             for r, w in enumerate(self._workers)
         ]

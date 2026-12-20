@@ -26,6 +26,7 @@ modules =
     eyvan.server.service._control_plane.cells
     eyvan.server.service._control_plane.child_submission
     eyvan.server.service._control_plane.estimates
+    eyvan.server.service._control_plane.evaluations
     eyvan.server.service._control_plane.events
     eyvan.server.service._control_plane.expansion
     eyvan.server.service._control_plane.federation
@@ -34,15 +35,20 @@ modules =
     eyvan.server.service._control_plane.inference
     eyvan.server.service._control_plane.lease_settlement
     eyvan.server.service._control_plane.leases
+    eyvan.server.service._control_plane.local_grants
     eyvan.server.service._control_plane.policies
+    eyvan.server.service._control_plane.receipts
     eyvan.server.service._control_plane.reporting
     eyvan.server.service._control_plane.research
+    eyvan.server.service._control_plane.reservations
+    eyvan.server.service._control_plane.reviewed_deployments
     eyvan.server.service._control_plane.scheduling
     eyvan.server.service._control_plane.services
     eyvan.server.service._control_plane.submission
     eyvan.server.service._control_plane.team_requests
     eyvan.server.service._control_plane.tenancy
     eyvan.server.service._control_plane.transactions
+    eyvan.server.service._control_plane.watches
     eyvan.server.service._control_plane.webhooks
     eyvan.server.service._control_plane.workload_lifecycle
     eyvan.server.service._control_plane.workload_settlement

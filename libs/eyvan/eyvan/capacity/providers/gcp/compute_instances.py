@@ -48,6 +48,7 @@ from eyvan.capacity.providers._common import (
 from eyvan.capacity.providers.gcp.native_worker_ingress import NativeWorkerEndpointMode, endpoint_mode_from_metadata
 from eyvan.capacity.providers.gcp.queued_resources import (
     BOOTSTRAP_EGRESS_MODES,
+    GcloudCapacityProvider,
     GcloudError,
     ProviderObservation,
     ProviderOptionValue,
@@ -603,9 +604,10 @@ class GcloudNativeWorkerArtifactAccessStore(_ComputeGcloudBase):
         )
 
 
-class GcloudComputeProvider(_ComputeGcloudBase):
+class GcloudComputeProvider(GcloudCapacityProvider):
     """Idempotent, ownership-checked Compute Engine instance lifecycle."""
 
+    _default_runner = staticmethod(_runner)
     _transient_delete_errors = (GcloudError, subprocess.TimeoutExpired)
 
     def __init__(self, *, runner: Runner = _runner, delete_wait_timeout_s: float = 600):
@@ -743,16 +745,23 @@ class GcloudComputeProvider(_ComputeGcloudBase):
             f"could not create Compute instance {spec.name}",
         )
 
-    def delete(self, name: str, *, project: str, zone: str, management_uid: str | None = None) -> None:
-        def verify_owner(existing: ComputeInstance) -> None:
-            labels = existing.raw.get("labels") if is_json_object(existing.raw.get("labels")) else {}
-            if not isinstance(management_uid, str) or not management_uid or labels.get("eyvan-uid") != management_uid:
-                raise GcloudError(f"refusing to delete Compute instance {name!r} without its Eyvan ownership UID")
+    def delete(self, name: str, *, project: str, zone: str, management_uid: str | None = None) -> bool:
+        existing = self.describe(name, project=project, zone=zone)
+        if existing is None:
+            return False
+        labels = existing.raw.get("labels")
+        if (
+            existing.name != name
+            or not isinstance(management_uid, str)
+            or not management_uid.strip()
+            or not is_json_object(labels)
+            or labels.get("eyvan-uid") != management_uid
+        ):
+            raise GcloudError(f"refusing to delete Compute instance {name!r} without its Eyvan ownership UID")
 
-        self._idempotent_delete(
-            lambda: self.describe(name, project=project, zone=zone),
-            verify_owner,
+        return self._delete_owned(
             ("compute", "instances", "delete", name, "--zone", zone, "--project", project, "--quiet"),
+            lambda: self.describe(name, project=project, zone=zone) is not None,
             f"Compute instance {name!r}",
             f"could not delete Compute instance {name}",
         )

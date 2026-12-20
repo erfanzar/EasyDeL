@@ -16,13 +16,26 @@ from eyvan.records import (
     InferenceCapacityPolicy,
     InferenceDecisionRecord,
     InferenceDeploymentRecord,
+    InferenceDeploymentState,
     InferenceDrainPolicy,
+    InferenceEngineKind,
     InferenceEngineSpec,
     InferenceReplicaRecord,
+    InferenceRouterPolicy,
     InterruptionKind,
     InterruptionSource,
 )
 from eyvan.server.api._http import StrictModel
+from eyvan.server.service.deployment_review import DeploymentChange, DeploymentReview
+
+
+class DeploymentApprovalRequest(DeploymentReview):
+    # A browser precondition, not part of the spec an agent may subsequently replay.
+    expected_subject: str = Field(min_length=1, max_length=256, exclude=True)
+
+
+class LifecycleApprovalRequest(DeploymentChange):
+    expected_subject: str = Field(min_length=1, max_length=256, exclude=True)
 
 
 class InferenceDeploymentCreateRequest(StrictModel):
@@ -100,8 +113,61 @@ class InferenceTelemetryPoint(_FleetMetricsBase):
     desired_replicas: int = 0
 
 
+class InferenceDeploymentResponse(StrictModel):
+    """Dashboard fields only; stored key material never belongs in the HTTP response."""
+
+    id: str
+    org_id: str
+    project_id: str
+    name: str
+    description: str
+    owner: str
+    slug: str
+    coordinator_workload_id: str
+    state: InferenceDeploymentState
+    reviewed_hourly_limit: float | None = None
+    desired_replicas: int
+    revision: int
+    engine_spec: InferenceEngineSpec
+    capacity_policy: InferenceCapacityPolicy
+    drain_policy: InferenceDrainPolicy
+    autoscale_policy: InferenceAutoscalePolicy
+    router_policy: InferenceRouterPolicy
+    api_key_prefix: str
+    api_key_rotated_at: datetime
+    last_request_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_record(cls, deployment: InferenceDeploymentRecord, *, can_manage: bool) -> InferenceDeploymentResponse:
+        view = cls.model_validate(deployment, from_attributes=True)
+        if not can_manage:
+            view.api_key_prefix = "<redacted>"
+            # Rebuild from display fields so new runtime inputs stay private by default.
+            spec = deployment.engine_spec
+            view.engine_spec = InferenceEngineSpec(
+                engine=spec.engine,
+                model=spec.effective_served_name or deployment.slug,
+                served_model_name=spec.served_model_name,
+                model_aliases=spec.model_aliases,
+                port=spec.port,
+                dtype=spec.dtype,
+                max_model_len=spec.max_model_len,
+                max_num_seqs=spec.max_num_seqs,
+                max_num_batched_tokens=spec.max_num_batched_tokens,
+                hbm_utilization=spec.hbm_utilization,
+                tensor_parallel_size=spec.tensor_parallel_size,
+                enable_prefix_caching=spec.enable_prefix_caching,
+                reasoning_parser=spec.reasoning_parser,
+                tool_parser=spec.tool_parser,
+                command_override="<redacted>" if spec.engine is InferenceEngineKind.CUSTOM else None,
+            )
+        return view
+
+
 class _DeploymentEnvelope(StrictModel):
-    deployment: InferenceDeploymentRecord
+    deployment: InferenceDeploymentResponse
     unified_endpoint_path: str = "/inference/v1"
     deployment_endpoint_path: str
 

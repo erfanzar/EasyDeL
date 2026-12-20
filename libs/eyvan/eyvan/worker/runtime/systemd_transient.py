@@ -25,6 +25,8 @@ from pathlib import Path
 from eyvan._internal.json_types import JsonObject, JsonValue
 from eyvan.capacity.drivers.base import ExecutionWorkloadObservation, ExecutionWorkloadStatus, MutationContext
 from eyvan.secrets import redact_secret_material
+from eyvan.worker.device_probe import DEVICE_SCOPES_KEY, DeviceLaunch, device_launch_fields
+from eyvan.worker.distributed_environment import rank_checkpoint_uri as _rank_checkpoint_uri
 from eyvan.worker.runtime import _runtime_common as _rc
 from eyvan.worker.runtime._multihost_site import (
     CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
@@ -43,7 +45,6 @@ _MULTIHOST_SITE_PATH = _rc.MULTIHOST_SITE_PATH
 _checkpoint_rank = _rc.checkpoint_rank
 _fsync_directory = _rc.fsync_directory
 _optional_int = _rc.optional_int
-_rank_checkpoint_uri = _rc.rank_checkpoint_uri
 _rank_profile_uri = _rc.rank_profile_uri
 
 _RECOVERABLE_CGROUP_INDETERMINATE = "cannot observe systemd workload cgroup before completion"
@@ -75,7 +76,7 @@ _DEPENDENCY_ENTRY_SCRIPT_SUFFIX = "/dependency_entry.py"
 _SHOW_PROPERTIES = tuple(
     "LoadState ActiveState SubState Result ExecMainCode ExecMainStatus ControlGroup MainPID".split()
 )
-_PROTECTED_RECORD_FIELDS = frozenset(
+_PROTECTED_RECORD_FIELDS = {DEVICE_SCOPES_KEY} | frozenset(
     "remote_id unit_name status message generation fencing_token idempotency_key incarnation retire_keys retired "
     "retire_cleanup_pending entrypoint environment metadata secret_bearing exit_type_cgroup boot_id stop_requested "
     "created_at updated_at started_at finished_at".split()
@@ -480,6 +481,11 @@ class SystemdTransientServiceExecutor:
 
     def _workload_fence_path(self, workload_id: str) -> Path:
         return self.workloads_dir / f"{_rc.record_name(workload_id)}.json"
+
+    def device_launch(self, remote_id: str, workload_id: str) -> DeviceLaunch | None:
+        return DeviceLaunch.from_record(
+            remote_id, self._read_locked_record(remote_id), _load_json(self._workload_fence_path(workload_id))
+        )
 
     def _environment_file_path(self, remote_id: str) -> Path:
         return self.env_dir / f"{_rc.record_name(remote_id)}.env"
@@ -969,6 +975,7 @@ class SystemdTransientServiceExecutor:
                 secret_bearing=secret_bearing,
                 exit_type_cgroup=self._use_exit_type_cgroup,
                 boot_id=boot_id if isinstance(boot_id, str) and boot_id else None,
+                **device_launch_fields(spec, remote_id, workload_id, context.generation),
                 **record_fields,
             )
             _atomic_write_json(record_path, record)

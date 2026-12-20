@@ -17,7 +17,7 @@ import typing as tp
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from functools import lru_cache
 from operator import attrgetter
@@ -68,6 +68,7 @@ from eyvan.server.persistence.base import (
     ArtifactProtectionCounts,
     CrudDef,
     GetByDef,
+    LeaseAlreadyExists,
     ListDef,
     ReadOnlyQueryResult,
     ReadOnlyQueryUnsupported,
@@ -82,7 +83,7 @@ from eyvan.server.persistence.base import (
 from eyvan.server.persistence.sqlalchemy_models import Base
 from eyvan.server.service.federation import BudgetGrantRecord, PlanePeerRecord, QuotaGrantRecord
 
-SCHEMA_REVISION = "0026_inference_deployments"
+SCHEMA_REVISION = "0029_cell_reservations"
 SQLITE_WAL_PRAGMAS: tp.Final[tuple[str, ...]] = (
     "PRAGMA busy_timeout = 30000",
     "PRAGMA journal_mode = WAL",
@@ -421,6 +422,7 @@ _TABLE_SPECS: tp.Final[dict[str, _TableSpec]] = {
         _spec(m.WorkloadRow, rec.WorkloadRecord),
         _spec(m.CellRow, rec.CellRecord),
         _spec(m.CapacityPoolRow, rec.CapacityPoolRecord),
+        _spec(m.CellReservationRow, rec.CellReservationRecord),
         _spec(m.LeaseRow, rec.LeaseRecord),
         _spec(
             m.PolicyRow, rec.PolicyRecord, overrides={"id": lambda r: _composite_key("policy", r.org_id, r.project_id)}
@@ -443,10 +445,23 @@ _TABLE_SPECS: tp.Final[dict[str, _TableSpec]] = {
                 "expires_at": r.expires_at,
             },
         ),
+        _spec(m.LocalGrantRow, rec.LocalGrantRecord, overrides={"created_at": lambda r: r.created_at.astimezone(UTC)}),
         _spec(m.UserRow, rec.UserRecord, flush=True),
         _spec(m.InviteRow, rec.InviteRecord, flush=True),
         _spec(m.ApiTokenRow, rec.ApiTokenRecord, flush=True),
         _spec(m.TeamRequestRow, rec.TeamRequestRecord),
+        # SQLite drops offsets when binding DateTime. Keep indexed comparisons
+        # in UTC at full precision without wrapping columns in SQL functions.
+        _spec(
+            m.WorkloadWatchRow,
+            rec.WorkloadWatchRecord,
+            overrides={
+                "expires_at": lambda r: r.expires_at.astimezone(UTC),
+                "stopped_at": lambda r: r.stopped_at and r.stopped_at.astimezone(UTC),
+                "delivery_due_at": lambda r: r.delivery_due_at and r.delivery_due_at.astimezone(UTC),
+            },
+        ),
+        _spec(m.AlertAcknowledgmentRow, rec.AlertAcknowledgmentRecord),
         _spec(m.AssistantProviderRow, rec.AssistantProviderRecord),
         _spec(m.AssistantConversationRow, rec.AssistantConversationRecord),
         _spec(m.ResearchPlanRow, rec.ResearchPlanRecord),
@@ -750,6 +765,23 @@ class SqlAlchemySession(RepositorySession):
         self._expire_orm_if_loaded()
         return len(ids)
 
+    async def insert_lease(self, lease: rec.LeaseRecord) -> None:
+        # A buffered upsert must neither hide an existing ID nor replace a concurrent winner.
+        await self.flush(only="leases")
+        table = m.LeaseRow.__table__
+        params = _TABLE_SPECS["leases"].extract(lease)
+        conn = await self._conn()
+        if self._fast_dialect is None:
+            await conn.execute(insert(table), {**params, "data": _dump(lease)})
+        else:
+            stmt = (pg_insert if self._fast_dialect == "postgresql" else sqlite_insert)(table)
+            stmt = stmt.values(data=_data_bind(self._fast_dialect)).on_conflict_do_nothing(index_elements=[table.c.id])
+            result = await conn.execute(stmt, {**params, "data": lease.model_dump_json()})
+            if result.rowcount != 1:
+                raise LeaseAlreadyExists
+        self._wrote = True
+        self._expire_orm_if_loaded()
+
     # --- Custom queries (JSON-path filters, cascades, bounded sequences) ---
 
     async def list_workloads_created_by(
@@ -779,6 +811,52 @@ class SqlAlchemySession(RepositorySession):
             "cells",
             clauses=(m.CellRow.data["autoscale_request_workload_id"].as_string() == workload_id,),
             order_by=(m.CellRow.id,),
+        )
+
+    async def list_personal_watches(
+        self,
+        *,
+        subject: str,
+        org_id: str,
+        project_id: str,
+        now: datetime,
+        workload_id: str | None = None,
+        after_id: str | None = None,
+        limit: int = 51,
+    ) -> list[rec.WorkloadWatchRecord]:
+        row = m.WorkloadWatchRow
+        clauses = [
+            row.subject == subject,
+            row.org_id == org_id,
+            row.project_id == project_id,
+            row.stopped_at.is_(None),
+            row.expires_at > now.astimezone(UTC),
+        ]
+        if workload_id is not None:
+            clauses.append(row.workload_id == workload_id)
+        if after_id is not None:
+            clauses.append(row.id > after_id)
+        return await self._list(
+            "workload_watches",
+            clauses=clauses,
+            order_by=(row.id,),
+            limit=max(0, limit),
+            post_filter=lambda w: w.subject == subject and w.org_id == org_id and w.project_id == project_id,
+        )
+
+    async def list_due_watch_deliveries(self, *, now: datetime, limit: int = 50) -> list[rec.WorkloadWatchRecord]:
+        row = m.WorkloadWatchRow
+        now = now.astimezone(UTC)
+        return await self._list(
+            "workload_watches",
+            clauses=(
+                row.stopped_at.is_(None),
+                row.expires_at > now,
+                row.delivery_due_at.is_not(None),
+                row.delivery_due_at <= now,
+            ),
+            order_by=(row.delivery_due_at, row.id),
+            limit=max(0, limit),
         )
 
     async def delete_workflow(self, workflow_id: str) -> None:
@@ -1212,22 +1290,63 @@ class SqlAlchemySession(RepositorySession):
         )
 
     async def prune_events(self, *, before: datetime, limit: int = 1000) -> int:
-        return await self._prune_by_pk(
-            m.AuditEventRow,
-            m.AuditEventRow.sequence,
-            (m.AuditEventRow.occurred_at.is_not(None), m.AuditEventRow.occurred_at < before),
-            m.AuditEventRow.sequence,
-            limit,
-        )
+        if limit <= 0:
+            return 0
+        await self.flush()
+        events = m.AuditEventRow
+        before = before.astimezone(UTC)
+        # Preserve timestamp-only retention without watches. Capture the high
+        # watermark in the same snapshot so a concurrent watch creation and
+        # its subsequent events cannot enter that unrestricted prune.
+        watched = select(m.WorkloadWatchRow.id).exists()
+        latest, has_watches = (await self.session.execute(select(func.max(events.sequence), watched))).one()
+        if latest is None:
+            return 0
+        if not has_watches:
+            return await self._prune_by_pk(
+                events, events.sequence, (events.sequence <= latest, events.occurred_at < before), events.sequence, limit
+            )
+        # Scan a bounded primary-key page, not a timestamp-filtered page: a
+        # backdated append after a retained watch anchor must remain readable.
+        page = select(events.sequence, events.occurred_at < before).order_by(events.sequence).limit(limit)
+        removed = 0
+        last = None
+        for sequence, expired in await self.session.execute(page.with_for_update()):
+            if not expired:
+                break
+            last = sequence
+            removed += 1
+        if last is not None:
+            await self.session.execute(delete(events).where(events.sequence <= last))
+            self._wrote = True
+        return removed
 
     async def prune_idempotency(self, *, before: datetime, limit: int = 1000) -> int:
         return await self._prune_by_pk(
             m.IdempotencyRow,
             m.IdempotencyRow.id,
-            (m.IdempotencyRow.created_at.is_not(None), m.IdempotencyRow.created_at < before),
+            (
+                m.IdempotencyRow.operation != rec.TRAINING_EVALUATION_OPERATION,
+                m.IdempotencyRow.created_at.is_not(None),
+                m.IdempotencyRow.created_at < before,
+            ),
             m.IdempotencyRow.created_at,
             limit,
         )
+
+    async def prune_workload_watches(self, *, before: datetime, limit: int = 1000) -> int:
+        await self.flush()
+        watches = m.WorkloadWatchRow
+        acks = m.AlertAcknowledgmentRow
+        before = before.astimezone(UTC)
+        expired = select(watches.id).where(watches.expires_at < before).order_by(watches.expires_at, watches.id)
+        ids = (await self.session.scalars(expired.limit(limit).with_for_update())).all()
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset : offset + 500]
+            await self.session.execute(delete(acks).where(acks.watch_id.in_(batch)))
+            await self.session.execute(delete(watches).where(watches.id.in_(batch)))
+            self._wrote = True
+        return len(ids)
 
     async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int:
         await self.flush()
@@ -1299,7 +1418,7 @@ class SqlAlchemySession(RepositorySession):
             "project_id": event.project_id,
             "entity_type": event.entity_type,
             "entity_id": event.entity_id,
-            "occurred_at": event.timestamp,
+            "occurred_at": event.timestamp.astimezone(UTC),
         }
         if dialect == "sqlite" and self._fast_dialect == "sqlite":
             seq = int(await self.session.scalar(select(func.coalesce(func.max(m.AuditEventRow.sequence), 0) + 1)) or 1)
@@ -1529,6 +1648,18 @@ class SqlAlchemyRepository:
                 body_started = False
                 try:
                     async with self._sessions.begin() as session:
+                        # sqlite3's legacy mode does not start a transaction for SELECT.
+                        # Take a WAL snapshot before admission reads so a competing
+                        # writer invalidates the stale transaction at its first write.
+                        # In-memory SQLite shares one connection across nested sessions.
+                        if self._sqlite_write_lock is not None and self.engine.url.database not in (
+                            None,
+                            "",
+                            ":memory:",
+                        ):
+                            connection = await session.connection()
+                            if not connection.sync_connection.connection.driver_connection.in_transaction:
+                                await connection.exec_driver_sql("BEGIN")
                         body_started = True
                         tx = SqlAlchemySession(  # type: ignore[abstract]
                             session, dialect_name=self._dialect_name, batch_puts=True, decode_cache=self._decode_cache

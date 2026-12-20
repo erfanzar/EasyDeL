@@ -91,6 +91,12 @@ describe("EasyDeL workflow routes", () => {
     expect(routeHash({ section: "inference" })).toBe("#/inference");
 
     expect(parseRoute("#/evaluations")).toEqual({ section: "evaluations" });
+    const results = { section: "evaluations", evaluationId: "wl_trial-1" } as const;
+    expect(routeHash(results)).toBe("#/evaluations?workload=wl_trial-1");
+    expect(parseRoute(routeHash(results))).toEqual(results);
+    expect(parseRoute("#/evaluations?workload=../private")).toEqual({ section: "evaluations" });
+    expect(parseRoute("#/evaluations?workload=wl_trial-1&endpoint=private")).toEqual(results);
+    expect(accessibleRoute(results, { evaluations: false })).toEqual({ section: "overview" });
     const withInference = { section: "evaluations", inferenceWorkflowId: "wf_serve_01" } as const;
     expect(routeHash(withInference)).toBe("#/evaluations?inference=wf_serve_01");
     expect(parseRoute(routeHash(withInference))).toEqual(withInference);
@@ -100,7 +106,9 @@ describe("EasyDeL workflow routes", () => {
       endpointUrl: "http://10.0.0.12:11556/v1",
       servedModel: "Qwen/Qwen3-32B",
     } as const;
-    expect(parseRoute(routeHash(withEndpoint))).toEqual(withEndpoint);
+    expect(routeHash(withEndpoint)).toBe("#/evaluations");
+    expect(parseRoute("#/evaluations?endpoint=private&model=internal")).toEqual({ section: "evaluations" });
+    expect(parseRoute("#/evaluations?inference=wf_serve_01&endpoint=private")).toEqual(withInference);
 
     expect(accessibleRoute(withInference, { evaluations: false })).toEqual({ section: "overview" });
     expect(accessibleRoute(withInference, { evaluations: true })).toEqual(withInference);

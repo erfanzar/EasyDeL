@@ -318,6 +318,17 @@ class SliceFit:
     utilization: float
 
 
+def slice_capacity(accelerator_type: str) -> tuple[int, float] | None:
+    """Return chip count and GiB per chip independently of the model's memory estimate."""
+    parsed = parse_tpu_accelerator_type(accelerator_type)
+    if parsed is None or parsed.generation not in TPU_HBM_GIB:
+        return None
+    units = TPU_SUFFIX_UNITS_PER_CHIP[parsed.generation]
+    if parsed.size % units:
+        return None
+    return parsed.size // units, TPU_HBM_GIB[parsed.generation]
+
+
 def fitting_slices(
     estimate: MemoryEstimate,
     accelerator_types: Iterable[str] = DEFAULT_CANDIDATE_TYPES,
@@ -329,14 +340,9 @@ def fitting_slices(
         raise ValueError("headroom must be a finite fraction in (0, 1]")
     results: list[SliceFit] = []
     for accel in sorted(set(accelerator_types)):
-        parsed = parse_tpu_accelerator_type(accel)
-        if parsed is None or parsed.generation not in TPU_HBM_GIB:
+        if (capacity := slice_capacity(accel)) is None:
             continue
-        units = TPU_SUFFIX_UNITS_PER_CHIP[parsed.generation]
-        if parsed.size % units:
-            continue
-        chips = parsed.size // units
-        hbm = TPU_HBM_GIB[parsed.generation]
+        chips, hbm = capacity
         per_chip = estimate.total_bytes / chips
         util = per_chip / (hbm * GIB)
         results.append(SliceFit(accel, chips, hbm, per_chip, util <= headroom, util))

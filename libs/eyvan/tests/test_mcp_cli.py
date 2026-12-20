@@ -22,6 +22,7 @@ from starlette.testclient import TestClient
 
 from eyvan.config import EyvanSettings
 from eyvan.sdk.client.identity import ClientIdentity
+from eyvan.sdk.commands.http import EyvanApiError
 from eyvan.sdk.commands.mcp import mcp, needs_private_network
 from eyvan.sdk.commands.state import CliSession, ContextOverrides
 from eyvan.sdk.contexts import FileContextStore
@@ -101,6 +102,143 @@ def _team(tmp_path) -> tuple[TestClient, str, CliSession, _AppClient]:
     token = _login_token(http)
     session, client = _session(tmp_path, http, ClientIdentity(token=token))
     return http, token, session, client
+
+
+@pytest.fixture
+def probe(tmp_path, monkeypatch):
+    identity = ClientIdentity(token="eyv_test_only")
+    session, client = _session(tmp_path, _plane(team_mode=False), identity)
+    calls = []
+    replies = [
+        {"protocolVersion": "2025-06-18", "instructions": "eyv_test_only"},
+        {"tools": [{"name": "get_context"}, {"name": "eyv_test_only"}]},
+        {"content": [{"type": "text", "text": '{"scope":{"org_id":"acme","project_id":"r"},"secret":"eyv_test_only"}'}]},
+    ]
+
+    def request(method, path, *, json, headers):
+        calls.append((method, path, json, headers.copy()))
+        result = replies[len(calls) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return {"jsonrpc": "2.0", "id": json["id"], "result": result}
+
+    monkeypatch.setattr(client, "request", request)
+    return session, calls, replies
+
+
+@pytest.mark.parametrize("args", [["doctor", "--json"], ["install", "--xerxes"], ["config"]])
+@pytest.mark.parametrize("host", ["plane.example.test", "10.0.0.1", "localhost.example.test", "[fd00::1]"])
+def test_mcp_rejects_remote_http_before_sending_identity(probe, host, args) -> None:
+    session, calls, _ = probe
+    session.base_url = f"http://{host}:8080"
+    result = CliRunner().invoke(mcp, args, obj=session)
+    assert calls == []
+    assert result.exit_code == 1 and "HTTPS" in result.output and "eyv_test_only" not in result.output
+
+
+@pytest.mark.parametrize("host", ["127.1.2.3", "localhost", "[::1]"])
+def test_mcp_allows_loopback_http(probe, host) -> None:
+    session, calls, _ = probe
+    session.base_url = f"http://{host}:8080"
+    result = CliRunner().invoke(mcp, ["doctor"], obj=session)
+    assert result.exit_code == 0 and len(calls) == 3
+
+
+def test_mcp_root_refuses_remote_http_before_client_setup(monkeypatch) -> None:
+    from eyvan.sdk import cli
+
+    def unexpected_client(*args, **kwargs):
+        pytest.fail("must refuse remote HTTP before preparing authenticated transport")
+
+    monkeypatch.setattr(cli, "EyvanClient", unexpected_client)
+    result = CliRunner().invoke(cli.main, ["--url", "http://remote.test", "--token", "synthetic", "mcp", "doctor"])
+    assert result.exit_code == 1 and "HTTPS" in result.output and "synthetic" not in result.output
+
+
+def test_mcp_https_install_mentions_agent_trust(tmp_path) -> None:
+    session, _ = _session(tmp_path, _plane(team_mode=False), ClientIdentity(dev_user="alice"))
+    session.base_url = "https://plane.example.test"
+    result = CliRunner().invoke(mcp, ["install", "--xerxes", "--json"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert any("CA" in note and "agent" in note for note in json.loads(result.output)["notes"])
+
+
+@pytest.mark.parametrize("team", [False, True])
+def test_doctor_uses_existing_identity_against_in_process_plane(tmp_path, team) -> None:
+    if team:
+        _, _, session, client = _team(tmp_path)
+    else:
+        session, client = _session(tmp_path, _plane(team_mode=False), ClientIdentity(dev_user="alice"))
+    result = CliRunner().invoke(mcp, ["doctor"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert "acme/r" in result.output and "eyv_" not in result.output
+    assert client.calls == [("POST", "/api/v1/mcp")] * 3
+
+
+def test_doctor_only_probes_mcp_and_never_prints_untrusted_fields(probe, tmp_path) -> None:
+    session, calls, _ = probe
+    session.base_url = "https://example.test/eyv_test_only"
+    before = set(tmp_path.rglob("*"))
+    result = CliRunner().invoke(mcp, ["doctor", "--json"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert "eyv_test_only" not in result.output
+    report = json.loads(result.output)
+    assert report["ok"] and report["tool_count"] == 2 and report["protocol_version"] == "2025-06-18"
+    assert report["scope"] == {"org_id": "acme", "project_id": "r"}
+    assert [body["method"] for _, _, body, _ in calls] == ["initialize", "tools/list", "tools/call"]
+    assert calls[-1][2]["params"] == {"name": "get_context", "arguments": {}}
+    assert "MCP-Protocol-Version" not in calls[0][3]
+    assert all(call[3]["MCP-Protocol-Version"] == "2025-06-18" for call in calls[1:])
+    for method, path, body, headers in calls:
+        assert (method, path) == ("POST", "/api/v1/mcp") and body["jsonrpc"] == "2.0"
+        assert headers["X-Eyvan-Org"] == "acme" and headers["X-Eyvan-Project"] == "r"
+        assert "Authorization" not in headers  # the session transport already carries identity
+    assert set(tmp_path.rglob("*")) == before
+
+
+def test_doctor_without_a_unique_scope_recommends_explicit_scope(probe) -> None:
+    session, _, replies = probe
+    session.org_id = session.project_id = None
+    replies[2] = {"content": [{"type": "text", "text": '{"scope":null}'}]}
+    result = CliRunner().invoke(mcp, ["doctor"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert "--org" in result.output and "--project" in result.output
+    assert "get_context" in result.output and "eyvan tokens revoke" in result.output
+    assert "expir" in result.output and "eyv_test_only" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("stage", "reply", "hint"),
+    [
+        (0, EyvanApiError(401, "Bearer eyv_test_only"), "eyvan login"),
+        (0, click.ClickException("https://user:eyv_test_only@example.test"), "--url"),
+        (0, {"protocolVersion": "eyv_test_only"}, "initialize"),
+        (1, {"tools": [{"name": "eyv_test_only"}]}, "get_context"),
+        (2, {"isError": True, "content": [{"type": "text", "text": "eyv_test_only"}]}, "get_context"),
+        (2, {"content": [{"type": "text", "text": "eyv_test_only"}]}, "get_context"),
+        (2, {"content": [{"type": "text", "text": "{}"}]}, "get_context"),
+        (2, {"structuredContent": {"scope": {"org_id": "eyv_test_only", "project_id": "r"}}}, "get_context"),
+    ],
+)
+def test_doctor_stops_on_failure_and_hides_credentials(probe, stage, reply, hint) -> None:
+    session, calls, replies = probe
+    replies[stage] = reply
+    result = CliRunner().invoke(mcp, ["doctor", "--json"], obj=session)
+    assert result.exit_code == 1 and len(calls) == stage + 1
+    assert "eyv_test_only" not in result.output
+    report = json.loads(result.output)
+    assert not report["ok"] and hint in report["error"]
+
+
+def test_doctor_reports_rpc_failure_without_server_detail(probe, monkeypatch) -> None:
+    session, _, _ = probe
+
+    def failed(*args, **kwargs):
+        return {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "eyv_test_only"}}
+
+    monkeypatch.setattr(session.client, "request", failed)
+    result = CliRunner().invoke(mcp, ["doctor"], obj=session)
+    assert result.exit_code == 1 and "initialize" in result.output and "eyv_test_only" not in result.output
 
 
 def test_config_prints_the_entry_with_the_token_redacted(tmp_path) -> None:
@@ -230,4 +368,5 @@ def test_private_network_classification_matches_xerxes() -> None:
 def test_the_group_is_registered_on_the_cli_root() -> None:
     from eyvan.sdk.cli import main
 
-    assert "mcp" in main.commands and {"config", "install"} <= set(main.commands["mcp"].commands)  # type: ignore[attr-defined]
+    group = main.commands["mcp"]
+    assert isinstance(group, click.Group) and {"config", "install", "doctor"} <= set(group.commands)

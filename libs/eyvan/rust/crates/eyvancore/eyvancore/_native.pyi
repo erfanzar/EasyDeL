@@ -8,6 +8,7 @@ from __future__ import annotations
 import typing as tp
 
 __version__: str
+SUPPORTS_MAY_PREEMPT: bool
 
 def allowed_chip_counts(chips_per_host: int) -> tuple[int, ...]: ...
 def chip_request_error(

@@ -96,7 +96,13 @@ def research_list(session: CliSession, state: str | None, as_json: bool) -> None
 
 _APPROVE_FMT = "approved {id} ({spent}); follow it with: eyvan research watch {id}"
 _add_action("GET", "/api/v1/research/plans/{plan_id}", "show", "One plan: jobs, spend, notes.")
-_add_action("POST", "/api/v1/research/plans/{plan_id}/approve", "approve", "Approve a proposed plan.", _APPROVE_FMT)
+_add_action(
+    "POST",
+    "/api/v1/research/plans/{plan_id}/approve",
+    "approve",
+    "Approve on a standalone development plane. Team and OIDC users must review and approve in the dashboard.",
+    _APPROVE_FMT,
+)
 _add_action("POST", "/api/v1/research/plans/{plan_id}/stop", "stop", "Stop a plan now.", "{id} is {state}", True)
 
 
@@ -106,7 +112,7 @@ _add_action("POST", "/api/v1/research/plans/{plan_id}/stop", "stop", "Stop a pla
 @common.json_option("Emit the proposed plan as JSON.")
 @click.pass_obj
 def research_propose(sess: CliSession, plan_file: Path, **opts: tp.Any) -> None:
-    """Propose a plan. Nothing runs until you approve it with ``eyvan research approve``."""
+    """Propose a plan. Nothing runs until the owner reviews and approves it."""
     import yaml
 
     try:
@@ -122,7 +128,7 @@ def research_propose(sess: CliSession, plan_file: Path, **opts: tp.Any) -> None:
     if opts["as_json"]:
         return common.emit_json(plan)
     _show(plan)
-    click.echo(f"\nproposed; approve with: eyvan research approve {plan['id']}")
+    click.echo(f"\nproposed; review the jobs and budget for {plan['id']} in the dashboard before approving")
 
 
 @research.command("watch")

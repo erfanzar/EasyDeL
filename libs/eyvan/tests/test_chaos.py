@@ -486,12 +486,13 @@ async def test_a_workload_whose_lease_vanished_is_settled_rather_than_stranded()
         org_id="acme",
         project_id="research",
         resources=_spec().gang,
-        state=LeaseState.ACTIVE,
+        state=LeaseState.PENDING,
         fencing_token="fence-1",
         expires_at=utcnow() + timedelta(hours=1),
     )
     # create_lease already moves the workload to LEASED.
     await service.create_lease(admin, lease, idempotency_key="lease-1")
+    await service.transition_lease(admin, lease.id, LeaseState.ACTIVE)
     async with repository.transaction() as transaction:
         stored = await transaction.get_workload(workload.id)
         await transaction.put_workload(
@@ -606,12 +607,13 @@ async def test_a_healthy_workload_is_never_swept() -> None:
         org_id="acme",
         project_id="research",
         resources=_spec().gang,
-        state=LeaseState.ACTIVE,
+        state=LeaseState.PENDING,
         fencing_token="fence-1",
         expires_at=utcnow() + timedelta(hours=1),
     )
     # create_lease already moves the workload to LEASED.
     await service.create_lease(admin, lease, idempotency_key="lease-1")
+    await service.transition_lease(admin, lease.id, LeaseState.ACTIVE)
     async with repository.transaction() as transaction:
         stored = await transaction.get_workload(workload.id)
         await transaction.put_workload(

@@ -1535,10 +1535,18 @@ async def test_autoscaler_repairs_a_discarded_capacity_apply_for_the_current_poo
 
 
 @pytest.mark.asyncio
-async def test_capacity_apply_discards_its_writeback_when_another_controller_updates_the_pool() -> None:
+@pytest.mark.parametrize("failed", [False, True])
+async def test_capacity_apply_discards_its_writeback_when_another_controller_updates_the_pool(failed) -> None:
+    class SupersededAgent(BlockingCapacityAgent):
+        def apply_capacity(self, cell_id, request):
+            observation = super().apply_capacity(cell_id, request)
+            if failed:
+                raise RuntimeError("provider refused: eyvs1.test.example Authorization: Bearer synthetic-marker")
+            return observation
+
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
-    agent = BlockingCapacityAgent()
+    agent = SupersededAgent()
     controller = EyvanController(repository, service, agent_factory=lambda _cell: agent)
     admin = principal(Role.FLEET_ADMIN)
     pool = CapacityPoolRecord(
@@ -1576,6 +1584,10 @@ async def test_capacity_apply_discards_its_writeback_when_another_controller_upd
     assert commands[0].state is OutboxState.DISCARDED
     assert commands[0].payload["provider_rpc_started"] is True
     assert len(agent.capacity_requests) == 1
+    if failed:
+        assert "provider refused" in (commands[0].last_error or "")
+        assert "eyvs1.test.example" not in commands[0].last_error
+        assert "synthetic-marker" not in commands[0].last_error
 
 
 @pytest.mark.asyncio
@@ -2514,6 +2526,7 @@ async def test_the_daemon_stops_mid_cycle_when_it_loses_leadership() -> None:
 
     for name in (
         "reconcile_unmanaged_capacity_recoveries_once",
+        "expire_training_evaluations_once",
         "reconcile_capacity_pools_once",
         "quarantine_expired_leases_once",
         "observe_workloads_once",
@@ -2527,8 +2540,9 @@ async def test_the_daemon_stops_mid_cycle_when_it_loses_leadership() -> None:
     parked = {phase.name: 1e9 for phase in controller._leader_phases()}
     await controller._run_leader_phases(now=0.0, due=parked)
 
-    # The two phases granted leadership ran; everything after the loss did not.
-    assert ran == ["reconcile_unmanaged_capacity_recoveries_once", "reconcile_capacity_pools_once"]
+    # Leadership was denied just before the autoscaler; no later phase was attempted.
+    assert leader.acquisitions == 4
+    assert ran == ["reconcile_unmanaged_capacity_recoveries_once", "expire_training_evaluations_once"]
 
 
 @pytest.mark.asyncio
@@ -2734,6 +2748,37 @@ async def test_metadata_update_preserves_provider_observed_runtime_process_count
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["live", "forced", "forced_after_observation", "released"])
+async def test_managed_cell_cannot_switch_agents_without_confirmed_release(stage) -> None:
+    repository = InMemoryRepository()
+    service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
+    admin = principal(Role.FLEET_ADMIN)
+    old, new = FakeAgent(), FakeAgent()
+    if stage == "forced_after_observation":
+        old.capacity_state = CapacityStatus.RELEASED
+    original = _denial_pool("research", "us-central1-c").make_cell("cell-a").model_copy(update={"pool_id": None})
+    moved = original.model_copy(update={"endpoint": "http://new-agent:8090"})
+    controller = EyvanController(
+        repository, service, agent_factory=lambda c: old if c.endpoint == original.endpoint else new
+    )
+    await service.upsert_cell(admin, original, idempotency_key="create")
+    assert await controller.dispatch_outbox_once() == 1
+    if stage != "live":
+        await service.delete_cell(admin, original.id, idempotency_key="delete", force=stage.startswith("forced"))
+    if stage == "released":
+        assert await controller.dispatch_outbox_once() == 1
+        assert len(old.releases) == 1
+        await service.upsert_cell(admin, moved, idempotency_key="move")
+        assert await controller.dispatch_outbox_once() == 1
+        assert len(new.capacity_requests) == 1
+    else:
+        with pytest.raises(ConflictError, match="release"):
+            await service.upsert_cell(admin, moved, idempotency_key="move")
+        assert await controller.dispatch_outbox_once() == 0
+        assert not new.capacity_requests
+
+
+@pytest.mark.asyncio
 async def test_agent_endpoint_change_advances_incarnation_and_reapplies_route() -> None:
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
@@ -2853,6 +2898,22 @@ async def test_lost_spot_cell_recovers_from_durable_checkpoint_only_within_retry
         assert workloads[0].failure_reason
     assert leases[0].state is LeaseState.RELEASED
     assert leases[0].settlement_reason == ("preempted" if expected_state is WorkloadState.PENDING else "failed")
+    async with repository.transaction() as tx:
+        events = await tx.list_events(entity_type="workload", entity_id=workload.id)
+    exhausted = [ev for ev in events if ev.payload.get("retries_exhausted")]
+    assert [ev.action for ev in exhausted] == (["workload.lost"] if expected_state is WorkloadState.FAILED else [])
+
+
+async def _watch_preemption(service, operator, workload_id):
+    scope = {"org_id": "acme", "project_id": "research"}
+    receipt = await service.watch_workload(
+        operator,
+        **scope,
+        workload_id=workload_id,
+        idempotency_key="watch-preemption",
+        event_types=("workload.checkpoint_requested", "workload.checkpoint_saved", "workload.checkpoint_failed"),
+    )
+    return {**scope, "watch_id": receipt["watch_id"]}
 
 
 @pytest.mark.asyncio
@@ -2915,6 +2976,7 @@ async def test_higher_priority_workload_checkpoint_preempts_whole_gang() -> None
         idempotency_key="high",
     )
 
+    query = await _watch_preemption(service, operator, low.id)
     result = await controller.reconcile_once()
     assert result.preemptions[0].workload_id == high.id
     async with repository.transaction() as transaction:
@@ -2933,6 +2995,10 @@ async def test_higher_priority_workload_checkpoint_preempts_whole_gang() -> None
     assert leases[0].state is LeaseState.RELEASED
     assert fake_agent.checkpoints and fake_agent.stops
     assert all(command.state is OutboxState.SUCCEEDED for command in commands)
+    requested, saved = (await service.list_alerts(operator, **query))["alerts"]
+    assert "workload.checkpoint_requested" in requested["signals"]
+    assert "workload.checkpoint_saved" in saved["signals"]
+    assert requested["attempt"] == saved["attempt"] == 1
 
     resumed_result = await controller.reconcile_once()
     assert resumed_result.placements[0].workload_id == high.id
@@ -3201,9 +3267,14 @@ async def test_failed_preemption_checkpoint_aborts_before_stopping_victim() -> N
         ),
         idempotency_key="high",
     )
+    query = await _watch_preemption(service, operator, low.id)
     assert (await controller.reconcile_once()).preemptions
 
     assert await controller.dispatch_outbox_once() == 1
+    requested, failed = (await service.list_alerts(operator, **query))["alerts"]
+    assert "workload.checkpoint_requested" in requested["signals"]
+    assert "workload.checkpoint_failed" in failed["signals"]
+    assert requested["attempt"] == failed["attempt"] == 1
 
     workloads, _, leases, commands = await snapshot(repository)
     restored = next(workload for workload in workloads if workload.id == low.id)

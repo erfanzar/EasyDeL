@@ -1,0 +1,37 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+.personal-watch-row,
+.personal-watch-details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.personal-watch-row {
+  padding: 10px 16px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--text-2xs);
+}
+.personal-watch-details {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.personal-watch-row .field {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+.personal-watch-row select {
+  min-width: 0;
+  max-width: 24rem;
+}
+.personal-watch-alerts {
+  background: var(--surface-sunk);
+  border-left: 3px solid var(--accent-line);
+}

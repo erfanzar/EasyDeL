@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import typing as tp
 from datetime import datetime, timedelta
 
@@ -218,11 +219,13 @@ class _ControllerOutbox:
                 cur.aggregate_type,
                 cur.aggregate_id,
                 cur.generation,
+                cur.attempts,
             ) != (
                 cmd.topic,
                 cmd.aggregate_type,
                 cmd.aggregate_id,
                 cmd.generation,
+                cmd.attempts,
             ):
                 raise _sup.StaleOutboxCommand(f"outbox command {cmd.id!r} claim expired or moved to another worker")
             renewed = cur.model_copy(
@@ -351,7 +354,8 @@ class _ControllerOutbox:
         if cmd.aggregate_type == "workload":
             async with self._read_session() as tx:
                 return _sup.redact_for_workload(await tx.get_workload(cmd.aggregate_id), error)
-        return redact_secret_material(error)
+        # Provider RPC errors can also contain an echoed HTTP Authorization header.
+        return re.sub(r"(?i)\bbearer\s+\S+", "Bearer <redacted>", redact_secret_material(error))
 
     async def _finish_outbox(
         self,
@@ -363,12 +367,11 @@ class _ControllerOutbox:
         terminal: bool = False,
         error_origin: str | None = None,
     ) -> bool:
-        now = rec.utcnow()
         async with self.repository.transaction() as tx:
             cur = await tx.get_outbox(command.id)
-            if not self._owns_live_claim(cur, now):
+            now = rec.utcnow()
+            if cur is None or cur.attempts != command.attempts or not self._owns_live_claim(cur, now):
                 return False
-            assert cur is not None
             if error is not None:
                 wl = await tx.get_workload(cur.aggregate_id) if cur.aggregate_type == "workload" else None
                 error = (
@@ -376,6 +379,18 @@ class _ControllerOutbox:
                     if wl is not None and wl.spec.secret_mounts
                     else redact_secret_material(error)
                 )
+                if (
+                    cur.topic == "workload.checkpoint"
+                    and not transient
+                    and not cur.payload.get("checkpoint_failure_reported")
+                    and wl is not None
+                    and wl.state is _WS.CHECKPOINTING
+                    and wl.generation == cur.generation
+                    and wl.lease_id == cur.payload.get("lease_id")
+                ):
+                    # Claims can expire before a result. Deduplicate on the committed diagnostic, not attempts.
+                    await self._audit_workload(tx, wl, "workload.checkpoint_failed")
+                    cur = cur.model_copy(update={"payload": {**cur.payload, "checkpoint_failure_reported": True}})
             base: dict[str, tp.Any] = {"claimed_by": None, "claimed_until": None, "updated_at": now}
             if error is None:
                 if cur.attempts > 1 or cur.last_error is not None:
@@ -428,13 +443,14 @@ class _ControllerOutbox:
         return True
 
     async def _discard_outbox(self, command: rec.OutboxRecord, *, provider_diagnostic: str | None = None) -> None:
-        now = rec.utcnow()
         async with self.repository.transaction() as tx:
             cur = await tx.get_outbox(command.id)
-            if not self._owns_live_claim(cur, now):
+            now = rec.utcnow()
+            if cur is None or cur.attempts != command.attempts or not self._owns_live_claim(cur, now):
                 return
-            assert cur is not None
             retained = cur.last_error if cur.last_error is not None else provider_diagnostic
+            if retained is not None and cur.aggregate_type == "cell":
+                retained = await self._safe_outbox_diagnostic(cur, retained)
             await tx.put_outbox(
                 cur.model_copy(
                     update={

@@ -35,12 +35,43 @@ export function agentTokenName(client: AgentClient, now: Date = new Date()): str
 }
 
 /** The MCP endpoint of the plane the dashboard is served from. */
-export const mcpUrl = (origin: string) => `${origin.replace(/\/+$/, "")}/api/v1/mcp`;
+export function mcpUrl(origin: string): string {
+  const url = new URL(origin);
+  if (!/^https?:$/.test(url.protocol)) throw new Error("An HTTP(S) plane origin is required");
+  return `${url.origin}/api/v1/mcp`;
+}
+
+/** Use URL's canonical literal address, never prefix-match a DNS name or resolve it. */
+function needsPrivateNetwork(url: string): boolean {
+  const host = new URL(url).hostname.replace(/\.$/, "");
+  if (host === "localhost" || host === "localhost.localdomain") return true;
+  if (host.startsWith("[")) return /^\[(?:::1?\]|f[cd]|fe[89ab]|2001:db8:)/.test(host);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [a, b, c] = host.split(".").map(Number);
+  return (
+    [0, 10, 127].includes(a) ||
+    (a === 100 && b >= 64 && b < 128) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b < 32) ||
+    (a === 192 && (b === 168 || (b === 0 && c === 2))) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 240
+  );
+}
+
+export function installCommand(client: AgentClient, days: number | null = 90): string {
+  const expiry = days === null ? " --no-expiry" : days === 90 ? "" : ` --expires-in-days ${days}`;
+  return `eyvan mcp install --client ${client}${expiry}`;
+}
 
 const BUILDERS: Record<AgentClient, (url: string, headers: { Authorization: string }) => [string, string]> = {
-  xerxes: (url, headers) => ["Xerxes mcp.json", toJson({ eyvan: { transport: "streamable_http", url, headers } })],
+  xerxes: (url, headers) => [
+    "~/.xerxes/mcp.json",
+    toJson({ eyvan: { transport: "streamable_http", url, headers, allowPrivateNetwork: needsPrivateNetwork(url) } }),
+  ],
   "claude-code": (url, headers) => [
-    "Merge into ~/.claude.json",
+    "~/.claude.json (quit Claude Code first)",
     toJson({ mcpServers: { eyvan: { type: "http", url, headers } } }),
   ],
   codex: (url, h) => [
@@ -52,5 +83,5 @@ const BUILDERS: Record<AgentClient, (url: string, headers: { Authorization: stri
 
 export function agentConfig(client: AgentClient, origin: string, token: string): AgentConfig {
   const [target, text] = BUILDERS[client](mcpUrl(origin), { Authorization: `Bearer ${token}` });
-  return { target, text, cli: `eyvan mcp install --client ${client}` };
+  return { target, text, cli: installCommand(client) };
 }

@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+from eyvan.capacity.drivers.base import capacity_backend_agent_family
 from eyvan.server.service._control_plane import shared as s
 from eyvan.server.service._control_plane.shared import utcnow
+from eyvan.server.service.errors import AcquisitionSupersededError
+from eyvan.server.service.scheduling import automatic
 
 _ACTIVE_CELL_LEASE_STATES = frozenset(
     {s.LeaseState.PENDING, s.LeaseState.ACTIVE, s.LeaseState.REVOKING, s.LeaseState.QUARANTINED}
@@ -64,8 +67,26 @@ async def _validate_live_cell_update(service, tx, existing: s.CellRecord, cell: 
 
 
 async def _commit_cell_op(
-    service, tx, principal, previous, stored, action: str, *, extra=None, outbox=_DEFAULT_APPLY_OUTBOX, idemp=None
+    service,
+    tx,
+    principal,
+    previous,
+    stored,
+    action: str,
+    *,
+    extra=None,
+    outbox=_DEFAULT_APPLY_OUTBOX,
+    idemp=None,
+    owner: s.WorkloadRecord | None = None,
 ) -> None:
+    if outbox is _DEFAULT_APPLY_OUTBOX and owner is None and stored.autoscale_request_workload_id:
+        owner = await tx.get_workload(stored.autoscale_request_workload_id)
+    await service._require_cell_unreserved(tx, stored.id, owner)
+    if outbox is _DEFAULT_APPLY_OUTBOX:
+        try:
+            await service._require_reviewed_acquisition(tx, stored, owner)
+        except (s.ConflictError, s.InputError) as exc:
+            raise AcquisitionSupersededError(str(exc)) from exc
     await tx.put_cell(stored)
     if outbox is not None:
         topic, okey, opayload = outbox
@@ -90,6 +111,50 @@ async def _commit_cell_op(
 class CellsMixin:
     """Transactional cells operations."""
 
+    async def _require_reviewed_acquisition(self, tx, cell, owner):
+        """A durable apply command is not itself permission to acquire capacity."""
+        if not automatic(cell):
+            if cell.pool_id and (pool := await tx.get_capacity_pool(cell.pool_id)) and automatic(pool):
+                raise s.ConflictError("missing automatic cell ownership")
+            # Operator warm floors and legacy demand have no reviewed placement.
+            if owner is None or owner.resolved_pool_id is None:
+                return
+        if (
+            owner is None
+            or owner.id != cell.autoscale_request_workload_id
+            or owner.state is not s.WorkloadState.PENDING
+            or not owner.schedulable
+            or owner.preemption_id is not None
+            or self.scheduler is None
+        ):
+            raise s.ConflictError("reviewed capacity requires a pending admitted request")
+        await self._require_current_placement(tx, owner, [cell])
+        await self._require_automatic_placement(tx, owner, [cell])
+        await self._require_cell_empty(tx, cell.id)
+
+        # Remove the proposed cell before replanning. Otherwise it can outrank
+        # warm supply and manufacture its own demand. Recheck the exact launch
+        # (not just some placement) including grants and shared quota peers.
+        snap = await self._load_scheduling_snapshot(tx)
+        cells = [c for c in snap["cells"] if c.id != cell.id]
+        _, _, plans = self._plan_capacity(snap, cells, s.utcnow())
+        plan = plans[cell.pool_id]
+        if (owner.id, cell.worker_count) not in zip(plan.launch_workload_ids, plan.launch_worker_counts, strict=True):
+            raise s.ConflictError("reviewed acquisition is no longer demanded")
+
+    async def _require_cell_unreserved(
+        self, tx: s.RepositorySession, cell_id: str, owner: s.WorkloadRecord | None = None
+    ) -> None:
+        # All callers hold the concrete cell lock taken by booking. Re-read even
+        # when new bookings are disabled or a controller plan saw an idle cell.
+        calendar = await self._reservation_calendar(tx)
+        if calendar is None:
+            return
+        if cell_id in calendar.held:
+            raise s.ConflictError(f"cell {cell_id!r} is reserved")
+        if owner is not None and calendar.claim(owner) is not None:
+            raise s.ConflictError("autoscale demand has a reservation")
+
     async def upsert_cell(
         self, principal: s.Principal, cell: s.CellRecord, *, idempotency_key: str
     ) -> tuple[s.CellRecord, bool]:
@@ -102,7 +167,13 @@ class CellsMixin:
                 stored := await self._replay_or_none(tx, "fleet", "cell.upsert", key, fp, tx.get_cell, "cell")
             ) is not None:
                 return stored, True
+            # Match booking's workload -> cell lock order. A stale launch plan
+            # must not substitute a different cell, even after a no-show.
+            owner_id = cell.autoscale_request_workload_id
+            owner = await tx.get_workload(owner_id) if owner_id else None
             existing = await tx.get_cell(cell.id)
+            if existing is not None and (automatic(existing) or automatic(cell)):
+                raise s.ConflictError("automatic cells cannot be redeclared")
             if (
                 existing is not None
                 and (existing.billing_started_at is not None or existing.billed_seconds > 0 or existing.idle_seconds > 0)
@@ -112,6 +183,22 @@ class CellsMixin:
             endpoint_changed = existing is not None and existing.endpoint != cell.endpoint
             if existing is not None and existing.state is not s.CellState.DELETED:
                 await _validate_live_cell_update(self, tx, existing, cell)
+            if existing is not None and endpoint_changed:
+                # The replacement agent need not share the old agent's ownership store.
+                backend = existing.capacity_backend or (existing.provider if existing.pool_id else "")
+                if (
+                    capacity_backend_agent_family(backend) in {"gcp", "aws", "azure"}
+                    and not s.backend_capabilities(backend).existing_hardware
+                ):
+                    # Force-delete can retain a previous RELEASED observation. Only
+                    # trust the release RPC for this exact deletion generation.
+                    releases = await tx.list_outbox_for_aggregates(
+                        "cell", {existing.id: existing.generation}, topic="capacity.release"
+                    )
+                    if existing.state is not s.CellState.DELETED or not any(
+                        cmd.state is s.OutboxState.SUCCEEDED for cmd in releases
+                    ):
+                        raise s.ConflictError("provider release must be confirmed before changing the agent endpoint")
             now = utcnow()
             template_changed = (
                 existing is not None
@@ -123,6 +210,11 @@ class CellsMixin:
             reprovision = (
                 existing is None or existing.state is s.CellState.DELETED or endpoint_changed or template_changed
             )
+            if reprovision and self.governance_enabled and owner_id and not automatic(cell):
+                if owner is None or owner.state is not s.WorkloadState.PENDING:
+                    raise s.ConflictError("autoscale demand is no longer pending")
+                if owner.resolved_pool_id is None:
+                    await self._require_current_placement(tx, owner, [cell])
             upd = {
                 "generation": 1 if existing is None else existing.generation + int(reprovision),
                 "state": s.CellState.REGISTERING if reprovision else existing.state,
@@ -137,7 +229,9 @@ class CellsMixin:
             stored = cell.model_copy(update=upd)
             act = "cell.registered" if existing is None else "cell.updated"
             ob = _DEFAULT_APPLY_OUTBOX if reprovision else None
-            await _commit_cell_op(self, tx, principal, existing, stored, act, outbox=ob, idemp=("cell.upsert", key, fp))
+            await _commit_cell_op(
+                self, tx, principal, existing, stored, act, outbox=ob, idemp=("cell.upsert", key, fp), owner=owner
+            )
             return stored, False
 
     async def recreate_cell(

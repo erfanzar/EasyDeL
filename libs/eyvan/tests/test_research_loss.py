@@ -16,11 +16,14 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import pytest
+
 from eyvan._internal.training_metrics import MAX_LOSS_POINTS, extract_loss
 from eyvan.records import (
     Principal,
     ResearchLoss,
     ResearchPlanRecord,
+    ResearchScore,
     ResearchSubmission,
     Role,
     RoleGrant,
@@ -89,7 +92,7 @@ def _service() -> ControlPlaneService:
     return ControlPlaneService(InMemoryRepository())
 
 
-async def _approved(service: ControlPlaneService) -> ResearchPlanRecord:
+async def _approved(service: ControlPlaneService, *, objective: dict[str, str] | None = None) -> ResearchPlanRecord:
     jobs = [
         {"name": name, "spec": {"name": name, "execution": {"kind": "command", "command": f"echo {name}"}}}
         for name in ("lr-1e-3", "lr-3e-3", "quiet")
@@ -100,6 +103,7 @@ async def _approved(service: ControlPlaneService) -> ResearchPlanRecord:
         org_id=ORG,
         project_id=PROJECT,
         jobs=jobs,
+        objective=objective,
         budget={"max_jobs": 4, "max_chip_hours": 100, "max_wall_seconds": 36_000},
     )
     return await service.approve_research_plan(ALICE, plan.id)
@@ -162,6 +166,90 @@ def test_the_runner_records_each_final_jobs_loss_once_and_the_plan_view_shows_it
         assert reads == before  # a terminal plan is never stepped, so nothing is re-read
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("initial", ["", "| 10/100 [loss=0.01]"])
+def test_successful_loss_trial_retries_incomplete_output_before_freezing_the_score(initial: str) -> None:
+    async def run() -> None:
+        service = _service()
+        plan = await _approved(service, objective={"metric": "loss", "direction": "min"})
+        now = utcnow()
+        await service.step_research_plans(now)
+        async with service.repository.transaction() as tx:
+            for workload in await tx.list_workloads(org_id=ORG, project_id=PROJECT):
+                await tx.put_workload(workload.model_copy(update={"state": WorkloadState.SUCCEEDED}))
+
+        output = initial
+
+        async def read_logs(workload_id: str) -> str:
+            return output
+
+        await service.step_research_plans(now + timedelta(seconds=15), read_logs=read_logs)
+        pending = await service.get_research_plan(ADMIN, plan.id)
+        assert pending.state == "running" and all(item.loss is None for item in pending.submitted)
+        assert not any(note.kind == "loss" for note in pending.notes)
+        output = "| 100/100 [loss=0.25]" if initial else "step=20 loss=0.25"
+        await service.step_research_plans(now + timedelta(seconds=30), read_logs=read_logs)
+        done = await service.get_research_plan(ADMIN, plan.id)
+        assert done.state == "finished" and len(done.scores) == 3
+        assert all(score.value == 0.25 and score.source == "training_log" for score in done.scores)
+
+    asyncio.run(run())
+
+
+async def test_persisted_empty_loss_retries_only_successful_explicit_loss_within_grace() -> None:
+    service = _service()
+    plan = await _approved(service, objective={"metric": "loss", "direction": "min"})
+    now = utcnow()
+    await service.step_research_plans(now)
+    async with service.repository.transaction() as tx:
+        current = await tx.get_research_plan(plan.id)
+        submitted = tuple(item.model_copy(update={"loss": ResearchLoss()}) for item in current.submitted)
+        await tx.put_research_plan(current.model_copy(update={"submitted": submitted}))
+        for i, item in enumerate(submitted):
+            workload = await tx.get_workload(item.workload_id)
+            state = WorkloadState.FAILED if i == 1 else WorkloadState.SUCCEEDED
+            ended = now - timedelta(hours=1) if i == 2 else now
+            await tx.put_workload(workload.model_copy(update={"state": state, "updated_at": ended}))
+
+    reads = []
+
+    async def read_logs(workload_id: str) -> str:
+        reads.append(workload_id)
+        return "| 100/100 [loss=0.25]"
+
+    await service.step_research_plans(now + timedelta(seconds=30), read_logs=read_logs)
+    done = await service.get_research_plan(ADMIN, plan.id)
+    assert reads == [submitted[0].workload_id]
+    assert done.state == "finished" and done.submitted[0].loss.final == 0.25
+    assert [(score.job_index, score.value) for score in done.scores] == [(0, 0.25)]
+
+
+async def test_partial_loss_from_an_older_runner_is_replaced_by_complete_evidence() -> None:
+    service = _service()
+    plan = await _approved(service, objective={"metric": "loss", "direction": "min"})
+    now = utcnow()
+    await service.step_research_plans(now)
+    async with service.repository.transaction() as tx:
+        for workload in await tx.list_workloads(org_id=ORG, project_id=PROJECT):
+            await tx.put_workload(workload.model_copy(update={"state": WorkloadState.SUCCEEDED}))
+        current = await tx.get_research_plan(plan.id)
+        partial = ResearchLoss(final=0.01, last_step=10, total_steps=100)
+        submitted = tuple(item.model_copy(update={"loss": partial}) for item in current.submitted)
+        old = ResearchScore(job_index=0, attempt=0, value=0.01, step=10, source="training_log")
+        await tx.put_research_plan(current.model_copy(update={"submitted": submitted, "scores": (old,)}))
+
+    visible = await service.get_research_plan(ADMIN, plan.id)
+    assert not visible.scores and all(item.loss is None for item in visible.submitted)
+
+    async def read_logs(workload_id: str) -> str:
+        return "| 100/100 [loss=0.25]"
+
+    await service.step_research_plans(now + timedelta(seconds=30), read_logs=read_logs)
+    done = await service.get_research_plan(ADMIN, plan.id)
+    assert done.state == "finished" and len(done.scores) == 3
+    assert all(score.value == 0.25 for score in done.scores)
+    assert all(item.loss.final == 0.25 and item.loss.last_step == 100 for item in done.submitted)
 
 
 def test_a_never_readable_output_holds_the_plan_only_for_the_grace_period() -> None:

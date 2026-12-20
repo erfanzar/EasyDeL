@@ -1,13 +1,16 @@
-// @vitest-environment jsdom
 // Copyright (C) 2026 Erfan Zare Chavoshi
 // This file is part of Eyvan.
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+// @vitest-environment jsdom
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { InferenceDetailPage } from "./InferenceDetailPage";
+import { EyvanApiClient } from "../api/client";
+import * as Oidc from "../auth/oidc";
+import { InferenceDetailPage, type InferenceDetailPageProps } from "./InferenceDetailPage";
 import { parseRoute, routeHash } from "../routing";
 import type { InferenceDeploymentDetailResponse } from "../types";
 
@@ -220,6 +223,341 @@ function sampleDetail(): InferenceDeploymentDetailResponse {
     can_manage: true,
   };
 }
+
+describe("Reviewed inference lifecycle", () => {
+  const approval = { approval_id: "ok-77", expires_at: "2099-01-02T00:00:00Z" };
+  const target = { deployment_id: "inf_01", revision: 2, updated_at: "2026-06-01T12:00:00Z" };
+  const scope = { orgId: "org-a", projectId: "proj-a" };
+  const openLabel = "Review MCP change";
+  const argsLabel = "apply_deployment_change arguments";
+
+  afterEach(() => {
+    Oidc.setTeamState(false, false);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function page(configure?: (detail: InferenceDeploymentDetailResponse) => void, team = true) {
+    const detail = sampleDetail();
+    detail.deployment.reviewed_hourly_limit = 25.75;
+    configure?.(detail);
+    Oidc.setTeamState(true, team);
+    const client = new EyvanApiClient("/api/v1", false, { orgId: "other", projectId: "other" });
+    const request = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockImplementation(async () => Response.json({ ...approval, api_key: "never-display" }));
+    vi.stubGlobal("fetch", request);
+    const props: InferenceDetailPageProps = {
+      deploymentId: detail.deployment.id,
+      loadDetail: vi.fn().mockResolvedValue(detail),
+      loadShapes: vi.fn(),
+      onUpdate: vi.fn(),
+      onScale: vi.fn(),
+      onPause: vi.fn(),
+      onResume: vi.fn(),
+      onDelete: vi.fn(),
+      onRotateKey: vi.fn(),
+      onRevealKey: vi.fn(),
+      onDrainReplica: vi.fn(),
+      onBack: vi.fn(),
+      onOpenWorkload: vi.fn(),
+      approvalAccess: team
+        ? {
+            ...scope,
+            subject: "alice",
+            approve: (change, signal) => client.approveInferenceLifecycle(change, scope, signal),
+          }
+        : undefined,
+    };
+    return { ...render(<InferenceDetailPage {...props} />), props, detail, request };
+  }
+
+  async function open() {
+    fireEvent.click(await screen.findByRole("button", { name: openLabel }));
+    return within(screen.getByRole("dialog"));
+  }
+  const change = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  const submit = () => {
+    fireEvent.click(screen.getByRole("checkbox", { name: /I reviewed/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Record approval" }));
+  };
+
+  it("requires human review within fixed bounds and copies only the exact approved arguments", async () => {
+    const { request } = page();
+    const dialog = await open();
+    const text = screen.getByRole("dialog").textContent;
+    expect(text).toMatch(/org-a\/proj-a.*inf_01.*revision 2.*2026-06-01T12:00:00Z/i);
+    expect(text).toMatch(/1–8 replicas.*hourly ceiling.*25.75/i);
+    expect(text).toMatch(/in-flight.*120s/i);
+    expect(text).toMatch(/rollback/i);
+    expect(dialog.getByRole("option", { name: "Retire" }).matches(":disabled")).toBe(true);
+    const review = dialog.getByRole("checkbox");
+    const record = dialog.getByRole("button", { name: "Record approval" });
+    for (const n of ["", "0", "9", "2.5"]) {
+      change("Desired replicas", n);
+      expect(review.matches(":disabled")).toBe(true);
+    }
+    change("Desired replicas", "3");
+    fireEvent.click(review);
+    change("Desired replicas", "5");
+    expect(review.matches(":checked")).toBe(false);
+    expect(record.matches(":disabled")).toBe(true);
+    expect(request).not.toHaveBeenCalled();
+    submit();
+    const args = (await dialog.findByLabelText(argsLabel)).textContent ?? "";
+    const spec = { ...target, action: "scale", desired_replicas: 5 };
+    const ids = { org_id: "org-a", project_id: "proj-a" };
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, init] = request.mock.calls[0];
+    expect(url).toBe("/api/v1/inference/lifecycle-approvals");
+    expect(init).toMatchObject({ method: "POST", credentials: "same-origin", mode: "same-origin", redirect: "error" });
+    expect(Object.fromEntries(new Headers(init.headers))).toEqual({
+      accept: "application/json",
+      "content-type": "application/json",
+    });
+    expect(JSON.parse(String(init.body))).toEqual({ ...ids, ...spec, expected_subject: "alice" });
+    expect(JSON.parse(args)).toEqual({
+      ...ids,
+      change: spec,
+      approval_id: approval.approval_id,
+      idempotency_key: expect.stringMatching(/\S+/),
+    });
+    expect(dialog.getByText(approval.expires_at)).toBeTruthy();
+    expect(screen.getByRole("dialog").textContent).not.toMatch(/never-display|eyv_inf|endpoint_url|secret_mounts/);
+    const write = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText: write } });
+    fireEvent.click(dialog.getByRole("button", { name: "Copy arguments" }));
+    expect(write).toHaveBeenCalledWith(args);
+    change("Desired replicas", "4");
+    expect(dialog.queryByLabelText(argsLabel)).toBeNull();
+    expect(review.matches(":checked")).toBe(false);
+  });
+
+  it("disables drain without eligible replicas", async () => {
+    page((d) => {
+      d.replicas[0].state = "warming";
+    });
+    const dialog = await open();
+    expect(dialog.getByRole("option", { name: "Drain" }).matches(":disabled")).toBe(true);
+  });
+
+  it("only offers uninterrupted ready replicas of this revision and drops the receipt on retarget", async () => {
+    const { request, props } = page((d) => {
+      const [ready, warned] = d.replicas;
+      d.replicas.push(
+        { ...ready, replica_id: "old", deployment_revision: 1 },
+        { ...ready, replica_id: "noticed", interruption_notice: warned.interruption_notice },
+        { ...ready, replica_id: "warming", state: "warming" },
+        { ...ready, replica_id: "another" },
+      );
+    });
+    const dialog = await open();
+    change("Action", "drain");
+    expect(
+      within(dialog.getByLabelText("Replica"))
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["Select a replica", "wl_rep_1", "another"]);
+    change("Replica", "wl_rep_1");
+    submit();
+    await dialog.findByLabelText(argsLabel);
+    const body = (i: number) => JSON.parse(String(request.mock.calls[i][1].body));
+    const ids = { org_id: "org-a", project_id: "proj-a", expected_subject: "alice", ...target };
+    expect(body(0)).toEqual({ ...ids, action: "drain", replica_id: "wl_rep_1" });
+    change("Replica", "another");
+    expect(dialog.queryByLabelText(argsLabel)).toBeNull();
+    change("Action", "pause");
+    submit();
+    await dialog.findByLabelText(argsLabel);
+    expect(body(1)).toEqual({ ...ids, action: "pause" });
+    expect(props.onPause).not.toHaveBeenCalled();
+    expect(props.onDrainReplica).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "only permits irreversible retirement while paused and fully drained (drained=%s)",
+    async (drained) => {
+      const { request, props } = page((d) => {
+        d.deployment.state = "paused";
+        if (drained) {
+          d.replicas = [];
+          d.summary = {
+            ...d.summary,
+            ready_replicas: 0,
+            warming_replicas: 0,
+            preemption_warn_replicas: 0,
+            total_running_requests: 0,
+            total_waiting_requests: 0,
+          };
+        }
+      });
+      const dialog = await open();
+      expect(dialog.getByRole("option", { name: "Retire" }).matches(":disabled")).toBe(!drained);
+      const action = drained ? "retire" : "resume";
+      change("Action", action);
+      expect(screen.getByRole("dialog").textContent).toMatch(/irreversible.*paused.*fully drained/i);
+      submit();
+      await dialog.findByLabelText(argsLabel);
+      expect(JSON.parse(String(request.mock.calls[0][1].body))).toEqual({
+        org_id: "org-a",
+        project_id: "proj-a",
+        expected_subject: "alice",
+        ...target,
+        action,
+      });
+      expect(props.onDelete).not.toHaveBeenCalled();
+      expect(props.onResume).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["read-only", "non-team", "deleted"])(
+    "withholds lifecycle controls for %s sessions or deployments",
+    async (kind) => {
+      page((d) => {
+        if (kind === "read-only") d.can_manage = false;
+        if (kind === "deleted") d.deployment.state = "deleted";
+      }, kind !== "non-team");
+      await screen.findByTestId("kpi-replicas");
+      expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^(Scale|Pause|Resume|Edit|Delete|Drain & Replace)$/ })).toBeNull();
+    },
+  );
+
+  it.each(["identity", "demotion", "late reveal", "late rotation"])(
+    "discards deployment keys on authority change: %s",
+    async (scenario) => {
+      const { props, detail, rerender } = page();
+      if (!props.approvalAccess) throw Error("Missing access");
+      const response = {
+        deployment_id: detail.deployment.id,
+        api_key: "dummy-full-key",
+        api_key_prefix: "dummy",
+        rotated_at: "2026-06-01T12:00:00Z",
+      };
+      let finish!: () => void;
+      const pending = new Promise<typeof response>((resolve) => (finish = () => resolve(response)));
+      const rotate = scenario === "demotion" || scenario === "late rotation";
+      const action = rotate ? props.onRotateKey : props.onRevealKey;
+      vi.mocked(action).mockReturnValueOnce(pending);
+      fireEvent.click(await screen.findByRole("button", { name: rotate ? "Rotate" : "Reveal" }));
+      if (rotate) fireEvent.click(screen.getByRole("button", { name: "Rotate Shared Key" }));
+      expect(action).toHaveBeenCalledOnce();
+      if (!scenario.startsWith("late")) {
+        await act(async () => finish());
+        expect(screen.getByTestId("api-key-display").textContent).toBe(response.api_key);
+      }
+      if (scenario === "identity") {
+        rerender(<InferenceDetailPage {...props} approvalAccess={{ ...props.approvalAccess, subject: "bob" }} />);
+      } else {
+        const readOnly = async () => ({ ...detail, can_manage: false });
+        rerender(<InferenceDetailPage {...props} loadDetail={readOnly} />);
+        await waitFor(() => expect(screen.queryByRole("button", { name: "Rotate" })).toBeNull());
+      }
+      expect(document.body.textContent).not.toContain(response.api_key);
+      if (scenario.startsWith("late")) {
+        rerender(<InferenceDetailPage {...props} />);
+        await screen.findByRole("button", { name: "Rotate" });
+        await act(async () => finish());
+        expect(document.body.textContent).not.toContain(response.api_key);
+        expect(screen.queryByRole("dialog")).toBeNull();
+      }
+    },
+  );
+
+  it("does not expose direct changes and drops approval on a new deployment version or identity", async () => {
+    const { props, detail, rerender } = page();
+    await screen.findByTestId("kpi-replicas");
+    expect(screen.queryByRole("button", { name: /^(Scale|Pause|Edit|Delete|Drain & Replace)$/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Reveal" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
+    await open();
+    change("Action", "pause");
+    submit();
+    await screen.findByLabelText(argsLabel);
+    const next = {
+      ...props,
+      loadDetail: async () => ({ ...detail, deployment: { ...detail.deployment, revision: 3 } }),
+    };
+    rerender(<InferenceDetailPage {...next} />);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await open();
+    if (!props.approvalAccess) throw Error("Missing access");
+    rerender(<InferenceDetailPage {...next} approvalAccess={{ ...props.approvalAccess, subject: "bob" }} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    rerender(<InferenceDetailPage {...next} approvalAccess={{ ...props.approvalAccess, projectId: "wrong" }} />);
+    expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
+  });
+
+  it.each(["reviewer", "draining", "notice", "revision"])("aborts a pending drain on %s change", async (kind) => {
+    const { props, detail, rerender, request } = page();
+    request.mockImplementationOnce(
+      (_, { signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error()))),
+    );
+    await open();
+    change("Action", "drain");
+    change("Replica", "wl_rep_1");
+    submit();
+    const signal = request.mock.calls[0][1].signal;
+    expect(signal?.aborted).toBe(false);
+    if (kind === "reviewer") {
+      if (!props.approvalAccess) throw Error("Missing access");
+      rerender(<InferenceDetailPage {...props} approvalAccess={{ ...props.approvalAccess, subject: "bob" }} />);
+    } else {
+      const replica = { ...detail.replicas[0] };
+      if (kind === "notice") replica.interruption_notice = detail.replicas[1].interruption_notice;
+      if (kind === "revision") replica.deployment_revision = 1;
+      if (kind === "draining") replica.state = "draining";
+      const loadDetail = async () => ({ ...detail, replicas: [replica, detail.replicas[1]] });
+      rerender(<InferenceDetailPage {...props} loadDetail={loadDetail} />);
+    }
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("removes copyable arguments at expiry without requiring another edit", async () => {
+    const { request } = page();
+    const dialog = await open();
+    change("Action", "pause");
+    vi.useFakeTimers();
+    request.mockResolvedValueOnce(
+      Response.json({ ...approval, expires_at: new Date(Date.now() + 1000).toISOString() }),
+    );
+    await act(async () => submit());
+    expect(dialog.getByLabelText(argsLabel)).toBeTruthy();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(dialog.queryByLabelText(argsLabel)).toBeNull();
+    expect(dialog.getByRole("alert").textContent).toMatch(/expired/);
+  });
+
+  it("preserves direct operator actions for an unreviewed deployment even in a team session", async () => {
+    const { props, request } = page((d) => {
+      d.deployment.reviewed_hourly_limit = null;
+    });
+    await screen.findByTestId("kpi-replicas");
+    expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
+    for (const name of ["Scale", "Edit", "Delete"]) expect(screen.getByRole("button", { name })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(props.onPause).toHaveBeenCalledWith("inf_01"));
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("blocks a lost team session and rejects expired approvals", async () => {
+    const { request } = page();
+    const dialog = await open();
+    change("Action", "pause");
+    Oidc.setTeamState(true, false);
+    submit();
+    await dialog.findByRole("alert");
+    expect(request).not.toHaveBeenCalled();
+    Oidc.setTeamState(true, true);
+    request.mockResolvedValueOnce(Response.json({ ...approval, expires_at: "2000-01-01" }));
+    submit();
+    await dialog.findByRole("alert");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(dialog.queryByLabelText(argsLabel)).toBeNull();
+  });
+});
 
 describe("InferenceDetailPage & inference routing", () => {
   it("parses and formats #/inference/<deploymentId> routes", () => {

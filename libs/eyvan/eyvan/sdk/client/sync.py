@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from eyvan._internal.json_types import model_json
 from eyvan.artifacts import StoredCallableArtifact
+from eyvan.capacity.intent import CapacityDecision, CapacityIntent
 from eyvan.records import (
     AuditEvent,
     BudgetRecord,
@@ -45,6 +46,7 @@ from eyvan.sdk.client.transport import EyvanUnavailableError, SyncApiTransport, 
 from eyvan.sdk.client.types import QueryParams
 from eyvan.server.api.schemas import (
     CapacityPoolResponse,
+    CapacityResolveRequest,
     StorageStatusResponse,
     WorkloadEstimateRequest,
     WorkloadSubmitRequest,
@@ -193,6 +195,14 @@ class EyvanClient:
             WorkloadRecord,
             params=workload_list_params(org_id=org_id, project_id=project_id, state=state),
         )
+
+    def resolve_capacity(self, *, org_id: str, project_id: str, capacity: CapacityIntent) -> CapacityDecision:
+        """Preview an exact capacity request in the given scope without reserving it."""
+        request = CapacityResolveRequest(org_id=org_id, project_id=project_id, capacity=capacity)
+        response = self._transport.request_checked(
+            "POST", "/api/v1/capacity/resolve", json=model_json(request, exclude_none=True)
+        )
+        return CapacityDecision.model_validate(response.json())
 
     def list_capacity(
         self,

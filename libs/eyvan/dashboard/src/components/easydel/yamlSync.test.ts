@@ -50,13 +50,11 @@ describe("yamlSync lossless roundtrip", () => {
   it("inserts missing nested sections cleanly without disturbing existing comments", () => {
     const original = ["# Keep this comment", "model:", "  name_or_path: Qwen/Qwen3-8B", ""].join("\n");
 
-    const updated = setYamlPath(original, ["quantization", "kv_cache", "quant_type"], "turboquant");
+    const updated = setYamlPath(original, ["quantization", "kv_cache"], { dtype: "int8", simulate: true });
     expect(updated).toContain("# Keep this comment");
     const parsed = parseYamlDocument(updated);
     expect(parsed.error).toBeUndefined();
-    expect(
-      ((parsed.value?.quantization as Record<string, unknown>).kv_cache as Record<string, unknown>).quant_type,
-    ).toBe("turboquant");
+    expect(parsed.value?.quantization).toEqual({ kv_cache: { dtype: "int8", simulate: true } });
   });
 
   it("deletes targeted nested keys while preserving sibling keys and comments", () => {

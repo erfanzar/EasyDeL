@@ -9,17 +9,20 @@ Proves: the assistant can only *propose* a plan (nothing runs until the owner
 approves); jobs given as draft fields get the same validation as a single
 draft, EasyDeL included; the proposal travels in its own ``plans`` channel,
 never as a workload draft, and survives in the saved conversation; over MCP
-the user's own agent can approve and stop their plan, and nobody else's.
+the user's agent can verify an approval or stop a plan, but cannot approve it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import typing as tp
 
 import httpx
 import pytest
 from starlette.testclient import TestClient
+from test_mcp_server import ORIGIN, PASSWORD, _bearer
+from test_mcp_server import _client as team_client
 
 from eyvan.config import EyvanSettings
 from eyvan.server.api.app import create_app
@@ -90,7 +93,8 @@ def _plans(http: TestClient, headers: dict[str, str] = ALICE) -> list[dict[str, 
     return response.json()["plans"]
 
 
-def test_the_assistant_proposes_a_plan_that_waits_for_approval() -> None:
+@pytest.mark.parametrize("iterate", [False, True])
+def test_the_assistant_proposes_a_plan_that_waits_for_approval(iterate: bool) -> None:
     jobs = [
         {"name": "lr-1e-6", "command": "echo lr=1e-6"},
         {"name": "lr-5e-7", "spec": {"name": "lr-5e-7", "execution": {"kind": "command", "command": "echo x"}}},
@@ -107,7 +111,11 @@ def test_the_assistant_proposes_a_plan_that_waits_for_approval() -> None:
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
-                    _call("propose_research_plan", {"title": "lr sweep", "jobs": jobs, "budget": BUDGET}, "c0")
+                    _call(
+                        "propose_research_plan",
+                        {"title": "lr sweep", "jobs": jobs, "budget": BUDGET, "iterate": iterate},
+                        "c0",
+                    )
                 ],
             },
             {"role": "assistant", "content": "Proposed; approve it to start."},
@@ -132,6 +140,9 @@ def test_the_assistant_proposes_a_plan_that_waits_for_approval() -> None:
     [stored] = _plans(http)
     assert stored["id"] == result["plan_id"] and stored["state"] == "proposed" and stored["subject"] == "alice"
     detail = http.get(f"/api/v1/research/plans/{stored['id']}", headers=ALICE).json()
+    for view in (result, body["plans"][0], stored, detail):
+        assert view["payer"] == "project_workload_budget"
+        assert view["iteration_payer"] == ("configured_provider_account" if iterate else None)
     commands = [job["spec"]["execution"]["command"] for job in detail["jobs"]]
     assert "python -m easydel.scripts.elarge" in commands[2] and "beta: 0.1" in commands[2]
     assert all(job["state"] == "not_submitted" for job in detail["jobs"])
@@ -236,7 +247,7 @@ def _mcp(http: TestClient, name: str, arguments: dict[str, tp.Any], headers: dic
     return result["isError"], json.loads(result["content"][0]["text"])
 
 
-def test_over_mcp_the_owner_proposes_approves_and_stops_and_nobody_else_can() -> None:
+def test_mcp_can_propose_verify_and_stop_but_not_approve_its_own_plan() -> None:
     http = _client(ScriptedProvider([]))
     listed = http.post(
         "/api/v1/mcp",
@@ -257,6 +268,11 @@ def test_over_mcp_the_owner_proposes_approves_and_stops_and_nobody_else_can() ->
 
     failed, refused = _mcp(http, "approve_research_plan", {"plan_id": plan_id}, BOB)
     assert failed is True and refused["status"] == 404
+    failed, refused = _mcp(http, "approve_research_plan", {"plan_id": plan_id}, ALICE)
+    assert failed and refused["status"] == 403 and "dashboard" in refused["error"]
+    assert asyncio.run(http.app.state.service.step_research_plans()) == 0
+    assert _plans(http)[0]["state"] == "proposed"
+    assert http.post(f"/api/v1/research/plans/{plan_id}/approve", headers=ALICE).is_success
     failed, approved = _mcp(http, "approve_research_plan", {"plan_id": plan_id}, ALICE)
     assert failed is False and approved["state"] == "approved" and approved["approved_by"] == "alice"
 
@@ -265,3 +281,43 @@ def test_over_mcp_the_owner_proposes_approves_and_stops_and_nobody_else_can() ->
     failed, stopped = _mcp(http, "stop_research_plan", {"plan_id": plan_id, "reason": "enough"}, ALICE)
     assert failed is False and stopped["state"] in {"stopped", "stopping"}
     assert stopped["stop_reason"] == "enough"
+
+
+def test_team_research_approval_requires_separate_origin_checked_owner_session() -> None:
+    http = team_client()
+    alice = _bearer(http, "alice")
+    failed, proposal = _mcp(
+        http,
+        "propose_research_plan",
+        {"title": "review first", "jobs": [{"name": "trial", "command": "echo trial"}], "budget": BUDGET},
+        alice,
+    )
+    assert not failed, proposal
+    plan_id = proposal["plan_id"]
+    path = f"/api/v1/research/plans/{plan_id}/approve"
+    origin = {"Origin": ORIGIN}
+    assert http.post(path, headers=alice | origin).status_code == 401
+    assert http.post(path, headers=ALICE | origin).status_code == 401
+    failed, doc = _mcp(http, "eyvan_api_call", {"method": "POST", "path": path}, alice)
+    assert failed and doc["status"] == 403
+    login = http.post("/api/v1/team/login", json={"email": "alice@example.com", "password": PASSWORD})
+    assert login.is_success
+    assert http.post(path, headers=alice | origin).status_code == 401
+    assert http.post(path, headers={"Origin": "https://elsewhere.invalid"}).status_code == 403
+    failed, refusal = _mcp(http, "approve_research_plan", {"plan_id": plan_id}, origin)
+    assert failed and refusal["status"] == 403
+
+    async def evidence():
+        svc = http.app.state.service
+        assert await svc.step_research_plans() == 0
+        async with svc.repository.transaction() as tx:
+            assert not await tx.list_workloads() and not await tx.list_outbox()
+            events = await tx.list_events(entity_type="research_plan")
+            assert [event.action for event in events] == ["research_plan.proposed"]
+
+    asyncio.run(evidence())
+    assert http.post(path, headers=origin).json()["approved_by"] == "alice"
+    failed, result = _mcp(http, "approve_research_plan", {"plan_id": plan_id}, alice)
+    assert not failed and result["approved_by"] == "alice" and result["state"] == "approved"
+    failed, stopped = _mcp(http, "stop_research_plan", {"plan_id": plan_id}, alice)
+    assert not failed and stopped["state"] in {"stopping", "stopped"}

@@ -1062,17 +1062,13 @@ def test_local_store_normalizes_pathological_json_decoder_failures(
         b"\xff",
         '{"schema":"eyvan.control-plane","version":2,"revision":0}'.encode("utf-16"),
         b"[]\n",
-        # Versions 3 to 8 each became real schemas when a durable collection
-        # arrived that the previous one could not carry -- the frozen attempt
-        # topologies, then the credential rotation and cell stage ledgers, then
-        # the service replica health and decision logs, then the webhook
-        # subscriptions and delivery cursors, then team accounts, then team
-        # requests, then assistant providers, then assistant conversations, then
-        # research plans, then saved workflows. The unsupported-version case
-        # moves up each time rather than disappearing: an unknown version must
-        # still be refused by version, not by silently dropping the state it
-        # describes.
-        b'{"schema":"eyvan.control-plane","version":13}\n',
+        # Refuse the next unknown version rather than dropping its state.
+        json.dumps(
+            {
+                "schema": "eyvan.control-plane",
+                "version": max(local_persistence.LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS) + 1,
+            }
+        ).encode(),
         b'{"version":2}\n',
         b'{"schema":"eyvan.control-plane","version":{},"revision":0}\n',
         b'{"schema":"eyvan.control-plane","version":2,"unexpected":true}\n',

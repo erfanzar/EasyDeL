@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-import json
+import shlex
 import sys
 import threading
 import time
@@ -49,13 +49,15 @@ def _call_cli(fn: tp.Callable[..., tp.Any], *args: tp.Any, **kwargs: tp.Any) -> 
         raise (click.UsageError if isinstance(exc, ValueError) else click.ClickException)(str(exc)) from exc
 
 
-def _summary(report: tp.Any) -> None:
+def _summary(report: tp.Any, receipt: Path | None = None) -> None:
     from eyvan.capacity.providers.gcp.tpu_race import RaceOutcome
 
     r = report
     order = {o: idx for idx, o in enumerate(RaceOutcome)}
     kind = "spot" if r.spot else "on-demand"
     cmd = f"eyvan race sweep {r.run_id} --project {r.project}"
+    if receipt is not None:
+        cmd += f" --receipt {shlex.quote(str(receipt))}"
     lines = [f"\nrace {r.run_id}: {r.accelerator_type} ({kind}) in {r.project}, {len(r.zones)} zone(s)"]
     for z in sorted(r.zones, key=lambda i: (order[i.outcome], i.granted_after_s or 0.0, i.zone)):
         fallback = z.error[:110] if z.error else (f"last state {z.states[-1][1]}" if z.states else "")
@@ -68,7 +70,7 @@ def _summary(report: tp.Any) -> None:
         lines.append(f"  could not check (not raced): {', '.join(r.unknown_offer)}")
     if (sweep := r.sweep) is None:
         lines.append(f"cleanup: NOT confirmed; run `{cmd}`")
-    elif sweep.clean:
+    elif r.clean:
         lines.append("cleanup: final sweep found nothing left" + (" (except the kept grant)" if r.kept else ""))
     else:
         lines += [f"cleanup: LEFT in {z}: {', '.join(ns)}" for z, ns in sweep.leftovers.items() if ns]
@@ -130,7 +132,7 @@ def race_tpu(accelerator_type: str, **opts: tp.Any) -> None:
     if opts["as_json"]:
         common.emit_json(report.document())
     else:
-        _summary(report)
+        _summary(report, opts["receipt"])
     if not report.clean:
         raise click.ClickException(f"race {report.run_id} did not confirm its cleanup; see the summary above")
     if keep and report.kept is None:
@@ -146,38 +148,28 @@ def race_tpu(accelerator_type: str, **opts: tp.Any) -> None:
 @_opt("--include-kept", is_flag=True, help="Also delete a grant the race kept.")
 def race_sweep(run_id: str | None, **opts: tp.Any) -> None:
     """Delete everything race RUN_ID left behind (except a kept grant) and confirm the zones are clean."""
-    from eyvan.capacity.providers.gcp.tpu_race import default_receipt, sweep_race
+    from eyvan.capacity.providers.gcp.tpu_race import load_recovery, sweep_race
 
-    rpath = opts["receipt_path"]
-    if run_id is None and rpath is None:
-        raise click.UsageError("pass RUN_ID or --receipt PATH")
-    path = rpath or default_receipt(run_id or "")
-    rec = {}
-    if path.is_file():
-        try:
-            if not isinstance(loaded := json.loads(path.read_text("utf-8")), dict):
-                raise ValueError("must be a JSON object")
-            rec = loaded
-        except (OSError, ValueError) as exc:
-            if rpath is not None:
-                raise click.UsageError(f"could not read receipt at {path}: {exc}") from exc
-    elif rpath is not None:
-        raise click.UsageError(f"receipt not found at {path}")
-    strs = {k: v for k, v in rec.items() if isinstance(v, str)}
-    if not (rid := run_id or strs.get("run_id")):
-        raise click.UsageError(f"receipt at {path} has no run_id; pass RUN_ID explicitly")
-    if not (project := opts["project"] or strs.get("project")):
-        raise click.UsageError(f"no receipt at {path}; pass --project (or --receipt PATH)")
-    api = _api_factory(opts["account"] or strs.get("account"))
-    rz = [z for z in (rec.get("raced_zones") or ()) if isinstance(z, str)]
-    rz = rz or [e["zone"] for e in (rec.get("zones") or ()) if isinstance(e, dict) and isinstance(e.get("zone"), str)]
-    if not (zones := list(opts["zones"]) or rz or _call_cli(api.list_zones, project)):
-        raise click.ClickException(f"no TPU zones found in {project}; pass --zone explicitly")
-    keep = () if opts["include_kept"] or not isinstance(k := rec.get("kept"), dict) else (str(k.get("name")),)
-    result = _call_cli(sweep_race, api, project=project, zones=zones, run_id=rid, keep=keep, on_event=_event)
+    recovery = _call_cli(
+        load_recovery, run_id, opts["receipt_path"], opts["project"], opts["zones"], include_kept=opts["include_kept"]
+    )
+    api = _api_factory(opts["account"] or recovery.account)
+    zones = recovery.zones or _call_cli(api.list_zones, recovery.project)
+    if not zones:
+        raise click.ClickException(f"no TPU zones found in {recovery.project}; pass --zone explicitly")
+    result = _call_cli(
+        sweep_race,
+        api,
+        project=recovery.project,
+        zones=zones,
+        run_id=recovery.run_id,
+        keep=recovery.keep,
+        pending=recovery.pending,
+        on_event=_event,
+    )
     common.emit_json(result.document())
     if not result.clean:
-        raise click.ClickException(f"race {rid} is not confirmed clean")
+        raise click.ClickException(f"race {recovery.run_id} is not confirmed clean")
 
 
 def register_race_commands(main: click.Group) -> None:

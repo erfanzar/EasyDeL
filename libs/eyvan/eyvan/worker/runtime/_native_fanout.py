@@ -30,7 +30,13 @@ from eyvan.capacity.drivers.base import (
     rollback_context,
 )
 from eyvan.identity.mtls import MutualTlsFiles
-from eyvan.worker.distributed_environment import DEFAULT_NATIVE_COORDINATOR_PORT, without_gpu_topology_overrides
+from eyvan.worker.device_metrics import DeviceSample, DeviceScope
+from eyvan.worker.device_probe import DeviceProbeRequest, matching_samples, restrict_device_scopes
+from eyvan.worker.distributed_environment import (
+    DEFAULT_NATIVE_COORDINATOR_PORT,
+    rank_checkpoint_uri,
+    without_gpu_topology_overrides,
+)
 from eyvan.worker.runtime._multihost_site import (
     CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
     CROSS_REGION_TRANSFER_BANNED_MARKER,
@@ -46,7 +52,6 @@ from eyvan.worker.runtime._runtime_common import (
     HTTP_STATUS_ERRORS,
     HTTP_TRANSPORT_ERRORS,
     MULTIHOST_SITE_PATH,
-    rank_checkpoint_uri,
     strip_topology_keep_cross_region,
 )
 from eyvan.worker.runtime.log_records import (
@@ -268,10 +273,12 @@ def _prepare_ranked_spec(
     initialization: GangInitializationPolicy,
     label: str,
     member_cell_id: str | None = None,
+    cell_rank: int | None = None,
     strip_gpu: bool = False,
     extra_env: tp.Mapping[str, str] | None = None,
 ) -> JsonObject:
     payload: JsonObject = copy.deepcopy(dict(spec))
+    restrict_device_scopes(payload, cell_id=member_cell_id, rank=rank if cell_rank is None else cell_rank)
     raw_member_regions = payload.pop("member_regions", None) if member_cell_id is not None else None
     if (raw_env := payload.get("environment")) is not None and not isinstance(raw_env, dict):
         raise ValueError(f"{label} workload environment must be a mapping")
@@ -436,6 +443,30 @@ class _NativeFanoutBase:
 
     def _ranked_executors(self, remote_id: str) -> list[tuple[int, NativeRemoteExecutor]]:
         raise NotImplementedError
+
+    def device_metrics(self, remote_id: str, scopes: list[DeviceScope], *, fencing_token: str) -> list[DeviceSample]:
+        """Use cell-local ranks only; a gang's global ranks do not name hosts in a cell."""
+        from eyvan.worker.runtime.native_slice import NativeSliceExecutor
+
+        if not isinstance(self, NativeSliceExecutor):
+            return []
+        request = DeviceProbeRequest.for_target(remote_id, scopes)
+        batches: dict[int, list[DeviceScope]] = {}
+        for scope in request.scopes:
+            batches.setdefault(int(scope.host_id.removeprefix("rank:")), []).append(scope)
+        targets = [(rank, worker) for rank, worker in self._ranked_executors(remote_id) if rank in batches]
+
+        def read(index: int, worker: NativeRemoteExecutor) -> list[DeviceSample]:
+            rank = targets[index][0]
+            batch = batches[rank]
+            try:
+                samples = worker.device_metrics(remote_id, batch, rank=rank, fencing_token=fencing_token)
+                return matching_samples(batch, samples)
+            except (*HTTP_ERRORS, RuntimeError, ValueError):
+                return []
+
+        replies = _each_host([worker for _, worker in targets], read)
+        return matching_samples(request.scopes, [sample for reply in replies for sample in reply])
 
     def _log_targets(self, remote_id: str) -> list[tuple[str, NativeRemoteExecutor]]:
         raise NotImplementedError

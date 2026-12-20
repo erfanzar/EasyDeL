@@ -60,7 +60,7 @@ if tp.TYPE_CHECKING:
         reclaim_requested,
         resume_checkpoint_uri,
     )
-    from eyvan.worker.runtime.progress import report_progress
+    from eyvan.worker.runtime.progress import report_checkpoint_restore, report_progress
 
 # Keep stdlib-only in-job helpers (storage, in_job, preemption, progress) isolated
 # from the SDK client and server dependencies so native workers stay light on import.
@@ -108,7 +108,7 @@ _EXPORT_GROUPS: tp.Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
             "resume_checkpoint_uri",
         ),
     ),
-    ("eyvan.worker.runtime.progress", ("report_progress",)),
+    ("eyvan.worker.runtime.progress", ("report_checkpoint_restore", "report_progress")),
 )
 
 _LAZY_EXPORTS: tp.Final[dict[str, str]] = {name: module_name for module_name, names in _EXPORT_GROUPS for name in names}

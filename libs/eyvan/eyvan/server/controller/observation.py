@@ -322,6 +322,29 @@ class _ControllerObservation:
             logger.info("workload %s %s became stale: %s", wl.id, label, exc)
             return False
 
+    _progress_cursor: str = ""
+
+    async def observe_progress_stalls_once(self, *, now: datetime | None = None) -> int:
+        """Rotate through a bounded batch so large fleets cannot monopolize reconciliation."""
+        threshold = self.settings.progress_stall_threshold_s
+        if not threshold:
+            return 0
+        remaining = sorted(
+            (w.id, w.attempt)
+            for w in await self._cached_live_workloads()
+            if w.state is _WS.RUNNING and w.id > self._progress_cursor
+        )
+        moment = now or utcnow()
+        count = 0
+        for wid, attempt in remaining[:128]:
+            self._progress_cursor = wid
+            count += await self.service.audit_progress_stall(
+                self._principal, wid, attempt=attempt, threshold_s=threshold, now=moment
+            )
+        if len(remaining) <= 128:
+            self._progress_cursor = ""
+        return count
+
     async def observe_workloads_once(self) -> int:
         """Poll active workloads concurrently and reconcile loss, recovery, or terminal outcomes."""
 
@@ -618,7 +641,14 @@ class _ControllerObservation:
                         if is_ban
                         else (message or "execution backend reported failure without a diagnostic")
                     )
-                    await self._release_terminal(wl, lease, _WS.FAILED, "workload.failed", failure_reason=failure_reason)
+                    await self._release_terminal(
+                        wl,
+                        lease,
+                        _WS.FAILED,
+                        "workload.failed",
+                        failure_reason=failure_reason,
+                        retries_exhausted=status is _ES.FAILED and not is_ban,
+                    )
                     if is_ban:
                         await self._audit_runtime_ban(wl, cell, raw_message, failure_reason)
             elif status in {_ES.LOST, _ES.NOT_FOUND}:
@@ -808,15 +838,11 @@ class _ControllerObservation:
         provider_preempted = (
             lost_cell is not None and lost_cell.provider_failure_code is CapacityProviderFailureCode.PREEMPTED
         )
-        spent, budget = (
-            (wl.preemption_count, wl.spec.max_preemption_retries)
-            if provider_preempted
-            else (wl.capacity_loss_count, wl.spec.max_retries)
-        )
+        spent, budget = wl.loss_retry_budget(provider_preempted=provider_preempted)
         if spent < budget and (wl.checkpoint_uri or preempt_owned or lost_cell is not None):
             if wl.checkpoint_uri or preempt_owned:
                 sched = (
-                    f"cell lost; resuming from {wl.checkpoint_uri} ({spent + 1} of {budget})"
+                    f"cell lost; retrying with a checkpoint hint ({spent + 1} of {budget})"
                     if wl.checkpoint_uri
                     else f"cell lost during preemption; restarting without a checkpoint ({spent + 1} of {budget})"
                 )
@@ -839,7 +865,14 @@ class _ControllerObservation:
             )
             return
         await self.service.settle_terminal_workload(
-            self._principal, wl.id, _WS.FAILED, action="workload.lost", failure_reason=reason, **expected
+            self._principal,
+            wl.id,
+            _WS.FAILED,
+            action="workload.lost",
+            failure_reason=reason,
+            retries_exhausted=spent >= budget,
+            provider_preempted=provider_preempted,
+            **expected,
         )
 
     async def observe_cells_once(self) -> int:

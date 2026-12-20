@@ -81,6 +81,7 @@ from eyvan.server.persistence.sqlite_migration import (
     resolve_local_sqlite_paths,
 )
 from eyvan.server.service import ControlPlaneService
+from eyvan.server.service._inference_helpers import build_replica_workload_definition
 from eyvan.server.service.collaboration import CollaborationStore
 
 pytestmark = pytest.mark.fast
@@ -199,6 +200,17 @@ def _inference_replica(
         state=state,
         endpoint_url=endpoint_url,
         ready_at=utcnow(),
+    )
+
+
+def _replica_workload(dep: InferenceDeploymentRecord, replica: InferenceReplicaRecord) -> WorkloadRecord:
+    return _workload(replica.replica_id, org_id=dep.org_id, project_id=dep.project_id).model_copy(
+        update={
+            "parent_workload_id": dep.coordinator_workload_id,
+            "generation": replica.workload_generation,
+            "service_endpoint": replica.endpoint_url,
+            "spec": build_replica_workload_definition(dep, (), replica.replica_id),
+        }
     )
 
 
@@ -959,6 +971,7 @@ def test_inference_proxy_caches_snapshot_key_and_debounces_touches() -> None:
             await tx.put_cell(_cell("cell-1", ip_octet=21))
             await tx.put_inference_deployment(dep)
             await tx.put_inference_replica(rep)
+            await tx.put_workload(_replica_workload(dep, rep))
 
         counts = {"snapshot": 0, "key": 0, "touch": 0}
         orig_snapshot = service.get_inference_routing_snapshot
@@ -1092,6 +1105,8 @@ def test_inference_proxy_invalidation_on_replica_drain_and_key_rotation() -> Non
             await tx.put_inference_deployment(dep)
             await tx.put_inference_replica(rep_a)
             await tx.put_inference_replica(rep_b)
+            await tx.put_workload(_replica_workload(dep, rep_a))
+            await tx.put_workload(_replica_workload(dep, rep_b))
 
         seen_requests: list[tuple[str, str]] = []
 
@@ -1153,6 +1168,22 @@ def test_inference_proxy_invalidation_on_replica_drain_and_key_rotation() -> Non
             async with repo.transaction() as tx:
                 await tx.put_inference_deployment(rotated_dep)
 
+            # The previous generation must never receive the rotated credential.
+            stale = await router.route_and_proxy(
+                _make_proxy_request(),
+                deployment=rotated_dep,
+                upstream_path="/v1/chat/completions",
+                api_format="openai",
+                body_bytes=body_bytes,
+                body_json=body,
+            )
+            assert stale.status_code == 503
+            assert len(seen_requests) == 2
+            replacement = rep_b.model_copy(update={"replica_id": "rep-c", "deployment_revision": rotated_dep.revision})
+            async with repo.transaction() as tx:
+                await tx.put_inference_replica(replacement)
+                await tx.put_workload(_replica_workload(rotated_dep, replacement))
+
             resp3 = await router.route_and_proxy(
                 _make_proxy_request(),
                 deployment=rotated_dep,
@@ -1212,6 +1243,7 @@ def test_inference_proxy_zero_memory_leak_across_churn() -> None:
                 async with repo.transaction() as tx:
                     await tx.put_inference_deployment(dep)
                     await tx.put_inference_replica(rep)
+                    await tx.put_workload(_replica_workload(dep, rep))
                 created_ids.append(dep_id)
 
                 resp = await router.route_and_proxy(
@@ -1269,6 +1301,7 @@ def test_inference_proxy_inflight_completion_after_invalidation_leaves_zero_entr
             await tx.put_cell(_cell("cell-1", ip_octet=60))
             await tx.put_inference_deployment(dep)
             await tx.put_inference_replica(rep)
+            await tx.put_workload(_replica_workload(dep, rep))
 
         entered = asyncio.Event()
         release = asyncio.Event()

@@ -19,7 +19,7 @@ import { errorMessage } from "../lib/errorDiagnostics";
 import type * as T from "../types";
 import { AssistantHistory, type AssistantHistoryClient } from "./AssistantHistory";
 import { AnswerView } from "./AssistantTrace";
-import { ResearchPlanCard } from "./ResearchPlanCard";
+import { ResearchPlanCard, ResearchStopNotice } from "./ResearchPlanCard";
 import { DOCK_MAX_WIDTH, DOCK_MIN_WIDTH } from "./assistantDockState";
 import {
   answerFromSaved,
@@ -40,7 +40,7 @@ export interface AssistantDockClient extends AssistantHistoryClient {
   getAssistantConversation(id: string, signal?: AbortSignal): Promise<T.AssistantConversation>;
   submitAssistantDraft(draft: T.AssistantDraft): Promise<{ id: string }>;
   approveResearchPlan(planId: string): Promise<T.ResearchPlan>;
-  stopResearchPlan(planId: string, reason?: string): Promise<T.ResearchPlan>;
+  stopResearchPlan(planId: string, reason?: string): Promise<T.ResearchStopResult>;
   getResearchPlan?(planId: string, signal?: AbortSignal): Promise<T.ResearchPlan>;
   listTeamRequests(signal?: AbortSignal): Promise<T.TeamRequest[]>;
   resolveTeamRequest(
@@ -79,7 +79,7 @@ export type ChatItem =
   | AssistantAnswer
   | { kind: "draft"; id: string; draft: T.AssistantDraft; status: DraftStatus; workloadId?: string; error?: string }
   | { kind: "request"; id: string; request: T.TeamRequest }
-  | { kind: "plan"; id: string; plan: T.ResearchPlanSummary; saved?: boolean };
+  | { kind: "plan"; id: string; plan: T.ResearchStopResult<T.ResearchPlanSummary>; saved?: boolean };
 type Selection = { provider_id: string; model: string };
 type PickerOption = { provider: T.AssistantProvider; model: string; label: string };
 
@@ -376,8 +376,8 @@ function RequestsPanel({
       {dockAlert(error)}
       <p className="dock-hint">
         {canAdminister
-          ? "Capacity and approval requests to the fleet admins."
-          : "Your capacity and approval requests. Ask the assistant to file one."}
+          ? "Approval does not allocate or reclaim capacity. Approving a held workload releases it for scheduling."
+          : "Your capacity and approval requests. File a new request with eyvan requests file or MCP."}
       </p>
       {requests === undefined && !error && <p className="dock-hint">Reading requests…</p>}
       {requests?.length === 0 && (
@@ -394,8 +394,11 @@ function RequestsPanel({
           </div>
           <span className="dock-card-meta">
             {item.kind} · from {item.subject}
-            {typeof item.details?.held_workload_id === "string" ? ` · holds ${item.details.held_workload_id}` : ""}
+            {typeof item.details?.held_workload_id === "string" ? ` · workload ${item.details.held_workload_id}` : ""}
           </span>
+          {item.state === "open" && typeof item.details?.held_workload_id === "string" && (
+            <p className="dock-hint">Declining or withdrawing this request cancels the held workload.</p>
+          )}
           {item.state === "open" && (
             <div className="dock-card-actions">
               {canAdminister ? (
@@ -843,6 +846,7 @@ export function AssistantDock({
                 );
               }
               if (item.kind === "plan") {
+                if (!("budget" in item.plan)) return <ResearchStopNotice key={item.id} receipt={item.plan} dock />;
                 const owner = currentSubject === undefined || item.plan.subject === currentSubject;
                 return (
                   <ResearchPlanCard
@@ -856,7 +860,10 @@ export function AssistantDock({
                     saved={item.saved}
                     onUpdated={(updated) =>
                       setItems((ex) =>
-                        ex.map((e) => (e.id === item.id && e.kind === "plan" ? { ...e, plan: updated } : e)),
+                        ex.map((e) => {
+                          if (e.kind !== "plan" || e.plan.id !== updated.id || !("budget" in e.plan)) return e;
+                          return e.id === item.id || !("budget" in updated) ? { ...e, plan: updated } : e;
+                        }),
                       )
                     }
                   />

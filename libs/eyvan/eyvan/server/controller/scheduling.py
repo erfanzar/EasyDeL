@@ -21,7 +21,8 @@ from eyvan.capacity.acquisition_backoff import is_acquisition_backoff_reason
 from eyvan.domain.governance import requested_tpu_units, targeted_pool_ids
 from eyvan.server.controller import _support as _sup
 from eyvan.server.persistence.base import RepositorySession
-from eyvan.server.service.errors import ConflictError, InputError
+from eyvan.server.service.errors import ConflictError, InputError, NotFoundError
+from eyvan.server.service.reservation_calendar import ReservationCalendar
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 _WS = rec.WorkloadState
@@ -40,10 +41,19 @@ _AUTO_RECLAIM_CODES = frozenset(
 )
 
 
-def _format_reclaim_reason(borrowers: list[str], deadline_at: datetime, now: datetime) -> str:
+def _reservation_blocks_interruption(
+    calendar: ReservationCalendar | None, target: rec.WorkloadRecord, victim_cells: tp.Iterable[str] = ()
+) -> bool:
+    # Backfill eligibility is not permission to stop an incumbent. Include gang siblings
+    # even when the replacement needs just one of the victim's cells.
+    return calendar is not None and (
+        calendar.claim(target) is not None or not calendar.held.keys().isdisjoint(victim_cells)
+    )
+
+
+def _format_reclaim_reason(deadline_at: datetime, now: datetime) -> str:
     rem = max(1, round((deadline_at - now).total_seconds()))
-    who = ", ".join(borrowers) or "borrowed job"
-    return f"Reclaiming borrowed capacity from {who} — checkpoint deadline in {rem}s ({deadline_at.isoformat()})"
+    return f"Reclaiming borrowed capacity — checkpoint deadline in {rem}s ({deadline_at.isoformat()})"
 
 
 def _resolve_reclaim_scope(
@@ -140,8 +150,6 @@ class _ControllerScheduling:
             await self.service.create_lease(
                 self._principal, record, idempotency_key=f"schedule:{record.id}:{record.generation}"
             )
-        if wl.reclaim_deadline_at is not None or wl.reclaim_requested_by is not None:
-            await self._clear_reclaim_markers(wl.id)
 
     @staticmethod
     def _placement_ready(wl: rec.WorkloadRecord | None, cells: list[rec.CellRecord | None]) -> bool:
@@ -173,16 +181,19 @@ class _ControllerScheduling:
             if w.id == target.id or w.id in active_wids
         }
         await _sup.load_missing_records(vmap, active_wids, tx.get_workload)
+        ctx = await self.service._load_policy_context(
+            tx, budgets=() if budget is None else (budget,), quotas=await tx.list_quotas(org_id=target.org_id)
+        )
+        victim_ids = set(victim_lease_ids)
+        if _reservation_blocks_interruption(
+            ctx.get("calendar"), target, (ls.cell_id for ls in active_leases if ls.id in victim_ids)
+        ):
+            return None
         refreshed = self.service.scheduler.schedule(
             list(vmap.values()),
             await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES),
             leases=active_leases,
-            budgets=() if budget is None else (budget,),
-            quotas=await tx.list_quotas(org_id=target.org_id),
-            policies=await tx.list_policies(),
-            grants=await tx.list_budget_grants() if self.service.plane_id else [],
-            quota_grants=await tx.list_quota_grants() if self.service.plane_id else [],
-            plane_id=self.service.plane_id,
+            **ctx,
         )
         cur = next((c for c in refreshed.preemptions if c.workload_id == target.id), None)
         if cur is None or cur.cell_id != cell_id or tuple(v.lease_id for v in cur.victims) != victim_lease_ids:
@@ -219,11 +230,11 @@ class _ControllerScheduling:
             cell = await tx.get_cell(plan.cell_id)
             if cell is None or cell.state is not _CS.READY:
                 return
-            if (policy := await tx.get_policy(target.org_id, target.project_id)) is not None:
-                try:
-                    self.service._validate_workload_policy(target.spec, policy)
-                except InputError:
-                    return
+            try:
+                await self.service._require_current_placement(tx, target, [cell])
+                await self.service._require_automatic_placement(tx, target, [cell])
+            except (ConflictError, InputError):
+                return
             cur_plan = await self._revalidate_preemption_plan(
                 tx, target, active_leases, cell_id=plan.cell_id, victim_lease_ids=tuple(v.lease_id for v in plan.victims)
             )
@@ -251,6 +262,7 @@ class _ControllerScheduling:
             )
             await tx.put_workload(target)
             victim_payloads: list[JsonObject] = []
+            announced: set[str] = set()
             for v in plan.victims:
                 ls, wl = by_lease[v.lease_id]
                 prev_ls = ls.state
@@ -277,16 +289,17 @@ class _ControllerScheduling:
                         )
                     )
                 )
-                await self._audit(
+                # Preserve the per-lease audit; only the first entry represents a workload transition.
+                await self.service._audit(
                     tx,
-                    "workload",
-                    wl.id,
+                    self._principal,
+                    wl,
                     "workload.preemption_started",
-                    org_id=wl.org_id,
-                    project_id=wl.project_id,
+                    previous_state=prev_ws.value,
                     new_state=nxt.value,
-                    payload={"target_workload_id": target.id, "lease_id": ls.id},
+                    payload={"target_workload_id": target.id, "lease_id": ls.id, "additional_lease": wl.id in announced},
                 )
+                announced.add(wl.id)
             await tx.put_outbox(
                 rec.OutboxRecord(
                     id=cmd_id,
@@ -349,12 +362,12 @@ class _ControllerScheduling:
 
     @staticmethod
     async def _mark_reclaim_waiting(
-        tx: RepositorySession, wl: rec.WorkloadRecord, borrowers: list[str], deadline_at: datetime, now: datetime
+        tx: RepositorySession, wl: rec.WorkloadRecord, deadline_at: datetime, now: datetime
     ) -> None:
         await tx.put_workload(
             wl.model_copy(
                 update={
-                    "scheduling_reason": _format_reclaim_reason(borrowers, deadline_at, now),
+                    "scheduling_reason": _format_reclaim_reason(deadline_at, now),
                     "reclaim_deadline_at": deadline_at,
                     "reclaim_requested_by": wl.created_by,
                     "updated_at": now,
@@ -366,91 +379,159 @@ class _ControllerScheduling:
         if not getattr(self.service, "governance_enabled", False):
             return set()
         reclaimed_waiting: set[str] = set()
-        now = rec.utcnow()
         for failure in result.infeasibilities:
             if failure.code not in _AUTO_RECLAIM_CODES:
                 continue
-            async with self.repository.transaction() as tx:
-                wl = await tx.get_workload(failure.workload_id)
-                if (
-                    wl is None
-                    or wl.state is not _WS.PENDING
-                    or not wl.schedulable
-                    or wl.coordination_kind is not None
-                    or wl.preemption_id is not None
-                ):
-                    continue
-                if wl.reclaim_deadline_at is not None and wl.reclaim_deadline_at > now:
-                    reclaimed_waiting.add(wl.id)
-                    continue
-                if (needed_tpu := requested_tpu_units(wl.spec)) <= 0:
-                    continue
-                owner = await tx.get_user(wl.created_by)
-                if (
-                    owner is None
-                    or owner.disabled
-                    or not (owner.guaranteed_tpu_units and owner.guaranteed_tpu_units > 0)
-                ):
-                    continue
-                if (scope := _resolve_reclaim_scope(wl, await tx.list_capacity_pools())) is None:
-                    continue
-                compat_pools, req_accel, allowed_accels = scope
-                if active := await self._matching_inflight_reclaims(
-                    tx, wl.created_by, now, compat_pools, req_accel, allowed_accels
-                ):
-                    deadline_at = max(c.reclaim_deadline_at for c in active if c.reclaim_deadline_at is not None)
-                    await self._mark_reclaim_waiting(tx, wl, sorted({c.created_by for c in active}), deadline_at, now)
-                    reclaimed_waiting.add(wl.id)
-                    continue
+            try:
+                async with self.repository.transaction() as tx:
+                    waiting = await self._auto_reclaim_owner(tx, failure.workload_id)
+            except (ConflictError, NotFoundError):
+                # Roll back the entire decision, including any earlier borrower notices.
+                continue
+            if waiting:
+                reclaimed_waiting.add(failure.workload_id)
+        return reclaimed_waiting
 
-            plan = await self.service.plan_reclaim_for(
+    async def _reclaim_would_place(
+        self, tx: RepositorySession, wl: rec.WorkloadRecord, targets: tuple[str, ...]
+    ) -> bool:
+        """Prove this gang can use the released capacity before interrupting anyone."""
+        if self.service.scheduler is None:
+            return False
+        released = {}
+        for wid in sorted(targets):
+            victim = await tx.get_workload(wid)
+            if victim is None or victim.state is not _WS.RUNNING:
+                return False
+            for lease in await self.service._current_leases(tx, victim):
+                cell = await tx.get_cell(lease.cell_id)
+                if cell is None or cell.state is not _CS.READY or cell.generation != lease.cell_generation:
+                    return False
+                released.setdefault(cell.id, set()).add(wid)
+        ctx = await self.service._load_policy_context(tx)
+        if _reservation_blocks_interruption(ctx.get("calendar"), wl, released):
+            return False
+        jobs = await tx.list_workloads(states=_sup._NON_TERMINAL_WORKLOAD_STATES)
+        eligible, blocked = await self.service._screen_local_queue(tx, jobs, ctx["policies"])
+        if wl.id in blocked:
+            return False
+        active = await tx.list_leases(states=ACTIVE_LEASE_STATES)
+        result = self.service.scheduler.schedule(
+            [w for w in eligible if w.state is not _WS.PENDING or w.id == wl.id],
+            await tx.list_cells(states=_sup._NON_DELETED_CELL_STATES),
+            leases=[ls for ls in active if ls.workload_id not in targets],
+            **ctx,
+        )
+        placement = next((p for p in result.placements if p.workload_id == wl.id), None)
+        if placement is None:
+            return False
+        used = {wid for prop in placement.all_leases for wid in released.get(prop.cell_id, ())}
+        if used != set(targets):
+            return False
+        landed = [await tx.get_cell(prop.cell_id) for prop in placement.all_leases]
+        if any(cell is None for cell in landed):
+            return False
+        try:
+            await self.service._require_current_placement(tx, wl, landed)
+            await self.service._require_automatic_placement(tx, wl, landed)
+        except (ConflictError, InputError):
+            return False
+        return True
+
+    async def _auto_reclaim_owner(self, tx: RepositorySession, workload_id: str) -> bool:
+        await tx.get_idempotency("fleet", "governance.reclaim", "guarantees")
+        # Plan from an unlocked snapshot. Acquire settlement fences before workload
+        # rows, then policy/cap/user in the same order as lease admission.
+        wl = next((w for w in await tx.list_workloads(states={_WS.PENDING}) if w.id == workload_id), None)
+        if (
+            wl is None
+            or wl.state is not _WS.PENDING
+            or not wl.schedulable
+            or wl.coordination_kind is not None
+            or wl.preemption_id is not None
+            # A queue edit must never turn a wait for capacity into an interruption.
+            or wl.queue_override(rec.utcnow(), 1000) is not None
+            or (needed_tpu := requested_tpu_units(wl.spec)) <= 0
+        ):
+            return False
+        owner = next((u for u in await tx.list_users() if u.subject == wl.created_by), None)
+        if owner is None or owner.disabled or (owner.guaranteed_tpu_units or 0) <= 0:
+            return False
+        if _reservation_blocks_interruption(await self.service._reservation_calendar(tx), wl):
+            return False
+        if (scope := _resolve_reclaim_scope(wl, await tx.list_capacity_pools())) is None:
+            return False
+
+        async def current_plan():
+            return await self.service.plan_reclaim_for(
                 rec.Principal(subject=wl.created_by),
                 tpu_units=needed_tpu,
-                compatible_pool_ids=compat_pools,
-                required_accelerator_type=req_accel,
+                compatible_pool_ids=scope[0],
+                required_accelerator_type=scope[1],
+                tx=tx,
             )
-            if not plan.allowed or not plan.victims:
-                continue
-            async with self.repository.transaction() as tx:
-                victims = [await tx.get_workload(vid) for vid in plan.victims]
-            if any(v is None or v.state is not _WS.RUNNING for v in victims):
-                continue
 
-            actor = rec.Principal(subject=f"reclaim:{wl.created_by}", grants=(rec.RoleGrant(role=rec.Role.FLEET_ADMIN),))
+        active = await self._matching_inflight_reclaims(tx, wl.created_by, rec.utcnow(), *scope)
+        plan = None if active or wl.reclaim_deadline_at is not None else await current_plan()
+        if plan is not None and (not plan.allowed or not plan.victims or plan.preview_id is None):
+            return False
+        targets = plan.victims if plan is not None else tuple(c.id for c in active)
+        for wid in sorted((wl.id, *targets)):
+            await self.service._lock_settlement(tx, wid)
+        if await tx.get_workload(wl.id) != wl or _resolve_reclaim_scope(wl, await tx.list_capacity_pools()) != scope:
+            return False
+        now = rec.utcnow()
+        active = await self._matching_inflight_reclaims(tx, wl.created_by, now, *scope)
+        if plan is None:
+            if not active:
+                # A failed checkpoint restores the borrower. Retire the wait before retrying next tick.
+                if wl.reclaim_deadline_at is not None:
+                    await tx.put_workload(
+                        wl.model_copy(
+                            update={
+                                "reclaim_deadline_at": None,
+                                "reclaim_requested_by": None,
+                                "scheduling_reason": None,
+                                "updated_at": now,
+                            }
+                        )
+                    )
+                return False
+            if {c.id for c in active} != set(targets):
+                return False
+        else:
+            if not await self._reclaim_would_place(tx, wl, plan.victims) or await tx.get_user(wl.created_by) != owner:
+                return False
+            if active or (await current_plan()).preview_id != plan.preview_id:
+                return False
+
+            # The actor and reason appear in borrower-facing status. Keep the
+            # actual entitlement owner in the structured requested_by field.
+            actor = rec.Principal(subject="reclaim:automatic", grants=(rec.RoleGrant(role=rec.Role.FLEET_ADMIN),))
             default_grace = self.settings.default_reclaim_grace_s if self.settings.default_reclaim_grace_s >= 0 else 600
-            reclaimed_victims: list[rec.WorkloadRecord] = []
-            for victim in victims:
-                assert victim is not None
+            for wid in plan.victims:
+                victim = await tx.get_workload(wid)
+                if victim is None or victim.state is not _WS.RUNNING:
+                    raise ConflictError("Automatic reclaim target changed")
                 grace = (
                     victim.spec.checkpoint_grace_seconds if victim.spec.checkpoint_grace_seconds > 0 else default_grace
                 )
-                try:
-                    updated, _ = await self.service.reclaim_workload(
-                        actor,
-                        victim.id,
-                        idempotency_key=f"auto-reclaim:{wl.id}:{wl.generation}:{victim.id}:{victim.generation}",
-                        reason=f"reclaiming borrowed capacity for {wl.created_by} (workload {wl.id})"[:500],
-                        grace_seconds=grace,
-                        requested_by=wl.created_by,
-                    )
-                except ConflictError:
-                    continue
-                reclaimed_victims.append(updated)
-            if not reclaimed_victims:
-                continue
-            deadlines = [v.reclaim_deadline_at for v in reclaimed_victims if v.reclaim_deadline_at is not None]
-            now_after = rec.utcnow()
-            deadline_at = (
-                max(deadlines) if deadlines else now_after + timedelta(seconds=self.settings.default_reclaim_grace_s)
-            )
-            async with self.repository.transaction() as tx:
-                cur_owner = await tx.get_workload(wl.id)
-                if cur_owner is not None and cur_owner.state is _WS.PENDING:
-                    await self._mark_reclaim_waiting(
-                        tx, cur_owner, sorted({v.created_by for v in reclaimed_victims}), deadline_at, now_after
-                    )
-            reclaimed_waiting.add(wl.id)
-        return reclaimed_waiting
+                updated, replayed = await self.service.reclaim_workload(
+                    actor,
+                    victim.id,
+                    idempotency_key=f"auto-reclaim:{wl.id}:{wl.generation}:{victim.id}:{victim.generation}",
+                    reason="reclaiming borrowed capacity to meet a guaranteed allocation",
+                    grace_seconds=grace,
+                    requested_by=wl.created_by,
+                    tx=tx,
+                )
+                if replayed or updated.reclaim_deadline_at is None:
+                    raise ConflictError("Automatic reclaim decision is no longer active")
+                active.append(updated)
+        deadline_at = max(c.reclaim_deadline_at for c in active if c.reclaim_deadline_at is not None)
+        if wl.reclaim_deadline_at != deadline_at:
+            await self._mark_reclaim_waiting(tx, wl, deadline_at, now)
+        return True
 
     async def _record_infeasibilities(self, result: _dom.SchedulingResult) -> None:
         if not result.infeasibilities:

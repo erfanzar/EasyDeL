@@ -249,20 +249,23 @@ class AccountsMixin:
             )
         return user, record, raw
 
-    async def resolve_team_token(self, raw: str) -> _sh.Principal | None:
+    async def resolve_team_token(self, raw: str, *, session_only: bool = False) -> _sh.Principal | None:
+        """Check the stored token kind and account in the same transaction as expiry and revocation."""
         if not is_team_token(raw):
             return None
         now = _sh.utcnow()
         async with self.repository.transaction() as tx:
             record = await tx.get_api_token_by_hash(token_hash(raw))
-            if record is None or not record.active_at(now):
+            if record is None or not record.active_at(now) or (session_only and record.kind != "session"):
                 return None
             user = await tx.get_user(record.subject)
             if user is None or user.disabled:
                 return None
             if record.last_used_at is None or now - record.last_used_at > _TOUCH_INTERVAL:
                 await tx.put_api_token(record.model_copy(update={"last_used_at": now}))
-        return _sh.Principal(subject=user.subject, display_name=user.display_name or None)
+        principal = _sh.Principal(subject=user.subject, display_name=user.display_name or None)
+        principal._team_token_id = record.id
+        return principal
 
     async def end_session(self, raw: str) -> None:
         if not is_team_token(raw):

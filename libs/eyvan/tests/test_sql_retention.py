@@ -203,6 +203,16 @@ async def test_an_idempotency_prune_reaches_old_keys_regardless_of_insertion_ord
         assert await _surviving_keys(transaction) == {f"fresh-{index}" for index in range(10)}
 
 
+async def test_transport_key_cleanup_preserves_logical_training_evaluation(repository) -> None:
+    async with repository.transaction() as tx:
+        for key, op in (("stable", "evaluation.training"), ("transport", "evaluation.kickoff")):
+            await _insert_key(tx, _idempotency(key, age_days=90).model_copy(update={"operation": op}))
+    async with repository.transaction() as tx:
+        assert await tx.prune_idempotency(before=utcnow() - timedelta(days=30), limit=1) == 1
+    async with repository.transaction() as tx:
+        assert await _surviving_keys(tx) == {"stable"}
+
+
 async def test_a_bounded_prune_makes_progress_on_every_call(repository) -> None:
     """The batch limit must bound work per call without ever stalling."""
 

@@ -461,6 +461,7 @@ def create_app(
     from eyvan.artifacts.secret_capability import SecretCapabilitySigner
     from eyvan.artifacts.transfers import ManagedArtifactAccess, progress_report_uri
     from eyvan.artifacts.workload_capability import WorkloadCapabilitySigner
+    from eyvan.capacity.intent import CapacityDecision
     from eyvan.config import RepositoryBackend
     from eyvan.identity.assistant_keys import AssistantKeySealer
     from eyvan.identity.inference_keys import InferenceKeySealer
@@ -581,6 +582,11 @@ def create_app(
         else:
             raise ValueError("unsupported Eyvan repository backend")
     if service is None:
+        automatic_capacity = None
+        if (profile := platform.automatic_capacity) is not None:
+            from eyvan.capacity.automatic import AutomaticCapacity
+
+            automatic_capacity = AutomaticCapacity(profile, resolve_quota_discovery(profile.provider_account))
         if loopback_unrestricted_callables(server_bind, settings):
             callable_trust = CallableProjectTrustPolicy.allow_all()
         else:
@@ -595,6 +601,8 @@ def create_app(
             plane_id=settings.plane_id,
             correlation_enabled=settings.correlation_enabled,
             governance_enabled=settings.team_mode,
+            reservations_enabled=settings.reservations_enabled,
+            automatic_capacity=automatic_capacity,
             expansion_limits=ExpansionLimits(
                 ceiling=settings.max_expansion_children, wave_size=settings.expansion_wave_size
             ),
@@ -613,6 +621,7 @@ def create_app(
         if getattr(service, attr_name, None) is None:
             setattr(service, attr_name, sealer_cls(token_key))
     service.default_reclaim_grace_s = settings.default_reclaim_grace_s
+    service.research_controller_enabled = settings.controller_enabled
     workload_capability = WorkloadCapabilitySigner(token_key)
     secret_capability_credential = RotatingCredential(token_key)
     secret_capability = SecretCapabilitySigner(secret_capability_credential, ttl_seconds=settings.secret_token_ttl_s)
@@ -812,6 +821,8 @@ def create_app(
         ("collab_routes", "register_collaboration_routes", {**_b, "store": collaboration_store}),
         ("attachments", "register_attachment_routes", {**_b, "server_bind": server_bind}),
         ("team_routes", "register_team_routes", _b),
+        ("mcp_priority", "register_priority_routes", {"service": service}),
+        ("watch_routes", "register_watch_routes", {"service": service}),
         ("assistant", "register_assistant_routes", _b),
         ("research_routes", "register_research_routes", _b),
         ("workflow_routes", "register_workflow_routes", _bc),
@@ -1240,6 +1251,14 @@ def create_app(
     _get("process/stacks", lambda _p: thread_stacks_as_json(), name="process_stacks", admin=True)
     _get("process/allocations", lambda _p: allocations_as_json(), name="process_allocations", admin=True)
     _get("capacity", _list_cap, m.CapacityResponse, tag="capacity", name="list_capacity", q=_Q_CAP)
+    _post(
+        "capacity/resolve",
+        lambda p, **kw: s.resolve_capacity(p, **kw),
+        CapacityDecision,
+        body=m.CapacityResolveRequest,
+        name="resolve_capacity",
+        doc="Preview one exact TPU request without declaring a pool, submitting work or acquiring hardware.",
+    )
     _get("capacity/carbon", s.carbon_report, r.CarbonReport)
     _get("capacity/launch-latency", s.launch_latency_report, r.LaunchLatencyReport, name="launch_latency")
     _get("capacity/warmth", s.warmth_report, r.WarmthReport)
@@ -1924,22 +1943,52 @@ def create_app(
         include_in_schema=False,
     )
     async def report_progress(
-        workload_id: str, request: _sch.ProgressReportRequest, org_id: str, project_id: str, token: _ArtifactToken
+        workload_id: str,
+        request: _sch.ProgressReportRequest | _sch.RestoreReportRequest,
+        org_id: str,
+        project_id: str,
+        token: _ArtifactToken,
     ) -> Response:
-        """Record one rank's progress, authenticated by the attempt's result-write capability."""
+        """Record one rank's progress or explicit restore report with the current attempt's capability."""
         async with repository.transaction() as tx:
             wl = await tx.get_workload(workload_id)
-        uri = getattr(wl.spec.execution, "result_uri", None) if wl is not None else None
-        if wl is None or not isinstance(uri, str) or not uri:
-            raise _err.AuthorizationError("this workload has no managed result to authenticate against")
-        target_uri = uri if uri.startswith("eyvan://") else progress_report_uri(wl.id, wl.generation)
+        if wl is None or (wl.org_id, wl.project_id) != (org_id, project_id):
+            raise _err.AuthorizationError("invalid progress report scope")
+        uri = getattr(wl.spec.execution, "result_uri", None)
+        if isinstance(request, _sch.ProgressReportRequest) and not uri and not wl.checkpoint_uri:
+            raise _err.AuthorizationError("this workload has no progress report capability")
+        # Only legacy progress can use a noncanonical managed destination. Restore
+        # evidence must always authenticate against this generation's exact scope.
+        target_uri = progress_report_uri(wl.id, wl.generation)
+        if isinstance(request, _sch.ProgressReportRequest) and uri and uri.startswith("eyvan://"):
+            target_uri = uri
         _verify_art_token(
             token, _art.ArtifactAction.WRITE, target_uri, org_id=org_id, project_id=project_id, workload_id=workload_id
         )
-        report = await service.record_progress_report(workload_id=workload_id, **model_fields(request))
+        report = await service.record_progress_report(
+            workload_id=workload_id, expected_generation=wl.generation, **model_fields(request)
+        )
         if report.fraction is not None:
             metrics.workload_progress.labels(workload=workload_id, rank=str(report.rank)).set(report.fraction)
         return _model_resp(report)
+
+    @app.get("/api/v1/workloads/{workload_id}/device-metrics", tags=["workloads"])
+    async def workload_device_metrics(
+        workload_id: str,
+        principal: _Principal,
+        attempt: tp.Annotated[int | None, Query(ge=1)] = None,
+        window_s: tp.Annotated[int, Query(ge=60, le=600)] = 300,
+        points: tp.Annotated[int, Query(ge=1, le=10)] = 6,
+        offset: tp.Annotated[int, Query(ge=0, le=64)] = 0,
+        end_at: str | None = None,
+    ) -> Response:
+        from eyvan.server.service.device_history import device_window
+
+        wl = await service.get_workload(principal, workload_id)
+        doc = await device_window(
+            service, wl, attempt=attempt or wl.attempt, window_s=window_s, points=points, offset=offset, end_at=end_at
+        )
+        return JSONResponse(doc, headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/v1/workloads/{workload_id}/logs", response_class=PlainTextResponse, tags=["workloads"])
     async def workload_logs(workload_id: str, principal: _Principal) -> str:
@@ -2236,7 +2285,7 @@ def create_local_daemon_app(
     team: bool = False,
 ) -> FastAPI:
     """Build one supervised local daemon with endpoint-matched transfer URLs and isolated persistence."""
-    from eyvan._internal.platform import EyvanPlatformConfig
+    from eyvan._internal.platform import load_platform_config
     from eyvan.config import EyvanSettings
     from eyvan.server.local.daemon import DEFAULT_LOCAL_CELL_AGENT_URL
 
@@ -2273,9 +2322,12 @@ def create_local_daemon_app(
             daemon_settings = replace(daemon_settings, tracking_store_uri=resolved_ts)
     if team:
         daemon_settings = replace(daemon_settings, team_mode=True)
-    platform_cfg = (
-        EyvanPlatformConfig(default_agent_endpoint=DEFAULT_LOCAL_CELL_AGENT_URL) if runtime_profile_path else None
-    )
+    platform_cfg = None
+    if runtime_profile_path:
+        platform_cfg = replace(
+            load_platform_config(daemon_settings.platform_config_path),
+            default_agent_endpoint=DEFAULT_LOCAL_CELL_AGENT_URL,
+        )
     return create_app(
         settings=daemon_settings, server_bind=server_bind, automatic_loopback_auth=True, platform_config=platform_cfg
     )

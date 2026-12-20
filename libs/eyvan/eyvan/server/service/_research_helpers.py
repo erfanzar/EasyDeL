@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import json
 import secrets
 import typing as tp
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -78,9 +80,7 @@ def research_plan_event(
     )
 
 
-def research_job(
-    raw: object, *, round_index: int, allowed_secret_mounts: tp.Mapping[str, str] | None = None
-) -> rec.ResearchJob:
+def research_job(raw: object, *, round_index: int) -> rec.ResearchJob:
     if not isinstance(raw, dict):
         raise InputError("each research job must be an object with a name and a spec")
     if not isinstance(spec := raw.get("spec"), dict):
@@ -94,12 +94,11 @@ def research_job(
         raise InputError(
             f"research job {label!r} may not submit child workloads: their usage would escape the plan's budget"
         )
-    if allowed_secret_mounts is not None:
-        if extra := [k for k, ref in defn.secret_mounts.items() if allowed_secret_mounts.get(k) != ref]:
-            raise InputError(
-                f"research job {label!r} mounts secrets the approved plan did not ({', '.join(sorted(extra))}); "
-                "a later round may only reuse the approved round's secret mounts"
-            )
+    if "research_dataset" in defn.backend_options:
+        try:
+            rec.ResearchDataset.model_validate(defn.backend_options["research_dataset"])
+        except ValidationError:
+            raise InputError("research dataset needs a variant, a pinned revision and an optional split") from None
     try:
         return rec.ResearchJob(name=str(raw.get("name") or defn.name).strip()[:200], spec=spec, round=round_index)
     except ValueError as exc:
@@ -152,8 +151,10 @@ def build_proposed_research_plan(raw: tp.Mapping[str, tp.Any], subject: str, now
             goal=raw["goal"].strip(),
             jobs=planned,
             budget=limits,
+            objective=raw.get("objective"),
             iterate=raw["iterate"],
             provider_id=raw["provider_id"],
+            provider_updated_at=raw.get("provider_updated_at"),
             model=raw["model"],
             notes=(research_note(now, "proposed", f"{subject} proposed {len(planned)} job(s)"),),
             created_at=now,
@@ -213,15 +214,64 @@ def current_round_complete(
     return True
 
 
-def approved_round_secret_mounts(plan: rec.ResearchPlanRecord) -> dict[str, str]:
-    approved: dict[str, str] = {}
-    for job in plan.jobs:
-        if job.round == 0:
-            try:
-                approved.update(rec.WorkloadDefinition.model_validate(job.spec).secret_mounts)
-            except ValueError:
-                continue
-    return approved
+def _hyperparameters(spec: rec.JsonDocument) -> rec.JsonDocument:
+    options = spec.get("backend_options")
+    params = options.get("hyperparameters") if isinstance(options, dict) else None
+    return params if isinstance(params, dict) else {}
+
+
+def iteration_parameters(spec: rec.JsonDocument) -> dict[str, int | float]:
+    """Only existing numeric fields at backend_options.hyperparameters are tunable."""
+    result: dict[str, int | float] = {}
+    for key, value in _hyperparameters(spec).items():
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if (
+            (key == "learning_rate" and 0 < value <= 1)
+            or (key == "weight_decay" and 0 <= value <= 1)
+            or (key == "dropout" and 0 <= value < 1)
+            or (key == "seed" and isinstance(value, int) and 0 <= value < 2**32)
+        ):
+            result[key] = value
+    return result
+
+
+def iteration_variant(plan: rec.ResearchPlanRecord, item: rec.JsonDocument) -> rec.JsonDocument:
+    """Resolve a provider's opaque candidate index locally. Never interpolate into strings."""
+    index, name, changes = item.get("base_index"), item.get("name"), item.get("hyperparameters", {})
+    if (
+        item.keys() - {"base_index", "name", "hyperparameters"}
+        or type(index) is not int
+        or not 0 <= index < len(plan.jobs)
+        or plan.jobs[index].round != 0
+        or not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(changes, dict)
+    ):
+        raise InputError("expected a round-zero base_index, name and optional numeric hyperparameters")
+    spec = deepcopy(plan.jobs[index].spec)
+    if not changes.keys() <= iteration_parameters(spec).keys():
+        raise InputError("only listed hyperparameters may change")
+    spec["name"] = name
+    _hyperparameters(spec).update(changes)
+    if not changes.keys() <= iteration_parameters(spec).keys():
+        raise InputError("invalid hyperparameter value")
+    return {"name": name, "spec": spec}
+
+
+def iteration_scope(spec: rec.JsonDocument) -> str:
+    """Local-only comparison key: bind every other field to the *same* original job.
+
+    Compare raw JSON types (True is not 1), including every nested backend option.
+    Retain the tunable key set so fields cannot be added, removed or retyped.
+    """
+    fixed = deepcopy(spec)
+    fixed.pop("name", None)
+    keys = sorted(iteration_parameters(spec))
+    params = _hyperparameters(fixed)
+    for key in keys:
+        del params[key]
+    return json.dumps([keys, fixed], sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def evaluate_iteration_outcome(
@@ -240,7 +290,7 @@ def evaluate_iteration_outcome(
     if "finish" in outcome:
         notes.append(research_note(now, "finished", f"the iteration model finished: {str(outcome['finish'])[:1500]}"))
         return finish
-    approved_mounts = approved_round_secret_mounts(plan)
+    approved = {iteration_scope(job.spec) for job in plan.jobs if job.round == 0}
     proposed = outcome.get("jobs")
     accepted: list[rec.ResearchJob] = []
     dropped = 0
@@ -249,7 +299,15 @@ def evaluate_iteration_outcome(
             dropped += 1
             continue
         try:
-            accepted.append(research_job(raw, round_index=round_number, allowed_secret_mounts=approved_mounts))
+            if not isinstance(raw, dict) or raw.keys() - {"name", "spec"}:
+                raise InputError("a proposed job may contain only a name and a workload spec")
+            job = research_job(raw, round_index=round_number)
+            if iteration_scope(job.spec) not in approved:
+                raise InputError(
+                    "job changes the approved workload or mounts secrets outside that candidate; "
+                    "only names and approved numeric hyperparameters may change"
+                )
+            accepted.append(job)
         except InputError as exc:
             notes.append(research_note(now, "rejected", f"proposed job rejected: {exc}"))
     if dropped:
@@ -304,7 +362,10 @@ def merge_research_step(
     known = {item.job_index for item in current.submitted}
     stored = tuple(
         item.model_copy(update={"loss": losses[item.job_index]})
-        if losses and item.loss is None and item.workload_id is not None and item.job_index in losses
+        if losses
+        and item.workload_id is not None
+        and item.job_index in losses
+        and (item.loss is None or (item.loss.final is None and losses[item.job_index].final is not None))
         else item
         for item in current.submitted
     )

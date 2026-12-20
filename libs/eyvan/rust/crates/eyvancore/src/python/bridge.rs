@@ -265,6 +265,7 @@ fn extract_workload(
         checkpoint_policy: extract_checkpoint_policy(py, &attr!(py, obj, "checkpoint_policy"))?,
         estimated_duration_seconds: attr!(py, obj, "estimated_duration_seconds", i64),
         revocable: attr!(py, obj, "revocable", bool),
+        may_preempt: attr!(py, obj, "may_preempt", bool),
         cell_group_count: attr!(py, obj, "cell_group_count", usize),
         worker_count: attr!(py, obj, "worker_count", usize),
         worker_resource_scope: parse_enum(
@@ -677,6 +678,7 @@ fn schedule_snapshot<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("SUPPORTS_MAY_PREEMPT", true)?;
     m.add_function(wrap_pyfunction!(allowed_chip_counts, m)?)?;
     m.add_function(wrap_pyfunction!(chip_request_error, m)?)?;
     m.add_function(wrap_pyfunction!(pick_chips, m)?)?;

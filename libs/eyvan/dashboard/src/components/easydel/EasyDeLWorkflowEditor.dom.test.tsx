@@ -27,6 +27,7 @@ import {
   templateForMode,
   type EasyDeLWorkflowDraft,
 } from "./index";
+import { parseYamlDocument } from "./yamlSync";
 
 afterEach(cleanup);
 
@@ -71,6 +72,80 @@ function StatefulEditor({
 }
 
 describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
+  it("round-trips model enablement, KV simulation and training presets without stale controls", () => {
+    let draft = makeDraft();
+    render(<StatefulEditor initial={draft} onDraftChange={(next) => (draft = next)} />);
+    fireEvent.click(screen.getByTestId("wf-node-model"));
+    const change = (name: string, value: string) => {
+      fireEvent.change(screen.getByLabelText(name), { target: { value } });
+      expect(parseYamlDocument(draft.elargeYaml).value).toEqual(draft.elargeConfig);
+      return draft.elargeConfig.quantization;
+    };
+    const model = "Model weight quantization";
+    const kv = "KV cache quantization";
+    const training = "Quantized training preset";
+    expect(change(model, "nf4")).toEqual({ model: { dtype: "nf4" }, apply_quantization: true });
+    expect(change(model, "")).toBeUndefined();
+    expect(within(screen.getByLabelText(kv)).queryByRole("option", { name: /^(turboquant|fp8)$/i })).toBeNull();
+    expect(change(kv, "int8")).toEqual({ kv_cache: { dtype: "int8", simulate: true } });
+    expect(change(training, "w4a16")).toEqual({ kv_cache: { dtype: "int8", simulate: true }, training: "w4a16" });
+    expect(change(kv, "")).toEqual({ training: "w4a16" });
+    expect(change(training, "")).toBeUndefined();
+  });
+
+  it("does not race manual YAML with preset changes or bypass catalog restrictions", () => {
+    let draft = makeDraft();
+    const catalog = {
+      ...BUILTIN_EASYDEL_CATALOG,
+      elarge_schema: {
+        ...BUILTIN_EASYDEL_CATALOG.elarge_schema,
+        sections: { quantization: { model_quantization_fields: { dtype: { choices: ["int8", "nf4", "binary"] } } } },
+      },
+    };
+    render(<StatefulEditor initial={draft} catalog={catalog} onDraftChange={(next) => (draft = next)} />);
+    fireEvent.click(screen.getByTestId("wf-node-model"));
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+    const text =
+      "config:\n  model: {name_or_path: org/model}\n  quantization:\n    training: int8 # manual\nactions: [serve]\n";
+    fireEvent.change(screen.getByLabelText("eLarge YAML editor"), { target: { value: text } });
+    const model = screen.getByLabelText("Model weight quantization");
+    expect(within(model).queryByRole("option", { name: /^(mxfp4|binary)$/i })).toBeNull();
+    expect(screen.getByLabelText("KV cache quantization").hasAttribute("disabled")).toBe(true);
+    fireEvent.change(model, { target: { value: "nf4" } });
+    expect(draft.elargeYaml).toContain("training: int8 # manual");
+    expect(draft.elargeConfig).toMatchObject({
+      config: { quantization: { model: { dtype: "nf4" }, training: "int8" } },
+    });
+    expect(parseYamlDocument(draft.elargeYaml).value).toEqual(draft.elargeConfig);
+  });
+
+  it("preserves legacy precision YAML and manual notes while editing another control", () => {
+    let draft = makeDraft();
+    const manual = "  model:\n    quant_type: nf4 # legacy\n    group_size: 64 # manual\n";
+    draft.elargeYaml += `quantization:\n${manual}`;
+    draft.elargeConfig = { ...draft.elargeConfig, quantization: { model: { quant_type: "nf4", group_size: 64 } } };
+    render(<StatefulEditor initial={draft} onDraftChange={(next) => (draft = next)} />);
+    fireEvent.click(screen.getByTestId("wf-node-model"));
+    expect(screen.getByLabelText("Model weight quantization").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByLabelText("Validation findings").textContent).toContain("quantization.model.quant_type");
+    fireEvent.change(screen.getByLabelText("KV cache quantization"), { target: { value: "int8" } });
+    expect(draft.elargeYaml).toContain(manual);
+    expect(parseYamlDocument(draft.elargeYaml).value).toEqual(draft.elargeConfig);
+  });
+
+  it("flags unsupported manual dtypes and presets before server validation", () => {
+    const draft = makeDraft();
+    const quantization = { model: { dtype: "fp8" }, apply_quantization: true, training: "unknown" };
+    draft.elargeConfig = { ...draft.elargeConfig, loader: { dtype: "float16" }, quantization };
+    draft.elargeYaml = serializeYaml(draft.elargeConfig);
+    render(<StatefulEditor initial={draft} />);
+    fireEvent.click(screen.getByTestId("wf-node-model"));
+    const findings = screen.getByLabelText("Validation findings").textContent;
+    expect(findings).toContain("quantization.model.dtype");
+    expect(findings).toContain("quantization.training");
+    expect(screen.getByLabelText<HTMLSelectElement>("Compute dtype").value).toBe("float16");
+  });
+
   it("authors a custom Git repo@hash, side-effect import, and Python callable hook with typed inputs via GUI", () => {
     render(<StatefulEditor />);
 

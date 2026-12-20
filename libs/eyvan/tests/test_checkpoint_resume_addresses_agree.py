@@ -11,8 +11,15 @@ when its checkpoint exists under a rank suffix.
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+from unittest.mock import Mock, patch
+
 import pytest
 
+from eyvan.capacity.drivers.base import MutationContext, StaleMutationError
+from eyvan.records import WorkloadAttemptTopology, WorkloadTopologyCell
+from eyvan.worker.runtime import local_process
 from eyvan.worker.runtime._multihost_site import DEFAULT_GANG_INITIALIZATION
 from eyvan.worker.runtime.native_slice import _RESUME_CHECKPOINT_ENV
 from eyvan.worker.runtime.systemd_transient import _rank_checkpoint_uri
@@ -173,3 +180,68 @@ def test_a_gang_workload_without_a_resume_address_is_left_alone() -> None:
 
     assert _RESUME_CHECKPOINT_ENV not in _gang_resume_env(executor, bare, 0)
     assert _gang_resume_env(executor, empty, 0)[_RESUME_CHECKPOINT_ENV] == ""
+
+
+def _local_hook_uri(state: Path, environment: dict[str, str], output_uri: str | None) -> str:
+    source_id = local_process.LocalProcessExecutor(state).submit(
+        {
+            "entrypoint": "train",
+            "environment": {**environment, "SOURCE_TOKEN": "private", "EXTRA": "train-only"},
+            "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
+        },
+        MutationContext("source", 1, "owner"),
+    )
+    reopened = local_process.LocalProcessExecutor(state)
+    with patch.object(reopened, "submit", wraps=reopened.submit) as submit:
+        stale = MutationContext("save", 1, "other")
+        with pytest.raises(StaleMutationError):
+            reopened.checkpoint(source_id, hook="save", output_uri=output_uri, context=stale)
+        submit.assert_not_called()
+        reopened.checkpoint(source_id, hook="save", output_uri=output_uri, context=MutationContext("save", 1, "owner"))
+        hook_env = submit.call_args.args[0]["environment"]
+    assert set(hook_env) == {"EYVAN_SOURCE_JOB_ID", "EYVAN_CHECKPOINT_URI"}
+    assert hook_env["EYVAN_SOURCE_JOB_ID"] == source_id
+    return hook_env["EYVAN_CHECKPOINT_URI"]
+
+
+@pytest.mark.parametrize("dispatch", ["gang", "slice", "direct"])
+@pytest.mark.parametrize("output_uri", [f"{BASE}/", "", None])
+def test_reopened_local_hook_matches_retry_and_frozen_restore(tmp_path, monkeypatch, dispatch, output_uri) -> None:
+    from eyvan.worker.runtime.native_slice import NativeSliceExecutor
+
+    monkeypatch.setattr(local_process.subprocess, "Popen", Mock(return_value=Mock(pid=123)))
+    monkeypatch.setattr(local_process, "_process_start_marker", lambda _: "started")
+    monkeypatch.setattr(local_process, "_owner_active", lambda _: True)
+    count = 1 if dispatch == "direct" else 2
+    topology = WorkloadAttemptTopology.freeze(
+        workload_id="job",
+        attempt=2,
+        generation=2,
+        cells=[WorkloadTopologyCell(cell_id="cell-a", generation=1, runtime_process_count=count, global_rank_offset=0)],
+        resume_uri=output_uri,
+    )
+    cold = {"entrypoint": "train", "environment": {}}
+    retry = {"entrypoint": "train", "environment": {_RESUME_CHECKPOINT_ENV: output_uri or ""}}
+    if dispatch == "slice":
+        executor = NativeSliceExecutor(
+            ["http://first", "http://second"],
+            secret="test",
+            clients=[Mock(), Mock()],
+            jax_cluster_detection=_detection(),
+        )
+        ranked_env = _resume_env
+    elif dispatch == "gang":
+        executor = _gang_executor(count)
+        ranked_env = _gang_resume_env
+
+    for rank in range(count):
+        source = {} if dispatch == "direct" else ranked_env(executor, cold, rank)
+        assert _RESUME_CHECKPOINT_ENV not in source
+        written = _local_hook_uri(tmp_path / str(rank), source, output_uri)
+        resume = retry["environment"] if dispatch == "direct" else ranked_env(executor, retry, rank)
+        assert written == resume[_RESUME_CHECKPOINT_ENV]
+        if output_uri:
+            assert topology.matches_restore(rank, hashlib.sha256(written.encode()).hexdigest())
+        else:
+            assert written == ""
+            assert not topology.restore_uri_digests

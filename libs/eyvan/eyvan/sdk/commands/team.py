@@ -10,7 +10,7 @@ from __future__ import annotations
 import socket
 import sys
 import typing as tp
-import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,7 +21,8 @@ from eyvan.sdk.commands import common
 if tp.TYPE_CHECKING:
     import httpx
 
-    from eyvan.sdk.commands.state import CliSession
+    from eyvan._internal.json_types import JsonValue
+    from eyvan.sdk.commands.state import CliSession, WorkloadScope
     from eyvan.sdk.team_credentials import PlaneTrust
 
 _ROLES = click.Choice(
@@ -43,9 +44,7 @@ def __getattr__(name: str) -> tp.Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _req(method: str, path: str, session: CliSession, *, idem: bool = False, **kw: tp.Any) -> dict[str, tp.Any]:
-    if idem:
-        kw["headers"] = {"Idempotency-Key": f"reclaim-{uuid.uuid4().hex}"}
+def _req(method: str, path: str, session: CliSession, **kw: tp.Any) -> dict[str, tp.Any]:
     payload = session.client.request(method, path, **kw)
     if not isinstance(payload, dict):
         raise click.ClickException("the plane returned an unexpected answer")
@@ -451,39 +450,355 @@ def users_rules(session: CliSession, subject: str, **opts: tp.Any) -> None:
     _emit(opts["as_json"], p, f"{subject}: fleets {fl}; approval above {thr}; guarantee {guar}; borrow {bl}; {caps}")
 
 
-@users.command("reclaim-plan")
-@click.argument("tpu_units", type=click.IntRange(min=1))
+_GRANTS = "/api/v1/team/local-grants"
+_GRANT_HANDOFF = "To issue or revoke a grant, open the Users page with a dashboard session."
+
+
+@users.group("local-grants", help=f"Read-only checks and human review handoffs. {_GRANT_HANDOFF}")
+def local_grants() -> None:
+    pass
+
+
+def _grant_list(session: CliSession, subject: str | None) -> dict[str, list[dict[str, object]]]:
+    payload = _req("GET", _GRANTS, session, params=common.compact_params(subject=subject))
+    rows = payload.get("grants")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise click.ClickException("the plane returned an unexpected grant list")
+    return payload
+
+
+@local_grants.command("list")
+@_opt("--subject", help="View another user's grants (admins only). Defaults to yourself.")
 @common.json_option()
 @click.pass_obj
-def users_reclaim_plan(session: CliSession, tpu_units: int, as_json: bool) -> None:
+def list_local_grants(session: CliSession, subject: str | None, as_json: bool) -> None:
+    """List temporary grants, including revoked grants."""
+    payload = _grant_list(session, subject)
+    rows = payload["grants"]
+    if as_json:
+        from eyvan._internal.json_types import is_json_value
+
+        if not is_json_value(payload):
+            raise click.ClickException("the plane returned an unexpected grant list")
+        common.emit_json(payload)
+        return
+    if not rows:
+        click.echo("no temporary grants")
+    for row in rows:
+        revoked = f"; revoked at {row['revoked_at']} by {row['revoked_by']}" if row.get("revoked_at") else ""
+        ceiling = row.get("priority_ceiling")
+        click.echo(
+            f"{row['id']} revision {row['revision']} {row['subject']} {row['org_id']}/{row['project_id']} "
+            f"{row['fleet']} {row['shape']}: "
+            f"TPU delta {row['tpu_quota_delta']}, priority ceiling {ceiling if ceiling is not None else 'none'}; "
+            f"{row['starts_at']} to {row['expires_at']}; issued by {row['issuer']}: {row['reason']}{revoked}"
+        )
+    click.echo(_GRANT_HANDOFF)
+
+
+def _grant_time(value: str, option: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.tzinfo is None:
+        raise click.BadParameter("expected an ISO 8601 timestamp with timezone", param_hint=option)
+    return parsed
+
+
+def _grant_review(
+    as_json: bool,
+    scope: WorkloadScope,
+    fleet: str,
+    shape: str,
+    *,
+    grant_id: str | None = None,
+    revision: int | None = None,
+) -> None:
+    # Never forward a plane-provided URL, raw preview or grant to the handoff.
+    target = {"org_id": scope.org_id, "project_id": scope.project_id, "fleet": fleet, "shape": shape}
+    if any(not v.strip() or not v.isprintable() or "://" in v for v in target.values()):
+        raise click.ClickException("Cannot display an invalid grant scope")
+    steps = (
+        "On this plane, use a fleet admin dashboard session. Open Settings > Team & tokens (Users page) > "
+        "Temporary local grants. Select the same Grant subject. "
+    )
+    if grant_id is None:
+        steps += (
+            "Re-enter the scope, UTC window, limits and reason. Choose Review grant, check the fresh preview "
+            "and admin identity, then choose Issue grant only if everything matches."
+        )
+    else:
+        steps += (
+            f"Match {grant_id} revision {revision} and scope. Choose Revoke {grant_id}, check the grant and "
+            "admin identity, then choose Confirm revoke only if everything matches."
+        )
+    payload = {
+        "action": "issue" if grant_id is None else "revoke",
+        "status": "dashboard_review_required",
+        "changed": False,
+        **target,
+        **common.compact_params(grant_id=grant_id, revision=revision),
+        "steps": steps,
+    }
+    label = f"{scope.org_id}/{scope.project_id} {fleet} {shape}"
+    _emit(as_json, payload, f"No change made. Human review required for {label}.\n{steps}")
+
+
+def _verify_grant_preview(
+    preview: tp.Mapping[str, object], body: tp.Mapping[str, object], start: datetime, end: datetime
+) -> None:
+    def timestamp(key: str) -> datetime:
+        value = preview[key]
+        if not isinstance(value, str):
+            raise ValueError
+        return datetime.fromisoformat(value)
+
+    try:
+        for key, expected in body.items():
+            if key in {"reason", "starts_at", "expires_at"}:
+                continue
+            if type(preview[key]) is not type(expected) or preview[key] != expected:
+                raise ValueError
+        if (
+            timestamp("starts_at") != start
+            or timestamp("expires_at") != end
+            or not start <= timestamp("effective_at") < end
+            or end <= datetime.now(UTC)
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise click.ClickException("Invalid, expired or mismatched grant preview; run preview again") from None
+    if preview.get("vetoes") != []:
+        raise click.ClickException("Grant preview is vetoed or incomplete; check vetoes with preview")
+
+
+def _add_grant_preview(name: tp.Literal["preview", "issue"], help_text: str) -> None:
+    @local_grants.command(name, help=help_text)
+    @click.argument("subject")
+    @common.scope_options()
+    @_opt("--fleet", required=True)
+    @_opt("--shape", required=True)
+    @_opt("--reason", required=True)
+    @_opt("--starts-at", required=True, help="ISO 8601 timestamp with timezone.")
+    @_opt("--expires-at", required=True, help="ISO 8601 timestamp with timezone, at most seven days after start.")
+    @_opt("--tpu-quota-delta", type=int, default=0)
+    @_opt("--priority-ceiling", type=int)
+    @common.json_option()
+    @click.pass_obj
+    def _cmd(
+        session: CliSession,
+        subject: str,
+        org_id: str | None,
+        project_id: str | None,
+        fleet: str,
+        shape: str,
+        reason: str,
+        starts_at: str,
+        expires_at: str,
+        tpu_quota_delta: int,
+        priority_ceiling: int | None,
+        as_json: bool,
+    ) -> None:
+        start = _grant_time(starts_at, "--starts-at")
+        end = _grant_time(expires_at, "--expires-at")
+        if not timedelta(0) < end - start <= timedelta(days=7):
+            raise click.UsageError("--expires-at must be after --starts-at and no more than seven days later")
+        scope = session.workload_scope(org_id=org_id, project_id=project_id)
+        body = {
+            "org_id": scope.org_id,
+            "project_id": scope.project_id,
+            "subject": subject,
+            "fleet": fleet,
+            "shape": shape,
+            "reason": reason,
+            "starts_at": starts_at,
+            "expires_at": expires_at,
+            "tpu_quota_delta": tpu_quota_delta,
+            "priority_ceiling": priority_ceiling,
+        }
+        payload = _req("POST", f"{_GRANTS}/preview", session, json=body)
+        if name == "issue":
+            _verify_grant_preview(payload, body, start, end)
+            _grant_review(as_json, scope, fleet, shape)
+            return
+        common.emit_json(payload)
+        if not as_json:
+            click.echo(_GRANT_HANDOFF)
+
+
+_add_grant_preview("preview", "Preview a temporary grant without issuing it (admins only).")
+_add_grant_preview("issue", "Prepare a dashboard handoff after a fresh preview; does not issue a grant.")
+
+
+@local_grants.command("revoke")
+@click.argument("grant_id")
+@_opt("--subject", required=True, help="Grant recipient from the list.")
+@_opt("--revision", required=True, type=click.IntRange(min=1), help="Exact revision from the list.")
+@common.scope_options()
+@common.json_option()
+@click.pass_obj
+def revoke_local_grant(
+    session: CliSession,
+    grant_id: str,
+    subject: str,
+    revision: int,
+    org_id: str | None,
+    project_id: str | None,
+    as_json: bool,
+) -> None:
+    """Prepare a dashboard handoff after checking the current list; does not revoke a grant."""
+    from eyvan.records import LocalGrantRecord
+
+    scope = session.workload_scope(org_id=org_id, project_id=project_id)
+    rows = _grant_list(session, subject)["grants"]
+    matches = [row for row in rows if row.get("id") == grant_id]
+    if len(matches) != 1:
+        raise click.ClickException("Expected exactly one matching grant; check the current list")
+    try:
+        grant = LocalGrantRecord.model_validate(matches[0])
+    except ValueError:
+        raise click.ClickException("Invalid grant record; check the current list") from None
+    if (
+        grant.subject != subject
+        or grant.org_id != scope.org_id
+        or grant.project_id != scope.project_id
+        or grant.revision != revision
+        or grant.revoked_at is not None
+        or grant.expires_at <= datetime.now(UTC)
+    ):
+        raise click.ClickException("Grant is expired, revoked or does not match subject, scope and revision; list again")
+    _grant_review(as_json, scope, grant.fleet, grant.shape, grant_id=grant.id, revision=grant.revision)
+
+
+def _public_calendar(value: JsonValue) -> JsonValue:
+    if isinstance(value, dict):
+        return {k: _public_calendar(v) for k, v in value.items() if k not in {"reason", "private_reason"}}
+    if isinstance(value, list):
+        return [_public_calendar(item) for item in value]
+    return value
+
+
+@click.command("calendar")
+@common.scope_options()
+@_opt("--offset", type=click.IntRange(0, 1_000_000), default=0, show_default=True)
+@_opt("--limit", type=click.IntRange(1, 100), default=25, show_default=True)
+@common.json_option()
+@click.pass_obj
+def team_calendar(
+    session: CliSession, org_id: str | None, project_id: str | None, offset: int, limit: int, as_json: bool
+) -> None:
+    """Read one page of the project's reservation calendar without booking capacity."""
+    params = common.scoped_params(session, org_id=org_id, project_id=project_id, offset=offset, limit=limit)
+    for flag, scope_id in (
+        ("--org", params["org_id"] if org_id is None else org_id),
+        ("--project", params["project_id"] if project_id is None else project_id),
+    ):
+        if not scope_id.strip() or len(scope_id) > 128:
+            raise click.BadParameter("must be nonblank and at most 128 characters", param_hint=flag)
+    page = _req("GET", "/api/v1/team/reservations", session, params=params)
+    if as_json:
+        common.emit_json(_public_calendar(page))
+        return
+    lines = ["New reservations: " + ("enabled" if page.get("enabled") else "disabled")]
+    columns = ("reservation_id", "workload_id", "status", "supply", "starts_at", "ends_at")
+    for row in _objs(page.get("items")):
+        lines.append("  ".join(str(row.get(key, "-")) for key in columns))
+    if len(lines) == 1:
+        lines.append("No reservations on this page.")
+    if page.get("next_offset") is not None:
+        lines.append(f"Next page: --offset {page['next_offset']}")
+    click.echo("\n".join(lines))
+
+
+@users.command("capacity")
+@common.json_option()
+@click.pass_obj
+def users_capacity(session: CliSession, as_json: bool) -> None:
+    """Show your TPU share across projects, including borrowing and queued usage."""
+    p = _req("GET", "/api/v1/team/me/capacity", session)
+    guarantee = p.get("guaranteed_tpu_units")
+    cap = p.get("max_tpu_units")
+    text = (
+        f"TPU units: {p['active_tpu_units']} active, {p['borrowed_tpu_units']} borrowed, "
+        f"{guarantee if guarantee is not None else 'none'} guaranteed; "
+        f"{p['tpu_units_in_use_or_queued']} active or queued, cap {cap if cap is not None else 'unlimited'}.\n"
+        f"{p['note']}"
+    )
+    _emit(as_json, p, text)
+
+
+def _reclaim_target(tpu_units: int, pool: tuple[str, ...], accelerator: str | None) -> dict[str, object]:
+    if pool and accelerator is not None:
+        raise click.UsageError("pass --pool or --accelerator, not both")
+    return common.compact_params(
+        tpu_units=tpu_units, compatible_pool_ids=list(pool) or None, required_accelerator_type=accelerator
+    )
+
+
+@users.command("reclaim-plan")
+@click.argument("tpu_units", type=click.IntRange(1, 1_000_000))
+@_opt("--pool", multiple=True, help="Compatible pool ID; repeat for alternatives.")
+@_opt("--accelerator", help="Required accelerator type.")
+@common.json_option()
+@click.pass_obj
+def users_reclaim_plan(
+    session: CliSession, tpu_units: int, pool: tuple[str, ...], accelerator: str | None, as_json: bool
+) -> None:
     """Show what reclaiming TPU_UNITS of borrowed capacity would take (read-only)."""
-    p = _req("GET", "/api/v1/team/reclaim/plan", session, params={"tpu_units": tpu_units})
-    v = ", ".join(str(i) for i in p.get("victims") or []) or "(hidden; ask a fleet admin)"
-    freed = p.get("freed_tpu_units")
-    msg = f"allowed: frees {freed} TPU units from {v}" if p.get("allowed") else f"not allowed: {p.get('reason')}"
+    params = _reclaim_target(tpu_units, pool, accelerator)
+    p = _req("GET", "/api/v1/team/reclaim/plan", session, params=params)
+    if not p.get("allowed"):
+        msg = f"not allowed: {p.get('reason')}"
+    elif "request_reclaim" not in p.get("choices", []):
+        msg = "Wait: graceful checkpoint and requeue unavailable. No action taken."
+    else:
+        msg = (
+            f"Would request {p['freed_tpu_units']} TPU units; grace up to {p['grace_seconds_max']} seconds.\n"
+            f"{p['note']}\nPreview: {p['preview_id']}"
+        )
     _emit(as_json, p, msg)
 
 
 @users.command("reclaim")
-@click.argument("tpu_units", type=click.IntRange(min=1))
+@click.argument("tpu_units", type=click.IntRange(1, 1_000_000))
+@_opt("--pool", multiple=True, help="Use the same pool IDs as reclaim-plan.")
+@_opt("--accelerator", help="Use the same accelerator type as reclaim-plan.")
+@_opt("--preview-id", help="Reject changes since this reviewed reclaim-plan.")
 @_opt("--reason", default="")
+@common.idempotency_option("Save and reuse this key with identical arguments after a timeout.")
 @common.json_option()
 @click.pass_obj
-def users_reclaim(session: CliSession, tpu_units: int, reason: str, as_json: bool) -> None:
-    """Take back TPU_UNITS of borrowed capacity; each job is checkpointed, then requeued."""
-    p = _req("POST", "/api/v1/team/reclaim", session, idem=True, json={"tpu_units": tpu_units, "reason": reason})
-    head = f"reclaiming {p.get('freed_tpu_units')} TPU units from {p.get('reclaimed')} job(s)"
-    _emit(as_json, p, f"{head}; each is checkpointed, stopped and requeued")
+def users_reclaim(
+    session: CliSession,
+    tpu_units: int,
+    pool: tuple[str, ...],
+    accelerator: str | None,
+    preview_id: str | None,
+    reason: str,
+    idempotency_key: str | None,
+    as_json: bool,
+) -> None:
+    """Request a graceful handoff. Preview with reclaim-plan before requesting it."""
+    body = _reclaim_target(tpu_units, pool, accelerator)
+    body.update(common.compact_params(reason=reason, preview_id=preview_id))
+    headers = common.idempotency_headers("reclaim", idempotency_key)
+    p = _req("POST", "/api/v1/team/reclaim", session, headers=headers, json=body)
+    verb = "Replayed" if p["replayed"] else "Issued"
+    msg = f"{verb} {p['receipt_id']} for {p['freed_tpu_units']} TPU units; deadline {p['deadline_at']}."
+    _emit(as_json, p, f"{msg}\n{p['note']}\nIdempotency key: {p['idempotency_key']}")
 
 
 @users.command("reclaim-workload")
 @click.argument("workload_id")
 @_opt("--reason", required=True)
+@common.idempotency_option("Reuse this key after a timeout.")
 @click.pass_obj
-def users_reclaim_workload(session: CliSession, workload_id: str, reason: str) -> None:
-    """Checkpoint, stop and requeue one running workload (fleet admins)."""
-    p = _req("POST", f"/api/v1/team/workloads/{workload_id}/reclaim", session, idem=True, json={"reason": reason})
-    click.echo(f"{p.get('id')} {p.get('state')}; it requeues once its checkpoint and stop finish")
+def users_reclaim_workload(session: CliSession, workload_id: str, reason: str, idempotency_key: str | None) -> None:
+    """Request administrative reclaim; this may stop work without a checkpoint."""
+    headers = common.idempotency_headers("reclaim", idempotency_key)
+    p = _req("POST", f"/api/v1/team/workloads/{workload_id}/reclaim", session, headers=headers, json={"reason": reason})
+    click.echo(f"{p['id']} {p['state']}; idempotency key: {headers['Idempotency-Key']}")
 
 
 @tokens.command("create")
@@ -502,4 +817,4 @@ def register_team_commands(group: click.Group) -> None:
     common.register_all(group, login, logout, users, tokens)
 
 
-__all__ = ("register_team_commands",)
+__all__ = ("register_team_commands", "team_calendar")

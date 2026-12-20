@@ -136,7 +136,6 @@ _SECTION_RULES = (
     ("loader", True, ()),
     ("platform", False, ()),
     ("eval", False, ()),
-    ("quantization", False, (("model", "model_quantization_fields"), ("kv_cache", "model_quantization_fields"))),
     ("base_config", True, (("values", "values_fields"), ("operation_configs", "operation_configs_fields"))),
     ("mixture", False, (("tokenization", "tokenization_fields"), ("save", "save_fields"))),
 )
@@ -1000,7 +999,8 @@ class _V:
             sugg = _suggest(k, klist)
             tail = f"; did you mean {sugg!r}?" if sugg else "."
             p = f"{pref}.{k}" if pref else k
-            self.w("unknown_key", p, f"Unknown key {k!r} under {pref or 'root'}{tail}", sugg, r=True)
+            report = self.e if not r and _PRECISION_KEY.search(k) else self.w
+            report("unknown_key", p, f"Unknown key {k!r} under {pref or 'root'}{tail}", sugg, r=True)
 
     def seq(self, rt: Mapping[str, Any], key: str, desc: str) -> Sequence[Any] | None:
         val = rt.get(key) or ()
@@ -1079,6 +1079,184 @@ def _validate_runtime(
     return hooks_enabled, has_imports
 
 
+# Additional runtime constraints not expressed by the eLarge TypedDict catalog.
+# QuantProvider.from_preset takes strings, not QuantizationConfig dtypes.
+_TRAINING_PRESETS = frozenset(
+    "w4a16 w8a16 nf4a16 nf4 int4 int8 fp8 fp8_e4m3 fp8_e4m3b11 fp8_e5m2 fp4 fp4_e2m1 mxfp4 deepseek_fp8".split()
+)
+_QUANT_GROUPS = (16, 32, 64, 128, 256, 512, 1024)
+_SERVE_ACTIONS = ("serve", "server", "serve_replica")
+_PRECISION_KEY = re.compile(r"(?:^|_)(?:quant\w*|dtype|precision)(?:_|$)", re.I)
+# coerce_dtype silently falls back to float32 on unknown input. Include the
+# eLarge abbreviations and explicit numeric dtype names used by manual YAML.
+_LOADER_DTYPE = re.compile(
+    r"bf16|bfloat16|(?:f|fp|float)(?:16|32|64)|mxfp[48]|nvfp8|float4_e2m1fn|"
+    r"(?:fp|float)8(?:_e(?:3m4|4m3(?:fn|fnuz|b11fnuz)?|5m2(?:fnuz)?|8m0fnu))?|u?int(?:4|8|16|32|64)",
+    re.I,
+)
+
+
+def _validate_loader_precision(v: _V, block: Mapping[str, object], path: str) -> None:
+    for key in ("dtype", "param_dtype"):
+        value = block.get(key)
+        if value is not None and (not isinstance(value, str) or not _LOADER_DTYPE.fullmatch(value)):
+            v.e("invalid_choice", f"{path}.{key}", "Unsupported dtype; unknown names can fall back to float32.")
+    precision = block.get("precision")
+    choices = v.schema["sections"]["loader"]["fields"]["precision"]["suggested_choices"]
+    if precision is None or (_is_int(precision) and precision in (0, 1, 2)):
+        return
+    if not isinstance(precision, str) or precision.strip().lower() not in choices:
+        v.e("invalid_choice", f"{path}.precision", "Unsupported precision; unknown names can fall back to DEFAULT.")
+
+
+def _quant_fields(v: _V, value: object, path: str, fields: Mapping[str, dict]) -> dict:
+    """Check before interpreting: in particular, bool('false') would turn quantization on."""
+    block = v.map(value, "invalid_type", path, f"`{path}` must be a mapping.")
+    checked = {}
+    for key, raw in (block or {}).items():
+        field = fields.get(key)
+        location = f"{path}.{key}"
+        if field is None:
+            hint = "dtype" if key == "quant_type" and "dtype" in fields else _suggest(str(key), sorted(fields))
+            tail = f" Review `{hint}` in YAML; no automatic conversion was made." if hint else ""
+            v.e("unknown_key", location, f"Unknown quantization field {key!r}.{tail}", hint)
+        elif raw is None and key in ("runtime_dtype", "bits", "group_size", "activation_bits") and "dtype" in fields:
+            continue  # QuantizationConfig.to_dict() includes null optional parameters.
+        elif field.get("accepts") and _kind(raw) not in field["accepts"]:
+            v.e("invalid_type", location, f"Expected {field['type']}.")
+        elif raw is not None and field.get("choices") and raw not in field["choices"]:
+            v.e("invalid_choice", location, f"Unsupported {key}; catalog choices: {field['choices']}.")
+        else:
+            checked[key] = raw
+    return checked
+
+
+def _validate_quant_tensor(v: _V, q: dict, key: str, path: str) -> None:
+    fields = v.schema["sections"]["quantization"]["model_quantization_fields"]
+    tensor = _quant_fields(v, q[key] if q.get(key) is not None else {}, path, fields)
+    kv = key == "kv_cache"
+
+    def error(field: str, message: str) -> None:
+        v.e("invalid_value", f"{path}.{field}", message)
+
+    method = None if kv else q.get("method")
+    shorthand = "int8" if method == "a8bit" else method
+    dtype = tensor.get("dtype", shorthand)
+    if shorthand is not None and (shorthand not in fields["dtype"]["choices"] or shorthand != dtype):
+        v.e("invalid_choice", "quantization.method", "Unknown method or conflict with `model.dtype`.")
+        return
+    if not dtype:
+        if isinstance(q.get(key), Mapping) and "dtype" not in q[key]:
+            error("dtype", "Specify dtype explicitly; do not rely on implicit NF4.")
+        return
+
+    # Packed EasyQuantizer outputs are tuples, not cache arrays. TurboQuant needs
+    # a distinct TurboQuantConfig which eLarge YAML cannot construct here.
+    if tensor.get("jax_native"):
+        error("jax_native", "Native array dispatch is not supported by this workflow contract.")
+    if kv:
+        if tensor.get("simulate") is not True:
+            error("simulate", "KV cache requires explicit simulate: true; this does not compress storage.")
+        for field in ("pattern", "runtime_dtype", "activation_bits", "activation_policy"):
+            if tensor.get(field) is not None:
+                error(field, "This weight-only option has no effect on KV cache writes.")
+    elif tensor.get("simulate"):
+        error("simulate", "Model loading packs weights; it does not simulate quantization.")
+
+    preset = re.fullmatch(r"w([48])a(4|8|16)", dtype)
+    if dtype in ("binary", "ternary") or (kv and preset):
+        error("dtype", f"{dtype} is not a supported {key} storage format for this workflow.")
+        return
+    bits, group, activation = tensor.get("bits"), tensor.get("group_size"), tensor.get("activation_bits")
+    if not kv:
+        for option, target in (("linear_pattern", "pattern"), ("linear_group_size", "group_size")):
+            if q.get(option) is not None and tensor.get(target) not in (None, q[option]):
+                error(target, f"Overridden by `quantization.{option}`.")
+        if q.get("group_size") is not None and (group is not None or q.get("linear_group_size") is not None):
+            v.e("invalid_value", "quantization.group_size", "Shadowed by model.group_size or linear_group_size.")
+        if q.get("linear_group_size") is not None:
+            group = q["linear_group_size"]
+        elif group is None:
+            group = q.get("group_size")
+        if group is None and method is not None and not preset and dtype != "channelwise":
+            group = 128  # eLarge's method shorthand injects its default group size.
+    if preset or dtype == "channelwise":
+        if group is not None:
+            error("group_size", "Channelwise storage ignores group_size.")
+        if bits is not None and (bits not in (4, 8) or (preset and bits != int(preset[1]))):
+            error("bits", "Channelwise weights require 4 or 8 bits matching the preset.")
+    elif dtype.startswith(("mxfp", "nvfp")):
+        required = 32 if dtype.startswith("mx") else 16
+        if group not in (None, required):
+            error("group_size", f"{dtype} requires group_size={required}.")
+        if bits not in (None, int(dtype[-1])):
+            error("bits", f"{dtype} requires bits={dtype[-1]}.")
+    else:
+        if group is not None and group not in _QUANT_GROUPS:
+            error("group_size", f"Expected a group size in {_QUANT_GROUPS}.")
+        if bits is not None and (bits not in range(2, 9) or (dtype == "nf4" and bits != 4)):
+            error("bits", "NF4 requires 4 bits; affine/int8 support 2 through 8.")
+    if preset or tensor.get("activation_policy") == "explicit":
+        if not preset and dtype != "channelwise":
+            error("activation_policy", "Explicit activations require channelwise weights.")
+        if tensor.get("runtime_dtype") not in (None, "channelwise"):
+            error("runtime_dtype", "Explicit activations require channelwise dispatch.")
+        if preset and activation not in (None, int(preset[2])):
+            error("activation_bits", "Activation bits must match the matmul preset.")
+        if not preset and (activation is None or (activation == 4 and bits != 4)):
+            error("activation_bits", "Explicit activations require bits; 4-bit activations need 4-bit weights.")
+    elif not kv and activation is not None:
+        error("activation_bits", "Ignored unless activation_policy is explicit.")
+
+
+def _validate_quantization(v: _V, cfg: Mapping[str, object], actions: Sequence[object]) -> None:
+    schema = v.schema["sections"]["quantization"]
+    q = _quant_fields(v, cfg.get("quantization", {}), "quantization", schema["fields"])
+    base = cfg.get("base_config")
+    values = base.get("values") if isinstance(base, Mapping) else None
+    values = values if isinstance(values, Mapping) else {}
+
+    def error(field: str, message: str) -> None:
+        v.e("invalid_value", f"quantization.{field}", message)
+
+    has_model = q.get("model") is not None or q.get("method") is not None
+    if has_model:
+        if q.get("apply_quantization", q.get("method") is not None) is not True:
+            error("apply_quantization", "Set apply_quantization: true to apply weights or remove the weight request.")
+        _validate_quant_tensor(v, q, "model", "quantization.model")
+    for key in ("group_size", "linear_group_size", "linear_pattern"):
+        if q.get(key) is not None and not has_model:
+            error(key, "Ignored without a model dtype or method.")
+    if q.get("platform") is not None:
+        error("platform", "Ignored by the eLarge loader; use the platform section instead.")
+    if q.get("kv_cache") is not None:
+        _validate_quant_tensor(v, q, "kv_cache", "quantization.kv_cache")
+    if q.get("kv_cache") is not None or values.get("kv_cache_quantization_config") is not None:
+        if values.get("use_sharded_kv_caching"):
+            error("kv_cache", "Incompatible with use_sharded_kv_caching.")
+        if any((_parse_yaml_action(a)[0] or "").lower().replace("-", "_") in _SERVE_ACTIONS for a in actions):
+            error("kv_cache", "KV simulation is not supported for eSurge paged serving.")
+    for key, field in (("model", "quantization_config"), ("kv_cache", "kv_cache_quantization_config")):
+        if field in values and (has_model if key == "model" else q.get(key) is not None):
+            error(key, f"Conflicting precision source: base_config.values.{field}.")
+        if values.get(field) is not None:
+            _validate_quant_tensor(v, {key: values[field]}, key, f"base_config.values.{field}")
+            if key == "model" and not q.get("apply_quantization"):
+                error("apply_quantization", "Applying a base weight quantizer requires apply_quantization: true.")
+
+    training = q.get("training")
+    if training == "intmp":
+        if not _rt._nonempty_str(q.get("training_config_path")):
+            error("training_config_path", "intmp requires a per-module JSON configuration path.")
+    elif training is not None and training.lower() not in _TRAINING_PRESETS:
+        error("training", f"Expected a training preset: {', '.join(sorted(_TRAINING_PRESETS))}, intmp.")
+    if "training_config_path" in q and training != "intmp":
+        error("training_config_path", "Only intmp reads training_config_path.")
+    for field, check in (("training_module_path", _rt._nonempty_str), ("training_tile_size", _pos_int)):
+        if field in q and (not training or training == "intmp" or not check(q[field])):
+            error(field, "Requires a training preset other than intmp and a non-empty path or positive tile size.")
+
+
 def _validate_sections(v: _V, cfg: Mapping[str, Any], hw_chips: int | None, has_imports: bool) -> None:
     sections, (known_root, _, inform_known, tool_p, reason_p, _) = v.schema.get("sections", {}), v.sidx
     v.keys(cfg, known_root, "")
@@ -1097,6 +1275,8 @@ def _validate_sections(v: _V, cfg: Mapping[str, Any], hw_chips: int | None, has_
         for k in keys:
             if isinstance(blk := cfg.get(k), Mapping):
                 v.keys(blk, sec.get("fields", {}), k)
+                if skey == "loader":
+                    _validate_loader_precision(v, blk, k)
                 for sub_k, sf_k in subs:
                     if isinstance(blk.get(sub_k), Mapping) and sec.get(sf_k):
                         v.keys(blk[sub_k], sec[sf_k], f"{k}.{sub_k}")
@@ -1334,6 +1514,7 @@ def validate_elarge_document(
                 v.e("invalid_hardware", f"hardware.{field}", f"{field} requires checkpointable={ckpt}.", r=True)
 
     _validate_sections(v, cfg, _hardware_chip_count(hardware), has_imports)
+    _validate_quantization(v, cfg, actions)
     _validate_actions(v, actions)
     _validate_trainer(v, cfg, hooks_enabled, has_imports)
     sizing = _estimate_workflow_sizing(cfg, actions=actions, hardware=hardware)

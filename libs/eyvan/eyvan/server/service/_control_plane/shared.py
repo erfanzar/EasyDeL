@@ -160,6 +160,20 @@ def read_view(repository: Repository) -> tp.AsyncContextManager[RepositorySessio
     return repository.transaction()
 
 
+async def require_unreviewed_workload(tx: RepositorySession, workload: WorkloadRecord) -> None:
+    """Fence generic mutations using deployment ownership, never caller-controlled spec metadata."""
+    # Children outlive pruned replica history. Conversely, a replica link remains
+    # authoritative even if the workload's parent link is absent or stale.
+    coordinator_id = workload.parent_workload_id or workload.id
+    if workload.coordination_kind is rec.CoordinationKind.SERVICE:
+        coordinator_id = workload.id
+    deployment = await tx.get_inference_deployment_by_coordinator_workload(coordinator_id)
+    if deployment is None and (replica := await tx.get_inference_replica(workload.id)) is not None:
+        deployment = await tx.get_inference_deployment(replica.deployment_id)
+    if deployment is not None and deployment.reviewed_hourly_limit is not None:
+        raise ConflictError("Use a dashboard lifecycle approval for this reviewed deployment")
+
+
 def validate_secret_mounts_policy(secret_mounts: Mapping[str, str], policy: PolicyRecord | None) -> None:
     """Verify every declared secret reference matches the project policy's allowed roots."""
     if not secret_mounts:

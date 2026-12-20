@@ -10,7 +10,9 @@ import { ErrorCard } from "../components/ErrorCard";
 import { AssistantProvidersSettings, type AssistantSettingsClient } from "./AssistantProvidersSettings";
 import { GovernanceSettingsCard, type GovernanceSettingsClient } from "./GovernanceSettingsCard";
 import * as S from "../components/ui";
+import { PersonalWatches, type WatchAccess } from "./PersonalWatches";
 import { StorageTrackingSettings, type StorageSettingsClient } from "./StorageTrackingSettings";
+import { TeamCapacity, type CapacityAccess } from "./TeamCapacity";
 import { UsersPage, type TeamClient } from "./UsersPage";
 
 interface SettingsPageProps {
@@ -19,6 +21,9 @@ interface SettingsPageProps {
   canManageFleet: boolean;
   defaultOrg: string;
   defaultProject: string;
+  capacityAccess?: CapacityAccess;
+  watchAccess?: WatchAccess;
+  onOpenWorkload?: (id: string) => void;
   onProvidersChanged?: () => void;
   onNotify?: (message: string) => void;
   assignLocation?: (url: string) => void;
@@ -59,6 +64,26 @@ export function SettingsPage(p: SettingsPageProps) {
   const shared = { client, defaultOrg, defaultProject, onNotify };
   const sections = (
     [
+      teamMode &&
+        p.capacityAccess?.subject &&
+        !p.capacityAccess.client.forceDemo && [
+          "settings-capacity",
+          "My TPU capacity",
+          <TeamCapacity
+            key={JSON.stringify([p.capacityAccess.subject, defaultOrg, defaultProject, p.capacityAccess.authorityKey])}
+            {...p.capacityAccess}
+          />,
+        ],
+      p.watchAccess && [
+        "settings-watches",
+        "My watches",
+        <PersonalWatches
+          {...p.watchAccess}
+          orgId={defaultOrg}
+          projectId={defaultProject}
+          onOpenWorkload={p.onOpenWorkload}
+        />,
+      ],
       canManageFleet &&
         client.getStorageStatus && ["settings-storage", "Storage & tracking", <StorageTrackingSettings {...shared} />],
       canManageFleet && [
@@ -115,7 +140,7 @@ export function SettingsPage(p: SettingsPageProps) {
           {node}
         </div>
       ))}
-      {!canManageFleet && !teamMode && <p className="panel-note">Nothing here is configurable with your role.</p>}
+      {!sections.length && <p className="panel-note">Nothing here is configurable with your role.</p>}
     </div>
   );
 }

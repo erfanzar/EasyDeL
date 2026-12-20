@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Axum 0.8 HTTP API for `eyvan-tracker` (all 16 routes under `/api/v1/tracking/*`).
+//! Axum 0.8 HTTP API for `eyvan-tracker` under `/api/v1/tracking/*`.
 
 use std::sync::Arc;
 
@@ -24,7 +24,8 @@ use tower_http::compression::CompressionLayer;
 
 use crate::format::{validate_run_id, validate_sha256};
 use crate::index::{
-    annotate_availability, fetch_verified_blob, IndexError, Page, RunScope, TrackingIndex,
+    annotate_availability, fetch_verified_blob, IndexError, Page, RunAccessMetadata, RunScope,
+    RunSnapshot, TrackingIndex,
 };
 use crate::store::TrackingStore;
 
@@ -62,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/runs", get(list_runs))
         .route("/runs/{run_id}", get(run_detail))
         .route("/runs/{run_id}/series", get(series))
+        .route("/runs/{run_id}/samples", get(samples))
         .route("/runs/{run_id}/histograms", get(histograms))
         .route("/runs/{run_id}/episodes", get(episodes))
         .route("/runs/{run_id}/episodes/curve", get(episode_curve))
@@ -85,10 +87,6 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .merge(authed)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            attach_run_access_headers,
-        ))
         .with_state(state);
 
     Router::new().nest(BASE, api).layer(
@@ -118,65 +116,31 @@ async fn require_bearer_auth(
     next.run(request).await
 }
 
-async fn attach_run_access_headers(
-    State(state): State<AppState>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    let path = request.uri().path().to_owned();
-    let query = request.uri().query().unwrap_or("").to_owned();
-    let mut response = next.run(request).await;
+fn attach_run_access_headers(mut response: Response, meta: RunAccessMetadata) -> Response {
     if response.status() != StatusCode::OK {
         return response;
     }
-    let Some(run_raw) = path
-        .strip_prefix("/api/v1/tracking/runs/")
-        .or_else(|| path.strip_prefix("/runs/"))
-        .and_then(|rest| rest.split('/').next())
-        .filter(|s| !s.is_empty())
-    else {
-        return response;
+    let vis = if meta.visibility.is_empty() {
+        "team".to_owned()
+    } else {
+        meta.visibility
     };
-    let qp = QueryParams::parse(&query);
-    let (Some(org), Some(proj)) = (
-        qp.get("org_id").filter(|s| !s.is_empty()),
-        qp.get("project_id").filter(|s| !s.is_empty()),
-    ) else {
-        return response;
+    let enc = |opt: Option<&str>| {
+        opt.filter(|s| !s.is_empty())
+            .map(|s| utf8_percent_encode(s, HEADER_QUOTE_SET).to_string())
+            .unwrap_or_default()
     };
-    let run = percent_encoding::percent_decode_str(run_raw)
-        .decode_utf8_lossy()
-        .into_owned();
-    let idx = Arc::clone(&state.index);
-    let o = org.to_owned();
-    let p = proj.to_owned();
-    let meta = tokio::task::spawn_blocking(move || idx.run_access_metadata(RunScope(&o, &p, &run)))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten();
-    if let Some(meta) = meta {
-        let vis = if meta.visibility.is_empty() {
-            "team".to_owned()
-        } else {
-            meta.visibility
+    for (name, val) in [
+        ("x-eyvan-run-visibility", vis),
+        ("x-eyvan-run-owner", enc(meta.owner.as_deref())),
+        ("x-eyvan-workload-id", enc(meta.workload_id.as_deref())),
+    ] {
+        let Ok(hv) = HeaderValue::from_str(&val) else {
+            return query_failed_resp();
         };
-        let enc = |opt: Option<&str>| {
-            opt.filter(|s| !s.is_empty())
-                .map(|s| utf8_percent_encode(s, HEADER_QUOTE_SET).to_string())
-                .unwrap_or_default()
-        };
-        for (name, val) in [
-            ("x-eyvan-run-visibility", vis),
-            ("x-eyvan-run-owner", enc(meta.owner.as_deref())),
-            ("x-eyvan-workload-id", enc(meta.workload_id.as_deref())),
-        ] {
-            if let Ok(hv) = HeaderValue::from_str(&val) {
-                response
-                    .headers_mut()
-                    .insert(HeaderName::from_static(name), hv);
-            }
-        }
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(name), hv);
     }
     response
 }
@@ -325,15 +289,6 @@ fn query_failed_resp() -> Response {
     )
 }
 
-fn map_opt_result(res: Result<Option<Value>, IndexError>, bad_msg: &str) -> Response {
-    match res {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "Tracking run not found"),
-        Err(IndexError::Validation(_)) => json_error(StatusCode::BAD_REQUEST, bad_msg),
-        Err(_) => query_failed_resp(),
-    }
-}
-
 async fn run_scoped<F>(
     st: &AppState,
     org: String,
@@ -344,22 +299,25 @@ async fn run_scoped<F>(
     f: F,
 ) -> Result<Response, Response>
 where
-    F: FnOnce(&TrackingIndex, RunScope<'_>) -> Result<Option<Value>, IndexError> + Send + 'static,
+    F: FnOnce(&RunSnapshot<'_>) -> Result<Option<Value>, IndexError> + Send + 'static,
 {
     let idx = Arc::clone(&st.index);
     let o = org.clone();
     let p = proj.clone();
     let r = run.clone();
     Ok(
-        match tokio::task::spawn_blocking(move || f(&idx, RunScope(&o, &p, &r))).await {
-            Ok(Ok(Some(mut val))) => {
+        match tokio::task::spawn_blocking(move || idx.with_run_access(RunScope(&o, &p, &r), f))
+            .await
+        {
+            Ok(Ok(Some((mut val, meta)))) => {
                 if annotate {
                     annotate_availability(&mut val, &st.store, RunScope(&org, &proj, &run)).await;
                 }
-                Json(val).into_response()
+                attach_run_access_headers(Json(val).into_response(), meta)
             }
-            Ok(other) => map_opt_result(other, bad_msg),
-            Err(_) => query_failed_resp(),
+            Ok(Ok(None)) => json_error(StatusCode::NOT_FOUND, "Tracking run not found"),
+            Ok(Err(IndexError::Validation(_))) => json_error(StatusCode::BAD_REQUEST, bad_msg),
+            _ => query_failed_resp(),
         },
     )
 }
@@ -383,11 +341,21 @@ async fn health(State(st): State<AppState>) -> Response {
 async fn list_runs(State(st): State<AppState>, uri: Uri) -> Result<Response, Response> {
     let (qp, org, proj) = QueryParams::scoped(&uri, None)?;
     let status = qp.opt_str("status");
+    let workload_id = qp.opt_str_max("workload_id", 128)?;
+    if workload_id.as_deref() == Some("") {
+        return Err(invalid_params_resp());
+    }
     let limit = qp.opt_usize("limit", 200, 1, usize::MAX)?;
     let idx = Arc::clone(&st.index);
     Ok(
         match tokio::task::spawn_blocking(move || {
-            idx.list_runs(&org, &proj, status.as_deref(), limit)
+            idx.list_runs(
+                &org,
+                &proj,
+                status.as_deref(),
+                limit,
+                workload_id.as_deref(),
+            )
         })
         .await
         {
@@ -404,10 +372,7 @@ async fn run_detail(
     uri: Uri,
 ) -> Result<Response, Response> {
     let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, |i, s| {
-        i.run_detail(s)
-    })
-    .await
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, |i| i.run_detail()).await
 }
 
 async fn series(
@@ -425,8 +390,33 @@ async fn series(
     let rk = qp.opt_i64("rank", 0, 9999)?;
     let inc = qp.opt_bool("include_replayed", false)?;
     let msg = "Invalid metric keys, axis or series parameters";
-    run_scoped(&st, org, proj, run, false, msg, move |i, s| {
-        i.series(s, &keys, &x, pts, rk, inc)
+    run_scoped(&st, org, proj, run, false, msg, move |i| {
+        i.series(&keys, &x, pts, rk, inc)
+    })
+    .await
+}
+
+async fn samples(
+    State(st): State<AppState>,
+    Path(run): Path<String>,
+    uri: Uri,
+) -> Result<Response, Response> {
+    let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
+    let mut seen = std::collections::HashSet::new();
+    for (name, value) in &qp.0 {
+        if !matches!(
+            name.as_str(),
+            "org_id" | "project_id" | "key" | "limit" | "offset"
+        ) || !seen.insert(name)
+            || (name == "limit" && !value.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(invalid_params_resp());
+        }
+    }
+    let key = qp.req_str("key")?;
+    let page = qp.page(50, 100, false)?;
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.samples(&key, page.limit, page.offset)
     })
     .await
 }
@@ -442,8 +432,8 @@ async fn histograms(
     let pts = qp.opt_usize("points", 200, 1, 1000)?;
     let bins = qp.opt_usize("bins", 64, 1, 256)?;
     let rk = qp.opt_i64("rank", 0, 9999)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.histograms(s, &key, &x, pts, bins, rk)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.histograms(&key, &x, pts, bins, rk)
     })
     .await
 }
@@ -458,8 +448,8 @@ async fn episodes(
     let actor = qp.opt_str_max("actor", 64)?;
     let env = qp.opt_str_max("env", 128)?;
     let page = qp.page(100, 1000, true)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.episodes(s, kind.as_deref(), actor.as_deref(), env.as_deref(), page)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.episodes(kind.as_deref(), actor.as_deref(), env.as_deref(), page)
     })
     .await
 }
@@ -476,8 +466,8 @@ async fn episode_curve(
     let pts = qp.opt_usize("points", 200, 1, 2000)?;
     let env = qp.opt_str_max("env", 128)?;
     let actor = qp.opt_str_max("actor", 64)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.episode_curve(s, &metric, &kind, &x, pts, env.as_deref(), actor.as_deref())
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.episode_curve(&metric, &kind, &x, pts, env.as_deref(), actor.as_deref())
     })
     .await
 }
@@ -490,8 +480,8 @@ async fn episode_breakdown(
     let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     let kind = qp.str_or("kind", "train");
     let last = qp.opt_usize("last", 200, 1, 5000)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.episode_breakdown(s, &kind, last)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.episode_breakdown(&kind, last)
     })
     .await
 }
@@ -505,8 +495,8 @@ async fn rollouts(
     let kind = qp.opt_str("kind");
     let actor = qp.opt_str_max("actor", 64)?;
     let page = qp.page(50, 500, true)?;
-    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
-        i.rollouts_db(s, kind.as_deref(), actor.as_deref(), page)
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i| {
+        i.rollouts_db(kind.as_deref(), actor.as_deref(), page)
     })
     .await
 }
@@ -517,8 +507,8 @@ async fn rollout_detail(
     uri: Uri,
 ) -> Result<Response, Response> {
     let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
-    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
-        i.rollout_detail_db(s, &rid)
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i| {
+        i.rollout_detail_db(&rid)
     })
     .await
 }
@@ -532,8 +522,8 @@ async fn completions(
     let step = qp.opt_i64("step", 0, i64::MAX)?;
     let sort = qp.str_or("sort", "recent");
     let page = qp.page(50, 500, true)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.completions(s, step, &sort, page)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.completions(step, &sort, page)
     })
     .await
 }
@@ -545,8 +535,8 @@ async fn completion_stats(
 ) -> Result<Response, Response> {
     let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     let pts = qp.opt_usize("points", 200, 1, 2000)?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.completion_stats(s, pts)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.completion_stats(pts)
     })
     .await
 }
@@ -557,8 +547,8 @@ async fn completion_detail(
     uri: Uri,
 ) -> Result<Response, Response> {
     let (_, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
-    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i, s| {
-        i.completion_detail(s, &cid)
+    run_scoped(&st, org, proj, run, false, BAD_PARAMS, move |i| {
+        i.completion_detail(&cid)
     })
     .await
 }
@@ -571,8 +561,8 @@ async fn tables(
     let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     let key = qp.opt_str("key");
     let step = qp.opt_i64("step", 0, i64::MAX)?;
-    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
-        i.tables_db(s, key.as_deref(), step)
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i| {
+        i.tables_db(key.as_deref(), step)
     })
     .await
 }
@@ -585,8 +575,8 @@ async fn media(
     let (qp, org, proj) = QueryParams::scoped(&uri, Some(&run))?;
     let key = qp.opt_str("key");
     let page = qp.page(100, 1000, false)?;
-    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i, s| {
-        i.media_db(s, key.as_deref(), page)
+    run_scoped(&st, org, proj, run, true, BAD_PARAMS, move |i| {
+        i.media_db(key.as_deref(), page)
     })
     .await
 }
@@ -605,21 +595,29 @@ async fn blob(
     let p = proj.clone();
     let r = run.clone();
     let s = sha256.clone();
-    let reference =
-        match tokio::task::spawn_blocking(move || idx.blob_reference(RunScope(&o, &p, &r), &s))
-            .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(IndexError::Validation(_))) => return Err(invalid_params_resp()),
-            _ => return Err(query_failed_resp()),
-        };
+    let (reference, meta) = match tokio::task::spawn_blocking(move || {
+        idx.with_run_access(RunScope(&o, &p, &r), |snapshot| snapshot.blob_reference(&s))
+    })
+    .await
+    {
+        Ok(Ok(Some(pair))) => pair,
+        Ok(Ok(None)) => return Err(json_error(StatusCode::NOT_FOUND, "blob not available")),
+        Ok(Err(IndexError::Validation(_))) => return Err(invalid_params_resp()),
+        _ => return Err(query_failed_resp()),
+    };
     Ok(
-        match fetch_verified_blob(reference, RunScope(&org, &proj, &run), &sha256, &st.store).await
+        match fetch_verified_blob(
+            Some(reference),
+            RunScope(&org, &proj, &run),
+            &sha256,
+            &st.store,
+        )
+        .await
         {
             Ok(Some((data, content_type))) => {
                 let ct = HeaderValue::from_str(&content_type)
                     .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-                (
+                let response = (
                     StatusCode::OK,
                     [
                         (header::CONTENT_TYPE, ct),
@@ -642,7 +640,8 @@ async fn blob(
                     ],
                     data,
                 )
-                    .into_response()
+                    .into_response();
+                attach_run_access_headers(response, meta)
             }
             Ok(None) => json_error(StatusCode::NOT_FOUND, "blob not available"),
             Err(IndexError::Validation(_)) => invalid_params_resp(),

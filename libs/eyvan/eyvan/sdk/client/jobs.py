@@ -26,6 +26,7 @@ from eyvan.capacity.providers.colab.types import (
 
 if tp.TYPE_CHECKING:
     from eyvan.artifacts import StoredCallableArtifact
+    from eyvan.capacity.intent import CapacityIntent
     from eyvan.records import (
         CapacityClass,
         CrossRegionTransferPolicy,
@@ -257,6 +258,7 @@ class TpuConfig(_BaseAcceleratorConfig):
     atomic: bool = False
     chips: int | None = None
     chips_indexes: tuple[int, ...] | None = None
+    zone: str | None = field(default=None, kw_only=True)
     capacity_class_explicit: bool = field(default=True, init=False, repr=False, compare=False)
 
     _label: tp.ClassVar[str] = "TPU"
@@ -268,6 +270,10 @@ class TpuConfig(_BaseAcceleratorConfig):
             object.__setattr__(self, "capacity_class", _records().CapacityClass.SPOT)
             object.__setattr__(self, "capacity_class_explicit", False)
         _BaseAcceleratorConfig.__post_init__(self)
+        if self.zone is not None:
+            if not isinstance(self.zone, str) or not self.zone.strip():
+                raise ValueError("TPU zone must be a non-empty string")
+            object.__setattr__(self, "zone", self.zone.strip())
         self._validate_chips()
 
     def _validate_chips(self) -> None:
@@ -291,6 +297,8 @@ class TpuConfig(_BaseAcceleratorConfig):
             raise ValueError("TPU chips must be a positive integer")
         if indexes is not None and len(indexes) != self.chips:
             raise ValueError("TPU chips must equal len(chips_indexes) when both are given")
+        if self.zone is not None:
+            raise ValueError("TPU chips and chips_indexes cannot be combined with zone; request a full slice instead")
         if self.pods != 1:
             raise ValueError("TPU chips runs on one host of one slice; it cannot be combined with pods > 1")
         if self.atomic:
@@ -410,6 +418,8 @@ class CallableSubmission:
     workspace_uri: str | None = None
     workspace_sha256: str | None = None
     workspace_signature: str | None = None
+    capacity: CapacityIntent | None = None
+    capacity_fingerprint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

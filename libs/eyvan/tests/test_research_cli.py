@@ -104,6 +104,14 @@ def test_propose_list_show_approve_stop_and_watch(plane, suffix: str) -> None:
     assert json.loads(final.output)["stop_reason"] == "enough"
 
 
+def test_propose_directs_owners_to_dashboard_review_not_bearer_approval(plane) -> None:
+    path = plane.tmp_path / "plan.json"
+    path.write_text(json.dumps(PLAN))
+    result = CliRunner().invoke(cli.main, [*ALICE, "research", "propose", "--file", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "dashboard" in result.output and "eyvan research approve" not in result.output
+
+
 def test_another_user_sees_nothing_and_cannot_act(plane) -> None:
     runner = CliRunner()
     plan = _propose(plane, runner)

@@ -40,7 +40,9 @@ from eyvan.assistant_knowledge.security import (
 from eyvan.domain.spend import spend_of
 from eyvan.secrets import matching_secret_reference_root
 from eyvan.server.service._control_plane.shared import (
+    RepositorySession,
     _fingerprint,
+    build_audit_event,
     coerce_enum,
     coerce_model,
     coerce_string_dict,
@@ -114,6 +116,17 @@ class WorkflowLaunchEnrichment:
     workload_spend_usd: float | None
     workload_duration_seconds: float | None
     workload_cell_id: str | None
+    workload_generation: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowDetailView:
+    workflow: rec.WorkflowRecord
+    latest_revision: rec.WorkflowRevisionRecord
+    can_manage: bool
+    fork_parent: dict[str, tp.Any] | None
+    forks: list[dict[str, tp.Any]]
+    recent_launches: list[WorkflowLaunchEnrichment]
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +158,9 @@ class EvaluationRunRow:
     inference_workflow_name: str | None
     workflow_id: str | None
     benchmarks: tuple[str, ...]
+    launch_id: str | None
+    inference_version: int | None
+    generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +187,44 @@ class LaunchPlan:
     vis: rec.WorkflowVisibility = rec.WorkflowVisibility.PRIVATE
     benchmarks: tuple[str, ...] = ()
     live_openai: str | None = None
+    live_anthropic: str | None = None
+
+
+def workflow_event(
+    actor: str, wf: rec.WorkflowRecord, action: str, payload: dict[str, tp.Any] | None = None
+) -> rec.AuditEvent:
+    return build_audit_event(
+        actor=actor,
+        org_id=wf.org_id,
+        project_id=wf.project_id,
+        entity_type="workflow",
+        entity_id=wf.id,
+        action=action,
+        payload=payload,
+    )
+
+
+def workflow_launched_event(
+    actor: str, wf: rec.WorkflowRecord, launch: rec.WorkflowLaunchRecord, ver: int
+) -> rec.AuditEvent:
+    return workflow_event(
+        actor,
+        wf,
+        "workflow.launched",
+        {
+            "launch_id": launch.id,
+            "workload_id": launch.workload_id,
+            "version": ver,
+            "fleet": launch.fleet,
+            "shape": launch.shape,
+            "pods": launch.pods,
+        },
+    )
+
+
+def check_workflow_list_limit(limit: int) -> None:
+    if limit < 1 or limit > 200:
+        raise InputError("limit must be between 1 and 200")
 
 
 def aware_utc(moment: datetime) -> datetime:
@@ -243,6 +297,27 @@ def _has_project_access(authz: Authorizer, principal: rec.Principal, wf: rec.Wor
     can_read = bool(authz.allows(principal, rec.Permission.READ, org_id=wf.org_id, project_id=wf.project_id))
     can_submit = bool(authz.allows(principal, rec.Permission.SUBMIT, org_id=wf.org_id, project_id=wf.project_id))
     return can_read, can_submit
+
+
+def visible_workflow_lookup(
+    tx: RepositorySession, authorizer: Authorizer, principal: rec.Principal, org_id: str, project_id: str
+) -> tp.Callable[[str | None], tp.Awaitable[rec.WorkflowRecord | None]]:
+    """Cache visible workflow evidence only within this principal's scoped read view."""
+    wfs: dict[str, rec.WorkflowRecord | None] = {}
+
+    async def visible_workflow(wid: str | None) -> rec.WorkflowRecord | None:
+        if not wid:
+            return None
+        if wid not in wfs:
+            wf = await tx.get_workflow(wid)
+            if wf and (
+                (wf.org_id, wf.project_id) != (org_id, project_id) or not can_view_workflow(authorizer, principal, wf)
+            ):
+                wf = None
+            wfs[wid] = wf
+        return wfs[wid]
+
+    return visible_workflow
 
 
 def can_view_workflow(authorizer: Authorizer, principal: rec.Principal, wf: rec.WorkflowRecord) -> bool:
@@ -809,9 +884,8 @@ def build_saved_eval_records(
     now: datetime,
 ) -> tuple[rec.WorkflowRecord, rec.WorkflowRevisionRecord, rec.WorkflowLaunchRecord]:
     _, actions, model_name = extract_workflow_metadata(norm_cfg)
-    desc = f"Evaluation kickoff ({', '.join(plan.benchmarks[:4])}{'...' if len(plan.benchmarks) > 4 else ''})" + (
-        f" from inference workflow {src_wf.name}" if src_wf is not None else ""
-    )
+    # The saved evaluation can be shared more widely than its source.
+    desc = f"Evaluation kickoff ({', '.join(plan.benchmarks[:4])}{'...' if len(plan.benchmarks) > 4 else ''})"
     labels = {"eyvan.eval_kickoff": "true"}
     if src_wf is not None:
         labels["eyvan.inference_workflow_id"] = src_wf.id
@@ -827,7 +901,7 @@ def build_saved_eval_records(
             trainer_type=None,
             actions=actions or ("eval",),
             model_name=model_name,
-            tags=_norm_str_tuple(["eval", *plan.tags], "tags", 32, 64),
+            tags=plan.tags,
             visibility=plan.vis,
             launch_count=1,
             last_launched_at=now,
@@ -1247,6 +1321,29 @@ def _validate_live_endpoint_spec(live: Mapping[str, tp.Any], secret_mounts: dict
     return {"openai_url": oai, "anthropic_url": anth, "served_model": model, "api_key": api_key}
 
 
+def evaluation_name(stem: str, benchmarks: Sequence[str]) -> str:
+    suffix = benchmarks[0] if len(benchmarks) == 1 else f"{len(benchmarks)}-benchmarks"
+    return f"{stem}-{suffix}"[:200]
+
+
+def legacy_evaluation_default(
+    source: rec.WorkflowRecord, original: rec.WorkloadRecord, benchmarks: Sequence[str]
+) -> bool:
+    """Recognize the previous generated name, not an arbitrary caller-supplied label."""
+    name = original.spec.name
+    tasks = normalize_benchmark_list(benchmarks)
+    if name == evaluation_name(f"eval-{source.name}", tasks):
+        return True
+    if source.updated_at <= original.created_at or not name.startswith("eval-"):
+        return False
+    # A rename may have erased the old display name. Check the persisted label
+    # against the old 1..160 character stem and the possibly truncated task suffix.
+    for i, char in enumerate(name):
+        if char == "-" and 1 <= i - len("eval-") <= 160 and name == evaluation_name(name[:i], tasks):
+            return True
+    return False
+
+
 def assemble_eval_kickoff_plan(
     ov: Mapping[str, tp.Any],
     subject: str,
@@ -1262,6 +1359,9 @@ def assemble_eval_kickoff_plan(
     norm_tags = _norm_str_tuple(ov["run_tags"], "tags", 32, 64) if ov["run_tags"] is not None else ()
     eff_vis = _coerce_vis(ov["visibility"])
     save_as_wf = bool(ov["save_as_workflow"])
+    # Validate the final workflow tags before any submission commits; the
+    # implicit marker counts toward the limit but is not a tracking run tag.
+    saved_tags = _norm_str_tuple(["eval", *norm_tags], "tags", 32, 64) if save_as_wf else ()
     sec_ov = ov["secret_mounts_override"]
     live_info: dict[str, tp.Any] | None = None
     eff_env: dict[str, str] = {}
@@ -1270,6 +1370,12 @@ def assemble_eval_kickoff_plan(
     base_rt = rec.EasyDeLRuntimeSpec()
     if src_wf is not None and src_rev is not None:
         src_cfg = unwrap_elarge_config(src_rev.elarge_config)
+        # A training recipe names its input model, not the output of any particular run.
+        # Inspect the pinned revision itself: the workflow's mutable mode may be inaccurate.
+        if any(
+            action.lower() == "train" for doc in (src_rev.elarge_config, src_cfg) for action in extract_action_names(doc)
+        ):
+            raise InputError("A training workflow is not a trained model. Select a saved inference workflow instead.")
         elarge_cfg: dict[str, tp.Any] = {
             s: copy.deepcopy(src_cfg[s]) for s in _INHERITED_SECTIONS if src_cfg.get(s) is not None
         }
@@ -1283,11 +1389,13 @@ def assemble_eval_kickoff_plan(
                 eff_sec = dict(src_rev.secret_mounts)
             else:
                 base_rt = sanitize_runtime_secret_links(base_rt, {})
-        stem = f"eval-{src_wf.name}"
+        # A project-visible workload must not embed the private source name.
+        # Stable IDs also survive renames and handoff transport-key expiry.
+        stem = f"eval-{src_wf.id}"
     else:
         live_info = _validate_live_endpoint_spec(ov["live_endpoint"], eff_sec)
         elarge_cfg = {"model": {"name_or_path": live_info["served_model"]}}
-        stem = f"eval-{str(live_info['served_model']).split('/')[-1]}"
+        stem = "eval-live"
     eff_rt = (
         coerce_wf_model(rec.EasyDeLRuntimeSpec, ov["runtime"], "workflow runtime")
         if ov["runtime"] is not None
@@ -1299,9 +1407,7 @@ def assemble_eval_kickoff_plan(
         "inherit it from the inference workflow hardware template or pass it directly",
         "invalid evaluation hardware configuration",
     )
-    eff_name = (_clean_opt(ov["name"]) or f"{stem}-{norm_b[0] if len(norm_b) == 1 else f'{len(norm_b)}-benchmarks'}")[
-        :200
-    ]
+    eff_name = (_clean_opt(ov["name"]) or evaluation_name(stem, norm_b))[:200]
     eff_exp = _clean_opt(ov["experiment_id"])
     eff_grp = _clean_opt(ov["run_group"])
     eval_action: dict[str, tp.Any] = {
@@ -1396,10 +1502,11 @@ def assemble_eval_kickoff_plan(
         wl_meta,
         {},
         saved_wf_id,
-        norm_tags,
+        saved_tags,
         eff_vis,
         norm_b,
         live_info["openai_url"] if live_info else None,
+        live_info["anthropic_url"] if live_info else None,
     )
 
 
@@ -1459,11 +1566,14 @@ def build_eval_run_row(
     now: datetime,
 ) -> EvaluationRunRow:
     state, spend, dur, _ = compute_workload_telemetry(wl, leases, now=now)
+    version = wl.spec.metadata.get("eyvan.inference_workflow_version", "")
+    # Older automatically generated names embedded the source display name.
+    name = wl.spec.name if not inf_wf_id or inf_wf_name is not None else f"eval-{wl.id}"
     return EvaluationRunRow(
         wl.id,
         wl.org_id,
         wl.project_id,
-        wl.spec.name,
+        name,
         state,
         wl.created_by,
         (launch.fleet if launch else None) or (pool.fleet_name if pool else None),
@@ -1476,6 +1586,9 @@ def build_eval_run_row(
         inf_wf_name,
         wl.spec.metadata.get("eyvan.workflow_id") or None,
         benchmarks,
+        launch.id if launch else None,
+        int(version) if len(version) <= 18 and version.isdecimal() else None,
+        wl.generation,
     )
 
 

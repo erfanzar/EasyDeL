@@ -10,7 +10,13 @@ import { errorMessage } from "../lib/errorDiagnostics";
 import { formatChipHours, formatDateTime, formatDurationSeconds } from "../lib/format";
 import { useVisibilityPolling } from "../lib/usePolledResource";
 import { routeHash } from "../routing";
-import type { ResearchBudget, ResearchPlanState, ResearchPlanSummary } from "../types";
+import type {
+  ResearchBudget,
+  ResearchPlanState,
+  ResearchPlanSummary,
+  ResearchStopReceipt,
+  ResearchStopResult,
+} from "../types";
 import * as U from "./ui";
 
 export const ACTIVE_PLAN_REFRESH_MS = 5_000;
@@ -49,6 +55,18 @@ export const ResearchStateBadge = ({ state }: { state: string }) =>
     testId: "research-state",
   });
 
+export function ResearchStopNotice({ receipt, dock = false }: { receipt: ResearchStopReceipt; dock?: boolean }) {
+  return (
+    <div
+      role="status"
+      className={dock ? "dock-card dock-card-plan" : undefined}
+      data-testid={dock ? "assistant-plan" : undefined}
+    >
+      Stop receipt · <bdi>{receipt.id}</bdi> <ResearchStateBadge state={receipt.state} /> · Plan details unavailable.
+    </div>
+  );
+}
+
 export const budgetSummary = (budget: ResearchBudget): string =>
   [
     U.plural(budget.max_jobs, "job"),
@@ -57,6 +75,7 @@ export const budgetSummary = (budget: ResearchBudget): string =>
     budget.max_rounds == null
       ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
       : U.plural(budget.max_rounds, "round"),
+    ...(budget.max_cost_usd == null ? [] : [`$${budget.max_cost_usd} USD ceiling`]),
   ].join(" · ");
 
 type ActionKind = "approve" | "stop" | "withdraw";
@@ -72,10 +91,10 @@ export interface PlanActionsProps<T extends ResearchPlanSummary> {
   plan: T;
   canApprove: boolean;
   canStop: boolean;
-  approve: (planId: string) => Promise<T>;
-  stop: (planId: string) => Promise<T>;
-  onUpdated: (plan: T) => void;
-  stateKnown?: boolean;
+  approve?: (planId: string) => Promise<T>;
+  stop: (planId: string) => Promise<ResearchStopResult<T>>;
+  onUpdated: (plan: ResearchStopResult<T>) => void;
+  reviewable?: boolean;
   onActionStart?: () => void;
 }
 
@@ -86,13 +105,21 @@ export function PlanActions<T extends ResearchPlanSummary>({
   approve,
   stop,
   onUpdated,
-  stateKnown = true,
+  reviewable = false,
   onActionStart,
 }: PlanActionsProps<T>) {
   const [status, setStatus] = useState<ActionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const proposed = plan.state === "proposed";
+  // An acknowledgement belongs to one detail response, even if a replacement
+  // has the same ID and timestamp. Never reset a pending request on a refresh.
+  const [reviewedPlan, setReviewedPlan] = useState<T | null>(null);
+  const reviewed = reviewable && reviewedPlan === plan;
+  if (reviewedPlan && !reviewed) {
+    setReviewedPlan(null);
+    if (status === "confirm-approve") setStatus("idle");
+  }
 
   useEffect(() => {
     if (status.startsWith("confirm-")) confirmRef.current?.focus();
@@ -103,11 +130,17 @@ export function PlanActions<T extends ResearchPlanSummary>({
     setStatus(`confirm-${kind}`);
   };
   const run = async (kind: ActionKind) => {
+    const action = kind === "approve" ? (proposed && canApprove && reviewed ? approve : undefined) : stop;
+    if (!action) return;
     setStatus(`pending-${kind}`);
     setError(null);
     onActionStart?.();
     try {
-      onUpdated(await (kind === "approve" ? approve(plan.id) : stop(plan.id)));
+      const updated = await action(plan.id);
+      if (updated.id !== plan.id || (kind === "approve" && !("budget" in updated))) {
+        throw new Error("The requested research plan was not returned.");
+      }
+      onUpdated(updated);
       setStatus("idle");
     } catch (failure) {
       setStatus("idle");
@@ -130,7 +163,7 @@ export function PlanActions<T extends ResearchPlanSummary>({
         <p className="research-gate">
           Nothing runs until you approve.
           {!canApprove && " Only the person who proposed this plan can approve it."}
-          {canApprove && !stateKnown && " Approve appears once the plane confirms it is still proposed."}
+          {canApprove && !approve && " Review the full plan in Research before approving."}
         </p>
       )}
       {error && (
@@ -138,10 +171,24 @@ export function PlanActions<T extends ResearchPlanSummary>({
           {error}
         </p>
       )}
+      {canApprove && proposed && approve && reviewable && (
+        <label>
+          <input
+            type="checkbox"
+            checked={reviewed}
+            disabled={Boolean(pendingKind)}
+            onChange={(event) => {
+              setReviewedPlan(event.target.checked ? plan : null);
+              if (confirmKind === "approve") setStatus("idle");
+            }}
+          />{" "}
+          I reviewed these jobs, data access, payers, iteration authority and budget limits.
+        </label>
+      )}
       <div className="dock-card-actions">
         {status === "idle" && (
           <>
-            {canApprove && stateKnown && proposed && U.pb("Approve", () => ask("approve"))}
+            {canApprove && approve && proposed && U.pb("Approve", () => ask("approve"), { dis: !reviewed })}
             {canApprove && proposed && U.btn("Withdraw", () => ask("withdraw"))}
             {canStop && ACTIVE_PLAN_STATES.has(plan.state) && U.btn("Stop", () => ask("stop"))}
           </>
@@ -179,8 +226,8 @@ export interface ResearchPlanCardProps {
   canApprove: boolean;
   canStop: boolean;
   approve: (planId: string) => Promise<ResearchPlanSummary>;
-  stop: (planId: string) => Promise<ResearchPlanSummary>;
-  onUpdated?: (plan: ResearchPlanSummary) => void;
+  stop: (planId: string) => Promise<ResearchStopResult<ResearchPlanSummary>>;
+  onUpdated?: (plan: ResearchStopResult<ResearchPlanSummary>) => void;
   refresh?: (planId: string, signal: AbortSignal) => Promise<ResearchPlanSummary>;
   saved?: boolean;
 }
@@ -189,43 +236,70 @@ export interface ResearchPlanCardProps {
 export function useLivePlan<T extends ResearchPlanSummary>(
   planId: string,
   load: ((id: string, signal: AbortSignal) => Promise<T>) | undefined,
-  opts: { initial: T | null; fallbackErr?: string; revision?: number; onFresh?: (next: T) => void },
+  opts: { initial: T | null; fallbackErr?: string; revision?: number; onFresh?: (next: ResearchStopResult<T>) => void },
 ) {
-  const [plan, setPlan] = useState<T | null>(opts.initial);
+  const [current, setCurrent] = useState<ResearchStopResult<T> | null>(opts.initial);
+  const plan = current && "budget" in current ? current : null;
+  const receipt = current && !("budget" in current) ? current : null;
   const [error, setError] = useState<Error | null>(null);
-  const planRef = useRef<T | null>(opts.initial);
+  const [reading, setReading] = useState(false);
+  const planRef = useRef<ResearchStopResult<T> | null>(opts.initial);
   const gen = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   const onFreshRef = useRef(opts.onFresh);
   onFreshRef.current = opts.onFresh;
   const fallback = opts.fallbackErr ?? "Unable to load the research plan";
 
-  const show = useCallback((next: T, notify = false) => {
-    if (planRef.current && isOlderReading(next, planRef.current)) return;
-    planRef.current = next;
-    setPlan(next);
-    if (notify) onFreshRef.current?.(next);
-  }, []);
   const invalidate = useCallback(() => {
     gen.current += 1;
     inFlight.current?.abort();
     inFlight.current = null;
   }, []);
+  const show = useCallback(
+    (next: ResearchStopResult<T>, notify = false) => {
+      const shown = planRef.current;
+      if (shown?.id === next.id) {
+        // A receipt replaces the document, even for an active "stopping" plan.
+        // Neither a late poll nor a stale parent prop may restore its evidence.
+        if (!("budget" in shown) || ("budget" in next && isOlderReading(next, shown))) return;
+      }
+      if (!("budget" in next)) {
+        invalidate();
+        setReading(false);
+      }
+      planRef.current = next;
+      setCurrent(next);
+      if (notify) onFreshRef.current?.(next);
+    },
+    [invalidate],
+  );
   const reload = useCallback(() => {
-    if (!load) return;
+    if (!load || (planRef.current?.id === planId && !("budget" in planRef.current))) return;
     inFlight.current?.abort();
     const ctrl = new AbortController();
     inFlight.current = ctrl;
+    setReading(true);
     const ticket = ++gen.current;
     const stale = () => ctrl.signal.aborted || ticket !== gen.current;
     load(planId, ctrl.signal).then(
       (val) => {
         if (stale()) return;
+        setReading(false);
+        if (val.id !== planId) {
+          setError(new Error("The returned research plan does not match the requested plan."));
+          return;
+        }
+        if (!val.budget) {
+          setError(new Error("The full research plan is unavailable."));
+          return;
+        }
         show(val, true);
         setError(null);
       },
       (err: unknown) => {
-        if (!stale()) setError(err instanceof Error ? err : new Error(fallback));
+        if (stale()) return;
+        setReading(false);
+        setError(err instanceof Error ? err : new Error(fallback));
       },
     );
   }, [fallback, load, planId, show]);
@@ -236,14 +310,13 @@ export function useLivePlan<T extends ResearchPlanSummary>(
   }, [invalidate, opts.revision, reload]);
   const active = Boolean(load && plan && ACTIVE_PLAN_STATES.has(plan.state));
   useVisibilityPolling(reload, ACTIVE_PLAN_REFRESH_MS, active);
-  return { plan, error, active, show, invalidate, reload, setError };
+  return { plan, receipt, error, active, reading, show, invalidate, reload, setError };
 }
 
 export function ResearchPlanCard({
   plan,
   canApprove,
   canStop,
-  approve,
   stop,
   onUpdated,
   refresh,
@@ -258,6 +331,7 @@ export function ResearchPlanCard({
     },
   });
   useEffect(() => live.show(plan, false), [plan, live.show]);
+  if (live.receipt) return <ResearchStopNotice receipt={live.receipt} dock />;
   const current = live.plan ?? plan;
   const unknown = !known && (live.error !== null || !refresh);
   const readAt = current.updated_at ?? current.created_at;
@@ -304,9 +378,7 @@ export function ResearchPlanCard({
         plan={current}
         canApprove={canApprove}
         canStop={canStop}
-        approve={approve}
         stop={stop}
-        stateKnown={known}
         onActionStart={live.invalidate}
         onUpdated={(updated) => {
           live.show(updated, true);

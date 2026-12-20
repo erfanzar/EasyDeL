@@ -22,7 +22,7 @@ from eyvan.domain import ProvisionOutcome
 from eyvan.records import CellState, utcnow
 from eyvan.server.controller import _support as _sup
 from eyvan.server.persistence.base import RepositorySession
-from eyvan.worker.agent.client import CellAgentStaleMutationError
+from eyvan.worker.agent.client import CellAgentStaleMutationError, CellAgentUnavailableError
 from eyvan.worker.agent.models import CapacityRequest, WorkloadMutationRequest
 
 logger = logging.getLogger(__name__)
@@ -212,8 +212,18 @@ class _ControllerCapacityCommands:
     async def _dispatch_capacity_release(self, cmd: _Cmd) -> None:
         async with self._capacity_operation(await self._load_cell(cmd)):
             cell = await self._load_cell(cmd)
+            if cell.state is not _CS.DELETING:
+                raise _sup.StaleOutboxCommand(f"cell {cell.id!r} is no longer deleting")
             try:
-                await asyncio.to_thread(self._agent_factory(cell).release, cell.id, self._cell_mut_req(cmd, cell))
+                obs = await asyncio.to_thread(self._agent_factory(cell).release, cell.id, self._cell_mut_req(cmd, cell))
+                # ABSENT is a point-in-time lookup, not proof that a late create was fenced.
+                # Leave the release command retryable until its exact mutation is confirmed.
+                if (
+                    obs.cell_id != cell.id
+                    or obs.generation != cmd.generation
+                    or obs.state is not CapacityStatus.RELEASED
+                ):
+                    raise CellAgentUnavailableError("Agent did not confirm release of the requested cell generation")
             except httpx.HTTPStatusError as exc:
                 # Local dev cells: 404 means the ephemeral agent is gone and another process owns the port.
                 if cell.provider != "local" or exc.response.status_code != 404:

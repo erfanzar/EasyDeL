@@ -19,6 +19,8 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import httpx
+import pytest
+from fastapi import FastAPI
 
 from eyvan.identity.assistant_keys import AssistantKeySealer
 from eyvan.records import (
@@ -30,10 +32,11 @@ from eyvan.records import (
     Role,
     RoleGrant,
     RoleGrantRecord,
+    UserRecord,
     WorkloadState,
     utcnow,
 )
-from eyvan.server.api.research_runner import ResearchRunner
+from eyvan.server.api.research_runner import ResearchRunner, _IterationTools
 from eyvan.server.persistence.memory import InMemoryRepository
 from eyvan.server.service._control_plane.research import lease_chip_hours
 from eyvan.server.service.control_plane import ControlPlaneService
@@ -149,7 +152,7 @@ def test_a_crash_between_submitting_and_recording_never_double_submits() -> None
         t0 = utcnow()
         await service.step_research_plans(t0)
         assert len(await _workloads(service)) == 2
-        assert (await _plan(service, plan.id)).submitted == ()
+        assert len((await _plan(service, plan.id)).submitted) == 2
         # A "restarted" plane: a fresh service over the same store steps again.
         restarted = ControlPlaneService(service.repository)
         await restarted.step_research_plans(t0 + timedelta(seconds=15))
@@ -157,7 +160,7 @@ def test_a_crash_between_submitting_and_recording_never_double_submits() -> None
         assert len(workloads) == 2
         current = await _plan(service, plan.id)
         assert sorted(item.workload_id for item in current.submitted) == sorted(item.id for item in workloads)
-        assert sum("(replayed)" in note.text for note in current.notes) == 2
+        assert current.spent.jobs_submitted == 2 and current.started_at == t0
 
     asyncio.run(run())
 
@@ -177,7 +180,8 @@ def test_chip_hours_over_budget_cancels_running_jobs() -> None:
         # 4 chips for 31 minutes: 2.07 >= 2 chip-hours.
         await service.step_research_plans(t0 + timedelta(minutes=31))
         current = await _plan(service, plan.id)
-        assert current.state == "over_budget" and "chip-hour budget" in (current.stop_reason or "")
+        assert current.state == "stopping" and current.stop_target == "over_budget"
+        assert "chip-hour budget" in (current.stop_reason or "")
         assert current.spent.chip_hours >= 2
         assert {item.state for item in await _workloads(service)} == {WorkloadState.CANCELLING}
 
@@ -226,13 +230,17 @@ def test_the_wall_clock_deadline_cancels_and_ends_over_budget() -> None:
         assert (await _plan(service, plan.id)).state == "running"
         await service.step_research_plans(t0 + timedelta(seconds=600))
         current = await _plan(service, plan.id)
-        assert current.state == "over_budget" and "wall-clock" in (current.stop_reason or "")
+        assert current.state == "stopping" and current.stop_target == "over_budget"
+        assert "wall-clock" in (current.stop_reason or "")
         assert {item.state for item in await _workloads(service)} == {WorkloadState.CANCELLING}
+        await _set_state(service, WorkloadState.CANCELLED)
+        await service.step_research_plans(t0 + timedelta(seconds=615))
+        assert (await _plan(service, plan.id)).state == "over_budget"
 
     asyncio.run(run())
 
 
-def test_stop_cancels_running_jobs_at_once_and_a_stopping_plan_settles_in_one_tick() -> None:
+def test_stop_requests_cancellation_at_once_but_waits_for_completion() -> None:
     async def run() -> None:
         service = _service()
         plan = await _approved(service)
@@ -240,14 +248,14 @@ def test_stop_cancels_running_jobs_at_once_and_a_stopping_plan_settles_in_one_ti
         await service.step_research_plans(t0)
         await _set_state(service, WorkloadState.RUNNING)
         stopped = await service.stop_research_plan(ALICE, plan.id, reason="enough")
-        assert stopped.state == "stopped" and stopped.stop_reason == "enough"
+        assert stopped.state == "stopping" and stopped.stop_reason == "enough"
         assert {item.state for item in await _workloads(service)} == {WorkloadState.CANCELLING}
         async with service.repository.transaction() as tx:
             outbox = [item for item in tx._state.outbox.values() if item.topic == "workload.cancel"]  # type: ignore[attr-defined]
         assert len(outbox) == 2
 
         # A plan left in ``stopping`` (e.g. the stop request's own cancel was
-        # interrupted) is finished by the next tick, as its owner.
+        # interrupted) is driven by the next tick, as its owner.
         other = await _approved(service, jobs=_jobs("c"))
         await service.step_research_plans(t0 + timedelta(seconds=15))
         [running] = [item for item in await _workloads(service) if item.spec.name == "c"]
@@ -258,9 +266,13 @@ def test_stop_cancels_running_jobs_at_once_and_a_stopping_plan_settles_in_one_ti
                 current.model_copy(update={"state": "stopping", "stop_target": "stopped", "stop_reason": "x"})
             )
         await service.step_research_plans(t0 + timedelta(seconds=30))
-        assert (await _plan(service, other.id)).state == "stopped"
+        assert (await _plan(service, other.id)).state == "stopping"
         [cancelled] = [item for item in await _workloads(service) if item.id == running.id]
         assert cancelled.state is WorkloadState.CANCELLING
+        await _set_state(service, WorkloadState.CANCELLED)
+        await service.step_research_plans(t0 + timedelta(seconds=45))
+        assert (await _plan(service, other.id)).state == "stopped"
+        assert (await _plan(service, plan.id)).state == "stopped"
 
     asyncio.run(run())
 
@@ -321,21 +333,36 @@ def test_iteration_proposes_a_second_round_capped_by_the_budget() -> None:
         )
         fake = _Provider(
             [
-                _tool("propose_jobs", {"jobs": _jobs("c", "d", "e"), "rationale": "try lower lr"}),
+                _tool(
+                    "propose_jobs",
+                    {
+                        "jobs": [
+                            {"name": name, "base_index": 0, "hyperparameters": {"learning_rate": lr}}
+                            for name, lr in zip("cde", (0.003, 0.002, 0.001), strict=True)
+                        ],
+                        "rationale": "try lower lr",
+                    },
+                ),
                 {"role": "assistant", "content": "planned"},
             ]
         )
         app = SimpleNamespace(state=SimpleNamespace(assistant_transport=httpx.MockTransport(fake)))
         runner = ResearchRunner(service, app=tp.cast(tp.Any, app), interval_s=0.01)
-        plan = await _approved(
-            service, jobs=_jobs("a"), budget=_budget(max_jobs=3), iterate=True, provider_id=provider.id
-        )
+        jobs = _jobs("a")
+        jobs[0]["spec"]["backend_options"] = {"hyperparameters": {"learning_rate": 0.004}}
+        plan = await _approved(service, jobs=jobs, budget=_budget(max_jobs=3), iterate=True, provider_id=provider.id)
         t0 = utcnow()
         await runner.tick(t0)
         await _set_state(service, WorkloadState.FAILED)
         await runner.tick(t0 + timedelta(seconds=15))
         current = await _plan(service, plan.id)
         assert current.current_round == 1 and [job.name for job in current.jobs] == ["a", "c", "d"]
+        assert [job.spec["backend_options"]["hyperparameters"]["learning_rate"] for job in current.jobs] == [
+            0.004,
+            0.003,
+            0.002,
+        ]
+        assert all(job.spec["execution"] == jobs[0]["spec"]["execution"] for job in current.jobs)
         assert any("dropped 1 proposed job" in note.text for note in current.notes)
         sent = fake.requests[0]
         assert [tool["function"]["name"] for tool in sent["tools"]] == ["propose_jobs", "finish"]
@@ -355,18 +382,128 @@ def test_iteration_proposes_a_second_round_capped_by_the_budget() -> None:
     asyncio.run(run())
 
 
-def test_iterate_without_a_provider_finishes_after_the_initial_jobs() -> None:
+def test_iteration_reauthorizes_before_the_first_request(monkeypatch) -> None:
+    async def run() -> None:
+        service = _service()
+        provider = await service.create_assistant_provider(
+            ADMIN, name="fake", base_url="http://provider.test/v1", models=["m1"]
+        )
+        plan = await _approved(service, jobs=_jobs("a"), iterate=True, provider_id=provider.id)
+        fake = _Provider([])
+        app = FastAPI()
+        app.state.assistant_transport = httpx.MockTransport(fake)
+        runner = ResearchRunner(service, app=app)
+        await runner.tick()
+        await _set_state(service, WorkloadState.SUCCEEDED)
+        resolve = service.resolve_assistant_provider
+
+        async def stop_during_resolution(*args, **kwargs):
+            selection = await resolve(*args, **kwargs)
+            await service.stop_research_plan(ALICE, plan.id)
+            return selection
+
+        monkeypatch.setattr(service, "resolve_assistant_provider", stop_during_resolution)
+        await runner.tick()
+        assert (await _plan(service, plan.id)).state == "stopped"
+        assert not fake.requests
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change", ["stop", "disable", "revoke", "downgrade", "expire", "deadline", "budget", "spend", "plan", "provider"]
+)
+def test_iteration_reauthorizes_after_the_first_response(monkeypatch, change: str) -> None:
+    async def run() -> None:
+        service = _service()
+        now = utcnow()
+        expires = now + timedelta(minutes=5)
+        grant = RoleGrantRecord(
+            subject="alice", grant=OPERATOR, granted_by="root", expires_at=expires if change == "expire" else None
+        )
+        await service.issue_role_grant(ADMIN, grant, idempotency_key="grant-alice")
+        provider = await service.create_assistant_provider(
+            ADMIN, name="fake", base_url="http://provider.test/v1", models=["m1"]
+        )
+        plan = await _approved(service, jobs=_jobs("a"), iterate=True, provider_id=provider.id)
+        assert not plan.approval_grants
+        fake = _Provider([_tool("propose_jobs", {"jobs": [{"name": "next", "base_index": 0}]})])
+        app = FastAPI()
+        app.state.assistant_transport = httpx.MockTransport(fake)
+        runner = ResearchRunner(service, app=app, clock=lambda: now)
+        await runner.tick()
+        await _set_state(service, WorkloadState.SUCCEEDED)
+        original = _IterationTools.call
+        changed = False
+
+        async def after_response(tools, name, arguments):
+            nonlocal now, changed
+            result = await original(tools, name, arguments)
+            assert result[1] and len(fake.requests) == 1
+            if change == "stop":
+                await service.stop_research_plan(ALICE, plan.id)
+            elif change == "disable":
+                async with service.repository.transaction() as tx:
+                    await tx.put_user(
+                        UserRecord(subject="alice", email="alice@example.com", created_by="root", disabled=True)
+                    )
+            elif change in {"revoke", "downgrade"}:
+                assert await service.revoke_role_grant(ADMIN, grant.key)
+                if change == "downgrade":
+                    submitter = OPERATOR.model_copy(update={"role": Role.PROJECT_SUBMITTER})
+                    await service.issue_role_grant(
+                        ADMIN, grant.model_copy(update={"grant": submitter}), idempotency_key="downgrade"
+                    )
+            elif change == "expire":
+                now = expires
+            elif change == "deadline":
+                now += timedelta(seconds=plan.budget.max_wall_seconds)
+            elif change == "provider":
+                await service.update_assistant_provider(ADMIN, provider.id, name="changed")
+            else:
+                async with service.repository.transaction() as tx:
+                    current = await tx.get_research_plan(plan.id)
+                    assert current is not None
+                    if change == "budget":
+                        budget = current.budget.model_copy(update={"max_jobs": 1})
+                        current = current.model_copy(update={"budget": budget})
+                    elif change == "spend":
+                        spend = current.spent.model_copy(update={"chip_hours": 1.0})
+                        current = current.model_copy(update={"spent": spend})
+                    else:
+                        current = current.model_copy(update={"updated_at": now + timedelta(seconds=1)})
+                    await tx.put_research_plan(current)
+            changed = True
+            return result
+
+        monkeypatch.setattr(_IterationTools, "call", after_response)
+        await asyncio.wait_for(runner.tick(), timeout=2)
+        assert changed
+        assert len(fake.requests) == 1
+        current = await _plan(service, plan.id)
+        assert [job.name for job in current.jobs] == ["a"]
+        if change == "stop":
+            assert current.state == "stopped"
+        if change in {"disable", "revoke", "downgrade", "expire"}:
+            assert current.state == "failed" and "submit and operate" in current.stop_reason
+            assert current.iteration_errors == 0
+
+    asyncio.run(run())
+
+
+def test_iterating_plan_stops_before_admission_if_its_provider_is_disabled() -> None:
     async def run() -> None:
         service = _service()
         runner = ResearchRunner(service, interval_s=0.01)
+        provider = await service.create_assistant_provider(
+            ADMIN, name="fake", base_url="http://provider.test/v1", models=["m1"]
+        )
         plan = await _approved(service, iterate=True)
-        t0 = utcnow()
-        await runner.tick(t0)
-        await _set_state(service, WorkloadState.SUCCEEDED)
-        await runner.tick(t0 + timedelta(seconds=15))
+        await service.update_assistant_provider(ADMIN, provider.id, enabled=False)
+        await runner.tick(utcnow())
         current = await _plan(service, plan.id)
-        assert current.state == "finished" and "cannot iterate" in current.notes[-1].text
-        assert len(await _workloads(service)) == 2
+        assert current.state == "failed" and "provider" in current.stop_reason
+        assert await _workloads(service) == []
 
     asyncio.run(run())
 

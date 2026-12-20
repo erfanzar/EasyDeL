@@ -32,13 +32,13 @@ from eyvan.domain.inference_router import (
     extract_canonical_prefix,
     rank_replicas,
 )
+from eyvan.identity.inference_keys import verify_inference_api_key_digest
 from eyvan.records import (
     InferenceDeploymentRecord,
-    InferenceDeploymentState,
-    InferenceReplicaRecord,
     InferenceReplicaState,
     utcnow,
 )
+from eyvan.server.service.errors import NotFoundError
 
 if tp.TYPE_CHECKING:
     import httpx
@@ -49,7 +49,6 @@ if tp.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
-_ROUTABLE_STATES = frozenset({InferenceReplicaState.READY, InferenceReplicaState.PREEMPTION_WARN})
 _HOP_BY_HOP = frozenset(
     "connection keep-alive proxy-authenticate proxy-authorization te trailers transfer-encoding upgrade "
     "content-length content-encoding content-type".split()
@@ -287,10 +286,6 @@ class InferenceRouterRuntime:
         if chunk_hashes:
             self._index_for(dep).record_route(chunk_hashes, replica_id, now=self._clock())
 
-    @staticmethod
-    def _has_routable_replica(replicas: tp.Sequence[InferenceReplicaRecord]) -> bool:
-        return any(r.state in _ROUTABLE_STATES and r.endpoint_url for r in replicas)
-
     def _release_inflight(self, replica_id: str) -> None:
         cur = self._router_inflight.get(replica_id, 0)
         if cur <= 1:
@@ -315,15 +310,20 @@ class InferenceRouterRuntime:
         if not bypass_cache and self._snap_ttl > 0:
             fp = _dep_fingerprint(dep)
             if (cached := self._ttl_get(self._snapshot_cache, dep.id, now, lambda c: c.fingerprint == fp)) is not None:
+                if not cached.snapshot.routable_for(dep):
+                    return None
                 return cached.snapshot
 
         epoch = self._invalidation_epoch
         snap = await self._service.get_inference_routing_snapshot(dep.id)
-        if snap is None:
+        if snap is None or not snap.routable_for(dep):
             self.invalidate_deployment(dep.id)
             return None
         if self._invalidation_epoch != epoch:
-            return snap
+            # A different deployment may have drained. Read once more, but never
+            # repopulate caches from a fetch that raced invalidation.
+            fresh = await self._service.get_inference_routing_snapshot(dep.id)
+            return fresh if fresh is not None and fresh.routable_for(dep) else None
 
         rids = {r.replica_id for r in snap.replicas}
         for stale in (self._deployment_replicas.get(dep.id) or set()) - rids:
@@ -335,7 +335,7 @@ class InferenceRouterRuntime:
             for rid in evicted:
                 self._router_ttft_ms.pop(rid, None)
 
-        if self._snap_ttl > 0 and self._has_routable_replica(snap.replicas):
+        if self._snap_ttl > 0 and snap.awake and any(map(snap.allows_replica, snap.replicas)):
             _lru_put(
                 self._snapshot_cache,
                 dep.id,
@@ -354,6 +354,8 @@ class InferenceRouterRuntime:
             return cached.api_key
         epoch = self._invalidation_epoch
         api_key = await self._service.open_inference_deployment_key_internal(dep.id)
+        if not verify_inference_api_key_digest(api_key, dep.api_key_sha256):
+            raise NotFoundError("inference deployment key changed during routing")
         if self._key_ttl > 0 and self._invalidation_epoch == epoch:
             _lru_put(
                 self._opened_key_cache,
@@ -389,19 +391,21 @@ class InferenceRouterRuntime:
 
     def _rank_candidates(
         self,
-        *,
-        deployment: InferenceDeploymentRecord,
-        replicas: tp.Sequence[InferenceReplicaRecord],
-        cell_head_ips: dict[str, str],
+        snap: InferenceRoutingSnapshot,
         chunk_hashes: tuple[bytes, ...],
-        now_monotonic: float,
+        *,
+        tried: set[str],
+        generations: dict[str, int],
     ) -> list[RankedReplica]:
         candidates: list[ReplicaRoutingCandidate] = []
+        deployment = snap.deployment
         default_cap = deployment.engine_spec.max_num_seqs or 32
-        for r in replicas:
-            if r.state not in _ROUTABLE_STATES or not r.endpoint_url:
+        for r in snap.replicas:
+            if r.replica_id in tried or not r.endpoint_url or not snap.allows_replica(r):
                 continue
-            cell_ip = cell_head_ips.get(r.cell_id) if r.cell_id else None
+            if generations.get(r.replica_id, r.workload_generation) != r.workload_generation:
+                continue
+            cell_ip = snap.cell_head_ips.get(r.cell_id) if r.cell_id else None
             if not _endpoint_matches_pinned_cell(
                 r.endpoint_url, cell_head_ip=cell_ip, allow_loopback=self._allow_loopback
             ):
@@ -429,7 +433,7 @@ class InferenceRouterRuntime:
         if not candidates:
             return []
         hits = self._index_for(deployment).match_fractions(
-            chunk_hashes, [c.replica_id for c in candidates], now=now_monotonic
+            chunk_hashes, [c.replica_id for c in candidates], now=self._clock()
         )
         rp = deployment.router_policy
         _W_FIELDS = (
@@ -447,25 +451,23 @@ class InferenceRouterRuntime:
             tie_break_seed=next(self._request_seq),
         )
 
-    async def _ensure_awake_snapshot(
-        self, deployment: InferenceDeploymentRecord
-    ) -> tuple[InferenceDeploymentRecord, tuple[InferenceReplicaRecord, ...], dict[str, str]] | None:
+    async def _ensure_awake_snapshot(self, deployment: InferenceDeploymentRecord) -> InferenceRoutingSnapshot | None:
         if (snap := await self._get_routing_snapshot(deployment)) is None:
             return None
-        dep = snap.deployment
-        if self._has_routable_replica(snap.replicas):
-            return dep, snap.replicas, snap.cell_head_ips
-        if dep.state is InferenceDeploymentState.SCALED_TO_ZERO or dep.desired_replicas == 0:
-            self._snapshot_cache.pop(dep.id, None)
-            dep = await self._service.wake_inference_deployment_from_zero(dep.id)
-            deadline = self._clock() + float(dep.autoscale_policy.cold_start_hold_timeout_s)
-            while self._clock() < deadline:
-                await asyncio.sleep(self._wake_poll_s)
-                if (snap2 := await self._get_routing_snapshot(dep, bypass_cache=True)) is None:
-                    return None
-                if self._has_routable_replica(snap2.replicas):
-                    return snap2.deployment, snap2.replicas, snap2.cell_head_ips
-        return dep, snap.replicas, snap.cell_head_ips
+        if snap.awake:
+            return snap
+
+        # A READY worker may outlive scale-down. Commit the wake before using even that worker.
+        self._snapshot_cache.pop(deployment.id, None)
+        dep = await self._service.wake_inference_deployment_from_zero(deployment.id, expected_deployment=deployment)
+        deadline = self._clock() + float(dep.autoscale_policy.cold_start_hold_timeout_s)
+        while True:
+            snap = await self._get_routing_snapshot(dep, bypass_cache=True)
+            if snap is None or not snap.awake:
+                return None
+            if any(map(snap.allows_replica, snap.replicas)) or self._clock() >= deadline:
+                return snap
+            await asyncio.sleep(self._wake_poll_s)
 
     async def route_and_proxy(
         self,
@@ -485,20 +487,23 @@ class InferenceRouterRuntime:
                 status_code=sc, message=msg, api_format=api_format, error_type=et, headers=hdrs
             )
 
-        if (awake := await self._ensure_awake_snapshot(deployment)) is None:
+        def _unavailable() -> JSONResponse:
             return _err(404, f"inference deployment {deployment.slug!r} is no longer available", "not_found_error")
-        dep, replicas, cell_head_ips = awake
+
+        try:
+            awake = await self._ensure_awake_snapshot(deployment)
+        except NotFoundError:
+            return _unavailable()
+        if awake is None:
+            return _unavailable()
+        dep = awake.deployment
         await self._maybe_touch_deployment(dep)
         chunks = compute_prefix_chunk_hashes(
             extract_canonical_prefix(body_json) if body_json else "", chunk_chars=dep.router_policy.prefix_chunk_chars
         )
-        ranked = self._rank_candidates(
-            deployment=dep,
-            replicas=replicas,
-            cell_head_ips=cell_head_ips,
-            chunk_hashes=chunks,
-            now_monotonic=self._clock(),
-        )
+        tried: set[str] = set()
+        generations = {r.replica_id: r.workload_generation for r in awake.replicas}
+        ranked = self._rank_candidates(awake, chunks, tried=tried, generations=generations)
         if not ranked:
             return _err(
                 503,
@@ -506,7 +511,11 @@ class InferenceRouterRuntime:
                 hdrs={"Retry-After": "5"},
             )
 
-        up_key = await self._get_upstream_api_key(dep)
+        try:
+            up_key = await self._get_upstream_api_key(dep)
+        except NotFoundError:
+            self.invalidate_deployment(dep.id)
+            return _unavailable()
         fwd_hdrs = self._build_upstream_headers(request=request, upstream_api_key=up_key, api_format=api_format)
         wants_stream = bool(body_json and body_json.get("stream") is True)
         max_attempts = min(len(ranked), 1 + dep.router_policy.max_connect_retries)
@@ -521,8 +530,30 @@ class InferenceRouterRuntime:
         )
         last_err = "upstream replica unavailable"
 
+        snapshot = awake
         for idx in range(max_attempts):
-            chosen = ranked[idx]
+            if idx:
+                fresh = await self._get_routing_snapshot(dep, bypass_cache=True)
+                if fresh is None or not fresh.awake:
+                    break
+                snapshot = fresh
+                ranked = self._rank_candidates(fresh, chunks, tried=tried, generations=generations)
+            # Touch/key fetch and the previous attempt may all yield to a drain or requeue.
+            # Skipping stale candidates does not consume an upstream attempt.
+            candidates = {r.replica_id: r for r in snapshot.replicas}
+            try:
+                for chosen in ranked:
+                    tried.add(chosen.replica_id)
+                    if await self._service.validate_inference_route(snapshot, candidates[chosen.replica_id]):
+                        break
+                    self.invalidate_replica(dep.id, chosen.replica_id)
+                else:
+                    break
+            except NotFoundError:
+                self.invalidate_deployment(dep.id)
+                if not idx:
+                    return _unavailable()
+                break
             target = f"{chosen.endpoint_url.rstrip('/')}/{upstream_path.lstrip('/')}"
             self._router_inflight[chosen.replica_id] = self._router_inflight.get(chosen.replica_id, 0) + 1
             started, stream_ctx, released = time.monotonic(), None, False

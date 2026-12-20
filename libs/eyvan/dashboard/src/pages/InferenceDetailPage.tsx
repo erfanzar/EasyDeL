@@ -4,11 +4,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { serializeYaml } from "../components/easydel/yamlSync";
 import { InferenceDeploymentDrawer } from "../components/InferenceDeploymentDrawer";
+import { InferenceLifecycleApproval, type LifecycleAccess } from "../components/InferenceLifecycleApproval";
 import { InferencePlaygroundDrawer } from "../components/InferencePlaygroundDrawer";
 import * as S from "../components/ui";
 import { formatDateTime } from "../lib/format";
@@ -18,6 +19,7 @@ import { DEPLOY_TONE, fmtCtx, unwrapElarge } from "./InferencePage";
 
 export interface InferenceDetailPageProps {
   deploymentId: string;
+  approvalAccess?: LifecycleAccess;
   loadDetail: (deploymentId: string, signal?: AbortSignal) => Promise<T.InferenceDeploymentDetailResponse>;
   loadShapes: () => Promise<T.AvailableShape[]>;
   onUpdate: (deploymentId: string, patch: T.InferenceDeploymentUpdateRequest) => Promise<T.InferenceDeploymentRecord>;
@@ -189,6 +191,53 @@ function TelemetrySparkCard({ spec, points }: { spec: SparkSpec; points: T.Infer
 }
 
 export function InferenceDetailPage(p: InferenceDetailPageProps) {
+  const {
+    data: detail,
+    loading,
+    errorMessage,
+    reload,
+  } = S.useQuery((sig) => p.loadDetail(p.deploymentId, sig), [p.deploymentId, p.loadDetail], {
+    pollMs: 5000,
+  });
+  if (loading && !detail) return <S.LoadingState label="Loading inference deployment" />;
+  if (!detail || detail.deployment.id !== p.deploymentId) {
+    return (
+      <div className="page-stack">
+        {S.uiBtn(Ic.ArrowLeft, "Back to Inference", p.onBack, "sm")}
+        {S.errCard(errorMessage ?? "Deployment not found", "Inference deployment unavailable")}
+      </div>
+    );
+  }
+  // Keep the poll alive, but discard keys, dialogs and playground state on a
+  // management transition, even if access is restored before a reply arrives.
+  const { org_id, project_id, id } = detail.deployment;
+  const a = p.approvalAccess;
+  return (
+    <DeploymentView
+      key={JSON.stringify([org_id, project_id, id, detail.can_manage, a?.subject, a?.orgId, a?.projectId])}
+      {...p}
+      detail={detail}
+      loadError={errorMessage}
+      reload={reload}
+    />
+  );
+}
+
+function DeploymentView(
+  p: InferenceDetailPageProps & {
+    detail: T.InferenceDeploymentDetailResponse;
+    loadError: string | null;
+    reload: () => void;
+  },
+) {
+  const { detail } = p;
+  const active = useRef(true);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
   const [st, patchSt, setSt] = S.useForm({
     tab: "replicas" as "replicas" | "decisions" | "config",
     showTerminated: false,
@@ -201,30 +250,15 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
   const [copiedId, copy] = S.useCopied(p.onNotify);
   const pageAct = useAsyncAction();
   const confirmAct = useAsyncAction();
-  const detailRes = S.useQuery((sig) => p.loadDetail(p.deploymentId, sig), [p.deploymentId, p.loadDetail], {
-    pollMs: 5000,
-  });
-  const detail = detailRes.data ?? null;
-  const error = detailRes.errorMessage ?? pageAct.error;
+  const error = p.loadError ?? pageAct.error;
   const { visibleReplicas, terminatedCount } = useMemo(() => {
-    const sorted = detail
-      ? [...detail.replicas].sort((a, b) => REPLICA_META[a.state][1] - REPLICA_META[b.state][1])
-      : [];
+    const sorted = [...detail.replicas].sort((a, b) => REPLICA_META[a.state][1] - REPLICA_META[b.state][1]);
     const active = sorted.filter((r) => r.state !== "terminated");
     return { visibleReplicas: st.showTerminated ? sorted : active, terminatedCount: sorted.length - active.length };
   }, [detail, st.showTerminated]);
 
-  if (detailRes.loading && !detail) return <S.LoadingState label="Loading inference deployment" />;
-  if (!detail) {
-    return (
-      <div className="page-stack">
-        {S.uiBtn(Ic.ArrowLeft, "Back to Inference", p.onBack, "sm")}
-        {S.errCard(error ?? "Deployment not found", "Inference deployment unavailable")}
-      </div>
-    );
-  }
-
   const { deployment: dep, summary: sm, replicas, decisions, can_manage: canManage } = detail;
+  const direct = canManage && dep.reviewed_hourly_limit == null;
   const { engine_spec: ep, capacity_policy: cp, autoscale_policy: ap, drain_policy: dp, router_policy: rp } = dep;
   const telemetry = detail.telemetry_history ?? [];
   const innerE = unwrapElarge(ep.elarge_config);
@@ -237,15 +271,16 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
   const scopedUrl = `${origin}${detail.deployment_endpoint_path}`;
   const envEntries = Object.entries(ep.environment);
   const booting = sm.warming_replicas + sm.provisioning_replicas;
-  const scaleForm = st.modal && typeof st.modal === "object" ? st.modal : null;
+  const scaleForm = direct && st.modal && typeof st.modal === "object" ? st.modal : null;
   const isDelete = st.modal === "delete";
   const exec = (key: string, fn: () => Promise<unknown>, ok: string, err: string, reload = true, act = pageAct) => {
     patchSt({ busyKey: key });
     void act
       .run(async () => {
         await fn();
+        if (!active.current) return;
         p.onNotify?.(ok);
-        if (reload) detailRes.reload();
+        if (reload) p.reload();
       }, err)
       .finally(() => patchSt({ busyKey: null }));
   };
@@ -288,7 +323,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           "rotate",
           async () => {
             const { api_key } = await p.onRotateKey(dep.id);
-            patchSt({ revealed: api_key, rotated: api_key, modal: null });
+            if (active.current) patchSt({ revealed: api_key, rotated: api_key, modal: null });
           },
           "Rotated shared deployment API key",
           "Key rotation failed",
@@ -450,7 +485,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         );
       },
     ],
-    canManage && [
+    direct && [
       "action",
       "Action",
       (rep) =>
@@ -509,7 +544,10 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
           </div>
           <div className="inf-topbar-actions">
             {S.uiBtn(Ic.Terminal, "Playground", () => patchSt({ modal: "playground" }), "primary")}
-            {canManage && (
+            {canManage && dep.reviewed_hourly_limit != null && dep.id === p.deploymentId && p.approvalAccess && (
+              <InferenceLifecycleApproval access={p.approvalAccess} detail={detail} />
+            )}
+            {direct && (
               <>
                 {S.uiBtn(Ic.SlidersHorizontal, "Scale", () =>
                   patchSt({
@@ -581,7 +619,10 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
                   () =>
                     exec(
                       "reveal",
-                      async () => patchSt({ revealed: (await p.onRevealKey(dep.id)).api_key }),
+                      async () => {
+                        const { api_key } = await p.onRevealKey(dep.id);
+                        if (active.current) patchSt({ revealed: api_key });
+                      },
                       "API key revealed (logged in audit trail)",
                       "Unable to reveal deployment API key",
                       false,
@@ -725,7 +766,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         )}
       </S.ModalShell>
       <InferenceDeploymentDrawer
-        open={st.modal === "edit"}
+        open={direct && st.modal === "edit"}
         editing={dep}
         shapes={st.shapes}
         onClose={() => patchSt({ modal: null })}
@@ -733,7 +774,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         onUpdate={async (id, patch) => {
           await p.onUpdate(id, patch);
           p.onNotify?.(`Updated ${dep.slug}`);
-          detailRes.reload();
+          p.reload();
         }}
       />
       <InferencePlaygroundDrawer
@@ -743,7 +784,7 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
         onClose={() => patchSt({ modal: null })}
       />
       <ConfirmDialog
-        open={st.modal === "rotate" || st.modal === "delete"}
+        open={(canManage && st.modal === "rotate") || (direct && isDelete)}
         title={isDelete ? `Delete ${dep.slug}` : `Rotate API key for ${dep.slug}`}
         consequence={
           isDelete

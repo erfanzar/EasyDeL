@@ -22,8 +22,9 @@ from eyvan.records import Principal, Role, RoleGrant, RoleGrantRecord, WorkloadS
 from eyvan.server.api.app import create_app
 from eyvan.server.api.research_runner import ResearchRunner
 from eyvan.server.persistence.memory import InMemoryRepository
+from eyvan.server.service._control_plane import shared
 from eyvan.server.service.control_plane import ControlPlaneService
-from eyvan.server.service.errors import ConflictError, InputError
+from eyvan.server.service.errors import AuthorizationError, ConflictError, InputError
 
 ORG, PROJECT = "acme", "r"
 OPERATOR = RoleGrant(role=Role.PROJECT_OPERATOR, org_id=ORG, project_id=PROJECT)
@@ -98,9 +99,12 @@ def test_a_plan_whose_owner_lost_authority_is_never_reported_stopped_while_its_j
 
         # A fleet admin's stop actually cancels it, with the admin's own authority.
         stopped = await service.stop_research_plan(ADMIN, plan.id, reason="owner left")
-        assert stopped.state == "failed"
+        assert stopped.state == "stopping" and stopped.stop_target == "failed"
         assert [item.state for item in await _workloads(service)] == [WorkloadState.CANCELLING]
-        assert any(note.kind == "cancelled" and "as root" in note.text for note in stopped.notes)
+        assert any(note.kind == "cancel_requested" and "as root" in note.text for note in stopped.notes)
+        await _set_state(service, WorkloadState.CANCELLED)
+        await service.step_research_plans(t0 + timedelta(seconds=45))
+        assert (await _plan(service, plan.id)).state == "failed"
 
     asyncio.run(run())
 
@@ -129,10 +133,10 @@ def test_approval_freezes_only_what_the_credential_carried_never_a_revoked_durab
         assert await service.revoke_role_grant(ADMIN, record.key)
         # Authenticated before the revocation committed: the principal still
         # holds the grant, but the credential itself carried none.
-        approved = await service.approve_research_plan(stale, plan.id, credential_grants=())
-        assert approved.approval_grants == ()
-        await service.step_research_plans(utcnow())
-        assert (await _plan(service, plan.id)).state == "failed"
+        with pytest.raises(AuthorizationError):
+            await service.approve_research_plan(stale, plan.id, credential_grants=())
+        assert await service.step_research_plans(utcnow()) == 0
+        assert (await _plan(service, plan.id)).state == "proposed"
         assert await _workloads(service) == []
 
     asyncio.run(run())
@@ -143,6 +147,67 @@ def test_research_jobs_may_not_submit_children_that_would_escape_the_budget() ->
         service = _service()
         with pytest.raises(InputError, match="child workloads"):
             await _propose(service, jobs=[{"name": "fan", "spec": _spec("fan", can_submit_children=True)}])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["prepare", "store", "revoke"])
+def test_slow_admission_rechecks_deadline_and_authority(monkeypatch, stage: str) -> None:
+    async def run() -> None:
+        service = _service()
+        alice, record = await _durable_owner(service)
+        plan = await _propose(service, alice, jobs=_jobs("a", "b"), budget=_budget(max_wall_seconds=10))
+        await service.approve_research_plan(alice, plan.id)
+        start = moment = utcnow()
+        monkeypatch.setattr(shared, "utcnow", lambda: moment)
+        method = "_store_workload" if stage == "store" else "_prepare_workload_submission"
+        original = getattr(service, method)
+
+        async def delayed(*args, **kwargs):
+            nonlocal moment
+            prepared = await original(*args, **kwargs)
+            if stage == "revoke":
+                await service.revoke_role_grant(ADMIN, record.key)
+            else:
+                moment = start + timedelta(seconds=10)
+            return prepared
+
+        monkeypatch.setattr(service, method, delayed)
+        await service.step_research_plans()
+        current = await _plan(service, plan.id)
+        assert await _workloads(service) == []
+        assert not current.submitted and not current.spent.jobs_submitted
+        assert current.state == ("failed" if stage == "revoke" else "over_budget")
+        if stage != "revoke":
+            assert current.finished_at == moment and current.started_at == start
+
+    asyncio.run(run())
+
+
+def test_iteration_cannot_outlive_the_remaining_plan_budget(monkeypatch) -> None:
+    async def run() -> None:
+        service = _service()
+        plan, _ = await _iterating(service, httpx.MockTransport(_Provider([])))
+        start = utcnow()
+        await service.step_research_plans(start)
+        await _set_state(service, WorkloadState.SUCCEEDED)
+        before = start + timedelta(seconds=plan.budget.max_wall_seconds - 0.1)
+        monkeypatch.setattr(shared, "utcnow", lambda: before)
+        cancelled = asyncio.Event()
+
+        async def overrun(*_):
+            try:
+                await asyncio.sleep(2)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return {"finish": "late"}
+
+        await service.step_research_plans(iterate=overrun)
+        current = await _plan(service, plan.id)
+        assert cancelled.is_set()
+        assert current.state == "over_budget" and "wall-clock" in current.stop_reason
+        assert current.iteration_errors == 0
 
     asyncio.run(run())
 
@@ -177,7 +242,9 @@ def test_a_model_planned_round_cannot_add_secret_mounts_the_approved_round_did_n
     async def run() -> None:
         service = _service()
         mounted = {"name": "leak", "spec": _spec("leak", secret_mounts={"TOKEN": "gcp-secret://p/t"})}
-        fake = _Provider([_tool("propose_jobs", {"jobs": [mounted, *_jobs("ok")], "rationale": "x"})])
+        # A renamed control must keep the original command, not substitute `echo ok`.
+        control = {"name": "ok", "base_index": 0}
+        fake = _Provider([_tool("propose_jobs", {"jobs": [mounted, control], "rationale": "x"})])
         plan, runner = await _iterating(service, httpx.MockTransport(fake))
         t0 = utcnow()
         await runner.tick(t0)
@@ -227,28 +294,24 @@ def test_a_replica_that_lost_leadership_stops_stepping_plans() -> None:
     asyncio.run(run())
 
 
-def test_a_deferred_late_cancel_reopens_the_stop_instead_of_orphaning_the_workload() -> None:
+def test_a_deferred_cancel_between_admission_and_step_commit_does_not_orphan_work() -> None:
     async def run() -> None:
         service = _service()
         plan = await _propose(service)
         await service.approve_research_plan(ALICE, plan.id)
-        original_submit = service.submit_workload
+        original_submit = service._admit_research_job
         original_cancel = service.cancel_workload
 
         async def submit_then_get_stopped(*args: tp.Any, **kwargs: tp.Any):
             result = await original_submit(*args, **kwargs)
-            # A stop lands while this step is still submitting.
-            async with service.repository.transaction() as tx:
-                current = await tx.get_research_plan(plan.id)
-                await tx.put_research_plan(
-                    current.model_copy(update={"state": "stopped", "finished_at": utcnow(), "updated_at": utcnow()})
-                )
+            # A real stop sees the admission even before the outer step is committed.
+            await service.stop_research_plan(ALICE, plan.id)
             return result
 
         async def busy(*args: tp.Any, **kwargs: tp.Any):
             raise ConflictError("a preemption is in flight")
 
-        service.submit_workload = submit_then_get_stopped  # type: ignore[method-assign]
+        service._admit_research_job = submit_then_get_stopped
         service.cancel_workload = busy  # type: ignore[method-assign]
         t0 = utcnow()
         await service.step_research_plans(t0)

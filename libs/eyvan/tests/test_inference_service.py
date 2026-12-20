@@ -41,6 +41,7 @@ from eyvan.server.persistence.memory import InMemoryRepository
 from eyvan.server.service._control_plane.shared import (
     AuthorizationError,
     ConflictError,
+    NotFoundError,
     service_policy,
 )
 from eyvan.server.service.control_plane import ControlPlaneService
@@ -277,7 +278,7 @@ def test_scale_to_zero_and_atomic_wake_plus_pause_resume() -> None:
         service, _ = await _bootstrap_service()
         owner = _principal("alice", Role.PROJECT_SUBMITTER)
 
-        dep, _, _ = await service.create_inference_deployment(
+        dep, key, _ = await service.create_inference_deployment(
             owner,
             org_id="org-a",
             project_id="proj-a",
@@ -295,20 +296,93 @@ def test_scale_to_zero_and_atomic_wake_plus_pause_resume() -> None:
         assert dep.state is InferenceDeploymentState.SCALED_TO_ZERO
         assert dep.desired_replicas == 0
 
-        woken = await service.wake_inference_deployment_from_zero(dep.id)
+        assert key and await service.resolve_inference_deployment_by_api_key(key) == dep
+        woken, concurrent = await asyncio.gather(
+            service.wake_inference_deployment_from_zero(dep.id), service.wake_inference_deployment_from_zero(dep.id)
+        )
+        assert concurrent.desired_replicas == 1
         assert woken.state is InferenceDeploymentState.ACTIVE
         assert woken.desired_replicas == 1
         decisions = await service.list_inference_decisions(owner, dep.id)
         assert decisions[0].kind is InferenceDecisionKind.WAKE_FROM_ZERO
+        assert sum(d.kind is InferenceDecisionKind.WAKE_FROM_ZERO for d in decisions) == 1
 
         paused = await service.pause_inference_deployment(owner, dep.id)
         assert paused.state is InferenceDeploymentState.PAUSED
+        assert await service.resolve_inference_deployment_by_api_key(key) is None
+        assert await service.open_inference_telemetry_key_internal(dep.id) == key
+        with pytest.raises(NotFoundError):
+            await service.open_inference_deployment_key_internal(dep.id)
+        with pytest.raises(NotFoundError):
+            await service.wake_inference_deployment_from_zero(dep.id)
         assert await service.spawn_inference_replica(dep.id) is None
 
         resumed = await service.resume_inference_deployment(owner, dep.id)
         assert resumed.state is InferenceDeploymentState.ACTIVE
 
+        zero = await service.scale_inference_deployment(owner, dep.id, desired_replicas=0)
+        await service.rotate_inference_api_key(owner, dep.id)
+        with pytest.raises(NotFoundError):
+            await service.wake_inference_deployment_from_zero(dep.id, expected_deployment=zero)
+        assert (await service.get_inference_deployment(owner, dep.id)).state is InferenceDeploymentState.SCALED_TO_ZERO
+        for state in (InferenceDeploymentState.DELETING, InferenceDeploymentState.DELETED):
+            async with service.repository.transaction() as tx:
+                await tx.put_inference_deployment(zero.model_copy(update={"state": state}))
+            with pytest.raises(NotFoundError):
+                await service.open_inference_telemetry_key_internal(dep.id)
+            with pytest.raises(NotFoundError):
+                await service.open_inference_deployment_key_internal(dep.id)
+
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("wait_fails", [False, True])
+def test_inference_bootstrap_scopes_signal_forwarding_to_the_child(monkeypatch, wait_fails: bool) -> None:
+    import base64
+    import signal
+
+    from eyvan.worker.runtime import inference_bootstrap
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGUSR1"):
+        signals.append(signal.SIGUSR1)
+    original = {sig: signal.getsignal(sig) for sig in signals}
+    forwarded = []
+    monkeypatch.setattr(inference_bootstrap.os, "killpg", lambda pid, sig: forwarded.append((pid, sig)))
+
+    class Child:
+        pid = 123
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            for sig in signals:
+                handler = signal.getsignal(sig)
+                assert callable(handler) and handler is not caller_handler
+                handler(sig, None)
+            assert forwarded == [(self.pid, signal.SIGTERM)] * len(signals)
+            if wait_fails:
+                raise OSError("wait failed")
+            return 17
+
+    def caller_handler(signum, frame):
+        pytest.fail("signal was not forwarded to the running child")
+
+    monkeypatch.setattr(inference_bootstrap.subprocess, "Popen", lambda *args, **kwargs: Child())
+    env = {"EYVAN_INFERENCE_RUNTIME_CONFIG_B64": base64.b64encode(b'{"command":["test"]}').decode()}
+    try:
+        for sig in signals:
+            signal.signal(sig, caller_handler)
+        if wait_fails:
+            with pytest.raises(OSError, match="wait failed"):
+                inference_bootstrap.main(env)
+        else:
+            assert inference_bootstrap.main(env) == 17
+        assert all(signal.getsignal(sig) is caller_handler for sig in signals)
+    finally:
+        for sig, handler in original.items():
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
 
 
 def test_elarge_config_workflow_hydration_cc_os_flags_and_bootstrap(tmp_path: tp.Any) -> None:

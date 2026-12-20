@@ -28,28 +28,33 @@ from eyvan.records import (
     utcnow,
 )
 from eyvan.server.api._http import extract_bearer_token, fast_json_response, model_fields, verify_workload_capability
-from eyvan.server.api.auth import authenticated_principal
+from eyvan.server.api.auth import authenticated_principal, interactive_principal
 from eyvan.server.api.inference_proxy import InferenceRouterRuntime, _format_error_response
 from eyvan.server.api.inference_schemas import (
+    DeploymentApprovalRequest,
     InferenceApiKeyResponse,
     InferenceApiKeyRotateRequest,
     InferenceDeploymentCreateRequest,
     InferenceDeploymentCreateResponse,
     InferenceDeploymentDetailResponse,
     InferenceDeploymentListItem,
+    InferenceDeploymentResponse,
     InferenceDeploymentScaleRequest,
     InferenceDeploymentUpdateRequest,
     InferenceFleetAggregate,
     InferenceReplicaDrainRequest,
     InferenceReplicaInterruptionRequest,
     InferenceTelemetryPoint,
+    LifecycleApprovalRequest,
 )
 from eyvan.server.service._inference_helpers import can_manage_inference_deployment, can_view_inference_deployment
+from eyvan.server.service.errors import ConflictError
 
 if tp.TYPE_CHECKING:
     from eyvan.server.service.control_plane import ControlPlaneService
 
 _Principal = tp.Annotated[Principal, Depends(authenticated_principal)]
+_Interactive = tp.Annotated[Principal, Depends(interactive_principal)]
 _WorkloadToken = tp.Annotated[str, Header(alias="X-Eyvan-Workload-Token", min_length=1)]
 _STATE_TO_FIELD = {
     InferenceReplicaState.READY: "ready_replicas",
@@ -103,6 +108,17 @@ def _compute_fleet_aggregate(replicas: tp.Sequence[InferenceReplicaRecord]) -> I
 
 def _extract_presented_api_key(request: Request) -> str | None:
     return extract_bearer_token(request) or (request.headers.get("x-api-key", "").strip() or None)
+
+
+async def _management_principal(request: Request) -> Principal:
+    # As for research approval, only a standalone development plane may use dev headers.
+    auth = request.app.state.authenticator
+    if auth.settings.team_mode or auth.verifier is not None or "Authorization" in request.headers:
+        return await interactive_principal(request)
+    return await authenticated_principal(request)
+
+
+_Manager = tp.Annotated[Principal, Depends(_management_principal)]
 
 
 def register_inference_routes(
@@ -169,18 +185,44 @@ def register_inference_routes(
         ]
         if requested_model is None:
             return (routable[0] if len(routable) == 1 else None), routable, None
-        for dep in routable:
-            if dep.engine_spec.matches_model(requested_model) or dep.slug == requested_model:
-                return dep, routable, None
+        matches = [d for d in routable if d.engine_spec.matches_model(requested_model) or d.slug == requested_model]
+        if len(matches) == 1:
+            return matches[0], routable, None
+        if matches:
+            return _fail(
+                400, "ambiguous model; use /inference/<deployment_id>/v1/...", "invalid_request_error", routable
+            )
         return _fail(
             404, f"no active inference deployment serves model {requested_model!r}", "not_found_error", routable
         )
 
     _P = "/api/v1/inference/deployments"
 
+    @app.post("/api/v1/inference/deployment-approvals", status_code=201, tags=["inference"])
+    async def approve_inference_deployment(
+        body: DeploymentApprovalRequest, request: Request, response: Response, principal: _Interactive
+    ) -> dict[str, object]:
+        if body.expected_subject != principal.subject:
+            raise ConflictError("Reviewer changed; refresh the dashboard before approving")
+        response.headers["Cache-Control"] = "no-store"
+        return await service.approve_inference_deployment(
+            principal, body, credential_grants=request.state.credential_grants
+        )
+
+    @app.post("/api/v1/inference/lifecycle-approvals", status_code=201, tags=["inference"])
+    async def approve_deployment_change(
+        body: LifecycleApprovalRequest, request: Request, response: Response, principal: _Interactive
+    ) -> dict[str, object]:
+        if body.expected_subject != principal.subject:
+            raise ConflictError("Reviewer changed; refresh the dashboard before approving")
+        response.headers["Cache-Control"] = "no-store"
+        return await service.approve_deployment_change(
+            principal, body, credential_grants=request.state.credential_grants
+        )
+
     @app.post(_P, response_model=InferenceDeploymentCreateResponse, status_code=201, tags=["inference"])
     async def create_inference_deployment(
-        body: InferenceDeploymentCreateRequest, response: Response, principal: _Principal
+        body: InferenceDeploymentCreateRequest, response: Response, principal: _Manager
     ) -> InferenceDeploymentCreateResponse:
         kw = model_fields(body)
         kw["router_policy"] = InferenceRouterPolicy.model_validate(body.router_policy) if body.router_policy else None
@@ -189,7 +231,10 @@ def register_inference_routes(
         if replayed:
             response.status_code = status.HTTP_200_OK
         return InferenceDeploymentCreateResponse(
-            deployment=dep, api_key=plaintext, replayed=replayed, deployment_endpoint_path=f"/inference/{dep.slug}/v1"
+            deployment=InferenceDeploymentResponse.from_record(dep, can_manage=True),
+            api_key=plaintext,
+            replayed=replayed,
+            deployment_endpoint_path=f"/inference/{dep.slug}/v1",
         )
 
     @app.get(_P, response_model=list[InferenceDeploymentListItem], tags=["inference"])
@@ -200,16 +245,19 @@ def register_inference_routes(
         state: InferenceDeploymentState | None = Query(default=None),
     ) -> list[InferenceDeploymentListItem]:
         deps = await service.list_inference_deployments(principal, org_id=org_id, project_id=project_id, state=state)
+        items = []
         async with service._read_session() as tx:
-            return [
-                InferenceDeploymentListItem(
-                    deployment=d,
-                    summary=_compute_fleet_aggregate(await tx.list_inference_replicas(d.id)),
-                    deployment_endpoint_path=f"/inference/{d.slug}/v1",
-                    can_manage=can_manage_inference_deployment(service.authorizer, principal, d),
+            for d in deps:
+                can_manage = can_manage_inference_deployment(service.authorizer, principal, d)
+                items.append(
+                    InferenceDeploymentListItem(
+                        deployment=InferenceDeploymentResponse.from_record(d, can_manage=can_manage),
+                        summary=_compute_fleet_aggregate(await tx.list_inference_replicas(d.id)),
+                        deployment_endpoint_path=f"/inference/{d.slug}/v1",
+                        can_manage=can_manage,
+                    )
                 )
-                for d in deps
-            ]
+        return items
 
     @app.get(f"{_P}/{{deployment_id}}", response_model=InferenceDeploymentDetailResponse, tags=["inference"])
     async def get_inference_deployment(
@@ -218,40 +266,51 @@ def register_inference_routes(
         detail = await service.get_inference_deployment_detail(principal, deployment_id, decisions_limit=decisions_limit)
         hist = service.get_inference_telemetry_history(detail.deployment.id)
         return InferenceDeploymentDetailResponse(
-            deployment=detail.deployment,
+            deployment=InferenceDeploymentResponse.from_record(detail.deployment, can_manage=detail.can_manage),
             summary=_compute_fleet_aggregate(detail.replicas),
-            replicas=list(detail.replicas),
+            replicas=[
+                r
+                if detail.can_manage
+                else r.model_copy(
+                    update={
+                        "endpoint_url": None,
+                        "metrics_url": None,
+                        "telemetry": r.telemetry.model_copy(update={"last_probe_error": None}),
+                    }
+                )
+                for r in detail.replicas
+            ],
             decisions=list(detail.decisions),
             telemetry_history=[InferenceTelemetryPoint.model_validate(item) for item in hist],
             deployment_endpoint_path=f"/inference/{detail.deployment.slug}/v1",
             can_manage=detail.can_manage,
         )
 
-    @app.patch(f"{_P}/{{deployment_id}}", response_model=InferenceDeploymentRecord, tags=["inference"])
+    @app.patch(f"{_P}/{{deployment_id}}", response_model=InferenceDeploymentResponse, tags=["inference"])
     async def update_inference_deployment(
-        deployment_id: str, body: InferenceDeploymentUpdateRequest, principal: _Principal
+        deployment_id: str, body: InferenceDeploymentUpdateRequest, principal: _Manager
     ) -> InferenceDeploymentRecord:
         kw = {k: v for k, v in model_fields(body).items() if v is not None}
         if "router_policy" in kw:
             kw["router_policy"] = InferenceRouterPolicy.model_validate(kw["router_policy"])
         return await service.update_inference_deployment(principal, deployment_id, **kw)
 
-    @app.post(f"{_P}/{{deployment_id}}/scale", response_model=InferenceDeploymentRecord, tags=["inference"])
+    @app.post(f"{_P}/{{deployment_id}}/scale", response_model=InferenceDeploymentResponse, tags=["inference"])
     async def scale_inference_deployment(
-        deployment_id: str, body: InferenceDeploymentScaleRequest, principal: _Principal
+        deployment_id: str, body: InferenceDeploymentScaleRequest, principal: _Manager
     ) -> InferenceDeploymentRecord:
         return await service.scale_inference_deployment(principal, deployment_id, **model_fields(body))
 
-    @app.post(f"{_P}/{{deployment_id}}/pause", response_model=InferenceDeploymentRecord, tags=["inference"])
-    async def pause_inference_deployment(deployment_id: str, principal: _Principal) -> InferenceDeploymentRecord:
+    @app.post(f"{_P}/{{deployment_id}}/pause", response_model=InferenceDeploymentResponse, tags=["inference"])
+    async def pause_inference_deployment(deployment_id: str, principal: _Manager) -> InferenceDeploymentRecord:
         return await service.pause_inference_deployment(principal, deployment_id)
 
-    @app.post(f"{_P}/{{deployment_id}}/resume", response_model=InferenceDeploymentRecord, tags=["inference"])
-    async def resume_inference_deployment(deployment_id: str, principal: _Principal) -> InferenceDeploymentRecord:
+    @app.post(f"{_P}/{{deployment_id}}/resume", response_model=InferenceDeploymentResponse, tags=["inference"])
+    async def resume_inference_deployment(deployment_id: str, principal: _Manager) -> InferenceDeploymentRecord:
         return await service.resume_inference_deployment(principal, deployment_id)
 
     @app.delete(f"{_P}/{{deployment_id}}", status_code=204, tags=["inference"])
-    async def delete_inference_deployment(deployment_id: str, principal: _Principal) -> Response:
+    async def delete_inference_deployment(deployment_id: str, principal: _Manager) -> Response:
         await service.delete_inference_deployment(principal, deployment_id)
         router_runtime.invalidate_deployment(deployment_id)
         return Response(status_code=204)
@@ -266,7 +325,7 @@ def register_inference_routes(
 
     @app.post(f"{_P}/{{deployment_id}}/api-key/reveal", response_model=InferenceApiKeyResponse, tags=["inference"])
     async def reveal_inference_api_key(
-        deployment_id: str, response: Response, principal: _Principal
+        deployment_id: str, response: Response, principal: _Manager
     ) -> InferenceApiKeyResponse:
         dep = await service.get_inference_deployment(principal, deployment_id)
         plaintext, prefix = await service.reveal_inference_api_key(principal, deployment_id)
@@ -274,7 +333,7 @@ def register_inference_routes(
 
     @app.post(f"{_P}/{{deployment_id}}/api-key/rotate", response_model=InferenceApiKeyResponse, tags=["inference"])
     async def rotate_inference_api_key(
-        deployment_id: str, body: InferenceApiKeyRotateRequest, response: Response, principal: _Principal
+        deployment_id: str, body: InferenceApiKeyRotateRequest, response: Response, principal: _Manager
     ) -> InferenceApiKeyResponse:
         dep, plaintext = await service.rotate_inference_api_key(principal, deployment_id, new_api_key=body.api_key)
         return _key_resp(dep, plaintext, dep.api_key_prefix, response)
@@ -285,7 +344,7 @@ def register_inference_routes(
         tags=["inference"],
     )
     async def drain_inference_replica(
-        deployment_id: str, replica_id: str, body: InferenceReplicaDrainRequest, principal: _Principal
+        deployment_id: str, replica_id: str, body: InferenceReplicaDrainRequest, principal: _Manager
     ) -> InferenceReplicaRecord:
         updated = await service.drain_inference_replica(principal, deployment_id, replica_id, reason=body.reason)
         router_runtime.invalidate_replica(deployment_id, replica_id)

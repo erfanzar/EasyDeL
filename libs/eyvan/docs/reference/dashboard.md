@@ -44,7 +44,8 @@ and retryable error states.
 ## Hash routing (without a router)
 
 `dashboard/src/routing.ts` defines the route union and the sections
-`overview`, `workloads`, `runs`, `research`, `fleet`, `capacity`, `billing`,
+`overview`, `workloads`, `workflows`, `inference`, `evaluations`, `runs`,
+`experiments`, `research`, `fleet`, `capacity`, `billing`,
 `budgets`, `audit`, `assistant`, and `settings`. Detail routes include
 `#/workloads/<id>`, `#/research/<id>`, and `#/runs/<id>` with optional
 `episodes`, `histograms`, `rollouts`, `completions`, or `media` tabs (charts
@@ -58,6 +59,27 @@ server-derived section availability before rendering. Workload IDs are
 The behavior and edge cases are covered by `dashboard/src/routing.test.ts`.
 This is hash routing, not history/API-path routing; the server therefore does
 not need a separate fallback for each page URL.
+
+## From a research trial to results
+
+Open the plan in its own project. For an ordinary submitted trial, **Run** opens
+the first of the 200 most recent visible runs linked to that workload without
+conflicting writer metadata. For an evaluation, the server must also identify
+that exact run for the current attempt in the 200 most recent evaluations.
+**Compare with trial 0** requires two distinct visible runs. If either list is
+incomplete, stale or unavailable, a link may be absent even for a successful
+trial. **Retry tracking** refreshes the tracking information.
+
+**Evaluation results** opens `#/evaluations?workload=<id>` for a workload
+marked as an evaluation. It reads that exact workload without loading the
+scoreboard or launch form. Tracking can be unavailable independently. Use
+**Recent evaluations** to return to the scoreboard and studio.
+
+**Review evaluation** sends the draft to `POST /api/v1/workflows/eval-kickoff/preview`.
+Check eligibility, data locality and the one-attempt and retry-inclusive costs.
+An unknown price is not zero. Reviewing does not submit work; confirm separately.
+If the submission outcome is uncertain, retry the same reviewed request and key.
+Neither a trial link nor an evaluation authorizes deployment.
 
 ## API client
 
@@ -157,15 +179,31 @@ tenant stream (for example shared-fleet changes) and for proxies that buffer
   alerts, workload shortcuts, and audit shortcut when available.
 * `WorkloadsPage.tsx`: scoped workload rows and submission entry point.
 * `WorkloadDetailPage.tsx`: one workload's lifecycle, allocation, timeline,
-  progress/explanation/cost/process information, operations, and logs.
+  progress/explanation/cost/process information, operations, and logs. **My
+  alerts** creates a personal watch and lets you read and acknowledge alerts.
+  The inbox is the default. Choose a dedicated receiver only if you intend to
+  [forward alerts](mcp.md#optional-offline-delivery). Stopping a watch does not
+  cancel the job. Settings lists your active watches and delivery status.
 * `FleetPage.tsx`: cells, leases, resource/topology state, warmth, billing and
   launch-latency panels, pools, and fleet actions when permitted.
 * `CapacityPage.tsx`: provider TPU quota plus capacity history where fleet
   authority permits it.
+* **Settings → My TPU capacity** (signed-in team sessions) distinguishes active
+  and borrowed units from the account cap, which also counts queued work across
+  projects. Enter whole TPU units and, optionally, an accelerator type. Preview
+  the checkpoint and requeue impact, then wait or explicitly confirm. After a
+  timeout or rate limit, keep the panel open and choose **Retry same request**
+  to reuse the preview and key. Leaving the panel discards the in-memory key.
+  A receipt records a requested deadline, not proof that capacity was released.
 * `BillingPage.tsx`: billing and usage reports loaded through page callbacks.
 * `BudgetsPage.tsx`: budgets and scheduling policies, with policy mutations
   gated by project-management capability.
 * `AuditPage.tsx`: project-scoped durable audit events.
+* `UsersPage.tsx`: **Connect an agent** offers two alternatives. Choose a client
+  and expiry, then either run the suggested [CLI install](sdk-and-cli.md#connect-an-mcp-client)
+  against this plane or select **Create token and show config** and merge the
+  one-time config privately. Each path creates a separate personal token.
+  Revoke unused tokens on this page. The [MCP agent](mcp.md) acts with your permissions.
 
 The page files are the source of truth for displayed fields, empty states,
 filters, and action affordances. DOM coverage includes workload rows, panels,
@@ -173,6 +211,31 @@ logs, capacity, billing, fleet lifecycle/actions, spend, and authorization in
 `dashboard/src/pages/*dom.test.tsx` and related `App`/submit tests. A detail
 route is still a workload route even when a typed authorization denial is being
 shown; it does not silently retry the denied read.
+
+### Reservation calendar (J03)
+
+Team administrators can open **Users → Reservation calendar → Load reservations**
+for the displayed organization and project. Other project readers can use
+[`eyvan team calendar`](sdk-and-cli.md#read-the-reservation-calendar-j03) or
+`queue_calendar`. `reservations_enabled` defaults to false: the panel shows
+existing entries but hides booking and cancellation controls. Existing holds
+remain enforceable. The gate blocks new bookings, not authorized REST cancellation.
+
+When enabled, review the pending workload generation, pool template, all cell
+IDs, UTC window, deadline, grace and cold lead before confirming. The preview
+does not book. A cold lead requires best effort; neither local holds nor best
+effort guarantee provider capacity or launch. Without a committed lease at the
+earlier of the deadline and start plus grace, a `no_show` releases the cells
+and blocks late launch. Expiry does not terminate running work.
+
+Creation (`POST /api/v1/team/reservations`) and cancellation
+(`POST /api/v1/team/reservations/{reservation_id}/cancel`) require an interactive
+same-origin team session with `MANAGE_FLEET`, not a bearer token. Both require
+scope, `expected_subject`, explicit `confirm: true` and a nonblank `Idempotency-Key`.
+Creation adds the preview's `expected_template_fingerprint` to the proposal
+(use the returned `template_fingerprint`); cancellation uses `expected_revision`
+and cannot cancel an active, expired or already cancelled reservation. Review
+again after a conflict. Private justifications do not appear in calendar results.
 
 ## Components and utilities
 

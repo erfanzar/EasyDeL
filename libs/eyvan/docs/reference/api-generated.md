@@ -11,6 +11,8 @@ static assets and compatibility aliases are not a complete part of that schema.
 
 | Method | Path | Summary | Responses |
 |---|---|---|---|
+| GET | `/api/v1/alerts` | List Alerts | 200, 422 |
+| POST | `/api/v1/alerts/{alert_id}/ack` | Acknowledge Alert | 200, 422 |
 | GET | `/api/v1/artifacts` | List Managed Artifacts | 200, 422 |
 | PUT | `/api/v1/artifacts/callables/{digest}` | Upload Callable Artifact | 200, 422 |
 | POST | `/api/v1/artifacts/collect` | Collect Artifacts | 200, 422 |
@@ -64,6 +66,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/capacity/orphans` | Capacity Orphans | 200 |
 | GET | `/api/v1/capacity/queue-trend` | Queue Trend | 200, 422 |
 | GET | `/api/v1/capacity/quota` | Tpu Quota Snapshot | 200, 422 |
+| POST | `/api/v1/capacity/resolve` | Resolve Capacity | 200, 422 |
 | GET | `/api/v1/capacity/warmth` | Warmth Report | 200 |
 | GET | `/api/v1/cells` | List Cells | 200 |
 | POST | `/api/v1/cells` | Upsert Cell | 200, 422 |
@@ -88,6 +91,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/easydel/trainers/{trainer_id}` | Get Easydel Trainer | 200, 422 |
 | POST | `/api/v1/easydel/validate` | Validate Easydel Config | 200, 422 |
 | GET | `/api/v1/evaluations` | List Evaluations | 200, 422 |
+| GET | `/api/v1/evaluations/{workload_id}` | Get Evaluation | 200, 422 |
 | GET | `/api/v1/events` | List Events | 200, 422 |
 | GET | `/api/v1/events/stream` | Stream Events | 200, 422 |
 | GET | `/api/v1/federation/budget-grants` | List Budget Grants | 200, 422 |
@@ -113,6 +117,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/grants` | Issue Role Grant | 201, 422 |
 | POST | `/api/v1/groups` | Submit Group | 201, 422 |
 | GET | `/api/v1/health` | Health | 200 |
+| POST | `/api/v1/inference/deployment-approvals` | Approve Inference Deployment | 201, 422 |
 | GET | `/api/v1/inference/deployments` | List Inference Deployments | 200, 422 |
 | POST | `/api/v1/inference/deployments` | Create Inference Deployment | 201, 422 |
 | DELETE | `/api/v1/inference/deployments/{deployment_id}` | Delete Inference Deployment | 204, 422 |
@@ -125,6 +130,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/inference/deployments/{deployment_id}/replicas/{replica_id}/drain` | Drain Inference Replica | 200, 422 |
 | POST | `/api/v1/inference/deployments/{deployment_id}/resume` | Resume Inference Deployment | 200, 422 |
 | POST | `/api/v1/inference/deployments/{deployment_id}/scale` | Scale Inference Deployment | 200, 422 |
+| POST | `/api/v1/inference/lifecycle-approvals` | Approve Deployment Change | 201, 422 |
 | GET | `/api/v1/leases` | List Leases | 200, 422 |
 | GET | `/api/v1/leases/{lease_id}` | Get Lease | 200, 422 |
 | POST | `/api/v1/mcp` | Mcp Endpoint | 200 |
@@ -162,14 +168,23 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/team/invites/accept` | Accept Team Invite | 200, 422 |
 | POST | `/api/v1/team/invites/preview` | Preview Team Invite | 200, 422 |
 | DELETE | `/api/v1/team/invites/{invite_id}` | Revoke Team Invite | 200, 422 |
+| GET | `/api/v1/team/local-grants` | List Local Grants | 200, 422 |
+| POST | `/api/v1/team/local-grants` | Issue Local Grant | 200, 422 |
+| POST | `/api/v1/team/local-grants/preview` | Preview Local Grant | 200, 422 |
+| POST | `/api/v1/team/local-grants/{grant_id}/revoke` | Revoke Local Grant | 200, 422 |
 | POST | `/api/v1/team/login` | Team Login | 200, 422 |
 | POST | `/api/v1/team/logout` | Team Logout | 200 |
 | GET | `/api/v1/team/me` | Team Me | 200 |
+| GET | `/api/v1/team/me/capacity` | Team Capacity | 200 |
 | POST | `/api/v1/team/reclaim` | Reclaim Team Borrowed | 200, 422 |
 | GET | `/api/v1/team/reclaim/plan` | Plan Team Reclaim | 200, 422 |
 | GET | `/api/v1/team/requests` | List Team Requests | 200, 422 |
 | POST | `/api/v1/team/requests` | File Team Request | 201, 422 |
 | POST | `/api/v1/team/requests/{request_id}/resolve` | Resolve Team Request | 200, 422 |
+| GET | `/api/v1/team/reservations` | Queue Calendar | 200, 422 |
+| POST | `/api/v1/team/reservations` | Create Reservation | 200, 422 |
+| POST | `/api/v1/team/reservations/preview` | Preview Reservation | 200, 422 |
+| POST | `/api/v1/team/reservations/{reservation_id}/cancel` | Cancel Reservation | 200, 422 |
 | GET | `/api/v1/team/status` | Team Status | 200 |
 | GET | `/api/v1/team/tokens` | List Team Tokens | 200 |
 | POST | `/api/v1/team/tokens` | Create Team Token | 201, 422 |
@@ -195,15 +210,21 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/tracking/runs/{run_id}/media` | Tracking Media | 200, 422 |
 | GET | `/api/v1/tracking/runs/{run_id}/rollouts` | Tracking Rollouts | 200, 422 |
 | GET | `/api/v1/tracking/runs/{run_id}/rollouts/{rollout_id}` | Tracking Rollout | 200, 422 |
+| GET | `/api/v1/tracking/runs/{run_id}/samples` | Tracking Samples | 200, 422 |
 | GET | `/api/v1/tracking/runs/{run_id}/series` | Tracking Series | 200, 422 |
 | GET | `/api/v1/tracking/runs/{run_id}/tables` | Tracking Tables | 200, 422 |
 | GET | `/api/v1/usage` | Project Usage | 200, 422 |
+| GET | `/api/v1/watches` | List Watches | 200, 422 |
+| POST | `/api/v1/watches` | Watch Workload | 201, 422 |
+| DELETE | `/api/v1/watches/{watch_id}` | Unwatch Workload | 200, 422 |
+| POST | `/api/v1/watches/{watch_id}/delivery` | Set Watch Delivery | 200, 422 |
 | GET | `/api/v1/webhooks` | List Webhooks | 200, 422 |
 | POST | `/api/v1/webhooks` | Create Webhook | 201, 422 |
 | DELETE | `/api/v1/webhooks/{webhook_id}` | Delete Webhook | 200, 422 |
 | GET | `/api/v1/workflows` | List Workflows | 200, 422 |
 | POST | `/api/v1/workflows` | Create Workflow | 201, 422 |
 | POST | `/api/v1/workflows/eval-kickoff` | Kickoff Evaluation | 201, 422 |
+| POST | `/api/v1/workflows/eval-kickoff/preview` | Preview Evaluation | 200, 422 |
 | DELETE | `/api/v1/workflows/{workflow_id}` | Delete Workflow | 200, 422 |
 | GET | `/api/v1/workflows/{workflow_id}` | Get Workflow | 200, 422 |
 | PATCH | `/api/v1/workflows/{workflow_id}` | Update Workflow | 200, 422 |
@@ -221,6 +242,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/workloads/{workload_id}/checkpoint` | Checkpoint Workload | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/children` | List Child Workloads | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/cost` | Workload Cost | 200, 422 |
+| GET | `/api/v1/workloads/{workload_id}/device-metrics` | Workload Device Metrics | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/endpoints` | Service Endpoints | 200, 422 |
 | POST | `/api/v1/workloads/{workload_id}/exec` | Workload Exec | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/explain` | Explain Workload | 200, 422 |
@@ -229,6 +251,8 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/workloads/{workload_id}/log-page` | Workload Log Page | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/logs` | Workload Logs | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/logs/stream` | Stream Workload Logs | 200, 422 |
+| POST | `/api/v1/workloads/{workload_id}/priority` | Reprioritize Workload | 200, 422 |
+| POST | `/api/v1/workloads/{workload_id}/priority/preview` | Preview Priority Change | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/process-status` | Workload Process Status | 200, 422 |
 | GET | `/api/v1/workloads/{workload_id}/progress` | Get Workload Progress | 200, 422 |
 | POST | `/api/v1/workloads/{workload_id}/retry` | Retry Workload | 200, 422 |

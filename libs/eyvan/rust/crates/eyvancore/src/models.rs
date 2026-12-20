@@ -563,6 +563,7 @@ pub struct WorkloadSpec {
     pub checkpoint_policy: CheckpointPolicy,
     pub estimated_duration_seconds: i64,
     pub revocable: bool,
+    pub may_preempt: bool,
     pub cell_group_count: usize,
     pub worker_count: usize,
     pub worker_resource_scope: WorkerResourceScope,

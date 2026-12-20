@@ -26,6 +26,7 @@ from eyvan.server.persistence.base import (
     ArtifactProtectionCounts,
     CrudDef,
     GetByDef,
+    LeaseAlreadyExists,
     ListDef,
     ReadOnlyQueryUnsupported,
     RepositorySession,
@@ -46,16 +47,20 @@ class ControlPlaneState:
     workloads: dict[str, rec.WorkloadRecord] = field(default_factory=dict)
     cells: dict[str, rec.CellRecord] = field(default_factory=dict)
     capacity_pools: dict[str, rec.CapacityPoolRecord] = field(default_factory=dict)
+    cell_reservations: dict[str, rec.CellReservationRecord] = field(default_factory=dict)
     leases: dict[str, rec.LeaseRecord] = field(default_factory=dict)
     policies: dict[tuple[str, str], rec.PolicyRecord] = field(default_factory=dict)
     quotas: dict[tuple[str, str, str], rec.QuotaRecord] = field(default_factory=dict)
     budgets: dict[tuple[str, str], rec.BudgetRecord] = field(default_factory=dict)
     webhooks: dict[str, rec.WebhookRecord] = field(default_factory=dict)
     role_grants: dict[tuple[str, str, str, str], rec.RoleGrantRecord] = field(default_factory=dict)
+    local_grants: dict[str, rec.LocalGrantRecord] = field(default_factory=dict)
     users: dict[str, rec.UserRecord] = field(default_factory=dict)
     invites: dict[str, rec.InviteRecord] = field(default_factory=dict)
     api_tokens: dict[str, rec.ApiTokenRecord] = field(default_factory=dict)
     team_requests: dict[str, rec.TeamRequestRecord] = field(default_factory=dict)
+    workload_watches: dict[str, rec.WorkloadWatchRecord] = field(default_factory=dict)
+    alert_acks: dict[str, rec.AlertAcknowledgmentRecord] = field(default_factory=dict)
     assistant_providers: dict[str, rec.AssistantProviderRecord] = field(default_factory=dict)
     assistant_conversations: dict[str, rec.AssistantConversationRecord] = field(default_factory=dict)
     research_plans: dict[str, rec.ResearchPlanRecord] = field(default_factory=dict)
@@ -157,6 +162,11 @@ class StateSession(RepositorySession):
 
     # --- Custom queries & cascading mutations ---
 
+    async def insert_lease(self, lease: rec.LeaseRecord) -> None:
+        if lease.id in self._state.leases:
+            raise LeaseAlreadyExists
+        self._state.leases[lease.id] = lease
+
     async def list_workloads_created_by(
         self, created_by: str, *, states: frozenset[rec.WorkloadState] | None = None
     ) -> list[rec.WorkloadRecord]:
@@ -169,6 +179,45 @@ class StateSession(RepositorySession):
 
     async def list_cells_for_autoscale_request(self, workload_id: str) -> list[rec.CellRecord]:
         return self._filter_collection("cells", eq={"autoscale_request_workload_id": workload_id}, sort_key=SORT_ID)
+
+    async def list_personal_watches(
+        self,
+        *,
+        subject: str,
+        org_id: str,
+        project_id: str,
+        now: datetime,
+        workload_id: str | None = None,
+        after_id: str | None = None,
+        limit: int = 51,
+    ) -> list[rec.WorkloadWatchRecord]:
+        return _list_items(
+            self._state.workload_watches.values(),
+            sort_key=SORT_ID,
+            pred=lambda watch: (
+                watch.subject == subject
+                and watch.org_id == org_id
+                and watch.project_id == project_id
+                and watch.stopped_at is None
+                and watch.expires_at > now
+                and (workload_id is None or watch.workload_id == workload_id)
+                and (after_id is None or watch.id > after_id)
+            ),
+            limit=max(0, limit),
+        )
+
+    async def list_due_watch_deliveries(self, *, now: datetime, limit: int = 50) -> list[rec.WorkloadWatchRecord]:
+        return _list_items(
+            self._state.workload_watches.values(),
+            sort_key=attrgetter("delivery_due_at", "id"),
+            pred=lambda watch: (
+                watch.stopped_at is None
+                and watch.expires_at > now
+                and watch.delivery_due_at is not None
+                and watch.delivery_due_at <= now
+            ),
+            limit=max(0, limit),
+        )
 
     async def delete_workflow(self, workflow_id: str) -> None:
         self._state.workflows.pop(workflow_id, None)
@@ -515,10 +564,12 @@ class StateSession(RepositorySession):
         )
 
     async def prune_events(self, *, before: datetime, limit: int = 1000) -> int:
+        # Without watches, recent rows must not consume the retention page.
+        # Otherwise a surviving anchor must protect every later append.
         keep: list[rec.AuditEvent] = []
         removed = 0
         for event in self._state.events:
-            if removed < limit and event.timestamp < before:
+            if removed < limit and event.timestamp < before and not (keep and self._state.workload_watches):
                 removed += 1
             else:
                 keep.append(event)
@@ -531,10 +582,26 @@ class StateSession(RepositorySession):
             (
                 k
                 for k, r in sorted(self._state.idempotency.items(), key=lambda item: (item[1].created_at, item[0]))
-                if r.created_at < before
+                if r.operation != rec.TRAINING_EVALUATION_OPERATION and r.created_at < before
             ),
             limit,
         )
+
+    async def prune_workload_watches(self, *, before: datetime, limit: int = 1000) -> int:
+        expired = _list_items(
+            self._state.workload_watches.values(),
+            sort_key=attrgetter("expires_at", "id"),
+            pred=lambda watch: watch.expires_at < before,
+            limit=limit,
+        )
+        ids = {watch.id for watch in expired}
+        if ids:
+            for key, ack in list(self._state.alert_acks.items()):
+                if ack.watch_id in ids:
+                    del self._state.alert_acks[key]
+            for key in ids:
+                del self._state.workload_watches[key]
+        return len(ids)
 
     async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int:
         protected = {lease.cell_id for lease in self._state.leases.values()} | high_water_pool_cell_ids(

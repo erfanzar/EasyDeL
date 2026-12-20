@@ -1,0 +1,67 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+.team-capacity {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.capacity-ledger,
+.capacity-reclaim {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--hairline);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.capacity-ledger > div,
+.capacity-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 16px;
+}
+.capacity-ledger strong {
+  flex-basis: 9rem;
+  color: var(--text);
+}
+.capacity-ledger span:first-of-type {
+  flex-basis: 6rem;
+  color: var(--accent);
+}
+.capacity-ledger span.capacity-warning,
+.capacity-reclaim [role="alert"] {
+  color: var(--amber);
+}
+.capacity-ledger p,
+.capacity-reclaim p {
+  margin: 0;
+  line-height: 1.5;
+}
+.capacity-inputs {
+  align-items: flex-end;
+  gap: 10px;
+}
+.capacity-inputs .field {
+  width: 10rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.capacity-reclaim code {
+  font-family: var(--mono);
+  color: var(--text);
+}
+@media (max-width: 540px) {
+  .capacity-ledger > div {
+    gap: 4px 10px;
+  }
+  .capacity-ledger span:last-child:not(:first-of-type) {
+    flex-basis: 100%;
+  }
+  .capacity-inputs .field {
+    flex: 1 1 8rem;
+  }
+}

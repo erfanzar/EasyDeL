@@ -11,8 +11,9 @@ import secrets
 import typing as tp
 
 from eyvan.domain.governance import HELD_WORKLOAD_KEY
-from eyvan.records import TeamRequestRecord
+from eyvan.records import RoleGrant, TeamRequestRecord
 from eyvan.server.service._control_plane import shared as _sh
+from eyvan.server.service.deployment_review import live_principal
 
 if tp.TYPE_CHECKING:
     from eyvan.server.persistence.base import Repository
@@ -89,12 +90,20 @@ class TeamRequestsMixin:
             return await tx.list_team_requests(subject=subject, state=state)
 
     async def resolve_team_request(
-        self, principal: _sh.Principal, request_id: str, *, resolution: str, note: str = ""
+        self,
+        principal: _sh.Principal,
+        request_id: str,
+        *,
+        resolution: str,
+        note: str = "",
+        credential_grants: tp.Sequence[RoleGrant] | None = None,
     ) -> TeamRequestRecord:
         if resolution not in _VALID_RESOLUTIONS:
             raise _sh.InputError("resolution must be approved, declined or withdrawn")
         async with self.repository.transaction() as tx:
             request = _sh.require_record(await tx.get_team_request(request_id), "request", request_id)
+            if credential_grants is not None:
+                principal = await live_principal(tx, principal, credential_grants)
             if resolution == "withdrawn":
                 if request.subject != principal.subject:
                     raise _sh.AuthorizationError("only the person who filed a request may withdraw it")

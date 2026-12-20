@@ -11,6 +11,7 @@ from __future__ import annotations
 import typing as tp
 
 from eyvan.assistant_knowledge.security import DEFAULT_ALLOWED_GIT_HOSTS, DnsResolver
+from eyvan.domain.precision import PrecisionMatrix
 from eyvan.identity.inference_keys import InferenceKeySealer
 from eyvan.server.service._control_plane import shared as _shared
 from eyvan.server.service._control_plane.accounts import AccountsMixin
@@ -26,6 +27,7 @@ from eyvan.server.service._control_plane.callable_submission import CallableSubm
 from eyvan.server.service._control_plane.cells import CellsMixin
 from eyvan.server.service._control_plane.child_submission import ChildSubmissionMixin
 from eyvan.server.service._control_plane.estimates import EstimatesMixin
+from eyvan.server.service._control_plane.evaluations import EvaluationsMixin
 from eyvan.server.service._control_plane.events import EventsMixin
 from eyvan.server.service._control_plane.expansion import ExpansionMixin
 from eyvan.server.service._control_plane.federation import FederationMixin
@@ -38,9 +40,13 @@ from eyvan.server.service._control_plane.inference import (
 )
 from eyvan.server.service._control_plane.lease_settlement import LeaseSettlementMixin
 from eyvan.server.service._control_plane.leases import LeasesMixin
+from eyvan.server.service._control_plane.local_grants import LocalGrantsMixin
 from eyvan.server.service._control_plane.policies import PoliciesMixin
+from eyvan.server.service._control_plane.receipts import OperationReceiptsMixin
 from eyvan.server.service._control_plane.reporting import ReportingMixin
 from eyvan.server.service._control_plane.research import ResearchPlansMixin
+from eyvan.server.service._control_plane.reservations import ReservationsMixin
+from eyvan.server.service._control_plane.reviewed_deployments import ReviewedDeploymentsMixin
 from eyvan.server.service._control_plane.scheduling import SchedulingMixin
 from eyvan.server.service._control_plane.services import ServicesMixin
 from eyvan.server.service._control_plane.shared import (
@@ -69,12 +75,17 @@ from eyvan.server.service._control_plane.submission import SubmissionMixin
 from eyvan.server.service._control_plane.team_requests import TeamRequestsMixin
 from eyvan.server.service._control_plane.tenancy import TenancyMixin
 from eyvan.server.service._control_plane.transactions import TransactionsMixin
+from eyvan.server.service._control_plane.watches import WatchesMixin
 from eyvan.server.service._control_plane.webhooks import WebhooksMixin
 from eyvan.server.service._control_plane.workflows import WorkflowsMixin
 from eyvan.server.service._control_plane.workload_lifecycle import WorkloadLifecycleMixin
 from eyvan.server.service._control_plane.workload_settlement import WorkloadSettlementMixin
 from eyvan.server.service._control_plane.workload_storage import WorkloadStorageMixin
 from eyvan.server.service._workflow_helpers import RefResolverFn
+from eyvan.server.service.reservation_calendar import ReleaseProof
+
+if tp.TYPE_CHECKING:
+    from eyvan.capacity.automatic import AutomaticCapacity
 
 
 class ControlPlaneService(
@@ -83,8 +94,12 @@ class ControlPlaneService(
     AssistantConversationsMixin,
     ResearchPlansMixin,
     WorkflowsMixin,
+    EvaluationsMixin,
     InferenceDeploymentsMixin,
+    ReviewedDeploymentsMixin,
     TeamRequestsMixin,
+    LocalGrantsMixin,
+    ReservationsMixin,
     GovernanceMixin,
     SchedulingMixin,
     SubmissionMixin,
@@ -104,6 +119,8 @@ class ControlPlaneService(
     EstimatesMixin,
     FederationMixin,
     EventsMixin,
+    WatchesMixin,
+    OperationReceiptsMixin,
     TransactionsMixin,
     LeaseSettlementMixin,
     ReportingMixin,
@@ -130,12 +147,28 @@ class ControlPlaneService(
         expansion_limits: ExpansionLimits = ExpansionLimits(),
         correlation_enabled: bool = False,
         governance_enabled: bool = False,
+        reservations_enabled: bool = False,
+        automatic_capacity: AutomaticCapacity | None = None,
+        backfill_proof: ReleaseProof | None = None,
+        research_controller_enabled: bool = True,
+        default_reclaim_grace_s: int = 600,
+        training_handoff_enabled: bool = False,
+        precision_matrix: PrecisionMatrix | None = None,
+        approved_evaluation_endpoints: frozenset[tuple[str, str, str, str]] = frozenset(),
         ref_resolver: RefResolverFn | None = None,
         dns_resolver: DnsResolver | None = None,
         allowed_git_hosts: tp.Sequence[str] = DEFAULT_ALLOWED_GIT_HOSTS,
         inference_sealer: InferenceKeySealer | None = None,
     ):
         self.governance_enabled = governance_enabled
+        self.reservations_enabled = reservations_enabled
+        self.automatic_capacity = automatic_capacity
+        self.backfill_proof = backfill_proof
+        self.research_controller_enabled = research_controller_enabled
+        self.training_handoff_enabled = training_handoff_enabled
+        self.precision_matrix = precision_matrix if precision_matrix is not None else PrecisionMatrix()
+        self.approved_evaluation_endpoints = approved_evaluation_endpoints
+        self.default_reclaim_grace_s = default_reclaim_grace_s
         self.correlation_enabled = correlation_enabled
         self.repository = repository
         self.authorizer = authorizer or Authorizer()

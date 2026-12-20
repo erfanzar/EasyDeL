@@ -138,7 +138,7 @@ def ask(session: CliSession, question: tuple[str, ...], **opts: tp.Any) -> None:
         b: dict[str, tp.Any] = pl["budget"] if isinstance(pl.get("budget"), dict) else {}
         caps = f"{b.get('max_jobs')} jobs / {b.get('max_chip_hours')} chip-hours / {b.get('max_wall_seconds')} s"
         hdr = f"\nproposed research plan {pl.get('id')} ({pl.get('title')}): {pl.get('jobs_planned')} jobs"
-        click.echo(f"{hdr}, budget {caps}\nnothing runs until you approve it: eyvan research approve {pl.get('id')}")
+        click.echo(f"{hdr}, budget {caps}\nnothing runs until you review and approve the plan in the dashboard")
     for d in _objs(p.get("drafts")):
         spec = json.dumps(d.get("spec", {}), indent=2, sort_keys=True)
         click.echo(f"\ndraft workload in {d['org_id']}/{d['project_id']}:\n{spec}")
@@ -192,16 +192,26 @@ def requests_file(session: CliSession, kind: str, summary: str, org_id: str | No
     click.echo(f"filed {_req('POST', '/api/v1/team/requests', session, json=body)['id']}")
 
 
-for _name, _res in (("approve", "approved"), ("decline", "declined"), ("withdraw", "withdrawn")):
+@requests_group.command("withdraw")
+@click.argument("request_id")
+@_opt("--note", default="")
+@click.pass_obj
+def requests_withdraw(session: CliSession, request_id: str, note: str) -> None:
+    """Withdraw your own open request. This cancels a workload held by that request."""
+    url = f"/api/v1/team/requests/{request_id}/resolve"
+    session.client.request("POST", url, json={"resolution": "withdrawn", "note": note})
+    click.echo(f"{request_id} withdrawn")
 
-    @requests_group.command(_name, help=f"{_name.capitalize()} an open request.")
-    @click.argument("request_id")
-    @_opt("--note", default="")
-    @click.pass_obj
-    def _resolve(session: CliSession, request_id: str, note: str, _res: str = _res) -> None:
-        url = f"/api/v1/team/requests/{request_id}/resolve"
-        session.client.request("POST", url, json={"resolution": _res, "note": note})
-        click.echo(f"{request_id} {_res}")
+
+@requests_group.command("approve")
+@click.argument("request_id")
+@_opt("--note", default="")
+def _dashboard_decision(request_id: str, note: str) -> None:
+    """Review and decide in the dashboard, not with a CLI token."""
+    raise click.ClickException(f"Review {request_id} in the dashboard under Assistant → Requests as a fleet admin.")
+
+
+requests_group.add_command(_dashboard_decision, "decline")
 
 
 def _add_list(method: str, path: str, grp: click.Group, name: str, key: str, empty: str | None = None) -> None:

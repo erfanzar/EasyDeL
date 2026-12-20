@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 from eyvan.records import CellStageState
+from eyvan.server.persistence.base import LeaseAlreadyExists
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.scheduling import automatic
 
 _GROUP_ID_FIELDS = (
     "id",
@@ -36,7 +38,9 @@ async def _validate_pending_wl(service, tx, leader: s.LeaseRecord, *, prefix: st
 
 async def _validate_cells(service, tx, wl: s.WorkloadRecord, members) -> dict[str, s.CellRecord]:
     cells: dict[str, s.CellRecord] = {}
-    for m in members:
+    for m in sorted(members, key=lambda member: member.cell_id):
+        if m.state is not s.LeaseState.PENDING or m.settled_at is not None:
+            raise s.ConflictError("each new lease must be pending and unsettled")
         cell = s.require_record(await tx.get_cell(m.cell_id), "cell", m.cell_id)
         if cell.state is not s.CellState.READY:
             raise s.ConflictError(f"cell {m.cell_id!r} is {cell.state.value}, not ready for a new lease")
@@ -47,31 +51,64 @@ async def _validate_cells(service, tx, wl: s.WorkloadRecord, members) -> dict[st
         service._require_autoscale_request_ownership(cell, wl.id)
         await service._require_no_asset_eviction(tx, wl, cell)
         cells[cell.id] = cell
+    if wl.spec.placement is s.PlacementMode.ELASTIC:
+        packed = sum(c.worker_count for c in cells.values())
+        if packed != wl.spec.worker_count:
+            raise s.ConflictError(
+                f"elastic workload requires {wl.spec.worker_count} workers across its cells, not {packed}"
+            )
+    elif wl.spec.cell_group_count != len(cells):
+        raise s.ConflictError(f"workload requires {wl.spec.cell_group_count} cells, not {len(cells)}")
     return cells
 
 
 async def _revalidate(service, tx, wl: s.WorkloadRecord, members, *, is_group: bool) -> None:
     if service.scheduler is None:
+        # Without a placement decision there is no evidence that sharing a cell is safe.
+        # Calendar expiry alone does not confirm the previous occupant has stopped.
+        requested = {m.cell_id for m in members}
+        if any(ls.cell_id in requested for ls in await tx.list_leases(states=s.ACTIVE_LEASE_STATES)):
+            raise s.ConflictError("cannot admit a lease on an occupied cell without scheduler validation")
         return
-    if (policy := await tx.get_policy(wl.org_id, wl.project_id)) is not None:
-        service._validate_workload_policy(wl.spec, policy)
+    if service.governance_enabled:
+        await service._require_registered_scope(tx, wl.org_id, wl.project_id)
+    policy = await tx.get_policy(wl.org_id, wl.project_id)
     budget = await tx.get_budget(wl.org_id, wl.project_id)
     active = [c for c in await tx.list_leases() if c.state in s.ACTIVE_LEASE_STATES]
     active_ids = {a.workload_id for a in active}
-    ctx = await service._load_policy_context(
-        tx,
-        budgets=() if budget is None else (budget,),
-        quotas=await tx.list_quotas(org_id=wl.org_id),
-        policies=() if policy is None else (policy,),
+    jobs = await tx.list_workloads()
+    # An edit can change the winning band. Even without an edit, FIFO aging can
+    # change the head of this principal's queue between proposal and commit.
+    contested = any(
+        w.state is s.WorkloadState.PENDING
+        and w.schedulable
+        and (w.priority_change or (w.id != wl.id and w.created_by == wl.created_by))
+        for w in jobs
     )
-    wls = [w for w in await tx.list_workloads() if w.id == wl.id or w.id in active_ids]
-    validation = service.scheduler.schedule(wls, await tx.list_cells(), leases=active, **ctx)
+    if contested:
+        ctx = await service._load_policy_context(tx)
+        wls = [w for w in jobs if w.state is not s.WorkloadState.PENDING or w.preemption_id is None]
+        users = await tx.list_users() if service.governance_enabled else []
+    else:
+        ctx = await service._load_policy_context(
+            tx,
+            budgets=() if budget is None else (budget,),
+            quotas=await tx.list_quotas(org_id=wl.org_id),
+            policies=() if policy is None else (policy,),
+        )
+        wls = [w for w in jobs if w.id == wl.id or w.id in active_ids]
+        users = None
+    wls, blocked = await service._screen_local_queue(tx, wls, ctx["policies"], users=users)
+    if wl.id in blocked:
+        raise s.ConflictError(blocked[wl.id].message)
+    supply = await service._screen_supply(tx, await tx.list_cells())
+    validation = service._plan_queue(wls, supply, active, ctx, users)
     placement = next((c for c in validation.placements if c.workload_id == wl.id), None)
     prefix = "lease group" if is_group else "lease"
-    infeas = validation.infeasibilities[0].message if validation.infeasibilities else None
+    infeas = next((f.message for f in validation.infeasibilities if f.workload_id == wl.id), None)
     if not is_group:
         ls = members[0]
-        if placement is None or placement.lease.cell_id != ls.cell_id:
+        if placement is None or len(placement.all_leases) != 1 or placement.lease.cell_id != ls.cell_id:
             raise s.ConflictError(infeas or "placement decision is no longer immediately admissible")
         if placement.lease.lease_id != ls.id:
             raise s.ConflictError("lease identifier does not match the current placement decision")
@@ -123,20 +160,56 @@ class LeasesMixin:
     ) -> s.WorkloadRecord:
         leader = members[0]
         multi = len(members) > 1
+        # Keep PostgreSQL advisory locks ordered. SQLite repositories share no
+        # such lock, so the insert below must enforce uniqueness at write time.
+        identifiers = {member.id for member in members}
+        if len(identifiers) != len(members):
+            raise s.ConflictError("lease group members must have distinct lease identifiers")
+        for lease_id in sorted(identifiers):
+            await tx.get_idempotency("fleet", "lease.identifier", lease_id)
+            if await tx.get_lease(lease_id) is not None:
+                raise s.ConflictError("lease identifier already exists")
+        # Also covers atomic expansion, which bypasses the standalone lease validator.
+        landed = [cells[m.cell_id] for m in members]
+        if self.scheduler is None and any(automatic(cell) for cell in landed):
+            raise s.ConflictError("automatic capacity requires scheduler validation")
+        await self._require_current_placement(tx, workload, landed)
+        await self._require_automatic_placement(tx, workload, landed)
         moment = now or s.utcnow()
+        if (approval := workload.training_output) is not None:
+            prior = await tx.list_leases(workload_id=workload.id)
+            if approval.expired(s.utcnow()):
+                raise s.ConflictError("Training evaluation approval expired before placement")
+            estimates = [m.reserved_cost for m in members]
+            total = s.costing.total(*(ls.settled_cost for ls in prior), *estimates)
+            if any(cost <= 0 for cost in estimates) or total > approval.max_estimated_cost_usd:
+                raise s.ConflictError("Lease would exceed the approved evaluation estimate or is unpriced")
+            if any(cells[m.cell_id].capacity_class is not s.rec.CapacityClass.SPOT for m in members):
+                raise s.ConflictError("Training evaluation requires Spot capacity")
+            for member in members:
+                cell = cells[member.cell_id]
+                if s.accelerator_unit_price(cell.unit_prices, capacity=cell.capacity) is None:
+                    raise s.ConflictError("Training evaluation requires a priced accelerator")
+        await self._activate_reservation(tx, principal, workload, [cells[m.cell_id] for m in members])
         admitted = await self._transition_workload(
             tx, principal, workload, s.WorkloadState.ADMITTED, "workload.admitted"
         )
         s.ensure_workload_transition(admitted.state, s.WorkloadState.LEASED)
         for m in members:
             await self._clear_autoscale_request_ownership(tx, cells[m.cell_id], admitted.id, moment)
-            await tx.put_lease(m)
+            try:
+                await tx.insert_lease(m)
+            except LeaseAlreadyExists as exc:
+                raise s.ConflictError("lease identifier already exists") from exc
         upd = {
             "state": s.WorkloadState.LEASED,
             "lease_id": leader.id,
             "lease_ids": tuple(m.id for m in members) if multi else (),
             "dispatch_reservation": None,
             "preemption_id": None,
+            # Retire the owner's wait in the admission commit, never after dispatch can begin.
+            "reclaim_deadline_at": None,
+            "reclaim_requested_by": None,
             "autoscale_block_reason": None,
             "queue_admission_denial": None,
             "scheduling_reason": None,
@@ -237,18 +310,9 @@ class LeasesMixin:
                     stored.append(orig)
                 return tuple(stored), True
             wl = await _validate_pending_wl(self, tx, leader, prefix="lease group")
-            if wl.spec.placement is not s.PlacementMode.ELASTIC and wl.spec.cell_group_count != len(members):
-                raise s.ConflictError(f"workload requires {wl.spec.cell_group_count} cells, not {len(members)}")
             if any(m.generation != wl.generation for m in members):
                 raise s.ConflictError("lease group generation does not match the workload generation")
             cells = await _validate_cells(self, tx, wl, members)
-            if (
-                wl.spec.placement is s.PlacementMode.ELASTIC
-                and (packed := sum(c.worker_count for c in cells.values())) != wl.spec.worker_count
-            ):
-                raise s.ConflictError(
-                    f"elastic workload requires {wl.spec.worker_count} workers across its cells, not {packed}"
-                )
             await _revalidate(self, tx, wl, members, is_group=True)
             updated = await self._commit_leased_workload(tx, principal, wl, members, cells, group_meta=True)
             await self._record_idempotency(tx, scope, "lease.group.create", key, fp, "workload", updated.id)
@@ -260,6 +324,8 @@ class LeasesMixin:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self.repository.transaction() as tx:
             lease = s.require_record(await tx.get_lease(lease_id), "lease", lease_id)
+            if target not in s.ACTIVE_LEASE_STATES:
+                raise s.ConflictError("ending a lease requires workload settlement or fenced finalization")
             try:
                 s.ensure_lease_transition(lease.state, target)
             except s.InvalidTransition as exc:

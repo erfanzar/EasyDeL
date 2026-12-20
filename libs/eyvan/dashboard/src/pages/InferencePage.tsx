@@ -7,6 +7,7 @@ import * as Ic from "lucide-react";
 import { useMemo } from "react";
 
 import { workloadStatus } from "../api/client";
+import { InferenceApproval, type InferenceApprovalAccess } from "../components/InferenceApproval";
 import {
   InferenceDeploymentDrawer,
   type InferenceDeploymentDraftPrefill,
@@ -43,6 +44,7 @@ export interface InferencePageProps {
   onAttachEvals: (target: AttachEvalsTarget) => void;
   onNotify?: (message: string) => void;
   canSubmit?: boolean;
+  approvalAccess?: InferenceApprovalAccess;
   refreshRevision?: number;
   loadInferenceDeployments?: (signal?: AbortSignal) => Promise<T.InferenceDeploymentListItem[]>;
   onCreateInferenceDeployment?: (
@@ -503,6 +505,18 @@ export function InferencePage(p: InferencePageProps) {
           {canSubmit &&
             p.onCreateInferenceDeployment &&
             S.uiBtn(Ic.Rocket, "Promote to Fleet", () => promoteWorkflow(wf), "sm", busy)}
+          {canSubmit && p.approvalAccess && (
+            <InferenceApproval
+              key={JSON.stringify([
+                p.approvalAccess.subject,
+                p.approvalAccess.orgId,
+                p.approvalAccess.projectId,
+                wf.latest_version,
+              ])}
+              access={p.approvalAccess}
+              workflow={wf}
+            />
+          )}
           {S.uiBtn(Ic.Target, "Attach Evals", () => p.onAttachEvals({ inferenceWorkflowId: wf.id }), "attach")}
           {wf.can_manage && S.uiBtn(Ic.Pencil, "Edit", editWf, "sm", busy)}
           {S.uiBtn(Ic.Eye, "Inspect", openWf, "sm")}

@@ -267,6 +267,49 @@ def test_native_slice_retires_started_workers_when_a_fanout_submission_fails() -
             client.close()
 
 
+@pytest.mark.parametrize(("host", "key"), [(0, "x" * 256), (1, "save")])
+def test_chip_checkpoint_keeps_host_for_replay_polling_and_cleanup_after_reopen(host: int, key: str) -> None:
+    endpoints = ("http://worker-a:8100", "http://worker-b:8100")
+    source = f"job-a1-g2-tpuhost{host}"
+    output = "gs://bucket/checkpoint"
+    launched: set[tuple[str, str]] = set()
+    seen: list[str] = []
+
+    def worker(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        path = request.url.path
+        if path.endswith("/checkpoint"):
+            assert path == f"/api/v1/workloads/{source}/checkpoint"
+            payload = _payload(request)
+            assert payload["output_uri"] == output
+            mutation = _json_object(payload["mutation"])
+            assert (mutation["generation"], mutation["fencing_token"]) == (2, "lease")
+            job = _json_string(mutation["idempotency_key"])
+            launched.add((request.url.host, job))
+            return httpx.Response(200, json={"remote_id": job})
+        if request.method == "GET":
+            job = path.rsplit("/", 1)[-1]
+            status = "SUCCEEDED" if (request.url.host, job) in launched else "NOT_FOUND"
+            return httpx.Response(200, json={"remote_id": job, "status": status, "message": status})
+        assert path.endswith("/retire") and (request.url.host, path.split("/")[-2]) in launched
+        return httpx.Response(200, json={})
+
+    with _client(endpoints[0], worker) as a, _client(endpoints[1], worker) as b:
+        context = _context(key=key, generation=2, token="lease")
+        executor = NativeSliceExecutor(endpoints, secret="worker-secret", clients=[a, b])
+        hook_id = executor.checkpoint(source, hook="save", output_uri=output, context=context)
+        reopened = NativeSliceExecutor(endpoints, secret="worker-secret", clients=[a, b])
+        assert reopened.status(hook_id)["status"] is ExecutionWorkloadStatus.SUCCEEDED
+        second = _context(key="next-save", generation=2, token="lease")
+        next_id = reopened.checkpoint(source, hook="save", output_uri=output, context=second)
+        assert next_id != hook_id
+        assert reopened.checkpoint(source, hook="save", output_uri=output, context=context) == hook_id
+        assert reopened.checkpoint(source, hook="save", output_uri=output, context=second) == next_id
+        reopened.retire(hook_id, _context(key="cleanup", generation=2, token="lease"))
+        assert seen == [httpx.URL(endpoints[host]).host] * 6
+        assert len(launched) == 2
+
+
 def test_native_slice_checkpoint_cleanup_rolls_back_under_its_own_key() -> None:
     first_requests: list[httpx.Request] = []
 
