@@ -21,7 +21,7 @@ with an environment over multiple turns:
     reset() → model generates → env.step() → model generates → ... → done
 
 The agent can use tools (e.g. Python code execution) to solve problems.
-Rewards come from the environment at episode termination — typically by
+Rewards come from the environment at episode termination - typically by
 checking whether the agent's final answer matches the ground truth.
 
 How it works:

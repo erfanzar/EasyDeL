@@ -2,7 +2,7 @@
   <img src="images/spectrax-logo.png" alt="SpectraX" width="360">
 </p>
 
-<p align="center"><b>True MPMD pipeline parallelism for JAX — with an eager module API.</b></p>
+<p align="center"><b>True MPMD pipeline parallelism for JAX - with an eager module API.</b></p>
 
 <p align="center">
 <a href="#quick-start">Quick&nbsp;Start</a> ·
@@ -18,15 +18,15 @@
 
 SpectraX is a JAX-native neural-network library built around **true MPMD
 pipeline parallelism**. Each physical rank compiles and runs its own XLA
-program — no shared `shard_map` HLO, no SPMD-same-shape constraint.
+program - no shared `shard_map` HLO, no SPMD-same-shape constraint.
 Heterogeneous stages (embed → blocks → head), multimodal stage regions
 (vision V0→V3, text T0→T3, …), nine pipeline schedules (GPipe, 1F1B,
 ZeroBubble, Interleaved, DualPipeV, …), and a unified `spx.run()` /
 `spx.jit()` entry point that dispatches to SPMD or MPMD from the same
 training script.
 
-The module API is eager and debuggable — subclass `Module`, override
-`forward`, call `model(x)` — but every `Module` is a JAX pytree, so
+The module API is eager and debuggable - subclass `Module`, override
+`forward`, call `model(x)` - but every `Module` is a JAX pytree, so
 `jax.jit`, `jax.grad`, and `jax.tree.map` work directly.
 
 > **Used in production.** [EasyDeL](https://github.com/erfanzar/EasyDeL)
@@ -43,7 +43,7 @@ The module API is eager and debuggable — subclass `Module`, override
   sequence, so multimodal models can lay out vision and text pipelines
   independently instead of pretending they are one long stack.
 * Forward, backward, and schedule cells all run through the same true
-  MPMD dispatcher — no hidden shard-map fallback when gradients start.
+  MPMD dispatcher - no hidden shard-map fallback when gradients start.
 * MPMD stage meshes drop the pipeline axis before inner SPMD layout,
   keeping FSDP/TP/EP constraints stage-local and cache-friendly.
 
@@ -99,7 +99,7 @@ def loss_fn(m, x, y):
 loss, grads = loss_fn(model, jnp.ones((8, 16)), jnp.zeros((8, 4)))
 ```
 
-### 2 · Marker-based MPMD — split a function into per-rank programs
+### 2 · Marker-based MPMD - split a function into per-rank programs
 
 ```python
 from spectrax.runtime.mpmd import sxjit, sxstage_iter
@@ -111,7 +111,7 @@ mesh = spx.create_mesh(axis_dims=(4, 1, -1, 1, 1, 1), mpmd_axis="pp")
 @sxjit(mesh=mesh, schedule=Std1F1B(microbatches=8))
 def pipeline_fwd(model, x):
     x = model.embed(x)                                 # stage 0
-    x = sxstage_iter(x, sharding=P("fsdp", None, "tp"))   # boundary — declares the
+    x = sxstage_iter(x, sharding=P("fsdp", None, "tp"))   # boundary - declares the
                                                        # activation sharding the
                                                        # next stage receives
     x = model.blocks[0](x)                             # stage 1
@@ -123,21 +123,21 @@ def pipeline_fwd(model, x):
 
 `sxjit` traces, splits the jaxpr at `sxstage_iter` markers, and
 compiles **one XLA executable per stage / rank**. Each rank only
-sees its own sub-graph — true MPMD, not SPMD.
+sees its own sub-graph - true MPMD, not SPMD.
 
 Each marker is functionally the identity but accepts two optional
 keywords:
 
 | Arg         | Purpose                                                                                                                              |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `stage=`    | Integer hint for the stage index (validation / debugging only — the cluster splitter partitions purely by marker order).             |
+| `stage=`    | Integer hint for the stage index (validation / debugging only - the cluster splitter partitions purely by marker order).             |
 | `sharding=` | `PartitionSpec` declaring the activation layout that flows across this boundary. The compiler honors it during cross-rank transport. |
 
 This is the same pattern EasyDeL uses to keep activation sharding
-stable across stage boundaries — see
+stable across stage boundaries - see
 `easydel.infra.base_module._maybe_emit_stage_boundary`.
 
-### 3 · Stage regions — multimodal pipelines without fake stages
+### 3 · Stage regions - multimodal pipelines without fake stages
 
 `sxstage_iter` marks a linear sequence. `sxstage_region` marks a
 region-local sequence. That is the difference between accidentally
@@ -187,7 +187,7 @@ are scoped to the text region. Each region can use its own schedule,
 boundary shardings, and logical stage count, while the outer MPMD
 `spx.jit` / `sxjit` still compiles true per-rank programs.
 
-### 4 · One-call MPMD training — `spx.run`
+### 4 · One-call MPMD training - `spx.run`
 
 ```python
 from spectrax.sharding import logical_axis_rules
@@ -206,10 +206,10 @@ with logical_axis_rules(FSDP_TP_RULES), mesh:
     )
 ```
 
-Drop `mpmd_axis="pp"` and the same code path runs under pure SPMD —
+Drop `mpmd_axis="pp"` and the same code path runs under pure SPMD -
 same model, same script, no rewrites.
 
-### 5 · Deferred initialization — infer shapes at runtime
+### 5 · Deferred initialization - infer shapes at runtime
 
 ```python
 model = nn.Sequential(
@@ -225,8 +225,8 @@ y = model(jnp.zeros((8, 128)))         # weight shapes resolved here
 ## MPMD Runtime
 
 SpectraX implements **true MPMD**: each physical rank compiles and
-executes its own distinct JAX program. This is not SPMD-with-barriers
-— stages can have different classes, different parameter shapes, and
+executes its own distinct JAX program. This is not SPMD-with-barriers -
+stages can have different classes, different parameter shapes, and
 different I/O shapes.
 
 The public MPMD surface is intentionally narrow and honest:
@@ -235,7 +235,7 @@ MPMD mesh, and `MpmdPipelineExecutor` all route through the true MPMD
 runtime. SPMD-only helpers reject MPMD-tagged meshes instead of
 silently taking a shard-map or host-jit fallback.
 
-### `spx.run` — the unified entry point
+### `spx.run` - the unified entry point
 
 `spx.run` routes to SPMD (`pjit`) or MPMD (`sxcall`) based on the mesh:
 
@@ -244,7 +244,7 @@ spx.run(
     model,
     inputs=x,                # microbatched along leading axis
     targets=y,
-    mesh=mesh,               # SpxMesh — mpmd_axis decides the path
+    mesh=mesh,               # SpxMesh - mpmd_axis decides the path
     mode="train",            # "forward" | "train"
     loss_fn=ce_loss,
     microbatches=8,
@@ -254,8 +254,8 @@ spx.run(
 
 | Mesh type        | What happens                                             |
 | ---------------- | -------------------------------------------------------- |
-| `mpmd_axis=None` | Pure SPMD — `pjit` with FSDP/TP via logical axis rules   |
-| `mpmd_axis="pp"` | True MPMD — auto-split into stages, per-rank compilation |
+| `mpmd_axis=None` | Pure SPMD - `pjit` with FSDP/TP via logical axis rules   |
+| `mpmd_axis="pp"` | True MPMD - auto-split into stages, per-rank compilation |
 
 For `mode="train"`, `inputs`/`targets` accept arrays, tuples, or dicts;
 SpectraX threads them into `model.forward(...)` and `loss_fn(...)`.
@@ -267,7 +267,7 @@ SpectraX threads them into `model.forward(...)` and `loss_fn(...)`.
 | `sxcall`                      | Execute a `PipelineSequential` through the same scheduled MPMD dispatcher used by `sxjit`.        |
 | `sxjit`                       | Decorator: trace -> split at `sxstage_iter` markers -> compile one XLA executable per stage/rank. |
 | `sxgrad` / `sxvalue_and_grad` | Schedule-faithful gradients of an `sxjit` function.                                               |
-| `treduce`                     | Schedule-driven microbatch reduction — binds a body + schedule into the traced jaxpr.             |
+| `treduce`                     | Schedule-driven microbatch reduction - binds a body + schedule into the traced jaxpr.             |
 | `sxstage_iter`                | Marker primitive for stage boundaries inside `sxjit`.                                             |
 | `sxstage_region`              | Region marker for multimodal/branched pipelines that need independent logical stage sequences.    |
 | `spx.assign_stage`            | Context manager that stamps subsequently-created variables with a `(current, total)` stage tag.   |
@@ -316,20 +316,20 @@ for sc in [
 Pass the chosen schedule to `spx.run`, `spx.jit`, `sxcall`, or `sxjit`:
 
 ```python
-# spx.run — picks SPMD or MPMD by mesh
+# spx.run - picks SPMD or MPMD by mesh
 loss, grads = spx.run(
     model, inputs=x, targets=y, mesh=mesh,
     mode="train", loss_fn=ce_loss,
     microbatches=m, schedule=Std1F1B(m),
 )
 
-# sxcall — explicit MPMD on a PipelineSequential
+# sxcall - explicit MPMD on a PipelineSequential
 loss, grads = sxcall(
     model, (x, y),
     mesh=mpmd_mesh, schedule=ZeroBubbleH1(m), loss_fn=ce_loss,
 )
 
-# sxjit — marker-based MPMD compile
+# sxjit - marker-based MPMD compile
 @sxjit(mesh=mesh, schedule=InterleavedH1(m, virtual_stages=2))
 def step(model, x):
     ...
@@ -366,7 +366,7 @@ model = PipelineSequential(
 
 `spx.run` also auto-splits homogeneous stacks: it detects a
 `ModuleList` named `blocks` and slices it evenly across pipeline
-stages — no pipeline-aware bookkeeping in user code.
+stages - no pipeline-aware bookkeeping in user code.
 
 ---
 
@@ -392,7 +392,7 @@ Pre-baked symbolic shapes ship for the common cases:
 `ColumnWise`, `Replicated`, plus an `Expert*` family for MoE.
 
 This is the same axis system EasyDeL uses to ship 77 model families
-without per-model sharding code — see
+without per-model sharding code - see
 [`easydel.axis`](https://github.com/erfanzar/EasyDeL-SpecTrax/blob/main/easydel/axis.py)
 for an example of registering a domain-specific axis token (`ATTN_DP`)
 that shadows `DP` only for KV-cache placement.
@@ -403,7 +403,7 @@ that shadows `DP` only for KV-cache placement.
 
 | Transform                                                      | What it does                                              |
 | -------------------------------------------------------------- | --------------------------------------------------------- |
-| `spx.jit`                                                      | `mutable=` + `mesh=` + `schedule=` — one entry, SPMD/MPMD |
+| `spx.jit`                                                      | `mutable=` + `mesh=` + `schedule=` - one entry, SPMD/MPMD |
 | `spx.grad` / `spx.value_and_grad`                              | `wrt=` selector picks the differentiated subset           |
 | `spx.vmap`                                                     | module states passed with `in_axes=None` automatically    |
 | `spx.scan` / `spx.remat_scan`                                  | module-aware loops, optionally checkpointed               |
@@ -419,18 +419,18 @@ ones: `mutable=`, `mesh=`, and `schedule=`. The mesh decides where the
 call goes:
 
 ```python
-@spx.jit                                 # plain jax.jit — no mesh
+@spx.jit                                 # plain jax.jit - no mesh
 def fwd(model, x): return model(x)
 
 @spx.jit(mutable="batch_stats")          # writes to "batch_stats" survive the call
 def train_bn(model, x):
     return ((model(x)) ** 2).mean()
 
-@spx.jit(mesh=spmd_mesh)                 # SPMD pjit — uses spmd_mesh
+@spx.jit(mesh=spmd_mesh)                 # SPMD pjit - uses spmd_mesh
 def fwd(model, x): return model(x)
 
 @spx.jit(mesh=mpmd_mesh, schedule=Std1F1B(microbatches=8))
-def step(model, x):                      # MPMD — internally calls sxjit
+def step(model, x):                      # MPMD - internally calls sxjit
     x = model.embed(x)
     x = sxstage_iter(x)
     x = model.blocks[0](x)
@@ -448,7 +448,7 @@ def step(model, x):                      # MPMD — internally calls sxjit
 | `keep_unused`, `device`, `backend`, `inline`, `compiler_options` | Forwarded to `jax.jit`. Rejected with a clear error when `mesh` is MPMD (no analog in `sxjit`).                                                                |
 
 When `mutable=` is set, the compiled function takes the form
-`(states, stripped_args, stripped_kwargs)` internally — `static_argnums`
+`(states, stripped_args, stripped_kwargs)` internally - `static_argnums`
 and `donate_argnums` index into that 3-tuple, so prefer the
 `*_argnames` variants whenever possible.
 
@@ -568,7 +568,7 @@ single-Module forward passes to multi-device MPMD pipeline training:
 | [`04_surgery/`](examples/04_surgery/)                           | Selectors, LoRA injection, FP8, freezing, swapping                  |
 | [`05_shardings/`](examples/05_shardings/)                       | FSDP, TP, hybrid sharding, logical axis rules                       |
 | [`06_spmd_scheduled/`](examples/06_spmd_scheduled/)             | Pipeline runtime with all schedules                                 |
-| [`07_mpmd/`](examples/07_mpmd/)                                 | Real MPMD pipeline via `spx.run` / `sxjit` — train, forward, decode, stage regions, stage-local meshes |
+| [`07_mpmd/`](examples/07_mpmd/)                                 | Real MPMD pipeline via `spx.run` / `sxjit` - train, forward, decode, stage regions, stage-local meshes |
 
 ```bash
 python -m examples.01_basics.02_training_loop
@@ -586,7 +586,7 @@ to one device.
 
 ## Used by
 
-* **[EasyDeL](https://github.com/erfanzar/EasyDeL)** — production
+* **[EasyDeL](https://github.com/erfanzar/EasyDeL)** - production
   training/serving framework for LLMs, multimodal models, and vision
   models. SpectraX is the NN core; EasyDeL adds the model zoo
   (Llama, Qwen3, DeepSeek-V3, Gemma, GPT-OSS, Mamba, Whisper, …),
@@ -619,7 +619,7 @@ If your project uses SpectraX, open a PR to add it here.
    `iter_variables(select=...)`.
 7. **Symbolic sharding tokens.** Layer code says `BATCH`, `EMBED`,
    `TP`; `PartitionManager` resolves the active mesh at runtime.
-   Decode-mode overrides flow through the same tokens — no
+   Decode-mode overrides flow through the same tokens - no
    per-mode forking in layer code.
 
 ---

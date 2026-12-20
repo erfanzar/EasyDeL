@@ -278,7 +278,7 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
     def candidate_cfgs_gpu(self, inv: Invocation[StateSpaceV2Config, Array]):
         """Generate GPU candidates for TileLang and XLA SSM2.
 
-        Tunable knob: ``block_e`` — tile size along the head_dim axis
+        Tunable knob: ``block_e`` - tile size along the head_dim axis
         for the silu_gate / rmsnorm_silu_gate helper applied after the
         scan. Sweep {64, 128, 256}; 64 helps small heads (head_dim<=64),
         256 amortises fixed cost on wide heads (>=128).

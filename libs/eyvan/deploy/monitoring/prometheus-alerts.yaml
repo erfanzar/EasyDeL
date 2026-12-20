@@ -2,7 +2,7 @@
 #
 # Every metric name and label value below was verified against
 # eyvan/_internal/observability.py and the settlement/export path on
-# 2026-09-07. Thresholds are starting points for a small research fleet —
+# 2026-09-07. Thresholds are starting points for a small research fleet -
 # adjust per deployment, and confirm the `job` label matches your scrape
 # config. The plane serves /metrics on its metrics port (token-protected;
 # see docs/operate.md).

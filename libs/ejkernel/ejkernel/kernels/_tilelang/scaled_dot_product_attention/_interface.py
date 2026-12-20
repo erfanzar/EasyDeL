@@ -14,7 +14,7 @@
 
 """Tile-lang scaled_dot_product_attention.
 
-SDPA on GPU *is* FlashAttention-2 — materialising the full N×N attention
+SDPA on GPU *is* FlashAttention-2 - materialising the full N×N attention
 matrix is not viable. This surface forwards directly onto the
 feature-complete tile-lang FlashAttention kernels: ``attention_mask``,
 ``bias`` / ``init_bias``, ``sliding_window``, ``causal`` and ``softmax_scale``
@@ -61,7 +61,7 @@ def scaled_dot_product_attention(
 
     Raises:
         EjkernelRuntimeError: if ``cum_seqlens_q`` / ``cum_seqlens_k`` is
-            supplied — ragged-packed attention is not implemented (the
+            supplied - ragged-packed attention is not implemented (the
             FlashAttention kernel rejects it for the same reason).
     """
     if cum_seqlens_q is not None or cum_seqlens_k is not None:

@@ -72,7 +72,7 @@ def train(learning_rate: float, warmup_steps: int, run_name: str) -> dict:
     #   trainer = ed.SFTTrainer(arguments=args, model=model, train_dataset=ds, ...)
     #   output = trainer.train()
     #   final_loss = float(output.metrics["loss"])
-    final_loss = 0.0  # placeholder — return your real final metric
+    final_loss = 0.0  # placeholder - return your real final metric
 
     return {
         "run": run_name,

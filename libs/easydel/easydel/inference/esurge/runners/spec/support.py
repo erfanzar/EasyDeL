@@ -18,10 +18,10 @@ The runner-native drafter path implements draft/verify/commit inline in
 :class:`~easydel.inference.esurge.runners.model_runner.eSurgeRunner`. The
 helpers here are model-agnostic:
 
-- :class:`SpecDecodeStats` — per-generation acceptance/throughput statistics.
-- :func:`default_assistant_layer_mapping` — heuristic assistant-layer to
+- :class:`SpecDecodeStats` - per-generation acceptance/throughput statistics.
+- :func:`default_assistant_layer_mapping` - heuristic assistant-layer to
   target-layer mapping for cross-model drafters (e.g. Gemma4 Assistant).
-- :func:`build_target_kv_pairs` — gather per-assistant-layer ``(K, V)``
+- :func:`build_target_kv_pairs` - gather per-assistant-layer ``(K, V)``
   tensors out of a target model's (possibly paged/hybrid) KV cache.
 """
 
@@ -200,8 +200,8 @@ def build_target_kv_pairs(
 ) -> list[tuple[Array, Array] | None]:
     """Extract per-assistant-layer ``(K, V)`` from a target KV cache.
 
-    The Gemma4 Assistant consumes a ``target_key_value_pairs`` list —
-    one ``(K, V)`` tuple per assistant layer — sourced from the target
+    The Gemma4 Assistant consumes a ``target_key_value_pairs`` list -
+    one ``(K, V)`` tuple per assistant layer - sourced from the target
     model's KV cache. This controller reads the target cache's
     per-layer views and gathers the K/V tensors for the target layers
     named in ``layer_mapping``.
@@ -227,7 +227,7 @@ def build_target_kv_pairs(
 
     Returns:
         A list of ``(K, V)`` tuples (or ``None`` for any target layer
-        that has no K/V — e.g. a linear-attention layer in a hybrid
+        that has no K/V - e.g. a linear-attention layer in a hybrid
         target). The list length equals ``len(layer_mapping)``.
 
     Raises:

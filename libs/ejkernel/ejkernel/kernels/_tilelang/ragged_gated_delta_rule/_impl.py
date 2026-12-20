@@ -144,7 +144,7 @@ def _get_ragged_bwd_ffi(NT, H, Dq, Dv, NS, NR, use_decay, use_qk_l2norm, dtype):
 def _get_decode_bwd_ffi(NT, H, Dq, Dv, NS, use_decay, use_qk_l2norm, dtype):
     """Return (possibly cached) decode-backward FFI for given static shapes.
 
-    Outputs: ``(dQ, dK, dV, dBeta, dDecay, dState0)`` — same layout as the
+    Outputs: ``(dQ, dK, dV, dBeta, dDecay, dState0)`` - same layout as the
     ragged-backward variant but without ``QueryStartLoc`` in the input signature.
     """
     key = ("decode_bwd", NT, H, Dq, Dv, NS, bool(use_decay), bool(use_qk_l2norm), str(jnp.dtype(dtype)))
@@ -260,8 +260,8 @@ def _ragged_gdr_fwd(
 ):
     """VJP forward rule for :func:`_ragged_gdr_core`.
 
-    Same routing logic as the primal but also retains ``hscan`` — the
-    hidden-state scan buffer materialised by the forward kernel — in the
+    Same routing logic as the primal but also retains ``hscan`` - the
+    hidden-state scan buffer materialised by the forward kernel - in the
     residuals.  The scan buffer has shape:
 
     * Decode path: ``[num_tokens, NT+1+(NT%2), num_heads, Dq, Dv]`` fp32.
@@ -401,7 +401,7 @@ def ragged_gdr_tilelang(
     *,
     use_qk_l2norm: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
-    """Ragged Gated Delta Rule — handles decode and prefill in a single call.
+    """Ragged Gated Delta Rule - handles decode and prefill in a single call.
 
     Wraps :func:`_ragged_gdr_core` (which has a registered VJP) with
     bookkeeping for optional decay and L2-normalisation.
@@ -430,7 +430,7 @@ def ragged_gdr_tilelang(
         use_qk_l2norm: Whether to L2-normalise Q and K before the inner product.
 
     Returns:
-        ``(output, final_state)`` — see :func:`_ragged_gdr_core`.
+        ``(output, final_state)`` - see :func:`_ragged_gdr_core`.
 
     Raises:
         RuntimeError: if ``tilelang`` or ``jax_tvm_ffi`` are not available.

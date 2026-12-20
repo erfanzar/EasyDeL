@@ -6,7 +6,7 @@
 
 Each stage is a small transformer-ish block (RMSNorm + MLP) stacked
 a couple of times per stage. The GPipe schedule runs all forwards
-first, then all backwards — simple and memory-heavy. The bubble
+first, then all backwards - simple and memory-heavy. The bubble
 ratio is ``(n-1)/(m+n-1)``.
 
 Run::

@@ -9,7 +9,7 @@ individual :class:`~spectrax.Variable`. The returned
 :class:`_VarHookHandle` carries a :meth:`~_VarHookHandle.remove`
 method so hooks can be cleanly detached when no longer needed.
 
-Observers do not fire under spectrax transforms — writes there are
+Observers do not fire under spectrax transforms - writes there are
 intercepted by the transform machinery before observers would
 otherwise run.
 """

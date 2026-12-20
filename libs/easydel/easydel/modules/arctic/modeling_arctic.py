@@ -22,17 +22,17 @@ attention/MLP residual path on MoE layers.
 
 Exports:
 
-- :class:`ArcticAttention` — sliding-window-aware GQA attention.
-- :class:`ArcticMLP` — dense SwiGLU FFN.
-- :class:`ArcticMLPMoE` — expert-parallel SwiGLU FFN used inside MoE layers.
-- :class:`ArcticMoeBlock` — top-k router + expert dispatch (or dense MLP for
+- :class:`ArcticAttention` - sliding-window-aware GQA attention.
+- :class:`ArcticMLP` - dense SwiGLU FFN.
+- :class:`ArcticMLPMoE` - expert-parallel SwiGLU FFN used inside MoE layers.
+- :class:`ArcticMoeBlock` - top-k router + expert dispatch (or dense MLP for
   non-MoE layers).
-- :class:`ArcticDecoderLayer` — one decoder layer with optional parallel
+- :class:`ArcticDecoderLayer` - one decoder layer with optional parallel
   attention/MLP residual.
-- :class:`ArcticModel` — ``BASE_MODULE`` registration.
-- :class:`ArcticForCausalLM` — ``CAUSAL_LM`` registration with auxiliary
+- :class:`ArcticModel` - ``BASE_MODULE`` registration.
+- :class:`ArcticForCausalLM` - ``CAUSAL_LM`` registration with auxiliary
   load-balancing loss.
-- :class:`ArcticForSequenceClassification` — ``SEQUENCE_CLASSIFICATION``
+- :class:`ArcticForSequenceClassification` - ``SEQUENCE_CLASSIFICATION``
   registration.
 """
 
@@ -579,7 +579,7 @@ class ArcticDecoderLayer(spx.Module):
       (``residual_layernorm``) and a residual ``ArcticMLP`` (with
       ``is_residual_mlp=True``, intermediate width = ``hidden_size``) run in
       parallel to the MoE block, both reading the post-attention residual
-      stream. The three contributions — attention, residual MLP, MoE — are
+      stream. The three contributions - attention, residual MLP, MoE - are
       summed before the layer output.
 
     Attention is the GQA / sliding-window block from
@@ -963,7 +963,7 @@ class ArcticModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

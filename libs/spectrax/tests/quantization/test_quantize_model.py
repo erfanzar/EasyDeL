@@ -7,7 +7,7 @@
 The property that matters most here is that a stamped rule *survives
 tracing*. A plan that is visible to an eager call but lost inside
 ``spx.jit`` or ``spx.grad`` produces a model that reports itself as
-quantized while training at full precision — silently, and only
+quantized while training at full precision - silently, and only
 detectable by comparing gradients. Several tests below exist purely to
 close off that failure mode.
 """
@@ -55,7 +55,7 @@ class _Block(spx.Module):
 
 
 class _Net(spx.Module):
-    """Embedding, a stack of blocks, and a head — enough to test path selectivity."""
+    """Embedding, a stack of blocks, and a head - enough to test path selectivity."""
 
     def __init__(self, width: int, depth: int, rngs: spx.Rngs):
         """Build the network.

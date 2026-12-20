@@ -133,7 +133,7 @@ class WandBBackend(BaseBackend):
         wandb.log({tag: table}, step=step)
 
     def flush(self) -> None:
-        """No-op — W&B handles its own flushing."""
+        """No-op - W&B handles its own flushing."""
         pass
 
     def close(self) -> None:

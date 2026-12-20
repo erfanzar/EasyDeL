@@ -199,11 +199,11 @@ def unified_attention(
         queries: ``(total_tokens, num_q_heads, head_dim, dtype)``.
         key_cache: paged K cache ``(num_blocks, block_size, num_kv_heads, head_dim, dtype)``.
         value_cache: paged V cache, same shape as ``key_cache``.
-        kv_lens: int32 ``(num_seqs,)`` — total KV length (context + query) per
+        kv_lens: int32 ``(num_seqs,)`` - total KV length (context + query) per
             sequence.
-        block_tables: int32 ``(num_seqs, max_blocks_per_seq)`` — physical block
+        block_tables: int32 ``(num_seqs, max_blocks_per_seq)`` - physical block
             indices for each logical block of each sequence.
-        query_start_loc: int32 ``(num_seqs+1,)`` — cumulative query token
+        query_start_loc: int32 ``(num_seqs+1,)`` - cumulative query token
             offsets (``query_start_loc[s]`` is the first query token of seq
             ``s``).
         alibi_slopes: optional float ``(num_q_heads,)`` ALiBi slopes.  ``None``

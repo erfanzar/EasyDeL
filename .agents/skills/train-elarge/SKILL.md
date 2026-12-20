@@ -20,7 +20,7 @@ Read the authoritative code surfaces before editing configs or builders:
 - `libs/easydel/easydel/infra/elarge/types/{root.py,model.py,infra.py,data.py,training.py,eval.py,engine.py,quantization.py,aliases.py}`
 - `libs/easydel/docs/infra/elarge_model.md`
 - `libs/easydel/docs/scripts/elarge_cli.md` (note: still contains older 5-axis sharding and deprecated
-  `serve.tool_parser_name` examples — treat `libs/easydel/easydel/scripts/elarge.py` and
+  `serve.tool_parser_name` examples - treat `libs/easydel/easydel/scripts/elarge.py` and
   `libs/easydel/easydel/infra/elarge/types/` as authoritative)
 - `libs/easydel/tests/elarge_configs/`
 
@@ -41,7 +41,7 @@ uv run python -m easydel.scripts.elarge --config <config.yaml>
   - Execution: `train`, `eval` (`tasks` required, plus `num_fewshot`, `output_path`, `print_results`), `serve` /
     `server`, and `serve_replica` (`control_port`, `auth_token`, optional `bind_host`)
 
-Start with `--dry-run` (pure config parse/print — CPU trio is allowed):
+Start with `--dry-run` (pure config parse/print - CPU trio is allowed):
 
 ```bash
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu \
@@ -105,7 +105,7 @@ XLA_FLAGS=--xla_force_host_platform_device_count=8 \
 ```
 
 JAX computation tests (e.g., packing) and real `train`/`eval`/`serve` runs require an accelerator (TPU shown; GPU:
-`JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`). Do not infer training or serving success from `--dry-run` — without an
+`JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`). Do not infer training or serving success from `--dry-run` - without an
 accelerator, report execution as unverified on hardware:
 
 ```bash

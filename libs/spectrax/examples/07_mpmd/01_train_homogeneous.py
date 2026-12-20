@@ -8,7 +8,7 @@ This example is the 50-LOC version of pipeline-parallel training.
 The model is the standard :class:`examples.models.llama.Llama3` (embed +
 blocks + head), written **once** with a single ``Llama3`` class.
 ``spx.run`` auto-splits :attr:`Llama3.blocks` across the mesh's MPMD
-axis — no pipeline-aware bookkeeping in user code. Because embed and
+axis - no pipeline-aware bookkeeping in user code. Because embed and
 head differ from the repeated transformer blocks, the resulting stages
 are heterogeneous; spectrax routes them through the MPMD runtime
 automatically. SPMD-only runs just drop ``mpmd_axis=`` from
@@ -19,7 +19,7 @@ Key concepts demonstrated:
 * ``mode='train'`` returns ``(loss, grads)`` given a user-supplied
   ``loss_fn``.
 * Adding ``mpmd_axis="pp"`` to :func:`spectrax.create_mesh` enables
-  pipeline parallelism — the model stays the same, ``spx.run`` does
+  pipeline parallelism - the model stays the same, ``spx.run`` does
   the split.
 * Intra-stage FSDP+TP composes from the model's Linear ``sharding=``
   annotations under an active ``logical_axis_rules`` context.

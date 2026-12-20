@@ -15,7 +15,7 @@
 """XLA backend for RWKV-4 time-mix recurrence.
 
 This submodule provides a pure JAX/XLA implementation of the RWKV-4
-time-mix mechanism — a linear-complexity alternative to self-attention.
+time-mix mechanism - a linear-complexity alternative to self-attention.
 
 Key Features:
     - O(N) complexity through per-channel recurrence

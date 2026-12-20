@@ -31,7 +31,7 @@ The full-runner integration test retains the default precision:
   individually (both first window and a second window that exercises the
   per-row EAGLE rollback), and
 * idle pool rows (requests not drafted this step) are left completely untouched
-  by the batched forward — their MTP cache write index does not move.
+  by the batched forward - their MTP cache write index does not move.
 """
 
 from __future__ import annotations
@@ -195,7 +195,7 @@ def test_batched_draft_different_committed_lens_per_row():
     The concurrent-serving case the earlier two-window test did not cover: requests
     accept different numbers of drafts per window, so their per-row EAGLE rollback
     targets differ within a single batched call (row A -> 2, B -> 3, C -> 1). This
-    exercises the batched forward's per-row ``indexes`` handling — a batched decode
+    exercises the batched forward's per-row ``indexes`` handling - a batched decode
     that used one uniform cache length would corrupt the rows whose committed length
     differs from the first row's.
     """
@@ -361,12 +361,12 @@ def test_per_request_draft_restarts_a_full_row():
 # A full-runner token-for-token batched-vs-per-request comparison is NOT a valid
 # bit-exact test for >= 2 requests: XLA's batched matmul over [B, ...] differs from
 # B separate [1, ...] matmuls by ~1 ULP (measured 1.19e-7 on this model), so on a
-# near-tie greedy argmax the two land on opposite sides — the same floating-point
+# near-tie greedy argmax the two land on opposite sides - the same floating-point
 # sensitivity any batched-decode engine (vLLM / SGLang) has. Bit-identity IS
 # guaranteed for a SINGLE request under exact recurrent replay: the runner then only
 # engages the pooled forward when >= 2 spec-active requests are verified together
 # (``eSurgeRunner`` uses the ``step_allows_batch`` gate), so one request drafts
-# in-loop through the exact per-request path — that bit-identity is asserted by
+# in-loop through the exact per-request path - that bit-identity is asserted by
 # ``test_mtp_persist_kv.test_runner_greedy_output_unchanged_with_persist``. Here we
 # assert the multi-request runner INTEGRATION instead of near-tie-sensitive tokens:
 # the pooled batched draft actually engages for B >= 2 and every request's drafts

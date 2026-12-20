@@ -1,4 +1,4 @@
-# 01_basics — spectrax fundamentals
+# 01_basics - spectrax fundamentals
 
 Minimal, runnable introductions to the spectrax core API. Every file
 is self-contained (`python -m examples.01_basics.<name>`) and stays

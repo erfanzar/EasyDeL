@@ -9,8 +9,8 @@ Root-cause the reported symptom, failing test, or error message in the EasyDeL m
 
 Act as the `debugger` agent (`.agents/agents/debugger.md`) following `.agents/skills/run-research/SKILL.md`. Before
 treating a symptom as a code bug, check `.agents/ops/OPS.md` for infrastructure routes (bad TPU nodes, single `libtpu`
-process lock, `/tmp/slice_*.dump` disk-pressure cascade, stale `~/ejkernel-presistent-cache/`, GPU driver/CUDA extras)
-— a matching infra route wins.
+process lock, `/tmp/slice_*.dump` disk-pressure cascade, stale `~/ejkernel-presistent-cache/`, GPU driver/CUDA extras) -
+a matching infra route wins.
 
 ## Process
 
@@ -23,7 +23,7 @@ process lock, `/tmp/slice_*.dump` disk-pressure cascade, stale `~/ejkernel-presi
      `libs/surgecore` host-side debugging (`cargo test --locked --no-default-features`,
      `PYO3_PYTHON="$(which python)" cargo test --locked`, `ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu uv run pytest libs/surgecore/tests`).
    - If no accelerator is available for a JAX computation failure, state so explicitly and report the probe as
-     **unverified on hardware** — never substitute a CPU run as validation.
+     **unverified on hardware** - never substitute a CPU run as validation.
 2. **Iterate scientifically**: state a falsifiable hypothesis, run the single smallest experiment that tests it, and
    vary one variable per step.
 3. **Follow domain triage routes**: use `.agents/agents/debugger.md` and the matching domain skill rather than ad-hoc
@@ -45,4 +45,4 @@ process lock, `/tmp/slice_*.dump` disk-pressure cascade, stale `~/ejkernel-presi
 ## Deliverable
 
 Report the verified root cause with verbatim failing/passing evidence, the minimal fix (only if the user requested a
-fix — otherwise report findings only), and the focused regression test covering the bug. Never soften failing output.
+fix - otherwise report findings only), and the focused regression test covering the bug. Never soften failing output.

@@ -447,11 +447,11 @@ class TensorConverter:
     leaves between frameworks while preserving dtype semantics. Two
     transfer paths are supported:
 
-    * **NumPy bridge** — format-stable. ``bfloat16`` and ``float8`` PyTorch
+    * **NumPy bridge** - format-stable. ``bfloat16`` and ``float8`` PyTorch
       tensors are reinterpreted via an equal-width integer carrier directly
       into their ``ml_dtypes`` NumPy dtype (falling back to a ``float`` cast
       only when no direct carrier/cast is available).
-    * **DLPack** — zero-copy capsule transfer used when both runtimes are
+    * **DLPack** - zero-copy capsule transfer used when both runtimes are
       on a compatible backend (CPU or CUDA). Gated by ``EASY_SAFE_TRANSFER``;
       callers can force the safe NumPy path on platforms with broken DLPack
       capsules.
@@ -674,7 +674,7 @@ class StateDictConverter:
     through :class:`ModelConverter`, which adds MoE expert consolidation and
     config-driven hooks. Static methods on this class implement the
     individual stages: keyword filtering (:meth:`match_keywords`), per-tensor
-    rewriting (:meth:`process_tensor` — applies the axis transposition,
+    rewriting (:meth:`process_tensor` - applies the axis transposition,
     detects embeddings/layernorms, and applies optional ``reform_param``
     splits), and the orchestration loop that progress-bars over a state dict
     and runs each tensor through user-provided shard/callback hooks.
@@ -1923,8 +1923,8 @@ class StateDictConverter:
                 continue
             # Only the unambiguous 2-D transpose case is safe to auto-correct here: a
             # weight stored as the exact reverse of the target with two DISTINCT dims.
-            # (Higher-rank / repeated-dim permutations are ambiguous — which axis maps to
-            # which can't be inferred from shape alone — so they are left to the model's
+            # (Higher-rank / repeated-dim permutations are ambiguous - which axis maps to
+            # which can't be inferred from shape alone - so they are left to the model's
             # own reform_param rules rather than guessed.)
             if tensor.ndim == 2 and cur == tgt[::-1] and cur[0] != cur[1]:
                 state_dict[key] = tensor.transpose(0, 1).contiguous()
@@ -2071,7 +2071,7 @@ class StateDictConverter:
                 # Raw parameters (tokens, positions, multidimensional biases) retain HF layout.
                 # Preserve embedding and normalization layouts at every rank, matching import.
                 # Tensors consumed by an inverse_spliter or already_converted inverse_fuser
-                # are left in raw EasyDeL layout — the rule owns the complete inverse transform.
+                # are left in raw EasyDeL layout - the rule owns the complete inverse transform.
                 if "weight" in key and not is_embedding and not is_layernorm:
                     if is_stacked_moe:
                         if tensor.ndim == 3:
@@ -2261,7 +2261,7 @@ class ModelConverter:
     ``module.to_torch()`` / ``module.from_pretrained(... save_torch=True)``
     paths.
 
-    The class exposes only ``@staticmethod`` callables — there is no
+    The class exposes only ``@staticmethod`` callables - there is no
     instance state. Memory-conscious conversions can be run under
     ``torch.device("meta")`` (the default) so the HuggingFace skeleton is
     materialised lazily.
@@ -2370,7 +2370,7 @@ class ModelConverter:
             # transpose of what HF expects, flip it. This self-corrects layers whose JAX vs
             # torch storage convention matches (e.g. GPT-2 Conv1D, already [out, in]) where
             # the generic export transpose would otherwise mis-orient them, and any tied
-            # head whose export layout differs — no per-model casing required.
+            # head whose export layout differs - no per-model casing required.
             state_dict = StateDictConverter.reconcile_to_target_shapes(state_dict, target_shapes)
             if len(target_shapes) != len(state_dict):
                 warnings.warn(

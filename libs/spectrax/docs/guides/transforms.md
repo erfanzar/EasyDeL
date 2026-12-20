@@ -4,7 +4,7 @@ Every spectrax transform is a drop-in for its JAX counterpart that
 **understands `Module` arguments and their state**. `spx.eval_shape`,
 `spx.jit`, `spx.grad`, `spx.value_and_grad`, `spx.jvp`, `spx.vjp`,
 `spx.vmap`, `spx.scan`, `spx.associative_scan`, `spx.remat`,
-`spx.cond`, `spx.switch`, `spx.fori_loop`, `spx.while_loop` — all of
+`spx.cond`, `spx.switch`, `spx.fori_loop`, `spx.while_loop` - all of
 them accept `Module` instances directly without you having to manually
 extract `(GraphDef, State)` pairs.
 
@@ -25,15 +25,15 @@ Every spectrax transform follows the same five-step recipe:
 4. **Apply the underlying JAX transform** (e.g. `jax.jit`,
    `jax.value_and_grad`) to that pure function.
 5. **On exit, most transforms write detected mutations back** to the
-   live module — guarded by the `mutable=` selector
+   live module - guarded by the `mutable=` selector
    (`apply_mutations`). `spx.eval_shape` is the read-only exception:
    it keeps abstract updates local to the trace.
 
 The shim lives in [`spectrax.transforms.split_merge`](../api_docs/transforms/split_merge.rst)
-and is shared across every transform — extending spectrax with a new
+and is shared across every transform - extending spectrax with a new
 module-aware transform is mostly "wire your transform to the shim."
 
-The cost of each step is heavily optimized — see
+The cost of each step is heavily optimized - see
 [Performance](../performance.md) for the breakdown.
 
 ---
@@ -83,7 +83,7 @@ y = predict(other_model, x2)             # different graph -> new compile
 ### With mutation
 
 The plain `jax.jit(f)(model)` pattern with a mutating `f` **silently
-drops** `.value = ...` writes — the trace runs on a fresh unflattened
+drops** `.value = ...` writes - the trace runs on a fresh unflattened
 copy inside the trace boundary, and Python attribute writes don't
 propagate back. spectrax fixes this, but you must **explicitly
 declare which collections are mutable**:
@@ -104,7 +104,7 @@ def step(m, o, x, y):
 ```
 
 Anything written to a non-mutable collection raises
-`spx.IllegalMutationError`. This is by design — silent drop is a
+`spx.IllegalMutationError`. This is by design - silent drop is a
 correctness bug.
 
 ### `mutable=` selector
@@ -113,7 +113,7 @@ correctness bug.
 
 | `mutable=`                  | What it allows                          |
 | --------------------------- | --------------------------------------- |
-| `()` (default)              | Pure forward — no mutations             |
+| `()` (default)              | Pure forward - no mutations             |
 | `"parameters"`                  | Weight updates                          |
 | `"batch_stats"`             | BatchNorm running mean/var              |
 | `"cache"`                   | KV-cache writes during generation       |
@@ -136,7 +136,7 @@ correctness bug.
   when you swap models or pass a freshly-built one with the same
   structure as a cached one.
 
-You normally don't think about either — but if you're writing a
+You normally don't think about either - but if you're writing a
 training loop where the model is reconstructed every iteration (rare),
 the identity cache misses every time and you fall back to the
 structural cache. Keep the live module instance.
@@ -152,7 +152,7 @@ print(len(step._spx_id_cache))           # how many identity-cache entries
 ```
 
 If structural-cache size is growing unexpectedly, that's a sign of
-re-tracing — usually because of a changing static value (a Python
+re-tracing - usually because of a changing static value (a Python
 scalar in `spx.scope`, a `static_argnames` value, etc.).
 
 ---
@@ -160,7 +160,7 @@ scalar in `spx.scope`, a `static_argnames` value, etc.).
 ## `spx.grad` / `spx.value_and_grad`
 
 Module-aware `jax.grad` and `jax.value_and_grad`. The differentiation
-target is selected by `wrt=` — same selector DSL as `mutable=`. By
+target is selected by `wrt=` - same selector DSL as `mutable=`. By
 default, `wrt="parameters"` differentiates the `parameters` collection of the
 first `Module` argument.
 
@@ -176,7 +176,7 @@ loss_val, grads = spx.value_and_grad(loss_fn)(model, x, y)
 ```
 
 `grads` is a `State` with the same shape as the `"parameters"` slice of
-the model — `{"parameters": {"fc1.weight": grad_array, ...}}`.
+the model - `{"parameters": {"fc1.weight": grad_array, ...}}`.
 
 ### LoRA: train only adapters
 
@@ -186,7 +186,7 @@ grads = spx.grad(loss_fn, wrt="lora")(model, x, y)
 grads = spx.grad(loss_fn, wrt=nn.LoraParameter)(model, x, y)
 ```
 
-Base weights never see a gradient — saves both compute (smaller HLO)
+Base weights never see a gradient - saves both compute (smaller HLO)
 and memory (smaller cotangents).
 
 ### Selector composition
@@ -204,10 +204,10 @@ grads = spx.grad(loss_fn, wrt=sel)(model, x, y)
 ### `argnum` and `has_aux`
 
 ```python
-# `argnum=` — differentiate against arg index N (default: first Module)
+# `argnum=` - differentiate against arg index N (default: first Module)
 grads = spx.grad(fn, argnum=2)(rngs, x, model, y)
 
-# `has_aux=True` — loss returns (loss, aux)
+# `has_aux=True` - loss returns (loss, aux)
 def loss_with_aux(m, x, y):
     pred = m(x)
     loss = jnp.mean((pred - y) ** 2)
@@ -239,7 +239,7 @@ for x, y in batches:
 ```
 
 `Optimizer.create(model, tx, wrt=...)` allocates optax state only for
-the matched leaves — pass the same selector you'd use for `wrt=` in
+the matched leaves - pass the same selector you'd use for `wrt=` in
 `grad`.
 
 ---
@@ -321,7 +321,7 @@ def predict(state, x):
     return m(x)
 
 
-# Each replica predicts on the same input — output shape (8, ...)
+# Each replica predicts on the same input - output shape (8, ...)
 ys = predict(stacked_state, x)
 ```
 
@@ -349,7 +349,7 @@ final_h, hs = spx.scan(body)(rnn, h0, xs)
 
 ```python
 class LayerScan(spx.Module):
-    """Apply the same Block N times via lax.scan — saves compile time."""
+    """Apply the same Block N times via lax.scan - saves compile time."""
 
     def __init__(self, n_layers, d, *, rngs):
         super().__init__()
@@ -371,7 +371,7 @@ class LayerScan(spx.Module):
         return spx.scan(body)(x, self.layer_parameters.value)[0]
 ```
 
-This compiles **one** `Block` and runs it N times via `scan` — much
+This compiles **one** `Block` and runs it N times via `scan` - much
 faster compile + smaller HLO than `nn.Sequential` of distinct blocks.
 
 ---
@@ -407,7 +407,7 @@ For that reason `spx.associative_scan` is **pure-only**: any
 
 ## `spx.remat`
 
-Gradient checkpointing — saves activation memory at the cost of a
+Gradient checkpointing - saves activation memory at the cost of a
 backward re-compute pass.
 
 ```python
@@ -458,7 +458,7 @@ def b2(m, x): return m.head_c(x)
 y = spx.switch(idx, [b0, b1, b2], model, x)
 ```
 
-Both branches must agree on the **set of collections written** —
+Both branches must agree on the **set of collections written** -
 spectrax can't reconcile a branch that writes `"parameters"` with one
 that doesn't.
 
@@ -540,7 +540,7 @@ See [`rng`](../api_docs/rng/index.rst) for the full RNG API.
 
 ### `vmap` inside `jit`
 
-The common case — compile once, vectorize across the batch dim.
+The common case - compile once, vectorize across the batch dim.
 spectrax handles the module split correctly:
 
 ```python
@@ -601,7 +601,7 @@ class HybridStack(spx.Module):
 ### 1. Silent drop in plain `jax.jit`
 
 ```python
-@jax.jit                                   # PLAIN jax.jit — silent drop!
+@jax.jit                                   # PLAIN jax.jit - silent drop!
 def step(m, x):
     m.fc.weight.value -= 0.01 * grad       # this write is LOST inside the trace
     return m(x)
@@ -635,7 +635,7 @@ def loss(m):
     return ((m.lora(x) - y) ** 2).mean()   # only uses adapter outputs
 
 
-grads = spx.grad(loss)(m)                  # wrt='parameters' — gets ZERO gradients
+grads = spx.grad(loss)(m)                  # wrt='parameters' - gets ZERO gradients
 grads = spx.grad(loss, wrt="lora")(m)      # ✓
 ```
 

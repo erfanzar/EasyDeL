@@ -14,8 +14,8 @@
 
 """KDA single-step decode dtype contract.
 
-Pins the surviving decode entry points — the BTHD shim
-``_single_step_kda_fwd_bthd`` and the shared ``_single_step_kda_core`` —
+Pins the surviving decode entry points - the BTHD shim
+``_single_step_kda_fwd_bthd`` and the shared ``_single_step_kda_core`` -
 to preserve the input dtype on the output while the recurrent state stays
 float32 for numerical precision. (Ported from the former
 ``test_single_step_dtype.py`` when the redundant BHTD shim

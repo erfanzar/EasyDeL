@@ -171,7 +171,7 @@ class Qwen3VLModelOutputWithPast(ModelOutput):
     threads through the precomputed mRoPE position offsets used by the
     multimodal RoPE branch. Holding the deltas here keeps the language
     model agnostic to whether the inputs were pure text or contained
-    vision/video placeholders — downstream wrappers reuse the same
+    vision/video placeholders - downstream wrappers reuse the same
     deltas when extending generation.
 
     Attributes:

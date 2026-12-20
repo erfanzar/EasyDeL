@@ -9,7 +9,7 @@ the two helpers here whether a rule was stamped on them, and get back
 either the plain JAX op or a quantization-aware substitute with the rule
 already bound. That keeps the quantized and unquantized code paths in a
 layer to a single line, and keeps the "is there a rule?" question in one
-place so it stays cheap — an attribute fetch and a short scan, no regular
+place so it stays cheap - an attribute fetch and a short scan, no regular
 expressions at call time.
 
 A layer that was never passed through

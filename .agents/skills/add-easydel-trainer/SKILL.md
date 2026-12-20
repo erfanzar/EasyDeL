@@ -35,8 +35,8 @@ Specialization of `.agents/skills/run-research/SKILL.md`. Load `run-research` fi
    `libs/easydel/easydel/trainers/distillation_trainer/_fn.py`).
 4. **Package exports**: `libs/easydel/easydel/trainers/<name>_trainer/__init__.py` re-exporting public classes only
    (registration decorators live on the config and trainer classes).
-5. **Eager top-level import**: import both config and trainer eagerly in `libs/easydel/easydel/trainers/__init__.py`
-   — **never** put registered trainers in `_LAZY_EXPORTS`, or `Registry.get_or_raise(..., wakeup=True)` will fail to
+5. **Eager top-level import**: import both config and trainer eagerly in `libs/easydel/easydel/trainers/__init__.py` -
+   **never** put registered trainers in `_LAZY_EXPORTS`, or `Registry.get_or_raise(..., wakeup=True)` will fail to
    discover them.
 6. **eLarge config sync**: update `libs/easydel/easydel/infra/elarge/types/training.py` (`BaseTrainerCfg`,
    `<Name>TrainerCfg`, `TrainerConfig`, `_TRAINER_TYPE_ALIASES`) when adding a trainer or `TrainingArguments` fields.
@@ -55,7 +55,7 @@ Specialization of `.agents/skills/run-research/SKILL.md`. Load `run-research` fi
 - `gradient_accumulation_mode="execution"` splits grad accumulation and optimizer apply into two programs; it is
   rejected when `mpmd_scheduler` is set.
 - Remote/GCS checkpoint paths go through `spectrax.serialization` (`Checkpointer`, `AsyncCheckpointManager`,
-  `libs/spectrax/spectrax/serialization/_fs.py`) or `ePath` — never raw `pathlib.Path`.
+  `libs/spectrax/spectrax/serialization/_fs.py`) or `ePath` - never raw `pathlib.Path`.
 
 ## Routing
 

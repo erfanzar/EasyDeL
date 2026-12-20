@@ -20,4 +20,4 @@ assignees: ""
 
 ## Scope notes
 
-<!-- Does this touch the provider boundary (nothing that decides may name a provider)? Does it need a flag that defaults to today's behavior? A new persisted field or wire format? A new env var (rule: no unlisted EYVAN_* variable — prefer config args)? -->
+<!-- Does this touch the provider boundary (nothing that decides may name a provider)? Does it need a flag that defaults to today's behavior? A new persisted field or wire format? A new env var (rule: no unlisted EYVAN_* variable - prefer config args)? -->

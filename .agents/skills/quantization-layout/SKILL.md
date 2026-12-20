@@ -34,12 +34,12 @@ sanitization, QAT rule wiring, eLarge builders, and quantized linears. eJKernel 
 kernels, `quantized_matmul` backends, registry, autotune, and kernel benchmarks. SpectraX owns low-level module-path
 QAT/PTQ rules (`spectrax.quantization`).
 
-Only `libs/easydel` may import `spectrax`, `ejkernel`, `eformer`, `eray`, or `surgecore` — foundation packages never
+Only `libs/easydel` may import `spectrax`, `ejkernel`, `eformer`, `eray`, or `surgecore` - foundation packages never
 import EasyDeL or each other (`uv run lint-imports`).
 
 ## Fused Layout Rules
 
-Use the existing layout APIs — never split fused tensors with ad hoc `.reshape()` or axis assumptions (under TP the
+Use the existing layout APIs - never split fused tensors with ad hoc `.reshape()` or axis assumptions (under TP the
 fused axis is rank-interleaved):
 
 - Canonical/runtime state & TP portability (`_canonical.py`): `FUSED_TP_FIELD`, `canonicalize_fused_state`,

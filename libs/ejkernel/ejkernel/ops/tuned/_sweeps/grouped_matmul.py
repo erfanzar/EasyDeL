@@ -21,9 +21,9 @@ within 0.1% across a 0.85x-2.0x token load at fixed buffer height, while going
 from 4 to 48 touched experts moved it 0.039 -> 0.170 ms.
 
 So ``block_m`` is what matters, and the quantity that sets it is rows per
-expert (``m / num_groups``), not the buffer height. It is also not monotone —
+expert (``m / num_groups``), not the buffer height. It is also not monotone -
 at 48 rows/expert a tile of 8 was 45% *slower* than 64, because the MXU goes
-idle — which is why this sweeps the tile rather than computing it.
+idle - which is why this sweeps the tile rather than computing it.
 
 Both the quantized (Pallas v3, int4/int8 codes + per-channel scales) and dense
 paths are candidates at every point, so the table records which backend won

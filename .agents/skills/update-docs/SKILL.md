@@ -1,6 +1,6 @@
 ---
 name: update-docs
-description: Update EasyDeL workspace documentation when APIs change — regenerate Sphinx api_docs, fix hand-written package docs, keep AGENTS.md/WORKSPACE.md/skill references accurate. Use after renaming/moving/adding public APIs or when docs are reported stale. For bulk docstring passes use docstring-swarm instead.
+description: Update EasyDeL workspace documentation when APIs change - regenerate Sphinx api_docs, fix hand-written package docs, keep AGENTS.md/WORKSPACE.md/skill references accurate. Use after renaming/moving/adding public APIs or when docs are reported stale. For bulk docstring passes use docstring-swarm instead.
 ---
 
 # Skill: Update Docs
@@ -22,7 +22,7 @@ description: Update EasyDeL workspace documentation when APIs change — regener
     `ruff format` across every `.py` file in `libs/<lib>/<lib>/`.
   - Avoid `--test`: it invokes bare `pytest <test_dir> -v` without accelerator env vars (tripping `conftest.py`'s CPU
     guard on computation suites). Run tests via `.agents/skills/test-workspace/SKILL.md`.
-- **Packages outside `format_and_generate_docs.py`**: `libs/eray` and `libs/surgecore` have no `docs/` tree — update
+- **Packages outside `format_and_generate_docs.py`**: `libs/eray` and `libs/surgecore` have no `docs/` tree - update
   `libs/eray/README.md`, `libs/surgecore/README.md`, and `libs/surgecore/surgecore/_native.pyi` directly. `libs/eyvan`
   manages its own Markdown docs under `libs/eyvan/docs/` (with `libs/eyvan/scripts/generate_api_reference.py` and
   `libs/eyvan/scripts/enumerate_env_surface.py`).
@@ -55,7 +55,7 @@ description: Update EasyDeL workspace documentation when APIs change — regener
 ## Rules
 
 - Document what the code does now; verify every path and symbol before writing.
-- `libs/easydel/docs/environment_variables.md` follows the **no new `os.environ` knobs** policy — only document changes
+- `libs/easydel/docs/environment_variables.md` follows the **no new `os.environ` knobs** policy - only document changes
   or removals of pre-existing env vars.
 - Prefer short "First Reads" pointers over duplicating prose across files.
 - Keep examples runnable (accelerator env for computation tests, CPU trio only for non-computation tests, real registry

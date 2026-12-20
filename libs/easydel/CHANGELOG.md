@@ -6,11 +6,11 @@
 
 ### refactor: remove save-time `gather_fns` plumbing and keep explicit gather APIs
 
-**Checkpoint Save API Cleanup** — Removed `gather_fns` from the save/export plumbing on `EasyDeLState.save_state`, trainer save helpers, and model `save_pretrained`/`push_to_hub`. Checkpoints are now written exactly from the current model/state tree instead of accepting per-save gather callbacks.
+**Checkpoint Save API Cleanup** - Removed `gather_fns` from the save/export plumbing on `EasyDeLState.save_state`, trainer save helpers, and model `save_pretrained`/`push_to_hub`. Checkpoints are now written exactly from the current model/state tree instead of accepting per-save gather callbacks.
 
-**Explicit Gather Path Preserved** — `EasyDeLBaseModule.gather_model()` and `EasyDeLState.gather_model()` remain supported and are still the intended way to materialize gathered weights before export when needed.
+**Explicit Gather Path Preserved** - `EasyDeLBaseModule.gather_model()` and `EasyDeLState.gather_model()` remain supported and are still the intended way to materialize gathered weights before export when needed.
 
-**Call Site Cleanup** — No in-tree save/export callers still depend on `gather_fns`. Remaining `gather_fns` references are limited to gather-model internals, auto-configuration helpers that still build shard/gather functions, and stale docs/changelog notes that describe the older API.
+**Call Site Cleanup** - No in-tree save/export callers still depend on `gather_fns`. Remaining `gather_fns` references are limited to gather-model internals, auto-configuration helpers that still build shard/gather functions, and stale docs/changelog notes that describe the older API.
 
 ---
 
@@ -18,13 +18,13 @@
 
 ### feat: Add loss strategy abstraction, TPU preemption checkpointing, training resume improvements, and license headers
 
-**Loss Strategy Abstraction** — Introduced a two-stage loss protocol (`BaseLossStrategy` / `FunctionalLossStrategy` / `LossForwardPlan`) that separates forward-pass planning from loss computation. The new `CausalLMLossStrategy` tells the model to skip the dense LM-head projection (`apply_lm_head=False`) and instead projects hidden states through the LM head in token-dimension chunks via `causal_lm_loss_chunked_lm_head`, avoiding full `[B, T, V]` logit materialization. Added `resolve_loss_strategy` and a `loss_strategy` cached property on `EasyDeLBaseModule`. Added `compute_lm_logits` to Cohere (logit_scale) and Gemma3 (final_logit_softcapping) models so the chunked path applies model-specific logit transforms.
+**Loss Strategy Abstraction** - Introduced a two-stage loss protocol (`BaseLossStrategy` / `FunctionalLossStrategy` / `LossForwardPlan`) that separates forward-pass planning from loss computation. The new `CausalLMLossStrategy` tells the model to skip the dense LM-head projection (`apply_lm_head=False`) and instead projects hidden states through the LM head in token-dimension chunks via `causal_lm_loss_chunked_lm_head`, avoiding full `[B, T, V]` logit materialization. Added `resolve_loss_strategy` and a `loss_strategy` cached property on `EasyDeLBaseModule`. Added `compute_lm_logits` to Cohere (logit_scale) and Gemma3 (final_logit_softcapping) models so the chunked path applies model-specific logit transforms.
 
-**Label Smoothing Fix** — Unified label smoothing across all four cross-entropy paths (blockwise, chunked-vocab, chunked-tokens, dynamic) via `_label_smoothing_params` and `_apply_sparse_label_smoothing`. Replaces the previous `eps * mean(logits)` approximation with the exact dense one-hot formulation, matching HuggingFace / Megatron behavior.
+**Label Smoothing Fix** - Unified label smoothing across all four cross-entropy paths (blockwise, chunked-vocab, chunked-tokens, dynamic) via `_label_smoothing_params` and `_apply_sparse_label_smoothing`. Replaces the previous `eps * mean(logits)` approximation with the exact dense one-hot formulation, matching HuggingFace / Megatron behavior.
 
-**Blockwise CE Improvements** — Wrapped the inner block loop with `jax.checkpoint` to prevent backward-pass memory explosion at long sequence lengths. Made `compute_dtype` configurable (was hardcoded to `float32`). Changed `LossConfig.chunk_block_size` default from `None` to `4096`.
+**Blockwise CE Improvements** - Wrapped the inner block loop with `jax.checkpoint` to prevent backward-pass memory explosion at long sequence lengths. Made `compute_dtype` configurable (was hardcoded to `float32`). Changed `LossConfig.chunk_block_size` default from `None` to `4096`.
 
-**TPU Preemption Checkpointing** — Full integration of JAX's preemption sync service:
+**TPU Preemption Checkpointing** - Full integration of JAX's preemption sync service:
 - `EasyDeLPreemptionSignal` control-flow exception
 - `_should_save_tpu_preemption_checkpoint` / `_save_tpu_preemption_checkpoint` on `BaseTrainer`
 - `save_tpu_preemption_checkpoints` config field (default `True`)
@@ -39,15 +39,15 @@
 - Removed `step_start_point = step_start_point or 0` coercion so `None` is preserved for auto-resume detection
 - Extracted `_save_checkpoint_for_step` to deduplicate checkpointing logic
 
-**LogWatcher** — New `LogWatcher` dataclass and `run_watchers()` for registering arbitrary per-parameter metric functions at configurable intervals. Integrated into `TrainingArguments`, `BaseTrainer`, `BaseTrainerProtocol`, and `eLargeModel.set_watchers()`.
+**LogWatcher** - New `LogWatcher` dataclass and `run_watchers()` for registering arbitrary per-parameter metric functions at configurable intervals. Integrated into `TrainingArguments`, `BaseTrainer`, `BaseTrainerProtocol`, and `eLargeModel.set_watchers()`.
 
-**Distributed Init Hardening** — All three initialization paths (`easydel.__init__`, `infra.init_cluster`, `JaxDistributedConfig.initialize`) now check `jax.distributed.is_initialized()` before attempting init, and re-raise `RuntimeError` only when JAX is genuinely not initialized.
+**Distributed Init Hardening** - All three initialization paths (`easydel.__init__`, `infra.init_cluster`, `JaxDistributedConfig.initialize`) now check `jax.distributed.is_initialized()` before attempting init, and re-raise `RuntimeError` only when JAX is genuinely not initialized.
 
-**State Save** — `EasyDeLState.save_state` now accepts an explicit `gather_fns` parameter (forwarded to `save_pretrained`) and writes a `metadata.json` sidecar with step, timestamp, and `is_temporary` flag.
+**State Save** - `EasyDeLState.save_state` now accepts an explicit `gather_fns` parameter (forwarded to `save_pretrained`) and writes a `metadata.json` sidecar with step, timestamp, and `is_temporary` flag.
 
-**License Headers** — Added the 2026 Apache 2.0 license header to all 856 Python files under `easydel/` and `tests/`.
+**License Headers** - Added the 2026 Apache 2.0 license header to all 856 Python files under `easydel/` and `tests/`.
 
-**Exports** — Sorted `_import_structure` alphabetically; exported `PreprocessTransform` classes, `LogWatcher`, and `prompt_transforms` from the top-level package.
+**Exports** - Sorted `_import_structure` alphabetically; exported `PreprocessTransform` classes, `LogWatcher`, and `prompt_transforms` from the top-level package.
 
 **179 files changed, +3,950 / -202 lines**
 
@@ -59,11 +59,11 @@
 
 Massive feature drop introducing three entirely new trainer families and embedding model infrastructure.
 
-**AgenticMoshPit Trainer** — A multi-turn RL trainer with environment interaction. Supports tool-calling (Python code execution, file I/O, web search, regex, shell commands, JSON manipulation), batched rollouts, multiple advantage estimators (GRPO, GiGPO, step_reinforce, agentic_reinforce), and a self-play mode where the model generates its own questions, solves them, and verifies answers. New files: `agentic_moshpit_config.py`, `agentic_moshpit_trainer.py`, `env_manager.py`, `environment.py`, `self_play.py`, `tools.py`, `utils.py`.
+**AgenticMoshPit Trainer** - A multi-turn RL trainer with environment interaction. Supports tool-calling (Python code execution, file I/O, web search, regex, shell commands, JSON manipulation), batched rollouts, multiple advantage estimators (GRPO, GiGPO, step_reinforce, agentic_reinforce), and a self-play mode where the model generates its own questions, solves them, and verifies answers. New files: `agentic_moshpit_config.py`, `agentic_moshpit_trainer.py`, `env_manager.py`, `environment.py`, `self_play.py`, `tools.py`, `utils.py`.
 
-**RLVR Trainer** — Reinforcement Learning with Verifiable Rewards for math/code tasks. Uses rule-based reward functions (answer matching, code test execution, format compliance) instead of learned reward models. New files: `rlvr_config.py`, `rlvr_trainer.py`, `reward_verifiers.py`.
+**RLVR Trainer** - Reinforcement Learning with Verifiable Rewards for math/code tasks. Uses rule-based reward functions (answer matching, code test execution, format compliance) instead of learned reward models. New files: `rlvr_config.py`, `rlvr_trainer.py`, `reward_verifiers.py`.
 
-**Embedding Trainer** — Contrastive embedding model training with InfoNCE, MNRL, and triplet loss, plus Matryoshka multi-dimensional support. Adds `TaskType.EMBEDDING`, `BaseEmbeddingModule` with configurable pooling strategies (last, first, mean, weighted_mean, max) and L2 normalization, `Qwen2ForEmbedding`, `Qwen3ForEmbedding`, `AutoEasyDeLModelForEmbedding`, `EmbeddingOutput`, and the `encode()`/`cosine_similarity()` convenience API.
+**Embedding Trainer** - Contrastive embedding model training with InfoNCE, MNRL, and triplet loss, plus Matryoshka multi-dimensional support. Adds `TaskType.EMBEDDING`, `BaseEmbeddingModule` with configurable pooling strategies (last, first, mean, weighted_mean, max) and L2 normalization, `Qwen2ForEmbedding`, `Qwen3ForEmbedding`, `AutoEasyDeLModelForEmbedding`, `EmbeddingOutput`, and the `encode()`/`cosine_similarity()` convenience API.
 
 Also:
 
@@ -83,7 +83,7 @@ Also:
 
 - Renamed the entire `easydel/infra/elarge_model` package to `easydel/infra/elarge` with updated imports, docs, and tests
 - Split the monolithic `types.py` (1619 lines) into a proper `types/` sub-package with separate modules: `aliases.py`, `data.py`, `engine.py`, `eval.py`, `infra.py`, `model.py`, `quantization.py`, `root.py`, `training.py`
-- Removed `normalizer.py` — normalization logic moved into `processing.py`
+- Removed `normalizer.py` - normalization logic moved into `processing.py`
 - Added `maybe_benchmark()` to `BaseTrainer` for running lm-eval benchmarks at configurable intervals during training, with W&B table logging
 - Extracted `_esurge_init_kwargs()` helper to deduplicate eSurge engine setup
 - Added reasoning boundary token properties (`think_start_token`, `think_end_token`) to eSurge engine
@@ -141,7 +141,7 @@ Also:
 
 ### refactor: Move `auto_remat` from per-sublayer to whole decoder layer and expand gradient checkpoint infrastructure
 
-- Lifted `auto_remat` wrapping from individual attention/MLP sublayers to the full decoder layer block across **all 60+ model architectures** — enables more effective gradient checkpointing
+- Lifted `auto_remat` wrapping from individual attention/MLP sublayers to the full decoder layer block across **all 60+ model architectures** - enables more effective gradient checkpointing
 - Added `MLP_NOTSAVEABLE`, `ATTN_NOTSAVEABLE`, and `MLP_ATTN_NOTSAVEABLE` gradient checkpoint policies with regex-based target selection
 - Expanded `GRADIENT_CHECKPOINT_TARGETS` with new names (moe_expert_w1/w2/v1, ssm_*, vision_*, projector_*, residual_attn/mlp, etc.)
 - Added fractional `epoch_progress` to `StepMetrics` for finer-grained training progress logging
@@ -248,7 +248,7 @@ Also:
 
 ### fix: Reduce HBM spikes in distillation trainer and fix sharding step type
 
-- Extracted `_per_token_xent` helper to reduce peak vocab-sized f32 tensors from 3x to 2x — teacher logits processed first so their scaled intermediates can be freed before student intermediates are materialized
+- Extracted `_per_token_xent` helper to reduce peak vocab-sized f32 tensors from 3x to 2x - teacher logits processed first so their scaled intermediates can be freed before student intermediates are materialized
 - Kept teacher hidden states/attentions as tuples instead of stacking into dense tensors (avoids a full copy)
 - Deleted `teacher_outputs` early to free memory sooner
 - Ensured `state.step` is a `jax.Array` before sharding to avoid type errors
@@ -279,7 +279,7 @@ Also:
 
 ### fix: Fix distillation trainer and bump eformer to 0.0.98
 
-- Fixed issues in `distillation_trainer/_fn.py` — improved loss computation logic (+57 / -31 lines of reworked code)
+- Fixed issues in `distillation_trainer/_fn.py` - improved loss computation logic (+57 / -31 lines of reworked code)
 - Bumped eformer dependency to 0.0.98
 
 **4 files changed, +57 / -31 lines**
@@ -290,7 +290,7 @@ Also:
 
 ### refactor: Delegate GDR kernel to ejkernel module API and improve W&B naming
 
-- Replaced inline gated delta rule kernel (~1,000 LOC removed) with `ejkernel.modules` API — the entire `_ChunkGatedDeltaRuleKernel` class, executor, dispatch function, and forward implementation were deleted in favor of the upstream `GatedDeltaRuleOp`
+- Replaced inline gated delta rule kernel (~1,000 LOC removed) with `ejkernel.modules` API - the entire `_ChunkGatedDeltaRuleKernel` class, executor, dispatch function, and forward implementation were deleted in favor of the upstream `GatedDeltaRuleOp`
 - Bumped ejkernel to 0.0.70
 - Removed `_single_step_gated_delta_rule_fwd` bridge; `qwen3_next` now uses `GatedDeltaRuleOp` directly with BTHD layout
 - Added structured W&B run names via `build_wandb_run_name()` with trainer, batch size, learning rate, and optimizer tokens

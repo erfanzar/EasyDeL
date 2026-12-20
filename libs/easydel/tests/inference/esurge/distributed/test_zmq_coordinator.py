@@ -481,7 +481,7 @@ def test_leader_shutdown_delivers_shutdown_broadcast_to_client():
     The IO loop drains its outbox at the top of each iteration and polls with
     the same 50ms timeout that shutdown() waits before flipping _stop_io, so
     the top-of-loop drain can miss the just-enqueued Shutdown and the loop
-    exits without sending it — peers then see the owner go silent instead of
+    exits without sending it - peers then see the owner go silent instead of
     receiving a clean teardown. Draining once more in the loop's finally
     (flushed by the socket LINGER) closes that race.
     """
@@ -601,7 +601,7 @@ def test_worker_coordinator_rejoins_across_leader_restart():
 
     This is the weight-hot-swap lifecycle (``update_model_weights`` on a
     worker rank): leader and worker tear down and re-initiate in lockstep,
-    but the worker *coordinator object* survives — only its replay thread is
+    but the worker *coordinator object* survives - only its replay thread is
     respawned. ``start()`` must therefore drop the stale DEALER and
     re-handshake; otherwise the restarted leader (which resets its authed
     set and ledger) drops the worker's frames as unauthenticated and it

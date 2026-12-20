@@ -62,7 +62,7 @@ def mean_pooling(
     Both modes support forward and backward (``jax.grad`` / ``jax.vjp``).
 
     Args:
-        x: Input activations — ``(batch, seq_len, hidden_dim)`` (padded) or
+        x: Input activations - ``(batch, seq_len, hidden_dim)`` (padded) or
             ``(total_tokens, hidden_dim)`` (packed).  Supported dtypes:
             float16, bfloat16, float32.
         chunk_size: Accepted for API compatibility; currently ignored by the

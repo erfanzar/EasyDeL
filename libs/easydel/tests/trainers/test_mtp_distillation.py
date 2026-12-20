@@ -228,7 +228,7 @@ def test_mtp_training_forward_matches_drafter_fusion():
     The released Qwen3.5/3.6 ``mtp.fc`` weights were trained with the fusion
     order ``concat([embeds, hidden])`` (vLLM's Qwen3NextMTP; the eSurge drafter
     in ``inference/speculative.py``). The model-side head must produce the SAME
-    logits as the drafter fusion on identical inputs — a swapped concat order
+    logits as the drafter fusion on identical inputs - a swapped concat order
     feeds a trained ``fc`` transposed halves and silently turns a 58%-acceptance
     head into a uniform-draft head (only visible with trained weights, which is
     why the self-consistent random-weight tests above cannot catch it).

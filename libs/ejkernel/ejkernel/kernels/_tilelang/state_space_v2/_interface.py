@@ -15,7 +15,7 @@
 """Tile-lang SSM-2 (Mamba2) forward.
 
 Stacked registration covers ``state_space_v2``, ``mamba2`` and ``ssm2``
-on ``Platform.TILELANG`` — all three route through the same native kernel.
+on ``Platform.TILELANG`` - all three route through the same native kernel.
 """
 
 from collections.abc import Callable
@@ -101,10 +101,10 @@ def state_space_v2(
             (requires ``gate`` to be provided).
         rmsnorm_eps: epsilon for RMSNorm when ``use_gated_rmsnorm=True``
             (default 1e-5).
-        precision: not supported — raises ``EjkernelRuntimeError`` if given.
+        precision: not supported - raises ``EjkernelRuntimeError`` if given.
 
     Returns:
-        ``(y, hf, conv_state)`` — ``y`` is ``(batch, seq_len, num_heads * head_dim)``
+        ``(y, hf, conv_state)`` - ``y`` is ``(batch, seq_len, num_heads * head_dim)``
         in the input dtype; ``hf`` is fp32
         ``(batch, num_heads, head_dim, ssm_state_size)``; ``conv_state`` is
         returned unchanged.

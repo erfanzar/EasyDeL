@@ -21,10 +21,10 @@ def test_shared_tokenizer_overrides_preserve_unspecified_tokens():
 
 def test_shared_chat_template_loads_utf8_file(tmp_path):
     path = tmp_path / "template.jinja"
-    path.write_text("{{ messages }} — hello", encoding="utf-8")
+    path.write_text("{{ messages }} - hello", encoding="utf-8")
     tokenizer = SimpleNamespace(chat_template="old")
     model_loading.apply_chat_template_path(tokenizer, str(path))
-    assert tokenizer.chat_template == "{{ messages }} — hello"
+    assert tokenizer.chat_template == "{{ messages }} - hello"
 
 
 @pytest.mark.parametrize("template", ["{{ messages }}", None])

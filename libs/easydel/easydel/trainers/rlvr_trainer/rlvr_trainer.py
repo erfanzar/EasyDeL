@@ -75,7 +75,7 @@ class RLVRTrainer(GRPOTrainer):
 
     This provides a fully self-contained RL training pipeline:
     generate completions, verify correctness with rule-based checks,
-    compute group-relative advantages, and update the policy — all
+    compute group-relative advantages, and update the policy - all
     without a separate reward model.
 
     Args:

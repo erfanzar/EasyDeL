@@ -120,7 +120,7 @@ def vmap_with_config(executor, kernel, in_axes=0) -> Callable[..., Any]:
         _ = executor(kernel, *sample, stamp=False, **kwargs)
 
         def fn(*a, **k):
-            """Execute ``kernel`` via ``executor`` — vectorized by ``jax.vmap``."""
+            """Execute ``kernel`` via ``executor`` - vectorized by ``jax.vmap``."""
             return executor(kernel, *a, **k)
 
         return jax.vmap(fn, in_axes=in_axes)(*args, **kwargs)
@@ -183,7 +183,7 @@ def pmap_with_config(executor, kernel, in_axes=0, axis_name="devices"):
         _ = executor(kernel, *local_args, stamp=False, **kwargs)
 
         def fn(*a, **k):
-            """Execute ``kernel`` via ``executor`` — parallelised by ``jax.pmap``."""
+            """Execute ``kernel`` via ``executor`` - parallelised by ``jax.pmap``."""
             return executor(kernel, *a, **k)
 
         return jax.pmap(fn, in_axes=in_axes, axis_name=axis_name)(*args, **kwargs)

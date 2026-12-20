@@ -7,7 +7,7 @@ description: Work on standalone eFormer checkpointing, serialization, fsspec/ePa
 
 This is a specialization of `.agents/skills/run-research/SKILL.md`. Load and follow `run-research` first.
 
-> **IMPORTANT — Ownership Notice:** EasyDeL's live training, `EasyDeLState`, and bridge checkpointing use
+> **IMPORTANT - Ownership Notice:** EasyDeL's live training, `EasyDeLState`, and bridge checkpointing use
 > `libs/spectrax/spectrax/serialization/` (OCDBT + v1 commit protocol; EasyDeL has **zero** imports of
 > `eformer.serialization`). Route EasyDeL checkpoint bugs to `.agents/skills/spectrax-serialization/SKILL.md` and HF
 > conversion bugs to `.agents/skills/convert-checkpoint/SKILL.md`. Use this skill ONLY for standalone `libs/eformer`
@@ -24,7 +24,7 @@ This is a specialization of `.agents/skills/run-research/SKILL.md`. Load and fol
 - `libs/eformer/eformer/serialization/__init__.py`
 - `libs/eformer/eformer/serialization/checkpointer.py` (`Checkpointer`, `CheckpointInterval`, process-0 cleanup thread)
 - `libs/eformer/eformer/serialization/async_manager.py` (`AsyncCheckpointManager`, `pytree_structure.json`, `_cast_floating_leaves`, `_sync_remote_checkpoint_visibility`)
-- `libs/eformer/eformer/serialization/base_manager.py` (`CheckpointManager` — SafeTensors / msgpack / GCS client)
+- `libs/eformer/eformer/serialization/base_manager.py` (`CheckpointManager` - SafeTensors / msgpack / GCS client)
 - `libs/eformer/eformer/serialization/serialization.py` (`tree_serialize_leaves`, `tree_deserialize_leaves`, `_local_index_lock`, `leaf_key_paths`)
 - `libs/eformer/eformer/serialization/fsspec_utils.py` (`should_write_shared_checkpoint_files`, `exists`, `mkdirs`, `expand_glob`, `remove`, `async_remove`, `join_path`)
 - `libs/eformer/eformer/serialization/sharding_utils.py` (`create_sharding_tree_from_index`, `apply_sharding_tree`)

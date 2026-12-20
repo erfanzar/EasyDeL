@@ -585,7 +585,7 @@ def get_abs_err(x, y):
     Warning:
         This function uses PyTorch-style tensor methods (``.detach()``,
         ``.flatten()``, ``.abs()``, ``.max()``, ``.item()``). It only works
-        with PyTorch tensors — passing JAX arrays will raise an
+        with PyTorch tensors - passing JAX arrays will raise an
         ``AttributeError``. This appears to be a legacy helper retained for
         PyTorch-based test scripts.
 
@@ -608,7 +608,7 @@ def get_err_ratio(x, y):
     Warning:
         This function uses PyTorch-style tensor methods (``.detach()``,
         ``.flatten()``, ``.square()``, ``.mean()``, ``.sqrt()``, ``.item()``).
-        It only works with PyTorch tensors — passing JAX arrays will raise an
+        It only works with PyTorch tensors - passing JAX arrays will raise an
         ``AttributeError``. This appears to be a legacy helper retained for
         PyTorch-based test scripts.
 

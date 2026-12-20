@@ -105,7 +105,7 @@ def test_decode_axes_declared_none_stay_replicated_in_decode_mode():
     assert paxis.resolve_axis([ct.QUERY_LENGTH], mode=ct.MODE_TRAIN) == ["sp"]
     assert paxis.resolve_axis([ct.QUERY_LENGTH], mode=ct.MODE_DECODE) == [None]
     assert paxis.resolve_axis([ct.HEAD_DIM], mode=ct.MODE_DECODE) == [None]
-    # Sharded in training, replicated in decode — same reasoning.
+    # Sharded in training, replicated in decode - same reasoning.
     assert paxis.resolve_axis([ct.EMBED], mode=ct.MODE_TRAIN) == ["tp"]
     assert paxis.resolve_axis([ct.EMBED], mode=ct.MODE_DECODE) == [None]
     # A NOT_GIVEN decode field still mirrors its standard counterpart.

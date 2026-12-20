@@ -81,8 +81,8 @@ TRUSTED_PROVENANCE: frozenset[str] = frozenset({PROVENANCE_AUTOTUNE})
 """Provenance values that :meth:`PersistentCache.get` will return.
 
 The on-disk cache file is shared between processes on the same host (keys are
-``device_fingerprint|op_id|call_key``), so any process — a benchmark, a
-notebook, a stray script — running the same op at the same shapes writes into
+``device_fingerprint|op_id|call_key``), so any process - a benchmark, a
+notebook, a stray script - running the same op at the same shapes writes into
 the same entry a production run would read. Only autotune-measured winners are
 trustworthy across processes; anything else (explicit caller-provided configs,
 heuristic fallbacks, legacy entries written before provenance existed) is
@@ -290,13 +290,13 @@ class PersistentCache(Generic[Cfg]):
             cfg: Configuration to store
             provenance: Origin of the configuration, recorded in the entry's
                 envelope. Required (no default) so every call site makes an
-                explicit, reviewable choice — the file is shared across
+                explicit, reviewable choice - the file is shared across
                 processes, and :meth:`get` trusts entries whose provenance is
                 in :data:`TRUSTED_PROVENANCE`. Only pass
                 :data:`PROVENANCE_AUTOTUNE` for winners that were actually
                 measured by the autotuner. Explicit caller-provided configs
                 and heuristic fallbacks must stay in per-process in-memory
-                caches instead — never persist them here under any
+                caches instead - never persist them here under any
                 provenance value.
 
         Note:

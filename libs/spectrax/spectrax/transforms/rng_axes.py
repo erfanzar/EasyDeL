@@ -50,11 +50,11 @@ class StateAxes:
     consults to decide how each module variable collection should be
     handled along the mapped axis. The valid axis specs are:
 
-    * ``None`` — the collection is broadcast (replicated) along the axis,
+    * ``None`` - the collection is broadcast (replicated) along the axis,
       identical to how :func:`jax.vmap` treats an ``in_axes`` entry of
       ``None``.
-    * ``int`` — the collection's leaves are mapped along that array axis.
-    * ``"split"`` — auto-split rng: each index along the mapped axis
+    * ``int`` - the collection's leaves are mapped along that array axis.
+    * ``"split"`` - auto-split rng: each index along the mapped axis
       receives an independent PRNG-derived state, equivalent to threading
       :func:`split_rngs` for that collection at every call site.
 
@@ -171,7 +171,7 @@ def split_rngs(rngs: Rngs, *, axis_size: int, only: tuple[str, ...] | None = Non
         rngs: Parent :class:`~spectrax.Rngs` whose streams supply the
             entropy for the splits.
         axis_size: Number of independent forks to produce. Must be
-            strictly positive — typically equals the leading axis of a
+            strictly positive - typically equals the leading axis of a
             batched :func:`~spectrax.vmap` input.
         only: Optional tuple of stream names to split. When ``None``
             (default), every stream registered on ``rngs`` is split.

@@ -36,8 +36,8 @@ def _build_stage_callables(
 
     Two jits per stage:
 
-        * ``fwd_only(params, rest, x) -> y`` — the forward pass.
-        * ``bwd_only(params, rest, x, g_y) -> (g_params, g_x)`` — the full
+        * ``fwd_only(params, rest, x) -> y`` - the forward pass.
+        * ``bwd_only(params, rest, x, g_y) -> (g_params, g_x)`` - the full
           VJP via :func:`jax.vjp` (``linearize`` is avoided because it
     fails on integer-valued inputs such as token-id embeddings).
     For :class:`~spectrax.runtime.schedules.ZeroBubbleH1`, both
@@ -52,11 +52,11 @@ def _build_stage_callables(
 
     ``rest`` and ``gdef`` are passed as explicit arguments to the jit
     (not closure-captured) so JAX's trace cache keys on ``(arg avals)``
-    alone — every subsequent call with the same shape signature hits
+    alone - every subsequent call with the same shape signature hits
     the cache, even across distinct ``sxcall`` invocations.
 
     Returns:
-            ``(fwd_only, bwd_only, params, rest, gdef)`` — ``parameters`` /
+            ``(fwd_only, bwd_only, params, rest, gdef)`` - ``parameters`` /
             ``rest`` are the initial state split; ``gdef`` is the stage's
             :class:`GraphDef` (retained for potential reuse).
 

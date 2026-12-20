@@ -6,17 +6,17 @@
 
 Two tiers, and the difference between them is what a layer gives up.
 
-:func:`fake_quant` — **tier 1.** Round an array onto the quantized grid
+:func:`fake_quant` - **tier 1.** Round an array onto the quantized grid
 and immediately reconstruct it, with an identity gradient. The matmul
 that follows is whatever the layer already used: an ejkernel Pallas
 kernel, a fused collective matmul, a grouped matmul with tuned tiles.
 Nothing about the compute path changes, so this works on every backend
 and every operand layout. What it buys is *the forward pass seeing
 quantization error*, which is the whole point of quantization-aware
-training; what it does not buy is speed — it adds a quantize and a
+training; what it does not buy is speed - it adds a quantize and a
 dequantize per step.
 
-:func:`qdot_general` / :func:`qeinsum` — **tier 2.** Hand the contraction
+:func:`qdot_general` / :func:`qeinsum` - **tier 2.** Hand the contraction
 itself over. The forward quantizes both operands and may contract in the
 narrow type; the backward recomputes gradients against the *quantized*
 residuals and can quantize the incoming cotangent too. This is the tier
@@ -26,7 +26,7 @@ the op really is a ``dot_general``.
 Both tiers are straight-through estimators, but note how tier 2 achieves
 it: not with ``stop_gradient`` around the rounding, but with a
 :func:`jax.custom_vjp` whose backward is written directly in terms of the
-quantized residuals. That is strictly more than an STE — it is what makes
+quantized residuals. That is strictly more than an STE - it is what makes
 a *quantized backward pass* expressible at all, since the cotangent is
 never differentiated through in the first place.
 
@@ -87,8 +87,8 @@ def fake_quant(
     """Round ``array`` onto its quantized grid and reconstruct it, gradient-transparently.
 
     The backend-agnostic tier. The returned array has the same shape and
-    dtype as the input and can be fed to any downstream op — an ejkernel
-    grouped matmul, a Pallas attention kernel, a fused collective matmul —
+    dtype as the input and can be fed to any downstream op - an ejkernel
+    grouped matmul, a Pallas attention kernel, a fused collective matmul -
     which is what lets quantization-aware training cover matmuls that are
     not plain ``dot_general`` calls.
 
@@ -199,7 +199,7 @@ def _backward_dimension_numbers(
         for_lhs_grad: Whether to derive ``dlhs`` (else ``drhs``).
 
     Returns:
-        ``(dimension_numbers, transpose_axes)`` — the backward
+        ``(dimension_numbers, transpose_axes)`` - the backward
         contraction, and the permutation restoring the operand's layout.
     """
     if for_lhs_grad:
@@ -250,7 +250,7 @@ def _fold_residual_scale_into_cotangent(
     chosen for the *forward* contraction. The backward contraction
     contracts different axes, so those scales are in the wrong place. The
     cheap fix is to leave the residual as raw quantized values and
-    multiply its scale into the cotangent instead — the scale is small,
+    multiply its scale into the cotangent instead - the scale is small,
     the cotangent is being quantized anyway, and this avoids requantizing
     the residual with a second set of axes.
 

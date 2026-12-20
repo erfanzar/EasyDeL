@@ -5,7 +5,7 @@
 """Greedy autoregressive decode via ``spx.run(..., mode='forward')``.
 
 Decode **is** forward. There is no separate ``generate`` mode in
-spectrax — if you don't compute a backward, you're decoding. Each
+spectrax - if you don't compute a backward, you're decoding. Each
 call in this example re-runs the full prompt + already-generated
 suffix through the pipeline, which is O(seq^2) but also the
 simplest possible demonstration.

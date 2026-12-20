@@ -103,10 +103,10 @@ def gated_delta_rule(
     Returns:
         A tuple ``(output, final_state)`` where:
 
-        * ``output`` has shape ``(batch, seq_len, num_value_heads, v_head_dim)`` —
+        * ``output`` has shape ``(batch, seq_len, num_value_heads, v_head_dim)`` -
           the attention output for every position.
-        * ``final_state`` has shape ``(batch, num_value_heads, qk_head_dim, v_head_dim)``
-          — the recurrent state after processing the full sequence, which can
+        * ``final_state`` has shape ``(batch, num_value_heads, qk_head_dim, v_head_dim)`` -
+          the recurrent state after processing the full sequence, which can
           be fed as ``initial_state`` to a subsequent call.
     """
 

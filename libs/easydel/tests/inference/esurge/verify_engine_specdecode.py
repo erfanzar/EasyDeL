@@ -1,4 +1,4 @@
-"""Verify #2 — full eSurge ENGINE + real chat requests, MTP drafter on vs off.
+"""Verify #2 - full eSurge ENGINE + real chat requests, MTP drafter on vs off.
 
 Loads Qwen3.6-27B (spx, VLM class) once, builds the real ``eSurge`` engine
 (NOT the raw runner+scheduler) with the MTP drafter enabled and, separately,
@@ -147,7 +147,7 @@ def run_engine(engine, tokenizer, label: str) -> dict:
 
 def main():
     print("=" * 78)
-    print("Verify #2 — full eSurge engine + real requests (Qwen3.6-27B, tp=4)")
+    print("Verify #2 - full eSurge engine + real requests (Qwen3.6-27B, tp=4)")
     print("=" * 78)
     print(f"devices: {jax.devices()}")
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True)

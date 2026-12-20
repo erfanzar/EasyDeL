@@ -14,7 +14,7 @@
 
 """Parity for the channelwise XLA quantized matmul against dequantized dense.
 
-The reference is ``x @ (w_q * scale)`` computed in float32 — independent of
+The reference is ``x @ (w_q * scale)`` computed in float32 - independent of
 the implementation under test, so a broken fusion or a scale applied on the
 wrong axis fails loudly rather than cancelling out.
 """
@@ -92,7 +92,7 @@ def test_w4a4_requires_int4_weights():
 
 
 def test_float_weight_rejected():
-    """A float weight means the caller wanted the dense path — fail loudly."""
+    """A float weight means the caller wanted the dense path - fail loudly."""
     x = jnp.ones((8, 64), jnp.bfloat16)
     w = jnp.ones((64, 32), jnp.bfloat16)
     with pytest.raises(ValueError, match="integer"):

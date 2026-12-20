@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""PP x FSDP x TP composition on a 3-D mesh — same Llama, no model changes.
+"""PP x FSDP x TP composition on a 3-D mesh - same Llama, no model changes.
 
 This example activates all three parallelism strategies at once on
 a 3-D mesh ``(pp, fsdp, tp)``:
@@ -14,7 +14,7 @@ a 3-D mesh ``(pp, fsdp, tp)``:
   activated by those same annotations when ``fsdp > 1``.
 
 The important part: the model class itself does not change at all
-between SPMD-only, PP-only, or PP x FSDP x TP runs — the mesh and
+between SPMD-only, PP-only, or PP x FSDP x TP runs - the mesh and
 the logical-axis rules are what drive the difference.
 
 Default mesh here is ``pp=2, fsdp=1, tp=2`` on 4 chips; bump

@@ -56,7 +56,7 @@ def _get_fwd(B, S, H, Dq, Dv, scale, use_decay, use_qk_l2norm, dtype):
 
     Returns an FFI wrapper that accepts
     ``(Q, K, V, Beta, Decay, H0)`` and produces
-    ``(O, Hf, HScan)`` — see :func:`make_fwd_states_prim_func` for tensor
+    ``(O, Hf, HScan)`` - see :func:`make_fwd_states_prim_func` for tensor
     shapes.  Results are cached under a key that encodes all static parameters.
     """
     key = (B, S, H, Dq, Dv, round(float(scale), 8), bool(use_decay), bool(use_qk_l2norm), str(jnp.dtype(dtype)))
@@ -93,7 +93,7 @@ def _get_bwd(B, S, H, Dq, Dv, scale, use_decay, use_qk_l2norm, dtype):
 
     Returns an FFI wrapper that accepts
     ``(Q, K, V, Beta, Decay, HScan, dO, dHf)`` and produces
-    ``(dQ, dK, dV, dBeta, dDecay, dH0)`` — see
+    ``(dQ, dK, dV, dBeta, dDecay, dH0)`` - see
     :func:`make_bwd_prim_func` for tensor shapes.
     """
     key = (B, S, H, Dq, Dv, round(float(scale), 8), bool(use_decay), bool(use_qk_l2norm), str(jnp.dtype(dtype)))
@@ -163,8 +163,8 @@ def _gdr_init_state(q, v):
     """Return a zero float32 hidden state ``(B, H, Dq, Dv)`` for the GDR scan.
 
     Args:
-        q: Query tensor ``(B, S, H, Dq)`` — used only for shape extraction.
-        v: Value tensor ``(B, S, H, Dv)`` — used only for shape extraction.
+        q: Query tensor ``(B, S, H, Dq)`` - used only for shape extraction.
+        v: Value tensor ``(B, S, H, Dv)`` - used only for shape extraction.
 
     Returns:
         Zero-initialised float32 tensor of shape ``(B, H, Dq, Dv)``.
@@ -233,7 +233,7 @@ def _gdr_core(
         use_qk_l2norm: Whether to L2-normalise ``q`` and ``k`` before update.
 
     Returns:
-        ``(output, final_state)`` — shapes
+        ``(output, final_state)`` - shapes
         ``(B, S, H, Dv)`` and ``(B, H, Dq, Dv)`` respectively.
     """
     B, S, H, Dq = q.shape
@@ -244,7 +244,7 @@ def _gdr_core(
 
 
 def _gdr_fwd(q, k, v, beta, decay_buf, initial_state, softmax_scale, use_decay, use_qk_l2norm):
-    """Forward pass for the custom VJP — also saves ``HScan`` as a residual.
+    """Forward pass for the custom VJP - also saves ``HScan`` as a residual.
 
     Returns:
         ``((output, final_state), residuals)`` where residuals are
@@ -317,7 +317,7 @@ def delta_rule_tilelang(
         query: ``(B, S, H, Dq)`` float tensor.
         key: ``(B, S, H, Dq)`` float tensor.
         value: ``(B, S, H, Dv)`` float tensor.
-        beta: ``(B, S, H)`` float gate tensor — controls the update magnitude.
+        beta: ``(B, S, H)`` float gate tensor - controls the update magnitude.
         decay: Optional ``(B, S, H)`` float log-decay.  When ``None``, the
             per-step decay is set to 1 (no forgetting).
         initial_state: Optional float32 ``(B, H, Dq, Dv)`` initial state.

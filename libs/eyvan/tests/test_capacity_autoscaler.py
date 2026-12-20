@@ -1524,7 +1524,7 @@ async def test_a_cell_reclaimed_before_it_ever_ran_records_a_stockout_belief() -
     """Otherwise the autoscaler never learns which zone is empty.
 
     A cell parked in ``WAITING`` past ``queue_timeout_s`` keeps reporting a *pending*
-    provider status, and both belief-recording sites key off that status — pending
+    provider status, and both belief-recording sites key off that status - pending
     leaves ``availability`` untouched. So the pool that never delivers keeps its
     pristine success record and keeps being chosen first, forever.
     """

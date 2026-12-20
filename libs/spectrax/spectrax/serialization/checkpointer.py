@@ -928,7 +928,7 @@ def _reattach_scheme(scheme: str, path: str) -> str:
     ``_fs.iterdir()`` yields paths with the URI scheme stripped: absolute for
     local backends (``file:///a/b`` -> ``/a/b/child``) and bucket-relative for
     object stores (``gs://bucket/run`` -> ``bucket/run/child``). The scheme is
-    prepended verbatim — no slash stripping — so ``file://`` URIs keep their
+    prepended verbatim - no slash stripping - so ``file://`` URIs keep their
     absolute-path root (``file://`` + ``/a/b`` == ``file:///a/b``).
 
     Args:

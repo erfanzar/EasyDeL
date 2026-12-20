@@ -53,7 +53,7 @@ class IndexerConfig:
         index_n_heads: Indexer query head count.
         index_head_dim: Per-head indexer width.
         index_topk: Maximum selections per query (tokens for ``token``,
-            *pool-expanded member slots* for ``pool`` — the module derives
+            *pool-expanded member slots* for ``pool`` - the module derives
             ``index_topk // kpool_size`` pool picks).
         hidden_size: Model hidden width (K-side projection input and the
             head-weight projection input).
@@ -66,8 +66,8 @@ class IndexerConfig:
             (query, key): ``"weighted"`` = learned per-token head weights
             (``weights_proj(hidden) * n_heads**-0.5``), ``"uniform"`` = plain
             sum over heads.
-        query_source: ``"q_lora"`` — ``wq_b`` consumes the MLA low-rank
-            residual passed as ``q_resid``; ``"hidden"`` — ``wq_b`` consumes
+        query_source: ``"q_lora"`` - ``wq_b`` consumes the MLA low-rank
+            residual passed as ``q_resid``; ``"hidden"`` - ``wq_b`` consumes
             ``hidden_states`` and ``q_resid`` is ignored.
         rope_style: ``"split_half"`` (NeoX rotate-half), ``"interleaved"``
             (adjacent-channel), or ``"none"`` (NoPE indexers). Cos/sin are
@@ -76,10 +76,10 @@ class IndexerConfig:
             table width.
         norm_eps: LayerNorm epsilon for the index-key norm.
         packed_state: Per-token cache layout appended to (and expected from)
-            the cache view: ``"keys"`` — normalized keys only
-            ``[B, T, index_head_dim]``; ``"key_gate_valid"`` — raw key, gate
+            the cache view: ``"keys"`` - normalized keys only
+            ``[B, T, index_head_dim]``; ``"key_gate_valid"`` - raw key, gate
             projection scores and validity flag ``[B, T, 2*dim + 1]`` (needed
-            when pooling re-weights cached tokens); ``"none"`` — stateless.
+            when pooling re-weights cached tokens); ``"none"`` - stateless.
         stop_gradient: Wrap the whole selection in ``jax.lax.stop_gradient``
             (HF reference wraps the indexer in ``@torch.no_grad``).
         kpool_size: Tokens per pool (``pool`` kind only).

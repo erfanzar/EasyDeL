@@ -21,7 +21,7 @@ The model plays all three roles:
 
 All three use the same underlying model via ``LocalQuestionGenerator``,
 which injects the trainer's batched ``generate_fn`` at rollout time.
-No dataset is needed — questions come from the model itself.
+No dataset is needed - questions come from the model itself.
 
 Trajectory conversations (all turns) are logged to Weights & Biases.
 """

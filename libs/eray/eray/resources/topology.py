@@ -21,8 +21,8 @@ multiple processes, each owning a disjoint subset of chips, controlled purely
 through environment variables (the same mechanism torch_xla uses for its
 process-per-chip execution model).
 
-This module computes those environment variables. It is pure planning logic —
-no Ray, no TPU — so it is fully testable on CPU. The actual task launching
+This module computes those environment variables. It is pure planning logic -
+no Ray, no TPU - so it is fully testable on CPU. The actual task launching
 lives in :class:`eray.pool.device_host.DeviceHostActor.run_split_remote_fn`.
 
 Two split modes are supported:
@@ -41,12 +41,12 @@ Two split modes are supported:
 ``cooperative``
     All splits together form one multi-process runtime over the host's chips
     (one process per chip), able to communicate over ICI via
-    ``jax.distributed`` — the torch_xla single-host multiprocess layout. The
+    ``jax.distributed`` - the torch_xla single-host multiprocess layout. The
     shared topology variables (``TPU_PROCESS_BOUNDS``,
     ``TPU_CHIPS_PER_PROCESS_BOUNDS``, ``TPU_PROCESS_ADDRESSES``) are emitted
     statically, while the chip-dependent variables (``TPU_VISIBLE_CHIPS``,
     ``CLOUD_TPU_TASK_ID``, ``TPU_PROCESS_PORT``) are bound inside each task
-    from the chip Ray actually assigned — pinning them statically is not
+    from the chip Ray actually assigned - pinning them statically is not
     possible, because Ray resolves its chip assignment *through* the
     process-visible ids at task start and a pre-injected single-chip value
     crashes that lookup. ``RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS`` is set
@@ -58,7 +58,7 @@ Note:
     2-chip splits, and cooperative one-process-per-chip all initialize and run
     compute concurrently. Constraint found on hardware: 2-chip sub-slices only
     form for aligned chip pairs ({0,1}, {2,3}); other pairs crash libtpu's
-    SliceBuilder — the split runners check the assignment and raise instead.
+    SliceBuilder - the split runners check the assignment and raise instead.
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ class HostSplitPlan:
         env_per_split: Environment variables for each split, index-aligned
             with launch order. Always includes ``ERAY_SPLIT_ID``,
             ``ERAY_NUM_SPLITS``, and ``ERAY_SPLIT_MODE`` markers. In
-            cooperative mode the chip-dependent variables are absent here —
+            cooperative mode the chip-dependent variables are absent here -
             they are bound in-process from Ray's chip assignment (and
             ``ERAY_SPLIT_ID`` is rebound to the assigned chip id).
         chip_assignments: Explicit chip ids owned by each split, or None when
@@ -157,7 +157,7 @@ class HostPartitionPlan:
     """A validated heterogeneous partition of one TPU host across runs.
 
     Unlike :class:`HostSplitPlan` (uniform splits of one function), a
-    partition gives each run its own chip count — e.g. ``(2, 1, 1)`` on a
+    partition gives each run its own chip count - e.g. ``(2, 1, 1)`` on a
     4-chip host. All runs are isolated runtimes with chips assigned
     disjointly by Ray's fractional ``TPU`` scheduling. Produced by
     :func:`plan_host_partition`; consumed by
@@ -296,7 +296,7 @@ def plan_host_split(
     if mode == "isolated":
         envs = tuple(_split_markers(i, num_splits, mode) for i in range(num_splits))
         if num_splits == 1:
-            # Whole host in one process — nothing to partition.
+            # Whole host in one process - nothing to partition.
             return HostSplitPlan(num_chips, num_splits, chips_per_split, mode, envs, (tuple(range(num_chips)),))
         if chips_per_split not in _ISOLATED_SUPPORTED_CHIPS_PER_SPLIT:
             raise ValueError(
@@ -332,7 +332,7 @@ def plan_host_split(
         addresses = ",".join(f"localhost:{base_port + c}" for c in range(num_chips))
         shared = {
             # Ray must not write single-chip TPU_CHIPS_PER_HOST_BOUNDS /
-            # TPU_HOST_BOUNDS — they would contradict the shared process grid.
+            # TPU_HOST_BOUNDS - they would contradict the shared process grid.
             "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS": "1",
             "TPU_PROCESS_BOUNDS": process_bounds,
             "TPU_CHIPS_PER_PROCESS_BOUNDS": "1,1,1",

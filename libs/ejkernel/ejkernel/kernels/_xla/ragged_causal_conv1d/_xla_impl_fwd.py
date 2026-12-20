@@ -46,7 +46,7 @@ def _depthwise_conv1d_flat(x: jnp.ndarray, kernel: jnp.ndarray) -> jnp.ndarray:
 
     Performs ``out[t, :] = sum_k padded_x[t + k, :] * kernel[:, k]`` with
     a ``(d_conv - 1)``-wide left pad of zeros, in float32. The output
-    boundary tokens at the seam between requests are *not* yet correct —
+    boundary tokens at the seam between requests are *not* yet correct -
     they are rewritten by the boundary fix-up in
     :func:`_ragged_causal_conv1d_impl`.
 
@@ -80,10 +80,10 @@ def _get_boundary_indices(
     historical state from the previous step rather than the zeros that the
     flat conv produced. This helper materialises:
 
-    * ``gather_indices`` — token positions in ``x`` to read the head of
+    * ``gather_indices`` - token positions in ``x`` to read the head of
       each request from (clamped to the request length so we never index
       past its end).
-    * ``scatter_indices`` — destination output positions to rewrite with
+    * ``scatter_indices`` - destination output positions to rewrite with
       the corrected boundary values, with ``-1`` for invalid (padding)
       entries.
 

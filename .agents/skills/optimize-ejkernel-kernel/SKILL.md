@@ -112,7 +112,7 @@ Never broad-sweep block sizes before checking structure. When TPU Pallas is slow
   - `EJKERNEL_AUTOTUNE_POLICY=heuristics` for deterministic baseline/candidate checks; `autotune` only when explicitly
     measuring candidate configs.
   - `PersistentCache` defaults to `~/ejkernel-presistent-cache/<op>.json` (exact spelling; override with
-    `EJKERNEL_PERSISTENT_CACHE_DIR`). Only `PROVENANCE_AUTOTUNE` entries are trusted on read — clear or pin the cache
+    `EJKERNEL_PERSISTENT_CACHE_DIR`). Only `PROVENANCE_AUTOTUNE` entries are trusted on read - clear or pin the cache
     directory identically across baseline and candidate so stale entries never mask changes.
   - Diagnostics: `EJKERNEL_AUTOTUNE_PROGRESS=1`, `EJKERNEL_LOG_AUTOTUNE=1`, `EJKERNEL_OPS_STAMP=hash|json`,
     `EJKERNEL_OPS_RECORD=1`.
@@ -128,7 +128,7 @@ Never broad-sweep block sizes before checking structure. When TPU Pallas is slow
 
 ## Verification
 
-CPU is strictly for non-computation host preflight (imports, registry/spec presence, test collection — NEVER executing
+CPU is strictly for non-computation host preflight (imports, registry/spec presence, test collection - NEVER executing
 `benchmark_suite.py` or kernel numerics on CPU). All kernel tests and benchmarks MUST run on TPU or GPU; if hardware is
 unavailable or `libtpu` is busy (`.agents/ops/OPS.md`), report the change as **unverified on hardware**.
 

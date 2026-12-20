@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":func:`display` — rich, optionally-interactive rendering of a module.
+""":func:`display` - rich, optionally-interactive rendering of a module.
 
 Uses `treescope` when available (rich HTML in notebooks, ANSI in TTYs)
 and falls back to plain :func:`spectrax.inspect.repr.repr_module` text

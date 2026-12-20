@@ -84,7 +84,7 @@ def test_exception_is_contained_not_ok():
 
 
 def test_hard_crash_does_not_kill_caller():
-    # os._exit bypasses Python's exception handling entirely — in-process exec
+    # os._exit bypasses Python's exception handling entirely - in-process exec
     # would take the trainer down; here it is confined to the child.
     res = Sandbox(timeout=10.0).run_python("import os; os._exit(42)")
     assert res.ok is False

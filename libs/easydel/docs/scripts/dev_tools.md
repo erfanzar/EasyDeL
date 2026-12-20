@@ -10,8 +10,8 @@ python scripts/format_and_generate_docs.py --help
 
 ## What It Does
 
-1. **Format code** — runs `ruff check --fix` and `ruff format` on Python files
-2. **Generate API docs** — creates RST files for Sphinx from module docstrings
+1. **Format code** - runs `ruff check --fix` and `ruff format` on Python files
+2. **Generate API docs** - creates RST files for Sphinx from module docstrings
 
 Used by pre-commit hooks and CI.
 

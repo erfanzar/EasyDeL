@@ -7,11 +7,11 @@ description: Debug or extend standalone eFormer mesh and sharding utilities unde
 
 This is a specialization of `.agents/skills/run-research/SKILL.md`. Load and follow `run-research` first.
 
-> **IMPORTANT — Ownership Notice:** EasyDeL has migrated its primary live sharding stack to `libs/spectrax/spectrax/sharding/`
+> **IMPORTANT - Ownership Notice:** EasyDeL has migrated its primary live sharding stack to `libs/spectrax/spectrax/sharding/`
 > (see `.agents/skills/spectrax-sharding/SKILL.md`). Across `libs/easydel/easydel/`, only **one** compatibility hook
 > still imports `eformer.escale` (`libs/easydel/easydel/trainers/dp_sharding.py`, patching
 > `eformer.escale.partition.manager.PartitionAxis.resolve_axis` alongside SpectraX's). Use this skill ONLY for
-> standalone `libs/eformer/eformer/escale/` work or that `dp_sharding.py` compat hook — route all other EasyDeL sharding
+> standalone `libs/eformer/eformer/escale/` work or that `dp_sharding.py` compat hook - route all other EasyDeL sharding
 > bugs to `.agents/skills/spectrax-sharding/SKILL.md`.
 
 ## Package Boundary

@@ -25,7 +25,7 @@ Two execution flows are exported:
   ``make_kl_dstudent_prim_func`` then writes the local ``dstudent``.
 
 Computes ``KL(softmax(teacher) || softmax(student))`` per row, fused with the
-gradient w.r.t. the student logits — useful for distillation.
+gradient w.r.t. the student logits - useful for distillation.
 
 For each row ``n`` we compute (in registers, never materialising any
 ``[N, V]`` probability tensor in HBM):
@@ -215,10 +215,10 @@ def make_kl_fwd_only_prim_func(
     Computes per-row KL with optional temperature softening and the
     direction selector:
 
-      * ``direction="forward"`` (default) — ``KL(softmax(t/T) ‖ softmax(s/T))``
+      * ``direction="forward"`` (default) - ``KL(softmax(t/T) ‖ softmax(s/T))``
         ``= Σ p_t · (log p_t - log p_s)``. Bwd uses
         :func:`make_kl_dstudent_only_prim_func`.
-      * ``direction="reverse"`` — ``KL(softmax(s/T) ‖ softmax(t/T))``
+      * ``direction="reverse"`` - ``KL(softmax(s/T) ‖ softmax(t/T))``
         ``= Σ p_s · (log p_s - log p_t)``. Bwd uses
         :func:`make_kl_dstudent_reverse_prim_func` and additionally
         needs the ``acc`` residual emitted here.
@@ -376,7 +376,7 @@ def make_kl_single_pass_prim_func(
     block_m: int = 1,
     threads: int = 128,
 ):
-    """Single-pass KL forward — online softmax for both streams +
+    """Single-pass KL forward - online softmax for both streams +
     incremental KL accumulator with running-max correction.
 
     Read teacher + student exactly once each (``2 N·V`` HBM transfers,
@@ -513,7 +513,7 @@ def make_kl_unified_prim_func(
         (2 reads, 1 write).
 
     HBM total: 4 reads × N·V + 1 write × N·V = ~5 N·V per-element
-    transfers — the minimum for a 2D-output fused KL kernel that needs
+    transfers - the minimum for a 2D-output fused KL kernel that needs
     both LSEs before writing the gradient.
     """
     ts = _dtype_str(dtype)
@@ -632,7 +632,7 @@ def make_kl_two_lse_prim_func(
     Writes ``(lse_t[N], lse_s[N])`` in float32 from one sweep of the
     vocabulary that maintains TWO online-softmax states (one per stream).
     Same compile-time complexity as the CE single-stream fwd_only
-    kernel — one ``T.serial`` chunk loop with vectorised ``T.copy``
+    kernel - one ``T.serial`` chunk loop with vectorised ``T.copy``
     inside, mirroring the ``online_softmax`` example pattern.
 
     Loss and gradient are then computed in JAX from the returned

@@ -17,10 +17,10 @@
 Per-step recurrence (matches the XLA reference):
 
     kv      = k_t outer v_t                  # (K, V)
-    o_t     = r_t @ (h + kv * u)             # (V,)  — u is the per-head bonus
+    o_t     = r_t @ (h + kv * u)             # (V,)  - u is the per-head bonus
     h_next  = h * exp(w_t) + kv              # (K, V)
 
-Grid: ``(num_heads, batch)`` — one CTA per ``(b, h)`` walks the time axis
+Grid: ``(num_heads, batch)`` - one CTA per ``(b, h)`` walks the time axis
 sequentially. The ``(K, V)`` state lives in a fragment for the lifetime of
 the CTA.
 """
@@ -68,7 +68,7 @@ def make_fwd_prim_func(
 ):
     """Build the RWKV-6 forward ``@T.prim_func`` (no state materialisation).
 
-    Grid: ``(num_heads, batch)`` — one CTA per ``(b, h)``. The ``(K, V)``
+    Grid: ``(num_heads, batch)`` - one CTA per ``(b, h)``. The ``(K, V)``
     state matrix is held in a register fragment for the CTA's lifetime and
     the time axis is walked sequentially (forward or reverse).
 
@@ -613,7 +613,7 @@ def make_bwd_prim_func(
     gradient ``dU`` is accumulated per-head per-batch into ``dU_p`` and
     reduced over batch in the JAX glue.
 
-    Grid: ``(num_heads, batch)``. No atomics — all output slices are keyed
+    Grid: ``(num_heads, batch)``. No atomics - all output slices are keyed
     by ``(b, h, t)`` or ``(b, h)`` and are strictly disjoint.
 
     Args:

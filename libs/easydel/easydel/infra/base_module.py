@@ -349,7 +349,7 @@ def _parameter_init_sharding_context(config: tp.Any):
         if hasattr(resolver, "logical_axis_rules"):
             stack.enter_context(resolver.logical_axis_rules())
         # The explicit knob is authoritative. Under ep-bound fsdp the expert
-        # weight specs still resolve to P('ep', ...) — at ep=1 that is fully
+        # weight specs still resolve to P('ep', ...) - at ep=1 that is fully
         # REPLICATED per device (54.8GB for a 30B MoE), which the previous
         # `and not fsdp_is_ep_bound` mask made impossible to override: models
         # too large to hold replicated experts could not train at all. Opting
@@ -422,19 +422,19 @@ class EasyDeLLayerStackMixin:
     such as transformer blocks) to centralize three concerns that recur across
     architectures:
 
-    1. **Per-layer KV-cache view plumbing** — :meth:`_layer_cache_view_at` and
+    1. **Per-layer KV-cache view plumbing** - :meth:`_layer_cache_view_at` and
        :meth:`_layer_cache_view_update` read/write the per-layer slice of a
        paged-attention cache using a single mutable cache-views handle, so
        caller code does not need to special-case ``cache``-vs-``cache_views``
        call paths during trace and execution.
-    2. **Pipeline-parallel stage assignment** — methods prefixed
+    2. **Pipeline-parallel stage assignment** - methods prefixed
        ``_pipeline_stage_*`` and ``_layer_stage_*`` resolve a logical layer
        index to its physical PP owner under SpecTrax's virtual / interleaved
        schedules and emit ``spx.assign_stage`` / ``spx.sxstage_region``
        contexts so that newly-created variables and activations land on the
        correct stage. This keeps creation-time sharding aligned with the
        pipeline schedule and avoids cross-rank parameter movement at runtime.
-    3. **Scan-vs-trace dispatch and stage-boundary marking** —
+    3. **Scan-vs-trace dispatch and stage-boundary marking** -
        :meth:`_layer_scan_trace` decides whether a stack must use the Python
        trace path (cache views, hidden-state output, virtual stages, etc.)
        and :meth:`_mark_layer_stage_boundary` emits ``spx.sxstage_iter``
@@ -1310,7 +1310,7 @@ class EasyDeLBaseModule(
                 :attr:`trainable_selector`.
 
         Returns:
-            tuple[spx.State, spx.State]: ``(graphstate, graphother)`` — the
+            tuple[spx.State, spx.State]: ``(graphstate, graphother)`` - the
             selected trainable subtree and its complement.
         """
         selector = spx.as_selector(self.resolve_trainable_selector(trainable_selector))
@@ -1441,10 +1441,10 @@ class EasyDeLBaseModule(
         freshly-constructed module: it grows per-submodule streams
         (``model.layers.0.mlp.dropout.rngs.default``, ...) and loses the shared
         top-level ``rngs.parameters`` stream. When such a model's state is
-        rebound against a *freshly-built* graph definition — the
+        rebound against a *freshly-built* graph definition - the
         attention-retargeted graphdef used by
         :attr:`~EasyGenerationMixin.esurge_compatible_model`, or the graphdef
-        from :meth:`update_module`/:meth:`new_graphdef` — the graphdef references
+        from :meth:`update_module`/:meth:`new_graphdef` - the graphdef references
         canonical RNG paths (``rngs.parameters``) the state no longer carries and
         :func:`spx.bind` raises ``KeyError`` while walking the missing path.
 
@@ -1548,8 +1548,8 @@ class EasyDeLBaseModule(
         """Concretize any leftover abstract (``ShapeDtypeStruct``) state leaves.
 
         ``lazy_init`` builds the whole module under ``jax.eval_shape``, so
-        non-parameter state created by the constructor — most importantly the
-        ``spx.Rngs`` PRNG-key leaves — comes back abstract. Checkpoint loading
+        non-parameter state created by the constructor - most importantly the
+        ``spx.Rngs`` PRNG-key leaves - comes back abstract. Checkpoint loading
         (``merge_model_and_tree``) fills only the *parameter* tree, so those
         ``rng``-collection leaves remain ``ShapeDtypeStruct``. They slip past
         :meth:`assert_parameters_materialized` (which only inspects the trainable
@@ -1861,7 +1861,7 @@ class EasyDeLBaseModule(
         """Return the planning-aware strategy wrapper for :attr:`loss_function`.
 
         Returns:
-            Any: Whatever :func:`resolve_loss_strategy` produces — typically
+            Any: Whatever :func:`resolve_loss_strategy` produces - typically
             a strategy object responsible for choosing the right execution
             path (chunked LM head, normal materialised path, etc.) for the
             resolved loss type.
@@ -3065,7 +3065,7 @@ class EasyDeLBaseModule(
         The fused analogue of :meth:`_get_reform_param`: maps each fused
         module's dotted path (owning ``<path>.weight`` and, when present,
         ``<path>.bias``) to the logical segment sizes packed on its last
-        axis — e.g. ``(q, k, v)`` for ``qkv_proj`` or ``(gate, up)`` for
+        axis - e.g. ``(q, k, v)`` for ``qkv_proj`` or ``(gate, up)`` for
         ``gate_up_proj``. Discovered dynamically from the live module tree;
         models may override to extend or correct the mapping. Consumed by
         the checkpoint layout machinery (save/load re-interleaving) in
@@ -3959,18 +3959,18 @@ class EasyDeLBaseModule(
         """Return a trace-safe callable that projects hidden states to logits.
 
         The returned function can safely be called from inside any JAX
-        traced region — ``jax.lax.scan``, ``jax.lax.fori_loop``,
-        ``jax.checkpoint``, and their compositions — without triggering
+        traced region - ``jax.lax.scan``, ``jax.lax.fori_loop``,
+        ``jax.checkpoint``, and their compositions - without triggering
         ``ValueError``.
 
         **Why this is needed:**  When gradient checkpointing is enabled the
         LM-head linear layer is wrapped with ``nn.remat``.  SpecTrax's remat
         uses a split/merge protocol that *mutates* Variables
-        (``update_from_state``) — which fails when the call site is inside
+        (``update_from_state``) - which fails when the call site is inside
         a different JAX trace level (e.g. ``lax.scan`` body under
         ``jax.grad``).  This method bypasses the ``nn.remat`` wrapper by
         calling the head's ``native_forward`` directly (reads-only on SpecTrax
-        Variables — no mutation, no trace-context check).
+        Variables - no mutation, no trace-context check).
 
         The default implementation resolves tied-embedding weights and
         calls ``native_forward`` on the LM head.  Model subclasses that

@@ -18,7 +18,7 @@ Per-token forward update:
     ``h_{t+1} = h_t + k_t outer v_t``
     ``o_t = (h_{t+1}.T @ q_t) * softmax_scale``     (sums over qk_head_dim)
 
-Backward (running in reverse, reconstructing ``h_t`` by subtraction — valid
+Backward (running in reverse, reconstructing ``h_t`` by subtraction - valid
 only because v0 has no decay / gating):
 
     ``dh_acc += q_t outer dO_t * scale``  (then propagates backwards)

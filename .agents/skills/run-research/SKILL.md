@@ -24,7 +24,7 @@ specialization or `.agents/ops/OPS.md`.
 - **Verify before citing**: never cite a script, flag, entry point, env var, symbol, or path until you have opened it
   or found it with `rg` (or `git grep` on minimal containers where `rg` is absent).
 - **No new `os.environ` knobs**: wire new toggles through config dataclasses, constructor arguments, ContextVars, or
-  explicit setters — never invent new env vars (even temporary ones left in diffs).
+  explicit setters - never invent new env vars (even temporary ones left in diffs).
 - **Layering & registries**: only `easydel` may import `spectrax`, `ejkernel`, `eformer`, `eray`, `surgecore`, or `eyvan`
   (`uv run lint-imports`). Never bypass model/trainer/operation/kernel registries.
 

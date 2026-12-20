@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Inspect :class:`StagesArray` — the multi-stage array abstraction.
+"""Inspect :class:`StagesArray` - the multi-stage array abstraction.
 
 Builds an :class:`StagesArray` via :func:`abstract_stages_array`, inspects
 its shards, checks process locality, and gathers all shards to a

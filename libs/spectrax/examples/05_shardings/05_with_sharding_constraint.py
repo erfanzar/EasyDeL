@@ -5,7 +5,7 @@
 """Hint intermediate activation shardings with ``with_sharding_constraint_by_name``.
 
 XLA's SPMD partitioner usually figures out activation shardings on
-its own, but a hint is sometimes needed — e.g. to force a
+its own, but a hint is sometimes needed - e.g. to force a
 reduce-scatter at a specific point, or to declare the sharding of
 an activation that doesn't flow trivially from its inputs.
 :func:`spectrax.sharding.with_sharding_constraint_by_name` lets you

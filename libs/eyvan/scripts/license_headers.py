@@ -59,7 +59,7 @@ def _leading_comment_block(text: str, prefix: str) -> tuple[str, str]:
             index += 1
             if SPDX_MARKER in line:
                 # Consume the notice's closing delimiter, but not a following
-                # tooling comment—even when blanks separate SPDX from */.
+                # tooling comment-even when blanks separate SPDX from */.
                 while in_block_comment and index < len(lines):
                     in_block_comment = "*/" not in lines[index]
                     index += 1

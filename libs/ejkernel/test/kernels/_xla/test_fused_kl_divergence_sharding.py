@@ -46,7 +46,7 @@ from jax.sharding import PartitionSpec as P
 
 if jax.device_count() < 2:
     pytest.skip(
-        "needs >=2 devices for the tp=2 vocab-parallel cases — set "
+        "needs >=2 devices for the tp=2 vocab-parallel cases - set "
         "XLA_FLAGS=--xla_force_host_platform_device_count=4 (with JAX_PLATFORMS=cpu) "
         "in the shell before pytest starts",
         allow_module_level=True,

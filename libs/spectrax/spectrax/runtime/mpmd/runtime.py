@@ -55,7 +55,7 @@ free of retracing and repeated ``jax.device_put`` costs:
 * ``_MPMD_SETUP_CACHE``: full ``sxcall`` setup (placed parameters/rest
   + fwd/bwd jits per ``(rank, virt)``), keyed on
   ``(id(model), id(mpmd_mesh), V, schedule_class_name, donate_fwd,
-  donate_bwd)`` — avoids ~40 ``jax.device_put`` calls per step
+  donate_bwd)`` - avoids ~40 ``jax.device_put`` calls per step
   (each ~0.2 ms) for the same model/mesh.
 * ``_GPIPE_VMAP_CACHE`` / ``_GPIPE_TERM_CACHE``: vmapped fwd/bwd
   pairs and fused (fwd + loss + bwd) terminal jits for the GPipe
@@ -2429,7 +2429,7 @@ def _retarget_transfer_sharding(value: object, fallback_sharding: object) -> obj
     may already have a non-trivial partition spec (e.g. for tensor
     parallelism inside the source rank). If the destination mesh has
     matching axis names, we re-wrap the same spec on the destination
-    mesh so the TP layout survives the transport — otherwise we fall
+    mesh so the TP layout survives the transport - otherwise we fall
     back to ``fallback_sharding`` (the destination rank's default).
 
     Args:
@@ -2499,7 +2499,7 @@ def _can_skip_device_put(value: object, dest_sharding: object) -> tuple[bool, bo
         dest_sharding: Target sharding (or ``None`` to skip the check).
 
     Returns:
-        ``(skip, cache_hit)`` — ``skip`` is ``True`` when the
+        ``(skip, cache_hit)`` - ``skip`` is ``True`` when the
         transport can be elided because the value already has the requested
         sharding ABI and concrete device set; ``cache_hit`` is ``True`` when
         the answer came from the memo rather than a fresh comparison.
@@ -3061,7 +3061,7 @@ def _build_schedule_plan(
         # With auxiliary outputs the return structure must be an explicit
         # (loss, aux) 2-tuple. Anything else (a flat (loss, a, b) tuple, a
         # dict, ...) would silently differentiate whichever scalar happens to
-        # flatten first — reject it instead of guessing.
+        # flatten first - reject it instead of guessing.
         if not isinstance(out_shape, tuple | list) or len(out_shape) != 2:
             raise ValueError(
                 "sxjit schedule path: functions returning auxiliary outputs must return an "
@@ -4195,7 +4195,7 @@ def _resolve_microbatch_loss_scales(
     weight ``w_mb`` is evaluated on the microbatch-sliced call arguments and
     the returned scales are ``w_mb / sum(w)``. Scaling every microbatch's
     loss and gradients by these factors turns the scheduled estimator into
-    the weight-weighted global mean ``sum(w_mb * loss_mb) / sum(w)`` — for
+    the weight-weighted global mean ``sum(w_mb * loss_mb) / sum(w)`` - for
     token-count weights this reproduces the single-program (SPMD)
     token-weighted loss exactly, instead of the uniform mean-of-means.
 
@@ -4222,8 +4222,8 @@ def _resolve_microbatch_loss_scales(
         mb_args = [_microbatch(arg, m) if microbatch_mask[i] else arg for i, arg in enumerate(flat_args_live)]
     # Issue every microbatch's weight computation BEFORE touching the host.
     # Transferring inside the loop serialized the dispatch path into
-    # issue/block/issue/block — m synchronous round trips per resolver, and
-    # the resolvers run for both the forward and the backward pass — which
+    # issue/block/issue/block - m synchronous round trips per resolver, and
+    # the resolvers run for both the forward and the backward pass - which
     # stalls the host ahead of any stage work and undoes the runtime's host
     # run-ahead. Issued asynchronously, the host waits once for the last.
     pending = []
@@ -4272,7 +4272,7 @@ def _scale_terminal_grad_tuple(values: tuple[object, ...], scale: object) -> tup
 
     Each array leaf is scaled through the donating leaf jit so XLA reuses
     the fresh gradient buffer (dtype-preserving). ``None`` and ``float0``
-    leaves pass through untouched — they cannot be jit inputs and are
+    leaves pass through untouched - they cannot be jit inputs and are
     scale-invariant anyway.
 
     Args:
@@ -5162,7 +5162,7 @@ def _dispatch_schedule_faithful(
             (``False`` is used by ``sxgrad`` which wants only grads).
 
     Returns:
-        ``(loss_or_None, flat_grads_tuple, aux_flat_or_None)`` — ``aux``
+        ``(loss_or_None, flat_grads_tuple, aux_flat_or_None)`` - ``aux``
         is the tuple of reduced auxiliary terminal outputs (``None``
         when the traced function returns only the scalar loss).
     """
@@ -5179,7 +5179,7 @@ def _dispatch_schedule_faithful(
     # training step is host overhead and re-logs the preflight line each step.
     # Cache them on the plan, keyed by the only per-call toggles that change
     # the DAG. The apply-jit key is the sorted (rank, virt) identity of the
-    # compiled apply map — not its truthiness — so a partial per-rank map can
+    # compiled apply map - not its truthiness - so a partial per-rank map can
     # never reuse a DAG built for a different rank set.
     apply_jits = plan.get("apply_jits") or {}
     units_cache_key = (
@@ -5446,7 +5446,7 @@ def _dispatch_schedule_fused_async(
 
         PJRT allocates every executable's output buffers at host enqueue time,
         so an unthrottled dispatcher piles up several full per-microbatch
-        gradient trees per device before the device catches up — at large model
+        gradient trees per device before the device catches up - at large model
         scale that alone exhausts HBM (each tree is roughly parameter-sized).
         Before enqueueing the next gradient-producing unit on a rank, wait for
         the previous unit's accumulator merge on that rank to be
@@ -5482,7 +5482,7 @@ def _dispatch_schedule_fused_async(
 
         Each array leaf is scaled through the donating leaf jit so XLA reuses
         the fresh gradient buffer in place (dtype-preserving). ``None`` and
-        ``float0`` leaves pass through untouched — they cannot be jit inputs
+        ``float0`` leaves pass through untouched - they cannot be jit inputs
         and are scale-invariant anyway.
         """
         return _scale_terminal_grad_tuple(g_invars_tuple, scale)
@@ -5922,7 +5922,7 @@ def _dispatch_schedule_fused_async(
         """Fold a stage-local gradient batch with one JAX add for compatible leaves.
 
         Returns:
-            ``(saw_update, merge_handles)`` — whether any update was folded,
+            ``(saw_update, merge_handles)`` - whether any update was folded,
             plus the merged/placed accumulator values launched by this batch
             (used to throttle per-rank gradient-unit run-ahead).
         """
@@ -8706,14 +8706,14 @@ def _dispatch_schedule_fused_async(
         touched: :func:`_stage_persistent_cache_bypass` acquires a global
         lock, flips ``jax_enable_compilation_cache`` /
         ``jax_compilation_cache_dir``, resets JAX's private cache state and
-        creates a tempdir — doing that on every dispatch would make
+        creates a tempdir - doing that on every dispatch would make
         concurrent compiles elsewhere in the process (e.g. eSurge rollout
         compiles during RL) silently lose persistent caching. Steady-state
         dispatch must not touch process-global JAX config at all.
 
         The ``lowered.compile()`` calls below run on worker threads; the
         bypass scope keeps them (and everything else in the phase) away from
-        JAX's persistent disk cache — deserialized stage executables halt TPU
+        JAX's persistent disk cache - deserialized stage executables halt TPU
         cores on first execution (see :func:`_stage_persistent_cache_bypass`).
         """
         signature = _warm_compile_signature(units)
@@ -9770,7 +9770,7 @@ def _schedule_forward(plan: dict[str, object], *args: object) -> jax.Array:
         *args: Flattened user arguments.
 
     Returns:
-        The forward-pass scalar loss as a :class:`jax.Array` — or, when
+        The forward-pass scalar loss as a :class:`jax.Array` - or, when
         the traced function returns auxiliary outputs, the flat tuple
         ``(loss, *aux)`` (aux entries are treated as non-differentiable).
     """
@@ -9796,7 +9796,7 @@ def _schedule_forward_fwd(plan: dict[str, object], *args: object) -> tuple[jax.A
         *args: Flattened user arguments.
 
     Returns:
-        ``(loss, saved)`` — the forward output plus the residuals
+        ``(loss, saved)`` - the forward output plus the residuals
         consumed by the backward rule.
     """
     loss, flat_grads, aux_flat = _dispatch_schedule_faithful(plan, args, return_loss=True)
@@ -9895,7 +9895,7 @@ def sxvalue_and_grad(
         has_aux: When ``True``, ``fn`` must return ``(loss, aux)`` where
             ``aux`` is a pytree of auxiliary (non-differentiated) outputs
             computed in the terminal stage. The returned callable then
-            yields ``((loss, aux), grads_tuple)`` — jax's
+            yields ``((loss, aux), grads_tuple)`` - jax's
             ``value_and_grad(has_aux=True)`` convention. Aux values are
             reduced across microbatches with the same per-microbatch
             scales as the loss.
@@ -9905,13 +9905,13 @@ def sxvalue_and_grad(
             weight ``w_mb`` (e.g. its valid-token count). When provided,
             the scheduled loss and gradients become the weighted global
             mean ``sum(w_mb * loss_mb) / sum(w)`` instead of the uniform
-            microbatch mean — reproducing a single-program token-weighted
+            microbatch mean - reproducing a single-program token-weighted
             estimator when microbatches carry different numbers of valid
             tokens.
 
     Returns:
         A callable with the same signature as ``fn`` that returns
-        ``(loss, grads_tuple)`` — or ``((loss, aux), grads_tuple)`` with
+        ``(loss, grads_tuple)`` - or ``((loss, aux), grads_tuple)`` with
         ``has_aux=True``.
     """
     if not hasattr(fn, "_mpmd_state") or not fn._mpmd_state.get("schedule_requested", False):
@@ -11564,7 +11564,7 @@ def _place_static_args(
 
         1. Explicit ``assign_stage(...)`` ownership, when present.
         2. Explicit ``in_shardings`` override.
-        3. Already on all correct rank devices — skip ``device_put``
+        3. Already on all correct rank devices - skip ``device_put``
            (preserves carry state like KV cache pages).
         4. Inferred from :class:`Module` logical axis annotations.
         5. Fallback: replicated on the rank's sub-mesh.
@@ -12763,7 +12763,7 @@ def _edge_transfer_sharding(
     (the destination rank's replicated sharding) is returned.
 
     Args:
-        value: The array (or pytree of arrays) being transported —
+        value: The array (or pytree of arrays) being transported -
             shape information is used to sanitise the spec.
         edge_sharding: ``PartitionSpec`` declared on the producing
             :func:`sxstage_iter` marker (or ``None``).
@@ -12786,7 +12786,7 @@ def _edge_transfer_sharding(
         """Per-leaf NamedSharding derived from ``edge_sharding`` on ``dst_mesh``.
 
         Non-array leaves fall back to ``fallback_sharding``. The
-        :class:`PartitionSpec` is sanitised twice — once against the
+        :class:`PartitionSpec` is sanitised twice - once against the
         global MPMD mesh (so axes outside the mesh are dropped) and
         once against the rank-local sub-mesh.
 
@@ -12929,8 +12929,8 @@ def _normalize_target(
     :func:`auto_split` and wrapped in :class:`PipelineSequential`).
 
     The auto-split result is cached on ``(id(target), n_logical)`` so
-    repeat calls with the same model object reuse the same stage objects
-    — stable ``id`` for those stages keeps the downstream jit and
+    repeat calls with the same model object reuse the same stage objects -
+    stable ``id`` for those stages keeps the downstream jit and
     placement caches hot.
 
     Args:
@@ -13150,7 +13150,7 @@ def sxcall(
 
     Args:
         target: :class:`PipelineSequential` whose stages can have
-            **different shapes, classes, or parameter structures** —
+            **different shapes, classes, or parameter structures** -
             no same-GraphDef constraint. A bare :class:`Module` is also
             accepted and is auto-split via :func:`auto_split` into
             ``V * mpmd_dim`` logical stages.
@@ -13201,7 +13201,7 @@ def sxcall(
     logical order, then BWDs in descending logical order) respects
     data dependencies while letting unrelated stages dispatch
     concurrently. Grads are returned in LOGICAL order so indices line
-    up with the input ``PipelineSequential`` — flat schedules produce
+    up with the input ``PipelineSequential`` - flat schedules produce
     ``n`` grads, virtual schedules produce ``V*n``.
 
     Per-rank sub-mesh context is entered around each stage's jit so
@@ -13256,7 +13256,7 @@ def sxcall(
             f"{type(schedule).__name__} with virtual_stages={V} needs a "
             f"PipelineSequential of {n_logical} logical stages "
             f"({V} per rank x {n} ranks); got {len(stages)}. "
-            f"Build the model with stages in logical order — the runtime "
+            f"Build the model with stages in logical order - the runtime "
             f"routes each to its (rank, virt) slot via "
             f"``schedule.logical_at``."
         )
@@ -13470,7 +13470,7 @@ def sxcall(
         """Move ``arr`` to the device hosting ``dst_loc``.
 
         Within the same rank (virtual-stage shift on the same device)
-        no transfer is needed — just return the array.
+        no transfer is needed - just return the array.
 
         Args:
             src_loc: Src loc value consumed by this operation.
@@ -13773,7 +13773,7 @@ def _forward_only_run(
 ) -> jax.Array:
     """Forward-only fast-path for all schedules (flat and virtual-stage).
 
-    Skips all backward machinery — no ``bwd_jits``, no ``loss_fn``, no
+    Skips all backward machinery - no ``bwd_jits``, no ``loss_fn``, no
     ``grad_accum``, no ``_zeros_like_state``. Follows the schedule's
     logical stage routing via ``logical_at`` / ``next_logical_loc`` to
     handle virtual-stage schedules (KimiK2, DualPipeV) where data
@@ -13884,7 +13884,7 @@ def _gpipe_run(
     K-chunked execution (real stage overlap): splits M microbatches
     into K chunks (K in {2, m}). Each chunk issues its own vmap per
     stage, and JAX's async dispatch lets rank ``r+1``'s ``chunk_k``
-    start as soon as rank ``r``'s ``chunk_k`` output is enqueued —
+    start as soon as rank ``r``'s ``chunk_k`` output is enqueued -
     while rank ``r`` moves to ``chunk_{k+1}``. vmap-collapse is broken
     at the K-boundary; true cross-stage overlap at 2x (not Mx)
     dispatch cost. Picks K=2 when M >= 2 for the 2-stage sweet spot;
@@ -13893,18 +13893,18 @@ def _gpipe_run(
     Adaptive K: picks no-vmap full-unroll (``K=m``) when per-microbatch
     compute is large enough to hide per-dispatch Python cost; else
     K=2 (minimal chunked vmap). Heuristic uses per-mb element count
-    (batch x seq-len-equivalent) as a compute proxy — threshold 2M
+    (batch x seq-len-equivalent) as a compute proxy - threshold 2M
     elements is empirical. At bs=4 seq=128 M=4 (128 elements/mb) K=2
     wins; at bs=16 seq=1024 M=4 (4096 elements/mb) K=m wins within
     1.20x of SPMD.
 
     K (chunk count) controls the overlap/dispatch trade-off:
 
-        * K=1: one big vmap per stage — max vmap-collapse, no overlap
+        * K=1: one big vmap per stage - max vmap-collapse, no overlap
           (baseline).
-        * K=2: two chunks — one sync point, partial overlap (safe
+        * K=2: two chunks - one sync point, partial overlap (safe
           default).
-        * K=m: full unroll — no vmap, Mx dispatches, full cross-stage
+        * K=m: full unroll - no vmap, Mx dispatches, full cross-stage
           overlap.
 
     User override: pass ``chunks=m`` via sxcall for large-compute
@@ -13934,7 +13934,7 @@ def _gpipe_run(
     def _vmap_pair(loc: tuple[int, int]) -> tuple[Callable[..., object], Callable[..., object]]:
         """Return the cached (vfwd, vbwd) pair for stage location ``loc``.
 
-        ``inv_m`` is static (Python float) — value is fixed for a
+        ``inv_m`` is static (Python float) - value is fixed for a
         given M so JAX bakes it into the HLO and skips the per-call
         re-cast. ``static_argnums`` keeps the jit cache hot and avoids
         re-tracing when the caller passes Python primitives (e.g.

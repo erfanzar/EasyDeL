@@ -15,7 +15,7 @@
 """Plain dense fp16/bf16 matmul on tile-lang.
 
 Used by the single-device degenerate paths of ``all_gather_matmul`` and
-``reduce_scatter_matmul`` — when ``tp_size == 1`` the collective is a
+``reduce_scatter_matmul`` - when ``tp_size == 1`` the collective is a
 no-op and the op reduces to one matmul.
 """
 

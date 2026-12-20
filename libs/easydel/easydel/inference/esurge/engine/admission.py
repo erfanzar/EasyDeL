@@ -328,13 +328,13 @@ class RequestAdmission:
 
         Two formats are produced depending on the JAX process count:
 
-        * Multi-host (``jax.process_count() > 1``) — the id is purely
+        * Multi-host (``jax.process_count() > 1``) - the id is purely
           counter-based (``req-{counter:010d}``) so every host generates
           the *same* sequence of ids when handed the same input order.
           This is essential because the SPMD/MPMD runner and distributed
           control plane key on request id when verifying step digests
           across ranks.
-        * Single-host — combines a UUID4 hex with the counter
+        * Single-host - combines a UUID4 hex with the counter
           (``req-{uuid}-{counter}``) so ids are unique even across engine
           restarts while keeping a useful arrival-order suffix for logs.
 
@@ -540,7 +540,7 @@ class RequestAdmission:
         """Hand the prompt context to a fresh reasoning parser, swallowing failures.
 
         Each request gets its own reasoning-parser instance (so per-request
-        parser state — open reasoning blocks, partial deltas, etc. — does
+        parser state - open reasoning blocks, partial deltas, etc. - does
         not leak across requests). Some parsers want the prompt up front so
         they can pre-anchor their state machine; this helper invokes their
         ``configure_prompt_context`` hook and demotes any exception to a

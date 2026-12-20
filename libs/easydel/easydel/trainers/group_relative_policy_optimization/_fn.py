@@ -316,13 +316,13 @@ def _global_token_normalizer(
     """Normalizer for globally token-normalized losses (``dapo``/``cispo``/``vespo``/``dppo``).
 
     These loss types divide ``sum(per_token_loss * mask)`` by the *full-batch*
-    completion-token count carried in ``num_items_in_batch`` — a 0-dim scalar
+    completion-token count carried in ``num_items_in_batch`` - a 0-dim scalar
     that :func:`minibatch_call` deliberately does **not** slice per microbatch.
     Under gradient accumulation (``gradient_accumulation_steps = K > 1``) during
     training, ``minibatch_call`` averages the accumulated gradients by ``1/K``.
     Dividing ``max(N_global, 1.0)`` by ``K`` here makes each microbatch loss
     ``S_k / (N_global/K) = K·S_k / N_global`` so the ``1/K`` average recombines
-    to the exact ``S_total / N_global`` — even when ``0 < N_global < K`` (clamping
+    to the exact ``S_total / N_global`` - even when ``0 < N_global < K`` (clamping
     before division avoids post-division ``max(N_global / K, 1.0)`` distortion).
 
     During evaluation (``is_training=False``), ``loss_fn`` runs once on the full
@@ -3229,7 +3229,7 @@ def _grpo_scheduled_gate_sums(
     """Additive per-microbatch sums from which the whole-batch update gate is rebuilt.
 
     ``grpo_step`` (eval mode) reports the ratio diagnostics of its microbatch; multiplying them back
-    by their denominators (eligible rows, action tokens — both recomputed from the same truncated
+    by their denominators (eligible rows, action tokens - both recomputed from the same truncated
     completion mask ``grpo_step`` uses) yields additive sums. Without microbatch weights the scheduled
     runtime reduces aux with one common scale per microbatch, so the ratios of the reduced sums equal
     the whole-batch ratios the SPMD step gates on.

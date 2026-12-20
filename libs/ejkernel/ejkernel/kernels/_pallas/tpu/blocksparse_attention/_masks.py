@@ -665,7 +665,7 @@ def _fill_slice(inp_slice: slice, size: int) -> slice:
 
 @dataclasses.dataclass(frozen=True)
 class FullMask(Mask):
-    """Lazy dense (all-ones) mask — every token can attend every other token.
+    """Lazy dense (all-ones) mask - every token can attend every other token.
 
     Equivalent to no masking.  Stored lazily: ``__getitem__`` materialises
     only the requested slice as a numpy ones array without allocating the

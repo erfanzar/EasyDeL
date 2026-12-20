@@ -44,7 +44,7 @@ Note:
     ``(length + page_size - 1) // page_size`` inside the function body
     (in the "Calculate number of pages needed" comment block) whose
     result is computed but never assigned or used.  This is a likely
-    latent bug — the number of required pages is silently discarded.
+    latent bug - the number of required pages is silently discarded.
 """
 
 import jax

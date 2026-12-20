@@ -17,8 +17,8 @@
 The engine loop never calls the runner directly; every step goes through a
 :class:`StepCoordinator`. On a single host the :class:`LocalCoordinator` is
 an identity pass-through with zero overhead. On a multi-host pod the
-coordinator's job is to replicate the leader's runner-call stream — every
-``execute_sync``/``execute_async``/``drain`` in the same order — to every
+coordinator's job is to replicate the leader's runner-call stream - every
+``execute_sync``/``execute_async``/``drain`` in the same order - to every
 worker process, because the jitted step is a global-mesh collective that
 deadlocks unless all processes enter it together.
 
@@ -52,7 +52,7 @@ class StepCoordinationError(RuntimeError):
     Raised when a peer host NACKs a step, misses an ack deadline, stops
     heartbeating, or reports a sampled-token digest mismatch. A JAX
     collective cannot survive a lost participant, so the engine loop must
-    abort in-flight requests and shut down — never retry the step.
+    abort in-flight requests and shut down - never retry the step.
     """
 
 
@@ -326,11 +326,11 @@ def create_step_coordinator(
        ZeroMQ leader (rank 0) or worker plane.
     2. ``coordination="zmq"`` on a single process builds a workerless
        leader: no step replication, but the control socket serves
-       request-plane clients — the DP-replica pattern where each replica
+       request-plane clients - the DP-replica pattern where each replica
        engine is its own JAX world fronted by a router.
-    3. Everything else — the default single host, or the multi-host
+    3. Everything else - the default single host, or the multi-host
        *replicated* pattern where an outer driver (e.g. a trainer's rollout
-       loop) calls the engine identically on every host — gets the
+       loop) calls the engine identically on every host - gets the
        pass-through :class:`LocalCoordinator`.
 
     Args:

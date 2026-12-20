@@ -18,11 +18,11 @@ The runner-native drafter path is the production speculative-decoding
 implementation. It is packaged as a pluggable strategy driven by
 :class:`~easydel.inference.esurge.runners.model_runner.eSurgeRunner`:
 
-- :class:`SpeculativeStrategy` / :class:`NullSpeculation` (interface.py) —
+- :class:`SpeculativeStrategy` / :class:`NullSpeculation` (interface.py) -
   the strategy protocol and the inert no-drafter implementation.
-- :class:`DrafterSpeculation` (strategy.py) — the drafter-backed
+- :class:`DrafterSpeculation` (strategy.py) - the drafter-backed
   draft/verify/commit machinery.
-- support.py — shared, model-agnostic helpers.
+- support.py - shared, model-agnostic helpers.
 """
 
 from .interface import NullSpeculation, SpeculativeStrategy

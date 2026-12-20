@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.resources — hardware types, Ray resources, accelerator configs."""
+"""Tests for eray.resources - hardware types, Ray resources, accelerator configs."""
 
 import dataclasses
 

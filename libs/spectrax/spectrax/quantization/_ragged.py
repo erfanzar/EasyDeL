@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Quantized ``ragged_dot`` — the mixture-of-experts contraction.
+"""Quantized ``ragged_dot`` - the mixture-of-experts contraction.
 
 A ragged dot multiplies expert-sorted token rows ``[M, K]`` against a
 stack of per-expert weights ``[G, K, N]``, with ``group_sizes`` saying how
@@ -14,13 +14,13 @@ anything at all.
 **Per-expert scales.** Experts specialize, and their weight magnitudes
 diverge accordingly; one shared range flattens the quiet ones. So the
 weight is quantized channelwise on *both* the group axis and the output
-axis, giving a ``[G, 1, N]`` scale — one scale per expert per output
+axis, giving a ``[G, 1, N]`` scale - one scale per expert per output
 channel, and bit-for-bit the layout EasyDeL's serving path already
 stores.
 
 That choice is what makes this more than a transcription of Qwix, whose
 ``ragged_dot_qt`` quantizes the weight with ``channelwise_axes=[2]``
-only — a ``[1, 1, N]`` scale shared across every expert. Qwix can then
+only - a ``[1, 1, N]`` scale shared across every expert. Qwix can then
 fold the scale into the cotangent with a plain broadcast; per-expert
 scales cannot broadcast, because which scale a row needs depends on which
 expert that row was routed to. The fix is a row-to-expert gather, derived

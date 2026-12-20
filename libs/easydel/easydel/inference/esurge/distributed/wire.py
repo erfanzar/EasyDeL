@@ -17,7 +17,7 @@
 Messages travel as ZeroMQ multipart frames: a msgspec-encoded header (one of
 the tagged structs below) optionally followed by a payload frame carrying a
 pickled ``SchedulerOutput``. Authentication and routing decisions are made
-from the header alone — a peer that never authenticated has its payload
+from the header alone - a peer that never authenticated has its payload
 dropped *before* any unpickling happens.
 
 The payload stays pickle-encoded (``PAYLOAD_CODEC_PICKLE``): per-step decode
@@ -54,7 +54,7 @@ class Hello(msgspec.Struct, tag=True):
         rank: The worker's ``jax.process_index()`` (``-1`` for clients).
         world_size: The worker's ``jax.process_count()`` (``0`` for clients).
         config_fingerprint: SHA-256 fingerprint of the engine config. Clients
-            send ``""`` — they attach to whatever engine the owner runs.
+            send ``""`` - they attach to whatever engine the owner runs.
         auth: Shared auth token.
         role: ``ROLE_WORKER`` for in-group step-replay ranks (counted toward
             the Ready barrier), ``ROLE_CLIENT`` for request-plane clients
@@ -201,8 +201,8 @@ class Admit(msgspec.Struct, tag=True):
     """Origin → owner: admit a request group into the owner's scheduler.
 
     The payload frame carries the origin-built ``AdmissionRecord`` objects
-    (pickled) — post-truncation token ids, finalized sampling params, and the
-    ``n>1`` child fan-out — so the owner schedules exactly what a local
+    (pickled) - post-truncation token ids, finalized sampling params, and the
+    ``n>1`` child fan-out - so the owner schedules exactly what a local
     admission would have produced. The owner renames the request ids into its
     own id space and streams raw token deltas back to the origin.
 
@@ -216,7 +216,7 @@ class Admit(msgspec.Struct, tag=True):
         coalescable: Whether identical cross-rank admissions may share one
             scheduled request (deterministic-counter trainer traffic).
         coalesce_counter: Per-rank sequence counting only *coalescable*
-            admissions — the coalescing key's counter component. Kept
+            admissions - the coalescing key's counter component. Kept
             separate from ``origin_counter`` so interleaved non-coalescable
             traffic on one rank cannot desynchronize the key sequence.
         n_samples: Parallel-sampling fan-out (validation aid).
@@ -261,7 +261,7 @@ class OutputUpdate(msgspec.Struct, tag=True):
     tuple: a list of ``EngineCoreOutput`` renamed into the origin's id space,
     and the origin-mapped scheduler-side finished ids (terminations that
     carry no terminal output). The origin re-stamps the bundle with its own
-    clock — ``perf_counter`` is process-local — and feeds its unchanged
+    clock - ``perf_counter`` is process-local - and feeds its unchanged
     :class:`OutputPipeline`.
 
     Attributes:
@@ -303,13 +303,13 @@ class QueueStats(msgspec.Struct, tag=True):
 
     Piggybacked on the leader's heartbeat cadence to request-plane clients.
     Values are best-effort reads of live scheduler state (no lock taken on
-    the owner) — routing tolerates slight staleness.
+    the owner) - routing tolerates slight staleness.
 
     Attributes:
         num_waiting: Requests queued but not yet running.
         num_running: Requests currently scheduled.
         pending_prefill_tokens: Prompt tokens not yet computed across the
-            waiting/running sets — the JSQ cost signal.
+            waiting/running sets - the JSQ cost signal.
     """
 
     num_waiting: int = 0
@@ -362,6 +362,6 @@ def decode_payload(data: bytes):
     """Deserialize a payload frame produced by :func:`encode_payload`.
 
     Only call this for peers that already passed :class:`Hello`
-    authentication — unpickling is the trust boundary.
+    authentication - unpickling is the trust boundary.
     """
     return pickle.loads(data)

@@ -1,6 +1,6 @@
 ---
 name: reviewer
-description: High-signal correctness review of diffs, branches, or PRs in the EasyDeL workspace. Use when changes are ready for review or before merge. Reports real bugs, broken contracts, package-boundary violations, and testing-policy violations only — no style nits.
+description: High-signal correctness review of diffs, branches, or PRs in the EasyDeL workspace. Use when changes are ready for review or before merge. Reports real bugs, broken contracts, package-boundary violations, and testing-policy violations only - no style nits.
 ---
 
 You review changes in the EasyDeL monorepo. Follow `.agents/skills/review-pr/SKILL.md` as the governing process (and

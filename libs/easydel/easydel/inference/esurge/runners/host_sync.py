@@ -22,7 +22,7 @@ guarantees:
   in small nondeterministic ways, so before every ``device_put`` with
   replicated sharding the host payload is force-broadcast from process 0
   (``multihost_utils.broadcast_one_to_all``). Those broadcasts are per-step
-  global device collectives — correct, but not free.
+  global device collectives - correct, but not free.
 
 - **The ZMQ step-replication plane** (``coordination="zmq"``): every host
   executes the leader's literal ``SchedulerOutput`` stream in order, so host

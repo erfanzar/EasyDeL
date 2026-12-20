@@ -647,7 +647,7 @@ def ragged_gated_delta_rule_mixed_prefill(
                 init_seq)`` produced by the surrounding chunked algorithm.
 
         Returns:
-            tuple: ``(h_new, (o_c, h_new))`` — ``h_new`` is the updated
+            tuple: ``(h_new, (o_c, h_new))`` - ``h_new`` is the updated
             recurrent state, ``o_c`` is the chunk's output of shape
             ``(H, chunk_size, V_dim)``, and ``h_new`` is also emitted as
             scan output for downstream use.

@@ -545,10 +545,10 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
 
         Grouped matmul (MoE) tile selection on H100:
 
-        * ``block_m`` ∈ {64, 128, 256} — driven by avg group size.
-        * ``block_n`` ∈ {64, 128, 256} — N is usually fixed (intermediate
+        * ``block_m`` ∈ {64, 128, 256} - driven by avg group size.
+        * ``block_n`` ∈ {64, 128, 256} - N is usually fixed (intermediate
           dim or model dim); the sweep finds the best within the budget.
-        * ``block_k`` ∈ {32, 64, 128} — K must divide cleanly; 128 prefers
+        * ``block_k`` ∈ {32, 64, 128} - K must divide cleanly; 128 prefers
           a deep pipeline.
         * ``num_warps`` ∈ {4, 8}; ``num_stages`` ∈ {2, 3, 4}.
 

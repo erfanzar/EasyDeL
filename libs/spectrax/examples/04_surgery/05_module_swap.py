@@ -6,10 +6,10 @@
 
 Two swaps are demonstrated:
 
-* **Activation swap** — replace ``nn.GELU`` with ``nn.ReLU`` by
+* **Activation swap** - replace ``nn.GELU`` with ``nn.ReLU`` by
   assigning a new module to the parent attribute; :func:`spx.iter_modules`
   picks up the new child immediately.
-* **State-level patch** — build a fresh :class:`nn.Linear` with the
+* **State-level patch** - build a fresh :class:`nn.Linear` with the
   desired shape, export its state, and push it through
   :func:`spx.update` to overwrite the original layer's weights.
 

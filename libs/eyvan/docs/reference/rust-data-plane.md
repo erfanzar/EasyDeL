@@ -51,11 +51,11 @@ protocol fork.
 - **Internal control-plane contract (constant-time bearer auth; mounted by
   `create_app(..., gateway_internal_token=...)` or
   `EyvanSettings(gateway_internal_token=...)`):**
-  - `GET /api/v1/internal/gateway/snapshot?since_revision=N` — routable
+  - `GET /api/v1/internal/gateway/snapshot?since_revision=N` - routable
     deployments, key verifiers, `RouterPolicy`, and replica telemetry snapshots.
-  - `POST /api/v1/internal/gateway/deployments/{id}/wake` — scale-from-zero
+  - `POST /api/v1/internal/gateway/deployments/{id}/wake` - scale-from-zero
     activation hold.
-  - `POST /api/v1/internal/gateway/activity` — batched activity and EWMA
+  - `POST /api/v1/internal/gateway/activity` - batched activity and EWMA
     telemetry flush (removing per-request write transactions from the hot path).
 - **Routing and safety parity:** exact canonical prefix extraction (OpenAI and
   Anthropic schemas), chained 64-bit BLAKE2b chunk hashing (`MAX_PREFIX_CHUNKS = 512`),
@@ -235,7 +235,7 @@ releases keep an identical manifest set.
 Measured before/after receipts collected on `macOS arm64` (`Python 3.13.5`,
 `rustc 1.93.0`, `cargo 1.93.0`) against the incremental Rust extraction targets
 (see [scheduler-benchmarks.md](scheduler-benchmarks.md) and
-[proofs.md](../proofs.md) for evidence rules — Linux/GCP VM hardware proofs and
+[proofs.md](../proofs.md) for evidence rules - Linux/GCP VM hardware proofs and
 24-hour production soak runs remain explicitly marked where pending):
 
 | Component / workload | Baseline (pre-extraction) | Target budget | Verification harness | Measured receipt (`macOS arm64`, `Python 3.13.5`, `rustc 1.93.0`) |

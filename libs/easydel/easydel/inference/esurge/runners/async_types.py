@@ -243,7 +243,7 @@ class AsyncWindowResult:
         sampled_token_ids: Device array of sampled token ids with shape
             ``[num_reqs]``. Host-copy is already initiated; ``np.asarray``
             on the consumer side blocks until the transfer completes.
-        valid_mask: Per-request flag — ``False`` rows correspond to slots
+        valid_mask: Per-request flag - ``False`` rows correspond to slots
             whose sampled token must be discarded (partial prefill, padding).
             Same length as ``req_ids``.
         token_logprobs: Optional companion array of token logprobs (shape

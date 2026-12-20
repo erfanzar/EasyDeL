@@ -32,7 +32,7 @@ Optional features baked in at compile time:
 - **Sliding-window causal mask** (``sliding_window > 0``).
 - **Logits soft-cap** via tanh approximation (``logits_soft_cap > 0``).
 
-No backward pass is provided — this is an inference-only kernel.
+No backward pass is provided - this is an inference-only kernel.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ def _dtype_str(dtype) -> str:
     """Map a JAX/NumPy activation dtype to the TileLang type string.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — float16, bfloat16,
+        dtype: Any dtype accepted by ``jnp.dtype()`` - float16, bfloat16,
             float32.
 
     Returns:
@@ -69,7 +69,7 @@ def _index_dtype_str(dtype) -> str:
     """Map a JAX/NumPy index dtype to the TileLang type string.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — int32 or int64.
+        dtype: Any dtype accepted by ``jnp.dtype()`` - int32 or int64.
 
     Returns:
         ``"int32"`` or ``"int64"``.

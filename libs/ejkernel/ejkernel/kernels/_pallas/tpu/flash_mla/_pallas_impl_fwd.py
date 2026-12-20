@@ -129,7 +129,7 @@ def _flash_mla_kernel_single_batch(
         bq_tile_ref: Optional [block_b, block_q, rope_dim].
         bk_tile_ref: Optional [block_b, block_k, rope_dim].
         bias_tile_ref: Optional [block_b, 1, block_q, block_k].
-        o_tile_ref: [block_b, 1, block_q, v_head_dim] — output.
+        o_tile_ref: [block_b, 1, block_q, v_head_dim] - output.
         l_out_tile_ref: Optional l residual output.
         m_out_tile_ref: Optional m residual output.
         m_scratch_ref: VMEM [block_b, 1, block_q, MIN_BLOCK_SIZE].

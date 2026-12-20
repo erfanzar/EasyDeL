@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""spectrax — a JAX-only neural-network library.
+"""spectrax - a JAX-only neural-network library.
 
 This is the top-level public API. spectrax combines a PyTorch-shaped
 eager surface (subclass :class:`Module`, override
@@ -12,23 +12,23 @@ graph/state seam (:func:`export`, :func:`bind`, :class:`GraphDef`,
 (:func:`eval_shape`, :func:`jit`, :func:`grad`,
 :func:`value_and_grad`, :func:`vmap`, :func:`scan`, :func:`remat`).
 
-The same model object can be executed with one entry point —
-:func:`spectrax.run` — under either pure SPMD (:func:`jax.jit` /
+The same model object can be executed with one entry point -
+:func:`spectrax.run` - under either pure SPMD (:func:`jax.jit` /
 ``pjit``) or MPMD (per-rank stages dispatched via
 :func:`spectrax.runtime.sxcall`); the choice is driven by the
 :class:`SpxMesh` passed in.
 
 Submodules imported here for qualified access:
 
-* :mod:`spectrax.nn` — neural-network layers.
-* :mod:`spectrax.functional` — stateless tensor ops.
-* :mod:`spectrax.init` — parameter initializers.
-* :mod:`spectrax.hooks` — forward and variable hooks.
-* :mod:`spectrax.inspect` — introspection helpers.
-* :mod:`spectrax.typing` — public type aliases.
-* :mod:`spectrax.sharding` — logical axis rules, :class:`SpxMesh`
+* :mod:`spectrax.nn` - neural-network layers.
+* :mod:`spectrax.functional` - stateless tensor ops.
+* :mod:`spectrax.init` - parameter initializers.
+* :mod:`spectrax.hooks` - forward and variable hooks.
+* :mod:`spectrax.inspect` - introspection helpers.
+* :mod:`spectrax.typing` - public type aliases.
+* :mod:`spectrax.sharding` - logical axis rules, :class:`SpxMesh`
   construction, partition-spec helpers.
-* :mod:`spectrax.runtime` — pipeline-parallel runtimes and schedules
+* :mod:`spectrax.runtime` - pipeline-parallel runtimes and schedules
   (:class:`GPipe`, :class:`Std1F1B`, :class:`ZeroBubbleH1`, …),
   :func:`sxcall` / :func:`sxjit`, :class:`MpMdMesh`,
   :class:`PipelineSequential`, and :class:`MpmdPipelineExecutor` for

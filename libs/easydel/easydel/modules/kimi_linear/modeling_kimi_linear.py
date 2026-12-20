@@ -212,7 +212,7 @@ def resolve_situ_params(config: KimiLinearConfig) -> tuple[float, float]:
     Single source of truth for the two SITU scales, because they are read
     from three places that MUST agree: the dense :class:`KimiMLP` fused
     declaration, the fallback composition, and the routed experts'
-    ``ffn_activation``. The defaulting is ``is None``, not truthiness — an
+    ``ffn_activation``. The defaulting is ``is None``, not truthiness - an
     explicitly configured ``0.0`` is a real value, and coercing it to ``1.0``
     in one consumer while another honors it made the dense MLP and the
     experts compute different functions.
@@ -474,7 +474,7 @@ class KimiSparseMoeBlock(BaseMoeModule):
     ``ColumnParallelMoELinear`` / ``RowParallelMoELinear`` pair (no
     explicit Python loop over experts, so EP / TP layouts stay efficient).
     A small block of ``num_shared_experts`` experts is also evaluated on
-    every token and added on top — the shared experts capture
+    every token and added on top - the shared experts capture
     "always-useful" features while the routed experts specialize. Routing
     weights are produced *outside* the softmax (sigmoid-with-bias) and
     multiplied directly with expert outputs.
@@ -1262,7 +1262,7 @@ class KimiLinearModel(EasyDeLBaseModule):
         Upstream Kimi MLA is strictly NoPE when ``mla_use_nope`` is set: no
         rotary is applied, so no frequencies are built. Otherwise the
         RoPE-carrying Q/K slice is ``qk_rope_head_dim`` wide (deepseek_v2
-        pattern) — the base module's ``head_dim``-wide frequencies mismatch
+        pattern) - the base module's ``head_dim``-wide frequencies mismatch
         the packed MLA head layout.
         """
         if getattr(self.config, "mla_use_nope", False):
@@ -1407,7 +1407,7 @@ class KimiLinearModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         # Attention Residuals grow a per-block residual list as layers run, which lax.scan cannot carry either.
         attn_res_block_size = self.config.attn_res_block_size
         use_attn_res = attn_res_block_size is not None

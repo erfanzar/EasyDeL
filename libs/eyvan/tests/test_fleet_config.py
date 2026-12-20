@@ -921,7 +921,7 @@ def test_an_entirely_unpriced_pool_does_not_warn() -> None:
     """Local, manual and development fleets legitimately price nothing.
 
     Warning here would fire on every dev fleet and be trained away, which is why
-    ``eyvan doctor`` — the only place that can see budgets and pools together — owns
+    ``eyvan doctor`` - the only place that can see budgets and pools together - owns
     the dangerous case instead.
     """
 

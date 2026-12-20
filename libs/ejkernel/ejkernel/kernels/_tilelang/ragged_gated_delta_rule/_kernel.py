@@ -85,17 +85,17 @@ def make_decode_step_prim_func(
 
     Prim_func buffer layout::
 
-        Q, K:        (num_tokens, num_heads, qk_head_dim)       — compute dtype
-        V:           (num_tokens, num_heads, v_head_dim)         — compute dtype
-        Beta:        (num_tokens, num_heads)                     — compute dtype
-        Decay:       (num_tokens, num_heads)                     — compute dtype
+        Q, K:        (num_tokens, num_heads, qk_head_dim)       - compute dtype
+        V:           (num_tokens, num_heads, v_head_dim)         - compute dtype
+        Beta:        (num_tokens, num_heads)                     - compute dtype
+        Decay:       (num_tokens, num_heads)                     - compute dtype
             Gating value ``g`` in log-space; passed as a zero-valued buffer when
             ``use_decay=False``.
-        State0:      (num_slots, num_heads, qk_head_dim, v_head_dim)  — float32
-        StateIndices:(num_tokens,)                               — int32
-        O:           (num_tokens, num_heads, v_head_dim)         — compute dtype
-        StateF:      (num_slots, num_heads, qk_head_dim, v_head_dim)  — float32
-        HScan:       (num_tokens, NT+1+(NT%2), num_heads, qk_head_dim, v_head_dim) — float32
+        State0:      (num_slots, num_heads, qk_head_dim, v_head_dim)  - float32
+        StateIndices:(num_tokens,)                               - int32
+        O:           (num_tokens, num_heads, v_head_dim)         - compute dtype
+        StateF:      (num_slots, num_heads, qk_head_dim, v_head_dim)  - float32
+        HScan:       (num_tokens, NT+1+(NT%2), num_heads, qk_head_dim, v_head_dim) - float32
             Stores the state before (index 0) and after (index 1) the single
             token's update; used by the backward kernel.
 
@@ -241,16 +241,16 @@ def make_decode_bwd_prim_func(
     Buffer layout mirrors the forward kernel plus gradient outputs::
 
         Q, K, V, Beta, Decay:  same as forward
-        HScan:  (num_tokens, NT+1+(NT%2), num_heads, Dq, Dv)  — float32
+        HScan:  (num_tokens, NT+1+(NT%2), num_heads, Dq, Dv)  - float32
             Pre-update state at index 0, post-update at index 1.
         StateIndices: (num_tokens,) int32
-        dO:     (num_tokens, num_heads, v_head_dim)  — compute dtype
-        dStateF:(num_slots, num_heads, Dq, Dv)       — float32
-        dQ, dK: (num_tokens, num_heads, Dq)          — compute dtype
-        dV:     (num_tokens, num_heads, Dv)           — compute dtype
-        dBeta:  (num_tokens, num_heads)               — compute dtype
-        dDecay: (num_tokens, num_heads)               — compute dtype
-        dState0:(num_slots, num_heads, Dq, Dv)        — float32
+        dO:     (num_tokens, num_heads, v_head_dim)  - compute dtype
+        dStateF:(num_slots, num_heads, Dq, Dv)       - float32
+        dQ, dK: (num_tokens, num_heads, Dq)          - compute dtype
+        dV:     (num_tokens, num_heads, Dv)           - compute dtype
+        dBeta:  (num_tokens, num_heads)               - compute dtype
+        dDecay: (num_tokens, num_heads)               - compute dtype
+        dState0:(num_slots, num_heads, Dq, Dv)        - float32
 
     Args:
         num_tokens: ``NT`` (decode: equals num_requests).
@@ -488,16 +488,16 @@ def make_ragged_prim_func(
 
     Buffer layout::
 
-        Q, K:          (num_tokens, num_heads, qk_head_dim)       — compute dtype
-        V:             (num_tokens, num_heads, v_head_dim)         — compute dtype
-        Beta:          (num_tokens, num_heads)                     — compute dtype
-        Decay:         (num_tokens, num_heads)                     — compute dtype
-        State0:        (num_slots, num_heads, Dq, Dv)             — float32
-        QueryStartLoc: (num_requests + 1,)                        — int32
-        StateIndices:  (num_requests,)                            — int32
-        O:             (num_tokens, num_heads, v_head_dim)         — compute dtype
-        StateF:        (num_slots, num_heads, Dq, Dv)             — float32
-        HScan:         (num_requests, NT+1+(NT%2), num_heads, Dq, Dv) — float32
+        Q, K:          (num_tokens, num_heads, qk_head_dim)       - compute dtype
+        V:             (num_tokens, num_heads, v_head_dim)         - compute dtype
+        Beta:          (num_tokens, num_heads)                     - compute dtype
+        Decay:         (num_tokens, num_heads)                     - compute dtype
+        State0:        (num_slots, num_heads, Dq, Dv)             - float32
+        QueryStartLoc: (num_requests + 1,)                        - int32
+        StateIndices:  (num_requests,)                            - int32
+        O:             (num_tokens, num_heads, v_head_dim)         - compute dtype
+        StateF:        (num_slots, num_heads, Dq, Dv)             - float32
+        HScan:         (num_requests, NT+1+(NT%2), num_heads, Dq, Dv) - float32
 
     Args:
         num_tokens: Total tokens ``NT`` across all requests.

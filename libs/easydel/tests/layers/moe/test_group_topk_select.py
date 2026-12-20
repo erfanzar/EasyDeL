@@ -14,8 +14,8 @@
 
 """Shared auxiliary-loss-free top-k expert selection.
 
-Ten families implemented this routing pipeline independently. Three of them —
-``glm4_moe``, ``glm4_moe_lite``, ``glm_moe_dsa`` — had drifted into dropping
+Ten families implemented this routing pipeline independently. Three of them -
+``glm4_moe``, ``glm4_moe_lite``, ``glm_moe_dsa`` - had drifted into dropping
 ``e_score_correction_bias`` entirely: their select hook took ``pre_bias_logits``
 and immediately ``del``'d it, so the trained load-balancing term never reached
 routing. ``hy_v3`` and ``minimax_m3_vl`` threaded the same term correctly, which
@@ -188,7 +188,7 @@ def test_glm_families_bind_the_hook_per_call(family):
     """The three drifted families must read the bias at call time.
 
     Binding ``e_score_correction_bias`` once in ``__init__`` freezes the
-    zero-initialised tensor — that is precisely how the term stopped reaching
+    zero-initialised tensor - that is precisely how the term stopped reaching
     routing. ``hy_v3`` and ``minimax_m3_vl`` already rebound in ``forward``, so
     only the GLM trio needed the dedicated accessor.
     """

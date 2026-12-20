@@ -22,9 +22,9 @@ This module implements the Qwen3Next hybrid attention architecture, which combin
 - Mixture-of-Experts feedforward blocks with both routed and (optionally)
   shared experts.
 
-The hybrid layout interleaves linear-attention layers — which scale
+The hybrid layout interleaves linear-attention layers - which scale
 linearly with sequence length and carry their state in a per-head
-recurrent matrix — with periodic full-attention layers that retain the
+recurrent matrix - with periodic full-attention layers that retain the
 expressive power of standard softmax attention. This gives long-context
 prefill and decode at near-linear cost while preserving accuracy.
 
@@ -168,7 +168,7 @@ def l2norm_decode(
     :func:`jax.lax.rsqrt` so the numerics line up bit-for-bit with the
     Pallas-fused decode kernel inside ``ejkernel.GatedDeltaRuleOp``.
     Used outside the kernel by the python-side Q/K normalisation step
-    that runs immediately before grouped GDR dispatch — keeping a
+    that runs immediately before grouped GDR dispatch - keeping a
     single normalised representation prevents drift between the
     fast-path kernel and the fallback math.
 
@@ -343,7 +343,7 @@ class Qwen3NextLinearAttentionLayout:
         Args:
             projected_ba: Packed beta/alpha projection output, shape
                 ``(..., 2 * num_v_heads)``.
-            num_v_heads: Number of value heads — half of the packed
+            num_v_heads: Number of value heads - half of the packed
                 channel dimension.
 
         Returns:
@@ -391,7 +391,7 @@ class Qwen3NextLinearAttentionLayout:
             )
 
         def _qkvz_inverse(torch, qkvz):
-            """Inverse of :func:`_qkvz` — split TP-interleaved QKVZ back to HF.
+            """Inverse of :func:`_qkvz` - split TP-interleaved QKVZ back to HF.
 
             Deinterleaves the runtime ``in_proj_qkvz`` tensor into the
             individual Q/K/V/Z segments and re-concatenates Q/K/V to
@@ -626,7 +626,7 @@ def apply_grouped_single_step_gdr(
             JAX reference path (slower but device-agnostic).
         use_qk_l2norm: When ``True`` (the default) the Q/K are
             L2-normalised channel-wise via :func:`l2norm_decode` before
-            being handed to the kernel — matches the runtime numerics
+            being handed to the kernel - matches the runtime numerics
             elsewhere in the model.
 
     Returns:
@@ -1423,14 +1423,14 @@ def _qwen3_next_spec_window_prep(
     slot's (unchanged) window-entry state. Those rows are dead data: a
     candidate row is only ever read by the commit gather at the top of a LATER
     step, and a commit is only queued for a request that went through a spec
-    window in THIS step — which wrote its rows here. For the same reason the
+    window in THIS step - which wrote its rows here. For the same reason the
     blocks are computed UNconditionally whenever candidate rows exist (no
     ``lax.cond``): a conditional would force the full state pool through the
     cond output every step, which costs more than the block computation, and
     non-spec windows in a speculative runner are rare.
 
     Returns:
-        ``(safe_positions, step_valid, candidate_count, conv_block)`` — or
+        ``(safe_positions, step_valid, candidate_count, conv_block)`` - or
         ``None`` when the cache carries no candidate rows (non-speculative
         runners).
     """
@@ -1617,15 +1617,15 @@ def _apply_qwen3_next_packed_updates_ragged(
     kernel calls, sharing a single ``(query_start_loc, state_indices,
     distribution)`` triple to describe the packed batch layout. Decode
     (single-token) requests and prefill (multi-token) requests are handled
-    uniformly — no separate fast lane, no scan over slot chunks.
+    uniformly - no separate fast lane, no scan over slot chunks.
 
-    Stage A — Ragged depthwise conv + SiLU
+    Stage A - Ragged depthwise conv + SiLU
         :func:`ragged_causal_conv1d` consumes the packed token stream
         ``conv_input[0]`` together with the per-slot rolling state
         ``conv_states``. It produces one conv output per token and refreshes
         the conv state for every valid slot in a single pass.
 
-    Stage B — Ragged chunked gated delta rule
+    Stage B - Ragged chunked gated delta rule
         ``ragged_gdr_op`` (a :class:`RaggedGatedDeltaRule`) consumes the
         post-conv stream plus the raw gating inputs (``alpha_raw`` /
         ``beta_raw`` / ``A_log`` / ``dt_bias``) and dispatches internally to
@@ -1634,9 +1634,9 @@ def _apply_qwen3_next_packed_updates_ragged(
 
     The ``distribution`` tensor is built as
     ``(decode_count, num_rows, num_rows)`` where ``num_rows`` is the positional
-    row prefix (``min(num_requests, num_slots)``, empty rows included — the
+    row prefix (``min(num_requests, num_slots)``, empty rows included - the
     kernels skip them). The middle slot is identical to the last slot because
-    in Qwen3-Next every non-decode slot is a pure prefill — there is no
+    in Qwen3-Next every non-decode slot is a pure prefill - there is no
     chunked-prefill-mixed-with-decode class that would need a separate index.
     ``decode_count`` is ``num_rows`` when no row carries more than one token,
     so the ragged GDN branch predicate ``distribution[0] == distribution[2]``
@@ -1685,7 +1685,7 @@ def _apply_qwen3_next_packed_updates_ragged(
 
     Notes:
         When ``num_slots == 0`` (no active slots in the static shape) the
-        function returns the inputs unchanged with a zeroed output tensor —
+        function returns the inputs unchanged with a zeroed output tensor -
         this guards against degenerate eSurge configurations where the
         packed buffer is entirely padding.
     """
@@ -2193,7 +2193,7 @@ class Qwen3NextMLP(spx.Module):
         weight_var = getattr(self.gate_up_proj, "weight", None)
         if weight_var is None:
             # Quantized ParallelLinear twins carry codes/scales, not a dense
-            # `weight`; splitting fused quant codes is not implemented — fail
+            # `weight`; splitting fused quant codes is not implemented - fail
             # loud instead of AttributeError deep in the split helper.
             raise NotImplementedError(
                 "separate_mlp_gate_up_proj cannot split a QUANTIZED fused gate/up projection. "
@@ -3022,7 +3022,7 @@ class Qwen3NextLinearAttention(spx.Module):
         packing, any tap whose source position ``t - (K-1) + j`` belongs to a different
         document than ``t`` must be dropped, otherwise the first ``K-1`` tokens of a packed
         document leak the previous document's tail. Implemented as an explicit shifted sum
-        (``K`` is small, e.g. 4) with a per-tap same-segment mask — numerically identical to
+        (``K`` is small, e.g. 4) with a per-tap same-segment mask - numerically identical to
         the monolithic conv when there are no boundaries.
 
         Args:

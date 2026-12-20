@@ -29,11 +29,11 @@ class MLPBlock(Module):
 
     Drop-in feed-forward half of a transformer block. State layout:
 
-    * ``self.fc1`` — :class:`Linear` from ``features`` to
+    * ``self.fc1`` - :class:`Linear` from ``features`` to
       ``hidden_features``.
-    * ``self.fc2`` — :class:`Linear` from ``hidden_features`` to
+    * ``self.fc2`` - :class:`Linear` from ``hidden_features`` to
       ``out_features``.
-    * ``self.drop`` — :class:`Dropout` applied to the post-activation
+    * ``self.drop`` - :class:`Dropout` applied to the post-activation
       hidden representation only.
 
     Both linears use the framework defaults (Kaiming-uniform weight,
@@ -66,7 +66,7 @@ class MLPBlock(Module):
             features: Input feature count and default for
                 ``out_features``.
             hidden_features: Hidden width. Defaults to
-                ``4 * features`` — the standard transformer ratio.
+                ``4 * features`` - the standard transformer ratio.
             out_features: Output feature count. Defaults to
                 ``features`` so the block can be used as a residual
                 update without extra projections.

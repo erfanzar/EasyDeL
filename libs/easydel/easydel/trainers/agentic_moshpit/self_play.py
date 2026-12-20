@@ -29,7 +29,7 @@ Three question-generation backends are supported:
 - **Static callable**: Any ``(topic, seed) -> question`` function.
 
 The ``SelfPlayEnvironment`` is a standard ``AgenticEnvironment`` that
-plugs directly into ``AgenticMoshPitTrainer`` — no new trainer needed.
+plugs directly into ``AgenticMoshPitTrainer`` - no new trainer needed.
 
 Example:
     >>> gen = LocalQuestionGenerator(
@@ -60,7 +60,7 @@ def _deterministic_variety(seed: int | None, index: int = 0) -> int:
     """Generate a deterministic variety integer from seed and index.
 
     Uses SHA-256 hashing so the result is identical across all JAX
-    devices/hosts for the same ``(seed, index)`` pair — no Python
+    devices/hosts for the same ``(seed, index)`` pair - no Python
     ``random`` module involved.
 
     Args:
@@ -777,7 +777,7 @@ class SelfPlayEnvironment(AgenticEnvironment):
     response and returns a reward.
 
     If ``verify=False``, the environment never terminates on its
-    own — it runs for ``max_steps`` turns and returns 0.0 reward,
+    own - it runs for ``max_steps`` turns and returns 0.0 reward,
     making it a pure generation/exploration run.
 
     Args:

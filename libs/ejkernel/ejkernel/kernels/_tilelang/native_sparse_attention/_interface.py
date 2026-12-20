@@ -138,7 +138,7 @@ def native_sparse_attention(
         query: ``[batch, seq_len, num_q_heads, head_dim]``.
         key: ``[batch, seq_len, num_kv_heads, head_dim]``.
         value: ``[batch, seq_len, num_kv_heads, head_dim]``.
-        g_cmp: Compressed/top-k gate; not yet supported — raises
+        g_cmp: Compressed/top-k gate; not yet supported - raises
             ``EjkernelRuntimeError`` if not ``None``.
         g_slc: Per-head output gate, shape
             ``[batch, seq_len, num_q_heads]``.  When provided, the

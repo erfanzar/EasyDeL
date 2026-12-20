@@ -22,7 +22,7 @@ indices (``kv_head * 2``) and V heads occupy odd indices (``kv_head * 2 + 1``).
 
 Grid
 ----
-``T.Kernel(num_q_heads, total_query_tokens)`` — one CTA per (query head, query
+``T.Kernel(num_q_heads, total_query_tokens)`` - one CTA per (query head, query
 token) pair.
 
 Sequence discovery

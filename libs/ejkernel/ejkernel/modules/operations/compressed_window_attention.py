@@ -17,16 +17,16 @@
 Shared-KV (``K == V``) attention over the full sliding-window token KV axis
 concatenated with the compressed entries, with an explicit per-``(query, kv)``
 additive bias and per-head learnable attention sinks. This is DeepSeek-V4's
-*training / prefill* forward — the compute-bound sibling of the decode kernel.
+*training / prefill* forward - the compute-bound sibling of the decode kernel.
 Because the KV axis can be long, the Pallas TPU kernel streams it in tiles
 (``pltpu.make_async_copy`` double-buffering) with a flash-style online softmax,
 and is differentiable (``custom_vjp``) so training runs through the fused path.
 
 The XLA fallback is the dense ``_attend`` reference and defines both the value
 and gradient contract. The caller (the model) builds the shared-KV axis and the
-additive bias — including the sliding-window causal mask and the CSA
+additive bias - including the sliding-window causal mask and the CSA
 Lightning-Indexer top-k gating, which stay a pre-kernel construction feeding
-``bias`` as a stop-gradient input — so the kernel is a pure attention primitive.
+``bias`` as a stop-gradient input - so the kernel is a pure attention primitive.
 """
 
 from __future__ import annotations

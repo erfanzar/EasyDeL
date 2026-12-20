@@ -314,7 +314,7 @@ def test_quantized_matmul_triton_m1_gemv_paths_match_xla(mode: str, bits: int):
     ],
 )
 def test_quantized_matmul_triton_vmap_over_x_matches_xla(mode: str, bits: int):
-    """vmap over x with shared weights — uses the reshape fast-path."""
+    """vmap over x with shared weights - uses the reshape fast-path."""
     key = jax.random.PRNGKey(31)
     kx, kw = jax.random.split(key, 2)
     b, m, k, n = 3, 8, 64, 64
@@ -376,7 +376,7 @@ def test_quantized_matmul_triton_vmap_over_x_matches_xla(mode: str, bits: int):
     ],
 )
 def test_quantized_matmul_triton_jit_vmap_over_all_inputs(mode: str, bits: int):
-    """vmap over x, w, and scales — uses the lax.map fallback."""
+    """vmap over x, w, and scales - uses the lax.map fallback."""
     key = jax.random.PRNGKey(37)
     kx, kpack = jax.random.split(key, 2)
     b, m, k, n = 2, 8, 64, 64

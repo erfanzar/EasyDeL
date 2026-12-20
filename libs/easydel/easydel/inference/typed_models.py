@@ -16,23 +16,23 @@
 
 This module defines the data-model layer that backs EasyDeL's implementation of
 the OpenAI *Responses* API (``/v1/responses``).  Unlike the older Chat
-Completions API — which returns a single message per choice — the Responses API
+Completions API - which returns a single message per choice - the Responses API
 streams a sequence of **output items** (reasoning summaries, function calls,
 assistant messages) wrapped in typed **event frames**.
 
 The module is split into three logical sections:
 
-1. **Output-item models** — ``ResponseReasoningItem``, ``ResponseFunctionCallItem``,
-   ``ResponseMessageItem`` — which are the building blocks of a response's
+1. **Output-item models** - ``ResponseReasoningItem``, ``ResponseFunctionCallItem``,
+   ``ResponseMessageItem`` - which are the building blocks of a response's
    ``output`` list.  They share a discriminated-union type alias
    ``ResponsesOutputItem`` so Pydantic can round-trip them through JSON.
 
-2. **Stream-event payload models** — one model per server-sent event type
+2. **Stream-event payload models** - one model per server-sent event type
    (``response.created``, ``response.output_text.delta``, etc.).  Each payload
    is paired with an event name inside a ``StreamEventFrame`` dataclass.
 
-3. **Accumulator state dataclasses** — ``ReasoningStreamState``,
-   ``FunctionCallStreamState``, ``MessageStreamState`` — which the
+3. **Accumulator state dataclasses** - ``ReasoningStreamState``,
+   ``FunctionCallStreamState``, ``MessageStreamState`` - which the
    ``ResponsesStreamAccumulator`` (in ``stream_protocol.py``) uses to track
    partially-built items across multiple ``add_output`` calls.
 
@@ -158,7 +158,7 @@ class ResponseFunctionCallItem(OpenAIBaseModel):
 class ResponseMessageItem(OpenAIBaseModel):
     """Output item representing an assistant text message.
 
-    This is the most common item type — it holds the visible text the model
+    This is the most common item type - it holds the visible text the model
     produced after reasoning and tool-call markup have been stripped.
     ``content`` is a list of :class:`ResponseOutputTextPart` (always length
     1 in the current implementation) to match the OpenAI spec's multi-part
@@ -194,7 +194,7 @@ class ResponsesUsage(OpenAIBaseModel):
 
     Mirrors the ``usage`` block from the OpenAI Responses API. Unlike the
     Chat Completions :class:`UsageInfo` (which also carries throughput
-    metrics), this model is intentionally minimal — just raw token counts —
+    metrics), this model is intentionally minimal - just raw token counts -
     because throughput data is not part of the Responses spec.
 
     Attributes:
@@ -242,8 +242,8 @@ class ResponsesResponse(OpenAIBaseModel):
 
     Represents a complete (or in-progress) response from the model. The
     ``output`` list contains an ordered sequence of
-    :class:`ResponsesOutputItem` instances — reasoning summaries, function
-    calls, and the final assistant message — that together describe
+    :class:`ResponsesOutputItem` instances - reasoning summaries, function
+    calls, and the final assistant message - that together describe
     everything the model produced.
 
     During non-streaming requests this object is returned once in its

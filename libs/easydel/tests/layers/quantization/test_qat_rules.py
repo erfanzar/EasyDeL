@@ -18,7 +18,7 @@ The claim being tested is that quantization is *model-agnostic*: no model
 family declares anything, and quantization is applied by matching module
 paths against the live graph. So the tests build actual registered models
 and assert on which of their modules were stamped and what that did to
-their outputs and gradients — a synthetic two-layer stand-in would not
+their outputs and gradients - a synthetic two-layer stand-in would not
 exercise fused projections, the mixture-of-experts grouped-matmul path, or
 the default exclusions.
 """
@@ -449,7 +449,7 @@ def test_weight_gradient_tile_size_rejects_sentinels(shard_count, expected):
     """A shard count that does not describe a real split must mean "no tiling".
 
     MaxText computes this as ``1 / quantization_local_shard_count`` with the
-    config defaulting to ``-1``, which yields ``-1.0`` — a negative number
+    config defaulting to ``-1``, which yields ``-1.0`` - a negative number
     of elements rather than a disabled tiling.
     """
     from easydel.layers.quantization._quantized_training import weight_gradient_tile_size

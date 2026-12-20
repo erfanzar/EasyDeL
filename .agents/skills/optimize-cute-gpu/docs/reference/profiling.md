@@ -26,7 +26,7 @@ env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_N
                 libs/ejkernel/test/kernels/test_backend_autotune_guardrails.py
 ```
 
-## 2. Benchmarking — `benchmark_suite.py` & `ejkernel.benchmarks.Benchmark`
+## 2. Benchmarking - `benchmark_suite.py` & `ejkernel.benchmarks.Benchmark`
 
 Because `Platform.CUTE` is auto-preferred over `Platform.CUDA` and `Platform.TRITON` on NVIDIA GPUs, always benchmark
 `cute` alongside `xla`, `cuda`, `triton`, and `tilelang` under identical clock-locked settings:
@@ -43,7 +43,7 @@ EJKERNEL_BENCH_OUTPUT_DIR=/tmp/ejkernel_bench_cute \
   uv run python libs/ejkernel/benchmarks/benchmark_suite.py
 ```
 
-For operation-level config tuning (never inside `ejkernel/kernels/_cute/` — enforced by
+For operation-level config tuning (never inside `ejkernel/kernels/_cute/` - enforced by
 `test_backend_autotune_guardrails.py`), run `Executor` with `EJKERNEL_AUTOTUNE_POLICY=autotune EJKERNEL_LOG_AUTOTUNE=1`
 and an isolated `EJKERNEL_PERSISTENT_CACHE_DIR=/tmp/ejk_cute_autotune_cache`.
 
@@ -51,7 +51,7 @@ and an isolated `EJKERNEL_PERSISTENT_CACHE_DIR=/tmp/ejk_cute_autotune_cache`.
 
 Existing env vars verified in `libs/ejkernel/ejkernel/kernels/_cute/`:
 
-- `CUTE_DSL_ENABLE_TVM_FFI=1` — enables TVM-FFI compilation in CuTe DSL (defaulted by `ejkernel`).
+- `CUTE_DSL_ENABLE_TVM_FFI=1` - enables TVM-FFI compilation in CuTe DSL (defaulted by `ejkernel`).
 - **Quantized Matmul 4-tier ladder** (`libs/ejkernel/ejkernel/kernels/_cute/quantized_matmul/_cute_impl.py`):
   - Default (unset): 3-stage pipelined Tensor Core MMA (`_build_mma_pipelined_qmm_host_fns`, requires
     `tile_m % 32 == 0`, `tile_n % 32 == 0`, `tile_k % 16 == 0`; otherwise silently falls back to tiled/naive).
@@ -59,9 +59,9 @@ Existing env vars verified in `libs/ejkernel/ejkernel/kernels/_cute/`:
   - `EJKERNEL_CUTE_QMM_USE_TILED=1`: forces tiled SMEM + 4x4 register scalar kernel (`_build_tiled_qmm_host_fns`).
   - `EJKERNEL_CUTE_QMM_USE_NAIVE=1`: forces naive scalar fallback (`_build_naive_qmm_host_fns`).
 - **Chunked prefill KV scatter** (`libs/ejkernel/ejkernel/kernels/_cute/chunked_prefill_paged_decode/_cute_impl_fwd.py`):
-  - `EJKERNEL_CUTE_CPPD_THREADS` — CTA thread count for `_kv_update_kernel` (default `256`, min `32`).
+  - `EJKERNEL_CUTE_CPPD_THREADS` - CTA thread count for `_kv_update_kernel` (default `256`, min `32`).
 - **Unified attention wrapper** (`libs/ejkernel/ejkernel/kernels/_cute/unified_attention/_cute_impl.py`):
-  - `EJKERNEL_CUTE_UNIFIED_ATTENTION_DISABLE_TRITON=1` — disables delegation to Triton `unified_attention` (raises
+  - `EJKERNEL_CUTE_UNIFIED_ATTENTION_DISABLE_TRITON=1` - disables delegation to Triton `unified_attention` (raises
     `EjkernelRuntimeError` until a native CuTe body is implemented).
 
 Example tier-by-tier QMM ablation:
@@ -134,7 +134,7 @@ EJKERNEL_AUTOTUNE_POLICY=heuristics \
 ```
 
 In `ncu`, check **Speed Of Light** (confirm Tensor Core / HMMA pipe utilization, not just FP32 ALU), **Memory Workload
-Analysis** (32-byte sectors/request — 4 sectors/req for 32-bit, 2 for 16-bit, 16 for 128-bit `CopyG2SOp`; L2 hit rate;
+Analysis** (32-byte sectors/request - 4 sectors/req for 32-bit, 2 for 16-bit, 16 for 128-bit `CopyG2SOp`; L2 hit rate;
 SMEM bank conflicts), **Occupancy**, and **Source Counters** (local spills). For JAX-level scopes (including
 `cute_call(..., name=...)`), enable `EJKERNEL_OPS_STAMP=hash|json` with `ejkernel.ops.execution.profiler.Profiler` or
 `ejkernel.loggings.{ignite_profiler,extinguish_profiler}`.

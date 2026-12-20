@@ -18,7 +18,7 @@ Runs the real Pallas TPU kernels under ``force_tpu_interpret_mode`` against the
 XLA recurrent reference, for both the packed (``seg_ids`` set) and non-packed
 (``seg_ids=None``) paths. The shapes are chosen to be discriminating, not small:
 
-* ``num_chunks == 8`` so the fused-group scheduling (``_N_FUSE``) is active —
+* ``num_chunks == 8`` so the fused-group scheduling (``_N_FUSE``) is active -
   the packed path forces ``group_size=1`` (its backward consumes per-chunk
   pre-states) while the non-packed path keeps fused groups, so this shape
   crosses both regimes; a segmented backward that consumes stale intra-group

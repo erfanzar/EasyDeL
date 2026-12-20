@@ -424,7 +424,7 @@ def main() -> int:
     doc_count = len(iter_doc_files())
     print(
         f"OK: {skill_count} skills, {agent_count} agents, {doc_count} docs, "
-        f"{paths_checked} backtick paths, {links_checked} links checked — 0 issues."
+        f"{paths_checked} backtick paths, {links_checked} links checked - 0 issues."
     )
     return 0
 

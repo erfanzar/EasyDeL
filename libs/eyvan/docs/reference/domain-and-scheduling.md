@@ -72,7 +72,7 @@ class SchedulingResult:
 
 Every workload considered in a pass lands in **exactly one** of the three
 outcome tuples, and `considered_order` records the order workloads were popped
-from the fairness queue — the audit trail for *why* a workload was or was not
+from the fairness queue - the audit trail for *why* a workload was or was not
 reached.
 
 `PlacementDecision` carries the leader `lease: CapacityLease`, the winning
@@ -84,7 +84,7 @@ belongs to the placement's workload. `all_leases` returns `(leader,
 
 `PreemptionPlan` carries `cell_id`, an ordered `victims: tuple[PreemptionVictim,
 ...]`, the `replacement_lease`, and its `score`. Each `PreemptionVictim` names
-the action — `CHECKPOINT_AND_STOP` or `TERMINATE` — and the victim's
+the action - `CHECKPOINT_AND_STOP` or `TERMINATE` - and the victim's
 `grace_period_seconds`.
 
 `Infeasibility` carries one of twelve stable `InfeasibilityCode` values
@@ -100,7 +100,7 @@ Determinism is structural, not aspirational:
 
 - **No clock, no RNG.** The only hash use is lease-id derivation
   (`_make_lease`), which is `sha256(workload_id \0 attempt \0 generation \0
-  cell_id)` truncated to 32 hex chars — a deterministic function of the input
+  cell_id)` truncated to 32 hex chars - a deterministic function of the input
   snapshot. Two passes over the same snapshot propose identical lease ids,
   which is what makes replay and fenced validation possible downstream.
 - **Decimal everywhere.** `ResourceVector` stores every quantity as
@@ -138,17 +138,17 @@ Construction validates: names must be non-empty trimmed strings, quantities
 must be finite and non-negative, duplicates are rejected, and items are stored
 sorted by name. Key operations used by the scheduler:
 
-- `fits_within(capacity)` — every named quantity ≤ capacity; **a missing name
+- `fits_within(capacity)` - every named quantity ≤ capacity; **a missing name
   in `capacity` reads as zero** (hard placement constraint).
-- `within_limits(limits)` — every quantity in `limits` is respected; **a
-  missing limit means unconstrained** (quota/budget semantics — deliberately
+- `within_limits(limits)` - every quantity in `limits` is respected; **a
+  missing limit means unconstrained** (quota/budget semantics - deliberately
   the opposite of `fits_within`).
-- `dominant_share(denominator)` — max over dimensions of `quantity /
+- `dominant_share(denominator)` - max over dimensions of `quantity /
   capacity`; a dimension with positive demand against zero capacity yields
   `Decimal("Infinity")`. This is the DRF share function.
-- `dot(prices)` — scalar product with a per-resource price vector; the basis
+- `dot(prices)` - scalar product with a per-resource price vector; the basis
   of `CapacityCell.hourly_cost`.
-- `scale(factor)` — multiply every quantity (factor must be non-negative).
+- `scale(factor)` - multiply every quantity (factor must be non-negative).
 - `__sub__` refuses to go negative, which is what makes `remaining_after =
   remaining_before - requested` in scoring safe.
 
@@ -157,8 +157,8 @@ sorted by name. Key operations used by the scheduler:
 `WorkloadIdentity` is the fully qualified `(tenant_id, project_id,
 principal_id)` triple charged for a workload. `IdentityScope` is any prefix of
 it (tenant depth 1, project depth 2, principal depth 3);
-`WorkloadIdentity.scopes` returns all three prefixes. Every accounting gate —
-quota, budget, fairness — walks `identity.scopes`, so a limit declared at any
+`WorkloadIdentity.scopes` returns all three prefixes. Every accounting gate -
+quota, budget, fairness - walks `identity.scopes`, so a limit declared at any
 level of the hierarchy binds every workload beneath it.
 
 `Quota` pairs a scope with a `limit: ResourceVector` and a positive `weight`
@@ -173,36 +173,36 @@ resource names (e.g. `tpu`, `gpu_h100`), and `hard_limit: bool = True`.
 The immutable policy input for one workload. Notable fields and their
 semantics in the scheduler:
 
-- `gangs: tuple[ResourceGang, ...]` — all-or-nothing groups of identical
+- `gangs: tuple[ResourceGang, ...]` - all-or-nothing groups of identical
   replicas; `gang_ids` must be unique; `total_resources` sums
   `resources_per_replica × replicas` over gangs.
-- `priority: PriorityBand` — strict bands `BATCH(0) < INTERACTIVE(1) <
+- `priority: PriorityBand` - strict bands `BATCH(0) < INTERACTIVE(1) <
   PRODUCTION(2)`. Bands never interleave: the scheduler drains
   `PRODUCTION` fully before `INTERACTIVE` before `BATCH`.
-- `attempt`, `generation`, `queue_position` — attempt/generation feed the
+- `attempt`, `generation`, `queue_position` - attempt/generation feed the
   deterministic lease id; `queue_position` is the intra-identity heap key
   (the adapter maps it from `1000 - intra_band_priority`, so a larger
   user-facing priority pops first).
-- `required_labels`, `allowed_label_values`, `denied_label_values` — hard
-  constraints; `preferred_labels`, `preferred_cells` — soft (scoring only).
-- `allowed_capacity_classes` / `capacity_class_preference` — the constructor
+- `required_labels`, `allowed_label_values`, `denied_label_values` - hard
+  constraints; `preferred_labels`, `preferred_cells` - soft (scoring only).
+- `allowed_capacity_classes` / `capacity_class_preference` - the constructor
   normalizes the preference: entries not in the allowed set are dropped, and
   missing allowed classes are appended in value order, so
   `capacity_class_preference.index(...)` in scoring always terminates.
   Default preference is `RESERVED, ON_DEMAND, SPOT`.
-- `worker_resource_scope` — `ATOMIC_CELL` (a gang encodes one whole cell) or
+- `worker_resource_scope` - `ATOMIC_CELL` (a gang encodes one whole cell) or
   `PER_WORKER` (a gang encodes one worker). `allocation_resources` multiplies
   `total_resources` by `worker_count` only for `PER_WORKER`; that product is
   what one physical cell must hold and what quota/cost accounting charges.
-- `placement` — `ATOMIC` (exact-shape: one cell whose `worker_count` equals
+- `placement` - `ATOMIC` (exact-shape: one cell whose `worker_count` equals
   the workload's) or `ELASTIC` (pack cells of any matching accelerator type,
   up to `worker_count` total). `ELASTIC` requires `PER_WORKER` scope.
-- `cell_group_count > 1` — the pod-group path: `N` distinct full-capacity
+- `cell_group_count > 1` - the pod-group path: `N` distinct full-capacity
   cells placed atomically.
-- `checkpoint_policy` — `NONE` / `ON_PREEMPTION` / `PERIODIC` plus
+- `checkpoint_policy` - `NONE` / `ON_PREEMPTION` / `PERIODIC` plus
   `grace_period_seconds` and `allow_forced_termination`. `checkpointable` is
   `mode is not NONE`. This decides preemption eligibility and action.
-- `estimated_duration_seconds` — feeds the reservation-cost estimate
+- `estimated_duration_seconds` - feeds the reservation-cost estimate
   (`hourly_cost × duration / 3600`).
 
 ### 2.4 `CapacityCell`
@@ -213,26 +213,26 @@ fields:
 - `capacity`, `capacity_class` (parsed through `CapacityClass.parse`, which
   accepts `on-demand`/`on demand`/`ondemand` aliases and serializes
   `on_demand`), `labels`, `topology`, `runtimes`, `worker_count`.
-- `unit_prices: ResourceVector` — the operator's **complete** price statement
+- `unit_prices: ResourceVector` - the operator's **complete** price statement
   for the cell. Two derived predicates drive the cost gates:
-  - `declares_prices` — the vector has *any* entries. An empty vector means
+  - `declares_prices` - the vector has *any* entries. An empty vector means
     "pricing unknown", **not** "free". Declared zeros count as knowledge.
-  - `prices_cover(resources)` — every requested dimension is named in
+  - `prices_cover(resources)` - every requested dimension is named in
     `unit_prices`. A partial vector is by contract complete about what the
     runtime charges (unlisted resources are uncharged), so a partial price is
-    deterministic but incomplete — surfaced as `cost_unknown` in scoring so
+    deterministic but incomplete - surfaced as `cost_unknown` in scoring so
     fully priced cells win cost tie-breaks.
 - `route_priority` (lower is better; the adapter derives it from availability
   evidence) and `startup_latency_seconds` (adapter derives from p95 provision
-  latency) — scoring keys.
-- `max_replica_resources` (must fit within `capacity`), `max_gang_replicas` —
+  latency) - scoring keys.
+- `max_replica_resources` (must fit within `capacity`), `max_gang_replicas` -
   per-replica shape limits checked as static constraints.
-- `exclusive_workloads` — at most one active workload on the cell (set by the
+- `exclusive_workloads` - at most one active workload on the cell (set by the
   adapter for `native-local` / `eyvan-native` executors).
-- `autoscale_request_workload_id` — reserves a freshly requested cell for the
+- `autoscale_request_workload_id` - reserves a freshly requested cell for the
   workload that caused its creation; any other workload gets a
   `HARD_CONSTRAINT` failure.
-- `enabled` — the adapter maps it from `CellState.READY`.
+- `enabled` - the adapter maps it from `CellState.READY`.
 
 ### 2.5 `CapacityLease`
 

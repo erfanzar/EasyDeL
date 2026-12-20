@@ -13,7 +13,7 @@ default" is the step everyone skips. The loopback-development default is now
 password-less (it relies on the host's trust/peer auth), and every real
 deployment supplies ``EYVAN_DATABASE_URL`` or a secret reference.
 
-Test fixtures may still spell ``eyvan:eyvan@some-host`` — those are inert
+Test fixtures may still spell ``eyvan:eyvan@some-host`` - those are inert
 strings pointing at hosts that do not exist. This scan covers only surfaces a
 user receives or runs.
 """

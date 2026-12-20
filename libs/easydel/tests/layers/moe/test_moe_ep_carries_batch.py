@@ -152,7 +152,7 @@ def test_batch_axis_names_resolution():
     off = _build_gptoss_block(sharding_axis_dims=(1, 1, 2, 2, 2, 1), ep_carries_batch=False)
     assert batch_axes(off) == ("dp", "fsdp")
 
-    # ring all-gathers the batch over ep — the opposite placement; gate stays off.
+    # ring all-gathers the batch over ep - the opposite placement; gate stays off.
     ring = _build_gptoss_block(sharding_axis_dims=(1, 1, 2, 2, 2, 1), ep_carries_batch=True, ring=True)
     assert batch_axes(ring) == ("dp", "fsdp")
 
@@ -216,7 +216,7 @@ def test_knob_inactive_is_bit_identical():
     """knob=True on an ep=1 mesh must produce bit-identical outputs to knob=False.
 
     The gate deactivates (ep_size == 1), and the extended (fsdp, dp, ep)
-    batch spec splits over a size-1 axis — a placement no-op. Any numeric
+    batch spec splits over a size-1 axis - a placement no-op. Any numeric
     drift here means the knob is not gated purely.
     """
     dims = _ep1_mesh_dims()
@@ -275,7 +275,7 @@ def test_all_to_all_params_replicated_batch_unchanged():
     """The is_batch_sharded=False layout (existing production path) is untouched.
 
     ``is_dispatch`` transposes the traffic matrix, which is a no-op on the
-    1-D replicated-batch layout — knob-off bit-identity at the parameter
+    1-D replicated-batch layout - knob-off bit-identity at the parameter
     level.
     """
     from easydel.layers.moe._communication_utils import get_all_to_all_params
@@ -293,7 +293,7 @@ def _emulate_ragged_all_to_all(buffers, params_per_shard, recv_rows, width):
     ``buffers[s]`` is shard *s*'s operand; ``params_per_shard[s]`` its
     (input_offsets, send_sizes, output_offsets, recv_sizes). Sender *s*
     writes its segment for destination *j* at ``output_offsets[j]`` of *j*'s
-    output buffer — the operational semantics of the primitive.
+    output buffer - the operational semantics of the primitive.
     """
     out = [np.zeros((recv_rows, width), dtype=buffers[0].dtype) for _ in buffers]
     for s, (in_off, send, out_off, _recv) in enumerate(params_per_shard):
@@ -359,10 +359,10 @@ def test_chunk_group_sizes_partition_the_valid_prefix():
 def test_ep_batch_dispatch_simulation_matches_dense_reference():
     """Full numpy-emulated 2-shard dispatch == dense per-token reference.
 
-    Runs the exact pure building blocks the module uses — ``permute``,
+    Runs the exact pure building blocks the module uses - ``permute``,
     ``build_ep_traffic_matrix``, ``get_all_to_all_params`` (both
     directions), ``local_permute``, ``sort_activations`` unsort,
-    ``unpermute`` — with the two collectives emulated in numpy, against a
+    ``unpermute`` - with the two collectives emulated in numpy, against a
     dense reference computing ``sum_k w_k * (x @ W[e_k])`` per token. Any
     offset, ordering, or masking bug in the dispatch flow breaks this.
     The chunked FFN variant (``chunk_group_sizes``) must match the
@@ -495,7 +495,7 @@ def test_ep_carries_batch_traces_fwd_and_bwd(chunk):
 
     XLA:CPU cannot execute ragged_all_to_all, but abstract evaluation
     validates every shard_map in/out spec, the a2a parameter shapes, the
-    worst-case receive buffer shape, and — via ``jax.grad`` — the transpose
+    worst-case receive buffer shape, and - via ``jax.grad`` - the transpose
     rules of the dispatch/combine collectives and the tail masks.
     """
     from easydel.layers.moe._communication_utils import MoeFusedHooks

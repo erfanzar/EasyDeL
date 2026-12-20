@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Tests for :mod:`spectrax.nn.lora` — Low-Rank Adaptation layers.
+"""Tests for :mod:`spectrax.nn.lora` - Low-Rank Adaptation layers.
 
 Exercises :class:`~spectrax.nn.LoRA`, :class:`~spectrax.nn.LoRALinear`,
 :class:`~spectrax.nn.LoraParameter`, and the :func:`~spectrax.nn.wrap_lora`
@@ -24,7 +24,7 @@ def test_lora_shapes_and_zero_init():
     """Factor shapes are ``(d_in, rank)`` / ``(rank, d_out)`` and B starts at zero.
 
     With ``lora_b`` initialized to zero the delta ``x @ A @ B`` is
-    exactly zero on the first call — the canonical LoRA property that
+    exactly zero on the first call - the canonical LoRA property that
     lets a wrapped pretrained model match its pre-adapter behaviour
     before training begins.
     """

@@ -18,7 +18,7 @@
 build valid inputs and which shapes are worth looking at. Rewriting that per
 kernel would be both duplicated effort and a second source of truth, so a sweep
 here is only two things: which config fields are tunable, and what values to try.
-Everything else — inputs, shapes, the op callable — comes from the registry, so
+Everything else - inputs, shapes, the op callable - comes from the registry, so
 any op it covers can be tuned by adding a few lines to :data:`TUNABLES`.
 
 Developer tool: the benchmark registry lives beside the package rather than in
@@ -151,7 +151,7 @@ def _config_class(op: str):
 def _numeric_shape(config: dict[str, tp.Any]) -> dict[str, int]:
     """Shape key from a benchmark config: every positive integer field.
 
-    Generic on purpose — each op's config names its own dimensions, and
+    Generic on purpose - each op's config names its own dimensions, and
     hand-mapping them per kernel is exactly the per-kernel schema this table
     exists to avoid. Values are bucketed to powers of two downstream.
     """

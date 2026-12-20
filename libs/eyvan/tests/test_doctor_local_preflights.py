@@ -7,7 +7,7 @@
 
 gcloud authentication, the Secret Manager bind permission, the artifact
 store, the runtime profile, and control-plane port ownership all ask about
-this machine, so they must answer even when no control plane is running —
+this machine, so they must answer even when no control plane is running -
 and each outcome is actionable: a failure names the command that fixes it,
 and an unanswerable check is a skip with the reason, never a silent pass.
 """
@@ -94,7 +94,7 @@ def test_gcloud_authentication_without_gcloud_is_not_a_finding(monkeypatch: pyte
 
     # Not applicable is not sick: a GCP-less laptop must stay green. Doctor's
     # `ok` treats SKIP as not-ok, so the check passes with the reason in the
-    # detail — the same discipline as the kueue check.
+    # detail - the same discipline as the kueue check.
     assert check.status is CheckStatus.PASS
     assert "not applicable" in check.detail
     assert "not installed" in check.detail
@@ -122,7 +122,7 @@ def test_secret_manager_bind_uses_the_existing_preflight(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         preflights.GcloudNativeWorkerSecretStore,
         "caller_bind_state",
-        lambda _self, *, project: (False, "missing: secretmanager.secrets.setIamPolicy — ask a project owner"),
+        lambda _self, *, project: (False, "missing: secretmanager.secrets.setIamPolicy - ask a project owner"),
     )
 
     check = _check(DoctorCommandService(_session()).report().checks, "secret-manager-bind-permission")

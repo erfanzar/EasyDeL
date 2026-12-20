@@ -140,10 +140,10 @@ def _cache_key(prefix, q, k, block_indices, block_counts, block_size, softmax_sc
 
     Args:
         prefix: String tag identifying the kernel variant (e.g. ``"fwd"``).
-        q: Query array — shape provides ``(B, T, HQ, D)``.
-        k: Key array — shape provides ``HKV``.
-        block_indices: Block-index array — shapes provide layout dims.
-        block_counts: Block-count array — shapes provide layout dims.
+        q: Query array - shape provides ``(B, T, HQ, D)``.
+        k: Key array - shape provides ``HKV``.
+        block_indices: Block-index array - shapes provide layout dims.
+        block_counts: Block-count array - shapes provide layout dims.
         block_size: Block size (int).
         softmax_scale: Attention temperature; rounded to 8 decimal places.
         *flags: Additional scalar flags to include.
@@ -362,7 +362,7 @@ def _sparse_core(
     """Selected-block sparse attention primitive with custom VJP.
 
     Nondiff args (5-10) are ``block_size``, ``softmax_scale``, ``index_layout``,
-    ``count_layout``, ``count_is_scalar``, ``count_value`` — all compile-time
+    ``count_layout``, ``count_is_scalar``, ``count_value`` - all compile-time
     constants baked into the kernel.
 
     Args:
@@ -473,8 +473,8 @@ def apply_sparse_attention_tilelang(
 
     Args:
         query: ``[B, T, HQ, D]`` query tensor (fp16/bf16/fp32).
-        key: ``[B, T, HKV, D]`` key tensor — same dtype as *query*.
-        value: ``[B, T, HKV, D]`` value tensor — same shape and dtype as *key*.
+        key: ``[B, T, HKV, D]`` key tensor - same dtype as *query*.
+        value: ``[B, T, HKV, D]`` value tensor - same shape and dtype as *key*.
         block_indices: ``[B, I1, I2, NS]`` int array of selected KV block indices.
             See ``_layout_dims`` for accepted layout shapes.
         block_counts: ``[B, C1, C2]`` int array of per-position block counts,

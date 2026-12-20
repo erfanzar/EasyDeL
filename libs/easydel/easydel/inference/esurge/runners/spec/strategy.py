@@ -725,7 +725,7 @@ class DrafterSpeculation:
     live runner handles (sequence buffer, request map, executor manager,
     cache metadata, KV-cache groups, token buckets, host scratch buffers,
     device input buffers, pending recurrent-commit queue), several of which
-    are re-created by ``eSurgeRunner._setup_variables`` on weight updates —
+    are re-created by ``eSurgeRunner._setup_variables`` on weight updates -
     so holding the runner handle, rather than snapshotting individual
     collaborators, keeps this code byte-identical in behavior to its
     pre-extraction form.
@@ -818,7 +818,7 @@ class DrafterSpeculation:
         # (page-table rows) and recurrent state (``permute_recurrent_slots``)
         # move in lockstep, the drafter's pooled MTP cache does not. Keying the
         # MTP rows on ``req_idx`` therefore cold-started (or, on an A->B->A
-        # move, corrupted) a relocated request's MTP context — and relocation
+        # move, corrupted) a relocated request's MTP context - and relocation
         # frequency grows with concurrency, degrading acceptance as n grows.
         # Instead the strategy allocates each request its own drafter row for
         # its whole lifetime, released when the scheduler reports it finished.
@@ -918,7 +918,7 @@ class DrafterSpeculation:
         advances ``k + 1`` positions while only ``k`` slots were written, so the
         position after the last written slot never enters the cache. Without
         re-basing, every later window would compute a committed length one slot
-        too large per such gap — ``rollback_to`` clamps only the current window,
+        too large per such gap - ``rollback_to`` clamps only the current window,
         so the offset grows and retains rejected-draft K/V. Here ``base`` is
         advanced by the gap, keeping ``slot = position - base`` exact.
 
@@ -1033,7 +1033,7 @@ class DrafterSpeculation:
         if self.drafter is not None:
             try:
                 # Size to the request pool (``max_num_reqs`` == sequence-buffer
-                # rows), not ``max_num_seqs`` — per-request persistence keys the MTP
+                # rows), not ``max_num_seqs`` - per-request persistence keys the MTP
                 # cache row on ``req_idx``, which ranges over the full pool.
                 self.drafter.reset(batch_size=max(1, int(self._runner.max_num_reqs)))
             except Exception:
@@ -2008,7 +2008,7 @@ class DrafterSpeculation:
         windows and only rolls it back to the committed position each window
         (EAGLE / vLLM style), instead of a per-window full clear. It follows the
         drafter's ``persist_kv`` flag (default ``True`` for the inline MTP
-        drafter — without it acceptance collapses with draft depth) and requires
+        drafter - without it acceptance collapses with draft depth) and requires
         the drafter to expose ``rollback_to``. The ``EASYDEL_MTP_PERSIST_KV``
         env var overrides the flag in either direction: ``"1"`` forces
         persistence on, ``"0"`` forces the historical per-window clear.
@@ -2086,7 +2086,7 @@ class DrafterSpeculation:
                 ``prefix_input_ids``.
             prefix_position_ids: Optional prefix position ids.
             row_pos: The request's stable KV-pool slot (the runner's ``req_idx``,
-                which is constant for the request's lifetime — unlike the runner's
+                which is constant for the request's lifetime - unlike the runner's
                 window-local row index that aliases across windows). Used as the
                 request's row in the shared inline-MTP cache when persist-with-
                 rollback is enabled, so each concurrent request keeps its own MTP
@@ -2096,7 +2096,7 @@ class DrafterSpeculation:
             List of drafted token ids (length may be less than the maximum on
             drafter failure or backoff). The window drafts
             :attr:`live_num_draft_tokens` tokens (the per-step dynamic budget;
-            equal to the static ``num_draft_tokens`` without a schedule) —
+            equal to the static ``num_draft_tokens`` without a schedule) -
             a live budget of ``0`` returns ``[]`` without any drafter call.
         """
         k_live = int(self.live_num_draft_tokens)
@@ -2150,7 +2150,7 @@ class DrafterSpeculation:
                 self._warned_missing_target_kv = True
                 logger.warning(
                     "Speculative assistant drafter got no target K/V payload (the mapped target layers own no "
-                    "cache view — e.g. KV-shared layers — or the request is unknown); drafting is skipped. "
+                    "cache view - e.g. KV-shared layers - or the request is unknown); drafting is skipped. "
                     "Check the drafter's `layer_mapping`."
                 )
             return []
@@ -2158,7 +2158,7 @@ class DrafterSpeculation:
         #
         # * Default (persist off, SP2): FULL clear each window via
         #   ``reset_request`` so a previous request's/window's K/V never pollutes
-        #   this window's drafts — leaving it collapses acceptance. Stateless
+        #   this window's drafts - leaving it collapses acceptance. Stateless
         #   drafters expose no ``reset_request`` and are skipped.
         # * Persist-with-rollback (``EASYDEL_MTP_PERSIST_KV`` /
         #   drafter ``persist_kv=True``): KEEP the inline-MTP KV across windows
@@ -2184,7 +2184,7 @@ class DrafterSpeculation:
             if callable(ensure):
                 ensure(max(1, int(getattr(self._runner, "max_num_reqs", 1))))
             if self._mtp_persist_req_by_row.get(row) != str(req_id):
-                # This row is newly assigned to this request — either a fresh
+                # This row is newly assigned to this request - either a fresh
                 # request or a slot reused by a different request. Drop only THIS
                 # row's stale K/V (rollback to 0) and re-base its committed-origin
                 # on the window's first written slot; other rows are untouched.
@@ -2644,8 +2644,8 @@ class DrafterSpeculation:
         Args:
             seeds: One ``(req_id, row, seed_token, seed_position, seed_hidden)``
                 per collected request. ``seed_hidden`` is either a ``(H,)`` /
-                ``(1, 1, H)`` device array, or — when ``seed_hidden_matrix`` is
-                given — an INT row index into that matrix (all seed rows are then
+                ``(1, 1, H)`` device array, or - when ``seed_hidden_matrix`` is
+                given - an INT row index into that matrix (all seed rows are then
                 fetched with one fused gather instead of per-request slices).
             seed_hidden_matrix: Optional ``[rows, H]`` device matrix the int
                 seed-hidden indices refer to (the batched-verify pre-pass's
@@ -2656,7 +2656,7 @@ class DrafterSpeculation:
         """
         out: dict[str, list[int]] = {str(rid): [] for (rid, *_rest) in seeds}
         # Per-step dynamic budget: 0 means speculation is throttled OFF for
-        # this step's concurrency — return the empty handle before any device
+        # this step's concurrency - return the empty handle before any device
         # work so a K=0 step carries no drafter overhead at all.
         k_live = int(self.live_num_draft_tokens)
         if not seeds or self.drafter is None or not callable(getattr(self.drafter, "draft_batched", None)):
@@ -2844,7 +2844,7 @@ class DrafterSpeculation:
         """Traceable verify-projection override for the fused program.
 
         ``None`` (the default) lets the drafter project the verify rows through
-        the shared LM head inside the fused program — the same
+        the shared LM head inside the fused program - the same
         ``apply_lm_head`` math :meth:`project_hidden_rows` runs on the
         two-dispatch path. Tests override this to inject a deterministic
         batch-invariant projection into BOTH paths. The returned callable must
@@ -3026,7 +3026,7 @@ class DrafterSpeculation:
 
         The step's single host sync: one ``jax.device_get`` over the argmax
         stripes and the packed emitted/accepted/draft result. Also records a
-        fresh row's persist base (its committed-origin) from the accepted count —
+        fresh row's persist base (its committed-origin) from the accepted count -
         the deferred half of the bookkeeping
         :meth:`begin_draft_in_verify` could not do before acceptance was known.
 
@@ -3035,7 +3035,7 @@ class DrafterSpeculation:
 
         Returns:
             ``{req_id: {"argmaxes": [count ints], "accepted": int,
-            "known_len": int, "drafts": [k ints]}}`` — ``argmaxes`` matches the
+            "known_len": int, "drafts": [k ints]}}`` - ``argmaxes`` matches the
             two-dispatch pre-pass slice for the request (its ``count`` verify
             rows), and ``known_len`` is ``start + real + accepted + 1`` (the
             emitted-through length the runner writes drafts after).

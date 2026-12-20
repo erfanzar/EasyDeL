@@ -80,7 +80,7 @@ class PipelineStageRuntime:
 
         Args:
             plan: Frozen :class:`PipelineInferencePlan` describing the active
-                stage meshes and topology. Must be enabled — disabled plans
+                stage meshes and topology. Must be enabled - disabled plans
                 indicate SPMD-only execution and are rejected immediately.
 
         Raises:

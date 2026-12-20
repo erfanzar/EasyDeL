@@ -1,4 +1,4 @@
-# Capacity and providers — release reference
+# Capacity and providers - release reference
 
 This is the implementation reference for Eyvan's capacity plane. It describes the
 release code, not a promise that a cloud account or a particular accelerator has

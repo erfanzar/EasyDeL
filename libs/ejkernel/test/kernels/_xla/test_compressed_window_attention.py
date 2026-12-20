@@ -17,7 +17,7 @@
 Validates the registered XLA kernel (DeepSeek-V4 training / prefill forward)
 against an independent dense float64 reference over a small shape grid, plus
 gradient parity (``jax.grad`` w.r.t. query / kv / sinks) against the dense
-reference — this is the training-path contract the Pallas kernel must match.
+reference - this is the training-path contract the Pallas kernel must match.
 """
 
 import jax

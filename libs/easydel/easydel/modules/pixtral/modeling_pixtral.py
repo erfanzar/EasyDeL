@@ -872,7 +872,7 @@ class PixtralVisionModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Return ``self`` — Pixtral's vision tower is encoder-only.
+        """Return ``self`` - Pixtral's vision tower is encoder-only.
 
         Returns:
             spx.Module: ``self``. Used by encoder/decoder protocol
@@ -884,7 +884,7 @@ class PixtralVisionModel(EasyDeLBaseModule):
         """Pixtral has no decoder; visual features are consumed by the LM.
 
         Raises:
-            NotImplementedError: Always — the vision tower outputs
+            NotImplementedError: Always - the vision tower outputs
                 continuous patch embeddings that downstream language
                 models attend over; there is no decoder phase here.
         """
@@ -894,7 +894,7 @@ class PixtralVisionModel(EasyDeLBaseModule):
         """Vision tower has no LM head.
 
         Raises:
-            NotImplementedError: Always — token-level logits are
+            NotImplementedError: Always - token-level logits are
                 produced by the surrounding vision-language wrapper.
         """
         raise NotImplementedError("This vision model does not have a language model head.")

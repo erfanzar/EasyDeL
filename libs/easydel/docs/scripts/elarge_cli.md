@@ -1,6 +1,6 @@
 # eLarge CLI
 
-YAML-driven runner for `eLargeModel` — train, evaluate, and serve models from a single config file.
+YAML-driven runner for `eLargeModel` - train, evaluate, and serve models from a single config file.
 
 ## Script Location
 
@@ -26,8 +26,8 @@ python easydel/scripts/elarge.py --config train.yaml --dry-run
 
 A config file has two parts:
 
-1. **Configuration** — model, sharding, data, trainer settings
-2. **Actions** — sequential operations to execute
+1. **Configuration** - model, sharding, data, trainer settings
+2. **Actions** - sequential operations to execute
 
 ```yaml
 # Configuration (under "config:", "elm:", or top-level)
@@ -219,6 +219,6 @@ actions:
 
 ## Related Documentation
 
-- [eLargeModel Guide](../infra/elarge_model.md) — full eLargeModel API and YAML reference
-- [Base Configuration](../infra/base_config.md) — sharding and model config options
-- [SFT Trainer](../trainers/sft.md) — supervised fine-tuning details
+- [eLargeModel Guide](../infra/elarge_model.md) - full eLargeModel API and YAML reference
+- [Base Configuration](../infra/base_config.md) - sharding and model config options
+- [SFT Trainer](../trainers/sft.md) - supervised fine-tuning details

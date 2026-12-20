@@ -15,7 +15,7 @@
 """On-device parity for the packed-int4 decode kernels.
 
 TPU-required: the W4A16 kernel's Mosaic lowering (int32 nibble decode) and
-the W4A4 kernel's bitcast-into-int4-MXU feed both exist only on TPU — the
+the W4A4 kernel's bitcast-into-int4-MXU feed both exist only on TPU - the
 CPU backend rejects int4 dot_generals outright, so interpret mode cannot
 stand in for the W4A4 path.
 
@@ -111,7 +111,7 @@ def test_w4a16_covers_a_non_divisible_output_width(n_dim):
 
 
 def test_w4a4_rejects_unquantized_activations():
-    """Float activations mean the caller wanted W4A16 — fail loudly."""
+    """Float activations mean the caller wanted W4A16 - fail loudly."""
     x = jnp.ones((8, 256), jnp.bfloat16)
     packed = jnp.zeros((128, 256), jnp.uint8)
     with pytest.raises(ValueError, match="int4 activations"):

@@ -15,8 +15,8 @@
 """On-device parity for the fused W4A4 MLP kernel.
 
 The reference replicates the kernel's exact quantized semantics tile by tile
-in NumPy — int4 input codes, per-channel weight scales, per-(token, tile)
-hidden re-quantization — so the assertion is kernel-exactness (~bf16
+in NumPy - int4 input codes, per-channel weight scales, per-(token, tile)
+hidden re-quantization - so the assertion is kernel-exactness (~bf16
 rounding), not a loose accuracy bound.
 """
 
@@ -100,7 +100,7 @@ def test_public_op_dispatches_to_packed_kernel():
 
     Asserted as: public-op output == direct kernel call with the same
     input-quantization recipe (bit-exact), and != the XLA path (which does
-    not quantize activations) — accuracy itself is covered by the tile-wise
+    not quantize activations) - accuracy itself is covered by the tile-wise
     parity test above.
     """
     rng = np.random.default_rng(1)

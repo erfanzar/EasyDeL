@@ -15,7 +15,7 @@
 """Runner-level dynamic speculative-token scheduling (end-to-end, tiny model).
 
 Contract under test: a real ``eSurgeRunner`` + engine core serving loop
-resolves the per-step draft budget from the live concurrency —
+resolves the per-step draft budget from the live concurrency -
 
 * above the schedule's off-threshold the drafter is NEVER invoked and the
   greedy output is token-identical to a no-drafter runner (a K=0 step IS a
@@ -125,13 +125,13 @@ def test_above_threshold_k0_steps_are_plain_single_token_decode(monkeypatch):
     The auto-throttle contract, asserted on runner-visible semantics: with the
     schedule resolving K=0 at the serving concurrency, no request ever carries
     draft tokens (every per-step emission is exactly one token), no verify
-    window ever runs, and no draft is ever generated — a K=0 step IS a plain
+    window ever runs, and no draft is ever generated - a K=0 step IS a plain
     single-token decode step, not an empty-draft spec path.
 
     Token-for-token identity against a no-drafter runner is deliberately NOT
     asserted: attaching a drafter compiles a different model-step executable
     (it returns the full hidden states for verification), and on a near-tie
-    greedy argmax two XLA programs may differ by ~1 ULP — the same
+    greedy argmax two XLA programs may differ by ~1 ULP - the same
     floating-point sensitivity documented for the batched-draft parity tests
     in ``test_mtp_batched_draft.py``.
     """

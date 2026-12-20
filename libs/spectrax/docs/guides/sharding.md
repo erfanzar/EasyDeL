@@ -3,7 +3,7 @@
 Single-program multiple-data (SPMD) parallelism in spectrax goes
 through [`jax.sharding.Mesh`](https://jax.readthedocs.io/en/latest/jax.sharding.html)
 with **logical axis names** annotated on each `Variable`. You never
-write raw `jax.sharding.NamedSharding` objects unless you want to —
+write raw `jax.sharding.NamedSharding` objects unless you want to -
 spectrax derives them from your annotations.
 
 This guide covers:
@@ -25,7 +25,7 @@ import spectrax as spx
 
 w = spx.Parameter(
     jnp.zeros((256, 256)),
-    sharding=spx.Sharding(("data", "model")),     # 2 names — one per axis
+    sharding=spx.Sharding(("data", "model")),     # 2 names - one per axis
 )
 
 w_replicated = spx.Parameter(
@@ -99,8 +99,8 @@ mesh = spx.sharding.create_mesh(axis_dims=(-1,), axis_names=("data",))
 - **Single-process** -> plain `jax.experimental.mesh_utils.create_device_mesh`.
 - **Multi-process (non-TPU)** -> derives a per-host submesh via
   `jax.experimental.mesh_utils.create_hybrid_device_mesh`.
-- **Multi-slice TPU pods** — detected via `device.slice_index` or the
-  `MEGASCALE_NUM_SLICES` env var — splits one mesh axis across
+- **Multi-slice TPU pods** - detected via `device.slice_index` or the
+  `MEGASCALE_NUM_SLICES` env var - splits one mesh axis across
   slices and sets up the DCN (data-center-network) map.
 
 Results are cached by argument tuple: repeated calls with the same
@@ -111,10 +111,10 @@ args return the same `Mesh` object.
 For CLI / config-file driven setups:
 
 ```python
-# Named form — explicit axis:dim map:
+# Named form - explicit axis:dim map:
 mesh = spx.sharding.parse_mesh_from_string("dp:2,tp:4", ("dp", "tp"))
 
-# Positional form — dims mapped to names by position:
+# Positional form - dims mapped to names by position:
 mesh = spx.sharding.parse_mesh_from_string("2,4", ("data", "model"))
 ```
 
@@ -134,7 +134,7 @@ mesh = spx.sharding.create_cpu_mesh()
 with spx.sharding.force_cpu() as cpu:
     y = some_jax_op(x)
 
-# (c) Combined — CPU mesh + forced-CPU execution. The common
+# (c) Combined - CPU mesh + forced-CPU execution. The common
 #     "debug my SPMD code locally" idiom:
 with spx.sharding.cpu_context() as mesh:
     # `mesh` is active AND JAX default device is CPU
@@ -154,7 +154,7 @@ mesh = Mesh(
 )
 ```
 
-Mix freely — every spectrax API just takes a `jax.sharding.Mesh`,
+Mix freely - every spectrax API just takes a `jax.sharding.Mesh`,
 whoever built it.
 
 Now whenever you reference `"data"` or `"model"` in a `Sharding`
@@ -266,7 +266,7 @@ N_DEVICES = len(jax.devices())
 mesh = Mesh(jax.devices(), axis_names=("data",))
 
 
-# Model — fully replicated (no sharding= annotations)
+# Model - fully replicated (no sharding= annotations)
 class MLP(spx.Module):
     def __init__(self, *, rngs):
         super().__init__()
@@ -468,7 +468,7 @@ spx.Parameter(jnp.zeros((256, 256)),
 
 ### 3. Sharding RNG state
 
-The `"rng"` collection is rarely sharded — usually replicated. If you
+The `"rng"` collection is rarely sharded - usually replicated. If you
 shard it accidentally, generated keys diverge across replicas in
 unintended ways. Default to no annotation on `RngStream` cells.
 
@@ -495,7 +495,7 @@ model2 = spx.bind(gdef, state2)
 ### 5. Donating sharded buffers
 
 `donate_argnums=` works with sharded inputs but you must ensure the
-output sharding matches — otherwise XLA can't reuse the buffer in
+output sharding matches - otherwise XLA can't reuse the buffer in
 place and silently allocates a copy:
 
 ```python
@@ -521,15 +521,15 @@ def step(m, x):
 | Compile-time vs runtime          | fully traced   | runtime hooks       | hand-coded collectives    |
 
 Because everything goes through XLA's SPMD compiler, spectrax's
-sharding "just works" through every transform — `vmap`, `scan`,
+sharding "just works" through every transform - `vmap`, `scan`,
 `remat`, `cond` all see consistent sharded values.
 
 ## API reference
 
-- [`spectrax.sharding`](../api_docs/sharding/index.rst) — top-level
+- [`spectrax.sharding`](../api_docs/sharding/index.rst) - top-level
   helpers (`get_partition_spec`, `get_named_sharding`,
   `with_sharding_constraint_by_name`).
-- [`spectrax.core.sharding`](../api_docs/core/sharding.rst) —
+- [`spectrax.core.sharding`](../api_docs/core/sharding.rst) -
   `Sharding`, `AxisNames`.
 - JAX docs:
   [Distributed arrays and automatic parallelization](https://jax.readthedocs.io/en/latest/notebooks/Distributed_arrays_and_automatic_parallelization.html).

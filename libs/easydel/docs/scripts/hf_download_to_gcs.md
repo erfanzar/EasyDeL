@@ -45,15 +45,15 @@ python scripts/download_hf_repo_chunked_to_gcs.py \
 
 | Flag                   | Default                 | Description                                     |
 | ---------------------- | ----------------------- | ----------------------------------------------- |
-| `--repo-id`            | —                       | HF repo id (repeatable)                         |
-| `--repos-file`         | —                       | File with one repo id per line                  |
+| `--repo-id`            | -                       | HF repo id (repeatable)                         |
+| `--repos-file`         | -                       | File with one repo id per line                  |
 | `--out-root`           | *required*              | Destination: local path or `gs://bucket/prefix` |
 | `--staging-dir`        | `/tmp/easydel-hf-stage` | Local staging directory for batches             |
 | `--chunk-gb`           | `10`                    | Target batch size in GiB                        |
 | `--download-workers`   | `8`                     | Parallel download threads per batch             |
 | `--only-zarr`          | off                     | Only download files under `*.zarr/` paths       |
-| `--include`            | —                       | Glob pattern to include (repeatable)            |
-| `--exclude`            | —                       | Glob pattern to exclude (repeatable)            |
+| `--include`            | -                       | Glob pattern to include (repeatable)            |
+| `--exclude`            | -                       | Glob pattern to exclude (repeatable)            |
 | `--dry-run`            | off                     | Print actions without executing                 |
 | `--skip-existing`      | off                     | Skip files that already exist at destination    |
 | `--keep-staging`       | off                     | Don't delete staging after sync (debugging)     |
@@ -117,13 +117,13 @@ python scripts/download_hf_large_weights_to_gcs.py \
 
 | Flag                   | Default    | Description                                    |
 | ---------------------- | ---------- | ---------------------------------------------- |
-| `--repo-id`            | —          | Model repo id (repeatable)                     |
-| `--repos-file`         | —          | File with one repo id per line                 |
-| `--collection`         | —          | HF collection URL or `owner/slug` (repeatable) |
+| `--repo-id`            | -          | Model repo id (repeatable)                     |
+| `--repos-file`         | -          | File with one repo id per line                 |
+| `--collection`         | -          | HF collection URL or `owner/slug` (repeatable) |
 | `--out-root`           | *required* | Output directory (local or gcsfuse mount)      |
 | `--min-size-mb`        | `500`      | Minimum file size in MiB                       |
-| `--include`            | —          | Glob to include (e.g., `*.gguf`)               |
-| `--exclude`            | —          | Glob to exclude                                |
+| `--include`            | -          | Glob to include (e.g., `*.gguf`)               |
+| `--exclude`            | -          | Glob to exclude                                |
 | `--include-pytorch`    | off        | Also download `.bin`/`.safetensors`/`.pt`      |
 | `--cache-dir`          | HF default | Redirect HF cache                              |
 | `--dry-run`            | off        | Print what would be downloaded                 |
@@ -198,8 +198,8 @@ export HF_HUB_CACHE=/mnt/gcs/hf/hub
 
 When writing to a gcsfuse mount, local disk is NOT used for the final output. However:
 
-1. **Staging is local** — ensure staging dir has space for `--chunk-gb`
-2. **HF cache is local by default** — redirect with `--cache-dir` or `HF_HUB_CACHE`
+1. **Staging is local** - ensure staging dir has space for `--chunk-gb`
+2. **HF cache is local by default** - redirect with `--cache-dir` or `HF_HUB_CACHE`
 3. **Check mount status:**
 
    ```bash

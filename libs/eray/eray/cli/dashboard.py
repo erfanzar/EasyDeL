@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`eray dashboard` — unified status + tracked tunnels for every eray-managed cluster.
+"""`eray dashboard` - unified status + tracked tunnels for every eray-managed cluster.
 
 One view over both `eray fleet` (QR-based TPU pods) and `eray autoscale`
 (Ray cluster-launcher) clusters: which exist, are they up, is a dashboard
 tunnel already open for one, which local port, how long it's been up (or
 when it went down). Opening a dashboard spawns a tracked background
-port-forward (`provision.tunnel`) instead of blocking the terminal — asking
+port-forward (`provision.tunnel`) instead of blocking the terminal - asking
 twice reuses the existing forward instead of colliding on a port, which is
 the exact failure `ray dashboard` has no memory to avoid on its own.
 """
@@ -36,7 +36,7 @@ from ..provision.registry import ClusterRecord, ClusterRegistry
 from .utils import info, print_table, success
 
 #: `ray status`/`ray.init()`-based tools (eray resources, eray tpu status)
-#: need the GCS port, not the dashboard's — tracked as a second, independent
+#: need the GCS port, not the dashboard's - tracked as a second, independent
 #: tunnel per cluster under this derived name.
 GCS_TUNNEL_SUFFIX = "-gcs"
 
@@ -50,12 +50,12 @@ def _load_records(output_dir=None) -> list[ClusterRecord]:
     """Every known launcher/qr cluster, sorted by name.
 
     Registered clusters (`eray fleet add`, or a prior `eray autoscale up`)
-    plus any generated autoscale profile that was never registered —
+    plus any generated autoscale profile that was never registered -
     brought up by hand, via a bare `ray up`, or by an eray version before
     `up` started writing to the registry. Unregistered profiles get a
     synthetic in-memory `ClusterRecord` (state ``"UNREGISTERED"``, never
     persisted) built from the on-disk YAML alone, so `eray dashboard` can
-    see and open them without requiring `eray autoscale up` first — mirrors
+    see and open them without requiring `eray autoscale up` first - mirrors
     the same on-disk-plus-registry merge `eray autoscale status` already does.
 
     Args:
@@ -117,7 +117,7 @@ def _session_row(record: ClusterRecord, tunnels: dict) -> dict:
             status = "RUNNING"
         elif record.head_ip:
             # Head recorded but not responding: report that honestly instead
-            # of echoing a possibly-stale record.state — a preempted spot pod
+            # of echoing a possibly-stale record.state - a preempted spot pod
             # would otherwise still read HEALTHY here, contradicting both the
             # launcher branch (which reports DOWN) and `eray fleet status`.
             status = "UNREACHABLE"
@@ -152,7 +152,7 @@ def _collect_sessions(output_dir=None) -> tuple[list[ClusterRecord], list[dict]]
             `_load_records`); None uses the default.
 
     Returns:
-        ``(records, rows)`` — records sorted by name, rows in the same order.
+        ``(records, rows)`` - records sorted by name, rows in the same order.
     """
     import concurrent.futures
 
@@ -182,7 +182,7 @@ def _resolve_target(records: list[ClusterRecord], name: str | None) -> ClusterRe
             given, or no selection was made (e.g. a non-interactive call).
     """
     if not records:
-        raise click.ClickException("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
+        raise click.ClickException("no clusters registered - `eray fleet add` or `eray autoscale up` one first.")
     if name:
         for record in records:
             if record.name == name:
@@ -190,20 +190,20 @@ def _resolve_target(records: list[ClusterRecord], name: str | None) -> ClusterRe
         known = ", ".join(r.name for r in records)
         raise click.ClickException(f"unknown cluster {name!r} (known: {known})")
     if len(records) == 1:
-        info(f"one cluster registered: {records[0].name} — using it.")
+        info(f"one cluster registered: {records[0].name} - using it.")
         return records[0]
-    click.echo("Multiple clusters registered — choose one:")
+    click.echo("Multiple clusters registered - choose one:")
     for idx, record in enumerate(records, start=1):
         click.echo(f"  {idx}) {record.name}  ({record.kind}, {record.zone or '?'})")
     try:
         choice = click.prompt("select", type=click.IntRange(1, len(records)))
     except click.Abort:
-        raise click.ClickException("no cluster selected — pass a name explicitly (non-interactive session?).") from None
+        raise click.ClickException("no cluster selected - pass a name explicitly (non-interactive session?).") from None
     return records[choice - 1]
 
 
 # A launcher cluster's forward goes through Ray's own cluster-launcher SSH
-# (`exec_cluster`, exactly what `ray dashboard` calls) — but with a *list* of
+# (`exec_cluster`, exactly what `ray dashboard` calls) - but with a *list* of
 # port-forwards so one SSH process forwards every port. Two concurrent
 # `ray dashboard` processes would instead collide on the per-cluster SSH
 # ControlMaster socket (observed live: "UNEXPECTED_EOF"/"Command failed").
@@ -222,7 +222,7 @@ def _forward_argv(record: ClusterRecord, port_pairs: list[tuple[int, int]]) -> l
     Args:
         record: The cluster (kind decides `exec_cluster` vs gcloud SSH).
         port_pairs: ``(local_port, remote_port)`` pairs to forward over one
-            connection — e.g. the dashboard (8265) and GCS (6379) ports.
+            connection - e.g. the dashboard (8265) and GCS (6379) ports.
 
     Returns:
         Full subprocess argv.
@@ -235,7 +235,7 @@ def _forward_argv(record: ClusterRecord, port_pairs: list[tuple[int, int]]) -> l
     if record.kind == "launcher":
         if not record.config_path:
             raise click.ClickException(
-                f"{record.name}: no config_path on record — re-run `eray autoscale up {record.name}`."
+                f"{record.name}: no config_path on record - re-run `eray autoscale up {record.name}`."
             )
         argv = [sys.executable, "-c", _LAUNCHER_FORWARD_SNIPPET, record.config_path]
         for local, remote in port_pairs:
@@ -258,7 +258,7 @@ def _open_session(record: ClusterRecord, *, open_browser: bool, gcs: bool = True
     """Open (or reuse) a dashboard tunnel for one cluster.
 
     Forwards the dashboard port and (by default) the GCS port over a
-    **single** SSH process — one connection with several ``-L`` forwards —
+    **single** SSH process - one connection with several ``-L`` forwards -
     so `eray resources`/`ray status` (which need the GCS port) work from a
     laptop with no `-a`. Each forwarded port gets its own tracked entry
     (sharing the one forwarder's pid) so lookups and `stop` see both.
@@ -284,7 +284,7 @@ def _open_session(record: ClusterRecord, *, open_browser: bool, gcs: bool = True
             info(f"{record.name}: GCS tunnel at 127.0.0.1:{gcs_existing.local_port} (for `eray resources`/`ray status`)")
         elif gcs:
             info(
-                f"{record.name}: this tunnel has no GCS port — "
+                f"{record.name}: this tunnel has no GCS port - "
                 f"`eray dashboard stop {record.name}` then reopen to add it."
             )
         if open_browser:
@@ -345,8 +345,8 @@ def dashboard(ctx, open_browser, gcs, profiles_dir):
     """Unified status + tracked dashboard tunnels for every eray-managed cluster.
 
     \b
-    Bare (no subcommand): lists every registered cluster, then — when
-    stdin is interactive — prompts you to pick one and opens its
+    Bare (no subcommand): lists every registered cluster, then - when
+    stdin is interactive - prompts you to pick one and opens its
     dashboard (reusing an already-open tunnel instead of colliding).
     Opening also forwards the GCS port by default, so `eray resources`
     and `ray status` work from the laptop with no `-a` (opt out with
@@ -364,7 +364,7 @@ def dashboard(ctx, open_browser, gcs, profiles_dir):
         return
     records, rows = _collect_sessions(profiles_dir)
     if not rows:
-        info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
+        info("no clusters registered - `eray fleet add` or `eray autoscale up` one first.")
         return
     print_table(rows)
     if not sys.stdin.isatty():
@@ -378,13 +378,13 @@ def dashboard(ctx, open_browser, gcs, profiles_dir):
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
 @_DIR_OPT
 def _dashboard_ls(as_json, profiles_dir):
-    """List every registered cluster with live status — no opening."""
+    """List every registered cluster with live status - no opening."""
     _, rows = _collect_sessions(profiles_dir)
     if as_json:
         click.echo(json_lib.dumps(rows, indent=2))
         return
     if not rows:
-        info("no clusters registered — `eray fleet add` or `eray autoscale up` one first.")
+        info("no clusters registered - `eray fleet add` or `eray autoscale up` one first.")
         return
     print_table(rows)
 

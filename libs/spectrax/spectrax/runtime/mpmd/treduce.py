@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":func:`treduce` — schedule-driven microbatch reduction over a function.
+""":func:`treduce` - schedule-driven microbatch reduction over a function.
 
 This is spectrax's port of jaxpp's ``treduce``: a primitive that binds
 a user-provided body function, a microbatch count, and a pipeline
@@ -30,8 +30,8 @@ Std1F1B / Eager1F1B, ZeroBubbleH1, and InterleavedH1.
 **Operations** (passed via ``operation=``) define per-microbatch
 accumulation:
 
-* :class:`Add` — sum per-microbatch values (for gradients).
-* :class:`Concat` — stack per-microbatch values along a leading axis
+* :class:`Add` - sum per-microbatch values (for gradients).
+* :class:`Concat` - stack per-microbatch values along a leading axis
   (for losses, predictions).
 * Custom: any dataclass with ``state(aval)`` and ``update(state, value, idx)``.
 
@@ -120,7 +120,7 @@ class Add(Op):
 
         Args:
             aval: Abstract value describing a single microbatch's grad
-                shape — the resulting buffer holds the running sum.
+                shape - the resulting buffer holds the running sum.
 
         Returns:
             ``jnp.zeros(aval.shape, dtype=aval.dtype)``.
@@ -130,7 +130,7 @@ class Add(Op):
     def update(self, state: jax.Array, value: jax.Array, idx: jax.Array) -> jax.Array:
         """Add the microbatch contribution ``value`` to ``state``.
 
-        ``idx`` is intentionally unused — :class:`Add` is associative and
+        ``idx`` is intentionally unused - :class:`Add` is associative and
         commutative across microbatches so the accumulation order picked
         by the active schedule does not affect the result.
 
@@ -176,7 +176,7 @@ class Concat(Op):
         """Insert ``value`` at index ``idx`` along the leading axis of ``state``.
 
         Uses :func:`jax.lax.dynamic_update_index_in_dim` so that ``idx``
-        may be a traced :class:`jax.Array` — necessary because the
+        may be a traced :class:`jax.Array` - necessary because the
         microbatch index is not always a Python literal under
         schedule-driven dispatch.
 
@@ -205,7 +205,7 @@ class Max(Op):
         """Return a ``-inf`` accumulator with ``aval``'s shape and dtype.
 
         Starting from negative infinity makes the first :meth:`update`
-        return that microbatch's value verbatim — the identity element
+        return that microbatch's value verbatim - the identity element
         for elementwise ``max`` over real-valued data.
 
         Args:
@@ -222,7 +222,7 @@ class Max(Op):
         Args:
             state: Current running max.
             value: New microbatch contribution.
-            idx: Microbatch index (ignored — order-independent).
+            idx: Microbatch index (ignored - order-independent).
 
         Returns:
             ``jnp.maximum(state, value)``.
@@ -241,7 +241,7 @@ class _HashableSchedule:
     JAX 0.7+ requires primitive equation parameters to implement
     ``__hash__`` and ``__eq__``. Schedule dataclasses are mutable
     (``@dataclass`` without ``frozen=True``), so we wrap them here.
-    The wrapper compares by object identity — two distinct Schedule
+    The wrapper compares by object identity - two distinct Schedule
     instances never equal even if their fields match. This is
     conservative but safe for caching purposes.
     """
@@ -353,7 +353,7 @@ def _pscan_impl(
 ):
     """Eager / trace-less fallback: unroll the body sequentially.
 
-    Schedule is ignored in the eager path — it only matters inside
+    Schedule is ignored in the eager path - it only matters inside
     ``@sxjit`` where the MPMD compiler intercepts ``pscan_p``. This
     fallback is used for debugging / single-device smoke tests.
 
@@ -600,7 +600,7 @@ def treduce(
             microbatches and ranks.
         axis: The microbatch axis in each leaf of ``xs``. Default 0.
         operation: Per-output accumulation ops. Default is
-            ``(Concat, Add, Add, ...)`` — first output concatenated,
+            ``(Concat, Add, Add, ...)`` - first output concatenated,
             rest summed (matches ``value_and_grad`` output shape). If a
             sequence is supplied, it must cover every output leaf.
 
@@ -637,7 +637,7 @@ def treduce_i(
     """Reduce ``fun(i)`` for ``i`` in ``[0, length)`` under a pipeline schedule.
 
     Unlike :func:`treduce`, this passes the microbatch index directly
-    to ``fun`` — use when your body wants to compute the microbatch
+    to ``fun`` - use when your body wants to compute the microbatch
     slice itself (e.g. dynamic_slice of a padded batch).
 
     Args:

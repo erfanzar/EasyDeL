@@ -20,25 +20,25 @@ loss with a learnable temperature.
 
 Loss helpers:
 
-- :func:`contrastive_loss` — single-direction softmax cross-entropy.
-- :func:`clip_loss` — symmetric image/text contrastive loss.
+- :func:`contrastive_loss` - single-direction softmax cross-entropy.
+- :func:`clip_loss` - symmetric image/text contrastive loss.
 
 Building blocks:
 
-- :class:`CLIPVisionEmbeddings`, :class:`CLIPTextEmbeddings` — patch/word +
+- :class:`CLIPVisionEmbeddings`, :class:`CLIPTextEmbeddings` - patch/word +
   position embeddings (vision adds a learnable CLS token).
 - :class:`CLIPAttention`, :class:`CLIPMLP`, :class:`CLIPEncoderLayer`,
-  :class:`CLIPEncoder` — shared transformer stack.
-- :class:`CLIPTextTransformer`, :class:`CLIPVisionTransformer` — encoder
+  :class:`CLIPEncoder` - shared transformer stack.
+- :class:`CLIPTextTransformer`, :class:`CLIPVisionTransformer` - encoder
   wrappers used by the text/vision sub-models.
 
 Public model classes (registered with the factory):
 
-- :class:`CLIPTextModel` — text encoder (+ EOS pooling).
-- :class:`CLIPTextModelWithProjection` — text encoder + projection head.
-- :class:`CLIPVisionModel` — vision encoder.
-- :class:`CLIPForImageClassification` — vision encoder + linear classifier.
-- :class:`CLIPModel` — joint dual-encoder for contrastive training and
+- :class:`CLIPTextModel` - text encoder (+ EOS pooling).
+- :class:`CLIPTextModelWithProjection` - text encoder + projection head.
+- :class:`CLIPVisionModel` - vision encoder.
+- :class:`CLIPForImageClassification` - vision encoder + linear classifier.
+- :class:`CLIPModel` - joint dual-encoder for contrastive training and
   zero-shot image classification.
 """
 
@@ -86,7 +86,7 @@ def contrastive_loss(logits: jax.Array) -> jax.Array:
     Treats each row of ``logits`` as the similarities of a single anchor
     (e.g. one image) against all candidates (e.g. all texts in the batch);
     the correct match is on the diagonal. Returns the mean
-    log-softmax cross-entropy with diagonal targets — i.e. the InfoNCE
+    log-softmax cross-entropy with diagonal targets - i.e. the InfoNCE
     objective for that direction.
 
     Args:
@@ -295,7 +295,7 @@ class CLIPAttention(AttentionModule):
 
     Standard pre-norm MHA: ``q``/``k``/``v``/``out_proj`` are
     :class:`ColumnParallelLinear` projections of width ``hidden_size``
-    (no GQA — ``num_heads = num_attention_heads``). The masking convention is
+    (no GQA - ``num_heads = num_attention_heads``). The masking convention is
     config-driven: a :class:`CLIPTextConfig` instance forces a causal mask
     (so the text encoder is autoregressive in the contrastive sense, with
     EOS-token pooling), while a :class:`CLIPVisionConfig` instance disables
@@ -725,7 +725,7 @@ class CLIPEncoder(EasyDeLLayerStackMixin, spx.Module):
 
 
 class CLIPTextTransformer(EasyDeLBaseModule):
-    """Causal text encoder for CLIP — embeddings + encoder + EOS pooling.
+    """Causal text encoder for CLIP - embeddings + encoder + EOS pooling.
 
     Pipeline: :class:`CLIPTextEmbeddings` -> :class:`CLIPEncoder` (causal) ->
     final ``LayerNorm``. The pooled representation used downstream for
@@ -881,7 +881,7 @@ class CLIPVisionTransformer(EasyDeLBaseModule):
     ``[CLS]`` token. Pixel input contract is
     ``(batch, image_size, image_size, num_channels)`` (NHWC); the output is
     a :class:`BaseModelOutputWithPooling` whose ``pooler_output`` is the
-    layer-normed CLS hidden state — this is the vector projected into the
+    layer-normed CLS hidden state - this is the vector projected into the
     shared image-text embedding space by :class:`CLIPModel`.
     """
 
@@ -1030,7 +1030,7 @@ class CLIPTextModel(EasyDeLBaseModule):
 
     Thin wrapper over :class:`CLIPTextTransformer` exposing the standard
     EasyDeL ``BASE_MODULE`` interface (``compute_embedding``, ``get_encoder``,
-    …). Returns a :class:`BaseModelOutputWithPooling` — same contract as the
+    …). Returns a :class:`BaseModelOutputWithPooling` - same contract as the
     underlying transformer, just promoted to a registered module so
     :class:`AutoEasyDeLModel` can resolve it from a config alone.
     """

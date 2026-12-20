@@ -656,7 +656,7 @@ def test_pr306_f3_multihost_host0_error_aborts_worker_without_deadlock(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# Finding #11: eSurge HBM leak — release_generation_runtime in sync mode
+# Finding #11: eSurge HBM leak - release_generation_runtime in sync mode
 # ---------------------------------------------------------------------------
 
 

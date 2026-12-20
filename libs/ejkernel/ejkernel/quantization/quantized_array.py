@@ -20,8 +20,8 @@ bits, axis) needed for dequantization and quantized matrix multiplication.
 
 It also provides two convenience factory functions:
 
-- :func:`quantize_array` — quantize a raw weight tensor into a ``QuantizedArray``.
-- :func:`prepack_quantized_array` — quantize and prepack weights (with axis
+- :func:`quantize_array` - quantize a raw weight tensor into a ``QuantizedArray``.
+- :func:`prepack_quantized_array` - quantize and prepack weights (with axis
   convention compatible with fused kernel wrappers) into a ``QuantizedArray``.
 """
 
@@ -102,8 +102,8 @@ class QuantizedArray:
 
         Returns:
             Tuple of (children, aux) where:
-            - children: ``(data, scales, zeros)`` — the traced array leaves.
-            - aux: ``(mode, group_size, bits, axis, runtime_config)`` — static
+            - children: ``(data, scales, zeros)`` - the traced array leaves.
+            - aux: ``(mode, group_size, bits, axis, runtime_config)`` - static
               metadata preserved across JAX transformations.
         """
         children = (self.data, self.scales, self.zeros)

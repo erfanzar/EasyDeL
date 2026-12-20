@@ -102,7 +102,7 @@ class Mistral3PatchMerger(spx.Module):
 
     Mistral-3 / Pixtral patch tokens come in with one token per ``patch_size``
     pixels of the original image. This module reduces the token count by a
-    factor of ``spatial_merge_size**2`` (typically 4× — every ``2×2`` patch
+    factor of ``spatial_merge_size**2`` (typically 4× - every ``2×2`` patch
     block becomes one token) while preserving information by concatenating
     the ``k*k`` patches along the channel dimension and projecting back to
     ``hidden_size`` with a learnable bias-free linear. Critically, the
@@ -259,7 +259,7 @@ class Mistral3MultiModalProjector(spx.Module):
     *aspect-ratio aware* image encoding, so the patch grid is rectangular
     and the number of vision tokens varies per image. The projector first
     pre-normalizes the patch features (``RMSNorm`` at the *text* model's
-    epsilon — the vision tower already RMSNorm'd internally, but cross-
+    epsilon - the vision tower already RMSNorm'd internally, but cross-
     modality fine-tuning behaves better with another normalization here),
     then runs a :class:`Mistral3PatchMerger` that downsamples the patch
     grid by concatenating ``spatial_merge_size**2`` neighbouring patches
@@ -390,7 +390,7 @@ class Mistral3Model(EasyDeLBaseModule):
     *Pixtral* aspect-ratio-aware vision tower instead of CLIP-ViT and a
     :class:`Mistral3PatchMerger` inside the projector to compress the
     rectangular patch grid before the LM consumes it. The trunk does not
-    own an LM head — that lives on
+    own an LM head - that lives on
     :class:`Mistral3ForConditionalGeneration`. Image features are spliced
     into the embedding sequence at every position whose token id equals
     ``config.image_token_index``.
@@ -787,8 +787,8 @@ class Mistral3ForConditionalGeneration(BaseVisionLanguageModule[Mistral3Model, M
     Adds the language modelling head on top of :class:`Mistral3Model` and
     plumbs in the VLM-specific configuration consumed by
     :class:`BaseVisionLanguageModule` (vision feature layer index,
-    feature-select strategy, image token id). Image-only — does not
-    consume video frames — and uses standard RoPE on the text decoder
+    feature-select strategy, image token id). Image-only - does not
+    consume video frames - and uses standard RoPE on the text decoder
     rather than M-RoPE.
 
     The image embedding API is sligthly richer than LLaVA's: this model's
@@ -799,8 +799,8 @@ class Mistral3ForConditionalGeneration(BaseVisionLanguageModule[Mistral3Model, M
     Class flags expose the capability surface that the surrounding
     ``BaseVisionLanguageModule`` machinery uses for routing:
 
-    * ``_supports_video = False`` — image-only.
-    * ``_uses_mrope = False`` — text decoder uses standard 1-D RoPE.
+    * ``_supports_video = False`` - image-only.
+    * ``_uses_mrope = False`` - text decoder uses standard 1-D RoPE.
     """
 
     # Class attributes for registration and capabilities

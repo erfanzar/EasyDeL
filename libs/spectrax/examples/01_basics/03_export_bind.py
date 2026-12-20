@@ -7,15 +7,15 @@
 Every spectrax transform ultimately calls :func:`spx.export` to split
 a live module into:
 
-* a :class:`spx.GraphDef` — the static structure (class identities,
+* a :class:`spx.GraphDef` - the static structure (class identities,
   attribute names, shared-weight aliases);
-* a :class:`spx.State` — a collection-partitioned pytree of arrays
+* a :class:`spx.State` - a collection-partitioned pytree of arrays
   (``parameters``, ``buffers``, ``intermediates``, ...).
 
 :func:`spx.bind` reverses the split: given the same ``GraphDef`` and
 a (possibly modified) ``State``, it reconstructs a live, callable
 module **without re-running ``__init__``**. This is the foundation for
-checkpointing, functional transforms, and parameter surgery — and the
+checkpointing, functional transforms, and parameter surgery - and the
 first thing every user should get hands-on with.
 
 Run::

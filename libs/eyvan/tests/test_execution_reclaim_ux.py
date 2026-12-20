@@ -286,14 +286,14 @@ def test_format_reclaim_status_covers_owner_waiting_and_victim_checkpointing() -
 
     owner_waiting = SimpleNamespace(
         state=WorkloadState.PENDING,
-        scheduling_reason="Reclaiming borrowed capacity from alice — checkpoint deadline in 582s",
+        scheduling_reason="Reclaiming borrowed capacity from alice - checkpoint deadline in 582s",
         reclaim_deadline_at=now + timedelta(minutes=9, seconds=42),
         reclaim_requested_by=None,
         reclaim_policy=None,
     )
     assert (
         format_reclaim_status(owner_waiting, now=now)
-        == "Reclaiming borrowed capacity from alice — checkpoint deadline in 9m 42s"
+        == "Reclaiming borrowed capacity from alice - checkpoint deadline in 9m 42s"
     )
 
     victim_requeue = SimpleNamespace(
@@ -304,7 +304,7 @@ def test_format_reclaim_status_covers_owner_waiting_and_victim_checkpointing() -
         reclaim_policy="requeue",
     )
     expected_requeue = (
-        "Reclaiming borrowed capacity (requested by bob) — checkpoint deadline in 8m 15s — will requeue automatically"
+        "Reclaiming borrowed capacity (requested by bob) - checkpoint deadline in 8m 15s - will requeue automatically"
     )
     assert format_reclaim_status(victim_requeue, now=now) == expected_requeue
 
@@ -317,7 +317,7 @@ def test_format_reclaim_status_covers_owner_waiting_and_victim_checkpointing() -
     )
     assert (
         format_reclaim_status(victim_stop, now=now)
-        == "Reclaiming borrowed capacity (requested by bob) — checkpoint deadline in 45s — will stop after checkpoint"
+        == "Reclaiming borrowed capacity (requested by bob) - checkpoint deadline in 45s - will stop after checkpoint"
     )
 
     ordinary = SimpleNamespace(state=WorkloadState.PENDING, scheduling_reason=None)
@@ -354,7 +354,7 @@ def test_eyvan_job_wait_surfaces_live_reclaim_status_for_both_wait_and_progress(
         workload_id="wl-reclaim-wait",
         workload_state=WorkloadState.PENDING,
         phase=WorkloadProgressPhase.WAITING_FOR_SCHEDULER,
-        scheduling_reason="Reclaiming borrowed capacity from alice — checkpoint deadline in 9m 30s",
+        scheduling_reason="Reclaiming borrowed capacity from alice - checkpoint deadline in 9m 30s",
         failure_reason=None,
         retry=None,
         request=WorkloadCapacityRequest(
@@ -393,7 +393,7 @@ def test_eyvan_job_wait_surfaces_live_reclaim_status_for_both_wait_and_progress(
     monkeypatch.setattr("eyvan.sdk.client.sync.time.sleep", lambda _seconds: None)
 
     for use_progress in (False, True):
-        reclaim_msg = "Reclaiming borrowed capacity from alice — checkpoint deadline in 9m 30s"
+        reclaim_msg = "Reclaiming borrowed capacity from alice - checkpoint deadline in 9m 30s"
         records = iter(
             (
                 _record(WorkloadState.PENDING, reclaim_msg),
@@ -435,7 +435,7 @@ def test_eyvan_job_wait_surfaces_live_reclaim_status_for_both_wait_and_progress(
             completion = job.wait(timeout=5, progress=use_progress)
             assert completion.succeeded is True
             stderr = capsys.readouterr().err
-            assert stderr.count("Reclaiming borrowed capacity from alice — checkpoint deadline in 9m 30s") == 1
+            assert stderr.count("Reclaiming borrowed capacity from alice - checkpoint deadline in 9m 30s") == 1
 
 
 # --------------------------------------------------------------------------- one-command eyvan login --invite

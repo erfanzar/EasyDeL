@@ -773,7 +773,7 @@ class Gemma3Model(EasyDeLBaseModule):
         return self.language_model.get_decoder()
 
     def get_lm_head(self):
-        """Raise NotImplementedError — the base multimodal backbone has no LM head."""
+        """Raise NotImplementedError - the base multimodal backbone has no LM head."""
         raise NotImplementedError("The base model does not have a language model head.")
 
     def get_embedding(self):

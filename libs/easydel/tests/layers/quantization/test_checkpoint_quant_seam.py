@@ -14,8 +14,8 @@
 
 """The checkpoint-quantization seam, exercised through the real converter.
 
-These tests drive ``StateDictConverter.huggingface_to_easydel`` — the same
-entry point ``from_pretrained`` uses — rather than a stand-in, so they cover
+These tests drive ``StateDictConverter.huggingface_to_easydel`` - the same
+entry point ``from_pretrained`` uses - rather than a stand-in, so they cover
 the property that actually matters: several checkpoint tensors collapse into
 one canonical value and expand into the quantized layer's parameters *with
 their packed dtypes intact*. A packed ``uint32`` kernel silently cast to the
@@ -52,7 +52,7 @@ class _StubInt8Adapter(CheckpointQuantAdapter):
 
     Consumes ``weight`` + ``weight_scale`` and emits packed ``uint32`` codes
     with ``uint8`` scales, which is the dtype shape every real format lands
-    on. The arithmetic is deliberately trivial — these tests are about the
+    on. The arithmetic is deliberately trivial - these tests are about the
     seam's plumbing, not about quantization numerics.
     """
 
@@ -250,7 +250,7 @@ class TestIgnoreSemantics:
 
         Matching follows HF's ``should_convert_module`` (start-anchored
         regex / suffix), so a same-prefix sibling like
-        ``model.vision_tower_adapter`` is ALSO excluded — HF checkpoints are
+        ``model.vision_tower_adapter`` is ALSO excluded - HF checkpoints are
         authored against exactly that behavior.
         """
         scheme = _scheme(modules_to_not_convert=["model.vision_tower"])

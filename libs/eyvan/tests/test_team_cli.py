@@ -207,7 +207,7 @@ def test_loopback_team_token_suppresses_development_fleet_admin_banner(plane, mo
     assert "acting as" not in login_result.output
     assert "fleet_admin" not in login_result.output
 
-    # Subsequent commands with the saved team token suppress the banner — both allowed and 403 paths.
+    # Subsequent commands with the saved team token suppress the banner - both allowed and 403 paths.
     me = CliRunner().invoke(cli.main, ["users", "me"])
     assert me.exit_code == 0, me.output
     assert "acting as" not in me.output

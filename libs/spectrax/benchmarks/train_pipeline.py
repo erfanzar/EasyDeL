@@ -286,7 +286,7 @@ def run_mpmd(cfg: ModelConfig, schedule_name: str, microbatches: int, iters: int
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, dispatch, print a summary table."""
+    """CLI entry point - parse args, dispatch, print a summary table."""
     parser = argparse.ArgumentParser(description="SPMD vs MPMD pipeline-parallel benchmark")
     parser.add_argument("--device", default="cpu", choices=["cpu", "gpu", "tpu"])
     parser.add_argument(

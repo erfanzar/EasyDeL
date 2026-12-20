@@ -17,14 +17,14 @@
 GLM-5-Next pairs every decoder layer with one of two attention mechanisms
 scheduled 3:1 by ``config.layer_types``:
 
-- **KDA linear attention** (``"linear_attention"``) — Kimi-style gated delta
+- **KDA linear attention** (``"linear_attention"``) - Kimi-style gated delta
   rule behind a fused depthwise short conv, with a *per-channel* forget gate
   (``g = lower_bound * sigmoid(exp(A_log) * (f_b(f_a(x)) + dt_bias))`` on
   ``(num_heads, head_dim)`` channels), per-head sigmoid write strength, and a
   gated RMSNorm output. Dispatches through
   :class:`~easydel.operations.kernels.KernelDeltaAttnOp` with
   ``per_channel_decay=True``.
-- **DSA/MLA sparse attention** (``"deepseek_sparse_attention"``) — DeepSeek
+- **DSA/MLA sparse attention** (``"deepseek_sparse_attention"``) - DeepSeek
   Multi-head Latent Attention (NoPE: ``qk_rope_head_dim=0``) whose KV pages
   are restricted per query to the ``index_topk`` tokens picked by a
   k-pooled lightning indexer (keys are pooled in groups of ``index_kpool``
@@ -814,9 +814,9 @@ class Glm5NextDSAAttention(DeepSeekSparseAttention):
 class Glm5NextDecoderLayer(spx.Module):
     """Single GLM-5 decoder layer with two mHC sites.
 
-    Dispatches attention on ``config.layer_types[layer_idx]`` —
+    Dispatches attention on ``config.layer_types[layer_idx]`` -
     :class:`Glm5NextLinearAttention` (``"linear_attention"``) or
-    :class:`Glm5NextDSAAttention` (``"deepseek_sparse_attention"``) — and the
+    :class:`Glm5NextDSAAttention` (``"deepseek_sparse_attention"``) - and the
     feed-forward on ``config.mlp_layer_types[layer_idx]`` (:class:`Glm5NextTextMoE`
     for ``"sparse"``, :class:`Glm5NextTextMLP` otherwise). Both sub-layer
     sites are wrapped in :class:`Glm5NextHyperConnection` mixing:
@@ -939,7 +939,7 @@ class Glm5NextDecoderLayer(spx.Module):
         triple) while EasyDeL nests them under the
         :class:`Glm5NextHyperConnection` sub-modules (``attn_hc.fn`` ...).
         All three are raw ``Parameter``s (not ``nn.Linear``), so HF orientation
-        matches EasyDeL's — ``fn`` is ``[mix, hc*hidden]`` on both sides — and
+        matches EasyDeL's - ``fn`` is ``[mix, hc*hidden]`` on both sides - and
         every rule is a pure rename.
 
         Returns:
@@ -1187,7 +1187,7 @@ class Glm5NextTextModel(_Glm5NextIndexerCacheMixin, EasyDeLBaseModule):
 
     @functools.cached_property
     def frequencies(self):
-        """RoPE table — always ``None`` (GLM-5-Next is fully NoPE).
+        """RoPE table - always ``None`` (GLM-5-Next is fully NoPE).
 
         Returns:
             None: Kept for call compatibility with rotary-based models.
@@ -1224,7 +1224,7 @@ class Glm5NextTextModel(_Glm5NextIndexerCacheMixin, EasyDeLBaseModule):
             inputs_embeds: Pre-computed embeddings.
             attention_mask: Optional padding mask.
             mask_info: Optional pre-computed mask metadata.
-            position_ids: Optional positions (unused — NoPE).
+            position_ids: Optional positions (unused - NoPE).
             mode: Runtime mode; auto-detected when ``None``.
             past_key_values: Existing cache to update.
             cache_metadata: Cache metadata for paged attention.

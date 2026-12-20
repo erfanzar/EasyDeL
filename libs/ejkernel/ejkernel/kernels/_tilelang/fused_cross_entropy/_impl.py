@@ -110,7 +110,7 @@ def _get_fwd_only(
 ):
     """Lean forward kernel: returns ``(loss[N], lse[N], correct[N])``.
 
-    ``block_v`` / ``block_m`` are **required** — the operation layer
+    ``block_v`` / ``block_m`` are **required** - the operation layer
     (``FusedCrossEntropyConfig.block_v`` / ``.block_m``) supplies them
     via ``heuristic_cfg`` or the autotuner. The kernel does not pick
     from shape. The kernel cache key includes both so the autotuner
@@ -370,7 +370,7 @@ def _fused_ce_core(
     static args (``label_smoothing``, ``z_loss``, ``block_v``,
     ``block_m``) are folded into the prim_func at build time; the
     kernel cache keys on them so flipping ``block_v`` between calls
-    triggers a recompile (intentional — that's how the autotuner
+    triggers a recompile (intentional - that's how the autotuner
     sweeps).
     """
     n, v = logits_2d.shape
@@ -440,7 +440,7 @@ def _fused_ce_core_dense(
 ) -> jax.Array:
     """Per-row fused cross-entropy with **dense** soft targets.
 
-    SoftTargets are cast to the logits dtype before the kernel call —
+    SoftTargets are cast to the logits dtype before the kernel call -
     the kernel uses a homogeneous SMEM dtype to dodge a TileLang
     ThreadSync planner crash on mixed-dtype SMEM tiles.
 
@@ -518,7 +518,7 @@ def _ce_tp_fwd(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis):
 
 
 def _ce_tp_bwd(vocab_axis, residual, dy):
-    """Backward for vocab-parallel CE. Local kernel only — no collectives."""
+    """Backward for vocab-parallel CE. Local kernel only - no collectives."""
     del vocab_axis
     logits_2d, global_max, global_se, targets_1d, vocab_start_arr, weights_1d = residual
     n, v_local = logits_2d.shape
@@ -583,7 +583,7 @@ def fused_cross_entropy_tilelang(
         reduction: ``"none"``, ``"sum"``, or ``"mean"``. ``"mean"`` divides
             by ``sum(weights)`` (the number of active tokens).
         vocab_parallel_axis: Mesh axis along which ``V`` is sharded
-            (sparse mode only — dense doesn't have a TP variant yet).
+            (sparse mode only - dense doesn't have a TP variant yet).
 
     Returns:
         Scalar for ``"mean"`` / ``"sum"``; otherwise ``logits.shape[:-1]``.
@@ -606,7 +606,7 @@ def fused_cross_entropy_tilelang(
     if soft_targets is not None:
         if label_smoothing > 0.0:
             raise ValueError(
-                "`label_smoothing` cannot combine with `soft_targets` — apply smoothing to the target "
+                "`label_smoothing` cannot combine with `soft_targets` - apply smoothing to the target "
                 "distribution before passing it in."
             )
         if vocab_parallel_axis is not None:

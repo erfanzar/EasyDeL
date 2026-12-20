@@ -439,7 +439,7 @@ class GcloudNativeWorkerSecretStore(_ComputeGcloudBase):
                 "the active gcloud account cannot bind native-worker secrets in project "
                 f"{project!r} (missing: {', '.join(missing)}). Eyvan-native bootstrap needs a one-time "
                 "grant; ask a project owner to run: gcloud projects add-iam-policy-binding "
-                f"{project} --member=user:<your-account> --role=roles/secretmanager.admin — "
+                f"{project} --member=user:<your-account> --role=roles/secretmanager.admin - "
                 "or authenticate as a principal that already holds it (for example a project "
                 "owner). Non-native executors are unaffected."
             )

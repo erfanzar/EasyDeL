@@ -41,7 +41,7 @@ class GPipe(Schedule):
 
     Cons:
 
-    * Peak activation memory scales as ``O(n_stages · M)`` — every
+    * Peak activation memory scales as ``O(n_stages · M)`` - every
       stage holds every microbatch's activation until the backward
       pass starts.
     * ``2(n_stages - 1)`` idle slots at both ends of the schedule
@@ -53,7 +53,7 @@ class GPipe(Schedule):
 
         Forward phase: stage ``s`` runs microbatch ``t - s`` at time
         ``t`` while ``0 <= t - s < m``. Backward phase mirrors this
-                with reversed stage order — stage ``s`` runs backward on
+                with reversed stage order - stage ``s`` runs backward on
         microbatch ``t - (n - 1 - s)``.
 
         Args:

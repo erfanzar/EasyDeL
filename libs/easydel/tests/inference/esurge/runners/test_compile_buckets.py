@@ -139,8 +139,8 @@ def test_mpmd_compile_prepares_fused_split_and_sampler_buckets():
 def test_backbone_trace_mode_is_determined_by_the_cache_key():
     """Callers compiling the same backbone bucket must agree on the layout.
 
-    ``_backbone_cache_key`` omits ``padded_num_reqs`` on purpose — that is
-    what keeps the compile cache linear in the bucket count — so whatever
+    ``_backbone_cache_key`` omits ``padded_num_reqs`` on purpose - that is
+    what keeps the compile cache linear in the bucket count - so whatever
     selects the traced decode/prefill layout has to be recoverable from the
     key. ``CompileOrchestrator`` asks with ``padded_num_reqs = num_tokens``
     under the PP runtime and ``max_num_reqs`` otherwise, while ``compile()``

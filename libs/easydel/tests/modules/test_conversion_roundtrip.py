@@ -46,7 +46,7 @@ import pytest
 # (i.e. ``module.get_torch_loader()._model_mapping`` contains its config class), so the
 # full ``.to_torch()`` export + ``transform_fn`` import round-trip can be exercised.
 # Models without an HF mapping (arctic, xerxes, kimi_linear, ...) are intentionally
-# omitted — there is nothing to round-trip against.
+# omitted - there is nothing to round-trip against.
 DENSE_MODELS = [
     "llama",
     "qwen2",

@@ -153,7 +153,7 @@ class ConsoleBackend(BaseBackend):
         pass
 
     def flush(self) -> None:
-        """No-op — stdout is already flushed per-line."""
+        """No-op - stdout is already flushed per-line."""
         pass
 
     def close(self) -> None:

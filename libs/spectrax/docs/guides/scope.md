@@ -54,7 +54,7 @@ with spx.scope(a=1, b=2):
 Plumbing an attention mask through every transformer block, every
 `MultiheadAttention`, every `forward` is mechanical and error-prone.
 You add a `mask=None` arg to `Block.forward`, then to
-`TransformerStack.forward`, then to `Model.forward` — and propagate
+`TransformerStack.forward`, then to `Model.forward` - and propagate
 it. Every time you add a new "context-y" thing, the same
 plumbing.
 
@@ -81,7 +81,7 @@ active scope stack and:
   folded into the **compile cache key**. Different static snapshots
   trigger distinct compiles, so `if scope.get("training"):` inside a
   jitted forward specializes correctly per value.
-- **Array values** (`jax.Array`, NumPy arrays — anything with a
+- **Array values** (`jax.Array`, NumPy arrays - anything with a
   `.shape` attribute) get **lifted into the jit input pytree** as
   tracers. `spx.scope.get("mask")` inside the trace returns a tracer,
   not a baked-in concrete. Changing the value between calls does
@@ -100,7 +100,7 @@ with spx.scope(mask=mask_a, double=False):
     forward(m, x)               # compile #1: double=False
 
 with spx.scope(mask=mask_b, double=False):    # different mask, same shape
-    forward(m, x)               # cache hit on #1 — no recompile
+    forward(m, x)               # cache hit on #1 - no recompile
 
 with spx.scope(mask=mask_c, double=True):     # different static
     forward(m, x)               # compile #2: double=True
@@ -154,7 +154,7 @@ def predict(m, x):
 # Without mask
 y = predict(model, x)
 
-# With mask — same compile (mask is a tracer)
+# With mask - same compile (mask is a tracer)
 causal = jnp.tri(seq_len, dtype=bool)[None]            # (1, S, S)
 with spx.scope(attn_mask=causal):
     y_causal = predict(model, x)
@@ -194,7 +194,7 @@ with spx.scope(dropout_key=key):
 ```python
 class TopK(spx.Module):
     def forward(self, logits):
-        if spx.scope.get("inference", False):          # static — re-compiles per mode
+        if spx.scope.get("inference", False):          # static - re-compiles per mode
             return jax.lax.top_k(logits, k=8)[1]       # only indices
         return jax.nn.softmax(logits, axis=-1)         # full distribution
 
@@ -236,7 +236,7 @@ def decode_step(m, token):
 
 
 for t in range(max_seq):
-    with spx.scope(decode_step=jnp.asarray(t)):        # traced int — no per-step recompile
+    with spx.scope(decode_step=jnp.asarray(t)):        # traced int - no per-step recompile
         token = decode_step(model, prev_token)
 ```
 
@@ -268,7 +268,7 @@ is cheap (one compile per value, cached). If it's continuous, demote
 to a `jnp.asarray`:
 
 ```python
-beta = jnp.asarray(scheduler(batch_i))                 # tracer — no recompile
+beta = jnp.asarray(scheduler(batch_i))                 # tracer - no recompile
 with spx.scope(mixup_beta=beta):
     ...
 ```
@@ -291,7 +291,7 @@ def run(m, x):
 
 # Normal path: no capture, fast
 y = run(model, x)
-print(spx.pop(model, "intermediates"))                 # {} — empty
+print(spx.pop(model, "intermediates"))                 # {} - empty
 
 # Debug path: re-compile to enable capture
 with spx.scope(capture_attn=True):
@@ -303,7 +303,7 @@ print(spx.pop(model, "intermediates"))                 # {"encoder.sow_intermedi
 ### 7. Replacing global flags
 
 ```python
-# Before — module-level globals (bad practice, hard to test):
+# Before - module-level globals (bad practice, hard to test):
 GLOBAL_DETERMINISTIC = False
 
 class Layer(spx.Module):
@@ -313,7 +313,7 @@ class Layer(spx.Module):
         ...
 
 
-# After — scoped flag (composable, testable):
+# After - scoped flag (composable, testable):
 class Layer(spx.Module):
     def forward(self, x):
         if spx.scope.get("deterministic", False):
@@ -335,7 +335,7 @@ A value with `.shape` but that you wanted to be static becomes a
 tracer:
 
 ```python
-shape_hint = jnp.array([4, 8])                # ❌ has .shape — gets lifted
+shape_hint = jnp.array([4, 8])                # ❌ has .shape - gets lifted
 with spx.scope(out_shape=shape_hint):
     @spx.jit
     def f(m, x):
@@ -361,7 +361,7 @@ Two fixes:
 ```python
 # (a) demote to traced
 for step_i in range(1000):
-    with spx.scope(step=jnp.asarray(step_i)):         # ✓ tracer — one compile
+    with spx.scope(step=jnp.asarray(step_i)):         # ✓ tracer - one compile
         train_step(...)
 
 
@@ -375,8 +375,8 @@ def train_step(m, o, step, x, y):
 
 `contextvars` is asyncio-aware (per-`Task`) but **not inherited** by
 threads spawned via `threading.Thread`. JAX dispatch is
-single-threaded at the Python layer, so this doesn't bite in practice
-— but if you wrap your training step in a `ThreadPoolExecutor`, scope
+single-threaded at the Python layer, so this doesn't bite in practice -
+but if you wrap your training step in a `ThreadPoolExecutor`, scope
 won't propagate automatically. Manually `contextvars.copy_context()`
 if you need this.
 
@@ -389,7 +389,7 @@ re-enter the scope.
 ### 5. `KeyError` is a real exception
 
 Unlike `dict.get`, `spx.scope.get(key)` without `default=` raises
-`KeyError` — that's intentional, to flag silent misconfigurations.
+`KeyError` - that's intentional, to flag silent misconfigurations.
 Always pass `default=` if the key may legitimately be absent.
 
 ---
@@ -399,7 +399,7 @@ Always pass `default=` if the key may legitimately be absent.
 When **no scope is active**, `spx.jit` checks for it once via
 `ContextVar.get()` (~50 ns) and falls through to its existing fast
 path. Training loops that never touch scope see no measurable
-overhead — verified on the dispatch-bound benchmark
+overhead - verified on the dispatch-bound benchmark
 (see [Performance](../performance.md)).
 
 When **a scope is active**, the slow path adds:
@@ -428,5 +428,5 @@ In practice, ~1 μs of extra dispatch per call for a typical
 
 ## API reference
 
-- [`spectrax.core.context`](../api_docs/core/context.rst) — `scope`,
+- [`spectrax.core.context`](../api_docs/core/context.rst) - `scope`,
   `get`, `snapshot`, `partition`.

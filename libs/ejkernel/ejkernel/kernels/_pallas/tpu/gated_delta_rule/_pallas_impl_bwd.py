@@ -1012,20 +1012,20 @@ def _gdr_single_step_bwd_kernel(
     Grid: ``(batch, num_heads)``; both axes are "parallel".
 
     Args:
-        q_ref: [1, 1, 1, K] — query for this step.
-        k_ref: [1, 1, 1, K] — key for this step.
-        v_ref: [1, 1, 1, V] — value for this step.
-        beta_ref: [1, 1, 1, 1] — scalar gate.
-        decay_ref: [1, 1, 1, 1] — scalar log decay.
-        state_prev_ref: [1, 1, K, V] — state before the step.
-        d_out_ref: [1, 1, 1, V] — output gradient.
-        d_state_next_ref: [1, 1, K, V] — state gradient from downstream.
-        d_q_ref: [1, 1, 1, K] — output ref for the query gradient.
-        d_k_ref: [1, 1, 1, K] — output ref for the key gradient.
-        d_v_ref: [1, 1, 1, V] — output ref for the value gradient.
-        d_beta_ref: [1, 1, 1, 1] — output ref for the scalar beta gradient.
-        d_decay_ref: [1, 1, 1, 1] — output ref for the scalar decay gradient.
-        d_state_ref: [1, 1, K, V] — output ref for the gradient w.r.t. ``state_prev``.
+        q_ref: [1, 1, 1, K] - query for this step.
+        k_ref: [1, 1, 1, K] - key for this step.
+        v_ref: [1, 1, 1, V] - value for this step.
+        beta_ref: [1, 1, 1, 1] - scalar gate.
+        decay_ref: [1, 1, 1, 1] - scalar log decay.
+        state_prev_ref: [1, 1, K, V] - state before the step.
+        d_out_ref: [1, 1, 1, V] - output gradient.
+        d_state_next_ref: [1, 1, K, V] - state gradient from downstream.
+        d_q_ref: [1, 1, 1, K] - output ref for the query gradient.
+        d_k_ref: [1, 1, 1, K] - output ref for the key gradient.
+        d_v_ref: [1, 1, 1, V] - output ref for the value gradient.
+        d_beta_ref: [1, 1, 1, 1] - output ref for the scalar beta gradient.
+        d_decay_ref: [1, 1, 1, 1] - output ref for the scalar decay gradient.
+        d_state_ref: [1, 1, K, V] - output ref for the gradient w.r.t. ``state_prev``.
 
     Returns:
         None. All results are written in place into the output refs listed above.
@@ -1098,22 +1098,22 @@ def _gdr_single_step_bwd_dma_kernel(
     Grid: ``(batch, num_heads)``; both axes are "parallel".
 
     Args:
-        q_ref: [1, 1, 1, K] — query for this step (loaded directly, late).
-        k_ref: [1, 1, 1, K] — key for this step.
-        v_ref: [1, 1, 1, V] — value for this step.
-        beta_ref: [1, 1, 1, 1] — scalar gate.
-        decay_ref: [1, 1, 1, 1] — scalar log decay.
-        state_prev_ref: [1, 1, K, V] — state before the step (DMA source).
-        d_out_ref: [1, 1, 1, V] — output gradient (loaded directly, late).
-        d_state_next_ref: [1, 1, K, V] — state gradient from downstream (DMA source).
-        d_q_ref: [1, 1, 1, K] — output ref for the query gradient.
-        d_k_ref: [1, 1, 1, K] — output ref for the key gradient.
-        d_v_ref: [1, 1, 1, V] — output ref for the value gradient.
-        d_beta_ref: [1, 1, 1, 1] — output ref for the scalar beta gradient.
-        d_decay_ref: [1, 1, 1, 1] — output ref for the scalar decay gradient.
-        d_state_ref: [1, 1, K, V] — output ref for the gradient w.r.t. ``state_prev``.
-        state_tile_ref: [1, 1, K, V] VMEM scratch — DMA destination for ``state_prev``.
-        d_state_next_tile_ref: [1, 1, K, V] VMEM scratch — DMA destination for ``d_state_next``.
+        q_ref: [1, 1, 1, K] - query for this step (loaded directly, late).
+        k_ref: [1, 1, 1, K] - key for this step.
+        v_ref: [1, 1, 1, V] - value for this step.
+        beta_ref: [1, 1, 1, 1] - scalar gate.
+        decay_ref: [1, 1, 1, 1] - scalar log decay.
+        state_prev_ref: [1, 1, K, V] - state before the step (DMA source).
+        d_out_ref: [1, 1, 1, V] - output gradient (loaded directly, late).
+        d_state_next_ref: [1, 1, K, V] - state gradient from downstream (DMA source).
+        d_q_ref: [1, 1, 1, K] - output ref for the query gradient.
+        d_k_ref: [1, 1, 1, K] - output ref for the key gradient.
+        d_v_ref: [1, 1, 1, V] - output ref for the value gradient.
+        d_beta_ref: [1, 1, 1, 1] - output ref for the scalar beta gradient.
+        d_decay_ref: [1, 1, 1, 1] - output ref for the scalar decay gradient.
+        d_state_ref: [1, 1, K, V] - output ref for the gradient w.r.t. ``state_prev``.
+        state_tile_ref: [1, 1, K, V] VMEM scratch - DMA destination for ``state_prev``.
+        d_state_next_tile_ref: [1, 1, K, V] VMEM scratch - DMA destination for ``d_state_next``.
         dma_sem_ref: DMA semaphore array of length 2, one per in-flight copy.
 
     Returns:
@@ -1258,7 +1258,7 @@ def _single_step_gdr_bwd(
     normalisation if ``use_qk_l2norm`` is True.
 
     Args:
-        use_qk_l2norm: Non-diff arg — whether Q/K were normalised forward.
+        use_qk_l2norm: Non-diff arg - whether Q/K were normalised forward.
         res: Residual tuple ``(query, key, value, beta, decay,
             recurrent_state, q_inv_norm, k_inv_norm, decay_was_none)``
             saved by the forward rule.

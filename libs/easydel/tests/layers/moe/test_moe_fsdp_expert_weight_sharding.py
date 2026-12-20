@@ -19,11 +19,11 @@ degenerates to TP-only sharding: a v5p-2048 memory probe (dp4/fsdp64/ep1/tp4,
 qwen3.6-35B-A3B student + teacher) measured 30.06G of live arrays at
 ``EasyDeLState.init_tx`` entry, dominated by 80x bf16 (256, 2048, 1024)
 gate_up shards (268 MB each) and 80x bf16 (256, 512, 2048) down shards
-(134 MB each) — ~15 GB/model of expert weights resident per device. Optimizer
+(134 MB each) - ~15 GB/model of expert weights resident per device. Optimizer
 init (f32 mu + f32 nu over those params) then failed allocation.
 
 ``moe_fsdp_shard_expert_weights=True`` (ZeRO-3 style) shards the expert
-(leading) dimension over fsdp at rest — ``P(('ep','fsdp'), None, 'tp')`` —
+(leading) dimension over fsdp at rest - ``P(('ep','fsdp'), None, 'tp')`` -
 and all-gathers the weights over fsdp inside the fused shard_map right before
 use. The all_gather's transpose is a psum_scatter over fsdp, so expert-weight
 gradients leave the shard_map already sharded like the parameters, and
@@ -100,7 +100,7 @@ def _build_gptoss_block(*, sharding_axis_dims, ring: bool, fsdp_shard: bool, num
     Bare layer construction bypasses the EasyDeL base-module ``__init__``
     wrapper, so the context (which installs the ambient
     ``moe_expert_param_layout_scope`` and parameter placement) is entered
-    explicitly — the same path every real model constructor takes.
+    explicitly - the same path every real model constructor takes.
     """
     from easydel.infra.base_module import _parameter_init_sharding_context
     from easydel.modules.gpt_oss.modeling_gpt_oss import GptOssMLP

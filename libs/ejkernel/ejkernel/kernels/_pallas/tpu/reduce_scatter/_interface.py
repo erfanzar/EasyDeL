@@ -136,7 +136,7 @@ def reduce_scatter(
         tiled: Tiled scatter semantics (no new leading axis).
         mode: ``"one_shot"`` (force the kernel; raises when unsupported),
             ``"ring"`` (delegate to ``lax.psum_scatter``), or ``"auto"``
-            (resolves to the ``lax.psum_scatter`` path — measured faster on v5p-8).
+            (resolves to the ``lax.psum_scatter`` path - measured faster on v5p-8).
         tp_size: Collective world size; inferred when ``None``.
         collective_id: Integer ID for TPU barrier-semaphore allocation.
 

@@ -13,7 +13,7 @@ compiled artifact.
 
 :func:`weak_invalidate` wires a :func:`weakref.finalize` callback to the
 anchor object so the entry is popped from the cache the moment the
-anchor dies — before any new object can claim the freed id.
+anchor dies - before any new object can claim the freed id.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def weak_invalidate(anchor: object, cache: dict[object, object], key: object) ->
     """Register a GC callback that pops ``cache[key]`` when ``anchor`` is collected.
 
     No-op for anchors that cannot be weak-referenced (e.g. tuples of
-    plain ints). Cache hygiene is best-effort — if we cannot install a
+    plain ints). Cache hygiene is best-effort - if we cannot install a
     finalizer, the entry simply lives until process exit.
 
     Calling this more than once with the same ``(anchor, cache, key)``

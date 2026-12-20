@@ -34,7 +34,7 @@ module-aware JAX transforms and control flow.
 2. **PyTree registration:** BOTH `Module` (`libs/spectrax/spectrax/core/module.py`, `_register_module_pytree`) and
    `Variable` + every subclass (`libs/spectrax/spectrax/core/variable.py`, `_auto_register_init_subclass`) ARE
    registered via `jax.tree_util.register_pytree_with_keys` (despite a stale comment at the top of `module.py`).
-   - Do **not** pass a live `Module` to plain `jax.jit` expecting mutations to stick — mutations inside plain `jax.jit`
+   - Do **not** pass a live `Module` to plain `jax.jit` expecting mutations to stick - mutations inside plain `jax.jit`
      are silently dropped. Always use `spx.jit(mutable=...)`.
 3. **Graph epochs (`libs/spectrax/spectrax/core/module.py`):**
    - `_GRAPH_EPOCH` (global counter) invalidates cached `(epoch, gdef, var_paths)` snapshots on `export()`; writing
@@ -69,7 +69,7 @@ module-aware JAX transforms and control flow.
    - `spx.scope(**values)` / `spx.scope.get(key)` uses `contextvars`; under `spx.jit`, array-like values are lifted as
      traced inputs while static scalars fold into the compile key.
    - Forward hooks (`register_forward_pre_hook`, `register_forward_hook`) and `register_variable_hook` fire only in
-     eager mode and are suppressed under transforms — use `self.sow("intermediates", ...)` inside transformed code.
+     eager mode and are suppressed under transforms - use `self.sow("intermediates", ...)` inside transformed code.
 
 ## Layers, Functional Ops, And Quantization Integration
 
@@ -115,7 +115,7 @@ All transforms in `libs/spectrax/spectrax/transforms/` build on the 5-step `spli
   - `spx.vmap` always broadcasts modules with `in_axes=None` and extracts mutations with `out_axes=None`.
   - **RNG splitting caveat:** use `split_rngs` / `split_stream_keys` (`rng_axes.py`) to split PRNG streams across mapped
     axes. `StateAxes` is a declarative dataclass in `rng_axes.py` that is **NOT yet wired** into `spx.vmap` or
-    `spx.scan` parameters — do not pass it to them or assume automatic `"split"` handling.
+    `spx.scan` parameters - do not pass it to them or assume automatic `"split"` handling.
   - `spx.scan` partitions state via `mutable` into `carry` + `invariant` and rejects any invariant structural/value
     change. `spx.associative_scan` has no carry and raises `ValueError` on any non-empty `mutable=`.
 - **`spx.remat` (`libs/spectrax/spectrax/transforms/remat.py`):** supports both function wrapping and cached

@@ -3377,7 +3377,7 @@
         "zmq"
        ],
        "default": "replicated",
-       "help": "Multi-host step-coordination pattern. ``\"replicated\"`` (default) assumes an outer driver calls the engine identically on every host in deterministic lockstep — the trainer-rollout pattern; the engine adds no control plane. ``\"zmq\"`` builds the leader/worker step-replication plane (single-ingress serving): rank 0 owns the scheduler and mirrors its runner-call stream to every worker over ZeroMQ, which is required whenever requests arrive at one host only (e.g. the HTTP API server on a pod). Ignored when ``jax.process_count() == 1``.",
+       "help": "Multi-host step-coordination pattern. ``\"replicated\"`` (default) assumes an outer driver calls the engine identically on every host in deterministic lockstep - the trainer-rollout pattern; the engine adds no control plane. ``\"zmq\"`` builds the leader/worker step-replication plane (single-ingress serving): rank 0 owns the scheduler and mirrors its runner-call stream to every worker over ZeroMQ, which is required whenever requests arrive at one host only (e.g. the HTTP API server on a pod). Ignored when ``jax.process_count() == 1``.",
        "required": false,
        "type": "Literal['replicated', 'zmq']"
       },
@@ -3573,7 +3573,7 @@
         "none"
        ],
        "default": null,
-       "help": "Optional dynamic draft-token schedule — vLLM's ``num_speculative_tokens_per_batch_size``. A list of inclusive ``(start_batch_size, end_batch_size, num_draft_tokens)`` ranges resolved against the live concurrency (requests scheduled per step): e.g. ``[(1, 4, 4), (5, 2**30, 0)]`` drafts 4 tokens up to concurrency 4 and turns speculation off above it. ``k == 0`` disables drafting for the range; batch sizes in gaps fall back to the static ``num_draft_tokens``. Every ``k`` must be ``<= num_draft_tokens`` and ranges must not overlap. ``None`` (default) keeps the static ``num_draft_tokens`` at every concurrency. Note the engine's plug-and-play ``drafter=True`` path installs :func:`default_auto_draft_schedule` when this is unset.",
+       "help": "Optional dynamic draft-token schedule - vLLM's ``num_speculative_tokens_per_batch_size``. A list of inclusive ``(start_batch_size, end_batch_size, num_draft_tokens)`` ranges resolved against the live concurrency (requests scheduled per step): e.g. ``[(1, 4, 4), (5, 2**30, 0)]`` drafts 4 tokens up to concurrency 4 and turns speculation off above it. ``k == 0`` disables drafting for the range; batch sizes in gaps fall back to the static ``num_draft_tokens``. Every ``k`` must be ``<= num_draft_tokens`` and ranges must not overlap. ``None`` (default) keeps the static ``num_draft_tokens`` at every concurrency. Note the engine's plug-and-play ``drafter=True`` path installs :func:`default_auto_draft_schedule` when this is unset.",
        "required": false,
        "type": "list[tuple[int, int, int]] | None"
       },

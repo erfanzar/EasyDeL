@@ -27,7 +27,7 @@ When ``mutable=()`` (the readonly default), the wrappers take a
 fast path that uses
 :func:`~spectrax.transforms.split_merge.make_direct_readonly` to
 operate on the live module pytree directly and forbid every variable
-write — :func:`~spectrax.transforms.split_merge.apply_mutations` is
+write - :func:`~spectrax.transforms.split_merge.apply_mutations` is
 not invoked at all.
 """
 
@@ -147,8 +147,8 @@ def cond(
     Selects between ``on_true`` and ``on_false`` based on ``pred``,
     threading ``module`` through both branches. Each branch is called
     as ``branch(module, *operands)``. The two branches must produce
-    output pytrees of the same structure and dtypes — JAX requires
-    this — *and* their mutation footprints must agree: the
+    output pytrees of the same structure and dtypes - JAX requires
+    this - *and* their mutation footprints must agree: the
     ``(collection, path)`` set of variables they touch must be
     identical, and every collection outside the ``mutable`` selector
     must remain structurally invariant between branches.

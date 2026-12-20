@@ -2,18 +2,18 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":class:`MpMdMesh` — a :class:`jax.sharding.Mesh` with one axis tagged as MPMD.
+""":class:`MpMdMesh` - a :class:`jax.sharding.Mesh` with one axis tagged as MPMD.
 
 The MPMD runtime (:func:`~spectrax.runtime.mpmd.sxcall`) needs to
 know *which* axis of the mesh enumerates pipeline stages (each stage
-is a separate compiled program — hence *multiple programs*). The
+is a separate compiled program - hence *multiple programs*). The
 other axes stay SPMD: they're available for intra-stage FSDP / tensor
 / data parallelism.
 
 This lets pipeline parallelism **compose** with the rest of spectrax's
 sharding machinery. A model on a ``(pp=4, fsdp=2, tp=2)`` mesh gets a
 4-stage pipeline where each stage is internally sharded over a 2x2
-SPMD subgrid — no new infrastructure, just a ``MpMdMesh`` around the
+SPMD subgrid - no new infrastructure, just a ``MpMdMesh`` around the
 existing :class:`~jax.sharding.Mesh`.
 """
 
@@ -121,7 +121,7 @@ class MpMdMesh:
 
     @property
     def spmd_axis_names(self) -> tuple[str, ...]:
-        """Axis names *other than* the MPMD axis — available for SPMD.
+        """Axis names *other than* the MPMD axis - available for SPMD.
 
         Returns:
             Result described by this helper.
@@ -131,7 +131,7 @@ class MpMdMesh:
     def submesh(self, mpmd_idx: int) -> Mesh:
         """Return the SPMD sub-mesh for pipeline stage ``mpmd_idx``.
 
-        The MPMD axis is dropped — pipeline stages are independent
+        The MPMD axis is dropped - pipeline stages are independent
         programs, so within one stage there is no MPMD axis to shard
         over. The returned mesh has rank ``len(spmd_axis_names)``
         (i.e. one less than ``jax_mesh``) and only the devices that
@@ -177,7 +177,7 @@ class MpMdMesh:
     ) -> NamedSharding:
         """Build a :class:`NamedSharding` on stage ``mpmd_idx``'s sub-mesh.
 
-        The partition spec must not mention :attr:`mpmd_axis_name` —
+        The partition spec must not mention :attr:`mpmd_axis_name` -
         the sub-mesh has size 1 there so specs on that axis are
         meaningless (and XLA would reject them).
 
@@ -229,7 +229,7 @@ class MpMdMesh:
 
         In a **single-process** run (the common case for local /
         tests), every MPMD group is visible from the one process, so
-        there's no single "mine" — returns ``None``.
+        there's no single "mine" - returns ``None``.
 
         In a **multi-process** run, returns the index of the single
         MPMD group whose devices live in the current process; raises

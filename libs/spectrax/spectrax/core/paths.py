@@ -6,9 +6,9 @@
 
 A ``Path`` is a tuple whose components are either:
 
-* ``str`` — an attribute name on a module or a key of a
+* ``str`` - an attribute name on a module or a key of a
   :class:`~spectrax.nn.ModuleDict`;
-* ``int`` — a positional index in a :class:`~spectrax.nn.Sequential`,
+* ``int`` - a positional index in a :class:`~spectrax.nn.Sequential`,
   :class:`~spectrax.nn.ModuleList`, or :class:`~spectrax.nn.ParameterList`.
 
 Paths have a dotted-string form (``"encoder.layers.0.fc.weight"``) used as

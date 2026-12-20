@@ -36,8 +36,8 @@ than silently reusing a full-precision executable.
 Layer authors use two entry points, and the choice is about what the
 layer is willing to give up:
 
-* :func:`fake_quant` keeps the layer's own matmul — a Pallas kernel, a
-  fused collective matmul, a grouped matmul with tuned tiles — and only
+* :func:`fake_quant` keeps the layer's own matmul - a Pallas kernel, a
+  fused collective matmul, a grouped matmul with tuned tiles - and only
   makes the operands carry quantization error. Works everywhere; buys
   accuracy simulation, not speed.
 * :func:`qdot_general` and :func:`qeinsum` hand the contraction over, so

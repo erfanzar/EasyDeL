@@ -5,18 +5,18 @@
 """FP8 training primitives and layers.
 
 Implements *delayed-scaling* per-tensor FP8 quantization with
-amax-history tracking — the same algorithm used by
-NVIDIA Transformer Engine — layered on
+amax-history tracking - the same algorithm used by
+NVIDIA Transformer Engine - layered on
 spectrax's native :class:`~spectrax.Module` / :class:`~spectrax.Variable`
 primitives.
 
 The high-level picture: every FP8-quantized matmul owns six metadata
-cells — a scale factor and a rolling amax history for each of the
+cells - a scale factor and a rolling amax history for each of the
 input activation, the kernel, and the output gradient. Forward calls
 quantize the input and kernel through :data:`jax.numpy.float8_e4m3fn`
-(E4M3 — balanced range for activations/weights); the backward pass
+(E4M3 - balanced range for activations/weights); the backward pass
 quantizes the incoming cotangent through :data:`jax.numpy.float8_e5m2`
-(E5M2 — larger range, better for gradients). After each call the
+(E5M2 - larger range, better for gradients). After each call the
 amax/scale pair for each tensor is refreshed so the next step's
 quantization stays inside fp8's representable range.
 
@@ -49,12 +49,12 @@ Public surface exposed by this module:
   :func:`compute_amax_history`, :func:`compute_scale`,
   :func:`update_fp8_meta`, :func:`quantize_dequantize`,
   :func:`in_qdq`, :func:`out_qdq`.
-* :class:`Fp8Meta` — :class:`~spectrax.Variable` subclass owning the
+* :class:`Fp8Meta` - :class:`~spectrax.Variable` subclass owning the
   scale/history cells.
-* :class:`Fp8DotGeneral` — the reusable :func:`~jax.lax.dot_general`
+* :class:`Fp8DotGeneral` - the reusable :func:`~jax.lax.dot_general`
   wrapped in the full qdq machinery.
-* :class:`Fp8Linear` — drop-in replacement for :class:`~spectrax.nn.Linear`.
-* :class:`Fp8Einsum` — drop-in for :class:`~spectrax.nn.Einsum`.
+* :class:`Fp8Linear` - drop-in replacement for :class:`~spectrax.nn.Linear`.
+* :class:`Fp8Einsum` - drop-in for :class:`~spectrax.nn.Einsum`.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def get_fp8_max(fp8_dtype: DType, out_dtype: DType) -> Array:
     fp32 / bf16 / fp16 scale tensors without further promotion.
 
     Args:
-        fp8_dtype: An fp8 dtype — typically :data:`jax.numpy.float8_e4m3fn`
+        fp8_dtype: An fp8 dtype - typically :data:`jax.numpy.float8_e4m3fn`
             or :data:`jax.numpy.float8_e5m2`.
         out_dtype: Dtype to cast the max constant into.
 
@@ -170,7 +170,7 @@ def dequantize(x: ArrayLike, dq_dtype: DType, scale: Array) -> Array:
 
 
 def qdq(x: ArrayLike, q_dtype: DType, scale: Array, compute_dtype: DType) -> Array:
-    """Quantize then immediately dequantize — round-trip ``x`` through fp8.
+    """Quantize then immediately dequantize - round-trip ``x`` through fp8.
 
     The output has the same dtype as ``x`` but only values representable
     in ``q_dtype`` at the given scale. Used inside the custom VJPs to
@@ -215,7 +215,7 @@ def compute_amax_history(x: ArrayLike, amax_history: Array) -> Array:
 def compute_scale(amax: Array, scale: Array, fp8_max: Array, margin: int = 0) -> Array:
     """Pick the new scale so that future quantizations fill fp8's range.
 
-    The target is ``fp8_max / amax / 2**margin`` — the scale that would
+    The target is ``fp8_max / amax / 2**margin`` - the scale that would
     push the previous amax exactly to fp8's maximum representable
     value (with an optional safety ``margin`` exponent). When ``amax``
     is non-positive or non-finite the previous scale is preserved;
@@ -225,7 +225,7 @@ def compute_scale(amax: Array, scale: Array, fp8_max: Array, margin: int = 0) ->
         amax: Representative amax for the tensor.
         scale: Current per-tensor scale, shape ``(1,)``.
         fp8_max: Maximum finite value representable in the target
-            fp8 dtype — typically computed via :func:`get_fp8_max`.
+            fp8 dtype - typically computed via :func:`get_fp8_max`.
         margin: Extra safety bits (divides the ideal scale by ``2**margin``).
             Default ``0`` picks the tight fit.
 
@@ -248,7 +248,7 @@ def update_fp8_meta(x: ArrayLike, q_dtype: DType, scale: Array, amax_history: Ar
 
     Args:
         x: Tensor whose amax should be folded into the history.
-        q_dtype: Target fp8 dtype — used to look up ``fp8_max``.
+        q_dtype: Target fp8 dtype - used to look up ``fp8_max``.
         scale: Current scale, shape ``(1,)``.
         amax_history: Current amax history.
 
@@ -294,7 +294,7 @@ def in_qdq(compute_dtype: DType, q_dtype: DType, x: ArrayLike, scale: Array, ama
     The public entry point; registered as a :func:`jax.custom_vjp` so
     that: the *forward* pass quantizes and dequantizes ``x`` (rounding
     through fp8), and the *backward* pass passes the upstream gradient
-    through unchanged (STE — standard practice for fake-quant). The
+    through unchanged (STE - standard practice for fake-quant). The
     refreshed ``(scale, history)`` are returned as the gradient for
     those arguments so a surrounding :func:`spx.grad`/:func:`spx.jit`
     can propagate them back to the live :class:`Fp8Meta` cells.
@@ -328,7 +328,7 @@ def _in_qdq_fwd(compute_dtype, q_dtype, x, scale, amax_history):
         amax_history: Current amax history.
 
     Returns:
-        ``(qdq_x, (new_scale, new_history))`` — the fake-quantized
+        ``(qdq_x, (new_scale, new_history))`` - the fake-quantized
         primal and the residual carried into the backward pass.
     """
     qx, new_scale, new_history = quantize_dequantize(x, q_dtype, scale, amax_history, compute_dtype)
@@ -352,7 +352,7 @@ def _in_qdq_bwd(compute_dtype, q_dtype, res, g):
         g: Upstream cotangent on the fake-quantized tensor.
 
     Returns:
-        ``(g, new_scale, new_history)`` — gradient for ``x`` (STE),
+        ``(g, new_scale, new_history)`` - gradient for ``x`` (STE),
         and refreshed metas as the gradients for ``scale`` and
         ``amax_history``.
     """
@@ -368,10 +368,10 @@ def out_qdq(compute_dtype: DType, q_dtype: DType, y: ArrayLike, scale: Array, am
     """Backward-direction fake-quant: identity forward, quantized cotangent backward.
 
     Inserted on the output path of an fp8 matmul. Forward is an
-    identity — ``y`` flows through unchanged, so the computation graph
+    identity - ``y`` flows through unchanged, so the computation graph
     is the same as without fp8. Backward runs
     :func:`quantize_dequantize` on the incoming cotangent (using
-    ``q_dtype`` — typically E5M2, whose wider range suits gradients)
+    ``q_dtype`` - typically E5M2, whose wider range suits gradients)
     and returns the refreshed meta pair as the gradient for scale /
     history, just like :func:`in_qdq`.
 
@@ -391,7 +391,7 @@ def out_qdq(compute_dtype: DType, q_dtype: DType, y: ArrayLike, scale: Array, am
 def _out_qdq_fwd(compute_dtype, q_dtype, y, scale, amax_history):
     """Custom-VJP forward rule for :func:`out_qdq`.
 
-    Identity on the primal — ``y`` flows through unchanged. The
+    Identity on the primal - ``y`` flows through unchanged. The
     current ``(scale, amax_history)`` is stashed as the residual so
     the backward rule can fold the cotangent's amax into them.
 
@@ -422,7 +422,7 @@ def _out_qdq_bwd(compute_dtype, q_dtype, res, g):
         g: Upstream cotangent.
 
     Returns:
-        ``(qg, new_scale, new_history)`` — the qdq'd cotangent, plus
+        ``(qg, new_scale, new_history)`` - the qdq'd cotangent, plus
         refreshed metas to back-propagate into the
         :class:`Fp8Meta` cells.
     """
@@ -437,8 +437,8 @@ out_qdq.defvjp(_out_qdq_fwd, _out_qdq_bwd)
 class Fp8DotGeneral(Module):
     """FP8-quantized :func:`jax.lax.dot_general` with scale/amax tracking.
 
-    Owns six :class:`Fp8Meta` cells — scale + amax history for each of
-    the input activation, the kernel, and the output gradient — updated
+    Owns six :class:`Fp8Meta` cells - scale + amax history for each of
+    the input activation, the kernel, and the output gradient - updated
     in place on every forward/backward pass. Calling the instance
     dispatches to :func:`jax.lax.dot_general` with both operands
     fake-quantized through :class:`jax.numpy.float8_e4m3fn` (E4M3),
@@ -489,17 +489,17 @@ class Fp8DotGeneral(Module):
 
         Initializes:
 
-        * ``input_scale`` / ``kernel_scale`` / ``output_grad_scale``
-          — shape ``(1,)``, dtype ``float32``, value ``1.0`` (no
+        * ``input_scale`` / ``kernel_scale`` / ``output_grad_scale`` -
+          shape ``(1,)``, dtype ``float32``, value ``1.0`` (no
           rescaling on the first call).
         * ``input_amax_history`` / ``kernel_amax_history`` /
-          ``output_grad_amax_history`` — shape
+          ``output_grad_amax_history`` - shape
           ``(amax_history_length,)``, dtype ``float32``, value ``0``
           (the rolling FIFO grows in over the first calls).
 
         The fp8 dtypes are stashed as their :func:`jax.numpy.dtype`
         *names* (strings like ``"float8_e4m3fn"``) rather than the raw
-        dtype objects — dtype classes are hashable but are not
+        dtype objects - dtype classes are hashable but are not
         accepted by :class:`~spectrax.Module`'s static-scalar rule,
         whereas strings are first-class static fields that survive
         :func:`~spectrax.export` / :func:`~spectrax.bind` round-trips.
@@ -554,7 +554,7 @@ class Fp8DotGeneral(Module):
         Args:
             lhs: Left-hand operand (typically the activation).
             rhs: Right-hand operand (typically the kernel).
-            dimension_numbers: Contraction / batch dim spec — same
+            dimension_numbers: Contraction / batch dim spec - same
                 shape as ``jax.lax.dot_general``'s argument.
             precision: Forwarded to :func:`jax.lax.dot_general`.
             compute_dtype: Dtype used for the dot itself. Defaults to
@@ -584,10 +584,10 @@ class Fp8DotGeneral(Module):
 
 
 def _ones_scale(shape: tuple[int, ...], dtype: DType) -> Array:
-    """Return ``jnp.ones(shape, dtype)`` — the canonical initial scale factor.
+    """Return ``jnp.ones(shape, dtype)`` - the canonical initial scale factor.
 
     A scale of ``1`` means "no rescaling applied" and is safe even when
-    the first call sees values far from fp8's representable range —
+    the first call sees values far from fp8's representable range -
     :func:`compute_scale` picks a real value on the first update.
 
     Args:
@@ -595,7 +595,7 @@ def _ones_scale(shape: tuple[int, ...], dtype: DType) -> Array:
         dtype: Array dtype requested for the produced value.
 
     Returns:
-        Return ``jnp.ones(shape, dtype)`` — the canonical initial scale factor.
+        Return ``jnp.ones(shape, dtype)`` - the canonical initial scale factor.
     """
     return jnp.ones(shape, dtype=dtype)
 
@@ -822,7 +822,7 @@ class Fp8Einsum(Module):
 
         Inlines the qdq machinery rather than going through
         :meth:`Fp8DotGeneral.forward` because :func:`jax.numpy.einsum`
-        has no ``dimension_numbers``-shaped signature — the two calls
+        has no ``dimension_numbers``-shaped signature - the two calls
         differ only in the underlying primitive (``einsum`` vs
         ``dot_general``).
 

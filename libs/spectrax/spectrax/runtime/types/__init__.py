@@ -5,14 +5,14 @@
 """Shared pipeline-parallel types.
 
 The types in this package are consumed by every spectrax pipeline
-runtime — both the SPMD path (:mod:`spectrax.runtime.spmd`) and the
+runtime - both the SPMD path (:mod:`spectrax.runtime.spmd`) and the
 MPMD path (:mod:`spectrax.runtime.mpmd`).
 
-* :class:`MpMdMesh` — a :class:`~jax.sharding.Mesh` with one named axis
+* :class:`MpMdMesh` - a :class:`~jax.sharding.Mesh` with one named axis
   designated as the pipeline (multi-program) axis.
-* :class:`PipelineStage` — the ``(fn, parameters, init_state)`` triple
+* :class:`PipelineStage` - the ``(fn, parameters, init_state)`` triple
   that the runtimes invoke for one logical stage.
-* :class:`StagesArray` — a logical array that lives on a subset of
+* :class:`StagesArray` - a logical array that lives on a subset of
   pipeline stages, used to represent values (activations, tied
   embeddings) that aren't replicated across every rank.
 

@@ -8,7 +8,7 @@ Each Linear's weight is sharded along *both* mesh axes: the axis not
 used for tensor parallelism is also used for FSDP weight sharding.
 The column-parallel up-projection uses ``sharding=("fsdp", "tp")`` so
 the input dim rides ``fsdp`` and the output dim rides ``tp``; the
-row-parallel down-projection uses ``sharding=("tp", "fsdp")`` — the
+row-parallel down-projection uses ``sharding=("tp", "fsdp")`` - the
 *same* axes, swapped so TP stays on the contraction dim.
 
 Works on any device count: a single CPU collapses both axes to

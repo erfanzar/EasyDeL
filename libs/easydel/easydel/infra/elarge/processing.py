@@ -461,7 +461,7 @@ def materialize_base_config(cfg: eLMConfig, prefer: tp.Literal["base", "sections
 
     Args:
         cfg: Raw or normalized ELM configuration.
-        prefer: Conflict resolution preference — ``"base"`` keeps ``base_config.values``;
+        prefer: Conflict resolution preference - ``"base"`` keeps ``base_config.values``;
             ``"sections"`` lets loader/sharding/quantization sections override.
     """
     cfg = normalize(cfg)

@@ -41,7 +41,7 @@ def _is_empty_state(s: object) -> bool:
     Returns:
         ``True`` if ``s`` is the empty-state sentinel (``None`` or
         ``()``); ``False`` otherwise. Note that this only checks the
-        two known sentinels — non-empty pytrees that happen to flatten
+        two known sentinels - non-empty pytrees that happen to flatten
         to zero leaves are still treated as a real state.
     """
     return s is None or s == ()

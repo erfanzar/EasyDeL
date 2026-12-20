@@ -32,7 +32,7 @@ class _LoadModelStub:
     def materialize_meta_state(self, *, seed: int = 0):
         # Mirror the real EasyDeLBaseModule API added alongside the load path:
         # concretize abstract non-parameter leaves and return the same model.
-        # (No bookkeeping append — the test asserts materialize_contexts holds
+        # (No bookkeeping append - the test asserts materialize_contexts holds
         # only the assert_parameters_materialized context.)
         return self
 

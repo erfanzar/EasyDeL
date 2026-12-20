@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang ragged decode attention — JAX-callable interface layer.
+"""TileLang ragged decode attention - JAX-callable interface layer.
 
 Compiles and caches one TileLang ``@T.prim_func`` per unique combination of
 static shapes and scalar tuning parameters, then dispatches to it through the
@@ -59,10 +59,10 @@ def _resolve_aux_kind(
             running max ``m_run`` and normaliser ``l_run`` before the main KV
             loop (attention-sink pre-filling).  Accepted shapes:
 
-            * ``None`` — no sinks; returns ``(aux_kind=0, aux_heads=0, num_sinks=0, dtype=None)``.
-            * ``(num_sinks,)`` 1-D — a single shared sink row; ``aux_kind=1``.
-            * ``(num_kv_heads, num_sinks)`` 2-D — per-KV-head sinks; ``aux_kind=2``.
-            * ``(num_q_heads, num_sinks)`` 2-D — per-Q-head sinks; ``aux_kind=3``.
+            * ``None`` - no sinks; returns ``(aux_kind=0, aux_heads=0, num_sinks=0, dtype=None)``.
+            * ``(num_sinks,)`` 1-D - a single shared sink row; ``aux_kind=1``.
+            * ``(num_kv_heads, num_sinks)`` 2-D - per-KV-head sinks; ``aux_kind=2``.
+            * ``(num_q_heads, num_sinks)`` 2-D - per-Q-head sinks; ``aux_kind=3``.
         num_q_heads: Number of query heads.
         num_kv_heads: Number of key/value heads.
 
@@ -259,9 +259,9 @@ def ragged_decode_attention(
         softmax_aux: Optional pre-softmax sink statistics used to prime the
             running max/normaliser.  Accepted shapes:
 
-            * ``(num_sinks,)`` — shared across all heads.
-            * ``(num_kv_heads, num_sinks)`` — per-KV head.
-            * ``(num_q_heads, num_sinks)`` — per-Q head.
+            * ``(num_sinks,)`` - shared across all heads.
+            * ``(num_kv_heads, num_sinks)`` - per-KV head.
+            * ``(num_q_heads, num_sinks)`` - per-Q head.
 
             ``None`` means no sink priming.
 

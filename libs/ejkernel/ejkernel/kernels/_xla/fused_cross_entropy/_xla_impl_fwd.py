@@ -16,12 +16,12 @@
 
 Two execution modes:
 
-* ``vocab_parallel_axis is None`` — single-device / DP / SP / FSDP.
+* ``vocab_parallel_axis is None`` - single-device / DP / SP / FSDP.
   The forward computes the row-wise ``log-softmax``, target gather, and
   returns the per-row loss; the analytic backward (in
   :mod:`_xla_impl_bwd`) returns ``(softmax - onehot) * weight``. Leading
   dims keep their sharding because no reshape is performed.
-* ``vocab_parallel_axis="<name>"`` — vocab-parallel. Must be called
+* ``vocab_parallel_axis="<name>"`` - vocab-parallel. Must be called
   inside ``shard_map`` with ``V`` sharded on that mesh axis. The forward
   online-merges per-shard ``(max, sum_exp)`` across the TP axis via
   ``pmax`` / ``psum`` and gathers the (possibly cross-shard) target
@@ -186,7 +186,7 @@ def fused_cross_entropy(
 
     if soft_targets is not None:
         if label_smoothing > 0.0:
-            raise ValueError("`label_smoothing` cannot combine with `soft_targets` — apply smoothing externally.")
+            raise ValueError("`label_smoothing` cannot combine with `soft_targets` - apply smoothing externally.")
         if soft_targets.shape != logits.shape:
             raise ValueError(f"soft_targets.shape={soft_targets.shape} must equal logits.shape={logits.shape}")
         if vocab_parallel_axis is None:

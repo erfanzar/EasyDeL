@@ -40,7 +40,7 @@ Read the relevant surfaces before editing:
   state tensors and per-layer cache updates. `BaseRunTimeMetadata` subclasses (`TransformerMetadata`, `HybridMetadata`,
   `RaggedPagesMetadata`, `RecurrentMetadata`, `CompressedWindowMetadata`, `KDAMetadata`) hold per-step runtime metadata.
   `OperationsMetadata` is a fixed `@auto_pytree` wrapper around runtime metadata (`transformer`, `hybrid`, `ragged`,
-  `recurrent`) with `isinstance` dispatch in `OperationsMetadata.wrap()` and `unwrap_metadata()` — it is **not** a view
+  `recurrent`) with `isinstance` dispatch in `OperationsMetadata.wrap()` and `unwrap_metadata()` - it is **not** a view
   registry.
 - **Cache specs live in eSurge (`esurge/core/interface.py`):** `CacheSpec`, `AttentionSpec`, `FullAttentionSpec`,
   `SlidingWindowSpec`, `ChunkedLocalAttentionSpec`, `CacheGroupSpec`, and `create_kv_cache_specs_from_config` define

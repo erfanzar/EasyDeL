@@ -46,7 +46,7 @@ _LOCK = threading.Lock()
 def _get_split_ffi(B, H, L, D, scale, dtype, *, num_splits: int, block_k: int):
     """Build (cached) split-K decode FFI.
 
-    ``num_splits`` and ``block_k`` are **required** — the caller
+    ``num_splits`` and ``block_k`` are **required** - the caller
     (operation layer or interface) picks them; this kernel does not
     pick from shape.
     """
@@ -155,9 +155,9 @@ def decode_attention_tilelang(
     Routes to one of two kernels based on the effective per-batch KV length
     ``L = total_tokens // batch``:
 
-    * ``L < 16384``: ``_decode_fa_path`` — uses the lean FlashAttention
+    * ``L < 16384``: ``_decode_fa_path`` - uses the lean FlashAttention
       forward with ``seq_q=1`` (lower kernel-launch overhead for short KV).
-    * ``L >= 16384``: ``_decode_split_path`` — FlashDecoding split-K using
+    * ``L >= 16384``: ``_decode_split_path`` - FlashDecoding split-K using
       :func:`make_split_decode_prim_func` / :func:`make_combine_prim_func`
       (better SM utilisation for very long KV).
 

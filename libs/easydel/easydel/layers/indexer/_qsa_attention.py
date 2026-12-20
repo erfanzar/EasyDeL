@@ -1396,7 +1396,7 @@ def qsa_decode_gather_attention(
     resolved_num_heads = int(query_states.shape[2] if num_heads is None else num_heads)
     scale = resolved_head_dim**-0.5 if softmax_scale is None else float(softmax_scale)
 
-    sel = selected[:, 0, :]  # [B, W] — decode carries one query per row
+    sel = selected[:, 0, :]  # [B, W] - decode carries one query per row
     valid = sel >= 0
     safe = jnp.where(valid, sel, 0)
     rows = jnp.arange(batch, dtype=jnp.int32)[:, None]

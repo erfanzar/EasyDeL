@@ -2,18 +2,18 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Llama 3 — written **once**, runs under SPMD or MPMD via :func:`spectrax.run`.
+"""Llama 3 - written **once**, runs under SPMD or MPMD via :func:`spectrax.run`.
 
 A single :class:`Llama3` model class, reused across all the
 ``examples/`` scripts. Use it for:
 
-* training      — ``spx.run(model, inputs=ids, targets=labels, mode='train', ...)``
-* prefill       — ``spx.run(model, inputs=ids, mode='forward', ...)``
-* generation    — ``spx.run(model, inputs=token, mode='generate', state=cache, ...)``
+* training      - ``spx.run(model, inputs=ids, targets=labels, mode='train', ...)``
+* prefill       - ``spx.run(model, inputs=ids, mode='forward', ...)``
+* generation    - ``spx.run(model, inputs=token, mode='generate', state=cache, ...)``
 
 For pipeline parallelism, pass an MPMD-tagged mesh
 (``mpmd_axis='pp'``) and :func:`spectrax.run` auto-splits
-:attr:`Llama3.blocks` across pipeline ranks — :class:`Llama3Embed`
+:attr:`Llama3.blocks` across pipeline ranks - :class:`Llama3Embed`
 lands on rank 0 and :class:`Llama3LMHead` on rank n-1.
 
 Every :class:`spectrax.nn.Linear` in this file is annotated with
@@ -118,7 +118,7 @@ def _apply_rope(x, cos, sin):
 
 
 class Llama3Block(spx.Module):
-    """One Llama 3 transformer block — RoPE + GQA attention + SwiGLU FFN.
+    """One Llama 3 transformer block - RoPE + GQA attention + SwiGLU FFN.
 
     ``forward(x)`` is single-argument (RoPE tables are computed
     inside the block from ``x.shape``), so the block composes
@@ -128,7 +128,7 @@ class Llama3Block(spx.Module):
     The attention uses :func:`jax.nn.dot_product_attention`, which
     is a flash-style fused attention that never materializes a
     ``(b, h, s, s)`` score matrix. Grouped-query attention is
-    supported natively (``n_kv_heads < n_heads``) — no need to tile
+    supported natively (``n_kv_heads < n_heads``) - no need to tile
     k/v with :func:`jax.numpy.repeat`. The expected layout
     ``(b, t, h, d)`` matches what this block produces, so no
     transpose is needed.
@@ -186,10 +186,10 @@ class Llama3Block(spx.Module):
         """Single-token decode with KV cache update.
 
         Args:
-            x: ``(b, 1, d)`` — current token hidden state.
-            k_cache: ``(b, max_seq, n_kv, hd)`` — key cache.
-            v_cache: ``(b, max_seq, n_kv, hd)`` — value cache.
-            pos: scalar int — current position in the sequence.
+            x: ``(b, 1, d)`` - current token hidden state.
+            k_cache: ``(b, max_seq, n_kv, hd)`` - key cache.
+            v_cache: ``(b, max_seq, n_kv, hd)`` - value cache.
+            pos: scalar int - current position in the sequence.
             cos, sin: full-length RoPE tables ``(max_seq, hd//2)``.
 
         Returns:
@@ -272,18 +272,18 @@ class Llama3LMHead(spx.Module):
 
 
 class Llama3(spx.Module):
-    """Llama 3 transformer — ``embed -> blocks[*] -> head``.
+    """Llama 3 transformer - ``embed -> blocks[*] -> head``.
 
     One model, one ``forward``. Handles training, inference, AND
-    generation — no separate methods, no mode flags. What ``forward``
+    generation - no separate methods, no mode flags. What ``forward``
     does depends on what you pass:
 
-    * ``forward(ids)`` → logits ``(b, seq, vocab)`` — training / prefill.
+    * ``forward(ids)`` → logits ``(b, seq, vocab)`` - training / prefill.
     * ``forward(ids, k_caches, v_caches, start_pos)`` → ``(logits,
-      k_caches, v_caches)`` — single decode step with KV cache update.
+      k_caches, v_caches)`` - single decode step with KV cache update.
 
     For autoregressive generation, :meth:`generate` wraps ``forward``
-    in a ``lax.fori_loop`` — but the actual computation is always
+    in a ``lax.fori_loop`` - but the actual computation is always
     ``forward``. ``generate`` is just the loop driver.
     """
 

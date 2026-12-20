@@ -142,7 +142,7 @@ def _classify(case: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, run benchmarks, write results."""
+    """CLI entry point - parse args, run benchmarks, write results."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", default="all", help="comma-separated: graph_seam,transforms,e2e,rng,all")
     parser.add_argument("--device", default="cpu", choices=["cpu", "gpu", "tpu"])
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         md_lines.append(f"| {c} | {sms:.4f} | {nms:.4f} | {r:.3f} | {ok} |")
     md_lines.append("")
     md_lines.append(
-        f"**Pass:** {passing}/{len(summary)} cases within 5% of nnx — **Strictly faster:** {faster}/{len(summary)}"
+        f"**Pass:** {passing}/{len(summary)} cases within 5% of nnx - **Strictly faster:** {faster}/{len(summary)}"
     )
     (out_dir / "latest.md").write_text("\n".join(md_lines))
 

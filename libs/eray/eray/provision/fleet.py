@@ -15,7 +15,7 @@
 
 """Fleet reconciliation: make one registered cluster match its desired state.
 
-``ensure_tpu`` is a single idempotent pass — safe to re-run any time:
+``ensure_tpu`` is a single idempotent pass - safe to re-run any time:
 
 - desired **down** → nothing to do (capacity teardown is explicit via the
   CLI, never implicit).
@@ -178,7 +178,7 @@ def ensure_tpu(
             return report("HEALTHY", "node READY, Ray head reachable", head_ip)
         if not connect:
             return report("UNREACHABLE", "node READY but Ray head not reachable (connect=False)", head_ip)
-        emit(f"node READY, head unreachable — connecting Ray on {record.name}")
+        emit(f"node READY, head unreachable - connecting Ray on {record.name}")
         _bootstrap_if_needed(record, node, registry, emit)
         from ..cli.tpu import connect_tpus
 
@@ -196,7 +196,7 @@ def ensure_tpu(
     qr = describe_queued_resource(qr_id, project=record.project, zone=record.zone)
 
     if qr is None:
-        emit(f"no node and no QR — requesting {record.capacity} {record.accelerator_type} as {qr_id}")
+        emit(f"no node and no QR - requesting {record.capacity} {record.accelerator_type} as {qr_id}")
         spec = _spec_from_record(record)
 
         def _intent(r: ClusterRecord) -> None:
@@ -267,7 +267,7 @@ def qr_tunnel_argv(
         remote_port: Port on the head to forward (Ray dashboard: 8265).
         local_port: Local port to bind.
         extra_ports: Additional ``(local_port, remote_port)`` pairs to
-            forward over the same SSH connection — e.g. the GCS port
+            forward over the same SSH connection - e.g. the GCS port
             (`RAY_HEAD_PORT`, 6379) alongside the dashboard port, so
             `ray status`/`ray.init()`-based tools work through one tunnel.
 

@@ -473,7 +473,7 @@ async def test_the_coordinator_scan_does_not_read_every_terminal_workload() -> N
     """This runs on the leader's hot path, once per cycle, forever.
 
     Terminal workloads are the fastest-growing table in the system, and a coordinator
-    can only ever be PENDING — so reading settled records back to filter them out in
+    can only ever be PENDING - so reading settled records back to filter them out in
     Python makes the phase's cost grow with everything the fleet has ever run.
     """
 

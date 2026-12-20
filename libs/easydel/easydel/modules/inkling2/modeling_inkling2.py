@@ -40,7 +40,7 @@ Composes EasyDeL's reusable building blocks cleanly across packages:
 - **Checkpoint conversion**: :mod:`._checkpoint`.
 - **Pipeline parallelism (MPMD)**: full stage assignment, stage-local mesh
   contexts, and rank-safe ``sxstage_iter`` stage boundaries carrying both
-  ``hidden_states`` and ``block_states`` across stages — including atomic
+  ``hidden_states`` and ``block_states`` across stages - including atomic
   single-stage placement of the looped core in :class:`Inkling2LoopTextModel`.
 """
 

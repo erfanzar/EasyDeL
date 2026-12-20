@@ -5,7 +5,7 @@ description: Debug or extend the ejkernel execution framework under libs/ejkerne
 
 # Skill: Debug eJKernel Ops Framework
 
-Specialization of `.agents/skills/run-research/SKILL.md` for diagnosing or extending `libs/ejkernel/ejkernel/ops/` —
+Specialization of `.agents/skills/run-research/SKILL.md` for diagnosing or extending `libs/ejkernel/ejkernel/ops/` -
 `Kernel` dispatch, `Executor`, `ConfigSelectorChain`, `ConfigCache`, `PersistentCache`, `Tuner`, device fingerprinting,
 invocation recording, offline autotuning, and `ejkernel.ops.tuned`.
 
@@ -43,7 +43,7 @@ Read the authoritative source files before editing:
 2. **`Executor._choose_heuristics_only` fast path (`execution/executor.py`):** when
    `policy.cache_miss_fallback == "heuristics"`, `Executor` bypasses `ConfigSelectorChain.choose()` completely
    (including any `on_event` hooks!) and resolves Override → Overlay → Memory → Persistent → `heuristic_cfg`. Results
-   are written to memory cache only — never persisted to disk — so heuristic fallbacks never poison the shared
+   are written to memory cache only - never persisted to disk - so heuristic fallbacks never poison the shared
    `PersistentCache`.
 3. **`Executor._prefer_cuda_cfg` silent NVIDIA upgrade (`execution/executor.py`):** on NVIDIA GPUs, `Executor` silently
    rewrites `cfg.platform` from `"auto"` or `"triton"` to `"cute"` (preferred) or `"cuda"` whenever a CuTe/CUDA
@@ -81,7 +81,7 @@ Read the authoritative source files before editing:
 
 ## Controls: Env Vars & Context Managers
 
-Follow existing env conventions (do not invent new `os.environ` knobs — use config dataclasses, ContextVars, or setters):
+Follow existing env conventions (do not invent new `os.environ` knobs - use config dataclasses, ContextVars, or setters):
 
 - **Env vars:** `EJKERNEL_AUTOTUNE_POLICY` (`heuristics` | `autotune`), `EJKERNEL_PERSISTENT_CACHE_DIR`,
   `EJKERNEL_TUNED_DB`, `EJKERNEL_OPS_RECORD=1` (populates invocation registry for `autotune_recorded` /

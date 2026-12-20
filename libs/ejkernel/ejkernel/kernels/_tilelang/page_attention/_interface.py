@@ -193,7 +193,7 @@ def page_attention(
             (heads-first) or
             ``[total_num_pages, num_kv_heads, page_size, head_dim]``
             (pages-first).
-        value_cache: Paged V cache — must be the same shape as *key_cache*.
+        value_cache: Paged V cache - must be the same shape as *key_cache*.
         context_lens: ``[num_seqs]`` int32 or int64 number of attended tokens
             per sequence.
         block_tables: ``[num_seqs, max_blocks]`` int32 or int64 physical page

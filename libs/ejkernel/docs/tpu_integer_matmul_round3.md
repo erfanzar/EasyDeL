@@ -1,4 +1,4 @@
-# TPU integer matmul optimization — round 3 evidence
+# TPU integer matmul optimization - round 3 evidence
 
 This is an **in-progress** optimization report, not a hardware-limit claim. Measurements were made on `n_server_spot_m` (TPU v5p, JAX 0.10.0). Existing WIP is preserved; no commits or pushes were made.
 
@@ -21,7 +21,7 @@ EasyDeL selects this path only for W4A4, BF16 activations, TPU v5p, at most 128 
 
 ## Device-time grouped measurements
 
-Times below are microseconds, extracted from correlated TPU **XLA Modules** events, taking the maximum across parallel cores for each run—not adding core times or timing host dispatch. Runtime operands include group sizes. The harness uses one active row per selected expert and checks sampled numerical results independently.
+Times below are microseconds, extracted from correlated TPU **XLA Modules** events, taking the maximum across parallel cores for each run-not adding core times or timing host dispatch. Runtime operands include group sizes. The harness uses one active row per selected expert and checks sampled numerical results independently.
 
 | E/M/K/N | Original BF16 hint | Best BF16 measured after tile sweep | Old W4A4 XLA | New W4A4 Pallas | W8A8 XLA | W8A8 Pallas |
 |---|---:|---:|---:|---:|---:|---:|

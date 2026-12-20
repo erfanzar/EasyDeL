@@ -84,10 +84,10 @@ def _module_shard_specs():
     Returns:
         A ``(in_specs, out_specs)`` tuple where ``in_specs`` is the 8-tuple of
         ``PartitionSpec`` objects for ``(query, key, value, beta, decay, state,
-        query_start_loc, state_indices)`` — three-dim replicated specs for the
+        query_start_loc, state_indices)`` - three-dim replicated specs for the
         per-token/head tensors, two-dim replicated specs for ``beta``/``decay``,
         a four-dim replicated spec for ``state``, and empty ``P()`` specs for
-        the two index arrays — and ``out_specs`` is the 2-tuple of replicated
+        the two index arrays - and ``out_specs`` is the 2-tuple of replicated
         specs for the ``(output, updated_state)`` return values.
     """
     token_head_spec = P(None, None, None)

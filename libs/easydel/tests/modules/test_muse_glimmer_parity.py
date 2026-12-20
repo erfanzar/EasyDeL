@@ -19,8 +19,8 @@ architecture, so the usual HF-comparison suite in ``tests/modules/spmd`` cannot
 run on older pins. These tests instead transcribe the reference implementation
 (``transformers/models/muse_glimmer/modeling_muse_glimmer.py``) directly into
 NumPy and compare it against the EasyDeL port, driving both from one
-HuggingFace-named ``state_dict`` so the checkpoint conversion path — including
-the fused ``[Q | gate | K | V]`` and ``[gate | up]`` layouts — is exercised too.
+HuggingFace-named ``state_dict`` so the checkpoint conversion path - including
+the fused ``[Q | gate | K | V]`` and ``[gate | up]`` layouts - is exercised too.
 """
 
 import math
@@ -215,12 +215,12 @@ def _ref_rms_scaleless(x, eps):
 
 
 def _ref_rms_scaled(x, weight, eps):
-    """``MuseGlimmerRMSNorm(with_scale=True)`` — scale applied as ``weight``."""
+    """``MuseGlimmerRMSNorm(with_scale=True)`` - scale applied as ``weight``."""
     return _ref_rms_scaleless(x, eps) * weight.astype(np.float64)
 
 
 def _ref_centered_rms(x, weight, eps):
-    """``MuseGlimmerTextCenteredRMSNorm`` — scale applied as ``1 + weight``."""
+    """``MuseGlimmerTextCenteredRMSNorm`` - scale applied as ``1 + weight``."""
     return _ref_rms_scaleless(x, eps) * (1.0 + weight.astype(np.float64))
 
 
@@ -489,7 +489,7 @@ def test_text_logits_match_reference(parity_setup):
 
     Covers gated attention, the scale-less QK-norm plus query scale, the
     sliding/full attention schedule, per-layer NoPE, the sandwich norms and the
-    ``output_multiplier`` + tanh soft-cap on the head — all driven through the
+    ``output_multiplier`` + tanh soft-cap on the head - all driven through the
     HF-named checkpoint, so the fused-projection reform rules are covered too.
     """
     config, state, model = parity_setup
@@ -579,7 +579,7 @@ def test_vision_tower_handles_temporal_grids(parity_setup, grid):
 
     Frames repeat the spatial position ids, offset the window permutation and
     the pixel-shuffle gather per frame, and extend ``cu_seqlens`` one entry per
-    frame — none of which a single-frame grid exercises.
+    frame - none of which a single-frame grid exercises.
     """
     config, state, model = parity_setup
     vision = config.vision_config
@@ -652,9 +652,9 @@ def test_tensor_parallel_layout_round_trips():
     Fused column-parallel weights are rank-interleaved on the TP axis, so a
     layout that describes its segments incorrectly silently scrambles the
     projection at ``tp > 1`` while staying correct at ``tp = 1``. This checks
-    both fused layouts introduced by this family — the four-segment
+    both fused layouts introduced by this family - the four-segment
     ``[Q | gate | K | V]`` attention projection and the vision tower's
-    ``[Q | K | V]`` — by loading one HF checkpoint onto both meshes.
+    ``[Q | K | V]`` - by loading one HF checkpoint onto both meshes.
     """
 
     def build(sharding_axis_dims):

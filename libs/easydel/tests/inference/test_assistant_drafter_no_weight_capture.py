@@ -3,7 +3,7 @@
 Regression test for the last instance of the jit-over-a-module weight-capture
 bug class (the same bug fixed earlier for the MTP drafter, the speculative
 program, and the VLM vision jits). ``Gemma4AssistantDrafter._assistant_forward``
-used to jit a closure over ``self`` — baking the whole assistant model and the
+used to jit a closure over ``self`` - baking the whole assistant model and the
 target embedding into the compiled program as captured constants. On the real
 27B target that is gigabytes per executable (never caches, re-lowers each
 process, and duplicates weights in HBM).

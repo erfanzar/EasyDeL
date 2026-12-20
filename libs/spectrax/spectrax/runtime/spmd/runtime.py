@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""SPMD pipeline-parallel runtime — scan-free, vmap-based.
+"""SPMD pipeline-parallel runtime - scan-free, vmap-based.
 
 :func:`spmd_run` is the public entry point. It extracts+stacks per-stage
 state (cached by model id), shards params along the pipeline axis so
@@ -13,7 +13,7 @@ The jitted step traces a straight-line forward over every stage via
 static indexing into the stacked params (``stacked_params[s]``), then
 wraps the whole thing in :func:`jax.value_and_grad` so XLA produces the
 reverse pass and schedules forward and backward ops across devices based
-on the initial param sharding — no manual schedule table, no ppermutes,
+on the initial param sharding - no manual schedule table, no ppermutes,
 no nested conds: just regular SPMD.
 
 All stages must share the same :class:`GraphDef`; heterogeneous stages
@@ -92,7 +92,7 @@ def _extract_stages(container: PipelineSequential) -> tuple[object, tuple[State,
         container: A :class:`PipelineSequential` model.
 
     Returns:
-        ``(graphdef, per_stage_states)`` — the shared graph
+        ``(graphdef, per_stage_states)`` - the shared graph
         definition and a tuple of one :class:`State` per stage.
 
     Raises:
@@ -253,7 +253,7 @@ def spmd_run(
     automatically route activations / cotangents through the pipeline
     in the :func:`jax.jit`'d step function below. Placement is cached
     by ``(id(model), id(mesh), axis)`` so repeat calls skip the
-    ``device_put`` entirely — even ``jax.device_put`` on already-placed
+    ``device_put`` entirely - even ``jax.device_put`` on already-placed
     arrays is ~10 ms on TPU v5p for a ~200-leaf pytree. The step
     function returns grads already per-stage-unstacked inside the jit
     (one compiled layout transform rather than a separate outer
@@ -302,7 +302,7 @@ def _extract_and_stack(
     Keyed on ``id(container)`` since users typically reuse the same
     model across training steps. Without this, every ``spmd_run`` call
     re-exports every stage and re-runs ``jnp.stack`` on every parameter
-    leaf — eager dispatches that cost ~0.3 ms each on TPU and dominate
+    leaf - eager dispatches that cost ~0.3 ms each on TPU and dominate
     step time at small batch sizes.
 
     Args:
@@ -366,7 +366,7 @@ def _get_cached_spmd_step(
     The cache is keyed on ``(gdef, n_stages, microbatches, id(loss_fn))``.
     ``loss_fn`` is keyed by identity (not structural equality) so two
     distinct closures computing the same loss would still miss the
-    cache — that matches how :func:`jax.jit` itself keys on function
+    cache - that matches how :func:`jax.jit` itself keys on function
     identity.
 
     Args:
@@ -414,17 +414,17 @@ def _build_spmd_step(
         4. Wrap the whole thing in :func:`jax.value_and_grad` so JAX
            generates the reverse pass. XLA schedules forward and
     backward ops across devices based on the initial param
-    sharding — no manual schedule table, no ppermutes, no nested
+    sharding - no manual schedule table, no ppermutes, no nested
     conds: just regular SPMD.
 
     The per-microbatch forward is vmapped over the leading
     microbatches axis rather than unrolled into ``M`` copies of the
     HLO. Vmap produces a single compiled forward that's reused across
-    microbatches — smaller HLO, faster compile, and on modern TPU
+    microbatches - smaller HLO, faster compile, and on modern TPU
     XLA pipelines the vmapped axis across stages efficiently. The
     grad unstack runs inside the jit: XLA turns this into a layout
-    transform (free at runtime). The alternative — an outer jitted
-    ``_unstack_state`` call — costs an extra dispatch (~1-3 ms on TPU)
+    transform (free at runtime). The alternative - an outer jitted
+    ``_unstack_state`` call - costs an extra dispatch (~1-3 ms on TPU)
     that we can save here.
 
     Args:
@@ -460,7 +460,7 @@ def _build_spmd_step(
         static offset ``s`` for each stage. Because the stacked state
         is sharded along the pipeline axis before this function runs,
         XLA places stage ``s``'s forward on device ``s`` and inserts
-        the cross-device transfer between stages automatically — no
+        the cross-device transfer between stages automatically - no
         explicit ``ppermute``.
 
         Args:
@@ -524,7 +524,7 @@ def _build_spmd_step(
             *mb_batch: Microbatched ``(xs, *targets)``.
 
         Returns:
-            ``(loss, per_stage_grads)`` — scalar loss plus a tuple
+            ``(loss, per_stage_grads)`` - scalar loss plus a tuple
             of per-stage parameter-grad :class:`State` s.
         """
         loss, grads_stacked = jax.value_and_grad(total_loss)(stacked_params, stacked_rest, mb_batch)

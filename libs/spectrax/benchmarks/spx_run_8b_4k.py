@@ -143,7 +143,7 @@ def run_mpmd(cfg, ids, labels, iters, mb):
 
 
 def main(argv=None):
-    """CLI entry point — parse args, construct inputs, dispatch to SPMD/MPMD runners."""
+    """CLI entry point - parse args, construct inputs, dispatch to SPMD/MPMD runners."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bs", type=int, default=64)
     ap.add_argument("--seq", type=int, default=4096)

@@ -11,16 +11,16 @@ during the pipeline bubble.
 SpectraX exposes pipeline pieces from `spectrax.nn`,
 `spectrax.runtime`, and `spectrax.runtime.spmd`:
 
-- **[`PipelineSequential`](#pipelinesequential)** — the stage
+- **[`PipelineSequential`](#pipelinesequential)** - the stage
   container (primary API).
-- **Pipeline schedules** — [`GPipe`](#gpipe), [`Std1F1B`](#std1f1b),
+- **Pipeline schedules** - [`GPipe`](#gpipe), [`Std1F1B`](#std1f1b),
   [`ZeroBubbleH1`](#zerobubbleh1), [`InterleavedH1`](#interleavedh1),
   plus the other schedules exported by `spectrax.runtime`.
-- **[`pipeline_step`](#pipeline_step)** — one-call SPMD training
+- **[`pipeline_step`](#pipeline_step)** - one-call SPMD training
   step (same-shape stages, high-throughput).
-- **[`sxcall`](#heterogeneous-stages-sxcall)** — MPMD runtime for
+- **[`sxcall`](#heterogeneous-stages-sxcall)** - MPMD runtime for
   **heterogeneous stages** (embed -> blocks -> head).
-- **[`sxstage_iter` / `sxstage_region`](#inline-stage-markers)** —
+- **[`sxstage_iter` / `sxstage_region`](#inline-stage-markers)** -
   true MPMD stage markers for `sxjit`.
 
 There are two explicit runtimes:
@@ -80,17 +80,17 @@ model = PipelineSequential(
 
 For the **SPMD** backend ([`pipeline_step`](#pipeline_step)), every
 stage in the container must share a structurally identical
-`GraphDef` — same class, same static fields, same input and output
+`GraphDef` - same class, same static fields, same input and output
 shapes. One compiled jaxpr runs on all pipeline devices, distinguished
 only by which slice of parameters it holds. Transformer blocks,
-ResNet blocks, MLP layers — anything where every layer has the same
-signature — fit natively.
+ResNet blocks, MLP layers - anything where every layer has the same
+signature - fit natively.
 
 ### Heterogeneous stages (MPMD path)
 
 For models where stages have **different shapes, classes, or
-parameter structures** — e.g. a transformer with a bulky embedding
-stage, uniform middle blocks, and an lm-head — use the
+parameter structures** - e.g. a transformer with a bulky embedding
+stage, uniform middle blocks, and an lm-head - use the
 [`sxcall`](#heterogeneous-stages-sxcall) runtime instead. It
 compiles each stage's forward / backward separately and orchestrates
 them through the true MPMD scheduler. It is fully flexible and keeps
@@ -99,7 +99,7 @@ the MPMD boundary explicit.
 ### Eager mode
 
 In eager mode (no mesh, no schedule), `PipelineSequential` behaves
-exactly like `nn.Sequential` — calls each stage in order on a single
+exactly like `nn.Sequential` - calls each stage in order on a single
 device. This means you can develop your model without any pipeline
 infrastructure and only turn it on when you need the parallelism.
 
@@ -118,7 +118,7 @@ schedule = GPipe(microbatches=8)
 ```
 
 All forwards first, then all backwards. Simplest to reason about and
-debug. **Highest peak activation memory** — each stage holds every
+debug. **Highest peak activation memory** - each stage holds every
 microbatch's activation until the backward phase begins
 (`peak = microbatches`).
 
@@ -136,7 +136,7 @@ schedule = Std1F1B(microbatches=8)
 
 After a warmup that fills the pipeline, each stage alternates between
 one forward and one backward. **Peak memory is bounded by `n_stages`,
-independent of `microbatches`** — for M=64 and N=4, that's a 16x
+independent of `microbatches`** - for M=64 and N=4, that's a 16x
 memory reduction vs GPipe.
 
 Use for: production training. This is what Megatron-LM uses by
@@ -175,8 +175,8 @@ from spectrax.runtime import InterleavedH1
 schedule = InterleavedH1(microbatches=8, virtual_stages=2)
 ```
 
-Each physical device owns **multiple non-contiguous virtual stages**
-— for a 4-device pipeline with `virtual_stages=2`, each device owns
+Each physical device owns **multiple non-contiguous virtual stages** -
+for a 4-device pipeline with `virtual_stages=2`, each device owns
 two of the 8 logical stages. Reduces the pipeline bubble by the
 virtual-stage factor at the cost of extra `ppermute` hops per
 microbatch.
@@ -234,14 +234,14 @@ def pipeline_step(
 ) -> tuple[jax.Array, tuple[State, ...]]: ...
 ```
 
-- `model` — must be a `PipelineSequential` with
+- `model` - must be a `PipelineSequential` with
   `num_stages == mesh.shape[axis]`.
-- `batch` — tuple of positional inputs. The **first** element is the
+- `batch` - tuple of positional inputs. The **first** element is the
   pipeline input (flows through stages); the rest are targets / aux
   args passed to `loss_fn` at the final stage. Every element's
   leading axis is microbatched by `schedule.microbatches`.
-- `loss_fn` — scalar loss: `loss_fn(final_stage_output, *batch[1:])`.
-- `mesh` — raw JAX `Mesh` or a pure-SPMD `SpxMesh`. `MpMdMesh` and
+- `loss_fn` - scalar loss: `loss_fn(final_stage_output, *batch[1:])`.
+- `mesh` - raw JAX `Mesh` or a pure-SPMD `SpxMesh`. `MpMdMesh` and
   `SpxMesh(..., mpmd_axis=...)` are rejected so MPMD-marked calls
   cannot accidentally run through the SPMD runtime.
 
@@ -249,9 +249,9 @@ def pipeline_step(
 
 `(loss, per_stage_grads)` where:
 
-- `loss` — scalar mean loss across microbatches, broadcast identical
+- `loss` - scalar mean loss across microbatches, broadcast identical
   on every pipeline device (useful for logging from any rank).
-- `per_stage_grads` — tuple of `State` objects, one per stage, each
+- `per_stage_grads` - tuple of `State` objects, one per stage, each
   containing the `"parameters"` collection gradient. Pass these to your
   per-stage optimizer.
 
@@ -357,7 +357,7 @@ with mesh:
 ## Heterogeneous stages: `sxcall`
 
 When the SPMD same-shape constraint doesn't fit your model,
-`sxcall` provides the true MPMD path — **each stage can have a
+`sxcall` provides the true MPMD path - **each stage can have a
 different class, different parameter structure, and different input /
 output shapes**.
 
@@ -466,7 +466,7 @@ with mesh:
 ```
 
 For 3D (DP + TP + PP), add a TP axis and annotate the inside of each
-stage's weights — see the [sharding guide](sharding.md) for TP
+stage's weights - see the [sharding guide](sharding.md) for TP
 conventions. The pipeline layer is orthogonal.
 
 ## Inline stage markers
@@ -482,9 +482,9 @@ from spectrax.runtime import sxstage_iter, sxstage_region
 class Net(spx.Module):
     def forward(self, x):
         x = self.embed(x)
-        x = sxstage_iter(x)    # split — stage 0 / stage 1
+        x = sxstage_iter(x)    # split - stage 0 / stage 1
         x = self.blocks[0](x)
-        x = sxstage_iter(x)    # split — stage 1 / stage 2
+        x = sxstage_iter(x)    # split - stage 1 / stage 2
         x = self.blocks[1](x)
         return self.head(x)
 ```
@@ -582,7 +582,7 @@ print(s.bubble_ratio(n_stages=4))   # fraction of idle slots
 
 For correctness regression tests, assert that pipeline loss and
 per-stage gradients match a single-device run on the same inputs.
-spectrax's own test suite does exactly this for GPipe — see
+spectrax's own test suite does exactly this for GPipe - see
 [tests/pipeline/test_e2e.py](../../tests/pipeline/test_e2e.py).
 
 ### 4. Simulate multiple devices locally
@@ -647,20 +647,20 @@ pipeline_step(..., mesh=mesh, ...)  # works, but safer inside `with mesh:`
 ```
 
 `pipeline_step` invokes `shard_map`, which binds to the supplied mesh
-explicitly, so an enclosing `with mesh:` isn't strictly required —
+explicitly, so an enclosing `with mesh:` isn't strictly required -
 but other spectrax operations in the same scope (e.g., reading
 sharded weights) do need it.
 
 ## API reference
 
-- [`spectrax.nn.PipelineSequential`](../api_docs/nn/pipeline_sequential.rst)
-  — stage container.
-- [`spectrax.runtime.schedules`](../api_docs/runtime/schedules/index.rst)
-  — schedules, actions, phases, and fusion helpers.
-- [`spectrax.runtime.mpmd`](../api_docs/runtime/mpmd/index.rst)
-  — true MPMD `sxcall`, `sxjit`, `sxgrad`, `sxvalue_and_grad`, markers.
-- [`spectrax.runtime.spmd`](../api_docs/runtime/spmd/index.rst)
-  — SPMD-only `pipeline_step`, `spmd_run`, and `make_scheduled_body`.
+- [`spectrax.nn.PipelineSequential`](../api_docs/nn/pipeline_sequential.rst) -
+  stage container.
+- [`spectrax.runtime.schedules`](../api_docs/runtime/schedules/index.rst) -
+  schedules, actions, phases, and fusion helpers.
+- [`spectrax.runtime.mpmd`](../api_docs/runtime/mpmd/index.rst) -
+  true MPMD `sxcall`, `sxjit`, `sxgrad`, `sxvalue_and_grad`, markers.
+- [`spectrax.runtime.spmd`](../api_docs/runtime/spmd/index.rst) -
+  SPMD-only `pipeline_step`, `spmd_run`, and `make_scheduled_body`.
 
 ## References
 
@@ -669,10 +669,10 @@ sharded weights) do need it.
   Parallelism*](https://arxiv.org/abs/1811.06965).
 - Narayanan et al. 2021,
   [*Efficient Large-Scale Language Model Training on GPU Clusters
-  Using Megatron-LM*](https://arxiv.org/abs/2104.04473) — Std1F1B +
+  Using Megatron-LM*](https://arxiv.org/abs/2104.04473) - Std1F1B +
   Interleaved1F1B.
 - Qi et al. 2023,
-  [*Zero Bubble Pipeline Parallelism*](https://arxiv.org/abs/2401.10241)
-  — ZB-H1 / ZB-H2.
-- PyTorch Pipelining —
+  [*Zero Bubble Pipeline Parallelism*](https://arxiv.org/abs/2401.10241) -
+  ZB-H1 / ZB-H2.
+- PyTorch Pipelining -
   [`torch.distributed.pipelining`](https://pytorch.org/docs/stable/distributed.pipelining.html).

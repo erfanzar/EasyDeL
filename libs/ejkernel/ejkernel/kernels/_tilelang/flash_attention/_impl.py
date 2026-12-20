@@ -938,7 +938,7 @@ def _fa_full_core(
     dropout_prob: float,
 ) -> jax.Array:
     """Feature-complete differentiable core (differentiates ``q/k/v`` only,
-    matching the XLA reference — ``bias`` / mask / sink / dropout are
+    matching the XLA reference - ``bias`` / mask / sink / dropout are
     constants w.r.t. autodiff)."""
     o, _, _, _ = _full_fwd_only(
         q,
@@ -1333,12 +1333,12 @@ def flash_attention_tilelang(
 
     Every score-space feature is applied natively inside the tile-lang
     kernel. When none is requested the call routes to the lean autotuned
-    FA2 kernel; otherwise it routes to the feature-complete kernel — both
+    FA2 kernel; otherwise it routes to the feature-complete kernel - both
     forward and backward.
 
     Args:
         query: ``(batch, seq_len_q, num_heads, head_dim)``.
-        key:   ``(batch, seq_len_k, num_kv_heads, head_dim)`` — GQA/MQA
+        key:   ``(batch, seq_len_k, num_kv_heads, head_dim)`` - GQA/MQA
             (``num_kv_heads`` dividing ``num_heads``) is supported.
         value: ``(batch, seq_len_k, num_kv_heads, head_dim)``.
         softmax_scale: ``QK^T`` multiplier. Defaults to ``1/sqrt(head_dim)``.

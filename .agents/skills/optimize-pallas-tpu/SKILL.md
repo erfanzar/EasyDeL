@@ -1,6 +1,6 @@
 ---
 name: optimize-pallas-tpu
-description: Optimize, profile, or diagnose a JAX Pallas kernel on TPU. Use for Pallas/Mosaic TPU performance work — block/tiling choice, VMEM budget, grid ordering and pipelining, megacore (dimension_semantics), MXU/VPU utilization, DMA overlap, bf16 layout, HLO/LLO/Mosaic dump analysis, roofline attribution, or "this Pallas kernel is slower than XLA / slower than it should be" on a fixed TPU shape.
+description: Optimize, profile, or diagnose a JAX Pallas kernel on TPU. Use for Pallas/Mosaic TPU performance work - block/tiling choice, VMEM budget, grid ordering and pipelining, megacore (dimension_semantics), MXU/VPU utilization, DMA overlap, bf16 layout, HLO/LLO/Mosaic dump analysis, roofline attribution, or "this Pallas kernel is slower than XLA / slower than it should be" on a fixed TPU shape.
 ---
 
 # Skill: Optimize A Pallas TPU Kernel
@@ -15,7 +15,7 @@ unit is saturated, change the one lever that relieves it, and re-measure on the 
 
 ## Mental Model: TPU Architecture
 
-- **MXU (matrix unit):** systolic array — **128×128 on TPU v4/v5e/v5p** and **256×256 on TPU v6e (Trillium)**. Consumes
+- **MXU (matrix unit):** systolic array - **128×128 on TPU v4/v5e/v5p** and **256×256 on TPU v6e (Trillium)**. Consumes
   `bf16` (or supported low-bit operands) and accumulates in `f32`. Contracting and output dimensions that are not
   multiples of the MXU tile width (128 on v4/v5e/v5p, 256 on v6e) waste MXU lanes to padding.
 - **VPU (vector unit):** `(8 sublanes, 128 lanes)`. Handles elementwise ops, masking, reductions, and transcendentals.
@@ -49,7 +49,7 @@ Read the kernel, its operation wrapper, and its XLA reference before editing:
 - Inspect the `pl.pallas_call` / `buffered_pallas_call`: `grid`, `BlockSpec` index maps, `scratch_shapes`,
   `pltpu.CompilerParams` (`dimension_semantics`, `vmem_limit_bytes`), and buffer counts.
 - Inspect the kernel body: where `jax.lax.dot_general(..., preferred_element_type=jnp.float32, precision=...)` or
-  `jnp.dot` feeds the MXU (note: TPU Mosaic kernels do **not** use `pl.dot` — `pl.dot` is Pallas GPU/Triton only), where
+  `jnp.dot` feeds the MXU (note: TPU Mosaic kernels do **not** use `pl.dot` - `pl.dot` is Pallas GPU/Triton only), where
   masking/`pltpu` primitives run, and what stays resident in VMEM scratch vs re-read from HBM.
 
 Freeze one representative `(shape, dtype, TPU generation, device count)` before tuning.

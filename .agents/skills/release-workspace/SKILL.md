@@ -35,7 +35,7 @@ Operational invariants of `scripts/release.sh`:
   `Cargo.lock` via `sed` (no `cargo` required for the bump).
 - On `eyvan`, also bumps `libs/eyvan/dashboard/package.json` (`package-lock.json`) and
   `libs/eyvan/deploy/helm/eyvan/Chart.yaml`.
-- Runs `uv lock`, stages release files, and creates a local commit `release: <dist> v<version>` — nothing leaves the
+- Runs `uv lock`, stages release files, and creates a local commit `release: <dist> v<version>` - nothing leaves the
   machine.
 
 ## Publish Order, `surgecore` Wheels, And `eyvan` Dashboard

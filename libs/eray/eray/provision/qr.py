@@ -15,11 +15,11 @@
 
 """TPU Queued Resource management via the gcloud CLI.
 
-Queued Resources are GCP's recommended way to obtain TPU capacity — especially
+Queued Resources are GCP's recommended way to obtain TPU capacity - especially
 spot capacity, where a request waits in `WAITING_FOR_RESOURCES` until chips
 free up instead of failing immediately. This module wraps
 ``gcloud compute tpus queued-resources`` as plain functions (subprocess, the
-eray convention — no google-api client dependencies) and is the provisioning
+eray convention - no google-api client dependencies) and is the provisioning
 primitive under ``eray qr``, ``eray fleet``, and the spot watcher.
 
 QR lifecycle states (observed via ``describe``):
@@ -127,7 +127,7 @@ class QrSpec:
         node_count: For multi-node QRs (``--node-count``); mutually exclusive
             with an explicit node id per gcloud semantics.
         valid_until_duration: Optional auto-expiry for the request, e.g.
-            ``"72h"`` — the QR fails instead of queueing forever.
+            ``"72h"`` - the QR fails instead of queueing forever.
         labels: Resource labels; eray ownership labels are merged in by
             callers that manage state.
         metadata: TPU VM metadata key/values.

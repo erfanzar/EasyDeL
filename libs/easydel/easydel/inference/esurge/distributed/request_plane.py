@@ -14,7 +14,7 @@
 
 """The eSurge unified request plane: owner-schedules, origins-render.
 
-One process per group — the step-plane leader — runs the scheduler. Every
+One process per group - the step-plane leader - runs the scheduler. Every
 other rank forwards admissions upstream over its existing DEALER socket and
 receives raw token deltas back; the *origin* rank synthesizes
 ``EngineCoreOutputs`` and feeds its own unchanged ``OutputPipeline``, so
@@ -25,13 +25,13 @@ record for them, so its pipeline skips them by construction.
 
 Two halves:
 
-* :class:`OwnerRequestPlane` — leader side. Receives ``Admit`` messages
+* :class:`OwnerRequestPlane` - leader side. Receives ``Admit`` messages
   (handed off from the coordinator IO thread), renames the origin-built
   ``AdmissionRecord`` objects into the owner id space, enqueues them on the
   scheduler, and tees each step's engine outputs back to the origins as
   ``OutputUpdate`` deltas. All engine-touching work runs on a dedicated
-  ingest thread — never on the socket IO thread.
-* :class:`OriginRequestPlane` — non-leader side. Forwards locally-admitted
+  ingest thread - never on the socket IO thread.
+* :class:`OriginRequestPlane` - non-leader side. Forwards locally-admitted
   requests to the owner (blocking on the ``AdmitAck``), applies inbound
   deltas to the local output pipeline, and forwards aborts and
   parser-detected stop-string hits upstream.
@@ -41,8 +41,8 @@ lockstep trainer calls ``generate()`` with identical prompts and
 auto-generated ids, so the plane keys each *coalescable* admission by
 ``(per-rank coalesce counter, content hash)`` and schedules one physical
 request per logical group; every other rank attaches as a subscriber and
-the tee fans the same token deltas to all of them. A late attach — a rank
-whose admission arrives after tokens already flowed — receives a catch-up
+the tee fans the same token deltas to all of them. A late attach - a rank
+whose admission arrives after tokens already flowed - receives a catch-up
 replay from the group's token log; groups are retained ``retention_s``
 past finish (or until every group rank attached) for stragglers. Explicit
 request ids never coalesce, and per-rank counters strictly increase, so
@@ -51,7 +51,7 @@ same-rank duplicates and server traffic keep their own scheduled rows.
 The owner's *own* coalescable admissions stay on the fast path: when the
 owner admits first, the group is scheduled under the owner's local ids and
 its caller renders directly from the local pipeline (no synthesis, no
-rename) — the entry merely logs outputs for later subscribers. Only when a
+rename) - the entry merely logs outputs for later subscribers. Only when a
 remote admission arrives first is the group scheduled under a neutral
 ``q{counter}-{hash8}`` id and the late local caller rendered from replayed
 deltas like any origin.
@@ -95,7 +95,7 @@ class RequestPlaneError(RuntimeError):
     """A remote admission or plane transport failed.
 
     Raised on the origin when the owner NACKs an admission, the ack deadline
-    lapses, or the plane is shut down while requests are pending — and on
+    lapses, or the plane is shut down while requests are pending - and on
     the owner when lockstep admissions diverge (same coalesce counter,
     different content). Like step coordination, the plane is fail-fast:
     there is no admission retry.
@@ -120,7 +120,7 @@ def _group_by_parent(scheduler_requests: list[AdmissionRecord]) -> list[tuple[st
     """Group admission-built requests by parent id, preserving order.
 
     Args:
-        scheduler_requests: Requests produced by ``RequestAdmission`` —
+        scheduler_requests: Requests produced by ``RequestAdmission`` -
             one per sample, children carrying ``parent_request_id``.
 
     Returns:
@@ -151,15 +151,15 @@ class _CoalesceEntry:
 
     Attributes:
         key: ``(coalesce_counter, content_hash)`` identity of the group.
-        scheduled_parent: Parent id the group is scheduled under — the
+        scheduled_parent: Parent id the group is scheduled under - the
             owner's native local id when the owner admitted first
             (``local_direct``), else a neutral ``q...`` id.
         suffixes: Per-sample child suffixes (``[""]`` for ``n=1``).
         local_direct: The owner-local caller renders straight from its own
             registry (scheduled ids == its local ids); the tee only logs
             for later subscribers and fans out to remote ones.
-        subscribers: ``(identity | _LOCAL, subscriber parent id) -> direct``
-            — attached parties; ``direct`` subscribers receive no fan-out.
+        subscribers: ``(identity | _LOCAL, subscriber parent id) -> direct`` -
+            attached parties; ``direct`` subscribers receive no fan-out.
         log: Per-suffix ordered engine outputs (scheduled-id space) for
             catch-up replay of late attaches.
         finished_suffixes: Suffixes that saw a terminal output.
@@ -364,7 +364,7 @@ class OwnerRequestPlane:
         """Route the owner's own admissions through the coalescing table.
 
         Non-coalescable parents (explicit caller ids) schedule directly,
-        untracked — the single-ingress serving hot path is unchanged.
+        untracked - the single-ingress serving hot path is unchanged.
         Coalescable parents create or attach to their group:
 
         * First arrival creates the entry. When the owner is first, the
@@ -1103,7 +1103,7 @@ class OriginRequestPlane:
         submit_outputs: Callable feeding a synthesized engine-outputs bundle
             into the local ``OutputPipeline`` (ordered FIFO worker).
         alive: Callable reporting whether the local generation backend (the
-            replay thread) is still running — used to fail admissions fast
+            replay thread) is still running - used to fail admissions fast
             instead of waiting out the ack deadline.
         rank: This process's rank (stamped into ``Admit``).
         admit_timeout_s: How long a caller blocks on the owner's ack. The
@@ -1169,7 +1169,7 @@ class OriginRequestPlane:
         coalesce.
 
         Args:
-            scheduler_requests: Requests produced by ``RequestAdmission`` —
+            scheduler_requests: Requests produced by ``RequestAdmission`` -
                 possibly several parents when ``generate()`` batch-defers.
 
         Raises:
@@ -1418,7 +1418,7 @@ def create_request_plane(
 ) -> OwnerRequestPlane | OriginRequestPlane | None:
     """Build the request-plane half matching this rank's coordinator.
 
-    Single-host (or replicated-mode) engines get ``None`` — no plane, no
+    Single-host (or replicated-mode) engines get ``None`` - no plane, no
     hot-path cost. ZMQ leaders get the owner half; ZMQ workers the origin
     half.
 

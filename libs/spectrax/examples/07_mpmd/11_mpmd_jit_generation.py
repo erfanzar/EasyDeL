@@ -2,12 +2,12 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Llama 3.2 3B generation via ``@sxjit`` — true MPMD, jaxpr-split.
+"""Llama 3.2 3B generation via ``@sxjit`` - true MPMD, jaxpr-split.
 
 The ``@sxjit`` decorator traces the forward function, finds
 ``sxstage_iter`` markers, splits the jaxpr into per-rank
 sub-programs, and compiles each rank independently. At runtime each
-rank fires its **own** XLA executable — true MPMD, no shared HLO.
+rank fires its **own** XLA executable - true MPMD, no shared HLO.
 
 The user writes one forward function with explicit stage markers;
 the decorator handles tracing, splitting, placement, and dispatch.

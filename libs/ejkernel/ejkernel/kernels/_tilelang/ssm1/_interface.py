@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``ssm1`` alias — registration is in ``state_space_v1._interface``."""
+"""``ssm1`` alias - registration is in ``state_space_v1._interface``."""
 
 from ..state_space_v1._interface import state_space_v1 as ssm1
 

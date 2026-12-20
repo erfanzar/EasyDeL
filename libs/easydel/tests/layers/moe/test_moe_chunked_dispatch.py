@@ -36,7 +36,7 @@ stream can only change float accumulation order. These tests pin:
   chunk),
 * the shard_map body really does see chunk-sized buffers,
 * the non-ring ep>1 chunked branch traces (per-chunk ``ragged_all_to_all``
-  parameter plumbing) — XLA:CPU cannot *execute* ragged_all_to_all, so that
+  parameter plumbing) - XLA:CPU cannot *execute* ragged_all_to_all, so that
   branch's runtime numerics remain TPU-only.
 """
 
@@ -231,7 +231,7 @@ def test_automatic_ring_chunks_are_sized_from_the_shard_tokens(monkeypatch):
 def test_chunked_matches_unchunked_outputs_and_grads(candidate_dims, ring, chunk):
     """Chunked dispatch must reproduce single-pass outputs AND input grads.
 
-    Identical weights (same seed), identical mesh — only the dispatch
+    Identical weights (same seed), identical mesh - only the dispatch
     pipeline differs. Non-dividing chunks exercise the zero-padded tail
     (padded rows carry zero combine weights); chunk > tokens exercises the
     degenerate single padded chunk. Gradients flow through the scan +

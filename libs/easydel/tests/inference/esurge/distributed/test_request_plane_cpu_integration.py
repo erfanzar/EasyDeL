@@ -14,8 +14,8 @@
 
 """Two-process CPU integration test for the unified request plane.
 
-The "ingress anywhere" contract, end to end: rank 1 — a plane *origin* that
-runs no scheduler — calls ``generate``/``stream``/``abort_request`` exactly
+The "ingress anywhere" contract, end to end: rank 1 - a plane *origin* that
+runs no scheduler - calls ``generate``/``stream``/``abort_request`` exactly
 like a single-host caller. Admissions forward to the rank-0 owner, raw
 token deltas stream back, and rank 1's own output pipeline renders them, so
 rank 1's greedy generation must be token-identical to rank 0's direct call
@@ -309,7 +309,7 @@ def _run_world(tmp: Path) -> tuple[dict, dict]:
                 for p in procs:
                     p.kill()
                 log = log_paths[pid].read_text()[-4000:]
-                raise AssertionError(f"rank {pid} timed out — the request plane hung\n{log}") from exc
+                raise AssertionError(f"rank {pid} timed out - the request plane hung\n{log}") from exc
             assert proc.returncode == 0, f"rank {pid} exited {proc.returncode}\n{log_paths[pid].read_text()[-4000:]}"
     finally:
         for log_file in log_files:
@@ -328,7 +328,7 @@ def test_origin_rank_generates_through_the_request_plane():
     One 2-process world runs five scenarios back to back (startup is the
     expensive part). Parity is the core assertion: the owner schedules both
     calls on the same engine with greedy sampling, so the origin's tokens
-    must match the owner's exactly — any divergence means origin-side
+    must match the owner's exactly - any divergence means origin-side
     rendering drifted from the local pipeline.
     """
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -14,7 +14,7 @@
 
 """Mistral transformer implementation.
 
-Implements the Mistral decoder family — a LLaMA-like architecture with optional
+Implements the Mistral decoder family - a LLaMA-like architecture with optional
 sliding-window attention, grouped-query attention, RMSNorm, RoPE, and a SwiGLU
 MLP. Sliding-window vs full-attention is selected per layer through the
 ``layer_types`` configuration.

@@ -5,7 +5,7 @@
 
 //! Command-line interface for `eyvan-gateway`.
 //!
-//! All configuration is supplied via explicit CLI flags or files — never via
+//! All configuration is supplied via explicit CLI flags or files - never via
 //! ad-hoc `os.environ` knobs.
 
 use std::net::SocketAddr;

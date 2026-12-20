@@ -1,7 +1,7 @@
-# Part 2 — Getting started
+# Part 2 - Getting started
 
 This part takes you from a fresh checkout to a completed callable on the loopback
-fleet — no cloud account, no secrets. Eyvan requires Python `>=3.11,<3.14` (the
+fleet - no cloud account, no secrets. Eyvan requires Python `>=3.11,<3.14` (the
 range declared in `pyproject.toml`).
 
 ## 1. Install
@@ -61,7 +61,7 @@ Omitting the configuration instead selects from autoscale configuration; it is
 not an implicit laptop-fleet command. Use the disposable `eyvan demo` above when
 you want the plane and matching agent managed for one short run.
 On a loopback address, `up` starts and supervises the control plane for you. Do **not**
-start `eyvan-server` first in this path — `up` refuses a plane it cannot prove it
+start `eyvan-server` first in this path - `up` refuses a plane it cannot prove it
 owns, because adopting a process it did not supervise is how two control planes end
 up sharing one database.
 
@@ -116,7 +116,7 @@ follow with `uv run eyvan workload status <id>`.
 
 ### The same thing on TPUs
 
-Nothing changes but the shape — this is the point of "shape, not pool":
+Nothing changes but the shape - this is the point of "shape, not pool":
 
 ```python
 from eyvan import TpuConfig, execute, init
@@ -131,13 +131,13 @@ def train():
 ```
 
 This requires a real GCP fleet (Part 6). For local development, the CPU path
-exercises the entire machinery — submission, scheduling, leasing, dispatch,
-results — against an unisolated local cell.
+exercises the entire machinery - submission, scheduling, leasing, dispatch,
+results - against an unisolated local cell.
 
 ## 5. Detach, follow, intervene
 
 ```python
-job = hello.submit()        # EyvanJob — submit without blocking
+job = hello.submit()        # EyvanJob - submit without blocking
 job.status()                # WorkloadState
 job.logs()                  # currently available logs as a string
 job.wait(timeout=600, progress=True)
@@ -167,7 +167,7 @@ uv run eyvan-agent --port 8090 --log-level info # a cell agent
 
 The agent requires `EYVAN_AGENT_SHARED_SECRET` (and, for native workers,
 `EYVAN_NATIVE_WORKER_ROOT_SECRET`). For the profiled local GCP setup both live in
-`~/.eyvan/gcp-native-runtime.json` — a plane restarted **without** that profile's
+`~/.eyvan/gcp-native-runtime.json` - a plane restarted **without** that profile's
 secrets 401-loops against a still-running agent (see Part 14, Troubleshooting).
 
 ## 7. Verify the dashboard (optional)

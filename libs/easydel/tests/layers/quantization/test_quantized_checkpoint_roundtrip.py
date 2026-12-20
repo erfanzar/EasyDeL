@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Quantize, save, reload, dequantize — the full lifecycle of a quantized model.
+"""Quantize, save, reload, dequantize - the full lifecycle of a quantized model.
 
 Every step of this path was broken, each failure masking the next:
 
@@ -21,15 +21,15 @@ Every step of this path was broken, each failure masking the next:
 2. ``ParallelLinearQuantized`` retained ``rngs`` as module state, leaving
    abstract PRNG leaves that the checkpoint writer could not shard.
 3. The tensorstore reader cast **every** leaf to the model's ``param_dtype``,
-   so ``uint32`` packed codes and ``uint8`` scales came back as ``bfloat16``
-   — a checkpoint the writer itself could not read.
+   so ``uint32`` packed codes and ``uint8`` scales came back as ``bfloat16`` -
+   a checkpoint the writer itself could not read.
 4. ``dequantize_modules`` called ``from_quantized(config=...)``, which is not
    that method's signature, so restoring full precision always raised.
 5. The same call left ``quantization_config`` populated on a model that was no
    longer quantized.
 
-The test asserts the two properties that matter — a reload is *bit-exact*
-against what was saved, and dequantization restores dense layers — because
+The test asserts the two properties that matter - a reload is *bit-exact*
+against what was saved, and dequantization restores dense layers - because
 weaker assertions (no exception, right shapes) passed while the weights were
 being silently destroyed.
 """

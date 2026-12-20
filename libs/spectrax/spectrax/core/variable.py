@@ -8,7 +8,7 @@
 
 * identified by a process-wide unique ``ref_id`` allocated at
   construction, used by :func:`~spectrax.export` to detect shared state;
-* tagged with a ``kind`` (its collection — ``"parameters"``, ``"buffers"``,
+* tagged with a ``kind`` (its collection - ``"parameters"``, ``"buffers"``,
   ``"batch_stats"``, ``"cache"``, ``"intermediates"``, ``"rng"``, or any
   user-defined string);
 * a carrier of free-form ``metadata`` (sharding, logical axis names,
@@ -97,7 +97,7 @@ def _maybe_stamped_sharding(value: object) -> Sharding | None:
 def _existing_value_sharding(value: object) -> object | None:
     """Return the concrete sharding already carried by ``value``, if any.
 
-    Tracers carry only a derived/origin sharding — accessing it triggers
+    Tracers carry only a derived/origin sharding - accessing it triggers
     ``find_progenitors`` over the entire jaxpr, which is O(jaxpr-size)
     per call and O(N^2) when initializing many variables inside one
     ``jax.eval_shape`` (e.g. lazy model construction). Skip them.
@@ -175,7 +175,7 @@ def variable_init_placement(hook: InitPlacementHook) -> Iterator[None]:
     """Install a metadata-driven placement hook for new variable values.
 
     The hook is invoked from :func:`_initialize_value` for every freshly
-    constructed variable — after dtype coercion, before the built-in
+    constructed variable - after dtype coercion, before the built-in
     SpectraX mesh fallback. Returning a non-``None`` value claims the
     initialization and that returned value becomes the variable's
     storage. Returning ``None`` defers to the default placement
@@ -826,7 +826,7 @@ class Variable:
         return self._v(o) @ self.value
 
     def __getitem__(self, idx: object) -> Array:
-        """``var[idx]`` — indexes into the stored array.
+        """``var[idx]`` - indexes into the stored array.
 
         Args:
             idx: Idx value consumed by this operation.
@@ -872,7 +872,7 @@ class Variable:
         return hash(("spectrax.Variable", self.ref_id))
 
     def __bool__(self) -> bool:
-        """``bool(var)`` — delegates to the stored array's truth value.
+        """``bool(var)`` - delegates to the stored array's truth value.
 
         Returns:
             Result described by this helper.
@@ -919,7 +919,7 @@ class Parameter(Variable):
         Args:
             value: Initial array.
             dtype: Storage dtype. ``None`` preserves the value's dtype.
-            sharding: Sharding spec — a :class:`Sharding` or a tuple of
+            sharding: Sharding spec - a :class:`Sharding` or a tuple of
               logical axis names.
             axis_names: Per-dimension logical axis names.
             trainable: ``True`` stores under ``"parameters"``; ``False``
@@ -1120,7 +1120,7 @@ class DeferredParameter(Parameter):
 
         Runs ``init(rngs, resolved_shape, dtype)`` and stores the
         result through :func:`_initialize_value`, so any active
-        sharding metadata or placement hook is honored. Idempotent —
+        sharding metadata or placement hook is honored. Idempotent -
         repeated calls after the first materialization are no-ops.
 
         Returns:
@@ -1316,7 +1316,7 @@ def _initialize_value(
 
     1. Run ``value`` through :func:`_coerce_value` to honor an explicit
        ``dtype`` while preserving any sharding the value already carries.
-    2. Short-circuit on tracers — under abstract evaluation the
+    2. Short-circuit on tracers - under abstract evaluation the
        ``.sharding`` probe is O(jaxpr-size) and must be skipped.
     3. Consult any active :func:`variable_init_placement` hook; the
        hook's non-``None`` return value claims the placement.
@@ -1349,7 +1349,7 @@ def _initialize_value(
     # Under abstract evaluation (jax.eval_shape, e.g. lazy model
     # construction) ``arr`` is a Tracer. Device placement on a tracer is
     # meaningless, and reading its ``.sharding`` triggers JAX's
-    # ``find_progenitors`` walk over the entire growing jaxpr — fatal for
+    # ``find_progenitors`` walk over the entire growing jaxpr - fatal for
     # large modules (O(N^2) over parameter count). Skip the hook and the
     # downstream sharding probing entirely so all placement hooks are
     # protected without requiring each hook to defend itself.
@@ -1388,7 +1388,7 @@ def _coerce_value(value: ArrayLike, dtype: DType | None) -> object:
     Note: prefer ``isinstance(value, jax.Array)`` over
     ``hasattr(value, "sharding")``. The ``hasattr`` form *invokes* the
     ``sharding`` property to test for it, and on a tracer that property
-    walks the entire growing jaxpr (``find_progenitors``) — paying
+    walks the entire growing jaxpr (``find_progenitors``) - paying
     O(jaxpr-size) per call, O(N^2) when initializing many variables
     inside a single ``jax.eval_shape`` (e.g. lazy model construction).
 

@@ -16,9 +16,9 @@
 
 Provides two public entry points:
 
-* :func:`grouped_matmul_tilelang` — forward-only, delegates to
+* :func:`grouped_matmul_tilelang` - forward-only, delegates to
   :func:`grouped_matmulv3_tilelang` (the recommended implementation).
-* :func:`grouped_matmul_trainable_tilelang` — forward + VJP via
+* :func:`grouped_matmul_trainable_tilelang` - forward + VJP via
   :func:`_grouped_matmul_core`.
 
 The VJP computes:
@@ -113,7 +113,7 @@ def grouped_matmul_tilelang(
 
     Args:
         lhs: ``(m, k)`` input matrix.
-        rhs: ``(num_groups, k, n)`` weight tensor — or ``(num_groups, n, k)``
+        rhs: ``(num_groups, k, n)`` weight tensor - or ``(num_groups, n, k)``
             when ``transpose_rhs=True``.
         group_sizes: ``(num_groups,)`` int32 array with the number of rows
             per group; must sum to ``m``.
@@ -214,7 +214,7 @@ def grouped_matmul_trainable_tilelang(
 
     Note:
         If ``group_offset`` is not ``None`` the backward falls back to a
-        ``RuntimeError`` — gradients through group offsets are not
+        ``RuntimeError`` - gradients through group offsets are not
         implemented and are expected to be handled by the caller.
 
     Args:

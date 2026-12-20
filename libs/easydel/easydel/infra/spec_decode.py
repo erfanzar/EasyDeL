@@ -18,16 +18,16 @@ This module is the single extension point for speculative-decoding drafters
 in EasyDeL. It is intentionally light-weight: it only depends on ``re``, JAX,
 and the stdlib, so it can be imported eagerly by :mod:`easydel.infra` without
 pulling in the (heavy) :mod:`easydel.inference` stack. The one bridge into
-inference — resolving the built-in drafter builders — is performed lazily.
+inference - resolving the built-in drafter builders - is performed lazily.
 
 Two surfaces are provided:
 
-* :class:`DrafterRegistry` (+ :func:`register_drafter`) — a real registry
+* :class:`DrafterRegistry` (+ :func:`register_drafter`) - a real registry
   category peer to the operation / trainer registries. Drafter families are
   registered under a canonical slug plus aliases; :meth:`DrafterRegistry.resolve`
   maps a user-supplied ``method`` string to its builder. Built-in builders are
   registered by importing :mod:`easydel.inference.speculative` on first use.
-* :class:`SpecDecodeBase` — the mix-in a model-native drafter inherits so that
+* :class:`SpecDecodeBase` - the mix-in a model-native drafter inherits so that
   ``class Foo(EasyDeLBaseModule, SpecDecodeBase)`` composes. It carries the
   capability flags the eSurge runner probes and provides the shared
   argmax/sample ``draft(...)`` tail; a concrete drafter only implements
@@ -219,7 +219,7 @@ class SpecDecodeBase:
             per-layer K/V (e.g. the Gemma4 assistant) and must be fed a target
             K/V payload.
         num_draft_tokens: Speculative tokens proposed per verify window. A plain
-            ``int`` — never a device array (mutable arrays on an ``spx.Module``
+            ``int`` - never a device array (mutable arrays on an ``spx.Module``
             instance are silently dropped under JIT).
     """
 

@@ -38,7 +38,7 @@ class _ScriptedRNG:
     """Returns pre-scripted draws so split/gap are deterministic in tests.
 
     ``random()`` (Bernoulli gate + warped gap) and ``integers(low, high)`` (split + uniform
-    gap) are consumed from independent queues in call order — matching numpy.random.Generator.
+    gap) are consumed from independent queues in call order - matching numpy.random.Generator.
     """
 
     def __init__(self, randoms=(), integers=()):
@@ -114,7 +114,7 @@ def test_noop_cases(cfg_kwargs, pos):
     cfg = PoSEConfig(**cfg_kwargs)
     arr = np.array(pos, dtype=np.int64)
     before = arr.copy()
-    # p<=0 / disabled never draw; S<2 returns before drawing — empty scripted RNG is safe
+    # p<=0 / disabled never draw; S<2 returns before drawing - empty scripted RNG is safe
     apply_pose_to_positions(arr, config=cfg, step=0, rng=_ScriptedRNG())
     assert arr.tolist() == before.tolist()
 

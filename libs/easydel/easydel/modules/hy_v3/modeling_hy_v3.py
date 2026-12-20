@@ -26,7 +26,7 @@ base ``11_158_840.0``) with a DeepSeek-flavoured sigmoid MoE feed-forward:
   by ``router_scaling_factor``.
 - One always-on shared SwiGLU expert of width
   ``moe_intermediate_size * num_shared_experts`` is added to the routed
-  output — in float32 when ``enable_moe_fp32_combine`` is set.
+  output - in float32 when ``enable_moe_fp32_combine`` is set.
 
 Components:
 - :class:`HyV3Attention` and :class:`HyV3DecoderLayer` provide per-layer
@@ -237,7 +237,7 @@ class HyV3MoE(BaseMoeModule):
        ``router_scaling_factor``.
     4. The always-on shared SwiGLU expert (width
        ``moe_intermediate_size * num_shared_experts``) is added to the routed
-       output — in float32 when ``config.enable_moe_fp32_combine`` is set.
+       output - in float32 when ``config.enable_moe_fp32_combine`` is set.
 
     The live ``e_score_correction_bias`` value is threaded into the routing
     ``select_hook`` per call so loaded checkpoints route correctly (the hook
@@ -756,7 +756,7 @@ class HyV3Model(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

@@ -102,13 +102,13 @@ Run at least three variants on the identical shape, dtype, config limit, and TPU
   `ejkernel_ops#...` labels (`EJKERNEL_OPS_STAMP`), verify buffer aliasing/updates, and verify a decomposition variant
   actually removed the intended stage.
 - **LLO schedule summaries (`*schedule-analysis_final_bundles.txt`):** compare **total bundle count** and **non-empty
-  bundle count** between XLA and Pallas. Large bundle inflation vs XLA signals a structural issue — fix decomposition
+  bundle count** between XLA and Pallas. Large bundle inflation vs XLA signals a structural issue - fix decomposition
   before sweeping block sizes.
 - **LLO pressure counters:** compare counts across variants for:
-  - `vrot` — lane rotations (layout/transpose overhead)
-  - `vsel` — selects/masking (boundary/mask overhead)
-  - `vpow2` and friends — transcendentals
-  - spills/fills and static schedule gaps — register/VMEM pressure and stalls
+  - `vrot` - lane rotations (layout/transpose overhead)
+  - `vsel` - selects/masking (boundary/mask overhead)
+  - `vpow2` and friends - transcendentals
+  - spills/fills and static schedule gaps - register/VMEM pressure and stalls
 - **Mosaic / source annotations:** map expensive LLO blocks back to kernel lines to verify whether pressure aligns with
   the suspected stage.
 
@@ -128,7 +128,7 @@ Include:
 - Frozen shape, dtype, and config
 - Exact commands and env vars (dump run and clean steady-state run separately)
 - Benchmark JSON/Markdown paths and HLO/LLO/Mosaic dump paths
-- Steady-state throughput table (XLA, Pallas, decomposition variants — from clean `WARMUP=5 / ITERS=30` runs)
+- Steady-state throughput table (XLA, Pallas, decomposition variants - from clean `WARMUP=5 / ITERS=30` runs)
 - Schedule bundle counts and pressure-counter deltas (`vrot`, `vsel`, `vpow2`, spills, gaps)
 - Next hypothesis
 

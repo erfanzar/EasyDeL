@@ -11,7 +11,7 @@ the parameters narrow is the opposite trade: the master weights themselves
 are the narrow values, so parameter memory halves, and the difficulty moves
 to keeping the optimizer able to move them at all.
 
-Integers cannot be used this way — ``jax.grad`` refuses a non-inexact
+Integers cannot be used this way - ``jax.grad`` refuses a non-inexact
 dtype, so an int8-stored weight has no gradient. Narrow *floats* do have
 one, which is what makes fp8 storage trainable where int8 storage is not.
 
@@ -25,13 +25,13 @@ backward pass and unscaling in a wider type afterwards
 
 **Optimizer moments overflow or collapse.** Adam's second moment is a
 square, which underflows harder than the gradient did, and ``1 / sqrt(0)``
-is what produces the NaN — observed at step 6 with fp8 moments. The
+is what produces the NaN - observed at step 6 with fp8 moments. The
 moments must live in a wider dtype; :func:`narrow_storage_update` does the
 whole update wide and narrows only the resulting weight.
 
 **Updates round away.** A narrow float has around three mantissa bits, so
 an update smaller than the local spacing rounds straight back to where it
-started and is lost — permanently, since it is lost identically on every
+started and is lost - permanently, since it is lost identically on every
 later step too. :func:`stochastic_round` keeps those updates in
 expectation.
 
@@ -48,7 +48,7 @@ float8_e4m3b11fnuz, stochastic       1280 MB     5.509
 ===================================  ==========  ============
 
 Stochastic rounding is worth a lot relative to round-to-nearest, and
-neither is close to bfloat16 — the bfloat16 run learns the batch while
+neither is close to bfloat16 - the bfloat16 run learns the batch while
 both fp8 runs barely move. Three mantissa bits give roughly 12% relative
 spacing, and an Adam update at a typical learning rate is far below that,
 so stochastic rounding is converting a systematic loss into a large
@@ -56,7 +56,7 @@ unbiased noise term rather than recovering the signal.
 
 Read that before reaching for this. Parameter memory halves and training
 is stable, but convergence is materially worse, and the optimizer moments
-are usually the larger pool anyway — narrowing *those* to bfloat16 costs
+are usually the larger pool anyway - narrowing *those* to bfloat16 costs
 much less quality per byte saved. An earlier version of this note claimed
 stochastic rounding closed the gap entirely; that was measured on a
 degenerate task whose loss reaches exactly zero for reasons unrelated to
@@ -98,7 +98,7 @@ def stochastic_round(x: Array, dtype: DType, key: Array) -> Array:
     Args:
         x: Values in a wider dtype.
         dtype: Narrow floating-point dtype to store them in.
-        key: PRNG key for this cast. Use a fresh key each step — reusing
+        key: PRNG key for this cast. Use a fresh key each step - reusing
             one reintroduces a fixed bias.
 
     Returns:
@@ -203,7 +203,7 @@ def narrow_storage_update(
         grads: Gradient pytree, as produced against ``params`` and
             therefore also narrow and scaled by ``loss_scale``.
         opt_state: Optimizer state, whose moments must already be in
-            ``compute_dtype`` — initialize it against a widened copy of the
+            ``compute_dtype`` - initialize it against a widened copy of the
             parameters.
         optimizer: An optax-style optimizer exposing ``update``.
         loss_scale: The factor the loss was multiplied by; divided out here.

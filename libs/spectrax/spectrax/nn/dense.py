@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Generalised dense layers — :class:`DenseGeneral` and :class:`Einsum`.
+"""Generalised dense layers - :class:`DenseGeneral` and :class:`Einsum`.
 
 These two layers extend :class:`~spectrax.nn.Linear` along orthogonal
 axes:
@@ -79,7 +79,7 @@ class DenseGeneral(Module):
     :func:`jax.numpy.tensordot`.
 
     Because the weight is allocated eagerly the contracted-axis sizes
-    must be supplied via ``in_shape=`` at construction — there is no
+    must be supplied via ``in_shape=`` at construction - there is no
     deferred-shape mode.
 
     Example::
@@ -172,7 +172,7 @@ class DenseGeneral(Module):
         Contracts ``x``'s ``axis`` dimensions against the weight's
         leading dimensions and broadcasts the bias along the result's
         non-feature axes. Expressed as an explicit ``dot_general``
-        rather than :func:`jax.numpy.tensordot` — the two are the same
+        rather than :func:`jax.numpy.tensordot` - the two are the same
         contraction with the same output ordering, but the explicit form
         is the injection point a stamped quantization rule needs.
 
@@ -243,7 +243,7 @@ class Einsum(Module):
                 explicit form (must contain ``"->"``). The first
                 operand is the input ``x`` and the second is the
                 learnable :attr:`weight`.
-            shape: Shape of :attr:`weight` — used to allocate it
+            shape: Shape of :attr:`weight` - used to allocate it
                 eagerly via the chosen initializer.
             use_bias: When ``True``, allocate a bias added (with
                 broadcasting) to the einsum output. Requires

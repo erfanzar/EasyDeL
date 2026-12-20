@@ -335,7 +335,7 @@ __device__ __forceinline__ half DequantAffineToHalf(uint32_t q, ScaleT scale,
 
 // Same as DequantAffineToHalf but outputs bfloat16, matching XLA for bf16 path.
 // XLA _decode_tile_affine: q.astype(scale_tile.dtype) * scale_tile + bias_tile
-// then w.astype(float16).astype(bfloat16) — fp16 arithmetic then bf16 cast.
+// then w.astype(float16).astype(bfloat16) - fp16 arithmetic then bf16 cast.
 template <typename ScaleT, typename BiasT>
 __device__ __forceinline__ __nv_bfloat16
 DequantAffineToBf16(uint32_t q, ScaleT scale, BiasT bias) {

@@ -1,4 +1,4 @@
-# Part 3 — The SDK
+# Part 3 - The SDK
 
 The SDK's job: make "run this function on that shape" one import and one decorator.
 Source: `eyvan/sdk/execution.py` (init/execute), `eyvan/sdk/client/jobs.py` (shape
@@ -12,11 +12,11 @@ configs and `EyvanJob`), `eyvan/records.py` (durable records), `eyvan/sdk/client
 `EyvanPlacementError`, `EyvanUnavailableError`, `EyvanClient`,
 `AsyncEyvanClient`, `ClientIdentity`, `EyvanCallableSubmitter`, `EyvanSettings`,
 `EyvanFleetConfig`, and the in-job helpers `in_job_context`, `submit_child`,
-`report_progress`. Everything is loaded on first attribute access and cached —
+`report_progress`. Everything is loaded on first attribute access and cached -
 the package root stays light so native worker subprocesses can import
 `eyvan.worker.runtime.local_worker` without dragging in the client stack.
 
-## `init()` — connect to a plane
+## `init()` - connect to a plane
 
 ```python
 eyvan.init(address=None, /, *, fleet=None, org_id=None, project_id=None,
@@ -49,7 +49,7 @@ mutually exclusive. Two safety rules worth knowing:
 
 On loopback with no running plane, `init` starts one for you
 (`ensure_loopback_control_plane`), and auto-applies a cached generated fleet
-config if the named fleet is not yet serving — submission is meant to be one step.
+config if the named fleet is not yet serving - submission is meant to be one step.
 
 ## The shapes: `TpuConfig`, `GpuConfig`, `CpuConfig`
 
@@ -58,23 +58,23 @@ verified in `eyvan/sdk/client/jobs.py`:
 
 | field | TPU default | meaning |
 |---|---|---|
-| `type` | — | accelerator type: `"v5p-16"`, `"v6e-8"`, `"nvidia-tesla-a100"`, `"cpu"` |
+| `type` | - | accelerator type: `"v5p-16"`, `"v6e-8"`, `"nvidia-tesla-a100"`, `"cpu"` |
 | `pods` | `1` | workers. Only `TpuConfig` allows `pods > 1` |
-| `atomic` | `False` | `False` (**elastic**): pack warm cells of the same type, provision only the deficit; one lease group, one hardware world per cell. `True`: one exact-shape provider resource, one hardware world spanning every pod — single-mesh training |
+| `atomic` | `False` | `False` (**elastic**): pack warm cells of the same type, provision only the deficit; one lease group, one hardware world per cell. `True`: one exact-shape provider resource, one hardware world spanning every pod - single-mesh training |
 | `chips` / `chips_indexes` | `None` | TPU only: run on part of one host instead of the whole slice. `chips=1` takes any free chip; `chips_indexes=[1, 2]` takes exactly those (global index; host = index // chips per host). Needs a pool with `chip_sharing: true`; see [runtimes](../runtimes.md#chip-shares) |
 | `capacity_class` | `SPOT` (TPU) / `ON_DEMAND` | `reserved`, `on_demand`, `spot`, `flex_start` (`eyvan/records.py`) |
 | `max_retries` | `3` | retries for **lost capacity** attempts |
-| `max_preemption_retries` | `10` | restarts after spot reclamation — deliberately generous; reclamation is the cheap failure |
-| `max_failure_retries` | `0` | retries of the job's *own* failure — deliberately stingy; a non-zero exit usually repeats |
+| `max_preemption_retries` | `10` | restarts after spot reclamation - deliberately generous; reclamation is the cheap failure |
+| `max_failure_retries` | `0` | retries of the job's *own* failure - deliberately stingy; a non-zero exit usually repeats |
 | `secret_mounts` | `{}` | secret **references** resolved at dispatch into env vars; the reference is persisted, never the value |
-| `checkpointable` / `checkpoint_hook` / `checkpoint_output_uri` | `False` / — | the scheduler grants preemption-checkpoint time only when a real hook is named |
+| `checkpointable` / `checkpoint_hook` / `checkpoint_output_uri` | `False` / - | the scheduler grants preemption-checkpoint time only when a real hook is named |
 | `can_submit_children` | `False` | lets the job submit children under your identity (fan-out, coordinators) |
 | `dependencies` | `()` | packages installed on the cell before your callable loads |
 
 Note what `type` means for GPUs: it names the pool's accelerator (e.g.
-`nvidia-tesla-a100`), not a count of GPUs — one GPU VM is one pod.
+`nvidia-tesla-a100`), not a count of GPUs - one GPU VM is one pod.
 
-## `@execute` — the decorator
+## `@execute` - the decorator
 
 ```python
 @execute(TpuConfig(type="v6e-8", pods=4), workspace="src/")
@@ -86,7 +86,7 @@ result = run(epochs=3)      # blocks; live progress lines; returns your value
 
 - `config` must be an *instance* (a bare class raises `TypeError`).
 - `workspace=` ships a directory tree to the worker's working directory, extracted
-  before your callable imports — a research script can import its own modules with
+  before your callable imports - a research script can import its own modules with
   no image build. By default the decorated function's own directory ships;
   `workspace=False` opts out entirely.
 - The standalone callable is pickled (cloudpickle) and uploaded unsigned by
@@ -94,14 +94,14 @@ result = run(epochs=3)      # blocks; live progress lines; returns your value
   verification is not signature authentication or a sandbox.
   Identical callables deduplicate to one stored artifact; concurrent identical
   submissions are safe (the loser of the upload race verifies the winner's digest
-  and continues — pinned by tests in `tests/test_callable_execution.py`).
+  and continues - pinned by tests in `tests/test_callable_execution.py`).
 - Your callable's imports resolve **on the cell** (image packages +
   `dependencies` + whatever `workspace` shipped). The return value comes back
   through the artifact store.
-- A `PYTHONPATH` set in your client process does **not** travel to workers — the
+- A `PYTHONPATH` set in your client process does **not** travel to workers - the
   SDK warns.
 
-## `EyvanJob` — the detached handle
+## `EyvanJob` - the detached handle
 
 ```python
 job = run.submit(epochs=3)            # alias: run.remote(...)
@@ -113,7 +113,7 @@ job.result(timeout=3600)              # your value or EyvanJobError
 job.cancel()                          # durable cancel
 ```
 
-Errors: `EyvanJobError` (terminal failure — the message contains the provider's
+Errors: `EyvanJobError` (terminal failure - the message contains the provider's
 own sentence), `EyvanPlacementError` (actionable: names the types/fleets that
 *are* placeable and suggests `eyvan use FLEET`), `EyvanUnavailableError` (the
 plane could not be reached). `EyvanJob` has no `.base_url` attribute. Keep the
@@ -124,10 +124,10 @@ needs the resolved plane URL.
 
 Inside a running callable:
 
-- `report_progress(...)` (`eyvan/worker/runtime/progress.py`) — advisory
+- `report_progress(...)` (`eyvan/worker/runtime/progress.py`) - advisory
   self-reported progress to the plane via `EYVAN_PROGRESS_URL` +
   `EYVAN_MANAGED_RESULT_TOKEN`; stdlib-only, silent when nothing is listening.
-- `submit_child(...)` / `in_job_context()` — when the shape declared
+- `submit_child(...)` / `in_job_context()` - when the shape declared
   `can_submit_children=True`, the job holds a submission capability under *your*
   identity: children's `created_by` is the submitting human, not a service
   identity (proof P3).
@@ -138,13 +138,13 @@ All HTTP behavior lives in `eyvan/sdk/client/`:
 
 | module | what it does |
 |---|---|
-| `endpoint.py` | `ControlPlaneEndpoint` — validated absolute URL; `is_loopback` is the dev-plane signal; default `http://127.0.0.1:8080` |
+| `endpoint.py` | `ControlPlaneEndpoint` - validated absolute URL; `is_loopback` is the dev-plane signal; default `http://127.0.0.1:8080` |
 | `identity.py` | `Authorization: Bearer` takes precedence; else dev headers `X-Eyvan-User` / `X-Eyvan-Roles` / `X-Eyvan-Org` / `X-Eyvan-Project` (+ loopback local credential) |
 | `transport.py` | httpx sync/async; `EyvanHTTPError` keeps status + structured `detail`; 422 `extra_forbidden` is annotated as likely version skew; `EyvanUnavailableError` tells you to start `eyvan-server` |
 | `retry.py` | `RetryPolicy(max_attempts=3)`; retries 429/502/503/504; a 503 without `Retry-After` is not retried; honors capped `Retry-After` |
-| `idempotency.py` | stable `Idempotency-Key` reused across retry attempts — a transient retry cannot become a second mutation |
+| `idempotency.py` | stable `Idempotency-Key` reused across retry attempts - a transient retry cannot become a second mutation |
 | `sync.py` / `async_client.py` | `EyvanClient` and its async twin |
-| `callables.py` | `EyvanCallableSubmitter` — the submission boundary |
+| `callables.py` | `EyvanCallableSubmitter` - the submission boundary |
 
 Compatibility: requests carry `X-Eyvan-Client-Version`; a server with
 `EYVAN_MIN_CLIENT_VERSION` set answers an old SDK with `426` and

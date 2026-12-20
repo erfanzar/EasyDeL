@@ -7,8 +7,8 @@ automatic failover remain disabled.
 ## Context
 
 One plane serves one project well and serves it honestly. Two planes
-serving the same fleets — for locality, burst, or surviving a regional
-failure — introduce the hard problem: two authorities that can each say "I
+serving the same fleets - for locality, burst, or surviving a regional
+failure - introduce the hard problem: two authorities that can each say "I
 own this cell" with no third party to arbitrate. Split-brain capacity is
 not an availability risk; it is a billing event and a data-integrity event
 at once.
@@ -20,7 +20,7 @@ at once.
    from an external, quorum-backed lease/CAS service. The plane implements
    the *client* side of both, never the authority side.
 2. **Ownership is witnessed, not asserted.** A federated claim on a fleet or
-   cell is valid only with a witness record from the external service —
+   cell is valid only with a witness record from the external service -
    a lease with an epoch, renewable, and revocable by the quorum. A plane
    that cannot reach the witness cannot claim; it can only release.
 3. **Consistency follows the witness.** A plane reconciles its durable state
@@ -45,6 +45,6 @@ at once.
 
 Everything implementation-shaped: the PKI integration surface, the witness
 client, epoch reconciliation, and the failover runbook with its rehearsal
-matrix. Until then the honest statement — the one this package ships — is:
+matrix. Until then the honest statement - the one this package ships - is:
 one plane per fleet boundary, and if you need two, you need the external
 witness first.

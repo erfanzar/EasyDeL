@@ -7,9 +7,9 @@
 
 These wrappers add :class:`~spectrax.Module` awareness on top of JAX's
 autodiff primitives. For :func:`grad` and :func:`value_and_grad` the
-differentiation target is selected by ``wrt`` — a
+differentiation target is selected by ``wrt`` - a
 :class:`~spectrax.Selector` or any of its sugar forms (``"parameters"``,
-``("parameters", "batch_stats")``, etc.) — and is partitioned out of the
+``("parameters", "batch_stats")``, etc.) - and is partitioned out of the
 target :class:`~spectrax.Module`'s state via
 :meth:`Selector.partition_state <spectrax.Selector.partition_state>`. The
 non-target portion is captured as constant ``rest_state`` so JAX never
@@ -76,7 +76,7 @@ def value_and_grad(
     Module-aware analogue of :func:`jax.value_and_grad`. Internally,
     :func:`~spectrax.export` snapshots the target module, ``wrt``'s
     selector partitions the state into ``(target, rest)``, and
-    :func:`jax.value_and_grad` differentiates against ``target`` only —
+    :func:`jax.value_and_grad` differentiates against ``target`` only -
     ``rest`` is closed over as a non-traced constant. When the partition
     leaves nothing in ``rest`` (the common case of differentiating all
     parameters) the implementation falls back to a direct
@@ -185,7 +185,7 @@ def value_and_grad(
             non-target state, rebinds a fresh module, splices it into
             the user's positional arguments at ``idx``, and runs ``fn``
             inside the inside-transform thread-local. Returns
-            ``(value, (aux_or_None, rest_mutations))`` — the wrapper
+            ``(value, (aux_or_None, rest_mutations))`` - the wrapper
             always sets ``has_aux=True`` on the inner
             :func:`jax.value_and_grad` call so it can pass ``aux`` and
             the writes ``fn`` made to non-differentiated variables
@@ -364,7 +364,7 @@ def vjp(
       runs the forward pass and returns ``(out, pullback)`` (or
       ``(out, pullback, aux)`` when ``has_aux``).
     * **Decorator/wrapper**: ``spx.vjp(fn, has_aux=...)`` returns a
-      wrapper accepting positional primals — useful for building partial
+      wrapper accepting positional primals - useful for building partial
       VJPs with shared options.
 
     Module primals are exported to ``(GraphDef, State)`` and the pure
@@ -374,7 +374,7 @@ def vjp(
     their single-positional fast-path variants). ``mutable=`` controls
     which collections may be written back during the primal forward
     pass: when set, mutations are applied to the live module before
-    returning. The returned pullback is itself pure — it only computes
+    returning. The returned pullback is itself pure - it only computes
     cotangents and never re-mutates modules.
 
     Cotangents handed back are converted into user-friendly form by
@@ -452,7 +452,7 @@ def jvp(
     any pytree matching the module's state structure.
 
     ``mutable=`` controls write-back of module mutations performed
-    during the primal forward pass — those updates are applied to the
+    during the primal forward pass - those updates are applied to the
     live module via
     :func:`~spectrax.transforms.split_merge.apply_mutations` before
     returning. The tangent computation itself is always pure.
@@ -662,7 +662,7 @@ def _module_like_to_state(value: object) -> State:
     """Coerce a Module-shaped cotangent into the public :class:`~spectrax.State` form.
 
     JAX returns cotangents whose pytree structure matches the primal's
-    structure — so cotangents for a :class:`~spectrax.Module` primal
+    structure - so cotangents for a :class:`~spectrax.Module` primal
     arrive as a :class:`~spectrax.Module`-shaped object. This helper
     normalizes them to :class:`~spectrax.State` so users see one
     consistent cotangent type regardless of which internal autodiff
@@ -692,7 +692,7 @@ def _convert_direct_tangents(primals: tuple[object, ...], tangents: tuple[object
     When ``mutable=()`` :func:`vjp` / :func:`jvp` use the direct-JAX
     autodiff path that operates on the live :class:`~spectrax.Module`
     pytree directly. JAX's autodiff requires tangents whose pytree
-    structure matches the primal's — so :class:`~spectrax.State`-shaped
+    structure matches the primal's - so :class:`~spectrax.State`-shaped
     tangents must be re-bound onto a temporary module and re-flattened
     against the primal's treedef before being handed to JAX.
 

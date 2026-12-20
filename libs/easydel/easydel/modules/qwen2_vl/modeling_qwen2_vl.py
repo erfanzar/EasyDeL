@@ -1910,7 +1910,7 @@ class Qwen2VLModel(EasyDeLBaseModule):
         """Return the text token embedding from the wrapped language model.
 
         Returns:
-            spx.Module: ``self.language_model.get_embedding()`` — the
+            spx.Module: ``self.language_model.get_embedding()`` - the
             shared embedding used to project text token ids before
             visual fusion.
         """

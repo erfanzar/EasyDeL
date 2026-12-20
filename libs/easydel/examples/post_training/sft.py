@@ -24,7 +24,7 @@ How it works:
     2. The SFT trainer tokenizes each conversation using the model's
        chat template, masks out non-assistant tokens, and trains with
        standard next-token prediction loss.
-    3. No reward model, reference model, or generation is needed —
+    3. No reward model, reference model, or generation is needed -
        this is pure supervised learning on demonstrations.
 
 This is typically the first step in an RLHF pipeline: SFT → DPO/GRPO.

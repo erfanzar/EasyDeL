@@ -551,7 +551,7 @@ def _expert_tile_m(buffer_rows: int, num_experts: int) -> int:
     """Grouped-matmul ``block_m`` for stacked experts, from rows-per-expert.
 
     Every NON-EMPTY expert costs one full m-tile whichever way it is sliced, so
-    what sets the tile is how many rows an expert actually holds — not how tall
+    what sets the tile is how many rows an expert actually holds - not how tall
     the permuted buffer is. Those differ by orders of magnitude in MoE: with 256
     experts and top_k=6, a 2048-token prefill fills a 12288-row buffer but gives
     each expert only ~48 rows.
@@ -1390,7 +1390,7 @@ class BaseMoeModule(spx.Module, ABC):
                 axis_name: Physical mesh axis name as resolved from the
                     runtime sharding resolver (or ``None`` when the logical
                     axis does not exist).
-                group: Target bucket — one of ``"dp"``, ``"ep"`` or ``"tp"``.
+                group: Target bucket - one of ``"dp"``, ``"ep"`` or ``"tp"``.
             """
             if axis_name is None or axis_name in assigned_axes:
                 return
@@ -1479,10 +1479,10 @@ class BaseMoeModule(spx.Module, ABC):
         computing at home). It only composes with the SPMD stage-mesh layout
         where dp/fsdp/ep are distinct mesh axes:
 
-        * non-ring only — ring-of-experts all-gathers the batch over ep, the
+        * non-ring only - ring-of-experts all-gathers the batch over ep, the
           exact opposite placement;
         * ``fsdp_is_ep_bound`` must be ``False`` and ``sp_is_ep_bound`` must be
-          ``False`` or the sp axis of size 1 (the fold is then a no-op) — the
+          ``False`` or the sp axis of size 1 (the fold is then a no-op) - the
           folded 3-D expert mesh absorbs those axes into ep and has no
           distinct fsdp axis to co-shard the batch with;
         * ``use_expert_tensor_mode`` swaps ep onto tp and has no expert axis
@@ -1554,7 +1554,7 @@ class BaseMoeModule(spx.Module, ABC):
         axes: a dp-only spec replicates the whole global batch into every fsdp
         shard, and the permuted dispatch buffer inside the shard_map then
         scales as ``B*S*k`` rows per device instead of ``B/(dp*fsdp)*S*k``
-        (137 GB per core at B=512, S=8192, k=8, H=2048 — over the TPU int32
+        (137 GB per core at B=512, S=8192, k=8, H=2048 - over the TPU int32
         allocation bound). Mirroring the folded path, fsdp joins the batch
         axes whenever it is a distinct axis of the active mesh that is not
         bound to expert parallelism. Sequence sharding over sp is handled
@@ -1864,7 +1864,7 @@ class BaseMoeModule(spx.Module, ABC):
         layout tuple, so a model with many identical MoE layers computes and
         logs the estimate once per distinct configuration (not per layer or
         per step). Raises when the permuted dispatch buffer exceeds the TPU
-        int32 single-allocation bound — a config that can never compile.
+        int32 single-allocation bound - a config that can never compile.
 
         Args:
             global_tokens: Stage-global token count ``B * S`` seen by this
@@ -2522,7 +2522,7 @@ class BaseMoeModule(spx.Module, ABC):
             gated=gated,
         )
         # Resolve routing-strategy defaults (e.g. TOP_K weight renormalization) the same
-        # way the dense/standard paths do — the fused default path previously read the raw
+        # way the dense/standard paths do - the fused default path previously read the raw
         # self.moe_hooks and silently skipped the default refine/select hook, so TOP_K MoE
         # models relying on the framework default (Mixtral/Arctic, norm_topk_prob Qwen) were
         # not renormalizing top-k weights. _configure_hooks_for_routing_strategy returns
@@ -2832,7 +2832,7 @@ class BaseMoeModule(spx.Module, ABC):
         # Partition specs over the active expert layout. On MPMD stages this is
         # the folded 3D expert mesh; on SPMD (pp=1) it is the stage mesh,
         # where dp and fsdp are separate axes and the batch dimension must name
-        # both — otherwise dp=1/fsdp-dominant training meshes replicate the
+        # both - otherwise dp=1/fsdp-dominant training meshes replicate the
         # whole global batch into every shard of the region below. When sp > 1
         # is unbound, the sequence dimension similarly stays sharded over sp so
         # MoE does not all-gather the full sequence on entry.
@@ -2995,7 +2995,7 @@ class BaseMoeModule(spx.Module, ABC):
 
         # Mode-aware decode boundary: inside a ``decode_mode_specs()`` scope the
         # residual stream is replicated over TP (decode_hidden_state_axis=None),
-        # so the MoE block must EMIT replicated hidden — otherwise its
+        # so the MoE block must EMIT replicated hidden - otherwise its
         # tp-sharded output re-anchors the ~7/layer norm/qkv/router collectives
         # the decode layout removes (measured: constraint-only forcing made the
         # step WORSE, 435→482 collectives, because this producer didn't flip).
@@ -3153,7 +3153,7 @@ class BaseMoeModule(spx.Module, ABC):
 
         def _wspec_for(kernel_arg, direction):
             """Weight spec; quantized (codes, scales) tuples get a matching
-            spec tuple — scales ``[E, 1, N]`` drop the contraction-axis
+            spec tuple - scales ``[E, 1, N]`` drop the contraction-axis
             placement (its axis is size 1)."""
             if kernel_arg is None:
                 return None
@@ -4162,7 +4162,7 @@ class BaseMoeModule(spx.Module, ABC):
 
             if gather_expert_weights_over_fsdp:
                 # ZeRO-3 gather-at-use: rebuild the ep-local expert block from
-                # the fsdp shards once per layer invocation — outside any chunk
+                # the fsdp shards once per layer invocation - outside any chunk
                 # scan, so chunking never re-gathers per chunk. The all_gather's
                 # transpose is a psum_scatter over fsdp, so expert-weight
                 # gradients leave the shard_map already sharded like the
@@ -4225,7 +4225,7 @@ class BaseMoeModule(spx.Module, ABC):
                     That is deliberate: the tuned Pallas tiles, the v3 kernel
                     and the XLA ``ragged_dot`` path all keep working unchanged,
                     which is what lets quantization-aware training reach the
-                    experts at all — on a large mixture-of-experts model they
+                    experts at all - on a large mixture-of-experts model they
                     are the overwhelming majority of the parameters, and they
                     never flow through :class:`ParallelLinear`.
 
@@ -4268,14 +4268,14 @@ class BaseMoeModule(spx.Module, ABC):
                 With ep>1 the expert-sorted buffers keep their full static
                 length but only the leading ``sum(group_sizes)`` rows belong to
                 this shard's experts; the grouped-matmul kernels never *write*
-                the remaining rows — forward or backward — so on TPU that tail
+                the remaining rows - forward or backward - so on TPU that tail
                 holds whatever the buffer held, including NaNs (see the ring
                 combine note below). The forward is protected (non-ring:
                 ``ragged_all_to_all`` sends only the leading rows; ring: the
                 explicit ``local_mask``), but the BACKWARD was not:
                 ``back_grouped_matmul`` leaves the tail of ``d(x_rows)`` /
                 ``d(intermediate)`` unwritten, and the sort-VJP scatter then
-                routes that garbage into real token cotangents — the "M3" NaN
+                routes that garbage into real token cotangents - the "M3" NaN
                 (finite loss, non-finite grads, ep>1 meshes only; the top MoE
                 layer's weight grads stay finite while its d(x) is NaN).
                 Masking the gmm operands on the valid prefix is a forward
@@ -4306,7 +4306,7 @@ class BaseMoeModule(spx.Module, ABC):
 
                 Applies gate/up (or fused gate-up) grouped matmuls with their
                 biases, the configured activation, the down grouped matmul,
-                the TP ``psum_scatter`` reduction, and the down bias — exactly
+                the TP ``psum_scatter`` reduction, and the down bias - exactly
                 the single-pass pipeline between token permutation and the
                 combine, shared by the chunked and single-pass dispatch paths.
 
@@ -4342,8 +4342,8 @@ class BaseMoeModule(spx.Module, ABC):
                     fuse_act: str | None = None,
                     fuse_act_params: tuple[float, ...] | None = None,
                 ):
-                    """Dense bf16 grouped matmul, or — when the kernel is a
-                    quantized ``(codes, scales)`` pair from ``kernel_view()`` —
+                    """Dense bf16 grouped matmul, or - when the kernel is a
+                    quantized ``(codes, scales)`` pair from ``kernel_view()`` -
                     the v3 grouped matmul's native quantised-weight path:
                     int8/int4 codes dequantised in-VMEM against per-channel
                     scales (measured 1.9-2.1x over bf16 at decode shapes and
@@ -4489,7 +4489,7 @@ class BaseMoeModule(spx.Module, ABC):
                         on_pallas = jax.default_backend() == "tpu" and not self.config.moe_force_xla_gmm
                         # Explicit whole-K/whole-N tiles beat the auto-tiler by
                         # ~10x at MoE shapes, but Mosaic requires 128-aligned
-                        # slice shapes — non-aligned contractions (e.g. a
+                        # slice shapes - non-aligned contractions (e.g. a
                         # tp-sharded down projection with local k=192) must
                         # fall back to the auto-tiler.
                         tile_m = _expert_tile_m(expected_rows if expected_rows is not None else rows.shape[0], n_groups)
@@ -4752,11 +4752,11 @@ class BaseMoeModule(spx.Module, ABC):
                 4. ``local_permute`` re-sorts the received rows by local
                    expert id; the valid rows form the leading prefix, the
                    buffer slack is a zero/garbage tail that every grouped
-                   matmul masks away (``_mask_dispatch_tail``) — on TPU the
+                   matmul masks away (``_mask_dispatch_tail``) - on TPU the
                    kernels never write rows past ``sum(group_sizes)``, so the
                    tail must be assumed garbage in forward AND backward.
                 5. ``_expert_ffn`` (optionally chunk-scanned over the received
-                   rows when ``moe_chunk_size`` is set — the a2a stays outside
+                   rows when ``moe_chunk_size`` is set - the a2a stays outside
                    the scan) computes the expert outputs.
                 6. Local unsort + COMBINE ``ragged_all_to_all`` (the transposed
                    traffic matrix) returns each row to its home shard at its
@@ -4869,7 +4869,7 @@ class BaseMoeModule(spx.Module, ABC):
 
                     Forward no-op (the tail is already zero on backends that
                     honor the a2a/gmm zero-fill), but its transpose zeroes the
-                    corresponding cotangent rows — on TPU the unwritten tails
+                    corresponding cotangent rows - on TPU the unwritten tails
                     of ``ragged_all_to_all`` transposes and grouped-matmul
                     backward outputs hold garbage that the sort/scatter
                     transposes would otherwise route into real token
@@ -5120,7 +5120,7 @@ class BaseMoeModule(spx.Module, ABC):
             if self.config.use_ring_of_experts:
                 # The unpermute + expert-axis ``psum_scatter`` combine below sums every
                 # row across expert shards, so only the shard that OWNS a token's expert
-                # may carry a nonzero value — the non-local tail (rolled expert ids
+                # may carry a nonzero value - the non-local tail (rolled expert ids
                 # ``>= experts_per_shard``) MUST be exactly zero. The down grouped_matmul
                 # is *supposed* to zero rows past ``sum(local group_sizes)``, but that
                 # implicit zeroing is not guaranteed on every backend: XLA:CPU honors it,
@@ -5372,7 +5372,7 @@ class BaseMoeModule(spx.Module, ABC):
             the defaults.
 
         **Routing scores seen by hooks:** the fused and dense engines both hand
-        ``before_topk`` and ``select_hook`` the *normalized* gate scores — the
+        ``before_topk`` and ``select_hook`` the *normalized* gate scores - the
         output of ``normalize_gate_logits`` when the model sets it, otherwise
         the float32 softmax of the (``after_gate``-processed) logits. Raw
         logits are only returned as the auxiliary output.

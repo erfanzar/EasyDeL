@@ -31,7 +31,7 @@ def relu(x: ArrayLike) -> Array:
         x: Input array of any shape and floating-point dtype.
 
     Returns:
-        ``jax.nn.relu(x)`` — same shape and dtype as ``x``.
+        ``jax.nn.relu(x)`` - same shape and dtype as ``x``.
     """
     return jax.nn.relu(x)
 
@@ -192,7 +192,7 @@ def glu(x: ArrayLike, axis: int = -1) -> Array:
 def hard_sigmoid(x: ArrayLike) -> Array:
     """Piecewise-linear approximation of the sigmoid.
 
-    Equals ``relu6(x + 3) / 6`` — clamps to ``[0, 1]`` and avoids the
+    Equals ``relu6(x + 3) / 6`` - clamps to ``[0, 1]`` and avoids the
     exponential. Useful on hardware where ``exp`` is expensive (e.g. some
     quantized inference paths).
 
@@ -206,7 +206,7 @@ def hard_sigmoid(x: ArrayLike) -> Array:
 
 
 def hard_tanh(x: ArrayLike) -> Array:
-    """Clipped linear in ``[-1, 1]`` — i.e. ``clip(x, -1, 1)``.
+    """Clipped linear in ``[-1, 1]`` - i.e. ``clip(x, -1, 1)``.
 
     Args:
         x: Input array.
@@ -240,7 +240,7 @@ def hard_swish(x: ArrayLike) -> Array:
         x: Input array of any shape and floating-point dtype.
 
     Returns:
-        ``jax.nn.hard_silu(x)`` — same shape and dtype as ``x``.
+        ``jax.nn.hard_silu(x)`` - same shape and dtype as ``x``.
     """
     return jax.nn.hard_silu(x)
 
@@ -260,7 +260,7 @@ def mish(x: ArrayLike) -> Array:
 
 
 def soft_sign(x: ArrayLike) -> Array:
-    """``x / (1 + |x|)`` — a smooth, bounded alternative to ``tanh``.
+    """``x / (1 + |x|)`` - a smooth, bounded alternative to ``tanh``.
 
     Args:
         x: Input array.

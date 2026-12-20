@@ -21,8 +21,8 @@ type Bucket = DeviceObservation["series"][number];
 const bucketColumns = [
   U.col<Bucket>("bucket", "Bucket", (_, i) => i + 1),
   U.col<Bucket>("samples", "Samples", (point) => point?.samples ?? "Gap"),
-  U.col<Bucket>("duty", "Duty cycle", (point) => (point ? quantity(point.duty_cycle_percent, "%") : "—")),
-  U.col<Bucket>("memory", "HBM used", (point) => (point ? memory(point.hbm_used_bytes) : "—")),
+  U.col<Bucket>("duty", "Duty cycle", (point) => (point ? quantity(point.duty_cycle_percent, "%") : "-")),
+  U.col<Bucket>("memory", "HBM used", (point) => (point ? memory(point.hbm_used_bytes) : "-")),
 ];
 
 function DeviceReadings({ device }: { device: DeviceObservation }) {
@@ -34,7 +34,7 @@ function DeviceReadings({ device }: { device: DeviceObservation }) {
       </h3>
       <p className="panel-note">
         Source: {device.source} · Last sample: {device.latest_at ?? "Unknown"}
-        {device.stale && <strong> · Stale — last reading may no longer reflect device activity</strong>}
+        {device.stale && <strong> · Stale - last reading may no longer reflect device activity</strong>}
       </p>
       {U.kvGrid("run-stats", [
         ["Available", flag(latest.available)],

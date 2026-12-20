@@ -54,7 +54,7 @@ class MultiheadAttention(Module):
     relative to the current write index (additive triangular mask).
 
     Mutability: cache writes require ``mutable="cache"`` on the
-    surrounding transform — the cache cells are :class:`~spectrax.Buffer`
+    surrounding transform - the cache cells are :class:`~spectrax.Buffer`
     s with kind ``"cache"`` to make that explicit.
     """
 
@@ -214,7 +214,7 @@ class MultiheadAttention(Module):
         Splits the trailing ``embed_dim`` axis into
         ``(num_heads, head_dim)`` and then swaps the new
         ``num_heads`` axis with the ``seq`` axis so head dimensions
-        sit in front of the sequence — the layout expected by
+        sit in front of the sequence - the layout expected by
         :func:`scaled_dot_product_attention`.
 
         Args:
@@ -233,7 +233,7 @@ class MultiheadAttention(Module):
             x: Tensor with shape ``(..., num_heads, seq, head_dim)``.
 
         Returns:
-            ``(..., seq, embed_dim)`` — the per-head outputs are
+            ``(..., seq, embed_dim)`` - the per-head outputs are
             concatenated along the trailing axis.
         """
         *batch, _, seq, _ = x.shape

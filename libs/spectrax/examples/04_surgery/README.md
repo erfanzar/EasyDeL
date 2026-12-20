@@ -1,4 +1,4 @@
-# 04 — Model Surgery
+# 04 - Model Surgery
 
 Hands-on recipes for editing a live spectrax :class:`Module`:
 selectors, LoRA injection, FP8 casts, gradient freezing, and

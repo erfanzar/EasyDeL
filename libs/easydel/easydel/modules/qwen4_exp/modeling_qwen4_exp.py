@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-Exp — hybrid GatedDeltaNet/QSA MoE with hyper-connections.
+"""Qwen4-Exp - hybrid GatedDeltaNet/QSA MoE with hyper-connections.
 
 JAX port of the reference (``transformers.models.qwen4_exp``), composed from
 shared EasyDeL layers rather than model-local reimplementations:
@@ -27,7 +27,7 @@ shared EasyDeL layers rather than model-local reimplementations:
 - MoE: fused-expert SwiGLU stack + softmax top-k router + sigmoid-gated
   shared expert.
 - Hyper-connections: :class:`GatedResidual` (``layers/residual``). The
-  model-level ``hyper_connection_mixer`` doubles as the final norm/collapse —
+  model-level ``hyper_connection_mixer`` doubles as the final norm/collapse -
   the checkpoint carries no separate final norm.
 - PLE: hashed n-gram embeddings (:class:`NGramEmbed`) injected on
   ``ple_layer_ids`` (1-indexed, linear-attention layers only).
@@ -222,7 +222,7 @@ class Qwen4ExpGatedDeltaNet(Qwen3NextLinearAttention):
 
     The released checkpoint stores separate ``in_proj_qkv`` / ``in_proj_z`` /
     ``in_proj_b`` / ``in_proj_a`` (plain contiguous ``[q | k | v]``, no
-    per-head interleave) — exactly the shared module's
+    per-head interleave) - exactly the shared module's
     ``linear_attention_separate_proj`` mode; the only delta is the
     output-gate norm activation (``output_gate_type``, sigmoid here).
     """
@@ -276,7 +276,7 @@ class Qwen4ExpAttention(Qwen3NextFullAttention):
 
     The indexer scores mean-pooled key blocks and produces an additive
     per-query bias (0 for selected, -inf otherwise) that is passed to the
-    attention kernel alongside the standard mask path — the cache/mask
+    attention kernel alongside the standard mask path - the cache/mask
     machinery is never modified, so this composes with paged/prefill/decode
     exactly like the dense parent. Raw indexer keys are cached (unnormed,
     unroped) alongside the KV cache so decode steps score the whole prefix.
@@ -1387,7 +1387,7 @@ class Qwen4ExpTextModelOutputWithPast(ModelOutput):
     Attributes:
         last_hidden_state: Collapsed hidden states ``[B, S, hidden]``.
         last_stream_state: Pre-collapse residual streams
-            ``[B, S, hc * hidden]`` — the MTP head's input.
+            ``[B, S, hc * hidden]`` - the MTP head's input.
         rope_deltas: mRoPE position deltas for generation, ``[B, 1]``.
         indexer_aux_loss: Unscaled sum of the main decoder layers' QSA indexer KL terms, or None
             when disabled/cached. Incomplete tail blocks are not ranked and do not enter this objective.
@@ -1543,7 +1543,7 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
             ``(transformer_config, hybrid_config, extras)``: the QSA-layer KV
             cache config, the linear-layer GDN state config (whose
             ``head_dim``/``num_attention_heads``/``d_state`` carry the *linear*
-            dims — the linear view init reads them), and the QSA/PLE extras
+            dims - the linear view init reads them), and the QSA/PLE extras
             for :meth:`Qwen4ExpCache.init_cache`.
         """
         config = self.config
@@ -1954,7 +1954,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpOperationsCacheMixin, BaseCausalLMModule[Qwen
 
 
 class Qwen4ExpVisionTransformer(Qwen3VisionTransformerPretrainedModel):
-    """Qwen4-Exp vision tower — the shared Qwen3-VL tower with the Qwen4 config."""
+    """Qwen4-Exp vision tower - the shared Qwen3-VL tower with the Qwen4 config."""
 
     config_class = Qwen4ExpVisionConfig
 
@@ -2044,7 +2044,7 @@ class Qwen4ExpModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
                 ``_q_segment_ids`` or ``q_positions``.
 
         Returns:
-            ``(position_ids, mrope_position_deltas)`` — ``[3, B, T]`` and
+            ``(position_ids, mrope_position_deltas)`` - ``[3, B, T]`` and
             ``[B, 1]``.
         """
         return _qwen4_get_rope_index(

@@ -33,11 +33,11 @@ tokens in a single pipelined pallas grid, using the schedule table from
 :mod:`gdn_compute_schedule_v2` to dispatch each grid iteration to the
 correct code path:
 
-* **Regular prefill** — chunkwise WY-form reduction of the GDR recurrence
+* **Regular prefill** - chunkwise WY-form reduction of the GDR recurrence
   for a single request, producing the chunk output and updated state.
-* **Transition prefill** — token-by-token math for sublane rows that
+* **Transition prefill** - token-by-token math for sublane rows that
   straddle a sequence (or decode/prefill) boundary.
-* **Decode** — per-token recurrent update plus output emission for a
+* **Decode** - per-token recurrent update plus output emission for a
   batch of single-token requests.
 
 Public entry point: :func:`recurrent_scan` (jit-compiled wrapper).

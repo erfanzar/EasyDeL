@@ -111,8 +111,8 @@ def test_mtp_reset_request_prevents_cross_request_leak():
 def test_mtp_cache_leaks_without_reset_boundary():
     """Sanity anchor: without the reset boundary, request A pollutes request B.
 
-    This locks in that the regression above is real — the two B distributions
-    genuinely diverge when request A's K/V is left in the cache — so the
+    This locks in that the regression above is real - the two B distributions
+    genuinely diverge when request A's K/V is left in the cache - so the
     ``reset_request`` assertion is meaningful rather than tautological.
     """
     model = _tiny_mtp_model()

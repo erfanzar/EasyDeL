@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":class:`Optimizer` — a pytree-registered wrapper around :mod:`optax`.
+""":class:`Optimizer` - a pytree-registered wrapper around :mod:`optax`.
 
 A pytree-registered wrapper around :mod:`optax` for spectrax's module/state
 split: the optimizer is a JAX pytree, so it flows through
@@ -11,7 +11,7 @@ other transforms without special handling. Its dynamic children are
 the optax state and the step counter; the gradient transformation and
 selector are carried as static aux (JAX never traces them).
 
-The public update is **functional** — :meth:`Optimizer.update` takes
+The public update is **functional** - :meth:`Optimizer.update` takes
 the current trainable :class:`~spectrax.State` plus grads and returns
 the *new* parameters / optimizer pair, without mutating anything. That's
 what makes it safe to compile: jit has to be able to re-run the same
@@ -98,22 +98,22 @@ class Optimizer:
 
     Holds:
 
-    * ``tx`` — a :class:`optax.GradientTransformation` (static aux).
-    * ``selector`` — a :class:`~spectrax.Selector` picking the
+    * ``tx`` - a :class:`optax.GradientTransformation` (static aux).
+    * ``selector`` - a :class:`~spectrax.Selector` picking the
       trainable subset (static aux).
-    * ``opt_state`` — the optax state pytree (dynamic children).
-    * ``step`` — a scalar JAX int tracking call count (dynamic child).
+    * ``opt_state`` - the optax state pytree (dynamic children).
+    * ``step`` - a scalar JAX int tracking call count (dynamic child).
 
     Construct with :meth:`Optimizer.create` (reads the initial trainable
     :class:`State` off a live module) or with the bare constructor
     (mostly used by :meth:`tree_unflatten`).
 
-    Uses ``__slots__`` to skip the per-instance ``__dict__`` allocation
-    — the Optimizer is flattened/unflattened once per jit call in a
+    Uses ``__slots__`` to skip the per-instance ``__dict__`` allocation -
+    the Optimizer is flattened/unflattened once per jit call in a
     hot training loop, so the fixed-slot layout meaningfully reduces
     per-step dispatch overhead versus a plain class.
 
-    Example — jittable training step::
+    Example - jittable training step::
 
         opt = spx.contrib.Optimizer.create(model, optax.adamw(3e-4))
 
@@ -126,7 +126,7 @@ class Optimizer:
             new_parameters, new_opt = opt.update(parameters, grads)
             return loss, new_parameters, new_opt
 
-    Example — eager loop::
+    Example - eager loop::
 
         opt = spx.contrib.Optimizer.create(model, optax.adamw(3e-4))
         for x, y in batches:
@@ -173,8 +173,8 @@ class Optimizer:
         """Build an :class:`Optimizer` whose optax state is sized to ``wrt``.
 
         Exports the live module, partitions its :class:`State` by
-        ``wrt``, and runs ``tx.init`` on the trainable portion *only*
-        — so Adam moments, SGD velocities, etc. exist only for the
+        ``wrt``, and runs ``tx.init`` on the trainable portion *only* -
+        so Adam moments, SGD velocities, etc. exist only for the
         parameters that will actually be differentiated.
 
         Args:
@@ -232,7 +232,7 @@ class Optimizer:
     def apply_eager(self, module: Module, grads: State) -> Optimizer:
         """Eager-mode sugar: run :meth:`update` and write results back to ``module``.
 
-        Not safe inside a transform — it mutates the live module via
+        Not safe inside a transform - it mutates the live module via
         :func:`spectrax.update`. Use this in hand-rolled Python loops
         where you don't want to thread ``parameters`` through yourself.
 
@@ -256,12 +256,12 @@ class Optimizer:
         """Pytree flatten: expose ``opt_state`` and ``step`` as dynamic leaves.
 
         The optax transformation and the selector are carried as
-        static ``aux_data`` — they must be hashable (optax
+        static ``aux_data`` - they must be hashable (optax
         transformations are namedtuple-shaped so comparing by identity
         is enough; spectrax :class:`Selector` s are frozen dataclasses).
 
         Returns:
-            ``((opt_state, step), (tx, selector))`` — JAX's flatten
+            ``((opt_state, step), (tx, selector))`` - JAX's flatten
             convention.
         """
         return (self.opt_state, self.step), (self.tx, self.selector)
@@ -296,7 +296,7 @@ class MultiOptimizer:
     Per-slice selectors are resolved against the live module at
     :meth:`create` time and cached as a frozenset of ``(kind, path)``
     tuples per sub, so :meth:`update` can run entirely from
-    :class:`State` + frozenset lookups with no further module walks —
+    :class:`State` + frozenset lookups with no further module walks -
     safe inside :func:`jax.jit` / :func:`spectrax.jit`.
 
     The cached path frozensets are carried as static pytree aux (so
@@ -335,7 +335,7 @@ class MultiOptimizer:
         """Build one :class:`Optimizer` per ``(selector, tx)`` pair.
 
         Each selector is applied to ``module`` once to produce the
-        frozenset of owned ``(kind, path)`` pairs — cached as static
+        frozenset of owned ``(kind, path)`` pairs - cached as static
         aux so downstream updates don't touch the live module.
 
         Args:
@@ -369,7 +369,7 @@ class MultiOptimizer:
         order passed to :meth:`create`.
 
         Args:
-            parameters: Full trainable :class:`State` — union of every
+            parameters: Full trainable :class:`State` - union of every
                 sub's owned slice. Leaves outside every sub's
                 ownership pass through unchanged.
             grads: Gradient :class:`State` shaped like ``parameters``.
@@ -420,7 +420,7 @@ class MultiOptimizer:
         flattening recursively produces a flat list of optax leaves.
 
         Returns:
-            ``(tuple_of_subs, owned_paths)`` — JAX's flatten convention.
+            ``(tuple_of_subs, owned_paths)`` - JAX's flatten convention.
         """
         return tuple(self.subs), self.owned_paths
 

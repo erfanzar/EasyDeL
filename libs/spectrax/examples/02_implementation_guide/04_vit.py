@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Minimal Vision Transformer (ViT) written from scratch.
 
-Self-contained — nothing imported from :mod:`examples.models`.
+Self-contained - nothing imported from :mod:`examples.models`.
 Demonstrates the canonical ViT pipeline end to end:
 
 * **patch embed** via a :math:`p \\times p` strided

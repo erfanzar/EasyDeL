@@ -5,7 +5,7 @@
 """:class:`PipelineSequential`: explicit stage container.
 
 The primary way to declare pipeline stages in spectrax. Each positional
-argument to the constructor is a distinct stage — the modules run
+argument to the constructor is a distinct stage - the modules run
 sequentially in eager mode (identical to :class:`spectrax.nn.Sequential`),
 and under :func:`spectrax.runtime.sxcall` each stage becomes one
 logical MPMD stage.
@@ -32,7 +32,7 @@ class PipelineSequential(Module):
 
     Constructed with a positional list of sub-modules; each one is a
     stage. In eager mode and on a single device, acts identically to
-    :class:`spectrax.nn.Sequential` — calls each stage in order,
+    :class:`spectrax.nn.Sequential` - calls each stage in order,
     threading the output of stage *k* into the input of stage *k+1*.
 
     Under :func:`spectrax.runtime.sxcall`, the container's stage count

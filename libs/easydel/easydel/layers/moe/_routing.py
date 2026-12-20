@@ -22,7 +22,7 @@ The pipeline, in order:
 1. Turn router logits into scores (``sigmoid``, ``softmax``, or pass through
    already-scored logits).
 2. Add the selection bias, if any (per expert, or per token and expert).
-   **The bias steers selection only** — the returned weights are gathered from
+   **The bias steers selection only** - the returned weights are gathered from
    the *unbiased* scores. This is what makes the routing auxiliary-loss-free:
    the bias moves load between experts without perturbing the values that
    reach the combine.
@@ -484,7 +484,7 @@ def moe_group_topk_select(
 
     Usable directly as a :attr:`MoeFusedHooks.select_hook` via
     ``functools.partial``. Bind ``e_score_correction_bias`` to the *live*
-    parameter value inside ``forward`` — binding it once at construction time
+    parameter value inside ``forward`` - binding it once at construction time
     freezes the zero-initialised tensor and silently disables load balancing.
 
     Settings by family:

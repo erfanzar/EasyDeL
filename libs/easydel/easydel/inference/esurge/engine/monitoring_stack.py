@@ -579,7 +579,7 @@ class MonitoringStack:
         if "eyvan_track" in out and "eyvan_run_id" in out:
             run_name = getattr(getattr(exporter, "run", None), "name", None)
             self._info(
-                " Eyvan tracking active: %s (run_id=%s%s) — view with `eyvan dashboard`",
+                " Eyvan tracking active: %s (run_id=%s%s) - view with `eyvan dashboard`",
                 out["eyvan_track"],
                 out["eyvan_run_id"],
                 f", name={run_name}" if run_name else "",

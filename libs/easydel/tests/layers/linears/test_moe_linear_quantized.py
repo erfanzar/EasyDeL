@@ -49,7 +49,7 @@ class TestConfigDefaults:
     """The CHANNELWISE config with default (None) fields must convert."""
 
     def test_quantization_supported_with_default_bits(self):
-        """``bits=None`` is the CHANNELWISE default and resolves to 8 — the
+        """``bits=None`` is the CHANNELWISE default and resolves to 8 - the
         support probe must not TypeError on every quantizer walk."""
         layer = _dense()
         config = QuantizationConfig(dtype=QuantizationType.CHANNELWISE)

@@ -16,11 +16,11 @@
 
 The SPMD hot path passes the model state as a flat tuple of leaves; every
 compiled-call dispatch pays a fixed per-leaf host cost (~3.3us/leaf on TPU),
-which for a 48-layer model (~700 leaves) is ~2.3ms per decode step — the
+which for a 48-layer model (~700 leaves) is ~2.3ms per decode step - the
 dominant host cost of the step.
 
 :class:`StatePacker` reduces the leaf count by stacking groups of identical
-leaves (same shape, dtype and sharding — e.g. one tensor kind across the 48
+leaves (same shape, dtype and sharding - e.g. one tensor kind across the 48
 layers) into single ``[group, ...]`` device buffers.  Grouping is purely
 structural, so every model family works unchanged: hybrid stacks per layer
 type, quantized (codes, scales) pairs form their own groups, VLM towers
@@ -34,7 +34,7 @@ small per-layer tensors (norms, projections, biases) and skips huge groups
 (stacked MoE expert tables) whose dispatch share is small anyway.
 
 Unpacking happens INSIDE the compiled function (static slices of an
-invariant input — views, no copies), so consumers see the original leaf
+invariant input - views, no copies), so consumers see the original leaf
 tuple order exactly.
 """
 
@@ -152,7 +152,7 @@ class StatePacker:
     def pack(self, leaves: tp.Sequence[jax.Array]) -> tuple[jax.Array, ...]:
         """Stack grouped leaves into device buffers; pass singles through.
 
-        Runs real device work (one stack per group) — call at load/weight-swap
+        Runs real device work (one stack per group) - call at load/weight-swap
         time, never on the hot path.
 
         Args:
@@ -175,7 +175,7 @@ class StatePacker:
         """Restore the original leaf tuple from packed args (traceable).
 
         Inside a jit the per-leaf ``group[i]`` reads are static slices of an
-        invariant input — XLA folds them into consumers with no copies.
+        invariant input - XLA folds them into consumers with no copies.
 
         Args:
             packed: The tuple produced by :meth:`pack` (or matching tracers).

@@ -86,7 +86,7 @@ class Linear(Module):
                 ``None``; resolved via :func:`resolve_rngs`.
             w_init: Weight initializer. Defaults to
                 :func:`~spectrax.init.kaiming_uniform` with the
-                ``"linear"`` gain (i.e. unit gain — a plain
+                ``"linear"`` gain (i.e. unit gain - a plain
                 Glorot-style Kaiming uniform sized for a linear layer
                 with no following non-linearity).
             b_init: Bias initializer. Defaults to
@@ -176,7 +176,7 @@ class Bilinear(Module):
     Implements ``y[..., o] = sum_ij x1[..., i] * W[i, j, o] * x2[..., j]
     + b[o]``, computed via :func:`jax.numpy.einsum` with the equation
     ``"...i,ijo,...j->...o"``. Use it for learned feature-feature
-    products — e.g. encoder/decoder mixing, score functions, or
+    products - e.g. encoder/decoder mixing, score functions, or
     second-order feature crosses.
 
     The leading shapes of ``x1`` and ``x2`` broadcast under standard

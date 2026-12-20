@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":func:`sxstage_iter` — marker primitive for stage boundaries.
+""":func:`sxstage_iter` - marker primitive for stage boundaries.
 
 A user writes one model body, inserting :func:`sxstage_iter`
 between layers to declare pipeline-stage cut points::
@@ -15,7 +15,7 @@ between layers to declare pipeline-stage cut points::
         h = blocks_b(h)
         return head(h)
 
-At trace time the marker is an identity — the model runs unchanged on
+At trace time the marker is an identity - the model runs unchanged on
 a single device. When the function is passed to
 :func:`~spectrax.runtime.mpmd.sxjit` (or executed via
 :func:`~spectrax.runtime.mpmd.sxcall`), the tracer detects the markers
@@ -238,7 +238,7 @@ def _normalize_edge_sharding(sharding: object) -> PartitionSpec | None:
 def sxstage_iter(x: object, *, stage: int | None = None, sharding: object = None) -> object:
     """Declare a pipeline-stage boundary in the traced function.
 
-    Functionally the identity — the marker survives in the jaxpr but
+    Functionally the identity - the marker survives in the jaxpr but
     lowers to a pass-through at MLIR time so single-device execution is
     unaffected. When the enclosing function is processed by
     :func:`~spectrax.runtime.mpmd.sxjit` /
@@ -253,7 +253,7 @@ def sxstage_iter(x: object, *, stage: int | None = None, sharding: object = None
     Args:
         x: The activation(s) to flag as the end-of-stage boundary.
         stage: Optional integer hint for the stage index (for
-            validation / debugging). Pure annotation — not read by the
+            validation / debugging). Pure annotation - not read by the
             clustering algorithm, which partitions purely by the
             sequence in which markers appear.
         sharding: Optional edge ``PartitionSpec`` for the activation
@@ -275,7 +275,7 @@ def sxstage_iter(x: object, *, stage: int | None = None, sharding: object = None
 def _mpmd_stage_iter_impl(*args, stage, sharding, treedef):
     """Concrete-evaluation rule for :data:`sxstage_iter_p`.
 
-    Returns ``args`` verbatim — at trace-less / eager dispatch the
+    Returns ``args`` verbatim - at trace-less / eager dispatch the
     marker has no observable effect, so single-device runs match the
     unmarked function exactly. The ``stage``, ``sharding`` and
     ``treedef`` parameters are pure metadata consumed only by the MPMD
@@ -334,7 +334,7 @@ ad.deflinear2(sxstage_iter_p, _mpmd_stage_iter_transpose)
 def _mpmd_stage_iter_lowering(ctx, *args, stage, sharding, treedef):
     """MLIR lowering rule for :data:`sxstage_iter_p`.
 
-    Emits no HLO of its own — the marker's operands are returned as
+    Emits no HLO of its own - the marker's operands are returned as
     its results, so XLA sees only a pass-through and the compiled
     program matches the unmarked function. The MPMD compiler removes
     these primitives before lowering when it splits the jaxpr by
@@ -1343,7 +1343,7 @@ def cluster_jaxpr_by_markers(
       marker invars are appended so the next stage receives them.
     * **Eqns**: the subsequence of ``jaxpr.eqns`` lying between two
       consecutive markers, with marker eqns excluded.
-    * **Constvars**: inherited from the parent ``jaxpr`` — each sub-
+    * **Constvars**: inherited from the parent ``jaxpr`` - each sub-
       jaxpr may refer to any of the parent's constants.
 
     The final sub-jaxpr's outvars include the parent ``jaxpr.outvars``.
@@ -1366,7 +1366,7 @@ def cluster_jaxpr_by_markers(
 
     Notes:
         ``read_after[i]`` caches the set of vars that are read at or
-        after eqn ``i`` — used to pick each cluster's outvars from its
+        after eqn ``i`` - used to pick each cluster's outvars from its
         downstream-live set. ``defined_up_to[i]`` mirrors that from the
         other direction: the set of vars available *before* executing
         eqn ``i`` (jaxpr invars are defined from the start).
@@ -1374,7 +1374,7 @@ def cluster_jaxpr_by_markers(
         When a cluster ends at a marker eqn, the eqn itself is stripped
         but its outvar still appears as a consumer in subsequent
         clusters. Because the marker is an identity, we route its
-        invars directly through in place of its outvars — numerically
+        invars directly through in place of its outvars - numerically
         identical and avoids needing a pass-through eqn.
     """
     marker_positions = _sxstage_iter_positions(jaxpr, ignore_region_local_markers=ignore_region_local_markers)
@@ -1448,7 +1448,7 @@ def cluster_jaxpr_by_markers(
         skipping equations whose outputs are already locally defined,
         whose input is the original jaxpr's invars/constvars, or which
         cross an :data:`sxstage_iter_p` boundary (which is the
-        cluster's seam — recomputing across it would re-run the
+        cluster's seam - recomputing across it would re-run the
         upstream stage). Output is accumulated into the ``out`` dict
         keyed by equation ``id`` so the same equation isn't added
         twice.
@@ -1613,7 +1613,7 @@ def split_by_markers(
     Returns a list of per-stage Python callables. Each callable takes
     the stage's input activations (as positional arrays) and returns
     the stage's output activations. Constants captured by tracing
-    are baked in — the caller does not need to pass them.
+    are baked in - the caller does not need to pass them.
 
     Args:
         fn: The user's model function. Must use
@@ -1625,7 +1625,7 @@ def split_by_markers(
             construction).
 
     Returns:
-        ``list[Callable]`` — one per stage, in execution order. If
+        ``list[Callable]`` - one per stage, in execution order. If
         ``return_clusters=True``, returns
         ``(list[Callable], list[Jaxpr], consts)``.
     """

@@ -14,7 +14,7 @@
 
 """Tile-lang grouped matmul (v1 + v2).
 
-``grouped_matmulv2`` has the same numerics as v1 in the XLA reference —
+``grouped_matmulv2`` has the same numerics as v1 in the XLA reference -
 the version split is about tiling heuristics, which the tile-lang tile
 picker handles adaptively. Both names register here.
 """
@@ -67,7 +67,7 @@ def _check_common_options(preferred_element_type, tiling, interpret, precision):
     Args:
         preferred_element_type: Output accumulation dtype.  Only
             ``jnp.float32`` is currently accepted.
-        tiling: Tile-size hint.  Accepted but ignored — tile sizes are
+        tiling: Tile-size hint.  Accepted but ignored - tile sizes are
             determined automatically by the kernel.
         interpret: Must be ``False``; interpreted mode is not supported.
         precision: Must be ``jax.lax.Precision.DEFAULT``; custom precision
@@ -119,7 +119,7 @@ def grouped_matmul(
             currently accepted; passing another dtype raises
             ``EjkernelRuntimeError``.
         tiling: Accepted for API compatibility with the TPU Pallas backend but
-            ignored here — tile sizes are chosen automatically.
+            ignored here - tile sizes are chosen automatically.
         group_offset: Optional int32 scalar or vector used to index into
             ``group_sizes`` when operating on a shard.  ``None`` means
             start from offset 0.
@@ -166,7 +166,7 @@ def grouped_matmulv2(
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
 ) -> Float[Array, "m n"]:
-    """Grouped matrix multiplication v2 — identical kernel to ``grouped_matmul`` v1.
+    """Grouped matrix multiplication v2 - identical kernel to ``grouped_matmul`` v1.
 
     This entry exists so that callers using the ``grouped_matmulv2`` name in
     the XLA registry can transparently route to the same TileLang kernel.

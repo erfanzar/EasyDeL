@@ -5,8 +5,8 @@
 
 """Dashboard sessions are backend-for-frontend: tokens never reach the browser.
 
-The dashboard used to keep OIDC tokens in ``sessionStorage`` — readable by any
-cross-site script — and send them as bearer headers. The replacement keeps one
+The dashboard used to keep OIDC tokens in ``sessionStorage`` - readable by any
+cross-site script - and send them as bearer headers. The replacement keeps one
 ``__Host-eyvan_session`` cookie (HttpOnly, Secure, SameSite=Lax) in the browser and
 the tokens in this process. These tests hold that contract on the wire:
 

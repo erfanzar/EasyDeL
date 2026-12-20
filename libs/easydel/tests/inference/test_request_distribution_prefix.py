@@ -17,7 +17,7 @@
 The ragged-page-attention v3 kernel runs rows [0, decode_end) on a static
 q_len=1 path. Rows are persistent slots, so when a finished request's slot is
 reused by a new prefill while later slots still decode, count-based
-classification put the prefill inside the decode range — desyncing the
+classification put the prefill inside the decode range - desyncing the
 kernel's offsets and hanging the TPU (reproduced: qwen3_5-4B and
 qwen3-30B-A3B, any run with more requests than seats; scheduler heartbeat
 stale within ~2 min of the first admission-after-completion).

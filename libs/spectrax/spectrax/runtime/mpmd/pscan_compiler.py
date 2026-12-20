@@ -13,7 +13,7 @@ schedule-aware per-rank dispatch.
 Algorithm:
 
 1. Cluster the body's scalar-loss jaxpr by :func:`sxstage_iter`
-   markers — one cluster per logical pipeline stage.
+   markers - one cluster per logical pipeline stage.
 2. Map each logical cluster to the physical ``(rank, virt)`` location
    specified by the schedule's ``logical_at`` / ``next_logical_loc``.
 3. Build jitted forward and backward (VJP) callables per logical stage.
@@ -87,7 +87,7 @@ __all__ = [
 def has_pscan(jaxpr: Jaxpr) -> list[JaxprEqn]:
     """Return ``pscan_p`` equations found at the top level of ``jaxpr``.
 
-    Shallow scan only — does not recurse into nested jaxprs.
+    Shallow scan only - does not recurse into nested jaxprs.
 
     Args:
         jaxpr: JAXPR being inspected, rewritten, split, or executed.
@@ -141,7 +141,7 @@ def _stage_persistent_cache_bypass():
     ``lowered.compile()`` on worker threads. Without this scope those
     compiles consult the process-global persistent cache: stage executables
     get written to disk and, on a later process run, revived by
-    deserialization — TPU revives them with broken sync-flag/HLO mapping
+    deserialization - TPU revives them with broken sync-flag/HLO mapping
     metadata and the first execution halts the core
     (``EncodeRemoteSyncFlagAddress() no HLO mapping``). Holding this scope
     around the whole warm-compile phase keeps every stage compile in-process
@@ -278,7 +278,7 @@ def _rebase_concrete_mesh(orig_mesh: object, target_stage_mesh: Mesh) -> object:
 
     If ``orig_mesh`` lists axes not present in ``target_stage_mesh`` (or the
     sizes do not multiply out to the target's device count), we leave the
-    mesh untouched — a wrong rebase is worse than the conservative no-op.
+    mesh untouched - a wrong rebase is worse than the conservative no-op.
 
     Args:
         orig_mesh: Orig mesh value consumed by this operation.
@@ -365,11 +365,11 @@ def _rebase_jaxpr_mesh_params(jaxpr: Jaxpr, stage_mesh: object) -> Jaxpr:
     the same executable.
 
     We walk the jaxpr and swap only the device assignment of every concrete
-    ``Mesh`` we see — axis names, axis types, and per-axis sizes are
+    ``Mesh`` we see - axis names, axis types, and per-axis sizes are
     preserved. That keeps the jaxpr's nested abstract-mesh structure intact,
     which JAX 0.10 requires for context-vs-aval mesh checks inside
     ``shard_map`` bodies. ``AbstractMesh``-backed shardings (the form JAX 0.10
-    uses for aval shardings) are left alone — they describe structure, not
+    uses for aval shardings) are left alone - they describe structure, not
     placement.
 
     Args:
@@ -604,12 +604,12 @@ def _stage_compile_tag(stage_mesh: object) -> int:
     """Return a per-rank tag that distinguishes stage compiles in the XLA cache.
 
     Two stages on different ranks produce structurally identical cluster
-    jaxprs after rebase — the only thing that differs is the concrete
+    jaxprs after rebase - the only thing that differs is the concrete
     device set in the ``shard_map`` mesh. JAX's pjit cache hashes input
     avals (abstract structure) but not concrete devices, so without a
     rank-specific marker the same compiled XLA executable is reused
     across ranks. That is unsafe when the executable carries a
-    cross-rank collective with a hardcoded device assignment — TPU's
+    cross-rank collective with a hardcoded device assignment - TPU's
     enhanced-barrier validation halts on the second invocation
     (E0200 ``enhanced-barrier-parent-phase-1 no HLO mapping``).
 
@@ -837,7 +837,7 @@ def _make_bwd_jit(
         Args:
             consts: Cluster constants placed on this rank.
             *invars_and_cotangents: ``(*invars, *cotangents)`` packed as
-                a single positional list — flattened so :func:`jax.jit`
+                a single positional list - flattened so :func:`jax.jit`
                 can infer donate positions cleanly.
 
         Returns:
@@ -1119,7 +1119,7 @@ def _make_terminal_jit(
                 activations entering the loss layer).
 
         Returns:
-            ``(loss, aux, (g_consts, g_invars))`` — the scalar loss,
+            ``(loss, aux, (g_consts, g_invars))`` - the scalar loss,
             the auxiliary outputs, and the gradients.
         """
 
@@ -1717,7 +1717,7 @@ def _edge_transfer_target(value: object, plan: PscanPlan, producer_logical: int,
     used.
 
     Args:
-        value: The array (or pytree of arrays) being transported —
+        value: The array (or pytree of arrays) being transported -
             shape information is needed to sanitise the spec.
         plan: The :class:`PscanPlan` holding edge metadata and meshes.
         producer_logical: Logical stage index that produced ``value``.
@@ -1911,7 +1911,7 @@ def _accumulate_const_grads(
             cluster-local order.
         g_consts: Per-cluster const grads from a backward jit (parallel
             to ``const_indices``).
-        n_total_consts: Total number of body constvars — sets the
+        n_total_consts: Total number of body constvars - sets the
             allocated accumulator length.
 
     Returns:
@@ -2147,7 +2147,7 @@ def _iter_actions(row: list[object]):
     """Yield ``(rank, virt, action)`` triples, expanding :class:`FusedTask` cells.
 
     A grid cell may be a plain ``Action``, ``None``, or a fused fwd+bwd
-    pair. We do not perform downstream fusion here — each component
+    pair. We do not perform downstream fusion here - each component
     action dispatches separately.
 
     Args:

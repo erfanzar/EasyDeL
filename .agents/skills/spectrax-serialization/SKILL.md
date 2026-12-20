@@ -1,6 +1,6 @@
 ---
 name: spectrax-serialization
-description: Work on SpectraX's TensorStore/OCDBT checkpointing and serialization stack under libs/spectrax/spectrax/serialization — EasyDeL's primary live checkpointing backend. Use for Checkpointer, AsyncCheckpointManager, OcdbtSaveOptions, v1 commit protocol (commit_success.json, data_state.p{i}.json), _fs.py GCS/fsspec helpers, per-key load dtypes, or EasyDeL checkpoint save/resume bugs.
+description: Work on SpectraX's TensorStore/OCDBT checkpointing and serialization stack under libs/spectrax/spectrax/serialization - EasyDeL's primary live checkpointing backend. Use for Checkpointer, AsyncCheckpointManager, OcdbtSaveOptions, v1 commit protocol (commit_success.json, data_state.p{i}.json), _fs.py GCS/fsspec helpers, per-key load dtypes, or EasyDeL checkpoint save/resume bugs.
 ---
 
 # Skill: Work On SpectraX Serialization And Checkpointing
@@ -11,7 +11,7 @@ This is a specialization of `.agents/skills/run-research/SKILL.md`. Load and fol
 across `libs/easydel/easydel/infra/base_state.py`, `libs/easydel/easydel/infra/mixins/bridge.py`,
 `libs/easydel/easydel/trainers/base_trainer.py`, `libs/easydel/easydel/trainers/training_configurations.py`,
 `libs/easydel/easydel/trainers/_online_rl/trainer.py`, `libs/easydel/easydel/trainers/bema_trainer/bema_trainer.py`,
-and `libs/easydel/easydel/trainers/trainer_protocol.py` — EasyDeL has **zero** imports of `eformer.serialization`). It
+and `libs/easydel/easydel/trainers/trainer_protocol.py` - EasyDeL has **zero** imports of `eformer.serialization`). It
 is TensorStore-only and adds coalesced OCDBT stores (`_ocdbt.py`) and an atomic v1 commit protocol not present in
 eFormer.
 

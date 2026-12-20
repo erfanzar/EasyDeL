@@ -15,7 +15,7 @@
 
 """Data carrier dataclasses for kernel tiling and execution configuration.
 
-This module provides :class:`FwdParams` and :class:`BwdParams` — lightweight
+This module provides :class:`FwdParams` and :class:`BwdParams` - lightweight
 dataclasses that carry the block-size and GPU-execution parameters commonly
 needed by forward and backward kernel variants (primarily attention and
 matrix-multiplication operations).

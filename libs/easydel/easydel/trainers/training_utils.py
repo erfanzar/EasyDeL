@@ -513,7 +513,7 @@ class ScheduledStepCall:
     that flows into the scheduled loss.
 
     Instances are frozen and hashable-by-identity; do not mutate the captured
-    mappings — the contained pytrees are still live state from the caller.
+    mappings - the contained pytrees are still live state from the caller.
 
     Attributes:
         step_fn (Callable[..., Any]): The original (undecorated) trainer step
@@ -631,7 +631,7 @@ class ScheduledLossAdapter:
             callable yielding one microbatch's scalar loss weight (its
             valid-token count for token-mean losses). When provided, the
             scheduled loss/gradients become the weight-weighted global
-            mean over microbatches — matching the non-pipelined (SPMD)
+            mean over microbatches - matching the non-pipelined (SPMD)
             estimator instead of the uniform mean-of-means.
     """
 
@@ -668,7 +668,7 @@ class _ScheduledValueAndGradCompiler:
     3. Wraps the compiled function with :func:`spx.sxvalue_and_grad` against
        the state tree (``argnums=0``) and stores it for future reuse.
 
-    The class is mutable on purpose — mutation is the cache update. There is
+    The class is mutable on purpose - mutation is the cache update. There is
     no thread safety here because each compiler lives behind a single
     ``scheduled_training_step`` closure that is invoked sequentially by the
     trainer loop.
@@ -853,8 +853,8 @@ def register_scheduled_loss_adapter(
       ``spx.jit(..., schedule=...)`` artifact, and
     * optionally pre-process the batch before it reaches the compiled loss.
 
-    Everything else — gradient accumulation, scheduled VJP, stage-local
-    gradient placement, and the optimizer update — stays in the shared
+    Everything else - gradient accumulation, scheduled VJP, stage-local
+    gradient placement, and the optimizer update - stays in the shared
     pipeline-parallel path and is *not* the adapter's concern.
 
     Registration writes to two locations so lookups via
@@ -1352,7 +1352,7 @@ def cached_scheduled_auxiliary(
     ``batch_argnums`` and concatenates the real array outputs. This mirrors the
     per-microbatch contract of the scheduled training step: the auxiliary forward is a *true*
     MPMD pipeline (the same per-rank stages, dispatched per microbatch), and no full-batch
-    activation or hidden state is ever materialized — the largest live tensor inside the
+    activation or hidden state is ever materialized - the largest live tensor inside the
     forward is ``(global_batch / microbatches, ...)``, and the reassembled output stays
     sharded over its producing stage submesh.
 
@@ -3179,7 +3179,7 @@ def _infer_batch_size(batch: tp.Any) -> int:
         raise ValueError(
             "Unable to infer batch size from `batch`; expected at least one array leaf with a leading batch "
             f"dimension. Got batch type={type(batch).__name__}, keys={keys}, num_leaves={len(leaves)}, "
-            f"leaf types={leaf_types} — non-array leaves usually mean the dataloader/collator emitted python "
+            f"leaf types={leaf_types} - non-array leaves usually mean the dataloader/collator emitted python "
             "lists or raw (untokenized) rows instead of stacked arrays."
         )
     return collections.Counter(leading_dims).most_common(1)[0][0]
@@ -3470,14 +3470,14 @@ def minibatch_call(
     Contract (IMPORTANT): the accumulated gradients and intensive metrics are
     **averaged** by ``1/num_accum_steps`` (or the optional normalized weights);
     ``LossMetrics.weight_sum`` is an additive counter and is summed instead.
-    Averaging gradients is correct only for an *intensive* loss — one
+    Averaging gradients is correct only for an *intensive* loss - one
     whose ``grad_fn`` normalizer scales with the microbatch (a per-example mean,
     or a masked mean over the microbatch's own tokens). Such losses reconstruct
     the full-batch value under averaging.
 
-    An *extensive* loss — normalized by a GLOBAL batch-level scalar carried in the
+    An *extensive* loss - normalized by a GLOBAL batch-level scalar carried in the
     batch (e.g. ``num_items_in_batch = jnp.sum(completion_mask)`` computed over the
-    full batch) — is silently scaled by ``1/num_accum_steps``: a 0-dim scalar is
+    full batch) - is silently scaled by ``1/num_accum_steps``: a 0-dim scalar is
     NOT sliced (see ``_slice_leaf`` below), so each microbatch divides its own
     token-sum by the *global* count, and the K per-microbatch gradients already
     sum to the correct full-batch gradient before the ``÷K`` average shrinks it.

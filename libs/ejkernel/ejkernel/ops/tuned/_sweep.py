@@ -15,13 +15,13 @@
 """Sweeps that generate rows for the tuned-kernel table.
 
 A kernel becomes tunable by registering a :class:`SweepSpec` that says which
-points to measure and how to build a candidate. Everything else — timing,
-picking the winner, recording the runner-up, writing rows — is shared, so
+points to measure and how to build a candidate. Everything else - timing,
+picking the winner, recording the runner-up, writing rows - is shared, so
 adding a kernel is a description rather than another bespoke tuning script.
 
 The timing rule that matters: **candidates are jitted before measurement**.
 Calling an ejkernel module eagerly re-enters its registry/config dispatch on
-every iteration, which costs about a millisecond and swamps the kernel — a
+every iteration, which costs about a millisecond and swamps the kernel - a
 sweep written without this reported an identical 0.93 ms for an M=192 and an
 M=12288 grouped matmul.
 """
@@ -134,7 +134,7 @@ def run_sweep(
     """Measure every candidate at every point and return the winners.
 
     Each entry records the winner and the best *other* option, so a later
-    reader can see how much the choice was worth — and, when the runner-up is
+    reader can see how much the choice was worth - and, when the runner-up is
     on a different backend, whether the platform choice was close.
 
     Args:

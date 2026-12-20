@@ -1,7 +1,7 @@
-# Part 13 — The dashboard
+# Part 13 - The dashboard
 
 Source: `dashboard/` (React 19 + TypeScript, Vite 6, ESM). Reference:
-`docs/reference/dashboard.md`. No router library, no state-management library —
+`docs/reference/dashboard.md`. No router library, no state-management library -
 `App.tsx` owns the snapshot, scope, route, and refresh lifecycles.
 
 ## Architecture in one paragraph
@@ -63,7 +63,7 @@ session lifetime, store limits, and CSRF boundary.
 
 The server's `/session` response is authoritative for subject, scopes, roles,
 permissions, and `accepts_new_work`. The UI derives presentation capabilities from
-those permissions — it does **not** decode an unverified JWT to grant access.
+those permissions - it does **not** decode an unverified JWT to grant access.
 `App` gates navigation and mutations by `read`, `submit`, `operate`,
 `manage_project`, `manage_fleet`; submit-only users do not mount read-only detail
 loaders. A 401/403 on a stream or API call triggers session/authority

@@ -151,7 +151,7 @@ class TestPublicWrapperDispatch:
     def test_quantized_activation_bwd_linearizes_at_forward_preactivations(self):
         """With ``quantize_activations`` at prefill sizes the backward must
         recompute the pre-activations through the SAME int-dot regime the
-        forward ran — dropping the knobs makes the adjoint linearize at
+        forward ran - dropping the knobs makes the adjoint linearize at
         fused-upcast pre-activations the forward never produced (~7e-3 rel
         drift on dx).
 
@@ -272,7 +272,7 @@ class TestShardedRouting:
         assert plan.rows_axes == ("fsdp",)
 
     def test_tp_currently_routes_to_composition(self, monkeypatch):
-        """tp measured a tie/loss at 4B — resolver rejects (never-slower)."""
+        """tp measured a tie/loss at 4B - resolver rejects (never-slower)."""
         from jax.sharding import PartitionSpec as P
 
         mesh = self._mesh()
@@ -292,7 +292,7 @@ class TestShardedRouting:
         assert plan is None
 
     def test_concat_layout_with_tp_sharding_rejected(self, monkeypatch):
-        """Global-concat [gate|up] sharded on I is locally garbage — reject."""
+        """Global-concat [gate|up] sharded on I is locally garbage - reject."""
         from jax.sharding import PartitionSpec as P
 
         mesh = self._mesh()

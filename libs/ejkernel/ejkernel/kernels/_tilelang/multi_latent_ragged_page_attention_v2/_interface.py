@@ -100,7 +100,7 @@ def multi_latent_ragged_page_attention_v2(
         debug_mode: Debug flag; ignored by this backend.
 
     Returns:
-        ``(O, KVOut)`` — attention output and updated KV cache, both with the
+        ``(O, KVOut)`` - attention output and updated KV cache, both with the
         same shapes as the inputs.
     """
     return _run_multi_latent_ragged_page_attention_native(

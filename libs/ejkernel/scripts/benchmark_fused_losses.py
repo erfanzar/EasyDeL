@@ -16,12 +16,12 @@
 
 Two comparisons:
 
-* **CE** — ``ejkernel.fused_cross_entropy`` (XLA path with analytic VJP)
+* **CE** - ``ejkernel.fused_cross_entropy`` (XLA path with analytic VJP)
   vs an inlined port of ``easydel.infra.loss_utils.compute_weighted_cross_entropy``
   (the canonical pure-JAX CE used by every EasyDeL trainer).
-* **KL** — ``ejkernel.fused_kl_divergence`` (XLA path with analytic VJP)
+* **KL** - ``ejkernel.fused_kl_divergence`` (XLA path with analytic VJP)
   vs a naive JAX implementation of ``sum_v p_t * (log p_t - log p_s)``.
-  EasyDeL itself does not ship a full-distribution KL — its trainers use
+  EasyDeL itself does not ship a full-distribution KL - its trainers use
   the per-token-logps Schulman k3 estimator, which can't be benchmarked
   on logits the same way.
 
@@ -238,7 +238,7 @@ def bench_kl(shape, dtype, *, warmup=3, iters=10, platforms=("xla",)):
 
 
 SHAPES = [
-    # (batch, seq_len, vocab) — representative LLM training-step shapes.
+    # (batch, seq_len, vocab) - representative LLM training-step shapes.
     (1, 1024, 32000),  # Llama-7B/13B-class micro-step
     (2, 2048, 32000),  # 2x larger
     (1, 2048, 128256),  # Llama-3 vocab (128K)

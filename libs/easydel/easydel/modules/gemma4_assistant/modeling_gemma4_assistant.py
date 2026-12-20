@@ -22,7 +22,7 @@ Top-level modules
   tied to the LM head.
 - ``model.layers.0..3``: 4 Gemma4-style decoder layers (sliding /
   sliding / sliding / full attention). Each layer has **only**
-  ``q_proj`` + ``o_proj`` plus dual norms — there are no ``k_proj``
+  ``q_proj`` + ``o_proj`` plus dual norms - there are no ``k_proj``
   / ``v_proj`` tensors. K and V come from the **target** model's KV
   cache at runtime, supplied via the speculative-decode controller.
 - ``model.norm``: final RMSNorm.
@@ -45,20 +45,20 @@ also be run standalone given target-provided KV tensors.
 
 This file implements:
 
-1. :class:`Gemma4AssistantCentroidHead` — full implementation of the
+1. :class:`Gemma4AssistantCentroidHead` - full implementation of the
    two-stage sparse softmax over the vocabulary. Returns either
    ``(top_logits, top_token_ids)`` for cheap argmax/sampling or a
    dense ``(B, S, V)`` tensor with ``-inf`` outside the selected
    tokens.
-2. :class:`Gemma4AssistantDecoderLayer` — single drafter block with
+2. :class:`Gemma4AssistantDecoderLayer` - single drafter block with
    Q-only attention. Forward signature accepts ``key_states`` and
    ``value_states`` directly from the caller (cross-model KV
    sharing). Falls back to ``key_states = value_states = query_states``
-   if not provided — useful for shape-level sanity tests but
+   if not provided - useful for shape-level sanity tests but
    semantically wrong for speculative decoding.
-3. :class:`Gemma4AssistantModel` — wires embed → projection → 4
+3. :class:`Gemma4AssistantModel` - wires embed → projection → 4
    layers → final norm → post_projection.
-4. :class:`Gemma4AssistantForCausalLM` — adds tied LM head and the
+4. :class:`Gemma4AssistantForCausalLM` - adds tied LM head and the
    centroid output path.
 
 Runtime contract for speculative decoding: the caller invokes
@@ -112,7 +112,7 @@ class Gemma4AssistantOutput:
     Attributes:
         last_hidden_state: ``(B, S, hidden)`` final drafter hidden
             states (post-final-RMSNorm; pre-``post_projection``).
-        backbone_hidden_state: ``(B, S, backbone_hidden_size)`` —
+        backbone_hidden_state: ``(B, S, backbone_hidden_size)`` -
             ``post_projection(last_hidden_state)``. Fed back to the
             next draft step's ``pre_projection``.
         logits: Either dense ``(B, S, vocab_size)`` with ``-inf``
@@ -245,7 +245,7 @@ class Gemma4AssistantCentroidHead(spx.Module):
                 ``top_logits`` + ``top_token_ids`` directly.
 
         Returns:
-            ``(top_logits, top_token_ids, dense_logits | None)`` —
+            ``(top_logits, top_token_ids, dense_logits | None)`` -
             ``top_logits`` and ``top_token_ids`` are
             ``(B, S, top_k * tokens_per_centroid)``; ``dense_logits``
             is ``(B, S, vocab_size)`` or ``None``.
@@ -707,7 +707,7 @@ class Gemma4AssistantModel(EasyDeLBaseModule):
             target_key_value_pairs: Per-drafter-layer ``(K, V)``
                 tensors gathered from the target model's KV cache.
                 ``None`` (or any per-layer ``None``) falls back to
-                self-K/V — only correct shape, not correct semantics
+                self-K/V - only correct shape, not correct semantics
                 (see module docstring for the proposer contract).
             position_ids: Position IDs for Q-side RoPE.
             attention_mask: Optional float-additive attention mask, either
@@ -762,7 +762,7 @@ class Gemma4AssistantForCausalLM(EasyDeLBaseModule):
        ``backbone_hidden_states`` argument.
 
     The cross-model KV-sharing controller is NOT implemented in this
-    file — it requires coordinated forward passes between the target
+    file - it requires coordinated forward passes between the target
     and the drafter. The :meth:`forward` API is ready to accept the
     K/V tensors; see the follow-up esurge-integration PR for the
     controller logic.

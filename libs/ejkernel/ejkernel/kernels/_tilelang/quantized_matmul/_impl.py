@@ -1100,9 +1100,9 @@ def _packed_dims(x, w, scales, transpose, group_size):
     inferred from ``groups * group_size`` and ``words`` from ``w.shape[1]``.
 
     Args:
-        x: Activation array — provides ``(m, k)``.
-        w: Packed weight array — provides ``(n, words)`` or ``(k, words)``.
-        scales: Scale array — provides ``groups`` via ``scales.shape[1]``.
+        x: Activation array - provides ``(m, k)``.
+        w: Packed weight array - provides ``(n, words)`` or ``(k, words)``.
+        scales: Scale array - provides ``groups`` via ``scales.shape[1]``.
         transpose: Layout flag.
         group_size: Elements per quantisation group.
 
@@ -2040,7 +2040,7 @@ def quantized_matmul_packed_tilelang(
 
     Args:
         x: ``(M, K)`` activation tensor (fp16/bf16/fp32).
-        w: Packed ``uint32`` weight tensor — ``(N, words)`` for column-major
+        w: Packed ``uint32`` weight tensor - ``(N, words)`` for column-major
             or ``(K, words)`` for row-major.
         scales: Per-group affine scale, shape ``(N, groups)`` or ``(K, groups)``.
         zeros: Per-group affine zero-point, same shape as *scales*.

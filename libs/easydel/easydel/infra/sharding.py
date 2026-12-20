@@ -1129,7 +1129,7 @@ def decode_mode_specs(enabled: bool = True) -> tp.Iterator[bool]:
     output. Forcing decode specs at constraint sites WITHOUT the MoE
     boundary flip was measured WORSE on v5p-8 qwen3-30B-A3B decode
     (435 -> 482 collectives: the RMSNorm all-reduces anchor to the MoE
-    shard_map out_spec, not to constraints) — keep the two in sync.
+    shard_map out_spec, not to constraints) - keep the two in sync.
 
     Mirrored into a JAX ``include_in_jit_key=True`` user context so toggling
     this scope invalidates ``jax.jit`` cache keys when a shared jitted
@@ -1158,7 +1158,7 @@ def inference_mode_forces_decode() -> bool:
     through :meth:`RuntimeShardingResolver._resolve_mode`, the fused-MoE
     output boundary (``layers/moe/_moe_module.py``), and the fused-MLP spec
     resolution (``layers/mlp.py``). Read this rather than re-deriving the
-    mode from a tensor's shape — eSurge packs decode as ``[1, N]`` tokens,
+    mode from a tensor's shape - eSurge packs decode as ``[1, N]`` tokens,
     which shape-classifies as training.
     """
     return _decode_mode_specs_var.get()
@@ -1257,16 +1257,16 @@ class AxisPolicy:
     ``AxisPolicy`` packages that ``PartitionAxis`` together with three
     facilities used throughout the rest of the codebase:
 
-    1. **Coercion** — :meth:`from_partition_axis`, :meth:`from_dict`, and
+    1. **Coercion** - :meth:`from_partition_axis`, :meth:`from_dict`, and
        :meth:`from_any` accept the various inputs (existing
        :class:`AxisPolicy`, raw :class:`PartitionAxis`, dict of overrides,
        ``None``) and return a normalized policy; this is the single entry
        point for accepting user-provided axis configuration.
-    2. **Resolution** — :meth:`resolve_axis` and :meth:`resolve_spec` dispatch
+    2. **Resolution** - :meth:`resolve_axis` and :meth:`resolve_spec` dispatch
        a sequence of logical names plus a mode to the wrapped partition axis
        and return mesh-axis entries / a :class:`PartitionSpec`. Compound
        entries such as ``("fsdp", "sp")`` are preserved.
-    3. **Logical axis rules** — :meth:`logical_axis_rule_pairs` produces the
+    3. **Logical axis rules** - :meth:`logical_axis_rule_pairs` produces the
        ``(logical_name, mesh_axis_or_tuple_or_None)`` rule list consumed by
        ``spectrax.logical_axis_rules``. Compound placements are preserved so
        semantic axes can lower to fused physical mesh axes.
@@ -1470,7 +1470,7 @@ class RuntimeShardingResolver:
 
     - Resolution is mode-aware. ``mode`` may be ``MODE_TRAIN``, ``MODE_DECODE``,
       ``NOT_GIVEN`` (defer to the layout's own mode), or an ``int`` shape
-      index — in the integer case a dimension equal to ``1`` selects
+      index - in the integer case a dimension equal to ``1`` selects
       ``MODE_DECODE`` so single-token decode automatically collapses sequence
       axes.
     - Resolved specs are *sanitized* against a concrete shape: any axis whose

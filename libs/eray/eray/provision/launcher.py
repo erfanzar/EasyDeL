@@ -153,7 +153,7 @@ def make_node_type(accelerator_type: str, *, spot: bool, min_workers: int = 0, m
     host of a pod and strips only ``TPU-{type}-head`` from workers other than
     worker 0. So the node type carries the per-host worker labels plus that
     one slice-head label (which also tells the autoscaler which node type
-    satisfies SliceActor demand) — never the connect-mode Ray-cluster-head
+    satisfies SliceActor demand) - never the connect-mode Ray-cluster-head
     extras (``-global-head``/``head-node``/``ray-cluster-head``), which Ray
     would not strip and which would mark every host of every slice as the
     head (the launcher's Ray head is the separate CPU ``head_default`` node).
@@ -283,7 +283,7 @@ class AutoscaleProfile:
     """One generated cluster-launcher YAML, discovered on disk.
 
     Attributes:
-        name: File stem (e.g. ``"easydel-us-east5-a"``) — the identifier
+        name: File stem (e.g. ``"easydel-us-east5-a"``) - the identifier
             `eray autoscale up/down/status` accept in place of a full path,
             and the key launcher-kind clusters are registered under in the
             fleet registry.
@@ -305,7 +305,7 @@ def load_profile(path: Path | str) -> AutoscaleProfile | None:
     """Parse one cluster-launcher YAML into a profile.
 
     Args:
-        path: YAML path (need not be under a discovered output dir — this
+        path: YAML path (need not be under a discovered output dir - this
             is also how `eray autoscale up/down` re-derive a profile after
             resolving an explicit CONFIG path, for the fleet-registry
             upsert that follows).
@@ -346,7 +346,7 @@ def list_profiles(output_dir: Path | str = DEFAULT_OUTPUT_DIR) -> list[Autoscale
     Returns:
         One profile per parsable ``*.yaml`` file, sorted by name. A file
         that fails to parse or has no ``cluster_name`` is skipped (see
-        `load_profile`) rather than raised — one bad file shouldn't break
+        `load_profile`) rather than raised - one bad file shouldn't break
         the picker for every other profile.
     """
     dirp = Path(output_dir).expanduser()
@@ -389,10 +389,10 @@ def gce_instances_for_cluster(cluster_name: str, *, project: str, zone: str) -> 
     """Live GCE instances Ray's GCP provider created for a launcher cluster.
 
     Ray's GCP node provider labels every instance it creates with
-    ``ray-cluster-name`` (and ``ray-node-type`` head/worker) —
+    ``ray-cluster-name`` (and ``ray-node-type`` head/worker) -
     ``ray.autoscaler.tags``. ``ray down`` deletes instances outright, so an
     empty result means the cluster is down (or never brought up), not merely
-    stopped — there is nothing left in GCP to distinguish the two.
+    stopped - there is nothing left in GCP to distinguish the two.
 
     Args:
         cluster_name: The launcher config's ``cluster_name`` (usually equal
@@ -404,7 +404,7 @@ def gce_instances_for_cluster(cluster_name: str, *, project: str, zone: str) -> 
         Raw gcloud dicts (``status``, ``creationTimestamp``, ``name``,
         ``labels``, ...) for every instance still alive for that cluster;
         empty when down, when gcloud itself is unavailable, or on any other
-        probe failure — this is a best-effort status enrichment for
+        probe failure - this is a best-effort status enrichment for
         `eray autoscale status`/`eray dashboard`, not authoritative, so it
         degrades to "unknown" instead of crashing those commands.
     """

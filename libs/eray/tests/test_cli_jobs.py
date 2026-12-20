@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.cli.jobs — run/status/logs/stop."""
+"""Tests for eray.cli.jobs - run/status/logs/stop."""
 
 import sys
 import threading

@@ -15,7 +15,7 @@
 """Operation-cache requirement discovery layered onto :class:`EasyDeLBaseModule`.
 
 This module owns the machinery that lets EasyDeL pick the right KV-cache
-implementation for an arbitrary model — Transformer KV cache, RaggedPages
+implementation for an arbitrary model - Transformer KV cache, RaggedPages
 (paged-attention), Recurrent (Mamba/SSM/RWKV) state cache, or a
 :class:`HybridCache` that mixes all three for models like Qwen3-Next that
 interleave attention with linear/state-space blocks inside the same stack.

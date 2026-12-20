@@ -464,7 +464,7 @@ def rwkv6_tilelang(
             packed-sequence mode.  When given, ``r/k/v/w`` must have batch=1.
 
     Returns:
-        ``(O, Hf)`` — ``O`` has the same shape as ``v``; ``Hf`` is fp32 and
+        ``(O, Hf)`` - ``O`` has the same shape as ``v``; ``Hf`` is fp32 and
         has shape ``(B, H, K, V)`` (batched) or ``(N, H, K, V)`` (packed).
 
     Raises:

@@ -71,7 +71,7 @@ All subclasses inherit `Schedule` (`libs/spectrax/spectrax/runtime/schedules/bas
    - PJRT allocates executable output buffers at **enqueue time**. Without pacing, host-speed dispatch piles up multiple
      full per-microbatch grad trees per rank and hits `E0100 RESOURCE_EXHAUSTED`. Preserve per-rank grad-unit run-ahead
      throttling (`_throttle_grad_unit_runahead` waiting on prior donated merge handles in `runtime.py` before enqueueing
-     the next grad-producing unit — never plain FWD or BWD_I).
+     the next grad-producing unit - never plain FWD or BWD_I).
    - `_scale_grad` (`libs/spectrax/spectrax/runtime/mpmd/utils/tree.py`) MUST preserve leaf dtype (never silently
      promote bf16 -> f32 and double terminal grad HBM), and scheduled terminal scaling MUST use the donating in-place
      jit (`_scale_grad_donate` in `grad_core.py` / `_scale_terminal_grads` in `runtime.py`).
@@ -90,7 +90,7 @@ All subclasses inherit `Schedule` (`libs/spectrax/spectrax/runtime/schedules/bas
   `format_schedule_grid(schedule, n_stages)` (`tracing.py`) before touching runtime code.
 - **Scheduled execution / dispatch / grad accumulation:** `libs/spectrax/spectrax/runtime/mpmd/runtime.py` (main
   dispatcher), `schedule_units.py` (DAG + fused units), `grad_core.py` (donated grad math), `stage_callables.py`
-  (per-stage jits). Note: `per_rank.py` and `compiler.py` are **flat-GPipe / non-overlapped** dispatch paths only — do
+  (per-stage jits). Note: `per_rank.py` and `compiler.py` are **flat-GPipe / non-overlapped** dispatch paths only - do
   not look there for 1F1B/ZeroBubble/DualPipeV bugs.
 - **Hangs or deadlocks:** wrap the run in `with dispatch_watchdog(stall_after_s=..., on_stall=...):` (`watchdog.py`)
   to capture `StallReport` with per-thread Python stacks (identifying blocked transport gates or `device_put`s), and

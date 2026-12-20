@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GLM-5-Next (GLM-5.3-Flash) model family — hybrid KDA + DSA/MLA MoE with mHC."""
+"""GLM-5-Next (GLM-5.3-Flash) model family - hybrid KDA + DSA/MLA MoE with mHC."""
 
 from .glm5_next_configuration import (
     Glm5NextConfig,

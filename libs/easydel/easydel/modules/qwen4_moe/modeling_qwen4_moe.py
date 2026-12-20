@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qwen4-MoE — multimodal hybrid GatedDeltaNet / Qwen Sparse Attention MoE model.
+"""Qwen4-MoE - multimodal hybrid GatedDeltaNet / Qwen Sparse Attention MoE model.
 
 Implements the official Hugging Face ``transformers`` v5.26.0 ``qwen4_moe``
 architecture and checkpoint layout on top of EasyDeL's

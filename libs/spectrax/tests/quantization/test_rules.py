@@ -237,7 +237,7 @@ def test_a_tile_size_that_cannot_describe_a_tiling_is_rejected(field, value):
 
     The float case is the one that bites in practice. The natural way to
     derive it is ``1 / shard_count``, and a sentinel shard count of ``-1``
-    turns into ``-1.0`` — which is not "no tiling", it is a request for a
+    turns into ``-1.0`` - which is not "no tiling", it is a request for a
     negative number of elements. MaxText's ``quantization_local_shard_count``
     defaults to exactly that sentinel, so this is a live trap rather than a
     hypothetical one.

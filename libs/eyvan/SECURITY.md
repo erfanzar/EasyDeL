@@ -33,7 +33,7 @@ Out of scope:
 
 - Deployments with authentication disabled outside local development.
 - Compromise of operator-controlled infrastructure (control plane hosts,
-  provider projects) — though we still want to hear about weaknesses that
+  provider projects) - though we still want to hear about weaknesses that
   made it easy.
 
 ## Supported Versions

@@ -227,7 +227,7 @@ def is_vacuous_selection(index_topk: int, n_slots: int) -> bool:
             derived, not data-dependent).
 
     Returns:
-        ``True`` when ``index_topk >= n_slots`` — every candidate is always
+        ``True`` when ``index_topk >= n_slots`` - every candidate is always
         selectable and the whole indexer can be skipped.
     """
     return index_topk >= n_slots

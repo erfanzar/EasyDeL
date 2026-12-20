@@ -14,7 +14,7 @@
 
 """tile-lang RWKV-4 time-mix scan kernel (forward).
 
-Channels are independent — each block of channels iterates the recurrence
+Channels are independent - each block of channels iterates the recurrence
 sequentially over time. The state per channel is ``(alpha, beta, eps)`` in
 fp32. The log-sum-exp trick (via ``eps``) keeps the running statistics
 numerically stable.

@@ -145,5 +145,5 @@ class BaseTokenClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         return self.classifier
 
     def get_lm_head(self):
-        """Raise NotImplementedError — token classification models have no LM head."""
+        """Raise NotImplementedError - token classification models have no LM head."""
         raise NotImplementedError("Token classification models don't have an lm_head.")

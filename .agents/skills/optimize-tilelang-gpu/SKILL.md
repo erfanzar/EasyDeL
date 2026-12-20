@@ -1,6 +1,6 @@
 ---
 name: optimize-tilelang-gpu
-description: Optimize, profile, tune, or diagnose a TileLang GPU kernel in ejKernel (JAX TVM-FFI). Use for libs/ejkernel/ejkernel/kernels/_tilelang/ performance work — @T.prim_func out_idx=None TVM-FFI contracts, build_tilelang_call/tilelang_call, tile sizes (block_M/N/K), T.Pipelined num_stages vs T.Serial, thread counts, shared/fragment memory scopes, T.annotate_layout and T.use_swizzle, T.gemm tensor-core use, generated CUDA inspection, test_honesty.py AST guardrails, and benchmark_suite.py/ncu profiling vs Platform.XLA.
+description: Optimize, profile, tune, or diagnose a TileLang GPU kernel in ejKernel (JAX TVM-FFI). Use for libs/ejkernel/ejkernel/kernels/_tilelang/ performance work - @T.prim_func out_idx=None TVM-FFI contracts, build_tilelang_call/tilelang_call, tile sizes (block_M/N/K), T.Pipelined num_stages vs T.Serial, thread counts, shared/fragment memory scopes, T.annotate_layout and T.use_swizzle, T.gemm tensor-core use, generated CUDA inspection, test_honesty.py AST guardrails, and benchmark_suite.py/ncu profiling vs Platform.XLA.
 ---
 
 # Skill: Optimize A TileLang GPU Kernel (ejKernel / JAX TVM-FFI)
@@ -22,8 +22,8 @@ cache debugging, see `.agents/skills/debug-ejkernel-ops/SKILL.md`.
   (`libs/ejkernel/ejkernel/callib/_tilelang_ffi.py`). Internally, `_tilelang_ffi.py` compiles with
   `tilelang.compile(prim_func, out_idx=None, execution_backend="tvm_ffi", ...)`, registers `compiled.adapter.func` via
   `jax_tvm_ffi.register_ffi_target`, and dispatches through `jax.ffi.ffi_call`.
-- **Mandatory buffer contract (`out_idx=None`).** Every `@T.prim_func` must list **all** buffers explicitly — **inputs
-  first, then outputs** — because JAX preallocates output buffers and passes them by reference. Never pass
+- **Mandatory buffer contract (`out_idx=None`).** Every `@T.prim_func` must list **all** buffers explicitly - **inputs
+  first, then outputs** - because JAX preallocates output buffers and passes them by reference. Never pass
   `out_idx=[-1]` or use `@tilelang.jit`. Use `input_output_aliases={in_idx: out_idx}` for in-place updates (e.g. KV
   cache writes).
 - **Explicit memory scopes.** Inside `with T.Kernel(grid..., threads=N):`, you place tiles explicitly in
@@ -37,7 +37,7 @@ cache debugging, see `.agents/skills/debug-ejkernel-ops/SKILL.md`.
 - **Pipelining (`T.Pipelined` vs `T.Serial`).** `T.Pipelined(count, num_stages=S)` double-/multi-buffers SMEM to
   overlap async `T.copy` with `T.gemm` (e.g. `flash_attention/_kernel.py`, `ragged_page_attention_v3/_kernel.py`).
   However, for streaming reduction loops where IR-level pipeline unrolling blows up compile-time RAM, `T.Serial` is
-  preferred — TileLang still vectorizes `T.copy` via `cp.async` (see `fused_cross_entropy/_kernel.py`).
+  preferred - TileLang still vectorizes `T.copy` via `cp.async` (see `fused_cross_entropy/_kernel.py`).
 - **Layout & L2 swizzling.** `T.annotate_layout` sets swizzled SMEM layouts to kill 32-bank conflicts; `T.use_swizzle`
   reorders CTA rasterization to raise L2 hit rate on GEMM-like workloads.
 
@@ -120,16 +120,16 @@ unoptimized path. Freeze one representative shape and dtype.
 
 ## Measure, Don't Guess
 
-- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** — headline steady-state forward/backward timings vs
+- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** - headline steady-state forward/backward timings vs
   `Platform.XLA` and sibling GPU platforms.
-- **Generated CUDA source** — call `entry.kernel.get_kernel_source()` from `ejkernel.callib._tilelang_ffi._COMPILE_CACHE`
+- **Generated CUDA source** - call `entry.kernel.get_kernel_source()` from `ejkernel.callib._tilelang_ffi._COMPILE_CACHE`
   (or `tilelang.compile(prim_func, out_idx=None, execution_backend="tvm_ffi", compile_flags=["-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK"]).get_kernel_source()`)
   to verify `T.gemm` lowered to tensor-core MMA, `T.copy` vectorized / used `cp.async` or TMA, and SMEM swizzles
   lowered cleanly.
-- **Nsight Compute (`ncu`)** on the JAX GPU process — ground truth for Speed Of Light, coalescing sectors/request,
+- **Nsight Compute (`ncu`)** on the JAX GPU process - ground truth for Speed Of Light, coalescing sectors/request,
   shared-memory bank conflicts, occupancy limiters, and register spills (disable XLA command buffers and preallocation;
   see `.agents/skills/optimize-cuda-gpu/docs/reference/profiling.md`).
-- **Nsight Systems (`nsys`) / JAX `Profiler`** — check whether `_impl.py` layout transposes, multiple launches, or host
+- **Nsight Systems (`nsys`) / JAX `Profiler`** - check whether `_impl.py` layout transposes, multiple launches, or host
   dispatch overhead dominate.
 
 See `.agents/skills/optimize-tilelang-gpu/docs/reference/profiling.md` for exact `get_kernel_source()`,
@@ -152,16 +152,16 @@ See `.agents/skills/optimize-tilelang-gpu/docs/reference/profiling.md` for exact
 
 ## Optimization Levers, Roughly By Impact
 
-1. **Memory scope placement** — keep reused inputs and accumulators in `T.alloc_shared` / `T.alloc_fragment` and fuse
+1. **Memory scope placement** - keep reused inputs and accumulators in `T.alloc_shared` / `T.alloc_fragment` and fuse
    elementwise/mask/online-softmax work inside the `@T.prim_func` (also keeps `test_honesty.py` green).
-2. **Tile sizes (`BM/BN/BK`), `num_stages`, and `threads`** — wire concrete, SMEM-safe configs into
+2. **Tile sizes (`BM/BN/BK`), `num_stages`, and `threads`** - wire concrete, SMEM-safe configs into
    `libs/ejkernel/ejkernel/modules/operations/<op>.py` (`heuristic_cfg_gpu` / `candidate_cfgs_gpu`).
-3. **Tensor-core `T.gemm` lowering** — route matmul-shaped work through `T.gemm` with `float32` accumulators and confirm
+3. **Tensor-core `T.gemm` lowering** - route matmul-shaped work through `T.gemm` with `float32` accumulators and confirm
    MMA in `get_kernel_source()`.
-4. **Layout & swizzling** — `T.annotate_layout` for bank-conflict-free SMEM and `T.use_swizzle` for L2 tile locality.
-5. **Vectorized / async `T.copy` & `T.Pipelined` vs `T.Serial`** — align inner dimensions for 128-bit `cp.async` /
+4. **Layout & swizzling** - `T.annotate_layout` for bank-conflict-free SMEM and `T.use_swizzle` for L2 tile locality.
+5. **Vectorized / async `T.copy` & `T.Pipelined` vs `T.Serial`** - align inner dimensions for 128-bit `cp.async` /
    Hopper TMA; choose `T.Serial` when `T.Pipelined` causes IR bloat on streaming reductions.
-6. **In-place aliasing & cache hygiene** — use `input_output_aliases` for KV/state updates and ensure `_impl.py` caches
+6. **In-place aliasing & cache hygiene** - use `input_output_aliases` for KV/state updates and ensure `_impl.py` caches
    by static shape/tile key so `_COMPILE_CACHE` hits cleanly.
 
 ## The Optimization Loop

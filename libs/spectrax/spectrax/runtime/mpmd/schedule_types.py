@@ -360,10 +360,10 @@ class _ScheduleStatsCollector:
 
                 Format examples:
 
-                                * ``r1/v0 fwd L2:mb3`` — forward of microbatch 3 on
+                                * ``r1/v0 fwd L2:mb3`` - forward of microbatch 3 on
                                   logical stage 2 at rank 1, virtual 0.
-                                * ``r0/v0 bwd_w L0:mb1`` — weight-grad backward.
-                                * ``r2/v0 fused L4:fwd_mb0+bwd_mb2`` — paired fused
+                                * ``r0/v0 bwd_w L0:mb1`` - weight-grad backward.
+                                * ``r2/v0 fused L4:fwd_mb0+bwd_mb2`` - paired fused
                                   task.
 
                 Args:

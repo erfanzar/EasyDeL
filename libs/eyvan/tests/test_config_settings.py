@@ -188,7 +188,7 @@ def test_from_env_reads_every_native_worker_setting_the_gcp_factory_consumes(
     """`_gcp_factory` reads these; only `from_gcp_native_runtime_profile` used to set them.
 
     So a locally-profiled agent had an artifact root and an ingress tag while an
-    env-configured production agent silently got ``None`` for both — no artifact root for
+    env-configured production agent silently got ``None`` for both - no artifact root for
     its native workers, and no firewall tag for public ingress.
     """
 

@@ -19,18 +19,18 @@ The eSurge inference engine produces a stream of ``RequestOutput`` snapshots
 conversion layer that turns those snapshots into the two streaming wire
 formats EasyDeL exposes:
 
-1. **OpenAI Chat Completions SSE** — ``iter_chat_completion_stream_responses``
+1. **OpenAI Chat Completions SSE** - ``iter_chat_completion_stream_responses``
    yields ``ChatCompletionStreamResponse`` objects that serialize to the
    ``data: {json}`` lines expected by ``/v1/chat/completions?stream=true``.
 
-2. **OpenAI Responses API SSE** — ``iter_responses_stream_frames`` (and its
+2. **OpenAI Responses API SSE** - ``iter_responses_stream_frames`` (and its
    underlying ``ResponsesStreamAccumulator``) yield ``StreamEventFrame``
    objects for the ``/v1/responses`` streaming protocol, which uses typed
    event names (``response.output_text.delta``, ``response.completed``, …).
 
-Supporting both formats requires a shared set of primitive operations —
+Supporting both formats requires a shared set of primitive operations -
 computing safe text deltas, normalizing heterogeneous tool-call
-representations, coercing delta messages — that are collected here as
+representations, coercing delta messages - that are collected here as
 module-level functions so they can be reused by the API server, the
 engine parsing mixin, and the delegating parser.
 """
@@ -338,7 +338,7 @@ def coerce_stream_delta_message(
     """Normalize an engine/parser streaming delta into a safe ``DeltaMessage``.
 
     The engine and various tool/reasoning parsers return deltas in different
-    shapes — :class:`DeltaMessage` instances, plain strings, raw dicts, or
+    shapes - :class:`DeltaMessage` instances, plain strings, raw dicts, or
     even ``None``. This function coerces all of them into a canonical
     :class:`DeltaMessage`, applying three fixups:
 
@@ -496,7 +496,7 @@ def should_emit_responses_message_item(
 
     A message item is emitted when either (a) there is visible assistant
     text, or (b) no tool calls were extracted. The second case ensures that
-    the client always receives at least one output item — an empty message —
+    the client always receives at least one output item - an empty message -
     even if the model produced no text and no tool calls (e.g. an early
     abort).
 
@@ -888,21 +888,21 @@ class ResponsesStreamAccumulator:
     """Stateful builder that converts engine output snapshots into Responses API SSE frames.
 
     The accumulator is the core of the Responses API streaming pipeline.
-    It maintains three pieces of mutable state — one each for reasoning,
-    function calls, and the assistant message — and exposes a simple
+    It maintains three pieces of mutable state - one each for reasoning,
+    function calls, and the assistant message - and exposes a simple
     three-phase lifecycle:
 
-    1. **``initial_frames()``** — returns the opening ``response.created``
+    1. **``initial_frames()``** - returns the opening ``response.created``
        event with a skeleton response (``status="in_progress"``, empty
        ``output``).
 
-    2. **``add_output(output)``** — called once per engine snapshot.
+    2. **``add_output(output)``** - called once per engine snapshot.
        Inspects the delta fields to decide which output items to create
        or extend, emitting the appropriate ``*.added``, ``*.delta``, etc.
        events.  Reasoning deltas, function-call argument chunks, and
        visible text deltas are routed independently.
 
-    3. **``finalize(last_output, prompt_tokens)``** — called once after
+    3. **``finalize(last_output, prompt_tokens)``** - called once after
        the engine signals completion.  Emits ``*.done`` events for every
        open item, builds the final ``ResponsesResponse`` (with usage
        stats and finalization overrides applied), and returns the
@@ -1273,11 +1273,11 @@ class ResponsesStreamAccumulator:
 
         This method performs several finalization steps in order:
 
-        1. **Reasoning close** — if a reasoning item is open and has
+        1. **Reasoning close** - if a reasoning item is open and has
            accumulated text, emits ``response.reasoning_summary_text.done``
            and ``response.output_item.done``.
 
-        2. **Function-call reconciliation** — for each tool call in the
+        2. **Function-call reconciliation** - for each tool call in the
            final output, ensures a function-call item exists (creating one
            if the tool call was never seen during streaming, e.g. when the
            entire call arrived in a single batch extraction).  Emits any
@@ -1285,12 +1285,12 @@ class ResponsesStreamAccumulator:
            ``response.function_call_arguments.done`` +
            ``response.output_item.done`` for each.
 
-        3. **Message close** — if a message item should be emitted (see
+        3. **Message close** - if a message item should be emitted (see
            ``should_emit_responses_message_item``), emits
            ``response.output_text.done`` and ``response.output_item.done``
            with the final text.
 
-        4. **Response close** — builds the complete :class:`ResponsesResponse`
+        4. **Response close** - builds the complete :class:`ResponsesResponse`
            with usage stats, applies ``final_response_overrides``, and emits
            ``response.completed``.
 

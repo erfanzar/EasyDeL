@@ -384,7 +384,7 @@ def causal_depthwise_conv1d_sp(
     Supports both token-major ``[B, L, C]`` (``seq_dim=1``) and channel-major ``[B, C, L]``
     (``seq_dim=2``) layouts, optional per-token packed ``segment_ids`` isolation (zeroing any tap
     whose source token has a different segment id), and optional ``K - 1``-token cached ``prefix``
-    history — without ever materializing an ``L + K - 1`` padded activation tensor.
+    history - without ever materializing an ``L + K - 1`` padded activation tensor.
 
     Args:
         inputs: Activation tensor of shape ``[B, L, C]`` (``seq_dim=1``) or ``[B, C, L]`` (``seq_dim=2``).

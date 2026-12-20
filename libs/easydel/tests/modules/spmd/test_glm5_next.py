@@ -98,7 +98,7 @@ def glm5_small_config(small_model_config):
     XLA:CPU cannot lower ``ragged-all-to-all`` (the MoE expert-parallel
     collective), so the default ``(1, 1, 1, -1, tp, 1)`` mesh fails on the
     CPU test host. This recipe shards the token batch over fsdp
-    (``fsdp_is_ep_bound=False``, dp=1) and leaves ep unused — a multi-device
+    (``fsdp_is_ep_bound=False``, dp=1) and leaves ep unused - a multi-device
     mesh without expert-parallel collectives.
     """
     import jax
@@ -248,7 +248,7 @@ class TestGlm5Next:
 
         # Control: without threading, document 1 leaks into document 2.
         leak = float(np.abs(logits_unthreaded[:, len_doc1:] - logits_alone).max())
-        assert leak > 0.0, "control run shows no leak — the probe cannot detect a regression"
+        assert leak > 0.0, "control run shows no leak - the probe cannot detect a regression"
 
         # Threaded doc2 stays far closer to the isolated run than the leaky one.
         # (Later doc2 tokens differ slightly even when threaded: the DSA k-pool

@@ -18,8 +18,8 @@ subchannel tiles too small to amortize, and for ``"nf4"``, whose code
 book has no arithmetic meaning.
 
 **Dequantize on output** (``_quantized_dot_general``). Contract the
-quantized values directly — an int8 x int8 matmul accumulating into
-int32 — then apply the scales to the much smaller result. This is the
+quantized values directly - an int8 x int8 matmul accumulating into
+int32 - then apply the scales to the much smaller result. This is the
 only path that actually runs low-precision arithmetic, and it requires
 both operands to be quantized affine types.
 
@@ -91,8 +91,8 @@ def how_to_quantize_for_dot(
 
     The rule is dictated by the contraction: an axis that survives into
     the output can carry its own scale for free, because that scale
-    factors out of the sum. An axis that is contracted cannot — its scale
-    would have to move inside the sum — so it gets one shared scale, or,
+    factors out of the sum. An axis that is contracted cannot - its scale
+    would have to move inside the sum - so it gets one shared scale, or,
     when ``tile_size`` is set, one scale per tile with the tiles summed
     separately.
 
@@ -153,7 +153,7 @@ def accumulator_and_result_type(
     expects downstream.
 
     Types narrower than a byte have no promotion path in JAX, so they are
-    widened explicitly — integers to int32, everything else to bfloat16 —
+    widened explicitly - integers to int32, everything else to bfloat16 -
     rather than letting ``result_type`` fail.
 
     Args:
@@ -512,7 +512,7 @@ def loop_dot_general(
     Mathematically identical to the tile-promoting path in
     :func:`dot_general`, but emits one ``dot_general`` per tile instead of
     one over a promoted batch axis. Useful where the extra batch axis is
-    unwelcome — inside a Pallas kernel, or when the tile count is small
+    unwelcome - inside a Pallas kernel, or when the tile count is small
     enough that unrolling wins.
 
     Args:

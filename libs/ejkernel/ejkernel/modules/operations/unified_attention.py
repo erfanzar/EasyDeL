@@ -448,16 +448,16 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
 
         The tuning knobs:
 
-        * ``seq_threshold_3d`` — sequence count below which the 2D grid
+        * ``seq_threshold_3d`` - sequence count below which the 2D grid
           launches (lower decode overhead); above, the 3D segmented
           softmax kernel kicks in (better parallelism on long contexts).
           Heuristic value comes from vLLM; we also try the heuristic ÷ 2
           and × 2 to bracket it.
-        * ``num_par_softmax_segments`` — segments for the 3D kernel's
+        * ``num_par_softmax_segments`` - segments for the 3D kernel's
           parallel softmax reduction; powers of two near the heuristic.
-        * ``num_warps`` / ``num_stages`` — Triton launch occupancy and
+        * ``num_warps`` / ``num_stages`` - Triton launch occupancy and
           pipelining knobs.
-        * ``block_dim`` — CUDA thread-block dim; {64, 128, 256}, with 128
+        * ``block_dim`` - CUDA thread-block dim; {64, 128, 256}, with 128
           a strong default for most head_dims.
         """
         base = self.heuristic_cfg_gpu(inv)

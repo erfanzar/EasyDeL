@@ -25,9 +25,9 @@ The DSA-specific additions are the Lightning Indexer inputs:
   - index_weights: Learned per-head aggregation weights
 
 Architecture:
-    Phase 1 — Lightning Indexer: Cheap FP8-friendly scorer that selects
+    Phase 1 - Lightning Indexer: Cheap FP8-friendly scorer that selects
     top-k KV tokens per query using ReLU activation + learned head weights.
-    Phase 2 — Sparse MLA: Standard MLA attention with non-selected tokens
+    Phase 2 - Sparse MLA: Standard MLA attention with non-selected tokens
     masked to -inf before softmax.
 
 References:
@@ -177,7 +177,7 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
 
     @staticmethod
     def _heuristic_gemm_block(seq_len: int) -> int:
-        """Operation-side tile heuristic — single source of truth.
+        """Operation-side tile heuristic - single source of truth.
 
         Mirrors the historical kernel-side ``_pick_block`` ladder.
         """
@@ -212,12 +212,12 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
 
         DSA enumerates two orthogonal axes:
 
-        * ``gemm_block`` — tile shared by the DSA-internal sub-kernels
+        * ``gemm_block`` - tile shared by the DSA-internal sub-kernels
           (indexer, KV-recon GEMMs, elementwise add/cast, top-k bias).
           On H100, 64 helps short prompts (``S<=512``) where CTA-count
           dominates; 128 helps longer prompts; 256 only at S>=4K and
           large heads (it's gated on seq_len below).
-        * ``(block_q, block_k)`` — FlashAttention inner core. The
+        * ``(block_q, block_k)`` - FlashAttention inner core. The
           MLA score dim can be wide (e.g. ``128+64`` with RoPE), so
           ``block_k=64`` is the safer default; ``block_k=128`` only
           when head_dim is small.

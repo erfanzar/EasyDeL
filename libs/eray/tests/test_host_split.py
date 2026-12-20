@@ -17,7 +17,7 @@
 Runs against a CPU-only Ray with a fake ``TPU: 4`` custom resource: this
 exercises the real task fan-out, per-split environment injection, and
 fractional resource reservation. It does NOT validate libtpu chip
-partitioning — that requires a TPU host.
+partitioning - that requires a TPU host.
 """
 
 import pytest

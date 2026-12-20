@@ -80,7 +80,7 @@ def solve_lloyd_max(
             distribution is modelled as ``N(0, 1/dim)`` using ``scipy.stats.norm``.
             If ``False`` and ``dim < 64``, uses the exact marginal PDF of a uniform
             unit-sphere projection (Beta-type), computed via ``scipy.special.gamma``.
-            Note: the ``dim >= 64`` condition takes precedence — even when this
+            Note: the ``dim >= 64`` condition takes precedence - even when this
             argument is ``False``, the Gaussian path is used whenever ``dim >= 64``.
 
     Returns:

@@ -113,7 +113,7 @@ def run_engine(engine, tokenizer, label: str) -> dict:
     sp = SamplingParams(max_tokens=MAX_NEW, temperature=0.0, top_p=1.0, ignore_eos=True)
     prompts = [format_prompt(tokenizer, _BASE_PROMPTS[i % len(_BASE_PROMPTS)]) for i in range(BATCH)]
 
-    # Warmup batch (compile) — excluded from timing.
+    # Warmup batch (compile) - excluded from timing.
     _ = engine.generate(prompts, sp, use_tqdm=False)
 
     t0 = time.time()
@@ -142,7 +142,7 @@ def run_engine(engine, tokenizer, label: str) -> dict:
 
 def main():
     print("=" * 78)
-    print(f"Batched eSurge engine — Qwen3.6-27B tp=4, batch={BATCH}, draft={NUM_DRAFT}, gen={MAX_NEW}")
+    print(f"Batched eSurge engine - Qwen3.6-27B tp=4, batch={BATCH}, draft={NUM_DRAFT}, gen={MAX_NEW}")
     print("=" * 78)
     print(f"devices: {jax.devices()}")
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_ID, trust_remote_code=True)

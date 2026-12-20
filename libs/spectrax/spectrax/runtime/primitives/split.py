@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Auto-split a single :class:`spectrax.Module` into pipeline stages.
 
-The user writes one Module — typically ``embed`` + ``blocks: ModuleList``
-+ ``head`` — and :func:`auto_split` slices it into ``n_pp`` per-rank
+The user writes one Module - typically ``embed`` + ``blocks: ModuleList``
++ ``head`` - and :func:`auto_split` slices it into ``n_pp`` per-rank
 stages without any explicit pipeline annotations.
 
 **Default behavior** (no annotations):
@@ -29,9 +29,9 @@ placement::
 
 Supported values:
 
-* ``int`` — stage index (0-based). ``-1`` means last stage.
-* ``"first"`` — alias for 0.
-* ``"last"`` — alias for ``n_pp - 1``.
+* ``int`` - stage index (0-based). ``-1`` means last stage.
+* ``"first"`` - alias for 0.
+* ``"last"`` - alias for ``n_pp - 1``.
 
 When ``pp_stage`` is set, that module is placed on the requested
 stage regardless of whether it appears before or after ``blocks``
@@ -112,7 +112,7 @@ def _block_stage_indices(blocks: list[Module], n_pp: int) -> list[int]:
     Walks ``blocks`` in order, asking :func:`_resolve_stage` for any
     block carrying an explicit ``pp_stage`` annotation and falling
     back to :func:`_default_block_stage` otherwise. The final
-    sequence must be non-decreasing — block ``i+1`` cannot land on a
+    sequence must be non-decreasing - block ``i+1`` cannot land on a
     rank earlier than block ``i`` because that would let an
     activation flow backwards through the pipeline mid-forward.
 
@@ -190,7 +190,7 @@ class _StageWrapper(Module):
             ...
             return hidden, mask, pos_ids, updated_kv_cache
 
-    chain naturally through the pipeline — all args flow through, only
+    chain naturally through the pipeline - all args flow through, only
     the ones the block modifies change between stages.
     """
 
@@ -411,7 +411,7 @@ def auto_split(model: Module, n_pp: int) -> list[Module]:
     """Slice ``model`` into ``n_pp`` per-stage modules for pipeline parallelism.
 
     The preferred user override is to define a
-    ``pipeline_split(n_pp)`` method on the model class — that method
+    ``pipeline_split(n_pp)`` method on the model class - that method
     can implement model-specific splitting (multi-tower architectures,
     cross-attention bridges, etc.) without touching the runtime. When
     no such method exists we fall back to :func:`split_block_stack`,
@@ -449,8 +449,8 @@ def auto_split(model: Module, n_pp: int) -> list[Module]:
 def _auto_pre_post(model: Module, blocks_attr: str) -> tuple[list[str], list[str]]:
     """Classify ``model``'s :class:`Module` children by position relative to ``blocks``.
 
-    Walks ``model.__dict__`` in insertion order — the order in which
-    ``__init__`` set the attributes — and returns two lists of
+    Walks ``model.__dict__`` in insertion order - the order in which
+    ``__init__`` set the attributes - and returns two lists of
     attribute names: one for modules declared before ``blocks_attr``,
     one for modules declared after. The ``blocks_attr`` itself is
     skipped.
@@ -465,7 +465,7 @@ def _auto_pre_post(model: Module, blocks_attr: str) -> tuple[list[str], list[str
             partitions the model into pre / post halves.
 
     Returns:
-        ``(pre_attrs, post_attrs)`` — names of :class:`Module`
+        ``(pre_attrs, post_attrs)`` - names of :class:`Module`
         children before and after ``blocks_attr`` respectively.
     """
     pre: list[str] = []

@@ -272,7 +272,7 @@ def compute_sn_bridge_loss_and_logps_from_hidden_states(
     Projects only ``[batch, token_chunk_size, hidden_dim]`` through the LM head once per chunk,
     gathers the ``M + 1`` emitted+shadow logits for SN-Bridge, and optionally computes emitted-token
     log-probabilities from the same chunk logits when a reference-KL or behavior-contract term needs
-    them — avoiding both a second LM-head pass and any ``[batch, seq_len, vocab_size]`` allocation.
+    them - avoiding both a second LM-head pass and any ``[batch, seq_len, vocab_size]`` allocation.
     """
     if float(temperature) <= 0.0:
         raise ValueError(f"`temperature` must be strictly positive; got {temperature}.")

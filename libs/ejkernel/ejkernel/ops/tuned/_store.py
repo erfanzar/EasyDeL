@@ -237,7 +237,7 @@ class TunedStore:
         """Find the tuned entry for a call, or ``None``.
 
         Tries the exact key first. With *allow_nearest*, falls back to the
-        closest measured shape for the same (kernel, device, dtypes) — closest
+        closest measured shape for the same (kernel, device, dtypes) - closest
         by agreeing on the most leading dimensions, then by smallest total
         distance in log space, preferring smaller measured shapes on ties.
 

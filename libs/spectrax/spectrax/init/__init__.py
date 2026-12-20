@@ -5,23 +5,23 @@
 """Pure parameter initializer factories.
 
 Each public function here returns a callable implementing the
-:class:`~spectrax.typing.Initializer` protocol —
-``(key: PRNGKey, shape: Shape, dtype: DType) -> Array`` — suitable for
+:class:`~spectrax.typing.Initializer` protocol -
+``(key: PRNGKey, shape: Shape, dtype: DType) -> Array`` - suitable for
 direct use when constructing a :class:`~spectrax.Parameter` or for
 wrapping with :func:`spectrax.with_partitioning` to attach sharding
 metadata.
 
 Submodules:
 
-* :mod:`spectrax.init.constant` — :func:`zeros`, :func:`ones`,
+* :mod:`spectrax.init.constant` - :func:`zeros`, :func:`ones`,
   :func:`constant`.
-* :mod:`spectrax.init.normal` — :func:`normal`, :func:`truncated_normal`.
-* :mod:`spectrax.init.uniform` — symmetric :func:`uniform`.
-* :mod:`spectrax.init.xavier` — Glorot uniform/normal scaled by
+* :mod:`spectrax.init.normal` - :func:`normal`, :func:`truncated_normal`.
+* :mod:`spectrax.init.uniform` - symmetric :func:`uniform`.
+* :mod:`spectrax.init.xavier` - Glorot uniform/normal scaled by
   ``sqrt(./(fan_in + fan_out))``.
-* :mod:`spectrax.init.kaiming` — He uniform/normal scaled by
+* :mod:`spectrax.init.kaiming` - He uniform/normal scaled by
   ``sqrt(./fan)`` with a per-nonlinearity gain.
-* :mod:`spectrax.init.orthogonal` — orthogonal matrices via QR.
+* :mod:`spectrax.init.orthogonal` - orthogonal matrices via QR.
 """
 
 from .constant import constant, ones, zeros

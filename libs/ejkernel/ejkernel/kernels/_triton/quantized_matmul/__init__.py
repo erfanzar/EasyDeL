@@ -25,7 +25,7 @@ quantization mode:
 * **GEMM path** (``quantized_matmul_triton``): tiled GEMM with explicit
   operation-selected block sizes and split-K parallelism.
 * **Two-stage path**: weight tensor is dequantized once (optionally cached)
-  and then multiplied via ``jax.lax.dot_general`` — used for large square
+  and then multiplied via ``jax.lax.dot_general`` - used for large square
   shapes when the env var ``EJKERNEL_QMM_TWO_STAGE=1``.
 * **GEMV split-K / reverse-split-K paths** (``quantized_matmul_triton_gemv``):
   dedicated M==1 kernels for decode-phase throughput.

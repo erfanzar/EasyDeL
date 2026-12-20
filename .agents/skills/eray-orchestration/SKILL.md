@@ -15,7 +15,7 @@ autoscaler YAML generation / tracked SSH tunnels, and the `eray` CLI.
 
 `libs/eray` is an independent foundation package (`pyproject.toml` `[tool.importlinter]`). It MUST NOT import
 `easydel`, `spectrax`, `ejkernel`, `eformer`, or `surgecore`. Keep GCP operations on the `gcloud` CLI subprocess wrapper
-(`libs/eray/eray/gcp.py`) — do not add `google-api-python-client` dependencies. Verify with `uv run lint-imports`.
+(`libs/eray/eray/gcp.py`) - do not add `google-api-python-client` dependencies. Verify with `uv run lint-imports`.
 
 ## First Reads
 
@@ -30,7 +30,7 @@ autoscaler YAML generation / tracked SSH tunnels, and the `eray` CLI.
 
 1. **Execution (`eray/execution/`, `eray/core/`):**
    - `RayExecutor` static methods: `execute` / `execute_resumable` (single pod/slice, `pod_count == 1`),
-     `autoscale_execute` / `autoscale_execute_resumable` (multi-slice, `pod_count > 1` — `execute` raises `ValueError`
+     `autoscale_execute` / `autoscale_execute_resumable` (multi-slice, `pod_count > 1` - `execute` raises `ValueError`
      if `pod_count != 1`). Also `@device_remote`, `resolve_maybe_refs`, and `start_raylet_log_guard` / `sweep_raylet_logs`
      (guards head-node disk against raylet spam).
    - Every execution returns a typed `JobStatus`: `JobSucceeded`, `JobFailed`, `JobPreempted`, or `JobError`.

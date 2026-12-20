@@ -9,18 +9,18 @@ user code can catch all spectrax-originated failures with a single
 ``except spectrax.SpecTraxError`` clause. Individual subclasses describe
 the class of failure:
 
-* :class:`CyclicGraphError` — a module graph contains a cycle (a module
+* :class:`CyclicGraphError` - a module graph contains a cycle (a module
   reaches itself by following child references).
-* :class:`IllegalMutationError` — a collection that was not declared
+* :class:`IllegalMutationError` - a collection that was not declared
   ``mutable=`` was written to during a spectrax transform.
-* :class:`LazyInitUnderTransformError` — a lazy layer attempted to
+* :class:`LazyInitUnderTransformError` - a lazy layer attempted to
   materialize while a spectrax transform was active.
-* :class:`SelectorError` — a :class:`~spectrax.Selector` predicate raised,
+* :class:`SelectorError` - a :class:`~spectrax.Selector` predicate raised,
   or a selector sugar value could not be coerced.
-* :class:`PolicyError` — an invalid dtype policy was applied to a module.
-* :class:`ShardingError` — sharding or placement intent cannot be honored
+* :class:`PolicyError` - an invalid dtype policy was applied to a module.
+* :class:`ShardingError` - sharding or placement intent cannot be honored
   (placement audit errors, or fallbacks refused under strict sharding).
-* :class:`GraphStructureError` — the module graph or graph-def violates a
+* :class:`GraphStructureError` - the module graph or graph-def violates a
   structural invariant (non-module child, unknown container kind, etc.).
 """
 

@@ -14,8 +14,8 @@
 
 """Fused MLP: forward parity, gradient parity, formats, layouts.
 
-References are naive compositions built from scratch in each test — never the
-implementation under test — so a broken vjp rule or a scale on the wrong axis
+References are naive compositions built from scratch in each test - never the
+implementation under test - so a broken vjp rule or a scale on the wrong axis
 fails instead of cancelling.
 """
 

@@ -195,7 +195,7 @@ class TestPiecewiseBucketRule:
 
 
 class TestPatternBucketRule:
-    """Repeating explicit N-way ratios — what mod/cycle/piecewise cannot express."""
+    """Repeating explicit N-way ratios - what mod/cycle/piecewise cannot express."""
 
     def test_three_bucket_2_2_1_cadence(self):
         # The production shape: 2 x medium(0), 2 x short(1), 1 x long(2) over mod 5.
@@ -389,7 +389,7 @@ def _has_jax():
 @pytest.mark.skipif(not _has_jax(), reason="requires JAX")
 class TestBucketGraphdefStructure:
     """Verify that two model variants differing only in attn_mechanism share an
-    identical graphstate structure — the invariant the bucket design relies on.
+    identical graphstate structure - the invariant the bucket design relies on.
     """
 
     def test_vanilla_and_blocksparse_share_param_structure(self):
@@ -485,7 +485,7 @@ class _StubDistillTrainer:
 
 class TestDistillationBucketPreprocess:
     """DistillationTrainer resolves the per-bucket SFT transform from the BUCKET
-    source's own schema and sizes it to the bucket — not the primary train source.
+    source's own schema and sizes it to the bucket - not the primary train source.
 
     Regression: a pretokenized long-context primary previously gated the transform
     off globally, so a raw-text bucket reached its collator without ``input_ids``
@@ -521,7 +521,7 @@ class TestDistillationBucketPreprocess:
 
     def test_mixed_source_treated_as_raw(self):
         # A heterogeneous mixture (pretokenized VLM rows + raw text rows) must not
-        # be judged pretokenized off its first row — the transform passes already
+        # be judged pretokenized off its first row - the transform passes already
         # tokenized rows through and tokenizes the rest.
         stub = _StubDistillTrainer(max_length=131072, user_data_collator=False)
         mixed = _FakeShardedSource({"input_ids": [1, 2, 3]}, wrapper_name="MixedShardedSource")

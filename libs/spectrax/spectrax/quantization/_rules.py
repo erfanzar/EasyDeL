@@ -11,7 +11,7 @@ against an ordered list of :class:`QuantRule`, and stamps the winning
 rules onto the module as a :class:`QuantPlan`. Layers then read their own
 plan at their matmul site via :func:`rule_for`.
 
-Doing the match *statically* — once, before the first trace — is what
+Doing the match *statically* - once, before the first trace - is what
 lets this work at all on spectrax:
 
 * No module-path stack has to exist during tracing, and no global JAX
@@ -72,7 +72,7 @@ The name matters, and only one underscore is correct.
 the module's opaque-attribute map, which is carried by the ``GraphDef``
 and restored by :func:`~spectrax.bind`. A ``_spx_``-prefixed name is
 instead treated as a private implementation detail and set directly on
-the instance, so it would *not* be exported — a quantized model would
+the instance, so it would *not* be exported - a quantized model would
 run quantized when called eagerly and silently fall back to full
 precision inside ``spx.jit`` or ``spx.grad``.
 """
@@ -221,7 +221,7 @@ class QuantRule:
         op_names: Ops this rule applies to; empty means all of them. See
             :data:`DEFAULT_OP_NAMES`.
         weight_qtype: Type the weight operand is quantized to. ``None``
-            disables the rule entirely — there is no activation-only
+            disables the rule entirely - there is no activation-only
             quantization regime.
         act_qtype: Type the activation operand is quantized to. ``None``
             gives weight-only quantization (A16W4, A16W8, ...), where the
@@ -339,7 +339,7 @@ class QuantRule:
 
         A subchannel scale costs ``scale_bits / tile_size`` bits per
         quantized value. At ``tile_size=4`` with bfloat16 scales that is
-        4 extra bits on top of a 4-bit value — the weight occupies as much
+        4 extra bits on top of a 4-bit value - the weight occupies as much
         memory as int8 while carrying int4's precision, which is strictly
         worse than simply using int8.
 
@@ -453,7 +453,7 @@ class QuantPlan:
 
     Attributes:
         path: The module's canonical path at stamping time. Carried for
-            diagnostics — after ``export``/``bind`` the module itself no
+            diagnostics - after ``export``/``bind`` the module itself no
             longer knows where it sits.
         rules: Resolved ``(op_name, rule)`` pairs. A tuple rather than a
             dict so the plan stays hashable and therefore legal as static
@@ -557,7 +557,7 @@ class QuantProvider:
         The presets mirror MaxText's ``quantization`` values so that a run
         configured there transfers by name. ``w*`` presets are weight-only
         (the activation stays in the compute dtype); the bare type names
-        quantize activations and, by default, the backward pass too — the
+        quantize activations and, by default, the backward pass too - the
         regime MaxText's ``int8``/``int4`` configure.
 
         Args:
@@ -742,7 +742,7 @@ def rule_for(module: Module, op_name: str) -> QuantRule | None:
         op_name: The op being performed, e.g. ``"dot_general"``.
 
     Returns:
-        The governing rule, or ``None`` when the op runs unquantized —
+        The governing rule, or ``None`` when the op runs unquantized -
         which is the case for every module of a model that was never
         passed through :func:`quantize_model`.
     """

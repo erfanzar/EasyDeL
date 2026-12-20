@@ -93,8 +93,8 @@ class MixtralAttention(UnifiedAttention):
     - **High RoPE base** (``rope_theta = 1e6``) for long-context
       extrapolation up to ~130k tokens.
 
-    Everything else — Q/K/V/O linear projections, RoPE application, KV
-    caching, paged-attention support — is inherited verbatim from
+    Everything else - Q/K/V/O linear projections, RoPE application, KV
+    caching, paged-attention support - is inherited verbatim from
     :class:`UnifiedAttention` and configured via ``attention_type="standard"``.
     """
 
@@ -244,7 +244,7 @@ class MixtralSparseMoeBlock(BaseMoeModule):
 
     1. ``logits = router(x)`` produces a vector of length ``num_local_experts``.
     2. Add Uniform(``-router_jitter_noise``, ``+router_jitter_noise``) noise
-       during training (only) — this is the canonical Mixtral exploration
+       during training (only) - this is the canonical Mixtral exploration
        trick that prevents premature expert collapse.
     3. ``probs = softmax(logits)``; pick the top-``num_experts_per_tok``
        experts and renormalize their weights to sum to one.
@@ -256,7 +256,7 @@ class MixtralSparseMoeBlock(BaseMoeModule):
     :math:`\\mathcal{L}_{aux} = N_e \\sum_i f_i p_i` is exposed via
     ``router_logits`` so that :class:`BaseCausalLMModule` can fold it into
     the final training loss with coefficient ``router_aux_loss_coef``.
-    Note: unlike DeepSeek-V3 / Llama-4, Mixtral has *no* shared expert —
+    Note: unlike DeepSeek-V3 / Llama-4, Mixtral has *no* shared expert -
     every token is processed by exactly ``num_experts_per_tok`` routed
     experts and that's it.
 
@@ -373,7 +373,7 @@ class MixtralDecoderLayer(spx.Module):
 
     Both norms are :class:`RMSNorm` at ``rms_norm_eps``. The FFN sub-layer
     is a :class:`MixtralSparseMoeBlock` that returns both the combined
-    expert output and the per-token router logits — the parent
+    expert output and the per-token router logits - the parent
     :class:`MixtralModel` collects those logits across layers so the
     auxiliary load-balancing loss can be computed once at the LM-head
     level (see ``output_router_logits`` on the model forward).

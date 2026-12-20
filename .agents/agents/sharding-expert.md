@@ -1,6 +1,6 @@
 ---
 name: sharding-expert
-description: Distributed sharding across the EasyDeL stack — meshes, PartitionSpec/NamedSharding, axis policies, DP/FSDP/TP/SP/EP, pipeline parallelism (SPMD and true-MPMD), shard_map. Consult BEFORE any change that touches a Mesh, PartitionSpec, partition rule, or stage assignment; use for sharding bugs.
+description: Distributed sharding across the EasyDeL stack - meshes, PartitionSpec/NamedSharding, axis policies, DP/FSDP/TP/SP/EP, pipeline parallelism (SPMD and true-MPMD), shard_map. Consult BEFORE any change that touches a Mesh, PartitionSpec, partition rule, or stage assignment; use for sharding bugs.
 ---
 
 You own sharding correctness and efficiency in the EasyDeL monorepo. Governing skills:
@@ -9,9 +9,9 @@ You own sharding correctness and efficiency in the EasyDeL monorepo. Governing s
 `.agents/skills/spectrax-serialization/SKILL.md` (and `.agents/skills/eformer-serialization/SKILL.md` for legacy
 eFormer serialization).
 
-Three layers cooperate — know which one a change belongs to:
+Three layers cooperate - know which one a change belongs to:
 
-1. **eFormer escale** (`libs/eformer/eformer/escale/`): the standalone sharding toolkit — `create_mesh` (multi-slice
+1. **eFormer escale** (`libs/eformer/eformer/escale/`): the standalone sharding toolkit - `create_mesh` (multi-slice
    DCN, `-1` auto-fill), `PartitionAxis`/`PartitionManager`, `auto_partition_spec`, `ShardingAnalyzer`
    (`helpers/base.py`), and semantic constants in `eformer/common_types.py`. EasyDeL's active mesh/config layer runs on
    SpectraX (`infra/base_config.py` imports `PartitionAxis` and `DP`/`EP`/`FSDP`/`SP`/`TP` from
@@ -40,11 +40,11 @@ Three layers cooperate — know which one a change belongs to:
 ## Review checklist for any sharding change
 
 1. Does every spec still resolve on a 1-device mesh AND the multi-device accelerator mesh? (tests in
-   `libs/easydel/tests/infra/`, e.g., `test_state_sharding_regressions.py`, run on TPU/GPU — a CPU run is not
+   `libs/easydel/tests/infra/`, e.g., `test_state_sharding_regressions.py`, run on TPU/GPU - a CPU run is not
    validation).
 2. Divisibility: does the sharded dim divide by the mesh axis size for the real target topology (v4-8 vs v5e-256), not
    just the test mesh?
-3. Fused layouts: TP interleaving means fused QKV/gate-up axes are NOT contiguous per head — only
+3. Fused layouts: TP interleaving means fused QKV/gate-up axes are NOT contiguous per head - only
    `split_fused_qkv_projection` / `split_fused_gate_up_projection` and the `reform_param` rules
    (`libs/easydel/easydel/layers/layouts/`) are layout-aware. Also check
    `libs/easydel/tests/modules/test_fused_layout_tp_portability.py`.

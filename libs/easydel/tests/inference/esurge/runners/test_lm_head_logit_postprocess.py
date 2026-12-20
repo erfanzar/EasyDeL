@@ -20,7 +20,7 @@ must apply the *same* final logit transform as the model's own
 Cohere ``logit_scale``), not the raw ``apply_lm_head`` vocab projection.
 Otherwise those families sample from the wrong distribution at
 ``temperature > 0`` (greedy is unaffected because the transforms here are
-monotonic). This exercises the real ``_build_lm_head_fn`` executable — the
+monotonic). This exercises the real ``_build_lm_head_fn`` executable - the
 SPMD split LM-head projection site.
 """
 

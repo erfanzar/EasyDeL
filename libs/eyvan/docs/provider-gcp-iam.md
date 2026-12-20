@@ -3,7 +3,7 @@
 Eyvan's GCP driver runs as **whatever principal `gcloud` is authenticated as**
 (`gcloud auth print-access-token` decides). This page lists every GCP
 permission Eyvan exercises, so a project owner can grant the least privilege
-that actually works — and so a missing permission fails fast with an
+that actually works - and so a missing permission fails fast with an
 actionable message instead of a raw 403 half way through bootstrap.
 
 ## The one grant that bites: Secret Manager binding
@@ -56,7 +56,7 @@ Notes:
 - **Spot is not a permission**: preemptible/Spot capacity needs quota in the
   target zone, which is a quota request, not an IAM change. Eyvan never falls
   back to on-demand silently.
-- Nothing above requires `resourcemanager.projects.setIamPolicy` — Eyvan never
+- Nothing above requires `resourcemanager.projects.setIamPolicy` - Eyvan never
   changes project-level IAM policy; only per-secret and per-bucket bindings on
   resources it created or was pointed at.
 - The preflight check treats an unreachable project IAM API as *unknown*,

@@ -21,10 +21,10 @@ native MLA decode attention (DeepSeek-V2 style).  Key design decisions:
     ``KVCache[num_pages, page_size_per_pack, kv_packing, cache_dim]``
     where ``kv_packing = 32 // (dtype.itemsize * 8)`` (i.e. the number of
     logical tokens packed per physical element to reach a 32-bit alignment).
-    ``cache_dim = nope_dim_padded + pe_dim_padded`` — the cache stores NoPE
+    ``cache_dim = nope_dim_padded + pe_dim_padded`` - the cache stores NoPE
     and RoPE components interleaved along the last axis.
 
-**Grid**: ``(num_q_heads, total_tokens)`` — one CTA per ``(head, token)`` pair.
+**Grid**: ``(num_q_heads, total_tokens)`` - one CTA per ``(head, token)`` pair.
 
 **Live-token handling**: New KV data that has not yet been written to the cache
     (tokens in the current request's query chunk) is read directly from the
@@ -52,7 +52,7 @@ def _dtype_str(dtype) -> str:
     """Map a JAX/NumPy dtype to the TileLang dtype string for MLA kernels.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — float16, bfloat16,
+        dtype: Any dtype accepted by ``jnp.dtype()`` - float16, bfloat16,
             float32.
 
     Returns:

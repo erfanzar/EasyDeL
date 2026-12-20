@@ -220,7 +220,7 @@ def _is_autotune_progress_enabled() -> bool:
 class log_autotune_progress:
     """Context manager that enables tqdm progress bars during autotuning.
 
-    Safe to use inside or outside ``jax.jit`` — autotuning itself always
+    Safe to use inside or outside ``jax.jit`` - autotuning itself always
     runs at Python level so the ``ContextVar`` is never traced.
 
     Example::

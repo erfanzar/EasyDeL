@@ -33,7 +33,7 @@ narrow-float weight storage.
 
 ## Critical Invariants & Footguns
 
-1. **EasyDeL ordering trap — MUST stamp rules BEFORE `model.to_state()`:**
+1. **EasyDeL ordering trap - MUST stamp rules BEFORE `model.to_state()`:**
    - `quantize_model` / `ed.apply_quantization_rules(model, ...)` mutates the live module tree by setting
      `PLAN_ATTRIBUTE = "_quant_plan"` (single leading underscore -> stored in `Module._spx_opaque` -> travels inside
      `GraphDef` and changes `Module.structure_hash()` so compile caches re-key cleanly).

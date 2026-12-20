@@ -50,7 +50,7 @@ planned file path and symbol with `rg` or by opening it.
 - Duplicating an existing layer, kernel, or cache type instead of parameterizing it (check
   `libs/easydel/easydel/layers/`, `libs/easydel/easydel/caching/`, and `libs/ejkernel/ejkernel/modules/operations/`
   before inventing).
-- Introducing new `os.environ` knobs — wire new toggles through config dataclasses, `ContextVar` scopes (such as
+- Introducing new `os.environ` knobs - wire new toggles through config dataclasses, `ContextVar` scopes (such as
   `decode_mode_specs()` or `set_inference_mode()`), or explicit setter APIs instead.
 - Plans whose steps cannot each be verified independently.
 - Config fields added to `TrainingArguments` without JSON roundtrip coverage

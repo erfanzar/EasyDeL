@@ -41,10 +41,10 @@ need wider range; activations need precision.
 For each tensor (input, weight, gradient) the model carries an
 **`Fp8Meta` cell** in the `"fp8_meta"` collection containing:
 
-- `scale` — current per-tensor multiplicative scale to apply before
+- `scale` - current per-tensor multiplicative scale to apply before
   quantization
-- `amax_history` — ring buffer of recent absolute maxes
-- `history_idx` — current write position in the ring
+- `amax_history` - ring buffer of recent absolute maxes
+- `history_idx` - current write position in the ring
 
 On every forward pass:
 
@@ -80,7 +80,7 @@ class MlpFp8(spx.Module):
 ```
 
 Each `Fp8Linear` owns three `Fp8Meta` cells (input, kernel, gradient).
-You can mix FP8 layers with regular ones — the scaling is per-tensor.
+You can mix FP8 layers with regular ones - the scaling is per-tensor.
 
 Available FP8 layers:
 
@@ -107,7 +107,7 @@ def step(m, o, x, y):
 ```
 
 Without `"fp8_meta"` in `mutable=`, spectrax raises
-`IllegalMutationError` — silent drop would be a correctness bug
+`IllegalMutationError` - silent drop would be a correctness bug
 because the scales need to update every step.
 
 `Optimizer` does **not** allocate state for the `fp8_meta` cells by
@@ -162,7 +162,7 @@ supports them:
 - **NVIDIA H100, H200**: full E4M3/E5M2 support via Tensor Cores
 - **NVIDIA Blackwell (B100/B200)**: same plus FP4
 - **Google TPU v5+**: hardware FP8 path
-- **Older / CPU**: ops run in **simulated FP8** — numerically
+- **Older / CPU**: ops run in **simulated FP8** - numerically
   equivalent via fake-quant, but no compute speedup
 
 Simulated FP8 on a non-supporting device is useful for **development
@@ -270,17 +270,17 @@ poor numerics. Let the FP8 layers handle quantization.
 
 The default delayed-scaling is per-call. For very batched workloads
 (e.g. enormous activation tensors), consider longer history lengths
-or batched scale updates — the constructors accept `history_len=`.
+or batched scale updates - the constructors accept `history_len=`.
 
 ### 5. Backward type mismatch
 
 `out_qdq` quantizes the **cotangent** to E5M2 in backward. If you
-write a custom FP8 op, make sure the gradient pathway uses E5M2 —
+write a custom FP8 op, make sure the gradient pathway uses E5M2 -
 otherwise gradient saturation can wipe out small updates.
 
 ## API reference
 
-- [`spectrax.nn.fp8`](../api_docs/nn/fp8.rst) — `Fp8Linear`,
+- [`spectrax.nn.fp8`](../api_docs/nn/fp8.rst) - `Fp8Linear`,
   `Fp8DotGeneral`, `Fp8Einsum`, `Fp8Meta`, primitives (`quantize`,
   `dequantize`, `qdq`, `compute_scale`, `compute_amax_history`,
   `update_fp8_meta`, `in_qdq`, `out_qdq`).

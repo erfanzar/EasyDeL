@@ -18,7 +18,7 @@ This replaces per-kernel hand-maintained Python literals, so the properties that
 matter are the ones that make it safe to consult from a kernel's hot path and
 safe to ship half-populated:
 
-* a missing, corrupt or unpopulated table must never break a call — the caller
+* a missing, corrupt or unpopulated table must never break a call - the caller
   just keeps its own default, which is what makes adding the table additive;
 * a shape nobody measured must still resolve to the nearest measured neighbour,
   or a table would only ever answer questions it was already asked;

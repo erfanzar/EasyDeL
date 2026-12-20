@@ -9,14 +9,14 @@ This is a specialization of `.agents/skills/run-research/SKILL.md`.
 
 Load and follow `run-research` first. `libs/surgecore` is EasyDeL's native Rust extension (`surgecore._native`, built
 with PyO3 `abi3-py311` + maturin) that owns eSurge's host state machine and per-step host computation. Only eSurge
-imports it — `import easydel` and training paths do not require `surgecore`.
+imports it - `import easydel` and training paths do not require `surgecore`.
 
 ## Package Boundary (CI-Enforced)
 
 - `libs/surgecore` is a standalone workspace member (mirrored to `erfanzar/esurgecore`).
 - **Layering rule:** only `easydel` may import `surgecore`; `surgecore` must never import `easydel`, `spectrax`,
   `ejkernel`, `eformer`, or `eray`. Verify with `uv run lint-imports`.
-- Do not edit the standalone mirror directly — this monorepo is the source of truth.
+- Do not edit the standalone mirror directly - this monorepo is the source of truth.
 
 ## First Reads
 
@@ -64,12 +64,12 @@ Open the module for the surface you are changing:
   `[tool.maturin] features` and tracks `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, and `src/**/*.rs` in
   `[tool.uv] cache-keys`. After Rust edits, rebuild via `uv sync` (or `cd libs/surgecore && maturin build --release` to
   produce an `abi3` wheel covering CPython 3.11–3.13). Watch for a stale `libs/surgecore/surgecore/_native.abi3.so`
-  shadowing a newly built wheel — replace or remove stale `.so` files when rebuilding.
+  shadowing a newly built wheel - replace or remove stale `.so` files when rebuilding.
 - **No new `os.environ` knobs:** pass runtime options explicitly through constructor/method arguments.
 
 ## Verification
 
-All `surgecore` checks are pure Rust or host-only Python (`@pytest.mark.cpu_ok` — no JAX computation, no accelerator
+All `surgecore` checks are pure Rust or host-only Python (`@pytest.mark.cpu_ok` - no JAX computation, no accelerator
 needed).
 
 Rust formatting, lint, and unit tests (set `PYO3_PYTHON` to a CPython 3.11–3.13 interpreter because `cargo clippy` and

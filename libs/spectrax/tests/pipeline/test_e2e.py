@@ -11,7 +11,7 @@ the runtime compile cache hit between tests.
 
 The tiny 2-stage by 2-microbatch configuration still exercises every
 runtime code path (cross-stage ppermute, per-rank phase dispatch, scan
-body branching) while keeping XLA compile time low — XLA compile time
+body branching) while keeping XLA compile time low - XLA compile time
 scales with the schedule grid (``T x n_stages``).
 """
 

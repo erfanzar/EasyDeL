@@ -767,7 +767,7 @@ def test_rl_c7_agentic_moshpit_reasoning_template_masks_only_assistant_tokens():
     masked_ids = [
         int(t) for t, m in zip(traj.input_ids.tolist(), traj.response_mask.tolist(), strict=True) if m == 1
     ]
-    # Exact sampled token IDs preserved for both assistant turns — zero observation/user tokens masked!
+    # Exact sampled token IDs preserved for both assistant turns - zero observation/user tokens masked!
     assert masked_ids == turn_token_ids[0] + turn_token_ids[1]
     assert traj.sampling_logps is not None
     masked_logps = [
@@ -3183,7 +3183,7 @@ def test_leak_21_web_fetch_pins_dns_against_rebinding_and_disables_proxy(monkeyp
 
     import easydel.trainers._shared.tools as tools_mod
 
-    # 1) DNS rebinding: 1st lookup returns public IP, 2nd would return loopback — connection MUST use 1st IP!
+    # 1) DNS rebinding: 1st lookup returns public IP, 2nd would return loopback - connection MUST use 1st IP!
     dns_calls = {"n": 0}
     connected_addrs: list[tuple] = []
 

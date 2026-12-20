@@ -35,14 +35,14 @@ step time with **identical math** (parity-verified vs the optax builtins) and
 **no precision change**.
 
 Usage: set the trainer ``optimizer="fused_adamw"`` / ``"fused_lion"`` /
-``"fused_rmsprop"`` — same hyperparameters as the un-prefixed names. Gradient
+``"fused_rmsprop"`` - same hyperparameters as the un-prefixed names. Gradient
 clipping and weight decay are added by the eformer factory exactly as for the
 builtins, so those wrappers behave identically.
 
 Note: this trick only helps optimizers whose cost is the optax *chain*. An
 optimizer already written as a single per-leaf pass (e.g. external optimizer package's
 ``fused_adamw``, which loops over leaves and does all its Adam math inline)
-does not have the multi-pass problem and gains nothing here — for those the cost
+does not have the multi-pass problem and gains nothing here - for those the cost
 is the algorithm (e.g. the quantization projection), not optimizer bookkeeping.
 """
 
@@ -147,7 +147,7 @@ def fused_lion(
     with ``b2``, then optax's decoupled weight decay is folded in.
 
     Note: ``optax.lion`` (and therefore eformer's ``"lion"``) defaults
-    ``weight_decay=1e-3`` — it is **not** zero like AdamW's builder. We mirror
+    ``weight_decay=1e-3`` - it is **not** zero like AdamW's builder. We mirror
     that default so ``"fused_lion"`` matches ``"lion"`` exactly. The factory's
     own ``weight_decay`` is applied as an additional chain term, exactly as it is
     for the builtin.
@@ -196,7 +196,7 @@ def fused_rmsprop(
 
     Fuses the common ``momentum=None``, ``centered=False`` configuration (the
     eformer default). If ``momentum`` is set, falls back to :func:`optax.rmsprop`
-    so the heavy-ball / Nesterov trace stays exactly faithful — that path has an
+    so the heavy-ball / Nesterov trace stays exactly faithful - that path has an
     extra state leaf and is rarely used.
     """
     if momentum is not None:

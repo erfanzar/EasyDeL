@@ -19,7 +19,7 @@ the forward-only (no-grad) TPU/Pallas core but ignored by the custom-VJP
 training core, so any framework-selected config carrying ``True`` makes a
 frozen model's forward diverge from the same weights' grad-path forward
 (the distillation-KL inflation bug). Framework selection has two entry
-points: fresh autotune candidates and reloaded persistent-cache entries —
+points: fresh autotune candidates and reloaded persistent-cache entries -
 both must come back with the flags off.
 """
 

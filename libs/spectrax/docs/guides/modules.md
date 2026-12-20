@@ -5,7 +5,7 @@ submodules and parameters in `__init__`, override `forward`, call
 `model(x)`. Underneath, every `Module` is a registered **JAX pytree**
 whose leaves are the raw arrays held by descendant `Variable` cells.
 
-The two halves — eager Python surface and graph/state seam — are
+The two halves - eager Python surface and graph/state seam - are
 designed to coexist: you write everyday code as if it were PyTorch and
 reach for `spx.export` / `spx.bind` only when you need to compute,
 serialize, or transform the underlying state explicitly.
@@ -23,7 +23,7 @@ class Encoder(spx.Module):
 
     def __init__(self, d, num_heads, *, rngs):
         super().__init__()                        # MUST be first
-        self.d = d                                # static — goes into GraphDef
+        self.d = d                                # static - goes into GraphDef
         self.num_heads = num_heads                # static
         self.q = nn.Linear(d, d, rngs=rngs)       # submodule
         self.k = nn.Linear(d, d, rngs=rngs)
@@ -55,7 +55,7 @@ class Encoder(spx.Module):
 2. **Allowed attribute types**: another `Module`, a `Variable`
    subclass (`Parameter`, `Buffer`, `LoraParameter`, custom subclasses),
    a static hashable scalar (Python `int` / `float` / `str` / `bool`
-   / `tuple` of statics — folded into `GraphDef`), an `Opaque(...)`
+   / `tuple` of statics - folded into `GraphDef`), an `Opaque(...)`
    escape hatch, or a name starting with `_` (implementation detail,
    not graph-visible).
 3. **Override `forward`**. `__call__` invokes pre-hooks -> `forward`
@@ -165,7 +165,7 @@ class GatedMix(spx.Module):
 
 You can append/extend at construction time (the structure becomes part
 of `GraphDef`); avoid mutating containers after the model has been
-used — that bumps the graph epoch and invalidates all cached
+used - that bumps the graph epoch and invalidates all cached
 compiles.
 
 ### `nn.ParameterList`
@@ -273,21 +273,21 @@ class MyLayer(spx.Module):
 fc = nn.Linear(10, 20, rngs=rngs)
 
 w = fc.weight.value                   # read
-fc.weight.value = jnp.zeros_like(w)   # write — mutates the cell
+fc.weight.value = jnp.zeros_like(w)   # write - mutates the cell
 
 print(fc.weight.kind)                 # 'parameters'
-print(fc.weight.metadata)             # {} — opt sharding info, etc.
-print(fc.weight.ref_id)               # int — identity for shared weights
+print(fc.weight.metadata)             # {} - opt sharding info, etc.
+print(fc.weight.ref_id)               # int - identity for shared weights
 ```
 
-The `.value` setter is the single mutation surface — every
+The `.value` setter is the single mutation surface - every
 `spx.update`, optimizer write, and transform write-back goes through
 it (or the lower-level `_raw_set`).
 
 ### Custom variable types
 
 Add a new `Variable` subclass with its own `default_kind` and use it
-inside any `Module`. spectrax auto-registers the new collection — no
+inside any `Module`. spectrax auto-registers the new collection - no
 manifest, no metaclass:
 
 ```python
@@ -308,14 +308,14 @@ class Bottleneck(spx.Module):
         return x + jnp.maximum(0.0, x @ self.down.value) @ self.up.value
 
 
-# Train ONLY the adapter — base 'parameters' stays frozen
+# Train ONLY the adapter - base 'parameters' stays frozen
 grads = spx.grad(loss, wrt="adapter")(model, x, y)
 # equivalent: wrt=AdapterParam
 ```
 
 ### Shared weights
 
-Assign the same `Variable` to multiple attributes — `export` detects
+Assign the same `Variable` to multiple attributes - `export` detects
 identity and records the canonical path + alias:
 
 ```python
@@ -371,7 +371,7 @@ class Transformer(spx.Module):
         ])
 
     def forward(self, x, mask=None):
-        # Sequential doesn't pass extra kwargs — iterate manually if you need mask
+        # Sequential doesn't pass extra kwargs - iterate manually if you need mask
         for blk in self.blocks:
             x = blk(x, mask=mask)
         return x
@@ -477,7 +477,7 @@ captured = spx.pop(model, "intermediates")            # {path: array}
 ```
 
 `self.perturb("name", x)` is similar but adds a zero-initialized
-additive cell — useful for sensitivity analysis (the gradient w.r.t.
+additive cell - useful for sensitivity analysis (the gradient w.r.t.
 the perturbation cell tells you how much each activation contributed
 to the loss).
 
@@ -502,7 +502,7 @@ Immutable, hashable DAG description:
 ```python
 print(gdef)
 # GraphDef(nodes=(...), root=0, var_refs=..., var_canonical=..., shared_paths=())
-print(hash(gdef))                           # cached hash — stable across calls
+print(hash(gdef))                           # cached hash - stable across calls
 print(gdef.canonical_path(0))               # 'fc1.weight'
 ```
 
@@ -606,8 +606,8 @@ Full list: see [`spectrax.nn`](../api_docs/nn/index.rst).
 
 | Family         | Layers                                                                                              |
 | -------------- | --------------------------------------------------------------------------------------------------- |
-| Linear         | `Linear`, `Bilinear`, `DenseGeneral`, `Einsum`, `Embed` — all accept `None` for input dims          |
-| Convolution    | `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`/`3d` — `in_channels=None` for deferred init              |
+| Linear         | `Linear`, `Bilinear`, `DenseGeneral`, `Einsum`, `Embed` - all accept `None` for input dims          |
+| Convolution    | `Conv1d`/`2d`/`3d`, `ConvTranspose1d`/`2d`/`3d` - `in_channels=None` for deferred init              |
 | Attention      | `MultiheadAttention`, `CausalSelfAttention`                                                         |
 | Normalization  | `LayerNorm`, `RMSNorm`, `BatchNorm1d`/`2d`, `InstanceNorm`, `GroupNorm`                             |
 | Pooling        | `MaxPool1d`/`2d`/`3d`, `AvgPool1d`/`2d`/`3d`, `AdaptiveAvgPool1d`/`2d`/`3d`                         |
@@ -616,8 +616,8 @@ Full list: see [`spectrax.nn`](../api_docs/nn/index.rst).
 | Activation     | `ReLU`, `GELU`, `SiLU`, `Sigmoid`, `Tanh`                                                           |
 | Regularization | `Dropout`                                                                                           |
 | Composite      | `MLPBlock`, `Identity`                                                                              |
-| PEFT           | `LoRA`, `LoRALinear`, `LoraParameter`, `wrap_lora` — see [LoRA](lora.md)                            |
-| Low-precision  | `Fp8DotGeneral`, `Fp8Linear`, `Fp8Einsum`, `Fp8Meta` — see [FP8](fp8.md)                            |
+| PEFT           | `LoRA`, `LoRALinear`, `LoraParameter`, `wrap_lora` - see [LoRA](lora.md)                            |
+| Low-precision  | `Fp8DotGeneral`, `Fp8Linear`, `Fp8Einsum`, `Fp8Meta` - see [FP8](fp8.md)                            |
 
 Pointwise functional counterparts: [`spectrax.functional`](../api_docs/functional/index.rst)
 (`F.gelu`, `F.layer_norm`, `F.attention`, `F.conv`, `F.dropout`, …).
@@ -691,7 +691,7 @@ print(self.config.value["lr"])
 ### Mutating a `Variable` outside the right transform
 
 ```python
-@jax.jit                                        # plain jax.jit — silent drop!
+@jax.jit                                        # plain jax.jit - silent drop!
 def step(m, x):
     m.fc.weight.value = m.fc.weight.value - 0.01 * grad
     return m(x)
@@ -703,14 +703,14 @@ Inside plain `jax.jit`, the model is rebuilt from leaves on entry;
 
 ## API reference
 
-- [`spectrax.core.module`](../api_docs/core/module.rst) — `Module`,
+- [`spectrax.core.module`](../api_docs/core/module.rst) - `Module`,
   `Opaque`.
-- [`spectrax.core.variable`](../api_docs/core/variable.rst) —
+- [`spectrax.core.variable`](../api_docs/core/variable.rst) -
   `Variable`, `Parameter`, `Buffer`.
-- [`spectrax.core.graph`](../api_docs/core/graph.rst) — `export`,
+- [`spectrax.core.graph`](../api_docs/core/graph.rst) - `export`,
   `bind`, `clone`, `update`, `pop`, `iter_modules`,
   `iter_variables`, `find`.
-- [`spectrax.core.state`](../api_docs/core/state.rst) — `State`.
-- [`spectrax.core.containers`](../api_docs/core/containers.rst) —
+- [`spectrax.core.state`](../api_docs/core/state.rst) - `State`.
+- [`spectrax.core.containers`](../api_docs/core/containers.rst) -
   base container plumbing.
-- [`spectrax.nn`](../api_docs/nn/index.rst) — built-in layers.
+- [`spectrax.nn`](../api_docs/nn/index.rst) - built-in layers.

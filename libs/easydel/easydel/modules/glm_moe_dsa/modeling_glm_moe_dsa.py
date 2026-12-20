@@ -785,7 +785,7 @@ class GlmMoeDsaModel(_GlmMoeDsaIndexerCacheMixin, EasyDeLBaseModule):
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         aux_active = not has_cache_views and self.config.indexer_aux_loss_coef > 0.0
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         has_shared_indexers = "shared" in self.config.indexer_types
         trace_layers = self._layer_scan_trace(
             has_shared_indexers,

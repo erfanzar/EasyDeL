@@ -7,7 +7,7 @@
 Every keyword supported by :func:`jax.jit` is available here with the
 same default as upstream. SpecTrax adds ``mutable`` (selects which
 collections, e.g. ``"batch_stats"``, ``"cache"``, may be written back
-to live modules after the transformed call — any other write raises
+to live modules after the transformed call - any other write raises
 :class:`~spectrax.IllegalMutationError`) plus ``mesh`` and ``schedule``
 for routing to the MPMD ``sxjit`` runtime. For SPMD meshes (or when
 ``mesh`` is not given) the call dispatches to :func:`jax.jit`; if the
@@ -363,10 +363,10 @@ def jit(
 
     The returned wrapper maintains two internal caches:
 
-    * ``_spx_id_cache`` — identity-based hot-path cache keyed by Python
+    * ``_spx_id_cache`` - identity-based hot-path cache keyed by Python
       ``id()`` of input modules plus the current graph epoch. Same
       instance + no structural change reuses the jitted callable in O(1).
-    * ``_spx_compile_cache`` — structural cache keyed by the full
+    * ``_spx_compile_cache`` - structural cache keyed by the full
       ``GraphDef`` tuple. Handles model swaps and distinct instances
       with identical structure.
 
@@ -559,7 +559,7 @@ def jit(
         snapshots specialize cleanly); array-typed context values are
         lifted into the jit input tuple and reinstated as a scope
         frame inside the traced body (see :func:`make_pure_ctx`). The
-        no-scope hot path above is completely unaffected — a single
+        no-scope hot path above is completely unaffected - a single
         :class:`~contextvars.ContextVar` read (~50 ns) decides which
         path to take.
 
@@ -732,7 +732,7 @@ def jit(
         :class:`~jax.stages.Lowered`. Side effects of the runtime
         wrapper (specifically
         :func:`~spectrax.transforms.split_merge.apply_mutations`) are
-        skipped — lowering is purely about preparing the compiled
+        skipped - lowering is purely about preparing the compiled
         artifact.
 
         Args:

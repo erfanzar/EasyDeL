@@ -42,7 +42,7 @@ class Identity(Module):
         """Return ``x`` unmodified.
 
         Args:
-            x: Any value. Returned untouched and untyped — pytrees,
+            x: Any value. Returned untouched and untyped - pytrees,
                 arrays, dataclasses all pass through identically.
             **_: Ignored. Accepted so the layer can be placed in
                 containers that thread auxiliary kwargs through every

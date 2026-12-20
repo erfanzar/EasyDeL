@@ -19,18 +19,18 @@ feeding a decoder-only language model through a two-layer adapter.
 
 Language model specifics (all mirrored from the reference implementation):
 
-- **Gated attention** — a ``gate_proj`` the width of the query projection whose
+- **Gated attention** - a ``gate_proj`` the width of the query projection whose
   sigmoid multiplies the attention output before ``o_proj``. It is fused into
   the same column-parallel matmul as Q/K/V (segments ``[q | gate | k | v]``), so
   a layer still issues a single projection matmul while HF's four separate
   checkpoint tensors load through the fused layout's reform rules.
-- **Scale-less QK-norm** — Q and K are RMS-normalized with no learnable scale,
+- **Scale-less QK-norm** - Q and K are RMS-normalized with no learnable scale,
   and Q is then multiplied by ``qk_scale_factor`` on top of ``1/sqrt(head_dim)``.
-- **Per-layer RoPE base** — ``config.layer_rope_theta[i]`` gives the layer's RoPE
+- **Per-layer RoPE base** - ``config.layer_rope_theta[i]`` gives the layer's RoPE
   base; ``0`` marks a NoPE layer, which is handed an identity rotation table.
-- **Sandwich norms** — every sub-layer output is normalized (with the tighter
+- **Sandwich norms** - every sub-layer output is normalized (with the tighter
   ``post_norm_eps``) before being added back to the residual.
-- **Soft-capped logits** — logits are scaled by ``output_multiplier`` and then
+- **Soft-capped logits** - logits are scaled by ``output_multiplier`` and then
   passed through ``T * tanh(x / T)`` with ``T = final_logit_softcapping``.
 
 Vision tower specifics:
@@ -205,7 +205,7 @@ def get_vision_window_index(
         patch_size: Patch edge in pixels.
 
     Returns:
-        tuple[np.ndarray, np.ndarray]: ``(window_index, cu_window_seqlens)`` — a
+        tuple[np.ndarray, np.ndarray]: ``(window_index, cu_window_seqlens)`` - a
         permutation of ``range(total_patches)`` and the cumulative window
         boundaries within the permuted order.
     """
@@ -260,7 +260,7 @@ def get_vision_interpolation_indices_and_weights(
 
     Returns:
         tuple[np.ndarray, np.ndarray]: ``(indices, weights)`` of shape
-        ``(total_patches, 4)`` — flat indices into the position table and their
+        ``(total_patches, 4)`` - flat indices into the position table and their
         bilinear weights.
     """
     indices, weights = vision_grid_pos_embed_interpolation_indices_and_weights(
@@ -447,7 +447,7 @@ class MuseGlimmerTextAttention(UnifiedAttention):
         Every layer gets a rotary module, including the NoPE ones
         (``config.layer_rope_theta[layer_idx] == 0``): that keeps the decoder
         stack structurally invariant so it can be scanned. NoPE is realized in
-        the frequency table instead — the model hands those layers an identity
+        the frequency table instead - the model hands those layers an identity
         (``cos = 1``, ``sin = 0``) table, which leaves Q/K untouched. The base
         recorded here is the layer's own theta, falling back to the global one
         for NoPE layers, where it is never consulted.
@@ -659,7 +659,7 @@ class MuseGlimmerTextDecoderLayer(spx.Module):
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple | None]:
         """Run one decoder layer.
 
-        Applies ``residual + post_norm(sublayer(pre_norm(x)))`` twice — once for
+        Applies ``residual + post_norm(sublayer(pre_norm(x)))`` twice - once for
         gated attention and once for the SwiGLU FFN.
 
         Args:
@@ -819,7 +819,7 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         One table is built per distinct value in ``config.layer_rope_theta``,
         with ``0`` (NoPE) mapping to an identity rotation (``cos = 1``,
         ``sin = 0``) so those layers pass Q/K through untouched. Selecting the
-        table by index — rather than branching on the layer in Python — keeps
+        table by index - rather than branching on the layer in Python - keeps
         every decoder layer identical, which is what allows the stack to be
         scanned.
 
@@ -1054,7 +1054,7 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Raise — the text trunk has no encoder.
+        """Raise - the text trunk has no encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -1066,7 +1066,7 @@ class MuseGlimmerTextModel(EasyDeLBaseModule):
         return self
 
     def get_lm_head(self):
-        """Raise — the trunk owns no LM head.
+        """Raise - the trunk owns no LM head.
 
         Raises:
             NotImplementedError: Always.
@@ -1647,7 +1647,7 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         return self
 
     def get_decoder(self):
-        """Raise — the vision tower has no decoder.
+        """Raise - the vision tower has no decoder.
 
         Raises:
             NotImplementedError: Always.
@@ -1655,7 +1655,7 @@ class MuseGlimmerVisionModel(EasyDeLBaseModule):
         raise NotImplementedError("Vision model does not have a decoder.")
 
     def get_lm_head(self):
-        """Raise — the vision tower has no LM head.
+        """Raise - the vision tower has no LM head.
 
         Raises:
             NotImplementedError: Always.
@@ -2039,7 +2039,7 @@ class MuseGlimmerModel(EasyDeLBaseModule):
         return self.language_model
 
     def get_lm_head(self):
-        """Raise — the trunk owns no LM head.
+        """Raise - the trunk owns no LM head.
 
         Raises:
             NotImplementedError: Always.

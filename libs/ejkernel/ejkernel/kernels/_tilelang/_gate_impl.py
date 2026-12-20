@@ -14,12 +14,12 @@
 
 """JAX glue for native TileLang gate kernels.
 
-Exposes three differentiable operations — each with a native forward and
-backward kernel pair — compiled from :mod:`._gate_kernel`:
+Exposes three differentiable operations - each with a native forward and
+backward kernel pair - compiled from :mod:`._gate_kernel`:
 
-* :func:`silu_gate_tilelang`      — ``y * silu(gate)``  (rank-3 inputs)
-* :func:`rmsnorm_silu_gate_tilelang` — ``rmsnorm(y) * silu(gate)``  (rank-3)
-* :func:`head_gate_tilelang`      — ``y * gate[..., None]``  (rank-4 / rank-3)
+* :func:`silu_gate_tilelang`      - ``y * silu(gate)``  (rank-3 inputs)
+* :func:`rmsnorm_silu_gate_tilelang` - ``rmsnorm(y) * silu(gate)``  (rank-3)
+* :func:`head_gate_tilelang`      - ``y * gate[..., None]``  (rank-4 / rank-3)
 
 All per-kernel FFI handles are cached by ``(batch, seq_len, width/head_dim,
 block_e, dtype_str, gate_dtype_str)`` under a module-level lock.
@@ -68,7 +68,7 @@ def _get_silu_fwd(batch, seq_len, width, dtype, gate_dtype, *, block_e: int):
         dtype: activation dtype (float16 / bfloat16 / float32).
         gate_dtype: gate tensor dtype.
         block_e: tile size along the width dimension. The caller (operation
-            layer) is responsible for choosing this — the kernel does not
+            layer) is responsible for choosing this - the kernel does not
             pick from shape.
 
     Returns:
@@ -278,7 +278,7 @@ def silu_gate_tilelang(y: jax.Array, gate: jax.Array, block_e: int) -> jax.Array
         y: ``(batch, seq_len, width)`` activation tensor.
         gate: ``(batch, seq_len, width)`` gate tensor.
         block_e: tile size along the width dimension. The caller chooses
-            this — the kernel does not pick from shape. Non-differentiable.
+            this - the kernel does not pick from shape. Non-differentiable.
 
     Returns:
         ``(batch, seq_len, width)`` tensor ``y * silu(gate)`` in ``y.dtype``.
@@ -369,7 +369,7 @@ def head_gate_tilelang(y: jax.Array, gate: jax.Array, block_e: int) -> jax.Array
         y: ``(batch, seq_len, num_heads, head_dim)`` activation tensor.
         gate: ``(batch, seq_len, num_heads)`` per-head scalar gate.
         block_e: tile size along the head_dim dimension. The caller chooses
-            this — the kernel does not. Non-differentiable.
+            this - the kernel does not. Non-differentiable.
 
     Returns:
         ``(batch, seq_len, num_heads, head_dim)`` tensor in ``y.dtype``.

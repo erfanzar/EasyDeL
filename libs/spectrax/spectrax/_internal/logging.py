@@ -172,7 +172,7 @@ class LazyLogger:
             value: Any Python object.
 
         Returns:
-            A hashable proxy — the original object if it is already
+            A hashable proxy - the original object if it is already
             hashable, otherwise ``(type(value), repr(value))`` or
             ``(type(value), id(value))`` as last resort.
         """
@@ -474,11 +474,11 @@ class ProgressLogger:
             self._logger.info(full_message)
 
     def __enter__(self):
-        """Context-manager entry — returns ``self``."""
+        """Context-manager entry - returns ``self``."""
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context-manager exit — auto-completes if no exception was raised.
+        """Context-manager exit - auto-completes if no exception was raised.
 
         Args:
             exc_type: Exc type value consumed by this operation.

@@ -1273,7 +1273,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
         each scheduled request's new tokens. The stream is scattered into a
         dense ``[num_slots, T]`` grid (one row per cache slot) and a
         ``lax.scan`` over the columns advances every slot by one token per
-        column via :meth:`_decode_attend` — decode-only steps have a single
+        column via :meth:`_decode_attend` - decode-only steps have a single
         column; prefill/chunked-prefill spans several. Padding cells carry
         ``valid=False`` and freeze their slot's state. Outputs are gathered
         back into the packed layout.
@@ -2850,7 +2850,7 @@ class DeepseekV4Model(EasyDeLBaseModule):
         Overrides the generic mixin: DeepSeek-V4's compressor state is not
         representable by the operation-discovery cache families, so the
         model owns its cache construction. ``starts`` is accepted for
-        interface parity but must be zero — cached streams start at
+        interface parity but must be zero - cached streams start at
         position 0 and left-padded prompts are unsupported. Under eSurge
         ``batch_size`` is ``max_num_reqs`` and each row is an independent
         request slot at its own stream position.

@@ -18,12 +18,12 @@ The kernel set computes ``KL(softmax(teacher) || softmax(student))``
 row-wise together with the gradient w.r.t. the student logits. Two flows:
 
 * ``vocab_parallel_axis is None``: single-stage fused kernel.
-* ``vocab_parallel_axis="<name>"``: three-stage flow with collectives —
+* ``vocab_parallel_axis="<name>"``: three-stage flow with collectives -
   ``partial_stats`` → ``pmax/psum`` to get global ``lse_t``/``lse_s`` →
   ``local_loss`` → ``psum`` to get global per-row KL. Backward calls
   ``dstudent`` with the cached ``lse_*``, no collectives.
 
-Backward through the teacher is intentionally not supported — for
+Backward through the teacher is intentionally not supported - for
 distillation the teacher is detached.
 """
 
@@ -104,10 +104,10 @@ def _get_two_lse(num_rows: int, vocab_size: int, dtype):
 
 
 def _get_kl_single_pass(num_rows: int, vocab_size: int, dtype):
-    """Single-pass KL forward — one sweep over T+S, online softmax for
+    """Single-pass KL forward - one sweep over T+S, online softmax for
     both streams + incremental KL accumulator with max-correction.
 
-    Cuts forward HBM from 3·N·V (fwd_only) → 2·N·V — the absolute
+    Cuts forward HBM from 3·N·V (fwd_only) → 2·N·V - the absolute
     minimum to compute lse_t, lse_s and per-row KL while reading each
     logit only once.
     """
@@ -252,7 +252,7 @@ def _get_kl_jsd_fwd(
 
     ``loss`` is already scaled by ``weight``; the residuals power a
     pure-JAX autodiff backward over recomputed log-probs. ``block_v`` /
-    ``block_m`` are caller-supplied — the operation layer
+    ``block_m`` are caller-supplied - the operation layer
     (``FusedKLDivergenceConfig``) sets them.
     """
     bv = int(block_v)
@@ -641,7 +641,7 @@ def _jsd_recompute_loss(student_2d, teacher_2d, lse_t, lse_s, weights_1d, beta, 
 
     Used as the **forward** for the JSD custom_vjp so JAX can autodiff
     it. We pass the lse residuals (computed cheaply in the kernel) so
-    this recompute path doesn't need to redo the online softmax —
+    this recompute path doesn't need to redo the online softmax -
     just one pass over (student, teacher) to materialise log_m + the
     per-token KL contributions.
     """
@@ -705,7 +705,7 @@ def _kl_jsd_bwd(beta, temperature, block_v, block_m, residual, dy):
     the per-row JSD in pure JAX from the cached ``lse_t``/``lse_s``
     residuals (single pass over the logits) and let JAX vjp produce
     the gradient. Slower than the forward/reverse bwds but still
-    HBM-bound — ~2x the bandwidth of the forward bwd.
+    HBM-bound - ~2x the bandwidth of the forward bwd.
     """
     student_2d, teacher_2d, lse_t, lse_s, weights_1d = residual
 
@@ -806,14 +806,14 @@ def fused_kl_divergence_tilelang(
 
     Supports three directions (selected via ``direction``):
 
-      * ``"forward"`` (default): ``KL(softmax(t/T) ‖ softmax(s/T))`` —
+      * ``"forward"`` (default): ``KL(softmax(t/T) ‖ softmax(s/T))`` -
         teacher-to-student forward KL. EasyDeL's ``distillation_loss``
         gradient-equivalent.
-      * ``"reverse"``: ``KL(softmax(s/T) ‖ softmax(t/T))`` — student
+      * ``"reverse"``: ``KL(softmax(s/T) ‖ softmax(t/T))`` - student
         first. Matches GKD's ``β=0`` limit.
       * ``"jsd"``: generalised Jensen-Shannon
         ``β·KL(p_t‖m) + (1-β)·KL(p_s‖m)``,
-        ``m = β·p_t + (1-β)·p_s`` — matches GKD's intermediate ``β``.
+        ``m = β·p_t + (1-β)·p_s`` - matches GKD's intermediate ``β``.
 
     The kernel computes the KL value in **T-scaled logit space** (the
     softmaxes are taken over ``logits / T``). The wrapper multiplies
@@ -824,7 +824,7 @@ def fused_kl_divergence_tilelang(
 
     Args:
         student_logits: ``(..., V)`` student logits.
-        teacher_logits: ``(..., V)`` teacher logits (detached — gradient
+        teacher_logits: ``(..., V)`` teacher logits (detached - gradient
             flowing back is zero).
         weights: Optional per-token weights with shape ``logits.shape[:-1]``.
             Use ``weights=completion_mask`` for assistant-only loss in

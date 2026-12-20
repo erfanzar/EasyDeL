@@ -46,7 +46,7 @@ Prefer the existing EasyData APIs:
 Key invariants:
 
 - **Unpadded input for packing (`pack.py`, `prompt_transforms.py`):** `PackedShardedSource` requires unpadded
-  sequences — set `SFTPreprocessTransform(packing_mode=True)` (or `padding=False`) before packing.
+  sequences - set `SFTPreprocessTransform(packing_mode=True)` (or `padding=False`) before packing.
 - **Source provenance:** `MixedShardedSource` injects `__source__`; `transforms/pack.py` forwards provenance through
   packed batches. Keep provenance intact when debugging mixed packed datasets.
 
@@ -73,7 +73,7 @@ CLI flags:
 
 - `--source-dataset`, `--config-name`, `--split`, `--out`, `--token`, `--max-rows`
 - `--streaming` / `--no-streaming`
-- `--drop-incomplete-tool-call-rows` / `--no-drop-incomplete-tool-call-rows` (**defaults to `True`** — silently drops
+- `--drop-incomplete-tool-call-rows` / `--no-drop-incomplete-tool-call-rows` (**defaults to `True`** - silently drops
   rows with malformed tool calls or calls lacking matching tool results unless negated)
 - `--repo-id`, `--push-to-hub` / `--no-push-to-hub`, `--private` / `--no-private`
 
@@ -93,7 +93,7 @@ Before writing pipeline code, pin down:
 
 ## Verification
 
-Validate produced datasets by reading them back — never trust exit code alone: check row counts, schema, one decoded
+Validate produced datasets by reading them back - never trust exit code alone: check row counts, schema, one decoded
 sample, `__source__` provenance when mixing, and packed sequence lengths / labels / attention masks.
 
 Pure-host / `cpu_ok` data and lane unit tests (CPU trio is allowed):

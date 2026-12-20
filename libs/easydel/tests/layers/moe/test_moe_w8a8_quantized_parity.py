@@ -5,7 +5,7 @@ fused-MoE dispatch is documented to feed that to the w8a8 grouped matmul
 (runtime per-row activation quantization + exact int32 ragged-dot accumulation).
 A regression routed the tuple through the block-float ``grouped_matmulv3``
 ``rhs_scale`` path instead: that contract *bakes* the scale into the rhs, which
-truncates to zero on int8 codes — every expert output collapses (and the
+truncates to zero on int8 codes - every expert output collapses (and the
 half-open gate/up split overflows on TPU), producing NaN logits on hardware.
 The XLA/CPU dequant-to-float path masked it on fake-device meshes, so the
 assertion here also pins the routing through a non-zero finite-output check.

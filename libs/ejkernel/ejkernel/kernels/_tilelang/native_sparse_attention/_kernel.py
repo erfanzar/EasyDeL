@@ -24,7 +24,7 @@ This module provides three ``@T.prim_func`` factory functions:
     ``G = HQ // HKV``.
 
 ``make_sparse_bwd_partials_prim_func``
-    Backward pass — computes ``dQ`` and partial gradients ``dKPart``,
+    Backward pass - computes ``dQ`` and partial gradients ``dKPart``,
     ``dVPart`` (shape ``[B, T, HQ, NS, BS, D]``).  Each CTA recomputes the
     forward attention weights (recompute-style backward) and accumulates
     per-block partials using the Bahdanau delta rule.
@@ -55,7 +55,7 @@ def _dtype_str(dtype) -> str:
     """Map a JAX/NumPy dtype to the TileLang type string for sparse attention.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — float16, bfloat16,
+        dtype: Any dtype accepted by ``jnp.dtype()`` - float16, bfloat16,
             float32.
 
     Returns:
@@ -341,9 +341,9 @@ def make_sparse_bwd_partials_prim_func(
     forward attention to reconstruct the attention weights, then computes:
 
     - ``dQ[b, t, h, :]`` via the standard softmax-attention VJP rule.
-    - ``dKPart[b, t, h, si, pi, :]`` — unscattered partial gradient wrt the
+    - ``dKPart[b, t, h, si, pi, :]`` - unscattered partial gradient wrt the
       *si*-th selected block's *pi*-th token, for each query position.
-    - ``dVPart[b, t, h, si, pi, :]`` — corresponding partial gradient wrt V.
+    - ``dVPart[b, t, h, si, pi, :]`` - corresponding partial gradient wrt V.
 
     The partial K/V grads are later reduced by ``make_sparse_reduce_kv_prim_func``.
 

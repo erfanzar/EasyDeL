@@ -105,7 +105,7 @@ def quantized_matmul(
             when ``None``.
         mode: Quantisation mode.  One of ``"affine"`` (default), ``"nf4"``,
             ``"mxfp4"``, ``"mxfp8"``, ``"nvfp4"``, ``"nvfp8"``.
-        axis: Quantisation axis — ``"row"`` (default) or ``"col"``.  Affects
+        axis: Quantisation axis - ``"row"`` (default) or ``"col"``.  Affects
             which dimension the weights are indexed along.
         gemv_mode: GeMV hint (``"auto"`` / ``"on"`` / ``"off"``); accepted for
             API compatibility but currently ignored by this backend.

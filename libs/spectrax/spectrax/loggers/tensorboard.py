@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Native TensorBoard backend — no external TF/TB/Flax dependencies.
+"""Native TensorBoard backend - no external TF/TB/Flax dependencies.
 
 Writes TensorBoard event files directly using ``google.protobuf`` plus a
 small CRC32C helper. Supports scalars, histograms, images, text, and

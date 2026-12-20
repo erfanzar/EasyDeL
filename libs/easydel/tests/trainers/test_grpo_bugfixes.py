@@ -39,8 +39,8 @@ def test_default_reduction_is_mean():
 
     The default used to be ``"sum"``, which made the group baseline the group
     *sum* (non-centered, and blowing up under low reward variance once divided
-    by the group std). The standard GRPO baseline — and the plain-callable
-    default — is the group mean.
+    by the group std). The standard GRPO baseline - and the plain-callable
+    default - is the group mean.
     """
 
     class DefaultReward(RewardProtocol):

@@ -439,7 +439,7 @@ def chunked_prefill_paged_decode_cute(
         alibi_slopes: Optional ALiBi slopes, shape ``(num_q_heads,)``.
         softmax_aux: Optional attention-sink logits, shape ``(num_q_heads,)``.
         softmax_scale: Attention scale factor (pre-computed; not ``None``
-            here — the interface layer resolves the default).
+            here - the interface layer resolves the default).
         causal: Whether causal masking is enabled. Must be ``True``.
         sliding_window: Optional sliding-window size.
         logits_soft_cap: Optional logit soft-capping value.

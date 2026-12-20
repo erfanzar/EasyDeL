@@ -1,6 +1,6 @@
 # Eyvan Tutorial
 
-A ground-up tutorial for [Eyvan](../../README.md) — a capacity plane for research
+A ground-up tutorial for [Eyvan](../../README.md) - a capacity plane for research
 compute. You state the shape of work you need (`2 × v5p-16, spot, this fleet`) as a
 digest-verified, unsigned Python callable from an explicitly trusted project. The
 plane acquires machines, dispatches your callable, and returns its result.
@@ -36,7 +36,7 @@ can always go one level deeper.
 - **"I just want to run something":** parts 1 → 2 → 3. That is enough to submit a
   callable to the loopback fleet on your laptop.
 - **"I will run this on real accelerators":** add parts 6 (fleets) and 14
-  (operations — especially zone racing before you spend).
+  (operations - especially zone racing before you spend).
 - **"I am deploying it for a team":** parts 8, 9, 12, 16, then 14 for the runbook.
 - **"I am adding a cloud":** parts 5 (what the core expects), 6, 7.
 - **"I want to work on Eyvan itself":** parts 5, 8, 15.
@@ -46,8 +46,8 @@ can always go one level deeper.
 This tutorial teaches; the docs under `docs/` specify. The two are consistent, but
 when they disagree the source wins:
 
-- `docs/eyvan-explained.md` — the mental model
-- `docs/install.md`, `docs/operate.md` — setup and the runbook
-- `docs/reference/*.md` — per-subsystem references (SDK, control plane, REST, …)
-- `docs/env-surface.md` — every `EYVAN_*` variable
-- `docs/design/` — architecture decision records with their real status
+- `docs/eyvan-explained.md` - the mental model
+- `docs/install.md`, `docs/operate.md` - setup and the runbook
+- `docs/reference/*.md` - per-subsystem references (SDK, control plane, REST, …)
+- `docs/env-surface.md` - every `EYVAN_*` variable
+- `docs/design/` - architecture decision records with their real status

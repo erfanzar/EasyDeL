@@ -51,7 +51,7 @@ Load and follow `run-research` first. Use this skill for parser behavior under `
   `libs/easydel/easydel/inference/esurge/engine/bootstrap.py` (also called from `distributed/remote_engine.py`), while
   per-request parser classes (`_tool_parser_class`, `_reasoning_parser_class`) are held and instantiated by
   `RequestAdmission` in `esurge/engine/admission.py`.
-- The eSurge API server (`server/api_server.py`) must honor authoritative `tool_calls` returned by the engine — never
+- The eSurge API server (`server/api_server.py`) must honor authoritative `tool_calls` returned by the engine - never
   reparse output that already carries structured tool calls.
 - For serving, routing, or runner failures, also load `.agents/skills/debug-esurge/SKILL.md`.
 

@@ -11,7 +11,7 @@ The properties that matter, in order:
 * the forward equals dequantizing both operands and contracting, which is
   the definition the quantized-compute path has to reproduce;
 * both gradients equal :func:`jax.vjp` of the float ragged dot taken on
-  the quantized residuals — an independent derivation of the same
+  the quantized residuals - an independent derivation of the same
   quantity, and the test that catches an error in the row-to-expert
   gather;
 * each expert keeps its own scale, asserted exactly rather than by
@@ -166,8 +166,8 @@ def test_each_expert_keeps_its_own_scale():
 def test_a_shared_scale_would_destroy_the_quiet_expert():
     """Show the per-expert scale is load-bearing, not decorative.
 
-    Quantizing the stack with a single shared scale — what Qwix's
-    ``ragged_dot_qt`` does — annihilates the quiet expert entirely. This
+    Quantizing the stack with a single shared scale - what Qwix's
+    ``ragged_dot_qt`` does - annihilates the quiet expert entirely. This
     test pins the difference so a regression to a shared scale is visible.
     """
     quiet = jnp.full((1, 8, 4), 0.01, jnp.float32)
@@ -306,7 +306,7 @@ def test_sharded_contraction_needs_the_calibration_collective():
 
     Inside a ``shard_map`` a local reduction over a sharded contracted axis
     sees one shard of what is logically a single tensor, so each rank
-    derives a different scale. That is not merely imprecise — it means the
+    derives a different scale. That is not merely imprecise - it means the
     weight is discretized differently from the single-scale layout it will
     be served with. The collective restores the global statistic, and this
     test pins both halves: with it, the sharded result reproduces the
@@ -368,7 +368,7 @@ def test_sharded_contraction_needs_the_calibration_collective():
         np.asarray(with_collective[:, 0, :]), np.asarray(global_scale[:, 0, :]), rtol=1e-6, atol=1e-8
     )
 
-    # Without it, ranks disagree — which is the failure the collective exists to prevent.
+    # Without it, ranks disagree - which is the failure the collective exists to prevent.
     assert not jnp.array_equal(without_collective[:, 0, :], without_collective[:, 1, :]), (
         "the shards happened to derive identical scales; this test is not exercising the difference"
     )

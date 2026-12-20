@@ -1,22 +1,22 @@
 ---
 name: docstring-swarm
-description: "Launch parallel workers to add and repair Google-style Sphinx-Napoleon docstrings across an EasyDeL workspace package — module, class, and function/method docstrings (public and private), expanding `**kwargs: Unpacked[TypedDict]` fields. Docstring-only diffs; never adds standalone variable/attribute docstrings or changes behavior."
+description: "Launch parallel workers to add and repair Google-style Sphinx-Napoleon docstrings across an EasyDeL workspace package - module, class, and function/method docstrings (public and private), expanding `**kwargs: Unpacked[TypedDict]` fields. Docstring-only diffs; never adds standalone variable/attribute docstrings or changes behavior."
 ---
 
 # Skill: Docstring Swarm
 
 Document or repair docstrings at scale across the EasyDeL workspace by fanning out parallel workers over disjoint file
 batches. Every run obeys two invariants: **accuracy** (derived from reading the implementation, never guessed) and
-**safety** (zero runtime behavior or code changes — docstrings only).
+**safety** (zero runtime behavior or code changes - docstrings only).
 
 ## EasyDeL Conventions
 
 - **Style**: Google style parsed by `sphinx.ext.napoleon` (`libs/easydel/docs/conf.py`). Use reST **double backticks**
-  (`` ``symbol`` ``) for inline code/values and `:class:` / `:func:` cross-references — never Markdown single backticks
+  (`` ``symbol`` ``) for inline code/values and `:class:` / `:func:` cross-references - never Markdown single backticks
   (Sphinx renders single backticks as default-role italics or broken refs).
 - **Line width & ASCII**: `121` columns across all workspace `pyproject.toml` files. `libs/eformer/pyproject.toml` and
   `libs/eray/pyproject.toml` enforce BOTH `E501` (>121 cols) and `RUF002` (forbids ambiguous Unicode like em-dash,
-  en-dash, multiplication sign, or curly quotes inside docstrings) — stick to plain ASCII (`--`, `-`, `x`, `"..."`).
+  en-dash, multiplication sign, or curly quotes inside docstrings) - stick to plain ASCII (`--`, `-`, `x`, `"..."`).
 - **Scope & skips**:
   - Skip `libs/*/docs/api_docs/**` (generated `.rst`), `.venv/`, `target/`, and `__pycache__/`. Tests are opt-in unless
     requested.

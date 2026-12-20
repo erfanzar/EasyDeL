@@ -15,7 +15,7 @@
 """Dynamic speculative-token scheduling (vLLM's num_speculative_tokens_per_batch_size).
 
 Contract under test: the number of draft tokens K adapts to the live
-concurrency through an inclusive ``[(start, end, k), ...]`` schedule —
+concurrency through an inclusive ``[(start, end, k), ...]`` schedule -
 
 * schema validation (non-overlapping ranges, ``k >= 0``,
   ``k <= num_draft_tokens``) in the ``eSurgeDrafterConfig`` post-init and the
@@ -219,7 +219,7 @@ def test_k_transitions_keep_persistent_mtp_rows_coherent(monkeypatch):
     """Same request across windows with K forced 4 -> 2 -> 0 -> 4.
 
     Draft counts follow the schedule; the K=0 window performs NO drafter call
-    (its cache write index does not move — plain decode semantics: the
+    (its cache write index does not move - plain decode semantics: the
     sequence advances by the verified token only); every window rolls the
     persistent MTP KV row back to the request's committed length, so the
     write index equals ``committed + k_live`` after each drafted window
@@ -268,7 +268,7 @@ def test_k_transitions_keep_persistent_mtp_rows_coherent(monkeypatch):
 def test_lower_k_is_a_prefix_of_higher_k_drafts():
     """Greedy chained drafting: K=2 drafts equal the first 2 of K=4 drafts.
 
-    The dynamic budget only truncates the draft stream — it cannot change the
+    The dynamic budget only truncates the draft stream - it cannot change the
     tokens drafted at shallower depths, so K transitions keep greedy outputs
     coherent (a shorter window verifies a prefix of what the longer window
     would have proposed).

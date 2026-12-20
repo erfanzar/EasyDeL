@@ -17,7 +17,7 @@
 ``out[t] = sum_j weights[t*k + j] * x[indices[t*k + j]]`` with negative
 indices contributing zero; weighting and accumulation in float32.
 
-Engine status: XLA only — see ``ragged_gather`` for the measured v5p
+Engine status: XLA only - see ``ragged_gather`` for the measured v5p
 SparseCore verdict; this op id is the landing pad for SC engines on newer
 TPU generations.
 """

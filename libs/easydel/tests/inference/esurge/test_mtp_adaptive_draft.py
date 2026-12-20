@@ -20,7 +20,7 @@ drafts are weak and mostly rejected, so a large K overpays on the drafter cost.
 :meth:`Qwen3_5MTPDrafter.draft_adaptive` instead runs the whole ``k_max``-step
 recursion as a single ``jax.lax.while_loop`` whose ``cond`` early-exits once the
 MTP's top-1 confidence drops below a threshold, so it executes FEWER MTP forwards
-on device when the drafter is unsure — with no per-step host sync.
+on device when the drafter is unsure - with no per-step host sync.
 
 These tests are CPU-only and cover the mechanics (correctness of HOW MANY tokens
 are proposed; the speedup is TPU-measured):
@@ -260,7 +260,7 @@ def _make_strategy(
     """A DrafterSpeculation over a stub runner exposing only the pool size.
 
     Inline-MTP ``draft_next`` (persist-with-rollback) reads only ``max_num_reqs``
-    off the runner — the target K/V payload path short-circuits for inline MTP —
+    off the runner - the target K/V payload path short-circuits for inline MTP -
     so a namespace stub is enough to exercise the adaptive routing + row
     bookkeeping without standing up a full runner.
     """

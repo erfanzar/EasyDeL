@@ -46,7 +46,7 @@ def _make_view(n: int) -> RecurrentCacheView:
     """
     # Ranks match the real GDR cache: conv_state is [slots, conv_dim, kernel]
     # and recurrent_state is [slots, v_heads, k_head_dim, v_head_dim]. The
-    # extra recurrent rank matters — a 3-element PartitionSpec applied to a
+    # extra recurrent rank matters - a 3-element PartitionSpec applied to a
     # rank-4 array is where sharding-preservation regressions actually show up.
     conv = jnp.stack([jnp.full((2, 3), float(i + 1)) for i in range(n)], axis=0)
     rec = jnp.stack([jnp.full((2, 2, 2), float(i + 1)) for i in range(n)], axis=0)

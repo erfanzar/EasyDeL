@@ -14,7 +14,7 @@
 
 """Accelerator hardware tests for ``InferenceShardingBridge`` and rank-major GDN DP parity.
 
-Must run on a multi-device TPU (or GPU) accelerator — intentionally NOT marked ``cpu_ok``.
+Must run on a multi-device TPU (or GPU) accelerator - intentionally NOT marked ``cpu_ok``.
 """
 
 from __future__ import annotations

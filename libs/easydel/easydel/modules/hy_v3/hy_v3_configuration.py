@@ -17,7 +17,7 @@ import typing as tp
 from easydel.infra.factory import register_config
 from easydel.modules._base.configs import MoEDecoderConfig
 
-# HF ``HYV3Config.default_theta`` — HYV3 uses a large rotary base frequency.
+# HF ``HYV3Config.default_theta`` - HYV3 uses a large rotary base frequency.
 DEFAULT_ROPE_THETA = 11_158_840.0
 
 

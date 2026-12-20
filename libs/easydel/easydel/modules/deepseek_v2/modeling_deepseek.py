@@ -27,20 +27,20 @@ DeepSeek-V2 combines two architectural ideas:
 
 Building blocks:
 
-- :class:`DeepseekV2MLP` — dense SwiGLU FFN used by the dense (non-MoE)
+- :class:`DeepseekV2MLP` - dense SwiGLU FFN used by the dense (non-MoE)
   layers.
-- :class:`DeepseekV2MLPMoE` — expert-parallel SwiGLU FFN.
-- :class:`MoEGate` — score-based router (softmax/sigmoid, optional groups,
+- :class:`DeepseekV2MLPMoE` - expert-parallel SwiGLU FFN.
+- :class:`MoEGate` - score-based router (softmax/sigmoid, optional groups,
   optional sequence-level auxiliary loss).
-- :class:`DeepseekV2MoE` — router + routed/shared experts wired together.
-- :class:`DeepseekV2Attention` — Multi-head Latent Attention (MLA) attention
+- :class:`DeepseekV2MoE` - router + routed/shared experts wired together.
+- :class:`DeepseekV2Attention` - Multi-head Latent Attention (MLA) attention
   module.
-- :class:`DeepseekV2DecoderLayer` — single decoder layer (dense or MoE).
+- :class:`DeepseekV2DecoderLayer` - single decoder layer (dense or MoE).
 
 Public model classes (registered with the factory):
 
-- :class:`DeepseekV2Model` — base decoder.
-- :class:`DeepseekV2ForCausalLM` — causal LM head + auxiliary load-balancing
+- :class:`DeepseekV2Model` - base decoder.
+- :class:`DeepseekV2ForCausalLM` - causal LM head + auxiliary load-balancing
   loss.
 """
 
@@ -934,7 +934,7 @@ class DeepseekV2Model(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

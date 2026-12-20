@@ -19,7 +19,7 @@ full-attention MoE text decoder (the text model is self-contained in this
 family; it is *not* the lightning-attention MiniMax-Text-01 architecture in
 ``modules/minimax``):
 
-- **Text decoder** — grouped-query attention with per-head Gemma-style
+- **Text decoder** - grouped-query attention with per-head Gemma-style
   ``(1 + weight)`` RMSNorm on Q/K before partial RoPE
   (``rope_parameters.partial_rotary_factor``); per-layer MLP scheduling via
   ``config.mlp_layer_types`` between a dense clamped SwiGLU-OAI MLP and a
@@ -30,9 +30,9 @@ family; it is *not* the lightning-attention MiniMax-Text-01 architecture in
   run a block-sparse Lightning Indexer that restricts attention to the
   top-``index_topk_blocks`` key blocks per query (dense-mask prefill path;
   decode caching for sparse layers is not implemented).
-- **Vision tower** — Conv3d patch embedding, pre-LN CLIP blocks with 3D
+- **Vision tower** - Conv3d patch embedding, pre-LN CLIP blocks with 3D
   (T/H/W) rotary position embeddings on Q/K, no final LayerNorm.
-- **Projector** — two-stage GELU MLP: per-patch projection to the text width
+- **Projector** - two-stage GELU MLP: per-patch projection to the text width
   followed by a ``spatial_merge_size**2`` patch-merge MLP.
 """
 
@@ -171,7 +171,7 @@ def _gather_cos_sin(
     EasyDeL frequency caches store ``[max_pos, 2 * rot] = [cos(f) | sin(f)]``
     with ``f`` of width ``rot / 2`` (no duplication). HF's tables are
     ``cat([f, f])`` wide, so the halves are duplicated here before optional
-    truncation to ``width`` — matching the indexer's ``cos[..., :head_dim]``
+    truncation to ``width`` - matching the indexer's ``cos[..., :head_dim]``
     slice semantics exactly.
 
     Args:
@@ -766,7 +766,7 @@ class MiniMaxM3VLAttention(UnifiedAttention):
         A lean clone of :meth:`UnifiedAttention.forward_standard` that feeds
         the Lightning Indexer's dense block-selection bias (0 for selected
         causally-valid pairs, dtype-min otherwise) to the attention kernel via
-        its ``bias`` channel. Stateless only — sparse layers do not support a
+        its ``bias`` channel. Stateless only - sparse layers do not support a
         KV cache view.
 
         Args:
@@ -1210,7 +1210,7 @@ class MiniMaxM3VLTextModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -1328,7 +1328,7 @@ class MiniMaxM3VLTextModel(EasyDeLBaseModule):
 
         Raises:
             NotImplementedError: If the configuration contains
-                ``"minimax_m3_sparse"`` layers — the Lightning Indexer's key
+                ``"minimax_m3_sparse"`` layers - the Lightning Indexer's key
                 history is not cached yet, so sparse configs are
                 stateless-only.
         """

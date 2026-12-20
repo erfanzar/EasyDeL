@@ -221,7 +221,7 @@ class SMPMemoryMonitor:
         per result containing device id, status, used/limit GB, utilization
         percent, peak usage, and active allocation count. Used by the
         non-quiet variant of :meth:`_monitor_loop` and intended for ad-hoc
-        debugging — it is not parsing-stable.
+        debugging - it is not parsing-stable.
         """
         results = self.check_all_devices()
         print("\nCurrent Memory Status:")

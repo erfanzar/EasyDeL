@@ -35,7 +35,7 @@ uv run pytest -q                        # 1700+ tests, about 3 min on CPU
 | treescope| ≥ 0.1.7             |
 | optax    | ≥ 0.2.8 (optional)  |
 
-AGPL-3.0-or-later. Project is `v0.1.0` (alpha) — pin the version if you
+AGPL-3.0-or-later. Project is `v0.1.0` (alpha) - pin the version if you
 depend on behavioral stability.
 
 ## A first model
@@ -75,7 +75,7 @@ What's happening line by line:
 - `spx.Module` subclasses record their submodule / variable
   attribute order, making the module a JAX pytree whose leaves are
   the raw weight / bias arrays.
-- `model(x)` runs `forward` eagerly — no compile, no tracing — great
+- `model(x)` runs `forward` eagerly - no compile, no tracing - great
   for stepping through with `pdb`.
 
 ## Inspecting the model
@@ -112,7 +112,7 @@ print(grads["parameters"]["fc1.weight"].shape)
 
 `spx.value_and_grad` differentiates the loss against the `"parameters"`
 collection by default. The result `grads` is a `State` shaped like
-the parameters slice — `{collection: {dotted_path: array}}`. `spx.jit`
+the parameters slice - `{collection: {dotted_path: array}}`. `spx.jit`
 caches the compile by the model's graph shape, so subsequent calls
 reuse the cached XLA executable.
 
@@ -155,7 +155,7 @@ Two new things:
 - `Optimizer.create(model, tx, wrt="parameters")` allocates Adam state
   only for the `"parameters"` collection. Pass `wrt="lora"`, `wrt=
   nn.LoraParameter`, or any selector to scope the allocation
-  precisely — see [LoRA fine-tuning](guides/lora.md) for a worked
+  precisely - see [LoRA fine-tuning](guides/lora.md) for a worked
   example with zero base-weight optimizer memory.
 
 ## Save / load
@@ -184,7 +184,7 @@ assert jnp.allclose(y_orig, y_loaded)
 ```
 
 For production, use [`safetensors`](https://huggingface.co/docs/safetensors)
-or [`orbax`](https://github.com/google/orbax) — both work directly on
+or [`orbax`](https://github.com/google/orbax) - both work directly on
 the leaf arrays from `spx.export(model)[1]`.
 
 ## Eval mode
@@ -210,7 +210,7 @@ from spectrax.contrib import Optimizer
 import optax
 
 
-# Toy data — replace with your loader
+# Toy data - replace with your loader
 def batch(seed, n):
     key = jax.random.PRNGKey(seed)
     x = jax.random.normal(key, (n, 16))
@@ -280,24 +280,24 @@ for epoch in range(N_EPOCHS):
 
 ## What to read next
 
-- **[Modules](guides/modules.md)** — the full eager-surface API:
+- **[Modules](guides/modules.md)** - the full eager-surface API:
   containers, custom variable types, hooks, sow/perturb,
   `train()` / `eval()`, the graph/state seam.
-- **[Transforms](guides/transforms.md)** — `spx.jit` /
+- **[Transforms](guides/transforms.md)** - `spx.jit` /
   `spx.grad` / `spx.vmap` / `spx.scan` / `spx.remat` with worked
   examples and composition patterns.
-- **[Selectors](guides/selectors.md)** — the predicate DSL shared by
+- **[Selectors](guides/selectors.md)** - the predicate DSL shared by
   every "subset of the model" API: `wrt=`, `mutable=`,
   `partition_state(...)`, `iter_variables(...)`, `freeze(...)`.
-- **[Dynamic scope](guides/scope.md)** — `spx.scope(**values)` for
+- **[Dynamic scope](guides/scope.md)** - `spx.scope(**values)` for
   threading attention masks, mode flags, and per-batch context
   through deep call stacks without per-layer arg plumbing.
-- **[LoRA fine-tuning](guides/lora.md)** — parameter-efficient
+- **[LoRA fine-tuning](guides/lora.md)** - parameter-efficient
   fine-tuning with **zero base-weight optimizer memory**.
-- **[FP8 training](guides/fp8.md)** — delayed-scaling FP8 with
+- **[FP8 training](guides/fp8.md)** - delayed-scaling FP8 with
   rolling amax history.
-- **[Sharding](guides/sharding.md)** — SPMD over `jax.sharding.Mesh`
+- **[Sharding](guides/sharding.md)** - SPMD over `jax.sharding.Mesh`
   with logical axis names; full DP and TP walkthroughs.
-- **[Design](design.md)** — why SpectraX is shaped the way it is.
-- **[Performance](performance.md)** — benchmark methodology, the 15
+- **[Design](design.md)** - why SpectraX is shaped the way it is.
+- **[Performance](performance.md)** - benchmark methodology, the 15
   dispatch-path optimizations, profiling recipes.

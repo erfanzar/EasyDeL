@@ -955,7 +955,7 @@ class BlockTopKIndexer(BaseIndexer):
             write_at: Absolute sequence index of the current token per row.
 
         Returns:
-            ``(selected, block_keys, blocks_complete)`` — selected token
+            ``(selected, block_keys, blocks_complete)`` - selected token
             indices ``[B, 1, budget + ratio - 1]`` and the updated state.
         """
         batch = q.shape[0]

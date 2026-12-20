@@ -12,7 +12,7 @@ parallelism *role* tokens (``DP``/``FSDP``/``TP``/``EP``/``SP``) that
 axes at sharding time.
 
 Why "symbolic" tokens? Layer authors do not know whether a tensor
-will eventually live on a 1-D, 2-D, or 4-D physical mesh — they only
+will eventually live on a 1-D, 2-D, or 4-D physical mesh - they only
 know that *this* axis is a batch axis, *that* one is the embedding
 axis, and so on. By tagging tensors with these tokens (via
 :class:`DynamicShardingAxes` subclasses such as :class:`HiddenStateSharding`
@@ -23,29 +23,29 @@ maps the symbolic axes to a concrete ``PartitionSpec``.
 
 Public surface:
 
-* **Type aliases** — ``Array`` (``jnp.ndarray``), ``PRNGKey``,
+* **Type aliases** - ``Array`` (``jnp.ndarray``), ``PRNGKey``,
   ``DType``, ``Shape``, ``Mesh`` (``jax.sharding.Mesh``),
   ``AxisNames``, ``AxisIdxes``, ``AxisType``.
-* **Tensor-axis tokens** — ``BATCH``, ``LENGTH``, ``KV_LENGTH``,
+* **Tensor-axis tokens** - ``BATCH``, ``LENGTH``, ``KV_LENGTH``,
   ``QUERY_LENGTH``, ``EMBED``, ``HEAD``, ``KV_HEAD``,
   ``HEAD_DIM``, ``KV_HEAD_DIM``, ``MLP_INTERMEDIATE``, ``VOCAB``,
   ``EXPERT``, ``EXPERT_GATE``, ``BIAS_HEAD_SEQ``, ``BIAS_KV_SEQ``,
   and ``EMPTY`` (token marking a replicated dim).
-* **Parallelism tokens** — ``PIPELINE_PARALLEL``/ ``PP``, ``DATA_PARALLEL``/``DP``,
+* **Parallelism tokens** - ``PIPELINE_PARALLEL``/ ``PP``, ``DATA_PARALLEL``/``DP``,
   ``FULLY_SHARDED_DATA_PARALLEL``/``FSDP``, ``TENSOR_PARALLEL``/``TP``,
   ``EXPERT_PARALLEL``/``EP``, ``SEQUENCE_PARALLEL``/``SP``.
-* **Runtime modes** — ``MODE_TRAIN``, ``MODE_PREFILL``,
+* **Runtime modes** - ``MODE_TRAIN``, ``MODE_PREFILL``,
   ``MODE_DECODE``, ``MODE_INSERT`` and the membership set
   ``GENERATION_MODES`` (modes that do KV-cache reads/writes).
-* **Pre-baked sharding shapes** — :class:`HiddenStateSharding`,
+* **Pre-baked sharding shapes** - :class:`HiddenStateSharding`,
   :class:`AttnQSharding`, :class:`AttnKVSharding`,
   :class:`RowWise`, :class:`SRowWise`, :class:`ColumnWise`,
   :class:`SColumnWise`, :class:`Replicated`, and the
   ``Expert*`` family for MoE layers.
-* **Sentinels** — ``NOT_GIVEN`` (a single :class:`_Empty` instance,
+* **Sentinels** - ``NOT_GIVEN`` (a single :class:`_Empty` instance,
   compared with ``is``) and ``EMPTY_VAL`` (the class itself, kept
   for ``isinstance`` checks).
-* **Numeric constants** — ``DEFAULT_MASK_VALUE``, the standard fill
+* **Numeric constants** - ``DEFAULT_MASK_VALUE``, the standard fill
   for masked attention logits (``-0.7 x float32_max``, chosen to
   avoid NaN-on-fully-masked-row while staying well clear of overflow).
 """
@@ -219,7 +219,7 @@ class AttnKVSharding(DynamicShardingAxes):
 class RowWise(DynamicShardingAxes):
     """Row-parallel weight sharding under training.
 
-    Layout ``(TP, [FSDP, SP])`` — the input/contracting dim is
+    Layout ``(TP, [FSDP, SP])`` - the input/contracting dim is
     tensor-parallel, the output dim is FSDP/SP-fused. Use for the
     *second* matmul in a ``Linear → Linear`` block (the one that
     performs an all-reduce on its output).
@@ -239,7 +239,7 @@ class SRowWise(DynamicShardingAxes):
 class ColumnWise(DynamicShardingAxes):
     """Column-parallel weight sharding under training.
 
-    Layout ``([FSDP, SP], TP)`` — the input dim is FSDP/SP-fused, the
+    Layout ``([FSDP, SP], TP)`` - the input dim is FSDP/SP-fused, the
     output (column) dim is tensor-parallel. Use for the *first*
     matmul in a ``Linear → Linear`` block.
     """
@@ -256,7 +256,7 @@ class SColumnWise(DynamicShardingAxes):
 
 
 class Replicated(DynamicShardingAxes):
-    """Fully replicated sharding — every dimension is :data:`EMPTY`."""
+    """Fully replicated sharding - every dimension is :data:`EMPTY`."""
 
     axes: tp.ClassVar = [EMPTY]
     mode: tp.ClassVar = MODE_TRAIN
@@ -274,7 +274,7 @@ class ExpertColumnWise(DynamicShardingAxes):
 
 
 class ExpertRowWise(DynamicShardingAxes):
-    """MoE row-parallel weight sharding ``(EP, TP, FSDP)`` — mirror of
+    """MoE row-parallel weight sharding ``(EP, TP, FSDP)`` - mirror of
     :class:`ExpertColumnWise` for the second matmul of an expert MLP."""
 
     axes: tp.ClassVar = [EP, TP, FSDP]
@@ -282,7 +282,7 @@ class ExpertRowWise(DynamicShardingAxes):
 
 
 class ExpertColumnWiseAlt(DynamicShardingAxes):
-    """Alt MoE column-parallel layout ``(EP, [FSDP, SP], TP)`` —
+    """Alt MoE column-parallel layout ``(EP, [FSDP, SP], TP)`` -
     fuses sequence parallelism into the input dim."""
 
     axes: tp.ClassVar = [EP, [FSDP, SP], TP]
@@ -290,7 +290,7 @@ class ExpertColumnWiseAlt(DynamicShardingAxes):
 
 
 class ExpertRowWiseAlt(DynamicShardingAxes):
-    """Alt MoE row-parallel layout ``(EP, TP, [FSDP, SP])`` — mirror
+    """Alt MoE row-parallel layout ``(EP, TP, [FSDP, SP])`` - mirror
     of :class:`ExpertColumnWiseAlt`."""
 
     axes: tp.ClassVar = [EP, TP, [FSDP, SP]]
@@ -300,7 +300,7 @@ class ExpertRowWiseAlt(DynamicShardingAxes):
 class UnifiedExpertColumnWise(DynamicShardingAxes):
     """MoE column-parallel layout that fuses ``EP`` into the data axis.
 
-    ``([FSDP, SP, EP], EMPTY, TP)`` — the leading axis is a single
+    ``([FSDP, SP, EP], EMPTY, TP)`` - the leading axis is a single
     fused mesh group containing FSDP, SP and EP, useful when expert
     parallelism shares the same mesh axis as data parallelism.
     """
@@ -312,7 +312,7 @@ class UnifiedExpertColumnWise(DynamicShardingAxes):
 class UnifiedExpertRowWise(DynamicShardingAxes):
     """MoE row-parallel layout with EP fused into data axis.
 
-    ``([FSDP, SP, EP], TP, EMPTY)`` — mirror of
+    ``([FSDP, SP, EP], TP, EMPTY)`` - mirror of
     :class:`UnifiedExpertColumnWise`."""
 
     axes: tp.ClassVar = [[FSDP, SP, EP], TP, EMPTY]
@@ -331,7 +331,7 @@ class ExpertActivations(DynamicShardingAxes):
 
 
 class ExpertActivationsAlt(DynamicShardingAxes):
-    """Alt MoE activation sharding ``(DP, SP, [TP, FSDP])`` — used when
+    """Alt MoE activation sharding ``(DP, SP, [TP, FSDP])`` - used when
     the feature dim is fused tensor-and-data-parallel rather than
     split into separate axes."""
 

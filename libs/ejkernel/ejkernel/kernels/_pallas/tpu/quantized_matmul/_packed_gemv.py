@@ -14,29 +14,29 @@
 
 """Decode-specialized W4A16 matmul streaming bit-packed int4 weights.
 
-Why this kernel exists — three measured facts (TPU v5, 2026-08):
+Why this kernel exists - three measured facts (TPU v5, 2026-08):
 
 * XLA stores ``int4`` arrays **unpacked**, one byte per element, so the XLA
   fused-upcast decode path streams the same bytes as int8 and its speedup
   asymptote is 2x over bf16. Reaching the int4 byte ratio (4x) requires
-  packing two values per byte and unpacking on-chip — which XLA cannot
+  packing two values per byte and unpacking on-chip - which XLA cannot
   express without breaking its convert-into-matmul fusion.
 * A *grouped* Pallas kernel is the wrong vehicle: v3's pure-bf16 ceiling
-  measured 0.47-0.78x of XLA. This kernel is the opposite extreme — no
+  measured 0.47-0.78x of XLA. This kernel is the opposite extreme - no
   groups, no metadata, grid over N only, activations fully VMEM-resident
-  (decode ``m`` is tiny) — so the weight stream is the only real traffic.
+  (decode ``m`` is tiny) - so the weight stream is the only real traffic.
 * In-kernel bit manipulation is what made the legacy packed-uint32 kernel
-  compile for 25+ minutes — but that kernel decoded e2m1 floats with
+  compile for 25+ minutes - but that kernel decoded e2m1 floats with
   sign/exponent/mantissa arithmetic over 8-way unpacked words. Here the
   entire decode is one shift, one mask and one subtract per nibble; the
   Mosaic IR stays small.
 
-Packing layout — split-K halves, chosen so unpacking never shuffles:
+Packing layout - split-K halves, chosen so unpacking never shuffles:
 
     byte[i, n] = (q[i, n] + 8) | ((q[i + K/2, n] + 8) << 4)     i < K/2
 
 The low nibbles of a packed tile ARE rows ``[0, K/2)`` of the weight and the
-high nibbles ARE rows ``[K/2, K)``, each contiguous — so a tile unpacks into
+high nibbles ARE rows ``[K/2, K)``, each contiguous - so a tile unpacks into
 two dense blocks that feed two ``bf16`` matmuls against the matching halves
 of the activations. No interleave, no gather, no lane permutes.
 """
@@ -58,7 +58,7 @@ __all__ = ["pack_int4_adjacent", "pack_int4_split_k", "packed_int4_gemv", "suppo
 def supports_int4_mxu() -> bool:
     """Whether this TPU generation runs int4 x int4 on the MXU natively.
 
-    Queried at trace time — no generation is hardcoded. The W4A4 kernels
+    Queried at trace time - no generation is hardcoded. The W4A4 kernels
     require this pair (measured native on v5p at 2x the int8 rate); callers
     on hardware without it must use the W4A16 or XLA paths instead.
 
@@ -103,7 +103,7 @@ def _n_tile_grid(n_dim: int, tile_n: int) -> int:
     output buffer for that slice. Real MLP widths are routinely non-divisible
     (11008 with the default ``tile_n=512`` covers only 10752), so the grid
     rounds up and Pallas clips the last block's loads and stores to the array
-    bounds — the padded lanes are computed and discarded, never written back.
+    bounds - the padded lanes are computed and discarded, never written back.
 
     Args:
         n_dim: Output width.
@@ -146,8 +146,8 @@ def _gemv_kernel(x_ref, w_ref, scale_ref, out_ref, *, chunk: int):
         # bytes are non-negative, so it is equivalent). Two deliberate
         # omissions, because the decode is VPU-bound and every per-element op
         # counts:
-        #   * no `& 0xF` after the shift — a byte >> 4 is already <= 15;
-        #   * no `- 8` recentering — the matmul runs on the biased codes
+        #   * no `& 0xF` after the shift - a byte >> 4 is already <= 15;
+        #   * no `- 8` recentering - the matmul runs on the biased codes
         #     u = q + 8 and the bias is removed algebraically afterwards:
         #     sum_k x_k (u_k - 8) = sum_k x_k u_k - 8 * sum_k x_k,
         #     one row-sum correction per tile instead of one subtract per
@@ -179,7 +179,7 @@ def packed_int4_gemv(
     """Compute ``x @ dequant(w)`` streaming two int4 weights per byte.
 
     Args:
-        x: Activations ``[m, k]``, floating dtype. Decode-sized ``m`` — the
+        x: Activations ``[m, k]``, floating dtype. Decode-sized ``m`` - the
             whole activation block is held in VMEM.
         w_packed: ``uint8`` ``[k // 2, n]`` in the :func:`pack_int4_split_k`
             layout.
@@ -223,8 +223,8 @@ def packed_int4_gemv(
 def pack_int4_adjacent(codes: jax.Array) -> jax.Array:
     """Pack signed int4 codes two-per-byte in adjacent-rows order.
 
-    The layout ``byte[i] = (q[2i] & 0xF) | ((q[2i+1] & 0xF) << 4)`` — raw
-    two's-complement nibbles, no bias — is exactly what Mosaic's
+    The layout ``byte[i] = (q[2i] & 0xF) | ((q[2i+1] & 0xF) << 4)`` - raw
+    two's-complement nibbles, no bias - is exactly what Mosaic's
     ``pltpu.bitcast(uint8 -> int4)`` expands back into row order, so the
     kernel-side decode is a free register reinterpret.
 
@@ -264,14 +264,14 @@ def w4a4_gemv(
 
     The fastest quantized decode measured on TPU v5 (2.2x over bf16 at
     27B-class shapes) and the only path that beats the element-conversion
-    bound: the weight is never touched by the VPU — ``pltpu.bitcast`` is a
+    bound: the weight is never touched by the VPU - ``pltpu.bitcast`` is a
     register-level reinterpret and v5's MXU consumes int4 natively at twice
     the int8 rate.
 
     The cost is activation precision: the caller supplies **int4-quantized
     activations** and applies their per-token scale to the returned product.
     Unsmoothed per-token int4 activations measure ~0.11 relative error on
-    gaussian data — this kernel is an opt-in for calibrated/smoothed setups,
+    gaussian data - this kernel is an opt-in for calibrated/smoothed setups,
     not a default.
 
     Args:
@@ -284,7 +284,7 @@ def w4a4_gemv(
         interpret: Run in Pallas interpret mode (CPU testing).
 
     Returns:
-        ``[m, n]`` bf16 — the caller multiplies by its activation scale.
+        ``[m, n]`` bf16 - the caller multiplies by its activation scale.
 
     Raises:
         ValueError: On dtype/shape mismatch.

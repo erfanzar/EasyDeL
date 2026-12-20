@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``NoRepeatNGramLogitsProcessor`` — banning already-seen n-gram completions.
+"""``NoRepeatNGramLogitsProcessor`` - banning already-seen n-gram completions.
 
 The processor keeps generation from repeating any n-gram already present in
 ``input_ids``: given the last ``n - 1`` tokens, every token that would complete
@@ -22,7 +22,7 @@ The implementation builds a sparse ``BCOO`` index of shape
 ``(batch,) + (vocab,) * ngram_size`` and looks the prefix up in it, which is
 compact but hard to read. These tests therefore check it against a direct
 dictionary-based reference written independently in NumPy, rather than against
-a restatement of the same sparse construction — comparing the production logic
+a restatement of the same sparse construction - comparing the production logic
 with itself would prove nothing.
 
 Sibling coverage for the other warpers/processors lives in
@@ -112,7 +112,7 @@ def test_unrepeated_prefix_bans_nothing():
 
 
 def test_trigram_bans_only_the_completing_token():
-    """``1 2 3 1 2`` with n=3 bans ``3`` — and nothing else."""
+    """``1 2 3 1 2`` with n=3 bans ``3`` - and nothing else."""
     ids = np.array([[1, 2, 3, 1, 2, 0]], dtype=np.int32)
     out = _apply(ids, _flat_scores(1), cur_len=5, ngram_size=3)
 
@@ -208,7 +208,7 @@ MODELS_WITH_GENERATION = (
 def test_model_families_inherit_the_generation_pipeline(model_name):
     """Every family reaches ``no_repeat_ngram_size`` through the shared mixin.
 
-    The processor is model-agnostic — it lives on ``EasyGenerationMixin`` and is
+    The processor is model-agnostic - it lives on ``EasyGenerationMixin`` and is
     appended by ``_get_logits_processor``. This pins that the families that
     actually get served still inherit that path.
     """

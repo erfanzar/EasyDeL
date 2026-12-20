@@ -19,9 +19,9 @@ parameters baked in.  The JAX glue in :mod:`._gate_impl` compiles these into
 ``jax.ffi`` callables and caches them.
 
 Forward kernels:
-    * :func:`make_silu_gate_fwd_prim_func`      — ``out = y * silu(gate)``
-    * :func:`make_rmsnorm_silu_gate_fwd_prim_func` — ``out = rmsnorm(y) * silu(gate)``
-    * :func:`make_head_gate_fwd_prim_func`       — ``out[b,s,h,d] = y[b,s,h,d] * gate[b,s,h]``
+    * :func:`make_silu_gate_fwd_prim_func`      - ``out = y * silu(gate)``
+    * :func:`make_rmsnorm_silu_gate_fwd_prim_func` - ``out = rmsnorm(y) * silu(gate)``
+    * :func:`make_head_gate_fwd_prim_func`       - ``out[b,s,h,d] = y[b,s,h,d] * gate[b,s,h]``
 
 Backward kernels (matching forward signatures + ``dout`` input):
     * :func:`make_silu_gate_bwd_prim_func`
@@ -224,7 +224,7 @@ def make_rmsnorm_silu_gate_fwd_prim_func(
         ``inv = 1 / sqrt(mean(y^2) + eps)``
         ``out[b,t,d] = y[b,t,d] * inv * silu(gate[b,t,d])``
 
-    Grid: ``(B * S,)`` — one CTA per ``(batch, seq)`` pair.  Each CTA
+    Grid: ``(B * S,)`` - one CTA per ``(batch, seq)`` pair.  Each CTA
     holds the full ``D``-wide row fragment in registers.
 
     Args:
@@ -303,7 +303,7 @@ def make_rmsnorm_silu_gate_bwd_prim_func(
 
     where ``y_norm = y * inv``.
 
-    Grid: ``(B * S,)`` — one CTA per ``(batch, seq)`` pair.
+    Grid: ``(B * S,)`` - one CTA per ``(batch, seq)`` pair.
 
     Args:
         batch: batch size ``B``.
@@ -394,7 +394,7 @@ def make_head_gate_fwd_prim_func(
 ):
     """Build the head-gate forward ``@T.prim_func``.
 
-    Computes ``out[b,t,h,d] = y[b,t,h,d] * gate[b,t,h]`` — each head is
+    Computes ``out[b,t,h,d] = y[b,t,h,d] * gate[b,t,h]`` - each head is
     scaled by a single per-head scalar without broadcasting the gate over
     ``head_dim`` in global memory.
 
@@ -468,7 +468,7 @@ def make_head_gate_bwd_prim_func(
     * ``dYIn[b,t,h,d] = dYOut[b,t,h,d] * gate[b,t,h]``
     * ``dGate[b,t,h] = sum_d(dYOut[b,t,h,d] * y[b,t,h,d])``
 
-    Grid: ``(H, S, B)`` — one CTA per ``(head, token, batch)`` tuple.
+    Grid: ``(H, S, B)`` - one CTA per ``(head, token, batch)`` tuple.
     The ``D``-wide reduction for ``dGate`` uses ``T.reduce_sum`` inside
     the CTA, avoiding cross-CTA atomics.
 

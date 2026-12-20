@@ -1,6 +1,6 @@
-# Part 9 — The REST API and authentication
+# Part 9 - The REST API and authentication
 
-Source: `eyvan/server/api/` — `app.py` (routes), `auth.py`, `schemas.py`,
+Source: `eyvan/server/api/` - `app.py` (routes), `auth.py`, `schemas.py`,
 `sse.py`, `server_startup.py`, `server_bind.py`. Wire reference:
 `docs/reference/rest-api.md`. The running server's `/docs` (OpenAPI) is
 authoritative for exact schemas.
@@ -47,14 +47,14 @@ All under `/api/v1` unless noted:
 
 A presented bearer token takes precedence over cookies and development auth:
 
-- **Team tokens** — with team mode enabled (`eyvan-server --team`, or
+- **Team tokens** - with team mode enabled (`eyvan-server --team`, or
   `team: true` in the platform file), `eyv_...` bearer tokens resolve
   against team accounts. Invalid, expired, or revoked tokens return 401; they do
   not fall through to OIDC.
-- **Bootstrap token** — a head started with bootstrap identity accepts its
+- **Bootstrap token** - a head started with bootstrap identity accepts its
   generated secret for the fixed `eyvan-bootstrap` principal (`Role.FLEET_ADMIN`).
   The caller cannot self-assign roles. Comparison uses `secrets.compare_digest`.
-- **OIDC bearer** — `OIDCTokenVerifier` validates issuer, audience
+- **OIDC bearer** - `OIDCTokenVerifier` validates issuer, audience
   (`EYVAN_OIDC_AUDIENCE`), expiry, and signature via JWKS (RS256/ES256). An
   `eyvan_grants` claim supplies role grants.
 
@@ -86,10 +86,10 @@ effect on the next request. Roles (`eyvan/records.py`): `fleet_admin`,
 
 Two streams, two different contracts:
 
-- `GET /api/v1/events/stream` — the scoped audit stream. `after_sequence`,
+- `GET /api/v1/events/stream` - the scoped audit stream. `after_sequence`,
   `follow`, `Last-Event-ID` (integer sequence cursor); frames carry JSON data, an
   action in `event`, the audit sequence as `id`; idle streams emit `: keep-alive`.
-- `GET /api/v1/workloads/{id}/logs/stream` — one workload's structured logs.
+- `GET /api/v1/workloads/{id}/logs/stream` - one workload's structured logs.
   `after`/`follow`/`limit`/`Last-Event-ID`; the cursor is a joined
   per-attempt/rank cursor (not the audit sequence); frames use `log.record` and
   `log.attempt_changed`; reconnection is at-least-once at page boundaries.

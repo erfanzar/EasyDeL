@@ -192,7 +192,7 @@ function ApprovalForm({ access, workflow, onClose }: Props & { onClose: () => vo
         </p>
       )}
       {U.check(
-        `I reviewed ${access.orgId}/${access.projectId}, ${workflow.id} v${version}, strict Spot fleet ${fleet}, shape ${shape}, ${pods} pods per replica and up to ${max} replicas (${pods * max} pods total) with a fleet hourly cost ceiling of ${draft.hourlyCost || "—"}. ${evaluationReview}`,
+        `I reviewed ${access.orgId}/${access.projectId}, ${workflow.id} v${version}, strict Spot fleet ${fleet}, shape ${shape}, ${pods} pods per replica and up to ${max} replicas (${pods * max} pods total) with a fleet hourly cost ceiling of ${draft.hourlyCost || "-"}. ${evaluationReview}`,
         reviewed,
         setReviewed,
         { disabled: !valid || busy || Boolean(receipt) },

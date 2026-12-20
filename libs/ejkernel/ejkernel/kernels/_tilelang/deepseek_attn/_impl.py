@@ -21,7 +21,7 @@ The DSA pipeline is: native Lightning-Indexer kernel -> ``top_k`` selection
 Because the KV reconstruction is a ``custom_vjp`` over native GEMM kernels
 and FlashAttention is itself a ``custom_vjp`` over native kernels, the whole
 thing is differentiable w.r.t. ``query`` / ``key_value`` / ``w_kc`` /
-``w_vc`` end-to-end — the gradient never falls back to ``jnp.einsum``. The
+``w_vc`` end-to-end - the gradient never falls back to ``jnp.einsum``. The
 indexer / top-k-bias path is integer selection and is correctly stop-gradient
 (matching the XLA reference, which also does not differentiate the indexer).
 """
@@ -556,13 +556,13 @@ def deepseek_attn_tilelang(
     b_k: jax.Array | None = None,
     gemm_block: int = _DEFAULT_GEMM_BLOCK,
 ) -> jax.Array:
-    """DeepSeek Sparse Attention — native tile-lang kernels, forward + backward.
+    """DeepSeek Sparse Attention - native tile-lang kernels, forward + backward.
 
     Executes the full DSA pipeline:
 
     1. Lightning-Indexer: ``index_score = indexer(query_index, key_index,
        index_weights)`` via a native tile-lang GEMM + reduce kernel.
-    2. Top-k bias: ``mask = stop_gradient(topk_bias(index_score))`` — a
+    2. Top-k bias: ``mask = stop_gradient(topk_bias(index_score))`` - a
        ``(B, 1, S, S)`` float32 mask that zeros out the top-k positions
        and fills the rest with ``-inf``.
     3. KV reconstruction: ``k_r, v_r = _kv_recon(key_value, w_kc, w_vc)``

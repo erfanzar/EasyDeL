@@ -74,7 +74,7 @@ def _v4_config_kwargs(small_model_config):
         # Keep the indexer in its deterministic regime (top-k >= possible compressed
         # entries). With random init roughly half the relu'd indexer scores are exactly
         # zero, and a truncating top-k orders those ties backend-dependently (HF included),
-        # which is not a portable parity target — see
+        # which is not a portable parity target - see
         # .claude/projects/port_hyv3_dsv4_mistral4.md. The full indexer path (scorer,
         # causal threshold, -1 invalidation) still executes.
         index_topk=128,

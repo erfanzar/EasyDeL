@@ -168,8 +168,8 @@ def prefill_page_attention(
         key_cache: ``[num_kv_heads, total_num_pages, page_size, head_dim]``
             paged K cache (heads-first layout).
         value_cache: ``[num_kv_heads, total_num_pages, page_size, head_dim]``
-            paged V cache — must share shape with *key_cache*.
-        context_len: Shape ``[1]`` scalar (int32 or int64) — total KV context
+            paged V cache - must share shape with *key_cache*.
+        context_len: Shape ``[1]`` scalar (int32 or int64) - total KV context
             length for this sequence, including the current chunk.
         page_indices: ``[num_pages]`` int32 or int64 flat physical page index
             array for this sequence.

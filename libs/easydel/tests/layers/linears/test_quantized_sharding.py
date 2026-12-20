@@ -89,7 +89,7 @@ def test_channelwise_scales_declare_no_contraction_axis_placement(cls, base):
     real reduced contraction axis and the Row/ColumnWise markers are right.
     Channelwise reduces the whole axis away. ``resolve_safe_sharding``
     currently rescues the mismatch by refusing to place a size-1 dim on a
-    larger mesh axis, so this pins the *declared* layout — the stacked-expert
+    larger mesh axis, so this pins the *declared* layout - the stacked-expert
     twin (``ParallelMoELinearQuantized``) declares it correctly and the dense
     path should not rely on a downstream sanitizer to agree with it.
     """

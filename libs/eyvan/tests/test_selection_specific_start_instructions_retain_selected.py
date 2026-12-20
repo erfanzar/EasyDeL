@@ -161,6 +161,6 @@ def test_stopped_head_recovery_keeps_discovery_identity(project) -> None:
 def test_unscoped_head_target_does_not_offer_ambiguous_start_command() -> None:
     from eyvan.sdk.commands.start import PlaneTarget, _next_steps
 
-    target = PlaneTarget(kind="head", label="research — guessed-name", detail="stopped", reachable=False)
+    target = PlaneTarget(kind="head", label="research - guessed-name", detail="stopped", reachable=False)
 
     assert all(not command.startswith("gcloud") for command, _why in _next_steps(target))

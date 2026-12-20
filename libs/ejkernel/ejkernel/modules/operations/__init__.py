@@ -22,7 +22,7 @@ Each operation in this package is a thin dispatch layer that:
 2. Exposes a module-level functional alias (e.g. ``flash_attention``) backed by
    a pre-configured ``Executor`` with config caching and optional autotuning.
 3. Selects the fastest registered backend automatically using ``detect_platform``
-   from ``ejkernel.modules.base`` — no manual platform specification required.
+   from ``ejkernel.modules.base`` - no manual platform specification required.
 
 All operations accept an optional ``cfg`` keyword argument (a typed
 ``BaseOperationConfig`` subclass from ``configs.py``) to override block sizes,

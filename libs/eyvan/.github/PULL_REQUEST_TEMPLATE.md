@@ -14,7 +14,7 @@
 
 - [ ] Tests assert public behavior (persisted rows, exit codes, returned values), not mocks or log strings.
 - [ ] New/changed behavior that is operator-visible or on the wire ships behind a flag that defaults to today's behavior.
-- [ ] Docs updated where behavior changed (docs are tested by the suite — `tests/test_docs_are_grounded.py` and friends must pass).
+- [ ] Docs updated where behavior changed (docs are tested by the suite - `tests/test_docs_are_grounded.py` and friends must pass).
 - [ ] No new `EYVAN_*` env var without regenerating `docs/env-surface.md` (`python scripts/enumerate_env_surface.py`).
 - [ ] AGPL-3.0 header present on every new `.py` / `.ts` / `.tsx` file (`python scripts/license_headers.py`).
 - [ ] Dependency changes: `uv lock` re-run and `uv lock --check` passes.

@@ -67,7 +67,7 @@ def _impl_kda(
         use_chunked: Accepted for API compatibility; has no effect.
 
     Returns:
-        ``(output, final_state)`` — same contract as
+        ``(output, final_state)`` - same contract as
         :func:`~ejkernel.kernels._tilelang.gated_delta_rule._impl.delta_rule_tilelang`.
 
     Raises:
@@ -132,7 +132,7 @@ def kernel_delta_attention(
         use_chunked: Accepted for API compatibility; ignored by this backend.
 
     Returns:
-        ``(output, final_state)`` — shapes
+        ``(output, final_state)`` - shapes
         ``[batch, seq_len, num_heads, v_head_dim]`` and
         ``[batch, num_heads, qk_head_dim, v_head_dim]`` (float32).
 
@@ -172,7 +172,7 @@ def kda(
     Float[Array, "batch seq_len num_heads v_head_dim"],
     Float[Array, "batch num_heads qk_head_dim v_head_dim"],
 ]:
-    """Short alias for :func:`kernel_delta_attention` — identical behaviour.
+    """Short alias for :func:`kernel_delta_attention` - identical behaviour.
 
     Registered separately under ``"kda"`` in the TileLang kernel registry so
     that callers using the abbreviated name get the same GPU kernel.
@@ -190,7 +190,7 @@ def kda(
         use_chunked: Accepted for API compatibility; ignored.
 
     Returns:
-        ``(output, final_state)`` — same shapes as
+        ``(output, final_state)`` - same shapes as
         :func:`kernel_delta_attention`.
 
     Raises:

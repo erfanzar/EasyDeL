@@ -93,7 +93,7 @@ class ClusterRecord:
             landed.
         job_snapshot: Last-healthy jobs snapshot (list of dicts) used for
             resubmission after preemption.
-        recreate_ts: Bounded ring of recent recreate unix timestamps —
+        recreate_ts: Bounded ring of recent recreate unix timestamps -
             budget windows survive watcher failover because they live here.
         config_path: Cluster-launcher YAML path (launcher kind).
         last_up_ts: Unix timestamp of the last successful bring-up (stamped
@@ -101,7 +101,7 @@ class ClusterRecord:
             fleet up`/`ensure` do not set this). None if never brought up.
         last_down_ts: Unix timestamp of the last successful teardown (`eray
             autoscale down`). None if never torn down. For launcher-kind
-            clusters this is the only record of "when did it die" — `ray
+            clusters this is the only record of "when did it die" - `ray
             down` deletes the GCE instances outright, so GCP has nothing
             left to query after the fact.
         extra: Forward-compatible bag for fields newer eray versions add.
@@ -162,7 +162,7 @@ class LocalBackend:
 
     The lock is held across the entire read-modify-write, so local updates
     never conflict; ConflictError is not raised by this backend. Storage
-    is generic over the document shape via `empty_doc` — the fleet registry
+    is generic over the document shape via `empty_doc` - the fleet registry
     uses this with its own `_empty_doc` (the default), but any other
     eray module wanting a safe local JSON store (e.g. `provision.tunnel`'s
     tracked-process table) can reuse this instead of re-deriving the same
@@ -186,7 +186,7 @@ class LocalBackend:
         """Read the document.
 
         Returns:
-            (document, token) — the token is unused for local storage.
+            (document, token) - the token is unused for local storage.
         """
         if not self.path.exists():
             return self._empty_doc(), None
@@ -252,7 +252,7 @@ class GcsBackend:
         """Read the document and its generation.
 
         Returns:
-            (document, generation) — generation ``0`` when the object does
+            (document, generation) - generation ``0`` when the object does
             not exist yet (a conditional create).
         """
         try:

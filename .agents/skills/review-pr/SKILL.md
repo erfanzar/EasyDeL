@@ -101,7 +101,7 @@ ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu uv run pytest libs/surgecore/tests
 
 Computation tests run on the accelerator only (GPU: `JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`); the CPU trio is
 for non-computation tests (`eray`, `surgecore`, `eyvan`, parsers, config/CLI). Without an accelerator, report
-computation claims as **unverified on hardware** — never substitute a CPU run.
+computation claims as **unverified on hardware** - never substitute a CPU run.
 
 ## Output
 

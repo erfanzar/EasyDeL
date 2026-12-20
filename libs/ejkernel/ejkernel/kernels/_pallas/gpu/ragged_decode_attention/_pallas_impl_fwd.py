@@ -90,13 +90,13 @@ def forward_kernel(
         query_ref:  [block_size_heads, head_dim]
         key_ref:    [split_key_seq_len, head_dim]  (one key-split slice)
         value_ref:  [split_key_seq_len, head_dim]  (matching value slice)
-        sequence_start_ref: scalar int32 — global start of valid tokens (or None)
-        sequence_end_ref:   scalar int32 — global end of valid tokens (or None)
+        sequence_start_ref: scalar int32 - global start of valid tokens (or None)
+        sequence_end_ref:   scalar int32 - global end of valid tokens (or None)
 
     Outputs, per grid cell:
-        output_ref:      [block_size_heads, head_dim] — partial weighted sum
-        log_sum_exp_ref: [block_size_heads] — running log-sum-exp denominator
-        max_logit_ref:   [block_size_heads] — running max logit (for correction)
+        output_ref:      [block_size_heads, head_dim] - partial weighted sum
+        log_sum_exp_ref: [block_size_heads] - running log-sum-exp denominator
+        max_logit_ref:   [block_size_heads] - running max logit (for correction)
 
     The kernel iterates over ``split_key_seq_len // block_size_k`` key blocks
     using ``lax.fori_loop``.  For each block it:
@@ -262,8 +262,8 @@ def decode_attn_sequence(
     online-softmax correction to produce the single-sequence output.
 
     Grid layout:
-        Axis 0 — head splits: ``ceil(num_heads / block_size_heads)``
-        Axis 1 — key splits: ``num_key_splits``
+        Axis 0 - head splits: ``ceil(num_heads / block_size_heads)``
+        Axis 1 - key splits: ``num_key_splits``
 
     Output reduction:
         Each split produces a partial weighted sum, a log-sum-exp denominator,
@@ -450,11 +450,11 @@ def _ragged_decode_attention_call(
         softmax_scale: Scaling factor for attention logits.  Defaults to
             ``1/sqrt(head_dim)`` when None.
         fwd_params: Forward kernel parameters.  Relevant fields:
-            ``blocksize_heads`` — head tile size for the GPU kernel;
-            ``kv_blocksize``    — key tile size per inner loop iteration;
-            ``num_key_splits``  — number of key-sequence splits;
-            ``num_warps``       — number of Triton warps (None → 4);
-            ``num_stages``      — Triton software-pipeline stages.
+            ``blocksize_heads`` - head tile size for the GPU kernel;
+            ``kv_blocksize``    - key tile size per inner loop iteration;
+            ``num_key_splits``  - number of key-sequence splits;
+            ``num_warps``       - number of Triton warps (None → 4);
+            ``num_stages``      - Triton software-pipeline stages.
         sliding_window: Accepted but currently unused.  Reserved for future
             sliding-window attention support.
         logits_soft_cap: Accepted but currently unused.  Reserved for future

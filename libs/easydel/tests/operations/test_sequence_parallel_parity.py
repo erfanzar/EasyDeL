@@ -29,8 +29,8 @@ for GDR) with exact forward + backward gradient parity and steady-state timing:
    Dual-Stream (grouped GDR ``4 QK / 12 V`` + GQA ``12 Q / 2 KV`` -> ``6 Q / 1 KV`` local)
 8. ``T=1`` decode regression under ``sp=2`` and ``tp=2, sp=2`` across
    ``DualStreamAttn``, ``FlashAttn``, ``BlockSparseAttn``, ``RingAttn``, and ``GatedDeltaRuleOp``
-9. Mini Qwen3.5 Looped Dual-Stream block (causal ``conv1d`` — both
-   ``_segment_aware_depthwise_conv`` and ``_stage_replicated_depthwise_conv`` —
+9. Mini Qwen3.5 Looped Dual-Stream block (causal ``conv1d`` - both
+   ``_segment_aware_depthwise_conv`` and ``_stage_replicated_depthwise_conv`` -
    GDR, FlashAttention Pass-1, Dual-Stream Attention Pass-2, ``LoopGate``,
    ``loop_iter_embeddings``, ``RMSNorm``, and ``MLP``).
 

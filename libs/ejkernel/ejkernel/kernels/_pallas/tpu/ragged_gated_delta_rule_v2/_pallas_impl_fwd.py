@@ -841,7 +841,7 @@ def ragged_gated_delta_rule_mixed_prefill(
                 init_seq)`` produced by the surrounding chunked algorithm.
 
         Returns:
-            tuple: ``(h_new, (o_c, h_new))`` — ``h_new`` is the updated
+            tuple: ``(h_new, (o_c, h_new))`` - ``h_new`` is the updated
             recurrent state, ``o_c`` is the chunk's output of shape
             ``(H, chunk_size, V_dim)``, and ``h_new`` is also emitted as
             scan output for downstream use.
@@ -927,7 +927,7 @@ def _pallas_gdn_decode_kernel(
     Block layout (per program):
         q, k:        ``(B_TOK, H, D_K)``      f32
         v:           ``(B_TOK, H, D_V)``      runtime dtype
-        beta, exp_g: ``(B_TOK, H, 128)``      f32   (padded — lane-align)
+        beta, exp_g: ``(B_TOK, H, 128)``      f32   (padded - lane-align)
         state:       ``(B_TOK, H, D_K, D_V)`` state dtype
         valid:       ``(B_TOK, 1, 128)``      int32 (padded)
 

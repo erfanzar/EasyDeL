@@ -16,7 +16,7 @@
 
 Trains a language model using binary (thumbs-up / thumbs-down) preference
 feedback. Unlike DPO which requires paired chosen/rejected responses,
-KTO works with unpaired binary labels — each example is independently
+KTO works with unpaired binary labels - each example is independently
 marked as desirable or undesirable.
 
 How it works:

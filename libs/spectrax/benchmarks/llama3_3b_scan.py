@@ -2,17 +2,17 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Llama 3B benchmark — NNX scan vs SPX scan / loop / fori_loop.
+"""Llama 3B benchmark - NNX scan vs SPX scan / loop / fori_loop.
 
 Compares layer-stack iteration patterns for a ~2.4B-parameter transformer
 body (24 layers, 3072 dim, 24 heads, 8 KV heads, 8192 FFN):
 
-* **NNX scan** — Flax NNX ``nnx.vmap`` to create blocks + ``nnx.scan`` to
+* **NNX scan** - Flax NNX ``nnx.vmap`` to create blocks + ``nnx.scan`` to
   iterate, compiling one layer and running it 24 times.
-* **SPX scan** — spectrax ``ModuleList.scan`` (export/stack/scan).
-* **SPX loop** — plain Python ``for`` over a ``nn.ModuleList``.
-* **NNX loop** — plain Python ``for`` over a list of NNX blocks.
-* **SPX fori_loop** — ``spx.fori_loop`` over a ``nn.ModuleList`` (trace-aware unroll).
+* **SPX scan** - spectrax ``ModuleList.scan`` (export/stack/scan).
+* **SPX loop** - plain Python ``for`` over a ``nn.ModuleList``.
+* **NNX loop** - plain Python ``for`` over a list of NNX blocks.
+* **SPX fori_loop** - ``spx.fori_loop`` over a ``nn.ModuleList`` (trace-aware unroll).
 
 All SPX variants use end-to-end framework transforms (``spx.jit`` +
 ``spx.value_and_grad``); the NNX variant uses ``nnx.jit`` +
@@ -619,7 +619,7 @@ def bench_spx_fori_loop(cfg: Llama3Config, iters: int):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — build models, run benchmark, print table."""
+    """CLI entry point - build models, run benchmark, print table."""
     parser = argparse.ArgumentParser(description="Llama 3B scan benchmark")
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--seq-len", type=int, default=128)

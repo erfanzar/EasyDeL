@@ -9,12 +9,12 @@ Wraps :func:`jax.experimental.mesh_utils.create_device_mesh` and
 sensible defaults for the common pipeline / data / FSDP / tensor /
 sequence / expert parallelism axis set, plus three conveniences:
 
-* :func:`create_mesh` — the main entry point. Automatically detects
+* :func:`create_mesh` - the main entry point. Automatically detects
   multi-slice TPU pod setups and multi-process distributed runs, and
   picks the right mesh-creation path.
-* :func:`parse_mesh_from_string` — parse a human-readable config like
+* :func:`parse_mesh_from_string` - parse a human-readable config like
   ``"dp:2,tp:4"`` or the positional form ``"2,4"``.
-* :func:`cpu_context` — one-shot context manager giving you a CPU
+* :func:`cpu_context` - one-shot context manager giving you a CPU
   mesh with JAX pinned to CPU; handy for local debug / unit tests.
 
 The implementation is now owned by SpectraX so mesh construction can
@@ -69,7 +69,7 @@ def current_mesh() -> SpxMesh | None:
 
 @dataclass(frozen=True)
 class SpxMesh:
-    """Unified spectrax mesh — a :class:`~jax.sharding.Mesh` plus optional
+    """Unified spectrax mesh - a :class:`~jax.sharding.Mesh` plus optional
     MPMD axis tagging.
 
     Every spectrax API takes :class:`SpxMesh` as ``mesh=...``. Pure-SPMD
@@ -85,10 +85,10 @@ class SpxMesh:
             stages. ``None`` for pure-SPMD setups.
 
     Properties:
-        ``mpmd_mesh`` : :class:`~spectrax.runtime.types.MpMdMesh` | ``None`` —
+        ``mpmd_mesh`` : :class:`~spectrax.runtime.types.MpMdMesh` | ``None`` -
             built lazily; ``None`` iff ``mpmd_axis is None``.
-        ``is_mpmd`` : bool — convenience for ``mpmd_axis is not None``.
-        ``axis_names`` / ``shape`` / ``devices`` — forward to the
+        ``is_mpmd`` : bool - convenience for ``mpmd_axis is not None``.
+        ``axis_names`` / ``shape`` / ``devices`` - forward to the
             underlying ``jax_mesh`` for ergonomic access.
     """
 
@@ -107,7 +107,7 @@ class SpxMesh:
 
                 @erfanzar NOTE:
         Naming an mpmd_axis with dim==1 is a degenerate single-stage
-        pipeline — semantically equivalent to no pipeline at all.
+        pipeline - semantically equivalent to no pipeline at all.
         Treating it as MPMD routes every ``spx.jit`` through the
         heavy MPMD pipeline runtime (cluster builder, per-rank
         re-jit, layout reassignment) and forces XLA to insert
@@ -232,7 +232,7 @@ left"), everything else replicated.
 DEFAULT_MESH_AXIS_NAMES: tuple[str, ...] = ("pp", "dp", "fsdp", "ep", "tp", "sp")
 """Default axis names for :func:`create_mesh`.
 
-- ``pp``: pipeline parallelism (split model by stages — see
+- ``pp``: pipeline parallelism (split model by stages - see
   :mod:`spectrax.runtime.mpmd`)
 - ``dp``: data parallelism (replicate model, split batch)
 - ``fsdp``: fully-sharded data parallelism (ZeRO-3-like)
@@ -361,7 +361,7 @@ def _topology_mpmd_order(jax_mesh: Mesh, mpmd_axis: str) -> tuple[int, ...] | No
     closest unvisited one (greedy nearest-neighbor walk on
     centroids).
 
-    Returns ``None`` if the heuristic isn't useful — fewer than three
+    Returns ``None`` if the heuristic isn't useful - fewer than three
     stages, missing topology coords, or the natural mesh order
     already matches the topology order. ``None`` signals "leave the
     mesh device order alone".
@@ -722,18 +722,18 @@ def _cached_mesh_impl(
 
     Four branches:
 
-        1. **Multi-slice TPU pods** — one mesh axis is divided across the
+        1. **Multi-slice TPU pods** - one mesh axis is divided across the
            slices, the rest replicated via ``create_hybrid_device_mesh``
            with ``process_is_granule=False``.
-        2. **Multi-process, single TPU slice** — :func:`create_device_mesh`
+        2. **Multi-process, single TPU slice** - :func:`create_device_mesh`
            over every device, torus-aware (see
            :func:`_single_slice_tpu_mesh_devices`). Skipped when
            ``dcn_mesh_dims`` is given, when ``pp > 1``, or when the shape
            cannot be mapped onto the torus (warned once).
-        3. **Other multi-process setups** — per-host submesh via
+        3. **Other multi-process setups** - per-host submesh via
            :func:`calculate_host_mesh_shape` + ``create_hybrid_device_mesh``
            with ``process_is_granule=True``.
-        4. **Single-process** — ordinary :func:`create_device_mesh`.
+        4. **Single-process** - ordinary :func:`create_device_mesh`.
 
     Args:
         axis_dims: Axis dims value consumed by this operation.
@@ -882,24 +882,24 @@ def create_mesh(
     The default axis names ``(pp, dp, fsdp, ep, tp, sp)`` match what
     :mod:`spectrax.sharding.partition` and :mod:`spectrax.runtime`
     expect; passing ``axis_dims=(1, 1, -1, 1, 1, 1)`` packs every
-    device into the FSDP axis — the canonical "distribute everything"
+    device into the FSDP axis - the canonical "distribute everything"
     setup.
 
     The function auto-detects:
 
-    * **Multi-slice TPU pods** — via device ``slice_index`` or
+    * **Multi-slice TPU pods** - via device ``slice_index`` or
       ``MEGASCALE_NUM_SLICES`` env. Splits one mesh axis across
       slices and sets up the DCN (data-center-network) mapping.
-    * **Multi-process, single TPU slice** — one ICI torus: plain
+    * **Multi-process, single TPU slice** - one ICI torus: plain
       :func:`create_device_mesh` over every device, so mesh axes lie on
       physical rings instead of inside one host (``dcn_mesh_dims`` or
       ``pp > 1`` keep the per-host layout below).
-    * **Other multi-process setups** — via ``jax.process_count()``.
+    * **Other multi-process setups** - via ``jax.process_count()``.
       Derives a per-host submesh via
       :func:`calculate_host_mesh_shape`.
-    * **Single-process** — plain :func:`create_device_mesh`.
+    * **Single-process** - plain :func:`create_device_mesh`.
 
-    Results are cached by argument tuple — calling
+    Results are cached by argument tuple - calling
     ``create_mesh(same_args)`` twice returns the same
     :class:`~jax.sharding.Mesh` object.
 
@@ -927,7 +927,7 @@ def create_mesh(
             single-process / single-slice setups (drops the
             explicit-mesh-utils path). Multi-slice and multi-process
             topologies always use mesh_utils.
-        axis_types: Optional per-axis :class:`AxisType` — either
+        axis_types: Optional per-axis :class:`AxisType` - either
             ``"auto"`` / ``"explicit"`` / ``"manual"`` (string), an
             ``AxisType`` enum, or a sequence per-axis. Default
             ``None`` = JAX default.
@@ -1005,9 +1005,9 @@ def parse_mesh_from_string(axis_dims: str, names: Sequence[str]) -> SpxMesh:
 
     Two formats supported:
 
-    * **Named** — ``"dp:2,tp:4"`` explicitly maps axis name to size.
+    * **Named** - ``"dp:2,tp:4"`` explicitly maps axis name to size.
       Every name in ``names`` must appear exactly once.
-    * **Positional** — ``"2,4"`` maps by position to the ``names``
+    * **Positional** - ``"2,4"`` maps by position to the ``names``
       list.
 
     Useful for CLI / env-var driven configuration.

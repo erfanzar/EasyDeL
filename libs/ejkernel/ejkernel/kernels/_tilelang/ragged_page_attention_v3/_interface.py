@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang ragged paged attention v3 — JAX-callable interface layer.
+"""TileLang ragged paged attention v3 - JAX-callable interface layer.
 
 This version differs from v2 in three ways:
 
@@ -200,16 +200,16 @@ def ragged_page_attention_v3(
 
     Args:
         queries: ``[total_tokens, num_q_heads, head_dim]`` float.
-        keys: ``[total_tokens, num_kv_heads, head_dim]`` float — new tokens to write.
-        values: ``[total_tokens, num_kv_heads, head_dim]`` float — new tokens to write.
-        kv_cache: ``[num_pages, page_size, kv_groups, kv_packing, head_dim_padded]``
-            — packed KV page pool.  Updated in-place via output alias.
+        keys: ``[total_tokens, num_kv_heads, head_dim]`` float - new tokens to write.
+        values: ``[total_tokens, num_kv_heads, head_dim]`` float - new tokens to write.
+        kv_cache: ``[num_pages, page_size, kv_groups, kv_packing, head_dim_padded]`` -
+            packed KV page pool.  Updated in-place via output alias.
         kv_lens: Per-sequence KV length after the current update, ``[max_num_seqs]``
             int32.
         block_tables: Flat page table ``[max_num_seqs * pages_per_seq]`` int32.
             ``pages_per_seq = block_tables.shape[0] // max_num_seqs``.
         query_start_loc: CSR pointer array ``[max_num_seqs + 1]`` int32.
-        distribution: ``[3]`` int32 — ``[num_decode_tokens, num_prefill_tokens,
+        distribution: ``[3]`` int32 - ``[num_decode_tokens, num_prefill_tokens,
             num_seqs]`` used to cap the sequence-discovery scan.
         softmax_aux: Optional ``[num_q_heads]`` float sink-priming values.
         softmax_scale: Attention scale; defaults to ``1/sqrt(head_dim)``.
@@ -232,7 +232,7 @@ def ragged_page_attention_v3(
         ``(output, updated_kv_cache)`` where:
 
         * ``output``: ``[total_tokens, num_q_heads, head_dim]`` float.
-        * ``updated_kv_cache``: same shape and dtype as ``kv_cache`` — the cache
+        * ``updated_kv_cache``: same shape and dtype as ``kv_cache`` - the cache
           with the new tokens written in.
 
     Raises:

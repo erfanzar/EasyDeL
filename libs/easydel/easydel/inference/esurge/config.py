@@ -18,7 +18,7 @@ Each class is a ``TypedDict`` decorated with :func:`easydel.typings.typed_config
 That keeps a single source of truth for the schema:
 
 - Type checkers see a ``TypedDict`` (so ``Unpack[eSurgeRuntimeConfig]`` works in ``**kwargs``).
-- At runtime, ``Cls.from_dict(**kwargs)`` returns a ``ConfigDict`` instance — a
+- At runtime, ``Cls.from_dict(**kwargs)`` returns a ``ConfigDict`` instance - a
   ``dict`` subclass with attribute access, ``to_dict()``, and ``replace(**)``.
 
 Example:
@@ -412,7 +412,7 @@ class eSurgeRuntimeConfig(TypedDict, total=False):
             data: Optional source mapping. Keys override class defaults; ``kwargs``
                 override ``data``.
             **kwargs: Any field of :class:`eSurgeRuntimeConfig` (consumed via
-                ``Unpack[eSurgeRuntimeConfig]``) — see the class docstring for
+                ``Unpack[eSurgeRuntimeConfig]``) - see the class docstring for
                 the full schema.
 
         Returns:
@@ -879,7 +879,7 @@ class eSurgeDistributedConfig(TypedDict, total=False):
     Attributes:
         coordination: Multi-host step-coordination pattern.
             ``"replicated"`` (default) assumes an outer driver calls the
-            engine identically on every host in deterministic lockstep — the
+            engine identically on every host in deterministic lockstep - the
             trainer-rollout pattern; the engine adds no control plane.
             ``"zmq"`` builds the leader/worker step-replication plane
             (single-ingress serving): rank 0 owns the scheduler and mirrors
@@ -1063,7 +1063,7 @@ def resolve_num_draft_tokens(
 
     Range bounds are inclusive on both ends. Batch sizes not covered by any
     range (gaps, or beyond the last range) fall back to the static
-    ``num_draft_tokens`` — a schedule only overrides where it speaks.
+    ``num_draft_tokens`` - a schedule only overrides where it speaks.
 
     Args:
         schedule: A normalized schedule (see :func:`normalize_draft_schedule`)
@@ -1094,7 +1094,7 @@ def default_auto_draft_schedule(num_draft_tokens: int) -> DraftSchedule:
     n=32 0.92x): drafting wins clearly at very low concurrency and turns into
     a net loss well before saturation, so the auto path drafts only up to
     concurrency 4 and switches speculation OFF above that. The thresholds are
-    NOT universal — they are tuned for the inline-MTP drafter measured above
+    NOT universal - they are tuned for the inline-MTP drafter measured above
     and are fully overridable via
     ``eSurgeDrafterConfig.num_draft_tokens_per_batch_size``.
 
@@ -1209,7 +1209,7 @@ class eSurgeDrafterConfig(TypedDict, total=False):
             the measured sweet spot for inline-MTP drafting with KV
             persistence).
         num_draft_tokens_per_batch_size: Optional dynamic draft-token
-            schedule — vLLM's ``num_speculative_tokens_per_batch_size``. A
+            schedule - vLLM's ``num_speculative_tokens_per_batch_size``. A
             list of inclusive ``(start_batch_size, end_batch_size,
             num_draft_tokens)`` ranges resolved against the live concurrency
             (requests scheduled per step): e.g. ``[(1, 4, 4), (5, 2**30, 0)]``
@@ -1294,7 +1294,7 @@ def _validate_esurge_config(self) -> None:
 class eSurgeConfig(TypedDict, total=False):
     """Aggregate of every eSurge config section under one object.
 
-    One mapping — e.g. the ``esurge:`` block of an eLarge YAML — coerces into
+    One mapping - e.g. the ``esurge:`` block of an eLarge YAML - coerces into
     all eight sections in a single call. Sections omitted from the input are
     filled with their defaults, and nested mappings are promoted to their
     typed sections recursively::

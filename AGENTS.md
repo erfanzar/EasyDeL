@@ -1,7 +1,7 @@
-# AGENTS.md — EasyDeL Stack
+# AGENTS.md - EasyDeL Stack
 
-Primary context for AI coding sessions in this repository — conventions, commands, architecture, and the agent playbook
-in one place. Everything here is grounded in the actual code; when this file and the code disagree, the code wins — fix
+Primary context for AI coding sessions in this repository - conventions, commands, architecture, and the agent playbook
+in one place. Everything here is grounded in the actual code; when this file and the code disagree, the code wins - fix
 this file.
 
 ## What this repo is
@@ -14,7 +14,7 @@ subtree-mirrored to standalone read-only repos on push.
 
 | package   | path             | one line                                                                                                                        |
 |-----------|------------------|---------------------------------------------------------------------------------------------------------------------------------|
-| easydel   | `libs/easydel`   | the LLM framework: models, trainers, eSurge serving, data — composes the rest                                                   |
+| easydel   | `libs/easydel`   | the LLM framework: models, trainers, eSurge serving, data - composes the rest                                                   |
 | spectrax  | `libs/spectrax`  | `spx.Module` object model (GraphDef/State split), primary EasyDeL sharding/serialization/QT-QAT stack, true-MPMD runtime        |
 | ejkernel  | `libs/ejkernel`  | hardware kernels (Triton/Pallas/CUDA/CuTe/TileLang) behind a priority registry with XLA fallback                                |
 | eformer   | `libs/eformer`   | scale infrastructure: optimizers, mixed precision, implicit quantized arrays, `ePath`, standalone escale/serialization          |
@@ -39,11 +39,11 @@ These apply to every agent and every session, without exception.
    eyvan. Companion libs never import easydel or each other. Check with `uv run lint-imports` (and
    `(cd libs/eyvan && uv run --no-sync lint-imports)` for eyvan's internal control-plane boundaries).
 2. **`uv sync`, never bare pip.** Workspace packages resolve editable from
-   `libs/`. `uv pip install -e .` pulls siblings from PyPI instead — wrong for development.
+   `libs/`. `uv pip install -e .` pulls siblings from PyPI instead - wrong for development.
 3. **Never hand-edit version pins.** `scripts/release.sh <lib> <version>`
    bumps versions and syncs easydel's pins; `scripts/publish.sh <lib>` tags for CI publish. Two separate steps by
    design. Exact-pin siblings must be on PyPI before publishing an `easydel` release that depends on them.
-4. **Computation tests run on an accelerator — always.** Any test that executes JAX numerics (models, layers,
+4. **Computation tests run on an accelerator - always.** Any test that executes JAX numerics (models, layers,
    attention, MoE, kernels, losses, optimizers, trainers, caches, eSurge, spectrax transforms/runtime, eformer escale /
    mpric / ops) must run on TPU (or GPU where that is the target hardware). CPU is allowed only for tests that do no
    array computation (config/CLI parsing, tool/reasoning parsers, data text transforms, loggers, paths, `eray`,
@@ -58,7 +58,7 @@ These apply to every agent and every session, without exception.
 6. **Ground every claim.** Don't cite a script/flag/env var/path without opening it or finding it with `rg` (or
    `git grep`) first.
 7. **Kernel layering & code quality bar.** Hardware kernels (Pallas, Triton, CUDA, CuTe, TileLang, etc.) always go in
-   `libs/ejkernel/` following every module/registry guide — with a mandatory `Platform.XLA` (`Backend.ANY`) fallback —
+   `libs/ejkernel/` following every module/registry guide - with a mandatory `Platform.XLA` (`Backend.ANY`) fallback -
    and are then ported into `libs/easydel/easydel/operations/kernels/` as registered `OperationImpl` adapters consumed
    by EasyDeL modules (never inline hardware kernels in `libs/easydel/easydel/modules/`). Every change must be
    (1) modular, (2) hackable, (3) production-ready, (4) verified with tests, (5) free of dead code, (6) free of
@@ -80,7 +80,7 @@ Rust toolchain with `cargo` on PATH (a minimal stable rustup toolchain is enough
 `cargo test --locked --no-default-features` (pure Rust without Python). `libs/esurge-dashboard` runs standard
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
 
-The accelerator test environment — use it for every computation test (TPU shown; for GPU use
+The accelerator test environment - use it for every computation test (TPU shown; for GPU use
 `JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`). `ENABLE_DISTRIBUTED_INIT=0` prevents joining a real distributed
 runtime; unsetting `XLA_FLAGS` drops a stray `--xla_force_host_platform_device_count` from the shell:
 
@@ -133,7 +133,7 @@ model in `EasyDeLState` (params + optimizer + step; `infra/base_state.py`) with 
 compiles a sharded train step, streams batches from `easydel/data/` `Pipeline` and Grain `data_lanes.py` /
 `batch_placement.py`, and checkpoints async via `spectrax.serialization` (TensorStore/OCDBT).
 
-**Serving:** eSurge (`easydel/inference/esurge/`) — continuous-batching scheduler in `surgecore`'s Rust `EngineCore`
+**Serving:** eSurge (`easydel/inference/esurge/`) - continuous-batching scheduler in `surgecore`'s Rust `EngineCore`
 (driven by `engine/core_driver.py`) + paged KV cache (page pool and prefix cache in `surgecore`'s `KvCore`, versioned
 `page_table_cpu` mirror in `BatchMetadataPreparer`) + compiled bucket runners + OpenAI-compatible FastAPI server +
 multi-replica `serving/` cluster/dashboard (`libs/esurge-dashboard`) with tool/reasoning parsers, speculative decoding,
@@ -174,9 +174,9 @@ shard_map) exists alongside.
   StrEnums (`TaskType`, `EasyDeLGradientCheckPointers`).
 - **dtype triple:** `dtype` (activation compute), `param_dtype` (storage),
   `precision` (matmul). Softmax accumulates in `attn_softmax_dtype`
-  (default float32) — never drop this to bf16.
+  (default float32) - never drop this to bf16.
 - **Sharding axes (easydel order):** `("pp","dp","fsdp","ep","tp","sp")` with dims like `(1,1,-1,1,1,1)`; `-1` fills
-  remaining devices. eformer's bare `create_mesh` default omits `pp` — easydel's `EasyDeLBaseConfig` owns the 6-axis
+  remaining devices. eformer's bare `create_mesh` default omits `pp` - easydel's `EasyDeLBaseConfig` owns the 6-axis
   convention (backed by `spectrax.sharding`).
 - **File I/O that may touch GCS:** use eformer `ePath`, not `pathlib.Path`.
 - **No new `os.environ` knobs.** New toggles/settings are wired through code:
@@ -201,7 +201,7 @@ shard_map) exists alongside.
   external reference as in `libs/easydel/tests/trainers/test_trl_dpo_loss_parity.py`).
 - **New kernel** → `add-ejkernel-kernel` then `port-ejkernel-to-easydel-operation`: Kernel subclass in
   `ejkernel/modules/operations/`, per-backend impls under `ejkernel/kernels/_{triton,pallas,cuda,cute,tilelang,xla}`
-  registered with `@kernel_registry.register(name, Platform.X, Backend.Y, priority=N)` — an XLA fallback (priority 0,
+  registered with `@kernel_registry.register(name, Platform.X, Backend.Y, priority=N)` - an XLA fallback (priority 0,
   `Backend.ANY`) is mandatory; then an easydel `OperationImpl` adapter in `easydel/operations/kernels/` declaring
   requirements (`RequirementsBuilder`) and sharding via `metadata.get_shardings()`.
 - **New optimizer** → `add-eformer-optimizer`: config dataclass + builder with `@register_optimizer` in
@@ -218,7 +218,7 @@ shard_map) exists alongside.
   disk-pressure): [.agents/ops/OPS.md](.agents/ops/OPS.md). Skills: `debug-training-oom`, `debug-tpu-setup`,
   `debug-esurge`, `debug-easydel-cache`, `debug-ejkernel-ops`, `debug-eformer-escale`.
 - **NaN/precision:** check softmax dtype promotion first (`attn_softmax_dtype`, `runtime_softmax_dtype`), then
-  loss-scale state (eformer mpric `DynamicLossScale` — the step must consume `grads_finite`), then kernel parity vs the
+  loss-scale state (eformer mpric `DynamicLossScale` - the step must consume `grads_finite`), then kernel parity vs the
   XLA reference impl by passing `platform="xla"` in the op config (or calling
   `kernel_registry.get(name, Platform.XLA, Backend.ANY)`). Note that `FORCE_NATIVE_RUNTIME=1` only routes
   `BaseOperation.__call__` to `forward_native()`, which on ejkernel-backed adapters like `flash_attention.py` and
@@ -237,14 +237,14 @@ shard_map) exists alongside.
 
 ## JAX / TPU considerations
 
-- Mutations inside plain `jax.jit` on spx modules are **silently dropped** — use `spx.jit(mutable=...)`. `spx.scan`
+- Mutations inside plain `jax.jit` on spx modules are **silently dropped** - use `spx.jit(mutable=...)`. `spx.scan`
   requires structural invariance outside the `mutable` selector.
 - MPMD constraints: single positional microbatched input; RNG streams are not staged; markers (`sxstage_iter`) only take
   effect under the MPMD trace.
 - Autotuned kernel configs are cached per device+sharding fingerprint, persisted under `~/ejkernel-presistent-cache/`
   (override with `EJKERNEL_PERSISTENT_CACHE_DIR`); a stale cache can mask a regression or carry a bad config across
   code changes.
-- TPU hosts hold a single libtpu process lock — while a TPU job runs, only non-computation probes may use
+- TPU hosts hold a single libtpu process lock - while a TPU job runs, only non-computation probes may use
   `JAX_PLATFORMS=cpu`; computation tests wait for the TPU.
 - `-1` mesh dims resolve against visible devices; multi-slice needs `sharding_dcn_axis_dims`.
 - Donated buffers (`donate_argnums`) in `spx.jit` index the flattened `(states, stripped_args, stripped_kwargs)`
@@ -253,31 +253,31 @@ shard_map) exists alongside.
 
 ## Common mistakes
 
-- Splitting fused projections with `.reshape()` — under TP the fused axis is rank-interleaved; use
+- Splitting fused projections with `.reshape()` - under TP the fused axis is rank-interleaved; use
   `split_fused_qkv_projection` / `split_fused_gate_up_projection`.
-- Calling `apply_quantization_rules` on `state.model` instead of `model` before `to_state()` — `EasyDeLState.model`
+- Calling `apply_quantization_rules` on `state.model` instead of `model` before `to_state()` - `EasyDeLState.model`
   rebuilds a fresh module from `GraphDef` on every access, silently dropping the rules.
 - Forgetting one of the two `Registry.register` decorators on a new trainer, or `_model_type`/`_task_type` on a task
   head.
 - Editing generated `docs/api_docs/**` by hand (regenerate via `scripts/format_and_generate_docs.py`).
 - Asserting training/serving readiness from constructor-only tests.
-- `config.layer_types` not matching the cache config for hybrid models — fails silently or with far-away shape errors.
+- `config.layer_types` not matching the cache config for hybrid models - fails silently or with far-away shape errors.
 - GRPO-family divisibility: `total_batch_size` is prompts per step (completions = `total_batch_size * num_generations`);
   enforce EasyDeL's real guards (`generation_batch_size % total_batch_size == 0`, and `dynamic_sampling=True` requires
   `num_generations >= 2`).
 - Hard-coding `AttentionMechanisms.VANILLA` / `"vanilla"`, clearing `impl_decode = None`, writing inline
   `einsum`/`matmul` + `softmax` attention, or materializing `[B, (H,) L, L]` relative-distance / `tril(ones((L, L)))`
-  masks in `easydel/modules/` — silently OOMs at long context (`131K`); enforced in CI by
+  masks in `easydel/modules/` - silently OOMs at long context (`131K`); enforced in CI by
   `libs/easydel/tests/infra/test_long_context_hygiene.py`.
 - Calling `jax.nn.one_hot(..., num_experts)` in MoE aux-loss or capacity-mask paths (use `O(E)` `segment_sum` /
   segmented rank instead), or overriding `forward(...)` on `*ForCausalLM` / `*ForConditionalGeneration` without an
-  explicit `apply_lm_head` arg or `loss_type` declaration — breaks chunked LM-head loss or blows up HBM at long
+  explicit `apply_lm_head` arg or `loss_type` declaration - breaks chunked LM-head loss or blows up HBM at long
   context; enforced in CI by `libs/easydel/tests/infra/test_long_context_hygiene.py`.
 - Leaving a `*ForCausalLM` unregistered, omitting eSurge serving kwargs (`past_key_values`, `cache_metadata`,
   `position_ids`, `apply_lm_head`) or `model_runner.py` cache-config kwargs (`max_cache_tokens`, `layer_indices`,
   `num_hidden_layers_override`), unrolling convs via `for ... in range(width)` + `jnp.stack`, or creating bespoke
   model-local `BaseCache` subclasses outside `libs/easydel/easydel/caching/` instead of `HybridCache` /
-  `ParallelHybridCacheView` + `libs/easydel/easydel/infra/mixins/operation_cache.py` — enforced in CI by
+  `ParallelHybridCacheView` + `libs/easydel/easydel/infra/mixins/operation_cache.py` - enforced in CI by
   `libs/easydel/tests/inference/esurge/test_model_esurge_contracts.py`.
 - Writing to mirrors directly (breaks subtree sync; reconcile with `scripts/subtree-sync.sh pull <lib>`).
 
@@ -308,9 +308,9 @@ Read and edit files there directly. Automatic loading depends on the active agen
 not themselves register agents, commands, or tools.
 
 - Specialized subagents: `.agents/agents/` (17 agents; roster and flows below).
-- Workflow skills: `.agents/skills/` (44 skills; index: `.agents/skills/README.md`) — start non-trivial work from
+- Workflow skills: `.agents/skills/` (44 skills; index: `.agents/skills/README.md`) - start non-trivial work from
   `run-research`, then layer the domain skill.
-- Task playbooks: `.agents/commands/` — `plan-feature`, `implement-feature`, `review-changes`, `investigate-bug`,
+- Task playbooks: `.agents/commands/` - `plan-feature`, `implement-feature`, `review-changes`, `investigate-bug`,
   `explain-subsystem`, `summarize-architecture`, `prepare-release`.
 - Long-running task notes: `.agents/projects/<topic>.md`.
 
@@ -348,17 +348,17 @@ not themselves register agents, commands, or tools.
 
 ### Implementation flow
 
-1. **Scope** — `architect` (or the main session) states the goal, the touched packages, and the extension point; loads
+1. **Scope** - `architect` (or the main session) states the goal, the touched packages, and the extension point; loads
    the matching skill from `.agents/skills/` (`add-easydel-model`, `add-easydel-trainer`, `add-ejkernel-kernel` +
    `port-ejkernel-to-easydel-operation`, `build-dataset-pipeline`, `develop-surgecore`, ...).
-2. **Consult** — pull in the domain expert(s) whose invariants the plan touches; adjust the plan, don't discover
+2. **Consult** - pull in the domain expert(s) whose invariants the plan touches; adjust the plan, don't discover
    violations after coding.
-3. **Implement** — smallest change that tests the hypothesis; follow the skill's "required surfaces" list
+3. **Implement** - smallest change that tests the hypothesis; follow the skill's "required surfaces" list
    (registrations, tests, docs, exports).
-4. **Verify** — `test-engineer` selects the focused tests and runs them on TPU/GPU (CPU only for non-computation
+4. **Verify** - `test-engineer` selects the focused tests and runs them on TPU/GPU (CPU only for non-computation
    tests), plus `cargo fmt/clippy/test` for Rust crates, `uv run lint-imports`, and pre-commit. Without an accelerator
-   the change is reported as unverified — never validated on CPU.
-5. **Review** — `reviewer` on the final diff (flow below).
+   the change is reported as unverified - never validated on CPU.
+5. **Review** - `reviewer` on the final diff (flow below).
 
 ### Review flow
 

@@ -17,10 +17,10 @@
 :class:`~easydel.inference.esurge.runners.model_runner.eSurgeRunner` drives
 speculative decoding through a strategy object exposed as ``runner.spec``:
 
-- :class:`NullSpeculation` — inert strategy for plain (non-speculative)
+- :class:`NullSpeculation` - inert strategy for plain (non-speculative)
   decode; every hook is a no-op and ``num_draft_tokens`` is ``0``.
-- :class:`~easydel.inference.esurge.runners.spec.strategy.DrafterSpeculation`
-  — the runner-native draft/verify/commit implementation backed by a
+- :class:`~easydel.inference.esurge.runners.spec.strategy.DrafterSpeculation` -
+  the runner-native draft/verify/commit implementation backed by a
   drafter (:class:`~easydel.inference.speculative.DrafterProtocol`).
 
 :class:`SpeculativeStrategy` documents the exact call surface
@@ -288,8 +288,8 @@ class NullSpeculation:
     The queried surface (eligibility checks, counters, lifecycle hooks)
     behaves exactly like the pre-strategy runner with ``drafter=None``:
     everything is a no-op, every count is zero, and every eligibility check
-    is ``False``. Draft/verify/commit operations — which the runner only
-    reaches behind ``drafter is not None`` guards — fail loudly instead of
+    is ``False``. Draft/verify/commit operations - which the runner only
+    reaches behind ``drafter is not None`` guards - fail loudly instead of
     silently corrupting decode state.
     """
 

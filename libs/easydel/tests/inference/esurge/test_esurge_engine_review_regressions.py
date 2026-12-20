@@ -918,7 +918,7 @@ def test_s1_h10_hybrid_full_sliding_eagle_reserves_only_one_page():
     ]
     cm = CacheManager(num_pages=32, kv_cache_groups=groups, max_model_len=64, enable_caching=True, use_eagle=True)
 
-    # Publish 2 pages (8 tokens) — exactly cdiv(window-1, ps) + 1 = 1 + 1 = 2 pages.
+    # Publish 2 pages (8 tokens) - exactly cdiv(window-1, ps) + 1 = 1 + 1 = 2 pages.
     donor = SimpleNamespace(
         request_id="donor",
         all_token_ids=list(range(1, 10)),

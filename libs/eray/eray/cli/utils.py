@@ -42,7 +42,7 @@ from ..gcp import (  # noqa: E402,F401
 
 # The colored print() in info()/success()/warning()/error() is the user-facing
 # channel; without this, cli()'s logging.basicConfig echoes every message a
-# second time through the root handler (bare, uncolored — observed as
+# second time through the root handler (bare, uncolored - observed as
 # double-printed output on every command).
 logger.propagate = False
 
@@ -242,7 +242,7 @@ class TpuInfo:
 
     # TensorCores per chip by generation. For 2-core generations the
     # accelerator-type suffix counts TensorCores, not chips (v5p-8 is a
-    # 4-chip host — verified live: Ray detects TPU=4 and /dev/vfio exposes
+    # 4-chip host - verified live: Ray detects TPU=4 and /dev/vfio exposes
     # chips 0-3); for single-core generations (v5e/v6e) the suffix already
     # counts chips.
     _CORES_PER_CHIP: ClassVar[dict[str, int]] = {"v2": 2, "v3": 2, "v4": 2, "v5p": 2}
@@ -401,7 +401,7 @@ def discover_tpu(name: str, project: str, zone: str, *, allow_no_ips: bool = Fal
     ips = [ep.get("ipAddress", "") for ep in endpoints if ep.get("ipAddress")]
     if not ips and not allow_no_ips:
         # A booting node (CREATING/STARTING) legitimately has no endpoints
-        # yet — pollers pass allow_no_ips to observe the state anyway.
+        # yet - pollers pass allow_no_ips to observe the state anyway.
         raise ValueError(f"No internal IPs found for TPU {name}")
 
     return TpuInfo(
@@ -466,7 +466,7 @@ def list_tpus_in_project(project: str) -> list[dict]:
             "--project",
             project,
             "--zone",
-            "-",  # gcloud wildcard — scans all locations in the project
+            "-",  # gcloud wildcard - scans all locations in the project
         ]
     )
     if not isinstance(raw, list):
@@ -570,7 +570,7 @@ def run_on_host(
     """Run a command on a specific host.
 
     Runs locally when the target host is this machine (the CLI running on a
-    TPU VM targeting its own worker — no SSH configuration needed at all);
+    TPU VM targeting its own worker - no SSH configuration needed at all);
     otherwise dispatches to gcloud SSH or direct SSH depending on
     tpu.is_gcloud_managed.
 

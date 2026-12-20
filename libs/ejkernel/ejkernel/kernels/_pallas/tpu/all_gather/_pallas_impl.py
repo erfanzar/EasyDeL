@@ -17,7 +17,7 @@
 The ring all-gather needs ``tp - 1`` sequential ICI hops; for the small
 tensors that dominate decode steps this is latency-bound.  The one-shot
 algorithm has every device DMA its shard directly into every peer's output
-buffer at the shard's final offset — a single communication phase and pure
+buffer at the shard's final offset - a single communication phase and pure
 data movement (no VMEM staging, no compute):
 
   1. Barrier with all peers (double barrier).

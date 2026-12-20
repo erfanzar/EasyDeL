@@ -306,7 +306,7 @@ class Llama4TextMoe(BaseMoeModule):
     1. **Sigmoid + top-k routing (no softmax)**. Router logits are turned
        into per-expert weights by ``sigmoid(logit)``, then everything outside
        the top-``num_experts_per_tok`` is masked to zero. There is *no*
-       sum-to-one renormalization — sigmoid routing intentionally lets a
+       sum-to-one renormalization - sigmoid routing intentionally lets a
        token's total expert mass vary.
     2. **Input scaling, not output scaling**. The router weights are folded
        into the *input* of each expert (``expert(input * weight)``) instead
@@ -543,7 +543,7 @@ class Llama4TextAttention(UnifiedAttention):
     * **Per-layer RoPE schedule (NoPE)**. Layers where
       ``(layer_idx + 1) % 4 == 0`` skip RoPE entirely (``use_rope = False``)
       and rely solely on positional information leaked through earlier
-      layers — Llama-4's "NoPE" trick that improves length extrapolation.
+      layers - Llama-4's "NoPE" trick that improves length extrapolation.
       QK-norm (``Llama4TextL2Norm``) is also disabled on those NoPE layers
       since there is no rotary subspace to renormalize.
     * **Attention-temperature tuning**. When ``attn_temperature_tuning`` is
@@ -1098,7 +1098,7 @@ class Llama4TextModel(EasyDeLBaseModule):
     based on layer index, and the FFN is dense (:class:`Llama4TextMLP`)
     vs. sparse (:class:`Llama4TextMoe`) based on whether the layer index
     appears in ``config.moe_layers``. The trunk itself is therefore the
-    *only* level that does not need to know about either dispatch — it
+    *only* level that does not need to know about either dispatch - it
     just runs the layers via :meth:`nn.ModuleList.scan` with the cache
     threaded through, and lets each block decide what to do.
 
@@ -1553,7 +1553,7 @@ class Llama4MultiModalProjector(spx.Module):
     pixel-shuffled the patch grid down) live in
     ``vision_config.vision_output_dim``-dimensional space; the text decoder
     expects ``text_config.hidden_size``-dimensional embeddings. This module
-    is the *only* learned tensor on that bridge — a single bias-free linear,
+    is the *only* learned tensor on that bridge - a single bias-free linear,
     initialized small (``stddev = 0.01``) so that vision tokens enter the
     decoder near zero magnitude and do not destabilize the language model
     on the first training step. The text decoder treats the projected
@@ -1771,7 +1771,7 @@ class Llama4VisionAttention(AttentionModule):
     a ViT-style image tower:
 
     * **Bidirectional** (``causal=False``): vision tokens see each other
-      symmetrically — there is no causal mask in image space.
+      symmetrically - there is no causal mask in image space.
     * **2-D RoPE**: the rotary frequencies are computed from a
       ``(grid_h, grid_w)`` patch grid by ``_vision_freqs`` and applied
       to Q/K via :func:`vision_apply_rotary_emb`. Even feature pairs
@@ -1915,7 +1915,7 @@ class Llama4VisionMLP2(spx.Module):
     spatial-to-channel fold has multiplied the channel count by
     ``1 / pixel_shuffle_ratio**2``. This module compresses those inflated
     channels back to ``projector_output_dim`` through ``fc1 -> GELU ->
-    fc2 -> GELU`` (note the activation on *both* sides — this is a "block"
+    fc2 -> GELU`` (note the activation on *both* sides - this is a "block"
     activation, not a single MLP). All linears are bias-free and
     initialized small (``stddev = 0.01``) to keep the bridge near
     identity at initialization.
@@ -1982,7 +1982,7 @@ class Llama4VisionMLP2(spx.Module):
 
 
 class Llama4VisionMLP(spx.Module):
-    """Vision-encoder MLP block — the FFN inside :class:`Llama4VisionEncoderLayer`.
+    """Vision-encoder MLP block - the FFN inside :class:`Llama4VisionEncoderLayer`.
 
     A standard ViT-style feed-forward block: ``fc1 -> GELU -> fc2`` with
     bias on both linears (vision encoders typically keep biases unlike
@@ -2192,7 +2192,7 @@ class Llama4VisionEncoder(EasyDeLLayerStackMixin, spx.Module):
     according to ``config.gradient_checkpointing``. The 2-D RoPE
     frequencies (``frequencies`` argument on forward) are computed *once*
     in :class:`Llama4VisionModel` from the input image's patch grid and
-    threaded through every block — the encoder itself does not own the
+    threaded through every block - the encoder itself does not own the
     rotary table.
 
     Attributes:
@@ -2651,9 +2651,9 @@ class Llama4ForConditionalGeneration(BaseVisionLanguageModule[Llama4ForCausalLM,
     3. The projected vision tokens are spliced into the text token sequence
        at the positions marked by the special image token id, producing a
        merged ``inputs_embeds`` for the language model.
-    4. ``language_model`` is a *complete* :class:`Llama4ForCausalLM` —
+    4. ``language_model`` is a *complete* :class:`Llama4ForCausalLM` -
        contrary to most VLMs in EasyDeL where the base trunk lacks an LM
-       head — so the LM head and embedding tying live inside the language
+       head - so the LM head and embedding tying live inside the language
        model and not at this level.
 
     Class attributes flag IMAGE_TEXT_TO_TEXT capability and indicate that

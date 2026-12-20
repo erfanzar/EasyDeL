@@ -16,7 +16,7 @@
 
 The replicated-trainer contract: every rank calls ``generate()`` with
 identical prompts and auto-generated ids, and the plane must schedule ONE
-physical request per logical admission slot — whichever rank admits first
+physical request per logical admission slot - whichever rank admits first
 creates the group, the other attaches as a subscriber and receives the
 same token deltas (live or as a catch-up replay). Both ranks must observe
 byte-identical outputs, a straggler attaching after the group finished
@@ -150,7 +150,7 @@ def barrier(name, timeout=600.0):
     raise TimeoutError(f"barrier {name}: peer never arrived")
 
 
-# Slot 1 — concurrent identical generate on BOTH ranks: one scheduled
+# Slot 1 - concurrent identical generate on BOTH ranks: one scheduled
 # group, byte-identical outputs.
 barrier("slot1")
 outputs = engine.generate(
@@ -161,7 +161,7 @@ outputs = engine.generate(
 results["slot1_tokens"] = [int(t) for t in outputs[0].outputs[0].token_ids]
 results["slot1_text"] = outputs[0].outputs[0].text
 
-# Slot 2 — late attach: rank 0 generates and finishes, rank 1 admits the
+# Slot 2 - late attach: rank 0 generates and finishes, rank 1 admits the
 # identical content only afterwards and must be served from the replay log.
 if process_id == 0:
     outputs = engine.generate(
@@ -185,7 +185,7 @@ else:
     )
     results["slot2_tokens"] = [int(t) for t in outputs[0].outputs[0].token_ids]
 
-# Slot 3 — one-rank abort: both ranks stream the same content; rank 1
+# Slot 3 - one-rank abort: both ranks stream the same content; rank 1
 # aborts after the first token, rank 0 must still run to completion.
 barrier("slot3")
 stream_tokens = 0
@@ -269,7 +269,7 @@ def _run_world(tmp: Path) -> tuple[dict, dict]:
                 for p in procs:
                     p.kill()
                 log = log_paths[pid].read_text()[-4000:]
-                raise AssertionError(f"rank {pid} timed out — coalescing hung\n{log}") from exc
+                raise AssertionError(f"rank {pid} timed out - coalescing hung\n{log}") from exc
             assert proc.returncode == 0, f"rank {pid} exited {proc.returncode}\n{log_paths[pid].read_text()[-4000:]}"
     finally:
         for log_file in log_files:
@@ -286,7 +286,7 @@ def test_lockstep_ranks_coalesce_to_one_scheduled_request_each():
     with tempfile.TemporaryDirectory() as tmpdir:
         rank0, rank1 = _run_world(Path(tmpdir))
 
-        # Slot 1: concurrent identical admissions — byte-identical outputs.
+        # Slot 1: concurrent identical admissions - byte-identical outputs.
         assert len(rank0["slot1_tokens"]) == 8
         assert rank0["slot1_tokens"] == rank1["slot1_tokens"], (
             f"coalesced ranks diverged:\n  rank0: {rank0['slot1_tokens']}\n  rank1: {rank1['slot1_tokens']}"
@@ -305,7 +305,7 @@ def test_lockstep_ranks_coalesce_to_one_scheduled_request_each():
         # attaching instead of double-scheduling. Slot 3 legitimately races:
         # when rank 1's abort detaches before rank 0 attaches, the
         # last-subscriber-gone rule retires the group and rank 0 re-creates
-        # it — 4 groups then, 3 otherwise. Slots 1 and 2 must always
+        # it - 4 groups then, 3 otherwise. Slots 1 and 2 must always
         # coalesce, so groups+attaches covers all six admissions either way.
         stats = rank0["stats"]
         assert stats["remote_admits"] == 3, stats

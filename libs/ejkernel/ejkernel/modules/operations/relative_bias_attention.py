@@ -23,7 +23,7 @@ Provides the public :class:`RelativeBiasAttention` kernel wrapper and
 - 1-D, 2-D, 3-D, and 4-D per-token attention sinks (``softmax_aux``).
 - Causal and sliding-window masking, GQA, packed ``q_segment_ids`` /
   ``kv_segment_ids``, explicit ``q_positions`` / ``kv_positions``, and
-  sequence parallelism (``sp > 1``) via ``shard_map`` — automatically using
+  sequence parallelism (``sp > 1``) via ``shard_map`` - automatically using
   neighbor ``lax.ppermute`` halo exchange for sliding-window layers whose
   window fits in a single neighbor shard, and falling back to Ulysses
   ``all_to_all`` for full attention or wider windows.

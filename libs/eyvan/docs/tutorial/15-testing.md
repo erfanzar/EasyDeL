@@ -1,4 +1,4 @@
-# Part 15 — Testing
+# Part 15 - Testing
 
 Layout: `tests/` (Python, pytest), `dashboard/src/**/*.test.ts(x)` (Vitest),
 `eyvan/capacity/conformance.py` (provider ABI suite). Config lives in
@@ -40,7 +40,7 @@ qualify PostgreSQL behavior.
 - **Provider boundary**: `tests/test_provider_boundary.py` fails if anything that
   decides (scheduler, planner, durable model) names a provider. This is the
   repo's central architectural rule, and it is a test, not a convention.
-- **Tests assert public behavior**: state transitions, API outputs, parity — not
+- **Tests assert public behavior**: state transitions, API outputs, parity - not
   private helper calls or log strings.
 - **Diagnostics travel with failures**: `GcsCommandError` carries command + stderr;
   the agent's error taxonomy distinguishes provider conclusions from inconclusive
@@ -81,7 +81,7 @@ qualify PostgreSQL behavior.
   `test_artifact_inventory.py`, `test_artifact_lifecycle*.py`,
   `test_artifact_collection.py`.
 - **API integrity**: `test_api.py`, `test_every_route_is_reachable.py`,
-  `test_dashboard_calls_routes_that_exist.py` — the dashboard's client cannot
+  `test_dashboard_calls_routes_that_exist.py` - the dashboard's client cannot
   drift from the server's routes unnoticed.
 - **Packaging/deployment**: `test_packaging.py`, `test_helm_chart.py`,
   `test_deployment_manifests.py`, `test_docker_build_context.py`,

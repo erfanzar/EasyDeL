@@ -53,7 +53,7 @@ def rwkv4(
 
     Args:
         w: ``(chans,)`` time-decay in log space (used as ``-exp(w)`` by the
-            recurrence — must already be in additive log form).
+            recurrence - must already be in additive log form).
         u: ``(chans,)`` time-mix bonus applied at the current token only.
         k: ``(batch, seq_len, chans)`` keys.
         v: ``(batch, seq_len, chans)`` values.
@@ -65,7 +65,7 @@ def rwkv4(
             kernel-layer callers (tests / scripts).
 
     Returns:
-        ``(wkv, final_state)`` — ``wkv`` is ``(batch, seq_len, chans)`` in the
+        ``(wkv, final_state)`` - ``wkv`` is ``(batch, seq_len, chans)`` in the
         input dtype; ``final_state`` is fp32 ``(batch, 3, chans)``.
 
     Raises:

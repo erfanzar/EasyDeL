@@ -71,7 +71,7 @@ def ring_attention(
     """Single-device tile-lang ring-attention (forward + backward).
 
     Forwards onto the feature-complete FlashAttention kernels. ``chunk_size``
-    and ``fused_backward`` are scheduling hints — the tile-lang kernels are
+    and ``fused_backward`` are scheduling hints - the tile-lang kernels are
     already fully fused and the backward is always the split dQ/dKdV design,
     so they impose no behaviour change. Causal / sliding-window masking is by
     sequence position; ``q_position_ids`` / ``kv_position_ids`` participate

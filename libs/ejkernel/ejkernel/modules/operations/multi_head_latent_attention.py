@@ -257,10 +257,10 @@ class FlashMLA(Kernel[FlashMLAConfig, Array]):
         128 + 64 = 192), so ``block_k`` is capped to keep SMEM in budget.
         On H100:
 
-        * ``(64, 64)`` — short prompts / decode-style.
-        * ``(128, 64)`` — common training tile, wide head dim.
-        * ``(64, 128)`` — long KV with smaller Q chunks.
-        * ``(128, 128)`` — only when head dim fits SMEM.
+        * ``(64, 64)`` - short prompts / decode-style.
+        * ``(128, 64)`` - common training tile, wide head dim.
+        * ``(64, 128)`` - long KV with smaller Q chunks.
+        * ``(128, 128)`` - only when head dim fits SMEM.
         """
         requested = inv.kwargs.get("platform", None)
         platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)

@@ -55,7 +55,7 @@ __all__ = [
 
 
 class RNNCellBase(Module):
-    """Abstract recurrent cell — single-step interface.
+    """Abstract recurrent cell - single-step interface.
 
     Subclasses implement :meth:`forward` as a pure step
     ``(carry, x) -> (new_carry, y)`` and :meth:`initial_carry`
@@ -92,7 +92,7 @@ class RNNCellBase(Module):
             :meth:`forward`.
 
         Raises:
-            NotImplementedError: Always — concrete subclasses must
+            NotImplementedError: Always - concrete subclasses must
                 override.
         """
         raise NotImplementedError
@@ -112,7 +112,7 @@ class RNNCellBase(Module):
             per-step output.
 
         Raises:
-            NotImplementedError: Always — concrete subclasses must
+            NotImplementedError: Always - concrete subclasses must
                 override.
         """
         raise NotImplementedError
@@ -209,7 +209,7 @@ class SimpleRNNCell(RNNCellBase):
                 ``(*batch_shape, in_features)``.
 
         Returns:
-            ``(h_new, h_new)`` — the new hidden state appears in
+            ``(h_new, h_new)`` - the new hidden state appears in
             both the carry slot and the output slot, since this
             cell's output equals its hidden state.
         """
@@ -302,7 +302,7 @@ class LSTMCell(RNNCellBase):
                 dtype.
 
         Returns:
-            ``(h0, c0)`` — both zero arrays of shape
+            ``(h0, c0)`` - both zero arrays of shape
             ``(*batch_shape, hidden_features)``.
         """
         dt = dtype or self.W_x.dtype
@@ -319,7 +319,7 @@ class LSTMCell(RNNCellBase):
                 ``(*batch_shape, in_features)``.
 
         Returns:
-            ``((h_new, c_new), h_new)`` — the per-step output is the
+            ``((h_new, c_new), h_new)`` - the per-step output is the
             new hidden state.
         """
         h, c = carry
@@ -340,7 +340,7 @@ class OptimizedLSTMCell(RNNCellBase):
     """LSTM cell with a single fused matmul over ``[x, h]``.
 
     Mathematically identical to :class:`LSTMCell`, but computes the
-    pre-activations as ``[x, h] @ W + b`` — a single matmul with a
+    pre-activations as ``[x, h] @ W + b`` - a single matmul with a
     ``(in_features + hidden_features, 4 * hidden_features)`` weight.
     On most accelerators this is faster than the two separate matmuls
     used by :class:`LSTMCell`. Note this variant does *not* use a
@@ -456,7 +456,7 @@ class GRUCell(RNNCellBase):
     ``rz = sigmoid(rz_x + rz_h)``,
     ``r, z = split(rz, 2)``,
     ``n = tanh(n_x + r * n_h)``,
-    ``h' = (1 - z) * n + z * h`` — so ``z = 1`` retains the previous
+    ``h' = (1 - z) * n + z * h`` - so ``z = 1`` retains the previous
     hidden state.
     """
 
@@ -535,7 +535,7 @@ class GRUCell(RNNCellBase):
             x: Per-step input.
 
         Returns:
-            ``(h_new, h_new)`` — the per-step output equals the new
+            ``(h_new, h_new)`` - the per-step output equals the new
             hidden state.
         """
         h = jnp.asarray(carry)
@@ -629,13 +629,13 @@ class ConvLSTMCell(RNNCellBase):
         """Allocate zero-valued ``(h, c)`` feature maps.
 
         Args:
-            batch_shape: Must be exactly ``(N, H, W)`` —
+            batch_shape: Must be exactly ``(N, H, W)`` -
                 channel dim is added internally.
             dtype: Optional dtype override; defaults to the kernel
                 dtype.
 
         Returns:
-            ``(h0, c0)`` — both zero arrays of shape
+            ``(h0, c0)`` - both zero arrays of shape
             ``(N, H, W, out_channels)``.
 
         Raises:
@@ -695,7 +695,7 @@ class RNN(Module):
     Reversal: when ``reverse=True``, the sequence is processed right
     to left (the sliced input is reversed before the scan and the
     output is reversed back afterwards). The instance-level
-    :attr:`reverse` is a default — :meth:`forward` accepts a
+    :attr:`reverse` is a default - :meth:`forward` accepts a
     per-call override.
 
     Carry return: when ``return_carry=True``, :meth:`forward`
@@ -851,15 +851,15 @@ class Bidirectional(Module):
     """Run a forward and a reverse RNN and combine their outputs.
 
     Holds two :class:`RNN` instances (with their own underlying
-    cells) and applies them to the same input — the second is forced
+    cells) and applies them to the same input - the second is forced
     to ``reverse=True`` at call time. The two output sequences are
     combined per-element according to :attr:`merge_mode`:
 
-    * ``"concat"`` (default) — concatenate along the trailing
+    * ``"concat"`` (default) - concatenate along the trailing
       feature axis.
-    * ``"sum"`` — element-wise sum.
-    * ``"mul"`` — element-wise product.
-    * ``"ave"`` — element-wise mean (``0.5 * (ys_f + ys_b)``).
+    * ``"sum"`` - element-wise sum.
+    * ``"mul"`` - element-wise product.
+    * ``"ave"`` - element-wise mean (``0.5 * (ys_f + ys_b)``).
     """
 
     forward_rnn: RNN
@@ -881,7 +881,7 @@ class Bidirectional(Module):
                 this RNN's :meth:`forward` regardless of its
                 instance default.
             merge_mode: One of ``"concat"``, ``"sum"``, ``"mul"``,
-                ``"ave"`` — see the class docstring.
+                ``"ave"`` - see the class docstring.
 
         Raises:
             TypeError: If either argument is not an :class:`RNN`.

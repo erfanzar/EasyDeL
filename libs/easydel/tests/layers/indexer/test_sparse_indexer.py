@@ -263,7 +263,7 @@ def test_pool_decode_matches_full_forward():
     ref = full.topk_indices[0, -1]
     got = dec.topk_indices[0, 0]
     # both select the same token set (order can differ between top-k calls on
-    # ties, but scores are continuous random — ties are measure-zero)
+    # ties, but scores are continuous random - ties are measure-zero)
     ref_set = set(int(x) for x in ref if x != -1)
     got_set = set(int(x) for x in got if x != -1)
     assert ref_set == got_set

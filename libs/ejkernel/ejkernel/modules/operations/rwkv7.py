@@ -293,10 +293,10 @@ class RWKV7(Kernel[RWKV7Config, Array]):
         kernel. Low-rank (a, b) updates are autotuned internally; this
         sweep covers the value-dim tile plus warps/stages:
 
-        * ``block_v`` ∈ {16, 32, 64, 128} — 16/32 for small heads,
+        * ``block_v`` ∈ {16, 32, 64, 128} - 16/32 for small heads,
           64/128 for typical RWKV-7 widths.
         * ``num_warps`` ∈ {4, 8}.
-        * ``num_stages`` ∈ {2, 3, 4} — deeper pipelines help memory-bound
+        * ``num_stages`` ∈ {2, 3, 4} - deeper pipelines help memory-bound
           long sequences.
         """
         requested = inv.kwargs.get("platform", None)

@@ -26,7 +26,7 @@ single-request execution across all 5 Mamba/SSM architectures:
 - ``MambaForCausalLM`` / ``MambaMixer``
 - ``Mamba2ForCausalLM`` / ``Mamba2Mixer``
 
-Runs on accelerator hardware (TPU / GPU) only — intentionally NOT marked ``cpu_ok``.
+Runs on accelerator hardware (TPU / GPU) only - intentionally NOT marked ``cpu_ok``.
 """
 
 from __future__ import annotations

@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""JAX glue for tile-lang SSM1 (Mamba) — forward + native backward.
+"""JAX glue for tile-lang SSM1 (Mamba) - forward + native backward.
 
 Forward and backward are both native tile-lang kernels. The pair is
 stitched together with ``jax.custom_vjp`` so ``state_space_v1`` is fully
 differentiable: the forward emits every hidden state ``Hall`` and the
 backward runs a reverse-time adjoint scan over it.
 
-Block-size policy: this kernel is a pure executor — it does NOT pick
+Block-size policy: this kernel is a pure executor - it does NOT pick
 ``block_d`` from shape. The caller (operation layer or interface) must
 supply ``block_d``. All shape-aware tile choices live in the operation's
 ``heuristic_cfg`` / ``candidate_cfgs_gpu``.
@@ -317,12 +317,12 @@ def ssm1_tilelang(x, A, Bp, C, D, dt, *, initial_state=None, block_d: int):
         dt: time-delta, ``(B, S, D, dtype)``.
         initial_state: optional fp32 ``(B, D, N)`` initial hidden state;
             defaults to all-zeros.
-        block_d: keyword-only tile size along ``D``. **Required** — the
+        block_d: keyword-only tile size along ``D``. **Required** - the
             operation layer (``StateSpaceV1Config.block_d``) chooses
             this; the kernel does not pick from shape.
 
     Returns:
-        ``(y, hf)`` — ``y`` is ``(B, S, D)`` in the input dtype; ``hf`` is
+        ``(y, hf)`` - ``y`` is ``(B, S, D)`` in the input dtype; ``hf`` is
         fp32 ``(B, D, N)`` final state.
 
     Raises:

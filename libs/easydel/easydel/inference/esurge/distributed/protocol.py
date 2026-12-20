@@ -44,13 +44,13 @@ def _canonicalize(value: tp.Any) -> tp.Any:
     :func:`_hash_payload` to generate reproducible SHA-256 digests.
 
     Handled types:
-        * ``None``, ``str``, ``bool``, ``int``, ``float`` — returned as-is.
-        * ``bytes`` — decoded to UTF-8 (with ``errors="replace"``).
-        * ``dict`` — keys are stringified, values recursed, items sorted by key.
-        * ``list`` / ``tuple`` — elements recursed in order.
-        * ``set`` — sorted by ``repr`` then recursed.
-        * NumPy / JAX scalars — converted via ``.tolist()`` or ``.item()``.
-        * Anything else — falls back to ``repr(value)``.
+        * ``None``, ``str``, ``bool``, ``int``, ``float`` - returned as-is.
+        * ``bytes`` - decoded to UTF-8 (with ``errors="replace"``).
+        * ``dict`` - keys are stringified, values recursed, items sorted by key.
+        * ``list`` / ``tuple`` - elements recursed in order.
+        * ``set`` - sorted by ``repr`` then recursed.
+        * NumPy / JAX scalars - converted via ``.tolist()`` or ``.item()``.
+        * Anything else - falls back to ``repr(value)``.
 
     Args:
         value: The value to canonicalize.

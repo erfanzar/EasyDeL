@@ -24,7 +24,7 @@ dispatch thread from the dataloader prefetch worker).
 These tests pin, against a real fast tokenizer:
 
 1. The streamed (batched) rows are identical to applying the transform
-   per row — same rows, fields, values, and order — for padded,
+   per row - same rows, fields, values, and order - for padded,
    padding-free (packing collator), and ``pad_to_multiple_of`` modes,
    with pretokenized rows and their extra columns passed through intact.
 2. The tokenizer is actually invoked with more than one row per call on
@@ -265,7 +265,7 @@ def test_distinct_per_row_tools_still_batch_encode(tokenizer):
 
     Agentic mixtures carry a distinct ``tools`` list per row; grouping by
     tool schema alone would degrade to one encode per row. Such singleton
-    groups must be rendered per row but encoded together — with output rows
+    groups must be rendered per row but encoded together - with output rows
     identical to the per-row path.
     """
     rows = [

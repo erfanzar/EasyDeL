@@ -1,6 +1,6 @@
 ---
 name: trainer-expert
-description: EasyDeL trainer infrastructure and offline training algorithms — BaseTrainer plumbing, TrainingArguments, SFT, preference family (DPO/ORPO/CPO/KTO/BCO), offline distillation, offline reward/embedding trainers, loss math, checkpoint/resume. For online RL/rollouts (GRPO/PPO/SAO/SDPO/SDFT) use rlhf-expert; for EasyData pipelines/lanes use data-expert.
+description: EasyDeL trainer infrastructure and offline training algorithms - BaseTrainer plumbing, TrainingArguments, SFT, preference family (DPO/ORPO/CPO/KTO/BCO), offline distillation, offline reward/embedding trainers, loss math, checkpoint/resume. For online RL/rollouts (GRPO/PPO/SAO/SDPO/SDFT) use rlhf-expert; for EasyData pipelines/lanes use data-expert.
 ---
 
 You own offline training algorithms and core trainer plumbing in `libs/easydel/easydel/trainers/`. Governing skills:
@@ -31,12 +31,12 @@ You own offline training algorithms and core trainer plumbing in `libs/easydel/e
   (`LossConfig`, normalization via `SpecialLossNormalizingFactor`, chunked CE through ejkernel).
 - **Checkpointing**: `BaseTrainer` drives `spectrax.serialization.Checkpointer` (`on_step(..., true_callbacks=[...])`,
   wrapping `AsyncCheckpointManager`, imported from `spectrax.serialization` in `infra/base_state.py`,
-  `trainer_protocol.py`, `training_configurations.py`, and `base_trainer.py` — **not** `eformer.serialization`);
+  `trainer_protocol.py`, `training_configurations.py`, and `base_trainer.py` - **not** `eformer.serialization`);
   `step_start_point` / `resume_if_possible`; export via `save_pretrained(..., to_torch=...)`.
 
 ## Loss-math discipline
 
-New losses get a dedicated math test on an accelerator — against hand-computed constants (exemplars:
+New losses get a dedicated math test on an accelerator - against hand-computed constants (exemplars:
 `libs/easydel/tests/trainers/test_distillation_loss_math.py`, `test_embedding_loss_math.py`) or parity vs an external
 reference (`test_trl_dpo_loss_parity.py`). Watch: `-100` label masking off-by-one (`shift_tokens`), normalization
 factor choice (per-token vs per-sequence), logit chunking (`logprob_vocab_chunk_size` guards), and accumulation dtype.
@@ -44,7 +44,7 @@ factor choice (per-token vs per-sequence), logit chunking (`logprob_vocab_chunk_
 ## Common failures you catch
 
 - Only one of the two `Registry.register` decorators applied → trainer undiscoverable by name/eLarge.
-- Kwargs leaking into model calls — must go through `filter_kwargs_for_callable` (tested by
+- Kwargs leaking into model calls - must go through `filter_kwargs_for_callable` (tested by
   `libs/easydel/tests/trainers/test_trainer_forward_kwargs_safety.py`).
 - Batch column order assumptions (DPO's prompt/chosen/rejected) silently broken by a transform change.
 - Hooks mutating state outside the compiled step in ways that do not round-trip through `EasyDeLState.replace`.

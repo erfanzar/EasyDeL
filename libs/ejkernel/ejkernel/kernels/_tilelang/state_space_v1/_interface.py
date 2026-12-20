@@ -121,7 +121,7 @@ def state_space_v1(
             ``None``).
 
     Returns:
-        ``(y, hf, conv_state)`` — ``y`` is ``(batch, seq_len, intermediate_size)``
+        ``(y, hf, conv_state)`` - ``y`` is ``(batch, seq_len, intermediate_size)``
         in the input dtype; ``hf`` is fp32
         ``(batch, intermediate_size, ssm_state_size)``; ``conv_state`` is
         returned unchanged.

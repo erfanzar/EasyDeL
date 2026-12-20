@@ -16,7 +16,7 @@
 
 ``BatchMetadataPreparer`` caches the device-side ``pages_tables`` array keyed by
 ``page_table_version`` (plus the row count copied). Steady-state decode steps
-must reuse the cached device array — re-transferring a
+must reuse the cached device array - re-transferring a
 ``[num_reqs, max_pages_per_req]`` table every step is a silent throughput
 regression. These tests lock:
 

@@ -12,17 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang ``all_gather_matmul`` — single-device subset (v0).
+"""Tile-lang ``all_gather_matmul`` - single-device subset (v0).
 
 This v0 implementation supports only the ``tp_size=1`` (or ``tp_size=None``)
 degenerate case where no collective communication takes place.  The gathered
 tensor is simply the local ``x`` and the result is ``dense_matmul_tilelang(x, y)``.
 
 Gated parameters (raise ``EjkernelRuntimeError``):
-    * ``tp_size > 1`` — real tensor-parallel all-gather not implemented.
-    * ``collective_id != 0`` and ``!= None`` — not supported.
-    * ``precision != DEFAULT`` — not supported.
-    * ``axis_name`` other than ``None`` / ``"__tp_dummy__"`` — no native collective.
+    * ``tp_size > 1`` - real tensor-parallel all-gather not implemented.
+    * ``collective_id != 0`` and ``!= None`` - not supported.
+    * ``precision != DEFAULT`` - not supported.
+    * ``axis_name`` other than ``None`` / ``"__tp_dummy__"`` - no native collective.
 """
 
 from __future__ import annotations
@@ -52,7 +52,7 @@ def all_gather_matmul(
     collective_id: int | None = 0,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
 ) -> Float[Array, "m n_local"]:
-    """All-gather then matmul — v0 single-device path only.
+    """All-gather then matmul - v0 single-device path only.
 
     For ``tp_size=1`` (or ``tp_size=None``) this is equivalent to
     ``x @ y`` (or ``x @ y.T`` when ``rhs_transpose=True``) computed via

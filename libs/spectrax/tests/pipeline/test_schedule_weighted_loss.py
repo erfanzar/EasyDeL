@@ -5,7 +5,7 @@
 """Scheduled MPMD per-microbatch loss weighting and aux-metric parity tests.
 
 The scheduled runtime historically reduced per-microbatch losses (and scaled
-their gradients) with a uniform ``1/M`` — a mean-of-means. When each
+their gradients) with a uniform ``1/M`` - a mean-of-means. When each
 microbatch's loss is itself a weighted mean with a *different* denominator
 (SFT valid-token counts), that estimator diverges from the single-program
 global weighted mean. ``sxvalue_and_grad(..., microbatch_weight_fn=...)``
@@ -121,7 +121,7 @@ def test_weighted_scheduled_loss_and_grads_match_global_estimator(mesh, wdata, s
 def test_unweighted_scheduled_loss_keeps_uniform_mean(mesh, wdata):
     """Without a weight fn the historical uniform microbatch mean is preserved.
 
-    Also proves the estimators actually differ on this data — the
+    Also proves the estimators actually differ on this data - the
     falsifying condition the weighted path fixes.
     """
     w0, b0, w1, b1, x, y, mask = wdata

@@ -44,7 +44,7 @@ def fused_kl_divergence(
     See :func:`ejkernel.kernels._tilelang.fused_kl_divergence.fused_kl_divergence`
     for parameter semantics. This implementation uses ``jax.nn.log_softmax``
     + autodiff. ``block_v`` / ``block_m`` are accepted for signature
-    compatibility but ignored — XLA does its own tiling.
+    compatibility but ignored - XLA does its own tiling.
     """
     del block_v, block_m
     return _fused_kl_xla(

@@ -339,7 +339,7 @@ class TrainingArguments:
                 "step (e.g. ModBucketRule(mod=5, on_bucket=0, off_bucket=1) for two buckets, or "
                 "PatternBucketRule(pattern=[0, 0, 1, 1, 2]) for an arbitrary repeating N-way ratio). "
                 "Required when `buckets` is set; ignored otherwise. Must be serializable "
-                "(CallableBucketRule is not — to_dict runs on every checkpoint save)."
+                "(CallableBucketRule is not - to_dict runs on every checkpoint save)."
             )
         },
     )
@@ -390,7 +390,7 @@ class TrainingArguments:
                 "Parallel host producer threads for the trainer-level batch prefetcher (requires "
                 "`dataloader_prefetch`). Fetching from the dataloader iterator stays serialized so "
                 "the stream order is deterministic; collation fans out across workers. Raise this "
-                "when producing one batch (fetch + collate) takes longer than the device step — "
+                "when producing one batch (fetch + collate) takes longer than the device step - "
                 "e.g. large global batches or heavy collators. The data collator must be "
                 "thread-safe when set > 1."
             )

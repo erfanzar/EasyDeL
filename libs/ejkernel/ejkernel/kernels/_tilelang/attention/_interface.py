@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang ``attention`` — generic multi-head attention with weights output."""
+"""Tile-lang ``attention`` - generic multi-head attention with weights output."""
 
 from __future__ import annotations
 
@@ -191,7 +191,7 @@ def _get_attention_weights_ffi(
 ):
     """Build and cache the native dense-weights FFI call.
 
-    ``block_q`` / ``block_k`` are **required** — the caller (operation
+    ``block_q`` / ``block_k`` are **required** - the caller (operation
     layer via the kernel interface's ``weights_block_q`` /
     ``weights_block_k`` keyword args) is responsible for choosing them.
     The kernel does not pick from shape.
@@ -681,7 +681,7 @@ def attention(
         logits_soft_cap: ``cap * tanh(logits / cap)`` soft cap.
         dtype: dtype to cast ``q/k/v`` to before the kernels (default bfloat16).
             ``None`` leaves dtypes unchanged.
-        softmax_dtype: accepted but ignored — the kernel always accumulates
+        softmax_dtype: accepted but ignored - the kernel always accumulates
             softmax in float32.
         dropout_prob: dropout probability (used when ``deterministic=False``
             and ``dropout_rng`` is provided).

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Inverted-dropout layer.
 
-Element-wise dropout with the standard *inverted* scaling — the kept
+Element-wise dropout with the standard *inverted* scaling - the kept
 elements are multiplied by :math:`1/(1-p)` so the expected activation
 magnitude is unchanged across train and eval. The mask is sampled
 fresh on every call from the ``"dropout"`` stream of the supplied
@@ -73,7 +73,7 @@ class Dropout(Module):
     ) -> Array:
         """Apply dropout to ``x`` (or pass it through in deterministic mode).
 
-        The Bernoulli mask is drawn from ``rngs.key("dropout")`` — a
+        The Bernoulli mask is drawn from ``rngs.key("dropout")`` - a
         fresh key on every call, since :class:`~spectrax.Rngs`
         increments its internal counter per :meth:`~spectrax.Rngs.key`
         invocation.
@@ -87,7 +87,7 @@ class Dropout(Module):
                 the :class:`Rngs` stored on the module at construction
                 time (if any).
             deterministic: Explicit override. ``None`` (default) means
-                "use ``not self.training``" — i.e. dropout is active
+                "use ``not self.training``" - i.e. dropout is active
                 only in training mode. Pass ``True`` to force a
                 pass-through evaluation, or ``False`` to force
                 stochastic application even in eval mode.

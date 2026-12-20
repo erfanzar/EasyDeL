@@ -25,7 +25,7 @@ MTP drafter, the speculative program, and the VLM vision jits.
 :func:`module_jit` makes that impossible by construction: the module's weights
 are threaded through the jit as a :class:`spectrax.State` *input* rather than
 captured. The ``GraphDef`` (static structure) is split out once with
-``spx.export`` and closed over — it holds no arrays — while the ``State`` is
+``spx.export`` and closed over - it holds no arrays - while the ``State`` is
 re-exported from a live getter on every call, so hot weight swaps are observed
 and the arrays never enter the compile key. ``spx.export`` only traverses the
 module pytree and references the already-resident device buffers; it copies
@@ -64,8 +64,8 @@ def module_jit(
 
     Args:
         fn: The traced body. It is called as
-            ``fn(bound_module_0, bound_module_1, ..., *array_args, **static_kwargs)``
-            — one leading bound module per entry in ``module_getters``, then the
+            ``fn(bound_module_0, bound_module_1, ..., *array_args, **static_kwargs)`` -
+            one leading bound module per entry in ``module_getters``, then the
             positional (traced) arguments, then the static keyword arguments.
         module_getters: A single zero-arg getter returning an ``spx.Module``, or
             a sequence of them (one per module ``fn`` expects). Getters are

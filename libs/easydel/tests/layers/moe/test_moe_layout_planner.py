@@ -20,7 +20,7 @@ Every case here is a real v5p-2048 configuration measured on 2026-07-16
 (a) ``dp1/fsdp64/ep4/tp4`` with ``fsdp_is_ep_bound=True`` and the 8k bucket
     (B=512, S=8192): the token batch is replicated per core, the dispatch
     buffer is ``bf16[33554432, 2048]`` = 137.4 GB/core, and the TPU compiler
-    rejected it via the jellyfish int32 bounds check — after burning ~40
+    rejected it via the jellyfish int32 bounds check - after burning ~40
     pod-minutes of compile. The planner must raise at trace time instead.
 (b) Same mesh, ep-unbound, 131k bucket (B=256, S=131072): 17.2 GB/core
     buffer; the compile reached the HBM budgeter (CompileTimeHbmOom
@@ -190,7 +190,7 @@ def test_case_e_expert_weight_residency_and_recommendation():
 
     Measured live-array top at ``EasyDeLState.init_tx`` entry (v5p-2048,
     dp4/fsdp64/ep1/tp4): bf16 (256, 2048, 1024) gate_up shards of 268 MB and
-    bf16 (256, 512, 2048) down shards of 134 MB per layer per device — 15
+    bf16 (256, 512, 2048) down shards of 134 MB per layer per device - 15
     GB/model over 40 layers, which pushed optimizer-state init into
     ``RuntimeBufferAllocationFailure``.
     """
@@ -210,7 +210,7 @@ def test_case_e_expert_weight_residency_and_recommendation():
         fsdp_shard_expert_weights=True,
     )
     # fsdp=64 joins the weight sharding: 402.7 MB / 64 = 6.3 MB per layer
-    # (~0.25 GB/model at 40 layers — the intended end state).
+    # (~0.25 GB/model at 40 layers - the intended end state).
     assert est_on.expert_weights_bytes_per_device == EXPERT_PARAMS_BYTES_PER_LAYER // (4 * 64)
     assert "recommendation" not in est_on.summary
     # Gather-at-use traffic: the ep/tp-local slice minus the shard already held.
@@ -246,7 +246,7 @@ def test_case_f_ep_carries_batch_131k_production_numbers():
     Batch shards over dp*fsdp*ep = 256 ways -> 131,072 tokens/core. The
     balanced dispatch all-to-all moves tokens_per_core * k * H * bf16 =
     4.3 GB per direction per layer; the worst-case receive buffer is
-    ep * balanced = 4x that (min(k=8, E/ep=64) = k, no top-k cap) — 17.2 GB,
+    ep * balanced = 4x that (min(k=8, E/ep=64) = k, no top-k cap) - 17.2 GB,
     inside the warn band but not the hard int32 bound.
     """
     est = _estimate(MESH_FSDP64_EP4_TP4, TOKENS_131K_BUCKET, ep_carries_batch=True)

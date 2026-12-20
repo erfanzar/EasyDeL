@@ -13,9 +13,9 @@ hitting the loss.
 
 This module provides:
 
-* :class:`DualPipeV` — the :class:`Schedule` subclass that emits the
+* :class:`DualPipeV` - the :class:`Schedule` subclass that emits the
   V-shape grid for any spectrax pipeline runtime.
-* :func:`dualpipev_tasks` — a per-rank, eight-section task list that
+* :func:`dualpipev_tasks` - a per-rank, eight-section task list that
   matches DeepSeek's reference ``dualpipev.py``. Useful for building
   custom executors or experimental runners outside spectrax's grid
   representation.
@@ -43,13 +43,13 @@ class DualPipeV(Schedule):
     * Halves the pipeline bubble vs :class:`Std1F1B` at the same peak
       activation memory (the mirrored stage fills what would be idle).
     * End-to-end latency comparable to :class:`InterleavedH1` but
-      without the cross-rank ppermute-per-virtual-stage cost — the
+      without the cross-rank ppermute-per-virtual-stage cost - the
       second virtual stage is adjacent to the first on the same rank.
 
     Cons:
 
     * Requires ``n_stages`` pipeline ranks for ``2 * n_stages``
-      logical stages — callers must structure the model as
+      logical stages - callers must structure the model as
       ``2 * n_stages`` :class:`PipelineSequential` entries.
     * Requires runtime support for mixed-virtual FWD+BWD cells to
       overlap the paired work; otherwise those cells are serialized
@@ -147,7 +147,7 @@ class DualPipeV(Schedule):
         return (2 * n_stages - 1 - nxt, 1)
 
     def terminal_loc(self, n_stages: int) -> tuple[int, int]:
-        """Return ``(0, 1)`` — terminal logical stage ``2n-1`` lives on rank 0's reverse leg.
+        """Return ``(0, 1)`` - terminal logical stage ``2n-1`` lives on rank 0's reverse leg.
 
         Because the V bounces back, the final logical stage runs on
         physical rank ``0``'s reverse virtual stage. The runtime fires
@@ -258,21 +258,21 @@ def dualpipev_tasks(
     Each task is either a plain :class:`Action` (pure FWD or pure
     BWD_I/BWD_W on one virtual stage) or a :class:`FusedTask` pairing
     a forward on one virtual stage with a (split) backward on the
-    other — the steady-state workhorse that DeepSeek's kernel uses
+    other - the steady-state workhorse that DeepSeek's kernel uses
     to overlap compute across the V.
 
     The construction is the 8-section rank-centric formulation from
     Based on the DeepSeek DualPipe-V reference implementation.
     Sections::
 
-        1. nF0                     — warmup fwd on stage0 only
-        2. nF0F1                   — warmup alternating fwd stage0 / stage1
-        3. nB1W1F1                 — zero-bubble (bwd_i, bwd_w, fwd) triplet
-        4. nF0B1F1B0 (main step)   — steady state, fused fwd/bwd pairs
-        5. nB1F1B0                 — cooldown start
-        6. nB1B0                   — mid cooldown; enable ZB for some ranks
-        7. nWB0                    — ZB-only cooldown
-        8. nW                      — final weight-grad flushes
+        1. nF0                     - warmup fwd on stage0 only
+        2. nF0F1                   - warmup alternating fwd stage0 / stage1
+        3. nB1W1F1                 - zero-bubble (bwd_i, bwd_w, fwd) triplet
+        4. nF0B1F1B0 (main step)   - steady state, fused fwd/bwd pairs
+        5. nB1F1B0                 - cooldown start
+        6. nB1B0                   - mid cooldown; enable ZB for some ranks
+        7. nWB0                    - ZB-only cooldown
+        8. nW                      - final weight-grad flushes
 
     Each rank owns two virtual stages: ``stage0 = mpmd_idx`` and
     ``stage1 = 2 * mpmd_dim - 1 - mpmd_idx``. The backward direction
@@ -291,7 +291,7 @@ def dualpipev_tasks(
         execution order for ``mpmd_idx``. Callers that want a
         time-step grid across all ranks (spectrax's standard
         representation) should use :class:`DualPipeV`.\\ :meth:`build`
-        instead — this function is for building custom per-rank
+        instead - this function is for building custom per-rank
         executors or experimental schedule runners.
     """
     fwd_counts: dict[int, int] = {}
@@ -326,7 +326,7 @@ def dualpipev_tasks(
         """Build a forward :class:`Action` for ``stage_id`` at its next microbatch.
 
         Virtual stage 0 for stages ``< mpmd_dim`` (the forward leg of
-        the V), virtual stage 1 for the rest (the reverse leg) —
+        the V), virtual stage 1 for the rest (the reverse leg) -
         matching the DualPipe-V layout where each rank owns two
         virtual stages.
 

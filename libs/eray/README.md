@@ -12,12 +12,12 @@
 
 **eray** is a standalone extraction of the Ray executor stack from [eFormer](https://github.com/erfanzar/eFormer) / [EasyDeL](https://github.com/erfanzar/EasyDeL). It provides everything you need to run distributed machine learning workloads on Ray-managed clusters:
 
-- **Fault-tolerant execution** — automatic retry and resumption for preempted/failed jobs
-- **Multi-slice TPU support** — coordinate workloads across TPU pod slices with MegaScale
-- **GPU & CPU execution** — run on NVIDIA GPUs, Intel/AMD accelerators, or plain CPU
-- **Docker integration** — build, push, and run containers on remote nodes
-- **Resource pooling** — actor pool management with health checks and auto-scaling
-- **Rich type system** — job status tracking, exception serialization across processes
+- **Fault-tolerant execution** - automatic retry and resumption for preempted/failed jobs
+- **Multi-slice TPU support** - coordinate workloads across TPU pod slices with MegaScale
+- **GPU & CPU execution** - run on NVIDIA GPUs, Intel/AMD accelerators, or plain CPU
+- **Docker integration** - build, push, and run containers on remote nodes
+- **Resource pooling** - actor pool management with health checks and auto-scaling
+- **Rich type system** - job status tracking, exception serialization across processes
 
 ## Installation
 
@@ -111,14 +111,14 @@ results = ray.get(refs)  # one result per split; ERAY_SPLIT_ID identifies each
 ```
 
 - `isolated` (default): each split is an independent runtime with 1 or 2 chips
-  assigned disjointly by Ray — e.g. four single-chip serving replicas on a
+  assigned disjointly by Ray - e.g. four single-chip serving replicas on a
   v4/v5p host.
 - `cooperative`: one process per chip forming a single multi-process runtime
   (communicating over ICI via `jax.distributed`); chip-dependent variables
   (`TPU_VISIBLE_CHIPS`, `CLOUD_TPU_TASK_ID`, `TPU_PROCESS_PORT`) are bound
   inside each task from Ray's chip assignment.
 
-### Swarms — heterogeneous runs with a chip plan
+### Swarms - heterogeneous runs with a chip plan
 
 `eray.swarm` packs several independent workloads onto the same TPU hosts.
 `SwarmConfig` mirrors `TpuAcceleratorConfig` (it takes the chip type) plus the
@@ -141,7 +141,7 @@ status = eray.swarm_execute(
 )
 ```
 
-**GPU swarms** use `GpuSwarmConfig` — same layout knobs, but no slice pool:
+**GPU swarms** use `GpuSwarmConfig` - same layout knobs, but no slice pool:
 Ray natively assigns disjoint GPUs (`CUDA_VISIBLE_DEVICES`) per run, any GPU
 count is allowed (fractions of one GPU too), and `colocate=True` packs all
 runs onto one node via a placement group:
@@ -161,7 +161,7 @@ status = eray.swarm_execute(
 (default: the config's `cpu_count` on GPU, the launcher default on TPU).
 GPU runs see `ERAY_RUN_GPUS` instead of `ERAY_RUN_CHIPS`.
 
-There is also a decorator form — bare `SwarmRun(...)` specs (no `fn`) bind to
+There is also a decorator form - bare `SwarmRun(...)` specs (no `fn`) bind to
 the decorated function, and calling it launches the swarm:
 
 ```python
@@ -207,7 +207,7 @@ environment. Chip counts per run must be 1, 2, or the whole host, and the plan
 must not oversubscribe the host. Hardware note (validated on v5p-8): 2-chip
 runs only form a sub-slice on aligned chip pairs ({0,1}, {2,3}); a misaligned
 Ray assignment raises a clear error in-task instead of crashing libtpu. When
-launching a Ray driver on a TPU VM, invoke the venv python directly — Ray's
+launching a Ray driver on a TPU VM, invoke the venv python directly - Ray's
 `uv run` hook repackages the working dir and workers lose libtpu. With `pod_count > 1` or multi-host slices the
 same layout repeats on every host (actor names get a `-s{slice}h{host}`
 suffix). Class-run actors are detached: they survive the swarm call and hold
@@ -261,20 +261,20 @@ from eray import (
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ERAY_SCALE_RETRY_SLEEP` | `60` | Sleep between retry attempts when slices are unavailable |
-| `ERAY_SUBPROCESS_TIMEOUT` | — | Timeout for forked subprocess execution |
-| `ERAY_SAFE_GATHER` | — | Use safe gather (prune dead actors) in slice preparation |
-| `ERAY_MODERATE` | — | Adjust num_hosts/num_devices discovery |
-| `ERAY_KILL_VFIO` | — | Kill VFIO holders on TPU hosts |
-| `ERAY_INSTALL_LSOF` | — | Attempt quiet lsof install for VFIO holder detection |
+| `ERAY_SUBPROCESS_TIMEOUT` | - | Timeout for forked subprocess execution |
+| `ERAY_SAFE_GATHER` | - | Use safe gather (prune dead actors) in slice preparation |
+| `ERAY_MODERATE` | - | Adjust num_hosts/num_devices discovery |
+| `ERAY_KILL_VFIO` | - | Kill VFIO holders on TPU hosts |
+| `ERAY_INSTALL_LSOF` | - | Attempt quiet lsof install for VFIO holder detection |
 | `ERAY_HOST_HEALTH_WAIT` | `60` | Timeout for waiting on all hosts to become healthy |
 | `ERAY_SCALE_POLL` | `30` | Poll interval for actor pool scaling |
 | `ERAY_SCALE_ADD_TIMEOUT` | `604800` | Timeout for adding actors to pool (7 days) |
 
-## CLI — TPU Cluster Management
+## CLI - TPU Cluster Management
 
 `eray` ships with a CLI for connecting TPU hosts into a Ray cluster. It ports the Ray connection logic from `scripts/tpu_setup.sh` into a clean Python tool.
 
-Run on the TPU VM itself, no flags are needed at all — the TPU's name, type,
+Run on the TPU VM itself, no flags are needed at all - the TPU's name, type,
 zone, and every worker's IP are auto-detected from the instance metadata
 server, and commands targeting this machine execute locally (no SSH):
 
@@ -320,7 +320,7 @@ eray tpu list -p my-project -z us-central2-b
 2. **Cleans existing Ray** on all hosts (kills stale processes, frees ports)
 3. **Starts Ray head** on worker 0 with TPU-specific custom resources
 4. **Starts Ray workers** on all other hosts, pointing at the head
-5. **Waits for readiness** — polls `ray.nodes()` until all hosts register
+5. **Waits for readiness** - polls `ray.nodes()` until all hosts register
 
 ### Resource allocation
 
@@ -330,9 +330,9 @@ The cluster is configured with custom Ray resources matching the TPU topology:
 |----------|------|---------|
 | `TPU` | `chips_per_host` | `chips_per_host` |
 | `TPU-{version}` | `chips_per_host` | `chips_per_host` |
-| `TPU-{version}-{slice}-head` | `1` | — |
+| `TPU-{version}-{slice}-head` | `1` | - |
 | `accelerator_type:TPU-{VERSION}` | `1` | `1` |
-| `head-node` | `1` | — |
+| `head-node` | `1` | - |
 
 ### JSON output
 
@@ -369,7 +369,7 @@ eray fleet watch --resubmit              # foreground; --once for cron; --dry-ru
 eray fleet pause / eray fleet resume     # kill switch; resume clears HALTED_* park states
 ```
 
-How recovery works: the watcher (run it OFF the TPU — the head dies with the
+How recovery works: the watcher (run it OFF the TPU - the head dies with the
 slice) fuses three signals per tick (queued-resource state, node state, head
 TCP reachability). Definitive preemption (node `PREEMPTED`, QR `SUSPENDED`)
 triggers: mark degraded → delete the owned QR → create `{name}-r{gen+1}` (the
@@ -401,7 +401,7 @@ WantedBy=default.target
 
 Ray heads listen on internal VPC IPs, so a laptop outside the VPC splits the
 work in two: the laptop is the control plane (everything gcloud-backed), and
-one always-on box inside the VPC — any existing VM works — runs the watcher
+one always-on box inside the VPC - any existing VM works - runs the watcher
 and submits restartable jobs (resubmission re-packages that box's cwd).
 
 Laptop, once (Python 3.11–3.13):
@@ -439,7 +439,7 @@ one-off jobs can be submitted straight from the laptop through the tunnel
 `eray autoscale` wraps Ray's own cluster-launcher (`ray up/down/dashboard`)
 for the elastic many-small-slices case (prefer `eray fleet` above for
 reliable big slices). `up`/`down`/`status` never need a YAML path: with no
-argument they pick from whatever `generate` already wrote — auto-selecting
+argument they pick from whatever `generate` already wrote - auto-selecting
 the only profile, or prompting when there's more than one.
 
 ```bash
@@ -456,8 +456,8 @@ below see autoscale clusters right alongside `eray fleet` ones.
 
 ## Dashboard
 
-One place to see everything eray manages — `eray fleet` (QR-based TPU pods)
-and `eray autoscale` (cluster-launcher) clusters together — and to open a
+One place to see everything eray manages - `eray fleet` (QR-based TPU pods)
+and `eray autoscale` (cluster-launcher) clusters together - and to open a
 dashboard without hand-building a `ray dashboard`/gcloud SSH command:
 
 ```bash
@@ -468,34 +468,34 @@ eray dashboard stop --all   # close every tracked tunnel
 ```
 
 Opening a dashboard spawns a tracked **background** port-forward instead of
-blocking your terminal — `eray dashboard ls` shows the local port and PID of
+blocking your terminal - `eray dashboard ls` shows the local port and PID of
 anything already open, and asking to open the same cluster again reuses that
 forward instead of colliding on the port (the failure mode a bare
 `ray dashboard` has no memory to avoid on its own).
 
 `eray dashboard` also sees generated autoscale profiles that were never
-registered — brought up by hand, or by an eray version before `autoscale up`
-started writing to the registry — listed as `UNREGISTERED`; you can `open`
+registered - brought up by hand, or by an eray version before `autoscale up`
+started writing to the registry - listed as `UNREGISTERED`; you can `open`
 one directly with no extra step, or run `eray autoscale up <name>` once
 (idempotent against an already-running cluster) to make it a first-class
 registered entry.
 
 Opening a dashboard forwards **both** Ray's dashboard port (8265) and its GCS
-port (6379) — over one SSH connection — because `ray status`, `eray
+port (6379) - over one SSH connection - because `ray status`, `eray
 resources`, and `eray tpu status` read cluster state over GCS, not the
-dashboard's HTTP port. (`eray` reads that state the way `ray status` does — a
-pure GCS read via the autoscaler SDK — so it works over a tunnel;
+dashboard's HTTP port. (`eray` reads that state the way `ray status` does - a
+pure GCS read via the autoscaler SDK - so it works over a tunnel;
 `ray.init(address=...)` deliberately isn't used, as its driver join can't
 complete over a single tunneled port.) You don't type the address either:
 these commands **auto-detect** the tunnel's local port from eray's own tunnel
-registry, so no `-a` is needed — correct even when the tunnel landed on a
+registry, so no `-a` is needed - correct even when the tunnel landed on a
 non-default port because 8265/6379 were busy:
 
 ```bash
 eray dashboard open trainer1   # one SSH forwarding dashboard (8265) + GCS (6379)
-eray resources                 # auto-detects the GCS tunnel — no -a
+eray resources                 # auto-detects the GCS tunnel - no -a
 eray tpu status                # ditto
-eray status                    # auto-detects the dashboard tunnel — no -a
+eray status                    # auto-detects the dashboard tunnel - no -a
 eray dashboard open trainer1 --no-gcs   # dashboard port only
 ```
 
@@ -507,11 +507,11 @@ not from a laptop tunnel.)
 
 ## Relationship to eFormer
 
-`eray` was extracted from [`eformer.executor.ray`](https://github.com/erfanzar/eFormer) to provide a focused, standalone Ray execution toolkit. It has **zero dependencies on eFormer or JAX** — you can use it for any Ray-based distributed workload, ML or otherwise.
+`eray` was extracted from [`eformer.executor.ray`](https://github.com/erfanzar/eFormer) to provide a focused, standalone Ray execution toolkit. It has **zero dependencies on eFormer or JAX** - you can use it for any Ray-based distributed workload, ML or otherwise.
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0 - see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ```
 Copyright 2026 The EasyDeL/eray Author Erfan Zare Chavoshi

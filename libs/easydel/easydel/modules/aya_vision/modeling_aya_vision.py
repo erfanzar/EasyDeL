@@ -21,11 +21,11 @@ stream at positions equal to ``config.image_token_index``.
 
 Exports:
 
-- :class:`AyaVisionCausalLMOutputWithPast` — output dataclass with optional
+- :class:`AyaVisionCausalLMOutputWithPast` - output dataclass with optional
   ``image_hidden_states``.
-- :class:`AyaVisionMultiModalProjector` — pixel-shuffle + GLU projector.
-- :class:`AyaVisionModel` — base ``BASE_VISION``-registered VLM (no LM head).
-- :class:`AyaVisionForConditionalGeneration` — ``IMAGE_TEXT_TO_TEXT``
+- :class:`AyaVisionMultiModalProjector` - pixel-shuffle + GLU projector.
+- :class:`AyaVisionModel` - base ``BASE_VISION``-registered VLM (no LM head).
+- :class:`AyaVisionForConditionalGeneration` - ``IMAGE_TEXT_TO_TEXT``
   registration with the LM head used for autoregressive generation.
 """
 

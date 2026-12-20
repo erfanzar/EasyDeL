@@ -1511,7 +1511,7 @@ class HunYuanVLModel(EasyDeLBaseModule):
         Computes multimodal embeddings and eagerly derives the 3-axis mRoPE
         ``position_ids`` and ``rope_deltas`` via :meth:`get_rope_index` so
         callers that pass ``inputs_embeds`` (or explicit positions) to the
-        forward — e.g. paged serving runtimes — stay position-consistent
+        forward - e.g. paged serving runtimes - stay position-consistent
         with the dense forward.
 
         Args:

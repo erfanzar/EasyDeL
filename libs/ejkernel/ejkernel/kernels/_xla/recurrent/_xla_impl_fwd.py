@@ -143,10 +143,10 @@ def _recurrent_attention_fwd(
         A 3-tuple ``(outputs, hidden_states, final_states)`` where:
 
         * ``outputs``: ``[batch, seq_len, num_heads, head_dim]``
-        * ``hidden_states``: ``[batch, seq_len, num_heads, head_dim, head_dim]``
-          — all intermediate hidden states (used by the backward pass).
-        * ``final_states``: ``[batch, num_heads, head_dim, head_dim]``
-          — final hidden state after the last token.
+        * ``hidden_states``: ``[batch, seq_len, num_heads, head_dim, head_dim]`` -
+          all intermediate hidden states (used by the backward pass).
+        * ``final_states``: ``[batch, num_heads, head_dim, head_dim]`` -
+          final hidden state after the last token.
     """
     batch, seq_len, num_heads, head_dim = q.shape
 

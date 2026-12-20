@@ -8,7 +8,7 @@ Every public symbol exported here is either a :class:`~spectrax.Module`
 subclass (layer / container) or a free-standing factory (e.g.
 :func:`~spectrax.nn.wrap_lora`). Layers expose the standard
 ``forward(...)`` entry-point and follow the conventions documented on
-each individual class — most notably the *channels-last* tensor layout
+each individual class - most notably the *channels-last* tensor layout
 for convolutional and pooling layers (``(N, *spatial, C)``) and the
 *sequence-second* layout for attention / RNN inputs (``(N, T, ...)``).
 

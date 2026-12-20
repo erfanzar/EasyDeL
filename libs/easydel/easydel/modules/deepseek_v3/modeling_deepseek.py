@@ -22,20 +22,20 @@ context.
 
 Building blocks:
 
-- :class:`DeepseekV3MLP` — dense SwiGLU FFN used by the dense layers
+- :class:`DeepseekV3MLP` - dense SwiGLU FFN used by the dense layers
   (typically the first ``first_k_dense_replace`` layers).
-- :class:`DeepseekV3MLPMoE` — expert-parallel SwiGLU FFN.
-- :class:`MoEGate` — sigmoid/softmax router with optional group routing,
+- :class:`DeepseekV3MLPMoE` - expert-parallel SwiGLU FFN.
+- :class:`MoEGate` - sigmoid/softmax router with optional group routing,
   ``topk_method="noaux_tc"`` (no auxiliary, learned bias), and sequence-level
   auxiliary loss.
-- :class:`DeepseekV3MoE` — router + routed/shared experts wired together.
-- :class:`DeepseekV3Attention` — Multi-head Latent Attention (MLA) module.
-- :class:`DeepseekV3DecoderLayer` — single decoder layer (dense or MoE).
+- :class:`DeepseekV3MoE` - router + routed/shared experts wired together.
+- :class:`DeepseekV3Attention` - Multi-head Latent Attention (MLA) module.
+- :class:`DeepseekV3DecoderLayer` - single decoder layer (dense or MoE).
 
 Public model classes (registered with the factory):
 
-- :class:`DeepseekV3Model` — base decoder.
-- :class:`DeepseekV3ForCausalLM` — causal LM head + auxiliary load-balancing
+- :class:`DeepseekV3Model` - base decoder.
+- :class:`DeepseekV3ForCausalLM` - causal LM head + auxiliary load-balancing
   loss.
 """
 
@@ -403,9 +403,9 @@ class DeepseekV3MoE(BaseMoeModule):
 class DeepseekV3Attention(UnifiedAttention):
     """Multi-head Latent Attention (MLA) for DeepSeek-V3.
 
-    MLA splits each query/key into two parts — a "no-position" (NoPE) part of
+    MLA splits each query/key into two parts - a "no-position" (NoPE) part of
     width ``qk_nope_head_dim`` and a "position" (RoPE) part of width
-    ``qk_rope_head_dim`` — and projects keys/values through a low-rank latent
+    ``qk_rope_head_dim`` - and projects keys/values through a low-rank latent
     of width ``kv_lora_rank``. The KV cache then stores the *latent* vectors
     (size ``kv_lora_rank + qk_rope_head_dim`` per token) instead of full
     per-head keys/values, shrinking the cache to a small fraction of GQA's
@@ -519,7 +519,7 @@ class DeepseekV3DecoderLayer(spx.Module):
       optional shared expert) with intermediate width
       ``moe_intermediate_size`` per expert.
 
-    This layout — dense early layers, MoE for the bulk — keeps representation
+    This layout - dense early layers, MoE for the bulk - keeps representation
     quality at the bottom of the stack while reaping MoE's compute savings
     deeper in the model.
     """
@@ -888,7 +888,7 @@ class DeepseekV3Model(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

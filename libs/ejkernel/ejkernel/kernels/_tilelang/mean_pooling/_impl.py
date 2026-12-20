@@ -21,7 +21,7 @@ This module provides:
   primitives that dispatch to the appropriate compiled FFI callable.
 - ``mean_pooling_tilelang``: the public entry-point used by ``_interface.py``.
 
-Block-size policy: this kernel is a pure executor — it does NOT pick
+Block-size policy: this kernel is a pure executor - it does NOT pick
 ``block_s`` / ``block_d`` from shape. The caller (operation layer or
 interface) supplies concrete values. All shape-aware tile choices live
 in :meth:`MeanPooling.heuristic_cfg` / :meth:`MeanPooling.candidate_cfgs_gpu`.

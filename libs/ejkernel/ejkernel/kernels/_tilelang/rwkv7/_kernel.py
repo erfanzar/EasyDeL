@@ -14,7 +14,7 @@
 
 """Native tile-lang RWKV-7 forward kernel.
 
-RWKV-7 step (DPLR — Diagonal Plus Low-Rank):
+RWKV-7 step (DPLR - Diagonal Plus Low-Rank):
 
     hb       = b @ h                              # (V,)
     h_next   = h * exp(w) + a outer hb + k outer v
@@ -68,7 +68,7 @@ def make_fwd_prim_func(
 ):
     """Build the RWKV-7 forward ``@T.prim_func`` (no state materialisation).
 
-    Grid: ``(num_heads, batch)`` — one CTA per ``(b, h)``.  The ``(K, V)``
+    Grid: ``(num_heads, batch)`` - one CTA per ``(b, h)``.  The ``(K, V)``
     state matrix lives in a register fragment.  The DPLR update is::
 
         b_t = Bi_t  (standard) or b_t = -A_t, a_t = A_t * Bi_t  (mul_variant)

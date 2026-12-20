@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""End-to-end tests for :func:`make_scheduled_body` — shard_map scheduled pipeline."""
+"""End-to-end tests for :func:`make_scheduled_body` - shard_map scheduled pipeline."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _toy_bwd_fn(params, x, g_y):
 
 
 def _mse_loss_and_g_y(y, tgt):
-    """Return ``(0.5 * sum((y - tgt)**2), y - tgt)`` — MSE and its cotangent."""
+    """Return ``(0.5 * sum((y - tgt)**2), y - tgt)`` - MSE and its cotangent."""
     diff = y - tgt
     loss = 0.5 * jnp.sum(diff * diff)
     return loss, diff
@@ -37,7 +37,7 @@ def _mse_loss_and_g_y(y, tgt):
 def _run_shardmap_scheduled(schedule, m, per_rank_params, xs, tgt, *, use_scan=False):
     """Build and run a 2-rank scheduled shard_map step against the toy model.
 
-    Returns ``(loss, grads_per_rank)`` — stacked parameters turn into a
+    Returns ``(loss, grads_per_rank)`` - stacked parameters turn into a
     per-rank (pp, *) pytree internally; we reshape on the way in and out.
     """
     n = 2
@@ -137,7 +137,7 @@ class TestScheduledBodyStd1F1B:
     """Correctness for :func:`make_scheduled_body` with :class:`Std1F1B`.
 
     Std1F1B's steady state has rank 0 doing FWD while rank 1 does BWD
-    on different microbatches — the place where cross-rank compute
+    on different microbatches - the place where cross-rank compute
     overlap actually materializes. Equal result to GPipe's analytic
     reference confirms ordering semantics (forward deps, backward deps,
     ppermute direction) are correct under an interleaved schedule.
@@ -216,7 +216,7 @@ class TestScheduledBodyRejections:
 def _analytic_reference_vstage(weights, xs, tgt, m):
     """Hand-computed loss + grads for an N=2 V=2 4-logical-stage scalar pipeline.
 
-    ``weights`` is ``((w00, w01), (w10, w11))`` — ``weights[rank][virt]``.
+    ``weights`` is ``((w00, w01), (w10, w11))`` - ``weights[rank][virt]``.
     Under :class:`InterleavedH1` the logical order is
     ``w00 -> w10 -> w01 -> w11``.
     """
@@ -242,8 +242,8 @@ def _analytic_reference_vstage(weights, xs, tgt, m):
 def _run_shardmap_virtual(schedule, m, per_rank_virt_params, xs, tgt, *, use_scan=False):
     """Run a 2-rank, V=2 shard_map pipeline with scalar-weight stages.
 
-    ``per_rank_virt_params[r][v]`` is a dict ``{"w": jnp.asarray(...)}``
-    — the stage's parameters at physical rank ``r``, virt ``v``. They are
+    ``per_rank_virt_params[r][v]`` is a dict ``{"w": jnp.asarray(...)}`` -
+    the stage's parameters at physical rank ``r``, virt ``v``. They are
     stacked to shape ``(pp=2, V=2)`` before entering the body.
     """
     import numpy as np
@@ -424,7 +424,7 @@ class TestExpandFusedRows:
 
 
 class TestScheduledBodyVirtualStageSmoke:
-    """Smoke tests — every remaining virtual-stage schedule compiles and runs finite.
+    """Smoke tests - every remaining virtual-stage schedule compiles and runs finite.
 
     We don't re-derive an analytical reference for every schedule
     variant; instead we verify: (a) the body compiles, (b) the

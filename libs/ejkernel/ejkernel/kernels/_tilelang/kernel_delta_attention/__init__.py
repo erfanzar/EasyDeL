@@ -16,9 +16,9 @@
 
 Provides two names for the same operation:
 
-* ``kernel_delta_attention`` — canonical name registered in the ejkernel
+* ``kernel_delta_attention`` - canonical name registered in the ejkernel
   registry.
-* ``kda`` — shorter alias also registered in the registry.
+* ``kda`` - shorter alias also registered in the registry.
 
 Both delegate to the GDR recurrent kernel in
 :mod:`ejkernel.kernels._tilelang.gated_delta_rule._impl`.

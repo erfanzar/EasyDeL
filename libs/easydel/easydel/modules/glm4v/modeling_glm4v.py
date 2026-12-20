@@ -235,7 +235,7 @@ class Glm4vVisionAttention(UnifiedAttention):
     image (or to every patch across frames in a video, after temporal
     flattening). Three Q/K/V projections are fused into one
     ``ColumnParallelLinear`` of width ``3 * hidden_size``. Grouped-query
-    attention is disabled (``use_gqa=False``) — the encoder is small enough
+    attention is disabled (``use_gqa=False``) - the encoder is small enough
     that the GQA cost / quality trade-off is not worthwhile.
 
     Position information enters via 2-D rotary embeddings (one frequency
@@ -492,7 +492,7 @@ class Glm4vVisionPatchMerger(spx.Module):
        value that gets gathered into the text embedding at vision-token
        positions.
 
-    No spatial pooling happens in the merger itself — patch reduction is
+    No spatial pooling happens in the merger itself - patch reduction is
     handled upstream by the encoder's ``spatial_merge_size`` so the merger
     is a pure 1-token-in/1-token-out projection.
     """

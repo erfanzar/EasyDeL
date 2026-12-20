@@ -16,10 +16,10 @@
 
 Three factory functions are provided:
 
-* :func:`make_init_state_prim_func` — allocates a zero float32 hidden state.
-* :func:`make_fwd_states_prim_func` — forward recurrent scan; saves the full
+* :func:`make_init_state_prim_func` - allocates a zero float32 hidden state.
+* :func:`make_fwd_states_prim_func` - forward recurrent scan; saves the full
   per-timestep hidden-state history (``HScan``) needed by the backward pass.
-* :func:`make_bwd_prim_func` — backward pass; reverses the scan in time,
+* :func:`make_bwd_prim_func` - backward pass; reverses the scan in time,
   propagating cotangents through the recurrent update.
 
 All three kernels use a single-block-per-(head, batch) grid layout with
@@ -77,7 +77,7 @@ def make_init_state_prim_func(
     using a 2-D parallel loop over ``(Dq, Dv)``.
 
     Grid layout:
-        ``Kernel(H, B)`` — one block per (head, batch) pair.
+        ``Kernel(H, B)`` - one block per (head, batch) pair.
 
     Args:
         batch: Batch dimension ``B``.
@@ -149,7 +149,7 @@ def make_fwd_states_prim_func(
     (index 0 = initial state, index t+1 = state after timestep t).
 
     Grid layout:
-        ``Kernel(H, B)`` — one block per (head, batch) pair.
+        ``Kernel(H, B)`` - one block per (head, batch) pair.
 
     Shared memory / fragment allocation per block:
         ``h_state (Dq, Dv)``, plus ~12 smaller ``Dq`` or ``Dv`` fragment
@@ -312,7 +312,7 @@ def make_bwd_prim_func(
     - the optional decay gate ``g = exp(Decay[t])``
 
     Grid layout:
-        ``Kernel(H, B)`` — one block per (head, batch) pair.
+        ``Kernel(H, B)`` - one block per (head, batch) pair.
 
     Fragment allocation per block:
         ~25 fragment buffers in float32 (``Dq``- and ``Dv``-sized vectors
@@ -325,8 +325,8 @@ def make_bwd_prim_func(
         qk_head_dim: Query/key head dimension ``Dq``.
         v_head_dim: Value head dimension ``Dv``.
         softmax_scale: Scalar applied to query vectors (must match forward).
-        use_decay: Compile-time flag — must match the forward kernel.
-        use_qk_l2norm: Compile-time flag — must match the forward kernel.
+        use_decay: Compile-time flag - must match the forward kernel.
+        use_qk_l2norm: Compile-time flag - must match the forward kernel.
         dtype: Element dtype of input/output tensors.
         threads: Number of CUDA threads per block (default 128).
 

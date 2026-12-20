@@ -7,10 +7,10 @@
 This example trains a small MLP to fit a random-linear target using
 hand-rolled SGD. It demonstrates:
 
-* :func:`spx.value_and_grad` — a module-aware ``jax.value_and_grad``
+* :func:`spx.value_and_grad` - a module-aware ``jax.value_and_grad``
   that differentiates w.r.t. the ``parameters`` subset of the module's
   :class:`spx.State` without any manual param/state bookkeeping.
-* :func:`spx.jit` — tracing through a :class:`spx.Module` while still
+* :func:`spx.jit` - tracing through a :class:`spx.Module` while still
   surviving in-place parameter mutation across the transform boundary.
 * ``jax.tree.map`` over the returned grad :class:`spx.State` to write
   a vanilla SGD step back into the live module via :func:`spx.update`.

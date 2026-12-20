@@ -232,24 +232,24 @@ def _run_multi_latent_ragged_page_attention_native(
     the compiled FFI kernel.
 
     Args:
-        queries_nope: ``[total_tokens, num_q_heads, nope_dim]`` — NoPE query
+        queries_nope: ``[total_tokens, num_q_heads, nope_dim]`` - NoPE query
             projections in the activation dtype.
-        queries_pe: ``[total_tokens, num_q_heads, pe_dim]`` — RoPE query
+        queries_pe: ``[total_tokens, num_q_heads, pe_dim]`` - RoPE query
             projections in the activation dtype.
-        keys_values: ``[total_tokens, nope_dim]`` — current-chunk NoPE KV
+        keys_values: ``[total_tokens, nope_dim]`` - current-chunk NoPE KV
             latents (not yet written to the cache).
-        keys_pe: ``[total_tokens, pe_dim]`` — current-chunk RoPE key values
+        keys_pe: ``[total_tokens, pe_dim]`` - current-chunk RoPE key values
             (not yet written to the cache).
         kv_cache: ``[num_pages, page_size_per_pack, kv_packing, cache_dim]``
             paged KV cache in the activation dtype.
             ``cache_dim = align128(nope_dim) + align128(pe_dim)``.
-        kv_lens: ``[max_num_seqs]`` int32 — KV-context length for each sequence
+        kv_lens: ``[max_num_seqs]`` int32 - KV-context length for each sequence
             (including the current chunk tokens).
-        block_tables: ``[max_num_seqs * pages_per_seq]`` int32 — flat block
+        block_tables: ``[max_num_seqs * pages_per_seq]`` int32 - flat block
             table mapping logical page indices to physical page indices.
-        query_start_loc: ``[max_num_seqs + 1]`` int32 — cumulative query token
+        query_start_loc: ``[max_num_seqs + 1]`` int32 - cumulative query token
             offsets (exclusive prefix sum of per-sequence query lengths).
-        distribution: ``[3]`` int32 — runtime distribution metadata; element
+        distribution: ``[3]`` int32 - runtime distribution metadata; element
             ``[2]`` is the number of active sequences.
         softmax_scale: Attention temperature.  Defaults to
             ``1 / sqrt(nope_dim + pe_dim)`` when ``None``.
@@ -439,7 +439,7 @@ def multi_latent_ragged_page_attention(
         debug_mode: Debug flag; ignored by this backend.
 
     Returns:
-        ``(O, KVOut)`` — attention output
+        ``(O, KVOut)`` - attention output
         ``[total_tokens, num_q_heads, kv_latent_dim]`` and updated KV cache
         ``[num_pages, page_size_per_kv_packing, kv_packing, kv_dim_padded]``.
     """

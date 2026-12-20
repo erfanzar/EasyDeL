@@ -139,5 +139,5 @@ class BaseQuestionAnsweringModule(BaseTaskModule[ModelT, ConfigT]):
         return self.qa_outputs
 
     def get_lm_head(self):
-        """Raise NotImplementedError — QA models have no LM head."""
+        """Raise NotImplementedError - QA models have no LM head."""
         raise NotImplementedError("Question answering models don't have an lm_head.")

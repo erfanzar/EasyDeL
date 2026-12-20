@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.resources.topology — host chip-split planning."""
+"""Tests for eray.resources.topology - host chip-split planning."""
 
 import pytest
 from eray.resources.topology import (

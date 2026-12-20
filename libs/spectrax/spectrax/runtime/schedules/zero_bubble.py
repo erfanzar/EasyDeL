@@ -26,9 +26,9 @@ class ZeroBubbleH1(Schedule):
 
     The H1 variant splits each stage's backward into two:
 
-    * :attr:`Phase.BWD_I` — **input gradient**, which is on the
+    * :attr:`Phase.BWD_I` - **input gradient**, which is on the
       critical path (next-upstream stage waits for it).
-    * :attr:`Phase.BWD_W` — **weight gradient**, which can run at any
+    * :attr:`Phase.BWD_W` - **weight gradient**, which can run at any
       time after the BWD_I of the same stage x microbatch.
 
     The BWD_W work fills what would otherwise be bubble slots in
@@ -116,7 +116,7 @@ class ZeroBubbleH1(Schedule):
         return grid
 
     def peak_activations(self, n_stages: int) -> int:
-        """Same peak as :class:`Std1F1B` — splitting BWD does not change lifetime.
+        """Same peak as :class:`Std1F1B` - splitting BWD does not change lifetime.
 
         BWD_W reads the same saved input as BWD_I, so injecting BWD_W
         into bubble slots does not extend any activation's lifetime.

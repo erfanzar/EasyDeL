@@ -48,7 +48,7 @@ This repository is a `uv` workspace monorepo. Installing `easydel` automatically
 | **eRay** | `libs/eray` | `eray` | Ray pod/slice orchestration, `eray tpu job` / `sync` CLI, GCE helpers |
 | **surgecore** | `libs/surgecore` | `surgecore` | Rust (PyO3) host runtime for eSurge: step builder, KV-cache core, scheduler, detokenizer |
 | **Eyvan** | `libs/eyvan` | `eyvan` | Policy-aware fleet capacity plane: scheduler, worker runtime, experiment tracking, web dashboard |
-| **esurge-dashboard** | `libs/esurge-dashboard` | — | Standalone Rust/Axum live serving workbench and metrics dashboard |
+| **esurge-dashboard** | `libs/esurge-dashboard` | - | Standalone Rust/Axum live serving workbench and metrics dashboard |
 
 ## Installation
 

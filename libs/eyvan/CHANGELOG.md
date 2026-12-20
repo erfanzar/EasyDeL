@@ -78,7 +78,7 @@ or `team: true`.
   "not hosting the dashboard bundle" page until it was restarted. The bundle is
   now looked up on every request, so it is served as soon as it exists.
 
-## [0.0.3] — 2026-11-16
+## [0.0.3] - 2026-11-16
 
 ### Added
 
@@ -105,14 +105,14 @@ or `team: true`.
 - The Claude Code assistant's loopback tool server announces
   `Connection: close` on the responses after which it drops the socket.
 
-## [0.0.2] — 2026-11-03
+## [0.0.2] - 2026-11-03
 
 ### Changed
 
 - Version bump. The code is the same as 0.0.1; this release only moves every
   version pin (package, dashboard, Helm chart) to 0.0.2.
 
-## [0.0.1] — 2026-11-02
+## [0.0.1] - 2026-11-02
 
 First public release.
 
@@ -203,7 +203,7 @@ First public release.
   `workload` (including `exec` and `kick`), `capacity`, `quota`, `budget`,
   `policy`, `grant`, `org`, `project`, `federation`, `service`, `lease` and
   cell management, `query`, `events`, `webhook`, `proof`, `soak`, `head`,
-  `runtime`, and `artifacts` — including eleven previously unreachable API
+  `runtime`, and `artifacts` - including eleven previously unreachable API
   routes wired into commands.
 - Web dashboard: home, fleets, workloads, quotas, budgets, and billing pages;
   live dispatch pipeline stage strip; placement-explain and warm-cost panels;
@@ -212,7 +212,7 @@ First public release.
   Console design system.
 - Executable proofs (`eyvan proof catalog | children | logs | preemption |
   warm-window | secret | kubernetes`) with four exit codes: pass, fail,
-  inconclusive (did not exercise the behaviour), and refusal — plus a soak
+  inconclusive (did not exercise the behaviour), and refusal - plus a soak
   observer for unattended runs, recorded in `docs/proofs.md`.
 - `eyvan head up`: one-command GCP head bring-up that provisions or adopts a
   labelled VM, generates required credentials, runs migrations, and installs
@@ -271,7 +271,7 @@ First public release.
   the autoscaler stops asking a dead zone forever, and re-apply no longer
   throws away capacity.
 - Spot preemptions are charged to the preemption retry budget, not the job's
-  own failure budget and not to stockouts — including reclamations observed
+  own failure budget and not to stockouts - including reclamations observed
   after `PREEMPTED` faded.
 - Fleet-state API path stays alive across an expired token; waits survive a
   client restart; `eyvan down` no longer wedges the plane or kills the plane

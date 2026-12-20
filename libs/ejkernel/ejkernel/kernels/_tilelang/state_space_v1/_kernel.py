@@ -21,7 +21,7 @@ Per-step recurrence (matches the XLA reference):
     h[d, n]   = dA[d, n] * h_prev[d, n] + dBx[d, n]
     y[d]      = sum_n h[d, n] * C[n] + D_skip[d] * x[d]
 
-Grid: ``(ceildiv(D, BLOCK_D), batch)`` — each CTA owns ``BLOCK_D`` channels
+Grid: ``(ceildiv(D, BLOCK_D), batch)`` - each CTA owns ``BLOCK_D`` channels
 across the full ``N`` state size and walks the time axis sequentially.
 
 ``D = intermediate_size`` (the channel axis) and ``N = ssm_state_size``
@@ -70,7 +70,7 @@ def make_fwd_prim_func(
 ):
     """Build the SSM-1 (Mamba) forward ``@T.prim_func`` (no state materialisation).
 
-    Grid: ``(ceildiv(D, BLOCK_D), batch)`` — one CTA per ``(batch, d_block)``.
+    Grid: ``(ceildiv(D, BLOCK_D), batch)`` - one CTA per ``(batch, d_block)``.
     The ``(BLOCK_D, N)`` state fragment lives in registers for the lifetime
     of the CTA. Channels outside the block's valid range are masked via
     ``T.if_then_else``.
@@ -296,13 +296,13 @@ def make_bwd_prim_func(
     parameter gradients.
 
     To avoid atomics entirely, every gradient output carries the axis it
-    is reduced over so each CTA — indexed by ``(d_block, batch)`` — writes
+    is reduced over so each CTA - indexed by ``(d_block, batch)`` - writes
     a strictly disjoint slice:
 
-    * ``dX`` / ``dDt`` are ``(B, S, D)`` — per ``(b, d)``;
-    * ``dA_p`` / ``dD_p`` are ``(B, D, N)`` / ``(B, D)`` — per-batch partial
+    * ``dX`` / ``dDt`` are ``(B, S, D)`` - per ``(b, d)``;
+    * ``dA_p`` / ``dD_p`` are ``(B, D, N)`` / ``(B, D)`` - per-batch partial
       (the JAX glue sums over batch);
-    * ``dBp_p`` / ``dC_p`` are ``(NDB, B, S, N)`` — per-D-block partial
+    * ``dBp_p`` / ``dC_p`` are ``(NDB, B, S, N)`` - per-D-block partial
       (the JAX glue sums over the D-block axis).
     """
     ts = _dtype_str(dtype)

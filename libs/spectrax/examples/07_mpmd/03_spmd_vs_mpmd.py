@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Same Llama 3 model, two meshes — SPMD vs MPMD give similar loss.
+"""Same Llama 3 model, two meshes - SPMD vs MPMD give similar loss.
 
 This example demonstrates the unified-runtime promise of spectrax:
 you write the model **once**, and the mesh decides whether

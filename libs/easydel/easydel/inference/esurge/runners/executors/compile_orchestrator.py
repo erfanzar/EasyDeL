@@ -24,7 +24,7 @@ back-reference; per-variant calls are dispatched *through* the manager's thin
 delegators so instance-level overrides (tests) keep intercepting them.
 
 The runtime-path bucket check ``_require_precompiled_variants`` intentionally
-stays on ``ExecutionManager`` — it runs on every execute() call, not at
+stays on ``ExecutionManager`` - it runs on every execute() call, not at
 startup.
 
 This module also hosts the ``_tree_hash`` / ``_tree_hash_diff`` debug helpers
@@ -582,7 +582,7 @@ class CompileOrchestrator:
         Keyed by ``num_tokens`` only.  Uses ``max_num_reqs`` as the dummy
         ``padded_num_reqs`` for the warm-up input shapes (metadata shapes are
         fixed); the decode-layout request bucket passed to
-        :meth:`ModelStepExecutor.compile_backbone` depends on the variant —
+        :meth:`ModelStepExecutor.compile_backbone` depends on the variant -
         see the call-site comment.
         """
         if self._manager._has_backbone_variant(num_tokens, use_pipeline_runtime=use_pipeline_runtime):
@@ -598,7 +598,7 @@ class CompileOrchestrator:
         )
         graphdef, graphstate, graphother, inputs = compargs
         # The resident PP-runtime variant only ever serves decode wavefronts,
-        # where every request contributes exactly one token — its real request
+        # where every request contributes exactly one token - its real request
         # bucket IS the token bucket, so it traces under the decode layout.
         # The direct-dispatch variant serves mixed prefill windows and keeps
         # the conservative max_num_reqs bucket (decode layout only when the
@@ -659,7 +659,7 @@ class CompileOrchestrator:
             return
 
         # We need graphdef/graphstate/graphother for the lm_head compilation.
-        # num_tokens is irrelevant for lm_head — use max_num_reqs as a safe dummy.
+        # num_tokens is irrelevant for lm_head - use max_num_reqs as a safe dummy.
         compargs = self._manager.get_compile_configurations(
             self._manager.kv_pages,
             self._manager.rng_key,

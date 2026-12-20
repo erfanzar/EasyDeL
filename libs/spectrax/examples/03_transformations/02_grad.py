@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Module-aware ``spx.grad`` / ``spx.value_and_grad``.
 
-Both functions select the differentiation target via ``wrt=`` — the
+Both functions select the differentiation target via ``wrt=`` - the
 default is ``"parameters"`` on the first :class:`~spectrax.Module` argument.
 The returned gradient is a :class:`~spectrax.State` whose leaves mirror
 the selected slice of the module's variables, so it round-trips
@@ -14,8 +14,8 @@ Key concepts demonstrated:
 
 * A scalar-loss case: ``spx.value_and_grad`` returns
   ``(loss, grads_state)``.
-* A vector-output case reduced to a scalar (sum) before differentiating
-  — JAX's autodiff requires a scalar primal.
+* A vector-output case reduced to a scalar (sum) before differentiating -
+  JAX's autodiff requires a scalar primal.
 * Exploring the grad pytree via :meth:`~spectrax.State.paths`.
 
 Run::
@@ -34,7 +34,7 @@ import spectrax as spx
 
 
 def mse_loss(model, x, y):
-    """Mean-squared-error between ``model(x)`` and ``y`` — a scalar."""
+    """Mean-squared-error between ``model(x)`` and ``y`` - a scalar."""
     return ((model(x) - y) ** 2).mean()
 
 

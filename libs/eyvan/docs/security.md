@@ -30,7 +30,7 @@ states and must not be read as provider claims:
 
 The plane is the authority for placement, leasing, and reap. Agents own
 machines and execute what the plane leases to them. Your callable runs on
-worker hosts under the native runtime — it is workload code, not trusted
+worker hosts under the native runtime - it is workload code, not trusted
 code. Standalone callable execution requires explicitly trusted projects
 and digest-verified unsigned inputs; least privilege on the worker; no plane
 credentials in the workload environment. Digests do not authenticate a submitter
@@ -91,8 +91,8 @@ secrets; binding wider is refused at startup until
 `EYVAN_REPOSITORY_BACKEND=postgres`, `EYVAN_METRICS_TOKEN`, and
 `EYVAN_ARTIFACT_TOKEN_KEY` are set (`eyvan doctor --server-host 0.0.0.0`
 enumerates the refusals before you start). The TLS refusal can only be
-overridden by a reviewed, explicit decision — `EYVAN_INSECURE_PLAINTEXT_BIND=1`
-or `eyvan-server --insecure-plaintext` — never by default; plaintext on a
+overridden by a reviewed, explicit decision - `EYVAN_INSECURE_PLAINTEXT_BIND=1`
+or `eyvan-server --insecure-plaintext` - never by default; plaintext on a
 network port is how bearer tokens, bootstrap credentials, and capability
 tokens get stolen. The listener TLS terminates the browser/API edge.
 
@@ -146,7 +146,7 @@ The dashboard never holds an OIDC token. Sign-in is a backend-for-frontend
 flow (`eyvan/server/api/dashboard_sessions.py`): the server mints the PKCE
 challenge and state, exchanges the authorization code at the identity
 provider, and opens an in-process session. The browser holds a
-`__Host-eyvan_session` cookie — HttpOnly, Secure, SameSite=Lax — and a temporary
+`__Host-eyvan_session` cookie - HttpOnly, Secure, SameSite=Lax - and a temporary
 `__Host-eyvan_oidc_tx` cookie binds the login transaction. Both use `Path=/` and
 no `Domain`; the `__Host-` prefix prevents a sibling subdomain from planting a
 parent-domain authentication cookie. The legacy unprefixed cookies are not accepted;

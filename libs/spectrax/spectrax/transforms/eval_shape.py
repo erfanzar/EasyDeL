@@ -6,7 +6,7 @@
 
 This module exposes a single function, :func:`eval_shape`, which mirrors
 :func:`jax.eval_shape` but understands :class:`~spectrax.Module` arguments.
-It is the read-only exception in the spectrax transform family — it
+It is the read-only exception in the spectrax transform family - it
 participates in the same locate/strip/pure pipeline as :func:`~spectrax.jit`
 and :func:`~spectrax.vmap`, but it discards any captured mutations so
 the live input modules are never disturbed by an abstract trace.
@@ -34,8 +34,8 @@ def eval_shape(fn: Callable[..., object], *args: object, **kwargs: object) -> ob
     real transform.
 
     Unlike mutating transforms (:func:`~spectrax.jit`, :func:`~spectrax.vmap`,
-    :func:`~spectrax.scan`, …), the second element of the pure tuple — the
-    captured ``new_states`` — is intentionally dropped. No ``mutable=``
+    :func:`~spectrax.scan`, …), the second element of the pure tuple - the
+    captured ``new_states`` - is intentionally dropped. No ``mutable=``
     selector is consulted and :func:`~spectrax.transforms.split_merge.apply_mutations`
     is never invoked, so any variable writes that occur while abstract-
     evaluating remain confined to the abstract trace and never propagate

@@ -85,7 +85,7 @@ def compressed_window_attention(
             disables sinks.
         softmax_scale: Logit scale; defaults to ``head_dim ** -0.5``.
         fwd_params: Unused tiling hint (interface parity; the reference is dense).
-        window: Accepted and ignored — the dense reference masks via ``bias``
+        window: Accepted and ignored - the dense reference masks via ``bias``
             regardless, so it fully supports the band-skip call signature (it is
             deliberately NOT ``del``'d, which would mark it unsupported).
         token_kv_len: Accepted and ignored (interface parity) unless

@@ -607,7 +607,7 @@ class TestFusionHelpers:
         assert total_actions == remaining + 2 * fused_pairs
 
     def test_1f1b_fusion_preserves_grid_shape(self):
-        """Grid dimensions unchanged — only cell contents differ."""
+        """Grid dimensions unchanged - only cell contents differ."""
         from spectrax.runtime.schedules import fuse_1f1b_steady_state
 
         grid = Std1F1B(microbatches=6).build(n_stages=3)
@@ -616,7 +616,7 @@ class TestFusionHelpers:
         assert all(len(r1) == len(r0) for r0, r1 in zip(grid, fused, strict=False))
 
     def test_1f1b_fusion_does_not_cross_ranks(self):
-        """Fused pairs live on the same rank — never combine actions from different ranks."""
+        """Fused pairs live on the same rank - never combine actions from different ranks."""
         from spectrax.runtime.schedules import fuse_1f1b_steady_state
 
         grid = Std1F1B(microbatches=8).build(n_stages=4)

@@ -47,7 +47,7 @@ class Std1F1B(Schedule):
     Cons:
 
     * Still has the ``2(n - 1)`` bubble at the ends.
-    * Doesn't parallelize backward I-grad / W-grad — use
+    * Doesn't parallelize backward I-grad / W-grad - use
       :class:`ZeroBubbleH1` for that.
     """
 
@@ -82,7 +82,7 @@ class Std1F1B(Schedule):
         dependencies are met (forward waits for the upstream stage's
         forward on the same microbatch; backward waits for the
         downstream stage's backward). This guarantees the schedule is
-        **data-dependency correct** — a property the naive
+        **data-dependency correct** - a property the naive
         construction violates when stage 0's BWD fires before stage 1
         has produced the corresponding cotangent.
 
@@ -143,7 +143,7 @@ class Std1F1B(Schedule):
             if t > max_t:
                 raise RuntimeError(
                     f"Std1F1B schedule failed to converge after {max_t} "
-                    f"steps (n={n}, m={m}); dependency cycle — file a bug."
+                    f"steps (n={n}, m={m}); dependency cycle - file a bug."
                 )
 
         while grid and all(c is None for c in grid[-1]):
@@ -156,14 +156,14 @@ class Std1F1B(Schedule):
         Stage 0 holds ``n_stages`` saved activations at the moment
         warmup completes (one for each forward in flight); subsequent
         stages hold strictly fewer. Crucially this is independent of
-        :attr:`microbatches` — the key memory advantage over
+        :attr:`microbatches` - the key memory advantage over
         :class:`GPipe`.
 
         Args:
             n_stages: Number of physical pipeline ranks.
 
         Returns:
-            ``n_stages`` — bound on simultaneous saved activations
+            ``n_stages`` - bound on simultaneous saved activations
             on the worst-case stage (stage 0).
         """
         return n_stages
@@ -176,7 +176,7 @@ class Eager1F1B(Std1F1B):
     A variant of :class:`Std1F1B` that extends each stage's warmup
     from ``n - s`` to ``2(n - s) - 1`` forwards (capped at
     ``microbatches``). This fills the pipeline with enough forwards
-    that the first backward on every stage can fire earlier —
+    that the first backward on every stage can fire earlier -
     reducing the cooldown-tail portion of the schedule on balanced
     workloads. Per-stage FWD and BWD counts still equal ``M``; only
     the time at which the first backward starts shifts earlier.
@@ -239,7 +239,7 @@ class _Std1F1BWarmupBumped(Std1F1B):
     def _warmup(self, s: int, n: int, m: int) -> int:
         """Return the base :class:`Std1F1B` warmup plus :attr:`extra_warmup` (capped at ``m``).
 
-        Bumps every stage's warmup by the same constant — the
+        Bumps every stage's warmup by the same constant - the
         building block :class:`KimiK2` uses to express its per-rank
         +1 forward at the logical-stage level without bookkeeping the
         physical mapping itself.

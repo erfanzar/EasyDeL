@@ -103,7 +103,7 @@ def all_reduce(
         mode: ``"one_shot"`` (force the kernel; raises when its alignment or
             size constraints are violated), ``"ring"`` (delegate to
             ``lax.psum``), or ``"auto"`` (resolves to the ``lax.psum``
-            path — measured faster at all sizes on v5p-8).
+            path - measured faster at all sizes on v5p-8).
         tp_size: Collective world size.  Inferred from the active axis context
             or ``jax.device_count()`` when ``None``.
         collective_id: Integer ID for TPU barrier-semaphore allocation.  Use

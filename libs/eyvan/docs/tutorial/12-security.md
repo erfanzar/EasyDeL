@@ -1,4 +1,4 @@
-# Part 12 — Security
+# Part 12 - Security
 
 Full model: `docs/security.md`. This part is the working summary.
 
@@ -17,13 +17,13 @@ Full model: `docs/security.md`. This part is the working summary.
 | secret | who reads it | what it protects |
 |---|---|---|
 | `EYVAN_AGENT_SHARED_SECRET` | plane, agent | the plane↔agent API |
-| `EYVAN_NATIVE_WORKER_ROOT_SECRET` | agent | native worker bring-up; derives per-cell credentials — reusing the agent secret collapses capability boundaries |
+| `EYVAN_NATIVE_WORKER_ROOT_SECRET` | agent | native worker bring-up; derives per-cell credentials - reusing the agent secret collapses capability boundaries |
 | `EYVAN_ARTIFACT_TOKEN_KEY` | plane | HMAC signing of artifact/secret capability tokens; ≥32 bytes, identical on every replica |
 | `EYVAN_METRICS_TOKEN` | metrics clients | `/metrics` scrape auth (required on network binds) |
 | `EYVAN_BOOTSTRAP_TOKEN` | plane bootstrap | first-touch provisioning of a head |
 
 Secrets enter via environment or the runtime profile
-(`~/.eyvan/gcp-native-runtime.json`, written `0600`) — **never** via fleet configs
+(`~/.eyvan/gcp-native-runtime.json`, written `0600`) - **never** via fleet configs
 or the repository. `eyvan head up` generates its secrets from the system CSPRNG and
 delivers them on stdin (never in a command argument where `ps` would show them),
 writing `/etc/eyvan/head.env` mode 0640 root-owned. A re-run **keeps** existing
@@ -44,7 +44,7 @@ secrets. Binding wider is **refused at startup** until:
   listener requirement.
 
 Also configure authentication and the artifact store as described in Part 16. `eyvan
-doctor --server-host 0.0.0.0` names every refusal before you start — the same list
+doctor --server-host 0.0.0.0` names every refusal before you start - the same list
 the server would refuse with, asked in advance.
 
 Mutual-TLS modes exist for the service boundary (`EYVAN_MUTUAL_TLS_MODE`,
@@ -56,7 +56,7 @@ gcloud's own) stay scoped to the agent or plane process that talks to that cloud
 ## What a job can and cannot do
 
 May: use its leased hardware; read its inputs from the artifact store by digest;
-write its result manifest; — with `can_submit_children=True` — submit child
+write its result manifest; - with `can_submit_children=True` - submit child
 workloads under your identity (a capability nobody asked for is a credential nobody
 is watching, so it defaults off).
 
@@ -71,7 +71,7 @@ workload.
 ## Design records with honest status
 
 The security page lists accepted design records **with their real implementation
-state** — do not read a design as a provider claim:
+state** - do not read a design as a provider claim:
 
 - Scoped artifact lifecycle (0001): implemented at the host/PostgreSQL boundary;
   live migration and destructive-collection evidence still required.
@@ -79,7 +79,7 @@ state** — do not read a design as a provider claim:
   topology-bound rejection and the full archive manifest pending.
 - Service health and metrics ownership (0003): implementation-pending.
 - Federation trust (0004): implementation-pending; requires external PKI and an
-  external quorum-backed lease/CAS service — deliberately not an Eyvan-built CA or
+  external quorum-backed lease/CAS service - deliberately not an Eyvan-built CA or
   consensus protocol.
 
 ## Ingestion hygiene in the code

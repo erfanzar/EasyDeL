@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":class:`QArray` — a quantized array with subchannel support.
+""":class:`QArray` - a quantized array with subchannel support.
 
 A :class:`QArray` bundles the three things needed to reconstruct an
 approximation of an original floating-point array::
@@ -20,7 +20,7 @@ So this module defines its own broadcast rule: ``scale`` has the same
 rank as ``qvalue``, and each of its axes either matches, is one, or
 *divides* the corresponding ``qvalue`` axis. :func:`generic_broadcast_op`
 implements that by reshaping both operands to a common split shape,
-which costs nothing at runtime — XLA sees only reshapes.
+which costs nothing at runtime - XLA sees only reshapes.
 
 The rest of the module is the mechanical support that rule implies:
 :func:`split_axis` (turn a tiled axis into ``(tile_count, tile_size)``),
@@ -72,7 +72,7 @@ class QArray:
             Usually has ``qvalue``'s dtype; exact-affine unsigned integer
             codes instead carry an unrounded floating-point zero point.
         qtype: The *logical* type of ``qvalue``, which may differ from
-            ``qvalue.dtype`` — a 3-bit value is stored in an ``int4``
+            ``qvalue.dtype`` - a 3-bit value is stored in an ``int4``
             element, and an ``"nf4"`` value in a ``uint4`` element.
     """
 

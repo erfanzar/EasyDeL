@@ -176,8 +176,8 @@ conversations, and research plans.
 Use the packaged `eyvan-migrate` entry point (or `persistence/migrate.py`), which
 uses `EYVAN_DATABASE_URL` or the documented local-development default
 `postgresql+asyncpg://eyvan@127.0.0.1:5432/eyvan`.  The default carries no
-password on purpose — it only works against a loopback Postgres configured for
-trust/peer auth — and every real deployment sets `EYVAN_DATABASE_URL` (or a
+password on purpose - it only works against a loopback Postgres configured for
+trust/peer auth - and every real deployment sets `EYVAN_DATABASE_URL` (or a
 secret reference) with its own credentials.  Online upgrades target
 `head`; the migration tool classifies the database against the packaged graph
 and fails closed for unknown, diverged, ahead, multiple-head, or multiple-current
@@ -227,11 +227,11 @@ cell row as proof that an agent's provider mutation completed.
 
 ## Source references
 
-- `eyvan/server/persistence/base.py` — repository/session contract and typed errors
-- `eyvan/server/persistence/state.py` — shared state model and copy-on-write semantics
-- `eyvan/server/persistence/memory.py`, `local.py` — development and local backends
-- `eyvan/server/persistence/sqlalchemy.py` — PostgreSQL rows, sessions, indexes, and transactions
-- `eyvan/server/persistence/migrate.py` and `migrations/versions/` — migration policy and graph
-- `eyvan/server/persistence/leader.py` — advisory-lock leadership
-- `eyvan/capacity/fleet_state.py` — separate agent fleet-state store
-- `eyvan/records.py` — persisted Pydantic record models
+- `eyvan/server/persistence/base.py` - repository/session contract and typed errors
+- `eyvan/server/persistence/state.py` - shared state model and copy-on-write semantics
+- `eyvan/server/persistence/memory.py`, `local.py` - development and local backends
+- `eyvan/server/persistence/sqlalchemy.py` - PostgreSQL rows, sessions, indexes, and transactions
+- `eyvan/server/persistence/migrate.py` and `migrations/versions/` - migration policy and graph
+- `eyvan/server/persistence/leader.py` - advisory-lock leadership
+- `eyvan/capacity/fleet_state.py` - separate agent fleet-state store
+- `eyvan/records.py` - persisted Pydantic record models

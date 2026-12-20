@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang DeepSeek Sparse Attention (DSA) — native fused kernels.
+"""Tile-lang DeepSeek Sparse Attention (DSA) - native fused kernels.
 
 The whole forward runs on two natively-authored ``@T.prim_func`` kernels: a
 Lightning-Indexer kernel and a fused sparse-MLA attention kernel that
 reconstructs ``K`` / ``V`` from the compressed latent inside the attention
 loop. See :mod:`._kernel`. No ``jnp.einsum`` / ``jax.vmap`` carries the
-attention math — only the ``top_k`` selection between the two kernels is a
+attention math - only the ``top_k`` selection between the two kernels is a
 host-side op.
 """
 
@@ -53,7 +53,7 @@ def deepseek_attn(
     *,
     gemm_block: int = 128,
 ) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
-    """DeepSeek Sparse Attention — native tile-lang Lightning-Indexer + fused
+    """DeepSeek Sparse Attention - native tile-lang Lightning-Indexer + fused
     sparse-MLA attention kernels (forward).
 
     GQA/MQA (``kv_heads`` dividing ``q_heads``), RoPE score tails

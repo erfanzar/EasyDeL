@@ -176,7 +176,7 @@ class PipelineMicrobatchExecutor:
     Constructed only when the manager's :class:`PipelineInferencePlan` is
     enabled. Splits large decode-only windows into same-shaped microbatches,
     launches them as a host wavefront through the resident pipeline runtime,
-    then combines hidden states, runs the LM head, and samples — returning
+    then combines hidden states, runs the LM head, and samples - returning
     the same tuple shape as :meth:`ExecutionManager.execute`.
     """
 

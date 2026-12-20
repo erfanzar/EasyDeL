@@ -31,7 +31,7 @@ WRAPPER_MODELS_WITHOUT_LOCAL_CHECKPOINTS = {
 #: Shared layer helpers that emit ``checkpoint_name`` labels on the caller's
 #: behalf. A model file that routes its forward through one of these still
 #: participates in name-based remat policies even though the literal call does
-#: not appear in the model file — see :func:`easydel.layers.gated_mlp_forward`,
+#: not appear in the model file - see :func:`easydel.layers.gated_mlp_forward`,
 #: which tags ``mlp_gate_up`` / ``mlp_gate`` / ``mlp_down`` / ``mlp_output``.
 LABEL_EMITTING_HELPERS = ("gated_mlp_forward",)
 
@@ -82,8 +82,8 @@ def test_only_wrapper_model_files_skip_checkpoint_names():
 
     A family satisfies this either by tagging its own activations with
     ``checkpoint_name`` or by routing its forward through a shared helper that
-    tags them (:data:`LABEL_EMITTING_HELPERS`). Only true wrappers — families
-    that define no local blocks and reuse another family's modules — are
+    tags them (:data:`LABEL_EMITTING_HELPERS`). Only true wrappers - families
+    that define no local blocks and reuse another family's modules - are
     allowed to do neither; those are enumerated explicitly so a new family
     cannot silently lose ``EasyDeLGradientCheckPointers`` coverage.
     """

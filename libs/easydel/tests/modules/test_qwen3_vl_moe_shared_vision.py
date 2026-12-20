@@ -14,8 +14,8 @@
 
 """Qwen3-VL-MoE reuses the Qwen3-VL vision tower instead of restating it.
 
-The MoE family used to carry its own copy of the whole vision stack — patch
-embed, patch merger, MLP, attention, block, tower — plus the text attention and
+The MoE family used to carry its own copy of the whole vision stack - patch
+embed, patch merger, MLP, attention, block, tower - plus the text attention and
 the multimodal-merge helpers. Every one of those compared code-identical to the
 dense family once docstrings were stripped, so they now come from
 ``modeling_qwen3_vl`` directly.
@@ -71,7 +71,7 @@ def test_vision_rope_matches_full_width_reference(head_dim):
     Both towers build their tables as ``concatenate([freqs, freqs], -1)``, so
     ``cos`` spans the full ``head_dim`` and the pass-through tail is empty. The
     generalised implementation must therefore reproduce the old full-width
-    rotation exactly — not approximately.
+    rotation exactly - not approximately.
     """
     rng = np.random.default_rng(head_dim)
     seq, heads, ro = 7, 3, head_dim // 2
@@ -92,8 +92,8 @@ def test_vision_rope_matches_full_width_reference(head_dim):
 def test_vision_rope_leaves_tail_untouched_when_table_is_half_width():
     """A half-width table must rotate only the leading channels.
 
-    This is the behaviour the full-width form could not express at all — it
-    raised a broadcasting error — and it is why the generalised version is the
+    This is the behaviour the full-width form could not express at all - it
+    raised a broadcasting error - and it is why the generalised version is the
     one kept for both families.
     """
     rng = np.random.default_rng(0)

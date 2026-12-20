@@ -67,9 +67,9 @@ def blocksparse_attention(
     Supports MHA and GQA (``kv_num_heads < num_heads``).
 
     Args:
-        query: ``[batch, num_heads, seq_len, head_dim]`` — query tensor.
-        key: ``[batch, kv_num_heads, kv_len, head_dim]`` — key tensor.
-        value: ``[batch, kv_num_heads, kv_len, vhead_dim]`` — value tensor.
+        query: ``[batch, num_heads, seq_len, head_dim]`` - query tensor.
+        key: ``[batch, kv_num_heads, kv_len, head_dim]`` - key tensor.
+        value: ``[batch, kv_num_heads, kv_len, vhead_dim]`` - value tensor.
             ``vhead_dim`` may differ from ``head_dim``.
         q_segment_ids: Optional ``[batch, seq_len]`` integer segment IDs.
             Tokens with different IDs are prevented from attending to each

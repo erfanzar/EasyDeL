@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Per-channel-decay KDA kernels (GLM-5-Next) — parity and dispatch tests.
+"""Per-channel-decay KDA kernels (GLM-5-Next) - parity and dispatch tests.
 
 The GLM-5-Next forget gate produces a per-channel log-decay of shape
 ``(batch, seq, num_heads, head_dim)`` instead of Kimi Linear's per-head
@@ -111,7 +111,7 @@ def test_fused_gate_per_channel_matches_reference():
     np.testing.assert_allclose(np.asarray(out), expected, atol=1e-5, rtol=1e-5)
     assert out.shape == (batch, seq, heads, head_dim)
     assert out.dtype == jnp.float32
-    # Safe gate keeps the decay in [lower_bound, 0) — exp(g) contracts state.
+    # Safe gate keeps the decay in [lower_bound, 0) - exp(g) contracts state.
     assert float(out.min()) >= lower_bound - 1e-6
     assert float(out.max()) <= 0.0
 
@@ -393,7 +393,7 @@ def test_initial_state_actually_advances_outputs():
 
     A vacuous parity (both kernels dropping the state) would still pass the
     tests above, so pin that a nonzero carried state shifts the outputs. The
-    final state is checked with a weak decay — under the default strong decay
+    final state is checked with a weak decay - under the default strong decay
     (g in [-5, 0)) the carried state's influence underflows float32 within a
     few dozen tokens and both runs end bitwise-identical.
     """
@@ -475,7 +475,7 @@ def test_op_rejects_per_channel_decay_without_decay():
 def test_op_per_head_none_decay_zero_fill_kept():
     """Contrast: the per-head family still zero-fills ``decay=None``.
 
-    Passing no decay must equal passing an explicit all-zeros decay there —
+    Passing no decay must equal passing an explicit all-zeros decay there -
     the "no memory decay" semantics that made the per-channel reject necessary
     is exactly what the per-head None fallback implements.
     """
@@ -532,7 +532,7 @@ def test_recurrent_per_channel_segment_reset_matches_per_segment_loops(segments)
     """Packed segments must reset the state at every document boundary.
 
     The packed-segment run must equal running the same recurrent kernel once
-    per segment with a zeroed initial state — this is the SFT-packing training
+    per segment with a zeroed initial state - this is the SFT-packing training
     path: document n+1 must never see document n's recurrent memory.
     """
     seq = len(segments)

@@ -56,15 +56,15 @@ EJKERNEL_PERSISTENT_CACHE_DIR=/tmp/ejk_tilelang_autotune_cache \
 
 Verified env vars read by `libs/ejkernel/ejkernel/callib/_tilelang_call.py`:
 
-- `EJKERNEL_TILELANG_TARGET` — explicit TileLang target (e.g. `"cuda"`), overriding auto-detection.
-- `EJKERNEL_TILELANG_COMPILE_FLAGS` — NVCC flags forwarded to `tilelang.compile` (overrides kernel defaults such as
+- `EJKERNEL_TILELANG_TARGET` - explicit TileLang target (e.g. `"cuda"`), overriding auto-detection.
+- `EJKERNEL_TILELANG_COMPILE_FLAGS` - NVCC flags forwarded to `tilelang.compile` (overrides kernel defaults such as
   `("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)`).
 - `EJKERNEL_TILELANG_AUTOTUNE_WARMUP` (default `25`), `EJKERNEL_TILELANG_AUTOTUNE_REP` (default `100`),
-  `EJKERNEL_TILELANG_AUTOTUNE_TIMEOUT` (default `60` seconds; set `none`/`off` to disable) — used only by
+  `EJKERNEL_TILELANG_AUTOTUNE_TIMEOUT` (default `60` seconds; set `none`/`off` to disable) - used only by
   `build_tilelang_call(..., configs=...)` / `autotune_tilelang_ffi` in ad-hoc scratch prototypes outside
   `libs/ejkernel/ejkernel/kernels/`.
 
-## 3. Read The Generated CUDA — Confirm Lowering Intent
+## 3. Read The Generated CUDA - Confirm Lowering Intent
 
 Either compile a single `@T.prim_func` with ejKernel's exact TVM-FFI contract, or read already-compiled entries from
 `_tilelang_ffi._COMPILE_CACHE`:

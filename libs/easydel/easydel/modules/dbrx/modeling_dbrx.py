@@ -20,22 +20,22 @@ multi-query attention (single KV head), QKV clipping, and standard RoPE.
 
 Building blocks:
 
-- :class:`DbrxAttention` — fused-QKV multi-query attention with optional QKV
+- :class:`DbrxAttention` - fused-QKV multi-query attention with optional QKV
   clipping.
-- :class:`DbrxNormAttentionNorm` — pre/post norm wrapper around the attention
+- :class:`DbrxNormAttentionNorm` - pre/post norm wrapper around the attention
   module.
-- :class:`DbrxExpertGLU` / :class:`DbrxExperts` — fused per-expert SwiGLU FFN
+- :class:`DbrxExpertGLU` / :class:`DbrxExperts` - fused per-expert SwiGLU FFN
   bank.
-- :class:`DbrxRouter` — softmax router with optional jitter and uniform-
+- :class:`DbrxRouter` - softmax router with optional jitter and uniform-
   assignment debug knob.
-- :class:`DbrxFFN` — router + experts wired together.
-- :class:`DbrxBlock` — single decoder layer.
+- :class:`DbrxFFN` - router + experts wired together.
+- :class:`DbrxBlock` - single decoder layer.
 
 Public model classes (registered with the factory):
 
-- :class:`DbrxModel` — base decoder.
-- :class:`DbrxForCausalLM` — causal LM head + auxiliary load-balancing loss.
-- :class:`DbrxForSequenceClassification` — pooled classifier head.
+- :class:`DbrxModel` - base decoder.
+- :class:`DbrxForCausalLM` - causal LM head + auxiliary load-balancing loss.
+- :class:`DbrxForSequenceClassification` - pooled classifier head.
 """
 
 from functools import cached_property
@@ -1326,7 +1326,7 @@ class DbrxModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang DeepSeek Sparse Attention (DSA) — native fused kernels (forward + backward).
+"""Tile-lang DeepSeek Sparse Attention (DSA) - native fused kernels (forward + backward).
 
 The forward pass runs two native ``@T.prim_func`` kernels:
 1. A Lightning-Indexer kernel that computes the per-sequence attention scores

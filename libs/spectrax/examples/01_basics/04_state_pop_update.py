@@ -6,13 +6,13 @@
 
 This example walks through the four core state-manipulation primitives:
 
-* :func:`spx.tree_state` — read the current ``State`` without also
+* :func:`spx.tree_state` - read the current ``State`` without also
   returning a ``GraphDef``.
-* :func:`spx.clone` — deep-copy the module so we can mutate the copy
+* :func:`spx.clone` - deep-copy the module so we can mutate the copy
   without affecting the original.
-* :func:`spx.update` — write new leaf values back into a live module
+* :func:`spx.update` - write new leaf values back into a live module
   in place (only matching ``(collection, path)`` pairs are applied).
-* :func:`spx.pop` — detach-and-return variables matching a selector;
+* :func:`spx.pop` - detach-and-return variables matching a selector;
   used here to evict a :class:`spx.Buffer` counter after a forward pass.
 
 The pattern ``iter_variables`` + ``tree_state`` + ``update`` is how

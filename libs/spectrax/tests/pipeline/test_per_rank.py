@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Tests for :mod:`spectrax.pipeline.per_rank` — per-rank compiled schedule programs."""
+"""Tests for :mod:`spectrax.pipeline.per_rank` - per-rank compiled schedule programs."""
 
 from __future__ import annotations
 

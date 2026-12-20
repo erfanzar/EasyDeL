@@ -1169,7 +1169,7 @@ def run_watchers(
 
     Returns:
         Merged metrics dict ready for ``TrainingArguments.log_metrics``.
-        Values are whatever the watcher *fn* returns — typically floats,
+        Values are whatever the watcher *fn* returns - typically floats,
         ``jax.Array`` scalars, or ``(bin_counts, bin_edges)`` tuples.
     """
     if not watchers:

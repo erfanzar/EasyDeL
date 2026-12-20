@@ -52,9 +52,9 @@ The **cell agent** is a FastAPI application built by `create_agent_app`
 execution backends for the cells it owns; the control plane is its only
 intended caller. It is served by uvicorn from `eyvan/worker/agent/cli.py`
 (`main()`, default `--host 0.0.0.0 --port 8090`), which loads
-`EyvanSettings` — either from the environment or, on GCP native workers, from
+`EyvanSettings` - either from the environment or, on GCP native workers, from
 a `GcpNativeRuntimeProfile` file via the suppressed `--runtime-profile`
-option — logs the agent's workload identity (a principal, never a token) on
+option - logs the agent's workload identity (a principal, never a token) on
 every start, and mounts mutual-TLS server options from
 `eyvan.identity.mtls.server_ssl_options` when the operator has moved the
 server mode off `off`.
@@ -85,7 +85,7 @@ The agent's deliberate answers are status codes with a machine-readable
 | 400 | `ValueError` (rejected provider configuration) | `{"detail", "code": "invalid_configuration"}` | `CellAgentInvalidConfigurationError` (terminal) |
 | 501 | `UnsupportedCapabilityError` | `{"detail", "code": "unsupported_capability"}` | `CellAgentUnsupportedCapabilityError` (terminal) |
 | 502 | `CapacityProviderError` | `CapacityProviderFailure` (`detail`, `code: CapacityProviderFailureCode`) | `CellAgentCapacityProviderError` (provider failure, operator-safe) |
-| any other 5xx, transport error | agent itself failing | unstructured | `CellAgentUnavailableError` — *nothing was learned* |
+| any other 5xx, transport error | agent itself failing | unstructured | `CellAgentUnavailableError` - *nothing was learned* |
 
 Agent unavailability is not provider failure. A transport error or bare 5xx
 means the agent could not answer; it is not evidence that capacity was lost.
@@ -102,7 +102,7 @@ Discovery and introspection:
 
 - `GET /api/v1/capabilities` → `AgentCapabilities`: provider, executor,
   accelerator types, capacity classes, `capacity_backends` (forwarded, not
-  dropped — an agent whose declaration was stripped looks like one that
+  dropped - an agent whose declaration was stripped looks like one that
   predates the field), `supports_checkpoint`, `supports_callables`,
   `supports_exec`, `max_gang_replicas`, `resource_enforcement`.
 - `GET /api/v1/build` → `AgentBuild`: the running code's version, origin,
@@ -121,48 +121,48 @@ Discovery and introspection:
   generation, project, zone, accelerator type, queued-resource ID), sorted
   explicitly rather than inherited from the storage layer. Read-only: it
   exists because a deleted control plane leaves cells with
-  `desired_state: up` that the agent keeps re-ensuring — observed as a
+  `desired_state: up` that the agent keeps re-ensuring - observed as a
   v5p-128 queued resource resurrected from a fleet deleted days earlier.
 
 Capacity lifecycle (all return `AgentObservation`):
 
-- `GET /api/v1/cells/{cell_id}` — `observe`
-- `POST /api/v1/cells/{cell_id}/reconcile` — `reconcile`
-- `PUT /api/v1/cells/{cell_id}/capacity` — `apply_capacity`
-- `POST /api/v1/cells/{cell_id}/drain` — `drain`
-- `DELETE /api/v1/cells/{cell_id}` — `release` (also closes cached execution
+- `GET /api/v1/cells/{cell_id}` - `observe`
+- `POST /api/v1/cells/{cell_id}/reconcile` - `reconcile`
+- `PUT /api/v1/cells/{cell_id}/capacity` - `apply_capacity`
+- `POST /api/v1/cells/{cell_id}/drain` - `drain`
+- `DELETE /api/v1/cells/{cell_id}` - `release` (also closes cached execution
   drivers for the cell via `CellClosableResolver`)
 
 Workload lifecycle (all return `WorkloadObservation`):
 
-- `POST /api/v1/cells/{cell_id}/workloads` — `submit`
-- `POST /api/v1/cells/{cell_id}/workload-gangs` — `submit_gang`
+- `POST /api/v1/cells/{cell_id}/workloads` - `submit`
+- `POST /api/v1/cells/{cell_id}/workload-gangs` - `submit_gang`
 - `GET .../workloads/{remote_id}` and `GET
-  .../workload-gangs/{workload_id}/{remote_id}` — status reads
+  .../workload-gangs/{workload_id}/{remote_id}` - status reads
 - `POST .../workloads/{remote_id}/stop` / `/retire`, and the gang
-  equivalents — fenced mutations
-- `POST .../workloads/{remote_id}/checkpoint` — launch a checkpoint hook
+  equivalents - fenced mutations
+- `POST .../workloads/{remote_id}/checkpoint` - launch a checkpoint hook
   (`CheckpointRequest.hook`, optional `output_uri`)
 
 Observability and diagnostics:
 
-- `GET .../workloads/{remote_id}/logs` — plain text (`PlainTextResponse`);
+- `GET .../workloads/{remote_id}/logs` - plain text (`PlainTextResponse`);
   the gang variant returns rank-prefixed logs from every member.
-- `GET .../workloads/{remote_id}/log-page?after=&limit=` — one resumable
+- `GET .../workloads/{remote_id}/log-page?after=&limit=` - one resumable
   page of structured `LogRecord` JSON. Deliberately a separate route from
   the plain-text one, whose byte contract is frozen for existing consumers.
-- `POST .../workloads/{remote_id}/exec` — run one diagnostic command beside
+- `POST .../workloads/{remote_id}/exec` - run one diagnostic command beside
   a live workload. `ExecRequest.command` is an argv tuple, **never a shell
   string** ("a string would be split by a shell on the host, which turns a
   diagnostic into an injection surface"), and `timeout_s` (≤600) is enforced
   by systemd as the unit's `RuntimeMaxSec`, so the bound survives the agent
   dying.
-- `GET .../workloads/{remote_id}/process-status` — live process detail for
+- `GET .../workloads/{remote_id}/process-status` - live process detail for
   one workload attempt.
 
 Staging:
 
-- `POST /api/v1/cells/{cell_id}/stage-actions` — one wire method with a
+- `POST /api/v1/cells/{cell_id}/stage-actions` - one wire method with a
   named `CellStageAction` (`measure` / `stage` / `evict`) rather than three
   routes, so an agent that predates staging answers 404 for all three at
   once and a control plane learns "no staging executor" from a single probe.
@@ -171,7 +171,7 @@ Staging:
   code, because the two failures mean opposite things (terminal vs.
   transient) and every meaningful status on this wire is already spoken
   for. `size_bytes` and `digest` (`sha256:<64 lowercase hex>`, enforced by a
-  model validator) describe bytes **read back off that host's disk** —
+  model validator) describe bytes **read back off that host's disk** -
   never the size the asset declared, because the control plane charges its
   budget and scores placement against this number.
 
@@ -195,8 +195,8 @@ Key behaviors:
 - **Fenced submission.** `submit` requires
   `spec.metadata.eyvan_workload_id` and uses
   `spec.submission_id` (or the idempotency key) as the remote ID. The whole
-  dance — retire predecessors, clear predecessor fences, launch, re-check
-  the lease with `state.require_lease()` between steps — runs inside
+  dance - retire predecessors, clear predecessor fences, launch, re-check
+  the lease with `state.require_lease()` between steps - runs inside
   `state.workload_submission(...)`. If the lease is lost mid-flight
   (`StaleFenceError`) after a launch, the launched execution is retired
   before `StaleMutationError` propagates; if retirement also fails, the
@@ -209,11 +209,11 @@ Key behaviors:
   generation on its own cell; when that cell lives behind another agent,
   `_retire_on_source_agent` dials it with `CellAgentClient`. A cell whose
   capacity is definitively lost (reclaimed Spot) cannot be running anything,
-  so the fence is already satisfied and retirement is skipped — raising
+  so the fence is already satisfied and retirement is skipped - raising
   there used to block the *successor's* placement forever.
 - **Staging gate.** `stage_asset` fences the request's generation against
-  the agent's own durable record with **equality** — a stale generation can
-  neither stage nor evict — before touching any disk. Host-local backends
+  the agent's own durable record with **equality** - a stale generation can
+  neither stage nor evict - before touching any disk. Host-local backends
   (`_HOST_LOCAL_EXECUTION_BACKENDS = {"native-local"}`) get a
   `LocalAssetStageExecutor`; an empty source allowlist is the off switch and
   reads as *no executor*, not as a refusal (a refusal is terminal and would
@@ -223,7 +223,7 @@ Key behaviors:
   directly or, for multi-host cells, ask for a
   `MultiHostStageCapableDriver.asset_stage_driver(generation=..., fence=...)`
   view that fans each action to every machine, re-checking the fence
-  (`_staging_fence`) between hosts — "a fan-out that began under a
+  (`_staging_fence`) between hosts - "a fan-out that began under a
   generation this agent no longer owns must stop rather than finish writing
   to somebody else's machines." Staging never advances the fence.
 - **`exec_in_workload` two-gate check**: `capabilities().supports_exec` is
@@ -273,7 +273,7 @@ store enforces it: `StaleFenceError` / `StaleMutationError` surface as 409
 409 `driver_busy`. Generations fence *capacity*; the
 `state.workload_submission` / `state.gang_workload_submission` context
 managers fence *workload identity*, recording predecessors so a superseded
-generation is retired before its successor launches — the mechanism that
+generation is retired before its successor launches - the mechanism that
 guarantees two generations of one workload never run at once.
 
 ### 2.3 Gang protocol
@@ -286,7 +286,7 @@ across members. The coordinator must be the lexicographically first member
 cell (`submit_gang` rejects otherwise). Gang mutations
 (`GangWorkloadMutationRequest`) re-supply the member list, and
 `_validate_gang_mutation_members` compares `(cell_id, agent_endpoint,
-generation, fencing_token)` tuples — without idempotency keys — against
+generation, fencing_token)` tuples - without idempotency keys - against
 the stored fence: "a gang holds one lease per cell, so a request that does
 not own every member fence checkpoints none of them."
 
@@ -296,14 +296,14 @@ not own every member fence checkpoints none of them."
 with reasons documented per call:
 
 - default 30 s for ordinary reads;
-- 1800 s for `reconcile`, `apply_capacity`, `submit`, `submit_gang` —
+- 1800 s for `reconcile`, `apply_capacity`, `submit`, `submit_gang` -
   submission holds the agent's durable fence through remote launch, which
   on GCS is several CAS calls before the native worker responds, so a 30 s
   timeout can expire *after a job was accepted but before its remote ID was
   persisted*;
 - 600–700 s for `retire` / `release`;
 - staging per action: `_STAGE_TIMEOUTS = {measure: 60, stage: 1800, evict:
-  300}` — measuring and evicting are a stat and an unlink and are how a
+  300}` - measuring and evicting are a stat and an unlink and are how a
   hung agent is discovered, so they must not inherit a fetch's patience;
 - exec derives its HTTP timeout from the command budget plus a 30 s margin,
   capped at 660 s (just past the wire's `le=600`), so a long diagnostic is
@@ -312,7 +312,7 @@ with reasons documented per call:
 The client optionally presents a mutual-TLS client certificate
 (`MutualTlsFiles` → `client_ssl_context`); per the rollout documented in
 `eyvan.identity.mtls`, clients present certificates at step 4, strictly
-before any agent is moved to `required` at step 5 — reversing those two
+before any agent is moved to `required` at step 5 - reversing those two
 locks a control plane out of the agents holding its running workloads.
 
 ## 3. Worker execution models

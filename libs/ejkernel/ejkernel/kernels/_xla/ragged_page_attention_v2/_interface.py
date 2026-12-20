@@ -61,8 +61,8 @@ def ragged_page_attention_v2(
     no custom Pallas/CUDA calls are used.
 
     KV cache layout:
-        ``kv_pages[page_id, token_in_page, kv_head * 2 + {0=K,1=V}, head_dim]``
-        — keys and values are interleaved along the combined-head axis.
+        ``kv_pages[page_id, token_in_page, kv_head * 2 + {0=K,1=V}, head_dim]`` -
+        keys and values are interleaved along the combined-head axis.
 
     Registered under ``"ragged_page_attention_v2"`` for ``Platform.XLA``,
     ``Backend.ANY``.

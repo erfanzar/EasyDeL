@@ -1,4 +1,4 @@
-# TPU integer matmul — wrap-up after round 5
+# TPU integer matmul - wrap-up after round 5
 
 Optimization work stopped at the user's request to wrap up. Existing WIP remains saved on n_server_spot_m; nothing was committed or pushed. This is a completed optimization pass, not a claim that every shape reaches a physical hardware ceiling.
 

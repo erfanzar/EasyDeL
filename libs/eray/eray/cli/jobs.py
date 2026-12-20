@@ -17,7 +17,7 @@
 Design notes live in the workspace repo under ``.claude/projects/eray-cli.md``.
 The guiding rule is truthfulness: Ray reports a job SUCCEEDED even when the
 remote function raised and the driver printed the exception via
-``print_remote_raise`` — ``eray status`` re-derives a verdict from the driver
+``print_remote_raise`` - ``eray status`` re-derives a verdict from the driver
 log so that class of silent failure is visible in the table.
 """
 
@@ -99,7 +99,7 @@ PACKAGE_ABORT_BYTES = 2 * 1024**3
 # Log-scanning patterns. NOTHING here is baked in: these are the shipped
 # defaults, and every list is overridable (replaced wholesale, not appended)
 # via JSON at ``~/.eray/patterns.json``, ``$ERAY_PATTERNS``, or a
-# project-local ``./.eray-patterns.json`` — later files win. Schema mirrors
+# project-local ``./.eray-patterns.json`` - later files win. Schema mirrors
 # this dict: errors/phases are ordered [needle, name] pairs (first error hit
 # wins; the *last* phase marker present wins), step_metric/progress_metrics
 # name the ``'metric': value`` fields to surface, spam is a list of regexes
@@ -162,7 +162,7 @@ def _auto_dashboard_address() -> str | None:
     Lets `eray status`/`logs`/`watch` work from a laptop with no ``-a`` and
     no ``RAY_ADDRESS``, and correctly picks up the tunnel's actual local
     port even when it wasn't 8265 (8265 was busy). Returns None when there
-    is no tunnel, or more than one (ambiguous — fall back to the default).
+    is no tunnel, or more than one (ambiguous - fall back to the default).
     """
     from ..provision.tunnel import tunnels_for_remote_port
 
@@ -190,7 +190,7 @@ def resolve_address(explicit: str | None) -> str:
         return addr
     if ":" in addr:
         host, port = addr.rsplit(":", 1)
-        if port == "6379":  # GCS port — jobs API lives on the dashboard
+        if port == "6379":  # GCS port - jobs API lives on the dashboard
             return f"http://{host}:{RAY_DASHBOARD_PORT}"
         return f"http://{addr}"
     return f"http://{addr}:{RAY_DASHBOARD_PORT}"
@@ -234,8 +234,8 @@ def inherited_env(environ: dict[str, str] | None = None) -> dict[str, str]:
 
     Returns:
         Env vars safe to inject into the job's runtime env: host-machine
-        state (paths, shell, session, ``RAY_*``) removed, everything else —
-        including secrets like ``HF_TOKEN`` and ``PYTHONPATH`` — kept.
+        state (paths, shell, session, ``RAY_*``) removed, everything else -
+        including secrets like ``HF_TOKEN`` and ``PYTHONPATH`` - kept.
     """
     environ = dict(os.environ) if environ is None else environ
     out: dict[str, str] = {}
@@ -353,7 +353,7 @@ def verdict_for(status: str, error_sig: str | None) -> str:
     """Combine Ray's job status with the log-derived error signature.
 
     A SUCCEEDED job whose driver log carries a failure marker is reported as
-    ``failed(<sig>)`` — Ray's status is not trustworthy for launchers that
+    ``failed(<sig>)`` - Ray's status is not trustworthy for launchers that
     print remote exceptions and exit 0.
     """
     status = (status or "").upper()
@@ -566,7 +566,7 @@ def run(
             )
             raise SystemExit(2)
         if size > PACKAGE_WARN_BYTES:
-            warning(f"working dir {root} is {size / 1024**2:.0f} MB — packaging will be slow.")
+            warning(f"working dir {root} is {size / 1024**2:.0f} MB - packaging will be slow.")
         runtime_env["working_dir"] = root
 
     sid = submission_id or generate_submission_id(entrypoint)
@@ -892,7 +892,7 @@ async def _stream_and_scan(client, job_id: str, alerts: tuple[str, ...], until_s
                         info(f"reached step {int(step)}")
                         return 0
         except StopAsyncIteration:
-            pass  # server closed the stream — check below whether the job actually ended
+            pass  # server closed the stream - check below whether the job actually ended
         except TimeoutError:
             return 3
         except Exception as exc:
@@ -906,9 +906,9 @@ async def _stream_and_scan(client, job_id: str, alerts: tuple[str, ...], until_s
             state = ""
         if state in ("SUCCEEDED", "FAILED", "STOPPED"):
             err_sig, _ = scan_log_tail(scan_buf)
-            info(f"job ended: {state} — verdict {verdict_for(state, err_sig)}")
+            info(f"job ended: {state} - verdict {verdict_for(state, err_sig)}")
             return 0 if state == "SUCCEEDED" and not err_sig else 1
-        await asyncio.sleep(2)  # stream closed but job still running — reconnect
+        await asyncio.sleep(2)  # stream closed but job still running - reconnect
 
 
 @click.command()
@@ -945,7 +945,7 @@ def watch(job_id, address, until_step, alerts, timeout_min, interval):
     # problem is a transient dashboard blip. The probe runs on a DAEMON thread
     # with a bounded join: list_jobs() carries no HTTP timeout of its own
     # (Ray's _do_request passes none to requests), so a black-holed connection
-    # would otherwise hang this pre-flight forever — and a thread pool can't
+    # would otherwise hang this pre-flight forever - and a thread pool can't
     # enforce the bound either, because both ThreadPoolExecutor's context exit
     # and concurrent.futures' atexit hook join their (non-daemon) workers,
     # re-hanging on the stuck call right after the "timeout" fired.
@@ -1122,7 +1122,7 @@ def doctor(address, log_max_gb, as_json):
                         "warn",
                         "stale-packages",
                         f"{len(stale)} stale working-dir package(s), {total / 1024**3:.1f} GB "
-                        f"under {session_dir} — run: eray clean packages",
+                        f"under {session_dir} - run: eray clean packages",
                     )
         except Exception:
             pass
@@ -1137,7 +1137,7 @@ def doctor(address, log_max_gb, as_json):
     except Exception as exc:
         _emit("warn", "nodes", f"node state API unavailable: {exc}")
 
-    # Fleet registry (best-effort, registry-only — no gcloud probes so doctor stays fast).
+    # Fleet registry (best-effort, registry-only - no gcloud probes so doctor stays fast).
     try:
         from ..provision.registry import ClusterRegistry
 
@@ -1201,7 +1201,7 @@ def clean_packages(address, yes):
     try:
         referenced = referenced_packages(make_client(address).list_jobs())
     except Exception:
-        warning("jobs API unreachable — refusing to guess which packages are live.")
+        warning("jobs API unreachable - refusing to guess which packages are live.")
         raise SystemExit(1) from None
 
     found = False
@@ -1212,7 +1212,7 @@ def clean_packages(address, yes):
                 shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) else os.unlink(path)
                 info(f"deleted {path} ({size / 1024**2:.0f} MB)")
             else:
-                info(f"stale: {path} ({size / 1024**2:.0f} MB)  [dry run — pass --yes to delete]")
+                info(f"stale: {path} ({size / 1024**2:.0f} MB)  [dry run - pass --yes to delete]")
     if not found:
         info("no stale packages.")
 
@@ -1252,7 +1252,7 @@ def clean_sessions(yes):
             shutil.rmtree(path, ignore_errors=True)
             info(f"deleted {path} ({size / 1024**3:.1f} GB)")
         else:
-            info(f"dead session: {path} ({size / 1024**3:.1f} GB)  [dry run — pass --yes to delete]")
+            info(f"dead session: {path} ({size / 1024**3:.1f} GB)  [dry run - pass --yes to delete]")
 
 
 @clean.command("all")

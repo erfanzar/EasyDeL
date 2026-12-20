@@ -89,7 +89,7 @@ def _get_ffi(
 
     Returns:
         An FFI wrapper callable with signature matching
-        :func:`make_fwd_prim_func` — accepts
+        :func:`make_fwd_prim_func` - accepts
         ``(Lhs, Rhs, GroupSizes, GroupOffset, RhsScale, RhsBias, ExistingOut)``
         and returns ``Y`` of shape ``(m, n)``.
     """
@@ -596,7 +596,7 @@ def _grouped_matmulv3_fwd(
     block_n,
     block_k,
 ):
-    """Forward pass for the custom VJP — runs the forward kernel and saves residuals."""
+    """Forward pass for the custom VJP - runs the forward kernel and saves residuals."""
     out = _grouped_matmulv3_raw(
         lhs,
         rhs,

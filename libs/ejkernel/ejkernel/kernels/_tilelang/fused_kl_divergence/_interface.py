@@ -55,7 +55,7 @@ def fused_kl_divergence(
         direction: ``"forward"`` (``KL(p_t‖p_s)``, default), ``"reverse"``
             (``KL(p_s‖p_t)``), or ``"jsd"`` (Jensen-Shannon mixture).
         temperature: Softmax temperature ``T`` (Hinton distillation
-            convention — loss is scaled by ``T²``).
+            convention - loss is scaled by ``T²``).
         beta: JSD mixture coefficient; ignored unless ``direction='jsd'``.
         vocab_parallel_axis: TP mesh axis (forward + ``T=1`` only).
     """

@@ -71,7 +71,7 @@ eSurge delegates its hot host path to the Rust PyO3 crate `libs/surgecore`:
 - **OpenAI API tool or reasoning output mismatches:** load `.agents/skills/tool-reasoning-parser/SKILL.md` and inspect
   `engine/bootstrap.py`, `engine/admission.py`, `engine/output_pipeline.py`, and `server/api_server.py`.
 - **Recompilation storms & throughput regressions:** every distinct `(num_tokens, padded_num_reqs)` bucket compiles a
-  separate executable — pin buckets and compare per-bucket profiles grouped by total tokens, not aggregate tokens/sec.
+  separate executable - pin buckets and compare per-bucket profiles grouped by total tokens, not aggregate tokens/sec.
   Build a focused throwaway benchmark harness using `.agents/skills/benchmark-changes/SKILL.md` and the shared helpers
   in `libs/easydel/easydel/inference/esurge/benchmarking.py` (`make_prompts`, `make_real_prompts`, `all_finished`,
   `zero_schedule_needs_update`). Set pre-existing `EASYDEL_SYNC_INPUTS_FOR_TIMING=1` only when isolating host prep-time

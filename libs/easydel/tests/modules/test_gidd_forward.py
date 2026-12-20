@@ -16,7 +16,7 @@
 
 The family previously could not run at all: (1) a raw boolean array was
 passed in the attention performer's ``mask_info`` slot (the noise-combined
-mask now rides ``init_bias`` with ``mask_info=None`` — attention ops only
+mask now rides ``init_bias`` with ``mask_info=None`` - attention ops only
 materialize ``init_bias`` when no mask_info is given); (2) the
 input_ids/inputs_embeds XOR guard was inverted and rejected every valid
 call; (3) ``nn.relu`` referenced a nonexistent spectrax attribute; (4) the

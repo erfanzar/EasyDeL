@@ -8,7 +8,7 @@ This example reuses the exact same :class:`examples.models.llama.Llama3`
 model class from the training example and runs it in inference
 ("prefill") mode. The only differences from training are that
 ``mode='forward'`` is requested and no ``loss_fn``/``targets`` are
-passed — :func:`spectrax.run` then returns logits directly rather
+passed - :func:`spectrax.run` then returns logits directly rather
 than ``(loss, grads)``.
 
 Pipeline parallelism is still enabled (``mpmd_axis='pp'``) to show

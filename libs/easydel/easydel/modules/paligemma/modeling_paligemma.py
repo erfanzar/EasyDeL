@@ -27,7 +27,7 @@ PaliGemma-specific behaviors preserved from the HF reference:
   (``token_type_ids == 1``) remain strictly causal.
 - EasyDeL's ``GemmaModel``/``Gemma2Model`` scale any incoming
   ``inputs_embeds`` by ``sqrt(hidden_size)``, so merged image features are
-  pre-divided by that factor here — the net effect matches HF, where the
+  pre-divided by that factor here - the net effect matches HF, where the
   embedding-lookup scale applies to text tokens only.
 
 Exports:
@@ -96,7 +96,7 @@ class PaliGemmaModelOutputWithPast(ModelOutput):
 class PaliGemmaMultiModalProjector(spx.Module):
     """Single linear layer that maps SigLIP patch features into the Gemma embedding space.
 
-    HF layout: ``multi_modal_projector.linear`` — a biased
+    HF layout: ``multi_modal_projector.linear`` - a biased
     ``Linear(vision_hidden_size, vision_config.projection_dim)`` where
     ``projection_dim`` equals the text hidden size.
 
@@ -164,7 +164,7 @@ class PaliGemmaModel(EasyDeLBaseModule):
        ``last_hidden_state`` is used directly (SigLIP has no CLS token).
     2. ``multi_modal_projector`` (:class:`PaliGemmaMultiModalProjector`) maps
        the patch features to the text hidden size.
-    3. ``language_model`` (an :class:`AutoEasyDeLModel` — Gemma for PaliGemma 1,
+    3. ``language_model`` (an :class:`AutoEasyDeLModel` - Gemma for PaliGemma 1,
        Gemma 2 for PaliGemma 2) consumes the merged embedding sequence formed by
        replacing every ``image_token_id`` position with projected vision tokens.
 
@@ -228,7 +228,7 @@ class PaliGemmaModel(EasyDeLBaseModule):
         """Extract and project image features from the vision tower.
 
         Uses the tower's last hidden state (all patch tokens; SigLIP has no
-        CLS token) and applies the linear multimodal projector — mirroring HF
+        CLS token) and applies the linear multimodal projector - mirroring HF
         ``PaliGemmaModel.get_image_features``.
 
         Args:
@@ -356,7 +356,7 @@ class PaliGemmaModel(EasyDeLBaseModule):
             position_ids (Array | None, optional): Position indices for each token, shape
                 (batch_size, sequence_length). PaliGemma positions are 1-indexed; when
                 None they are derived from the mask and offset by +1. Defaults to None.
-            token_type_ids (Array | None, optional): PaliGemma token types — 0 for
+            token_type_ids (Array | None, optional): PaliGemma token types - 0 for
                 image + prefix tokens (bidirectional block), nonzero for suffix tokens
                 (causal). Defaults to None.
             mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode) for
@@ -753,7 +753,7 @@ class PaliGemmaForConditionalGeneration(BaseVisionLanguageModule[PaliGemmaModel,
                 operations. Defaults to None.
             position_ids (Array | None, optional): Position indices for each token
                 (1-indexed for PaliGemma; derived from the mask when None). Defaults to None.
-            token_type_ids (Array | None, optional): PaliGemma token types — 0 for
+            token_type_ids (Array | None, optional): PaliGemma token types - 0 for
                 image + prefix (bidirectional), nonzero for suffix (causal). Defaults to None.
             mode (RUNTIME_MODE_TYPES | None, optional): Runtime mode (train/decode).
                 Defaults to None.

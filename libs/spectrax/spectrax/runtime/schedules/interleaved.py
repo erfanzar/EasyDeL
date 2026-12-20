@@ -13,11 +13,11 @@ ranks.
 
 This module exposes:
 
-* :class:`InterleavedH1` — interleaved 1F1B (Narayanan et al., 2021).
-* :class:`InterleavedGPipe` — the GPipe-style ordering analogue.
-* :class:`Interleaved1F1BPlusOne` — :class:`InterleavedH1` with a
+* :class:`InterleavedH1` - interleaved 1F1B (Narayanan et al., 2021).
+* :class:`InterleavedGPipe` - the GPipe-style ordering analogue.
+* :class:`Interleaved1F1BPlusOne` - :class:`InterleavedH1` with a
   single warmup forward prepended (instructional building block).
-* :class:`KimiK2` — Kimi K2 public-report schedule knob: interleaved
+* :class:`KimiK2` - Kimi K2 public-report schedule knob: interleaved
   1F1B with increased warm-up microbatches, with optional decoupled
   W-grad chunks for runtimes where split backward is profitable.
 
@@ -80,10 +80,10 @@ class InterleavedH1(Schedule):
             )
 
     def virtual_stages_per_rank(self) -> int:
-        """Return :attr:`virtual_stages` — overrides the flat-schedule default.
+        """Return :attr:`virtual_stages` - overrides the flat-schedule default.
 
         Returns:
-            Return :attr:`virtual_stages` — overrides the flat-schedule default.
+            Return :attr:`virtual_stages` - overrides the flat-schedule default.
         """
         return self.virtual_stages
 
@@ -94,14 +94,14 @@ class InterleavedH1(Schedule):
         per-rank balance:
 
         * ``"contiguous"``: rank ``r`` hosts logical stages
-          ``r * V .. (r+1) * V - 1`` — minimal cross-rank transfers
+          ``r * V .. (r+1) * V - 1`` - minimal cross-rank transfers
           but worst bubble.
         * ``"interleaved"``: classic virtual-pipeline layout
           (Narayanan 2021); rank ``r`` hosts
-          ``r, r + n, r + 2n, ...`` — best bubble.
+          ``r, r + n, r + 2n, ...`` - best bubble.
         * ``"loop"``: zig-zag layout that flips direction every
           virtual chunk so adjacent logical stages share a rank when
-          possible — good middle ground.
+          possible - good middle ground.
         Args:
             rank: Physical rank index.
             virt: Virtual-stage index on this rank.
@@ -238,13 +238,13 @@ class InterleavedGPipe(Schedule):
 
     Pros over :class:`InterleavedH1`:
 
-    * Simpler activation lifetime — every stage's M activations are
+    * Simpler activation lifetime - every stage's M activations are
       saved until the backward pass starts (O(M x v) per device).
     * Natural pairing with ``lax.remat`` for activation checkpointing.
 
     Cons:
 
-    * Peak memory scales as ``virtual_stages x microbatches`` —
+    * Peak memory scales as ``virtual_stages x microbatches`` -
       large on long pipelines with many microbatches.
 
     Attributes:
@@ -427,7 +427,7 @@ class Interleaved1F1BPlusOne(InterleavedH1):
     def build(self, n_stages: int) -> list[list[Action | None]]:
         """Emit the grid: ``InterleavedH1`` with +1 warmup row prepended.
 
-        Prepends a single-action row — ``(stage 0, virt 0, mb 0)`` —
+        Prepends a single-action row - ``(stage 0, virt 0, mb 0)`` -
         and removes the duplicate FWD of that same action from the
         base :class:`InterleavedH1` schedule to preserve total action
         counts. If ``microbatches < 1`` or the base grid is empty we
@@ -513,8 +513,8 @@ def _build_physical_virtual_1f1b(
 ) -> list[list[Action | None]]:
     """List-schedule virtual 1F1B directly on physical ranks.
 
-    The naive approach — build a 1F1B grid for ``n_logical`` logical
-    stages and remap each cell to its physical rank — leaves bubbles
+    The naive approach - build a 1F1B grid for ``n_logical`` logical
+    stages and remap each cell to its physical rank - leaves bubbles
     whenever two virtual stages on the same rank want the same time
     step. This function avoids that by:
 
@@ -732,8 +732,8 @@ class KimiK2(InterleavedH1):
 
     Compare to:
 
-    * :class:`InterleavedH1` — the base interleaved 1F1B
-    * :class:`Interleaved1F1BPlusOne` — naïve "+1 by prepended row"
+    * :class:`InterleavedH1` - the base interleaved 1F1B
+    * :class:`Interleaved1F1BPlusOne` - naïve "+1 by prepended row"
       variant; structurally adds an idle slot (slower in dispatch-
       bound runtimes).
 

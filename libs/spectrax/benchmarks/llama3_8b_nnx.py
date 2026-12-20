@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Llama 3 8B benchmark — Flax NNX, plain ``jax.jit``.
+"""Llama 3 8B benchmark - Flax NNX, plain ``jax.jit``.
 
 Reference baseline matching :mod:`benchmarks.llama3_8b`'s
 ``--modes jit`` row, written against ``flax.nnx`` instead of
@@ -100,7 +100,7 @@ class Llama3BlockNNX(nnx.Module):
 class Llama3ModelNNX(nnx.Module):
     """All 32 Llama 3 blocks chained together (no embedding / lm_head).
 
-    ``nnx.List`` makes the per-block parameters a proper pytree — a
+    ``nnx.List`` makes the per-block parameters a proper pytree - a
     plain Python list confuses nnx's split/merge.
     """
 
@@ -153,8 +153,8 @@ def _median(xs: list[float]) -> float:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — build the NNX model, run ``--iters`` jitted steps."""
-    parser = argparse.ArgumentParser(description="Llama 3 8B benchmark — Flax NNX, jit")
+    """CLI entry point - build the NNX model, run ``--iters`` jitted steps."""
+    parser = argparse.ArgumentParser(description="Llama 3 8B benchmark - Flax NNX, jit")
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--seq-len", type=int, default=128)
     parser.add_argument("--iters", type=int, default=2)

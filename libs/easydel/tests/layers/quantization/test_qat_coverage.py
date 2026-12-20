@@ -16,8 +16,8 @@
 
 Quantization here is applied at the layers that consult a stamped rule,
 which covers a model only insofar as its weight contractions go through
-those layers. A model that multiplies a parameter by hand — with
-``jnp.einsum``, ``jnp.matmul`` or ``@`` — bypasses the mechanism, and it
+those layers. A model that multiplies a parameter by hand - with
+``jnp.einsum``, ``jnp.matmul`` or ``@`` - bypasses the mechanism, and it
 does so *silently*: the module is stamped like every other one, reports
 itself as quantized, and ignores its plan.
 
@@ -34,7 +34,7 @@ categories that legitimately stay in full precision:
 * **Mixing coefficient projections.** Their narrow outputs feed sigmoid
   gates or a softmax/Sinkhorn residual-stream mixer, not feature channels.
   Preserve the explicit fp32 mixing math rather than quantizing it.
-* **Everything else** — which must be empty.
+* **Everything else** - which must be empty.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def _direct_parameter_contractions() -> dict[tuple[str, str], list[int]]:
 def test_no_unreviewed_weight_matmul_bypasses_the_rules():
     """Every direct parameter contraction must be a reviewed, documented exemption.
 
-    A new one is not necessarily a bug — but it is always a decision,
+    A new one is not necessarily a bug - but it is always a decision,
     because such a site cannot be reached by a quantization rule and will
     silently stay in full precision while reporting itself as quantized.
     """
@@ -151,7 +151,7 @@ quantization targets:
 
 So a quantized convolution is not implemented, and this records the
 decision rather than leaving it implicit. The counts are pinned so that a
-*new* convolution — one that might not fit the reasoning above — fails
+*new* convolution - one that might not fit the reasoning above - fails
 here and gets a fresh decision.
 """
 

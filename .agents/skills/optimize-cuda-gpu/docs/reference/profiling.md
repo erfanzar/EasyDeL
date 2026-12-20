@@ -78,7 +78,7 @@ cmake --build libs/ejkernel/ejkernel/kernels/_cuda/quantized_matmul/_build --ver
 
 Watch `stack frame` / `spill stores` / `spill loads` after any `__launch_bounds__` or tile change.
 
-## 2. Timing — `benchmark_suite.py` & `ejkernel.benchmarks.Benchmark`
+## 2. Timing - `benchmark_suite.py` & `ejkernel.benchmarks.Benchmark`
 
 Always force `platform="cuda"` (or `EJKERNEL_BENCH_PLATFORMS=xla,cuda,...`) so `Executor._prefer_cuda_cfg` /
 `detect_platform` does not route `auto` to `Platform.CUTE`:
@@ -100,7 +100,7 @@ and reports `mean_ms`, `median_ms`, `min_ms`, `max_ms`, and `std_ms` (plus `*_bw
 divide total elapsed time by `ITERS` and mislabel the arithmetic mean as median or min; collect per-iteration samples
 with `jax.block_until_ready()` if writing a custom probe.
 
-## 3. Nsight Compute (`ncu`) — Per-Kernel Attribution on JAX
+## 3. Nsight Compute (`ncu`) - Per-Kernel Attribution on JAX
 
 ```bash
 # 1) Discover exact mangled kernel names in your JAX script:
@@ -127,9 +127,9 @@ EJKERNEL_AUTOTUNE_POLICY=heuristics \
 
 Read `ncu` sections in this order:
 
-1. **GPU Speed Of Light Throughput (`SpeedOfLight`)** — compare **Compute (SM) %** vs **Memory %** of peak and check the
+1. **GPU Speed Of Light Throughput (`SpeedOfLight`)** - compare **Compute (SM) %** vs **Memory %** of peak and check the
    roofline chart. The higher percentage names the primary bound.
-2. **Memory Workload Analysis (`MemoryWorkloadAnalysis`)** — check **sectors/request**, L1/L2 hit rates, and
+2. **Memory Workload Analysis (`MemoryWorkloadAnalysis`)** - check **sectors/request**, L1/L2 hit rates, and
    **shared-memory bank conflicts**.
    - Hardware rule: one NVIDIA GPU memory sector is **32 bytes**, and one cache line is **128 bytes = 4 sectors**.
    - Perfect coalescing for a 32-thread warp:
@@ -139,11 +139,11 @@ Read `ncu` sections in this order:
      - 128-bit (`float4`/`int4`, 512 B/warp) = **16 sectors/request**
    - **32 sectors/request** on 32-bit loads means every thread touched a separate 32-byte sector (1024 B fetched for
      128 B used = **8x overfetch**, worst-case scattered access).
-3. **Occupancy (`Occupancy`)** — achieved vs theoretical occupancy and the limiting resource (registers, shared memory,
+3. **Occupancy (`Occupancy`)** - achieved vs theoretical occupancy and the limiting resource (registers, shared memory,
    or block size).
-4. **Scheduler / Warp State Statistics (`SchedulerStats`, `WarpStateStats`)** — top stall reasons (`Long Scoreboard` =
+4. **Scheduler / Warp State Statistics (`SchedulerStats`, `WarpStateStats`)** - top stall reasons (`Long Scoreboard` =
    waiting on global/L2 loads, `Short Scoreboard` = SMEM/local/SFU, `MIO Throttle`, `Barrier`, `Math Pipe Throttle`).
-5. **Source Counters (`SourceCounters`)** — per-line stalls, branch divergence, and local-memory traffic (spills),
+5. **Source Counters (`SourceCounters`)** - per-line stalls, branch divergence, and local-memory traffic (spills),
    correlated to `.cu` lines via `-lineinfo`.
 
 Useful targeted metrics (`ncu --metrics ...`):
@@ -158,7 +158,7 @@ launch__registers_per_thread                                  # registers/thread
 smsp__sass_average_branch_targets_threads_uniform.pct         # branch uniformity %
 ```
 
-## 4. Nsight Systems (`nsys`) & JAX Profiler — Timeline / FFI Overhead
+## 4. Nsight Systems (`nsys`) & JAX Profiler - Timeline / FFI Overhead
 
 ```bash
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu \
@@ -175,7 +175,7 @@ For JAX-level trace inspection (XLA scopes + `EJKERNEL_OPS_STAMP=hash|json`), us
 `ejkernel.ops.execution.profiler.Profiler` (`libs/ejkernel/ejkernel/ops/execution/profiler.py`) or
 `ejkernel.loggings.{ignite_profiler,extinguish_profiler,create_step_profiler}` (`libs/ejkernel/ejkernel/loggings.py`).
 
-## 5. Correctness — `compute-sanitizer` on JAX GPU Tests
+## 5. Correctness - `compute-sanitizer` on JAX GPU Tests
 
 Run `compute-sanitizer` on a focused JAX GPU test **before** trusting any speedup (disable preallocation and command
 buffers):

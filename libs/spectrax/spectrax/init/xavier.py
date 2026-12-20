@@ -30,11 +30,11 @@ def _fan_in_fan_out(shape: Shape) -> tuple[int, int]:
     Follows the conventions used by mainstream frameworks
     (PyTorch / Flax / TF):
 
-    * Scalar shape ``()`` — both fans collapse to ``1``.
-    * 1-D shape ``(n,)`` — both fans equal ``n`` (typical of bias-like
+    * Scalar shape ``()`` - both fans collapse to ``1``.
+    * 1-D shape ``(n,)`` - both fans equal ``n`` (typical of bias-like
       vectors that have no clear in/out role).
-    * 2-D shape ``(in, out)`` — dense-layer fans.
-    * 3-D-or-higher shape ``(*kernel_spatial, in, out)`` — convolution
+    * 2-D shape ``(in, out)`` - dense-layer fans.
+    * 3-D-or-higher shape ``(*kernel_spatial, in, out)`` - convolution
       fans, with the receptive-field volume (product of leading kernel
       dims) folded into both ``fan_in`` and ``fan_out``.
 
@@ -99,7 +99,7 @@ def xavier_normal(gain: float = 1.0) -> Initializer:
     """Glorot-normal initializer (Glorot & Bengio, 2010).
 
     Draws from ``N(0, std**2)`` with
-    ``std = gain * sqrt(2 / (fan_in + fan_out))`` — the normal counterpart
+    ``std = gain * sqrt(2 / (fan_in + fan_out))`` - the normal counterpart
     of :func:`xavier_uniform`.
 
     Args:

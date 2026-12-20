@@ -5,21 +5,21 @@
 """Bounded, leak-free TensorStore checkpoint I/O helpers.
 
 Provides:
-* :func:`release_host_memory` — returns freed heap pages to the OS under both
+* :func:`release_host_memory` - returns freed heap pages to the OS under both
   preloaded ``libtcmalloc`` (``MallocExtension_ReleaseFreeMemory``) and glibc
   (``malloc_trim(0)``).
-* :func:`zero_cache_context` — a TensorStore :class:`~tensorstore.Context` with
+* :func:`zero_cache_context` - a TensorStore :class:`~tensorstore.Context` with
   zero-byte cache pools so one-shot checkpoint reads and writes never pin
   arrays permanently in JAX's module-global 10 GB ``_TS_CONTEXT``.
-* :func:`transfer_shard_to_host_no_leak` / :func:`patched_shard_transfer` —
+* :func:`transfer_shard_to_host_no_leak` / :func:`patched_shard_transfer` -
   stages shard-to-host copies through an ephemeral ``may_alias=False``
   ``pinned_host`` buffer and deletes that buffer immediately once the host
   copy is materialized, preventing persistent host-value caching on live
   ``pinned_host`` PJRT buffers.
-* :func:`plan_replica_writes` — deterministically load-balances replicated
+* :func:`plan_replica_writes` - deterministically load-balances replicated
   leaves across all replicas so every data-parallel replica shares checkpoint
   write memory and I/O equally instead of concentrating 100% on ``replica_id=0``.
-* :func:`bounded_serialize_zarr` — streams per-array zarr writes under a strict
+* :func:`bounded_serialize_zarr` - streams per-array zarr writes under a strict
   per-process in-flight byte budget, committing each array before releasing its
   budget and reclaiming host heap pages afterwards.
 """
