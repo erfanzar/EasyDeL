@@ -758,6 +758,23 @@
 .governance-row-error {
   margin: 0;
 }
+/* Governance panels have no body padding: inset the forms to the table text edge, and let the
+   inline form's divider span the panel while its fields keep the 640px column. */
+.governance-inline-form,
+.governance-form {
+  max-width: none;
+  padding: 0 var(--space-4) var(--space-4);
+}
+.governance-form {
+  padding-top: var(--space-4);
+}
+.governance-inline-form > *,
+.governance-form > * {
+  max-width: 640px;
+}
+.governance-inline-form > .storage-subhead {
+  padding-inline: 0;
+}
 @media (max-width: 900px) {
   .settings-layout-nav {
     grid-template-columns: minmax(0, 1fr);
