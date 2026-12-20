@@ -19,15 +19,24 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import click
+import httpx
 
+from eyvan.sdk.client.endpoint import ControlPlaneEndpoint
 from eyvan.sdk.commands import common
+from eyvan.sdk.commands.http import EyvanApiError
 
 if tp.TYPE_CHECKING:
     from datetime import datetime
 
+    from eyvan._internal.json_types import JsonObject, JsonValue
     from eyvan.sdk.commands.state import CliSession
 
 REDACTED = "<redacted>"
+_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_TOKEN_GUIDANCE = (
+    "Team agent tokens expire after 90 days by default. Check expiry with `eyvan tokens list`; "
+    "revoke unused or exposed tokens with `eyvan tokens revoke TOKEN_ID`."
+)
 _MIB = 1_048_576
 _PORTABLE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TABLE_HEADER = re.compile(r"^\s*\[(\[?)([^\[\]]+)\](\]?)\s*(?:#.*)?$")
@@ -150,23 +159,56 @@ CLIENTS: tp.Final[dict[str, McpClient]] = {
 }
 
 
-def _team_mode(session: CliSession) -> bool:
+def mcp_endpoint(url: str) -> ControlPlaneEndpoint:
+    """Validate before constructing the authenticated CLI client or probing from an embedded session."""
     try:
-        p = session.client.request("GET", "/api/v1/team/status")
-    except click.ClickException as exc:
-        raise click.ClickException(f"could not ask {session.base_url} whether it runs team mode: {exc}") from exc
+        endpoint = ControlPlaneEndpoint.parse(url)
+    except ValueError:
+        raise click.ClickException("Use an HTTP(S) --url without credentials, query or fragment.") from None
+    if urlsplit(endpoint.url).scheme != "https" and not endpoint.is_loopback:
+        raise click.ClickException("Use HTTPS for MCP --url; plain HTTP is allowed only on loopback.")
+    return endpoint
+
+
+def _request(
+    session: CliSession,
+    stage: str,
+    method: str,
+    path: str,
+    *,
+    body: JsonObject | None = None,
+    headers: dict[str, str] | None = None,
+) -> JsonValue:
+    # Transport exceptions may contain a response body or a URL with secrets.
+    try:
+        return session.client.request(method, path, json=body, headers=headers)
+    except (click.ClickException, httpx.HTTPError, OSError, ValueError, RecursionError) as exc:
+        if isinstance(exc, EyvanApiError) and exc.status_code in (401, 403):
+            hint = "check access and token expiry or revocation; sign in with `eyvan login`"
+        else:
+            hint = "check --url, connectivity and plane version; verify access with `eyvan login` on team planes"
+        raise click.ClickException(f"{stage} failed: {hint}.") from None
+
+
+def _team_mode(session: CliSession) -> bool:
+    mcp_endpoint(session.base_url)
+    p = _request(session, "Team status", "GET", "/api/v1/team/status")
     return isinstance(p, dict) and p.get("team_mode") is True
+
+
+def _scope_headers(session: CliSession) -> dict[str, str]:
+    return {k: v for k, v in (("X-Eyvan-Org", session.org_id), ("X-Eyvan-Project", session.project_id)) if v}
 
 
 def _build_entry(session: CliSession, *, team_mode: bool, token: str | None = None) -> dict[str, tp.Any]:
     url = session.base_url.rstrip("/") + "/api/v1/mcp"
     ident = session.identity
-    scope = {k: v for k, v in (("X-Eyvan-Org", session.org_id), ("X-Eyvan-Project", session.project_id)) if v}
+    scope = _scope_headers(session)
     if team_mode or ident.token is not None:
         headers = {"Authorization": f"Bearer {REDACTED if token is None else token}", **scope}
     else:
         if not ident.dev_user:
-            raise click.ClickException(f"{session.base_url}: no dev identity; sign in with `eyvan login` or --user")
+            raise click.ClickException("no dev identity; sign in with `eyvan login` or --user")
         headers = {"X-Eyvan-User": ident.dev_user, "X-Eyvan-Roles": ",".join(ident.dev_roles), **scope}
         if ident.local_development_credential:
             from eyvan.server.local.auth import LOCAL_DEVELOPMENT_CREDENTIAL_HEADER as DEV_HDR
@@ -262,6 +304,103 @@ def _select(client_key: str | None, xerxes: bool, name: str, *, required: bool) 
     return client
 
 
+def _context_scope(result: JsonObject, session: CliSession) -> JsonObject | None:
+    """Only disclose the two scope IDs, never arbitrary context fields or tool errors."""
+    invalid = click.ClickException("Invalid get_context response; check the plane version and your org/project access.")
+    context = result.get("structuredContent")
+    if context is None:
+        blocks = result.get("content")
+        if not isinstance(blocks, list) or not blocks or not isinstance(blocks[0], dict):
+            raise invalid
+        text = blocks[0].get("text")
+        if blocks[0].get("type") != "text" or not isinstance(text, str):
+            raise invalid
+        try:
+            context = json.loads(text)
+        except (ValueError, RecursionError):
+            raise invalid from None
+    if not isinstance(context, dict) or "scope" not in context:
+        raise invalid
+    if (scope := context["scope"]) is None:
+        return None
+    if not isinstance(scope, dict):
+        raise invalid
+    safe: JsonObject = {}
+    secrets = (session.identity.token, session.identity.local_development_credential)
+    for key in ("org_id", "project_id"):
+        value = scope.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value):
+            raise invalid
+        if "eyv_" in value or any(secret and secret in value for secret in secrets):
+            raise invalid
+        safe[key] = value
+    return safe
+
+
+def _probe(session: CliSession) -> tuple[str, int, JsonObject | None]:
+    from eyvan._version import __version__
+
+    mcp_endpoint(session.base_url)
+    headers = {"Accept": "application/json, text/event-stream", **_scope_headers(session)}
+
+    def rpc(mid: int, method: str, params: JsonObject) -> JsonObject:
+        stage = "get_context" if method == "tools/call" else method
+        body: JsonObject = {"jsonrpc": "2.0", "id": mid, "method": method, "params": params}
+        reply = _request(session, stage, "POST", "/api/v1/mcp", body=body, headers=headers)
+        if (
+            not isinstance(reply, dict)
+            or reply.get("jsonrpc") != "2.0"
+            or type(reply.get("id")) is not int
+            or reply["id"] != mid
+            or "error" in reply
+            or not isinstance(result := reply.get("result"), dict)
+            or result.get("isError", False) is not False
+        ):
+            raise click.ClickException(f"{stage} failed; check the plane's MCP version and your org/project access.")
+        return result
+
+    info: JsonObject = {"name": "eyvan-cli", "version": __version__}
+    init = rpc(1, "initialize", {"protocolVersion": _PROTOCOLS[0], "capabilities": {}, "clientInfo": info})
+    version = init.get("protocolVersion")
+    if not isinstance(version, str) or version not in _PROTOCOLS:
+        raise click.ClickException("initialize returned an unsupported protocol; update the CLI or plane.")
+    headers["MCP-Protocol-Version"] = version
+    tools = rpc(2, "tools/list", {}).get("tools")
+    if not isinstance(tools, list) or not any(isinstance(t, dict) and t.get("name") == "get_context" for t in tools):
+        raise click.ClickException("tools/list did not advertise get_context; check --url and update the Eyvan plane.")
+    result = rpc(3, "tools/call", {"name": "get_context", "arguments": {}})
+    return version, len(tools), _context_scope(result, session)
+
+
+@mcp.command("doctor")
+@common.json_option("Report MCP readiness as JSON.")
+@click.pass_obj
+def mcp_doctor(session: CliSession, as_json: bool) -> None:
+    """Check MCP with the CLI identity, without writing config or creating tokens."""
+    try:
+        version, count, scope = _probe(session)
+    except click.ClickException as exc:
+        if not as_json:
+            raise
+        common.emit_json({"ok": False, "error": exc.message})
+        raise click.exceptions.Exit(1) from None
+    hint = "No unique scope. Run `eyvan --org ORG --project PROJECT mcp doctor` before installing."
+    if as_json:
+        common.emit_json(
+            {
+                "ok": True,
+                "protocol_version": version,
+                "tool_count": count,
+                "scope": scope,
+                "guidance": _TOKEN_GUIDANCE if scope else f"{hint} {_TOKEN_GUIDANCE}",
+            }
+        )
+        return
+    click.echo(f"MCP OK (CLI identity): initialize {version}, tools/list ({count} tools), get_context.")
+    click.echo(f"Scope: {scope['org_id']}/{scope['project_id']}" if scope else hint)
+    click.echo(_TOKEN_GUIDANCE)
+
+
 @mcp.command("config")
 @_client_options
 @common.json_option("Print only the JSON entry.")
@@ -276,6 +415,7 @@ def mcp_config(session: CliSession, client_key: str | None, xerxes: bool, name: 
     click.echo(client.snippet(name, entry))
     if team_mode:
         click.echo(f"the bearer is redacted; `eyvan mcp install --client {client.key}` mints a token", err=True)
+        click.echo(_TOKEN_GUIDANCE, err=True)
     else:
         ex = " and local dev credential (redacted)" if REDACTED in str(entry) else ""
         click.echo(f"development-auth plane: no team token is needed; entry carries CLI identity headers{ex}", err=True)
@@ -298,13 +438,14 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
     client = _select(opts["client_key"], opts["xerxes"], opts["name"], required=True)
     path = Path(opts["path_text"]).expanduser() if opts["path_text"] else client.default_path()
     raw, doc = client.load(path)
-    if client.has_entry(doc, name) and not opts["yes"]:
+    replacing = client.has_entry(doc, name)
+    if replacing and not opts["yes"]:
         raise click.ClickException(f"{path} already has an MCP server named {name!r}; pass --yes to replace it")
     team_mode = _team_mode(session)
     if team_mode and session.identity.token is None:
-        raise click.ClickException(f"{session.base_url} runs team mode; sign in first with `eyvan login`")
+        raise click.ClickException("this plane runs team mode; sign in first with `eyvan login`")
     if not team_mode and session.identity.token is not None:
-        raise click.ClickException(f"{session.base_url} is not team mode; use `eyvan mcp config`")
+        raise click.ClickException("this plane is not team mode; use `eyvan mcp config`")
     preview = client.shape(_build_entry(session, team_mode=team_mode))
     client.render(raw, doc, name, preview)
     notes = []
@@ -317,15 +458,20 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
             tname = agent_token_name(client.key, socket.gethostname())
             days = opts["expires_in_days"]
             no_exp = opts["no_expiry"]
-            body = {"name": tname, "expires_in_days": None if no_exp else days}
-            p = session.client.request("POST", "/api/v1/team/tokens", json=body)
+            body: JsonObject = {"name": tname, "expires_in_days": None if no_exp else days}
+            p = _request(session, "Token creation", "POST", "/api/v1/team/tokens", body=body)
             rec = r if isinstance(p, dict) and isinstance(r := p.get("record"), dict) else {}
-            minted = {"id": rec.get("id") or None, "name": rec.get("name", tname)}
-            if not isinstance(secret := p.get("token") if isinstance(p, dict) else None, str):
+            tid = rec.get("id")
+            if not isinstance(tid, str) or not re.fullmatch(r"tok_[a-f0-9]{1,64}", tid):
+                raise click.ClickException("invalid token record; check `eyvan tokens list` and revoke any new token")
+            minted = {"id": tid, "name": tname}
+            secret = p.get("token") if isinstance(p, dict) else None
+            if not isinstance(secret, str) or not secret.strip():
                 raise click.ClickException("the plane returned an unexpected answer when minting the token")
             life = "never expires" if no_exp else f"expires in {days} days"
-            tid = minted["id"]
-            notes.append(f"minted token {tid} ({minted['name']}, {life}); revoke: `eyvan tokens revoke {tid}`")
+            notes.append(f"minted token {tid} ({tname}, {life}); revoke: `eyvan tokens revoke {tid}`")
+            if replacing:
+                notes.append("Replacing the entry does not revoke the previous token; review `eyvan tokens list`.")
         else:
             secret = session.identity.local_development_credential or ""
             notes.append("development-auth plane: no team token is needed and none was minted")
@@ -336,7 +482,7 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
     except BaseException as exc:
         if minted and (tid := minted.get("id")):
             try:
-                session.client.request("DELETE", f"/api/v1/team/tokens/{tid}")
+                _request(session, "Token revocation", "DELETE", f"/api/v1/team/tokens/{tid}")
                 cleanup.append(f"revoked {tid} again because the install did not finish")
             except click.ClickException:
                 cleanup.append(f"could not revoke {tid}; revoke with `eyvan tokens revoke {tid}`")
@@ -350,6 +496,9 @@ def mcp_install(session: CliSession, **opts: tp.Any) -> None:
     finally:
         secret = None
         text = ""
+    if urlsplit(session.base_url).scheme == "https":
+        notes.append("If the plane uses a private CA, configure trust separately in the agent; CLI trust is not copied.")
+    notes.append("Check the CLI identity with `eyvan mcp doctor`; ask the restarted agent to call get_context.")
     if opts["as_json"]:
         out = {"client": client.key, "path": str(path), "name": name, "entry": preview, "token": minted, "notes": notes}
         return common.emit_json(out)
@@ -367,4 +516,4 @@ def register_mcp_commands(group: click.Group) -> None:
     group.add_command(mcp)
 
 
-__all__ = ("CLIENTS", "register_mcp_commands")
+__all__ = ("CLIENTS", "mcp_endpoint", "register_mcp_commands")

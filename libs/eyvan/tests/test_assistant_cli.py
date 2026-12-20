@@ -186,8 +186,9 @@ def test_size_and_requests_commands(plane, tmp_path) -> None:
     request_id = filed.output.split()[-1]
     listed = CliRunner().invoke(cli.main, [*ALICE, "requests", "list"])
     assert request_id in listed.output and "open" in listed.output
-    refused = CliRunner().invoke(cli.main, [*ALICE, "requests", "approve", request_id])
-    assert refused.exit_code != 0
+    for decision in ("approve", "decline"):
+        refused = CliRunner().invoke(cli.main, [*ADMIN, "requests", decision, request_id])
+        assert refused.exit_code != 0 and "dashboard" in refused.output
     withdrawn = CliRunner().invoke(cli.main, [*ALICE, "requests", "withdraw", request_id])
     assert withdrawn.exit_code == 0, withdrawn.output
     assert f"{request_id} withdrawn" in withdrawn.output

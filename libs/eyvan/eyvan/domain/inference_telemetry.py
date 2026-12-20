@@ -56,6 +56,8 @@ class ReplicaTelemetrySample:
     raw_prefix_hits: float | None = None
     raw_prefix_queries: float | None = None
     raw_gen_tokens: float | None = None
+    # Separate evidence from numeric defaults consumed by the live controller.
+    observed_metrics: frozenset[str] = frozenset()
 
 
 def _finite_float(value: Any) -> float | None:
@@ -71,6 +73,10 @@ def _first_finite(doc: dict[str, Any], *keys: str) -> float | None:
 
 def _nonneg_int(value: Any, default: int = 0) -> int:
     return default if (f := _finite_float(value)) is None else max(0, round(f))
+
+
+def _observed(value: object) -> bool:
+    return (f := _finite_float(value)) is not None and f >= 0
 
 
 def _clamp_ratio(value: float | None) -> float | None:
@@ -135,16 +141,28 @@ def _parse_esurge_json(
     kv_ratios = []
     agg_tps = 0.0
     has_engine_metrics = False
+    observed: set[str] = set()
+    complete = {"running_requests", "waiting_requests", "active_tokens"}
+    engine_count = tps_count = 0
 
     if isinstance(engine_metrics := payload.get("engine_metrics"), dict):
+        engine_count = len(engine_metrics)
         for entry in engine_metrics.values():
             if not isinstance(entry, dict):
+                complete.clear()
                 continue
             has_engine_metrics = True
+            for name in ("running_requests", "waiting_requests"):
+                if not _observed(entry.get(name)):
+                    complete.discard(name)
             agg_running += _nonneg_int(entry.get("running_requests"), 0)
             waiting += _nonneg_int(entry.get("waiting_requests"), 0)
             if isinstance(phase := entry.get("phase"), dict):
                 active_tokens += _nonneg_int(phase.get("prefill_tokens"), 0) + _nonneg_int(phase.get("decode_tokens"), 0)
+            if not isinstance(phase, dict) or not all(
+                _observed(phase.get(k)) for k in ("prefill_tokens", "decode_tokens")
+            ):
+                complete.discard("active_tokens")
             if isinstance(agg := entry.get("aggregate"), dict):
                 if (hit := _clamp_ratio(_first_finite(agg, "token_cache_hit_rate", "cache_hit_rate"))) is not None:
                     hit_rates.append(hit)
@@ -152,6 +170,7 @@ def _parse_esurge_json(
                     ttfts_ms.append(ttft_s * 1000.0)
                 if (out_tps := _first_finite(agg, "output_tps", "decode_tps")) is not None and out_tps >= 0.0:
                     agg_tps += out_tps
+                    tps_count += 1
             used = _finite_float(entry.get("cache_pages_used"))
             total = _finite_float(entry.get("cache_pages_total"))
             if used is not None and total is not None and total > 0.0:
@@ -160,9 +179,21 @@ def _parse_esurge_json(
                 kv_ratios.append(clamped_kv)
 
     if has_engine_metrics:
+        observed.update(complete)
+        if len(kv_ratios) == engine_count:
+            observed.add("kv_cache_utilization")
+        if len(ttfts_ms) == engine_count:
+            observed.add("ttft_ms_ewma")
+        if len(hit_rates) == engine_count:
+            observed.add("engine_cache_hit_rate")
         running = max(running, agg_running)
         if agg_tps > 0.0:
             tps = agg_tps
+
+    if _observed(tps) and (agg_tps == 0 or tps_count == engine_count):
+        observed.add("tokens_per_second")
+    if _observed(payload.get("active_requests")) and running == _nonneg_int(payload.get("active_requests")):
+        observed.add("running_requests")
 
     max_slots: int | None = None
     if isinstance(health_payload, dict):
@@ -172,8 +203,16 @@ def _parse_esurge_json(
         waiting = max(waiting, _nonneg_int(health_payload.get("pending_requests"), 0))
         if (slots_max := _nonneg_int(health_payload.get("max_generation_slots"), 0)) > 0:
             max_slots = slots_max
+            observed.add("max_generation_slots")
+        for field, key, value in (
+            ("running_requests", "running_requests", running),
+            ("waiting_requests", "pending_requests", waiting),
+        ):
+            if _observed(health_payload.get(key)) and value == _nonneg_int(health_payload.get(key)):
+                observed.add(field)
 
     return ReplicaTelemetrySample(
+        observed_metrics=frozenset(observed),
         running_requests=running,
         waiting_requests=waiting,
         kv_cache_utilization=_mean(kv_ratios),
@@ -194,15 +233,9 @@ def _first_metric(metrics: dict[str, float], *names: str) -> float | None:
 def _parse_prometheus_metrics(
     metrics: dict[str, float], *, prev: ReplicaTelemetrySample | None = None, observed_at: datetime | None = None
 ) -> ReplicaTelemetrySample:
-    running = _nonneg_int(
-        _first_metric(metrics, "esurge_running_requests", "vllm:num_requests_running", "sglang:num_running_reqs")
-    )
-    waiting = _nonneg_int(
-        _first_metric(metrics, "esurge_waiting_requests", "vllm:num_requests_waiting", "sglang:num_queue_reqs")
-    )
-    active_tokens = _nonneg_int(
-        _first_metric(metrics, "esurge_scheduled_tokens", "esurge_batch_size", "sglang:num_used_tokens")
-    )
+    running = _first_metric(metrics, "esurge_running_requests", "vllm:num_requests_running", "sglang:num_running_reqs")
+    waiting = _first_metric(metrics, "esurge_waiting_requests", "vllm:num_requests_waiting", "sglang:num_queue_reqs")
+    active_tokens = _first_metric(metrics, "esurge_scheduled_tokens", "esurge_batch_size", "sglang:num_used_tokens")
     pages_used = metrics.get("esurge_cache_pages_used")
     pages_total = metrics.get("esurge_cache_pages_total")
     kv_util = (
@@ -263,11 +296,22 @@ def _parse_prometheus_metrics(
     ):
         tps = (raw_gen - prev.raw_gen_tokens) / dt
 
+    readings = {
+        "running_requests": running,
+        "waiting_requests": waiting,
+        "active_tokens": active_tokens,
+        "kv_cache_utilization": kv_util,
+        "tokens_per_second": tps,
+        "engine_cache_hit_rate": hit_rate,
+        "ttft_ms_ewma": ttft_s,
+        "tpot_ms_ewma": tpot_s,
+    }
     return ReplicaTelemetrySample(
-        running_requests=running,
-        waiting_requests=waiting,
+        observed_metrics=frozenset(k for k, v in readings.items() if _observed(v)),
+        running_requests=_nonneg_int(running),
+        waiting_requests=_nonneg_int(waiting),
         kv_cache_utilization=kv_util,
-        active_tokens=active_tokens,
+        active_tokens=_nonneg_int(active_tokens),
         tokens_per_second=tps,
         engine_cache_hit_rate=hit_rate,
         ttft_ms_ewma=None if ttft_s is None else ttft_s * 1000.0,
@@ -294,7 +338,18 @@ def merge_telemetry_samples(
     def pick(a: float | None, b: float | None) -> float | None:
         return b if a is None else a
 
+    # Follow the same source selection as the values, including ties at zero.
+    observed = set()
+    for key in primary.observed_metrics | secondary.observed_metrics:
+        a, b = getattr(primary, key), getattr(secondary, key)
+        if key in {"running_requests", "waiting_requests", "active_tokens"}:
+            if (a >= b and key in primary.observed_metrics) or (b >= a and key in secondary.observed_metrics):
+                observed.add(key)
+        elif key in (secondary.observed_metrics if a is None else primary.observed_metrics):
+            observed.add(key)
+
     return ReplicaTelemetrySample(
+        observed_metrics=frozenset(observed),
         running_requests=max(primary.running_requests, secondary.running_requests),
         waiting_requests=max(primary.waiting_requests, secondary.waiting_requests),
         kv_cache_utilization=pick(primary.kv_cache_utilization, secondary.kv_cache_utilization),

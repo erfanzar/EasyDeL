@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from eyvan._internal.json_types import model_json
 from eyvan.artifacts import StoredCallableArtifact
+from eyvan.capacity.intent import CapacityDecision, CapacityIntent
 from eyvan.records import (
     AuditEvent,
     BudgetRecord,
@@ -40,11 +41,13 @@ from eyvan.sdk.client.requests import (
     pool_workload_request,
     stored_callable_artifact,
     workload_list_params,
+    workload_request_json,
 )
 from eyvan.sdk.client.transport import EyvanUnavailableError, SyncApiTransport, read_deadline
 from eyvan.sdk.client.types import QueryParams
 from eyvan.server.api.schemas import (
     CapacityPoolResponse,
+    CapacityResolveRequest,
     StorageStatusResponse,
     WorkloadEstimateRequest,
     WorkloadSubmitRequest,
@@ -93,7 +96,11 @@ class EyvanClient:
 
     def submit_workload(self, request: WorkloadSubmitRequest, *, idempotency_key: str | None = None) -> WorkloadRecord:
         return self._mutate_model(
-            "POST", "/api/v1/workloads", WorkloadRecord, json=model_json(request), idempotency_key=idempotency_key
+            "POST",
+            "/api/v1/workloads",
+            WorkloadRecord,
+            json=workload_request_json(request),
+            idempotency_key=idempotency_key,
         )
 
     def estimate_workload(self, request: WorkloadEstimateRequest) -> WorkloadEstimate:
@@ -194,6 +201,14 @@ class EyvanClient:
             params=workload_list_params(org_id=org_id, project_id=project_id, state=state),
         )
 
+    def resolve_capacity(self, *, org_id: str, project_id: str, capacity: CapacityIntent) -> CapacityDecision:
+        """Preview an exact capacity request in the given scope without reserving it."""
+        request = CapacityResolveRequest(org_id=org_id, project_id=project_id, capacity=capacity)
+        response = self._transport.request_checked(
+            "POST", "/api/v1/capacity/resolve", json=model_json(request, exclude_none=True)
+        )
+        return CapacityDecision.model_validate(response.json())
+
     def list_capacity(
         self,
         *,
@@ -201,9 +216,14 @@ class EyvanClient:
         project_id: str,
         accelerator_type: str | None = None,
         capacity_class: CapacityClass | None = None,
+        legacy_only: bool = False,
     ) -> list[CapacityPoolResponse]:
         params = capacity_list_params(
-            org_id=org_id, project_id=project_id, accelerator_type=accelerator_type, capacity_class=capacity_class
+            org_id=org_id,
+            project_id=project_id,
+            accelerator_type=accelerator_type,
+            capacity_class=capacity_class,
+            legacy_only=legacy_only,
         )
         return [
             CapacityPoolResponse.model_validate(item)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -38,9 +39,44 @@ def test_from_env_defaults_apply_without_any_variables() -> None:
     assert settings.preemption_stop_grace_s == 300
     assert settings.outbox_claim_ttl_s == 90
     assert settings.controller_enabled is True
+    assert settings.reservations_enabled is False
     assert settings.dev_auth_enabled is False
     assert settings.trusted_callable_projects == ()
     assert settings.agent_shared_secret is None
+
+
+@pytest.mark.parametrize(
+    ("value", "enabled"),
+    [("1", True), ("True", True), ("YES", True), ("on", True), ("off", False), ("0", False), ("unknown", False)],
+)
+def test_from_env_reservations_require_explicit_opt_in(
+    monkeypatch: pytest.MonkeyPatch, value: str, enabled: bool
+) -> None:
+    monkeypatch.setenv("EYVAN_RESERVATIONS_ENABLED", value)
+    assert EyvanSettings.from_env().reservations_enabled is enabled
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_team_daemon_startup_honors_reservation_opt_in(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, enabled: bool
+) -> None:
+    from eyvan.server.api.app import create_local_daemon_app
+    from eyvan.server.api.server_bind import ServerBindPolicy
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if enabled:
+        monkeypatch.setenv("EYVAN_RESERVATIONS_ENABLED", "true")
+    app = create_local_daemon_app(
+        server_bind=ServerBindPolicy.from_host("127.0.0.1"),
+        port=19086,
+        public_url="http://127.0.0.1:19086",
+        local_state_path=tmp_path / "control-plane.json",
+        local_artifact_token_key_path=tmp_path / "artifact-token.key",
+        artifact_store_uri=str(tmp_path / "managed-artifacts"),
+        team=True,
+    )
+    assert app.state.service.governance_enabled is True
+    assert app.state.service.reservations_enabled is enabled
 
 
 def test_from_env_parses_intervals_and_ttls_with_documented_types(monkeypatch: pytest.MonkeyPatch) -> None:

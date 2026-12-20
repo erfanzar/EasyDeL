@@ -576,7 +576,8 @@ def test_sqlalchemy_metadata_and_table_specs_consistency() -> None:
     from eyvan.server.persistence.sqlalchemy import _TABLE_SPECS
     from eyvan.server.persistence.sqlalchemy_models import Base
 
-    assert len(Base.metadata.tables) == 40
+    assert len(Base.metadata.tables) == 44
+    assert {"workload_watches", "alert_acks", "local_grants", "cell_reservations"} <= Base.metadata.tables.keys()
     for name, spec in _TABLE_SPECS.items():
         assert name in Base.metadata.tables
         tbl = Base.metadata.tables[name]

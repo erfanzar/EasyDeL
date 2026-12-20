@@ -78,17 +78,16 @@ afterEach(() => {
 });
 
 describe("ResearchPlanCard reading freshness", () => {
-  it("ignores a refresh that started before Approve and resolved after it", async () => {
+  it("never approves from an assistant summary, even after a refresh", async () => {
     const slow = deferred<ResearchPlanSummary>();
     const refresh = vi.fn(() => slow.promise);
-    renderCard({ refresh });
-    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-    fireEvent.click(screen.getByRole("button", { name: "Confirm approve" }));
-    await waitFor(() => expect(state()).toBe("approved"));
-    await act(async () => slow.resolve(PLAN));
-    expect(state()).toBe("approved");
+    const { props } = renderCard({ refresh });
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
+    await act(async () => slow.resolve(PLAN));
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.getByText(/review the full plan in research/i)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open in Research" }).getAttribute("href")).toBe(`#/research/${PLAN.id}`);
+    expect(props.approve).not.toHaveBeenCalled();
   });
 
   it("ignores a reading older than the one shown even when it was not aborted", async () => {
@@ -102,7 +101,7 @@ describe("ResearchPlanCard reading freshness", () => {
     expect(state()).toBe("stopping");
   });
 
-  it("tells you a saved card's reading failed and hides Approve until one succeeds", async () => {
+  it("tells you a saved card's reading failed and keeps approval on the detail page after retry", async () => {
     const refresh = vi
       .fn<NonNullable<ResearchPlanCardProps["refresh"]>>()
       .mockRejectedValueOnce(new Error("Eyvan API request failed with 503"))
@@ -114,8 +113,8 @@ describe("ResearchPlanCard reading freshness", () => {
     // Withdraw stays: the plane refuses it safely if the plan already moved on.
     expect(screen.getByRole("button", { name: "Withdraw" })).toBeTruthy();
     fireEvent.click(within(note).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: "Approve" })).toBeTruthy();
-    expect(screen.queryByText(/Couldn't read this plan's current state/)).toBeNull();
+    await waitFor(() => expect(screen.queryByText(/Couldn't read this plan's current state/)).toBeNull());
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   });
 
   it("says so when a saved card has no way to read the current state", async () => {
@@ -130,7 +129,7 @@ describe("ResearchPlanCard reading freshness", () => {
     renderCard({ saved: true, refresh: () => pending.promise });
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     await act(async () => pending.resolve(PLAN));
-    expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   });
 
   it("polls an active plan while mounted and visible, and stops once it settles", async () => {
@@ -180,6 +179,25 @@ describe("ResearchPlanCard reading freshness", () => {
 });
 
 describe("ResearchPlanCard actions", () => {
+  it("keeps a minimal stopping receipt instead of polling or restoring stale summary evidence", async () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn(async () => at("running", PLAN.updated_at!));
+    const receipt = { id: PLAN.id, state: "stopping" as const };
+    const { card, view, props } = renderCard({ refresh, stop: async () => receipt, onUpdated: vi.fn() });
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm stop" }));
+    await act(async () => undefined);
+    expect(props.onUpdated).toHaveBeenLastCalledWith(receipt);
+    view.rerender(<ResearchPlanCard {...props} plan={{ ...PLAN }} />);
+    await act(async () => vi.advanceTimersByTimeAsync(2 * ACTIVE_PLAN_REFRESH_MS));
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(state()).toBe("stopping");
+    expect(card().textContent).toContain(PLAN.id);
+    expect(card().textContent).not.toMatch(/lr sweep|budget|acme/i);
+    expect(within(card()).queryByRole("button")).toBeNull();
+  });
+
   it("withdraws a proposed plan for its owner after confirmation", async () => {
     const stop = vi.fn(async () => at("stopped", "2026-10-28T10:07:00+00:00", { stop_reason: "stopped by alice" }));
     renderCard({ stop });
@@ -202,11 +220,7 @@ describe("ResearchPlanCard actions", () => {
     expect(screen.queryByRole("button", { name: "Withdraw" })).toBeNull();
   });
 
-  it("moves focus to the confirm button when Approve or Stop asks for confirmation", () => {
-    renderCard();
-    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Confirm approve" }));
-    cleanup();
+  it("moves focus to the confirm button when Stop asks for confirmation", () => {
     renderCard({ plan: at("running", PLAN.updated_at!) });
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Confirm stop" }));
@@ -227,6 +241,7 @@ describe("budgetSummary", () => {
   it("names the plane's default round limit", () => {
     expect(budgetSummary(PLAN.budget)).toBe("2 jobs · 1 chip-hour · 10 min · up to 20 rounds (default)");
     expect(budgetSummary({ ...PLAN.budget, max_rounds: 1 })).toContain("1 round");
+    expect(budgetSummary({ ...PLAN.budget, max_cost_usd: 2.345 })).toContain("$2.345");
   });
 
   it("never renders a non-finite chip-hour budget as a number", () => {

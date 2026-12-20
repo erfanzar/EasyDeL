@@ -84,6 +84,47 @@ const INIT_UI = {
   isTerminal: false,
 };
 
+const profileCategories = new Set(["compute", "communication", "input", "compilation", "memory", "idle"]);
+const isStep = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function attemptProfiles(run: T.RunDetail) {
+  const attempts = run.attempt_list;
+  if (new Set(attempts.map((row) => row.attempt)).size !== attempts.length) return [];
+  return attempts.flatMap(({ attempt, first_step, last_step }) => {
+    const raw = run.summary[`profile_v1_${attempt}`];
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      !("run_id" in raw) ||
+      raw.run_id !== run.run_id ||
+      !("attempt" in raw) ||
+      !isStep(attempt) ||
+      raw.attempt !== attempt ||
+      !("first_step" in raw && "last_step" in raw && "total_ms" in raw) ||
+      !isStep(first_step) ||
+      !isStep(last_step) ||
+      !isStep(raw.first_step) ||
+      !isStep(raw.last_step) ||
+      raw.first_step < first_step ||
+      raw.first_step > raw.last_step ||
+      raw.last_step > last_step ||
+      !raw.total_ms ||
+      typeof raw.total_ms !== "object"
+    )
+      return [];
+    const values = Object.entries(raw.total_ms);
+    if (
+      !values.length ||
+      values.some(
+        ([key, ms]) => !profileCategories.has(key) || !Number.isFinite(ms) || ms < 0 || ms > Number.MAX_SAFE_INTEGER,
+      )
+    )
+      return [];
+    return [{ attempt, first: raw.first_step, last: raw.last_step, values: Object.fromEntries(values) }];
+  });
+}
+
 function JsonPanel({ title, values }: { title: string; values: Record<string, unknown> }) {
   const [filter, setFilter] = useState("");
   const entries = useMemo(() => Object.entries(values).sort(([a], [b]) => naturalCompare(a, b)), [values]);
@@ -289,6 +330,13 @@ export function RunDetailPage(p: RunDetailPageProps) {
       p.onNotify?.(msg(u));
     }, err);
 
+  const { profile_summary, ...other } = activeRun.summary;
+  const summary = Object.fromEntries(Object.entries(other).filter(([key]) => !key.startsWith("profile_v1_")));
+  // Only surface scalar evidence from the tracker, never trace payloads or artifact locations.
+  const profile =
+    profile_summary && typeof profile_summary === "object" && !Array.isArray(profile_summary)
+      ? Object.fromEntries(Object.entries(profile_summary).filter(([, value]) => Number.isFinite(value)))
+      : {};
   const totalKeys = activeRun.keys.length,
     matchedKeys = filteredGroups.reduce((s, g) => s + g.keys.length, 0);
   const setExpKey = (ov: Record<string, boolean>) =>
@@ -418,8 +466,11 @@ export function RunDetailPage(p: RunDetailPageProps) {
           <span>
             Group <strong>{activeRun.group ?? "—"}</strong>
           </span>
-          {activeRun.workload_id && (
-            <span>Workload {U.tb(activeRun.workload_id, () => p.onOpenWorkload(activeRun.workload_id!))}</span>
+          {activeRun.workload_id && !runRes.error && (
+            <span>
+              Workload {U.tb(activeRun.workload_id, () => p.onOpenWorkload(activeRun.workload_id!))} · Device metrics
+              show the current workload attempt, which may differ from this run.
+            </span>
           )}
           {wfId && (
             <span data-testid="run-workflow-origin">
@@ -692,9 +743,18 @@ export function RunDetailPage(p: RunDetailPageProps) {
               U.empty("No metrics yet", "Log scalars with run.log() to populate the chart grid.")
             )}
 
+            {!runRes.error && Object.keys(profile).length > 0 && <JsonPanel title="Profile summary" values={profile} />}
+            {!runRes.error &&
+              attemptProfiles(activeRun).map(({ attempt, first, last, values }) => (
+                <JsonPanel
+                  key={attempt}
+                  title={`Attempt ${attempt} · steps ${first}–${last} · producer totals (ms)`}
+                  values={values}
+                />
+              ))}
             <div className="run-panels">
               <JsonPanel title="Config" values={activeRun.config} />
-              <JsonPanel title="Summary" values={activeRun.summary} />
+              <JsonPanel title="Summary" values={summary} />
             </div>
             {U.region(
               { aria: "Logging statistics", title: "Logging statistics" },

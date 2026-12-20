@@ -62,7 +62,7 @@ def _needs_stamp(rec: s.ManagedArtifactRecord, now: s.datetime) -> bool:
     return rec.last_accessed_at is None or (now - rec.last_accessed_at) >= _ARTIFACT_ACCESS_STAMP_INTERVAL
 
 
-async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, is_replay: bool):
+async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, is_replay: bool, preview: bool = False):
     assert rec.object_version is not None
     try:
         return await s.asyncio.to_thread(
@@ -73,6 +73,8 @@ async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, i
             object_version=rec.object_version,
         )
     except FileNotFoundError as exc:
+        if preview:
+            raise s.NotFoundError("Managed artifact is unavailable for preview") from exc
         if is_replay:
             await service._quarantine_record(rec, "active physical object is absent during upload replay", actor)
             raise s.ConflictError("active managed artifact bytes are absent") from exc
@@ -89,12 +91,14 @@ async def _get_versioned(service, rec: s.ManagedArtifactRecord, *, actor: str, i
             if is_replay
             else "managed artifact version changed outside the lifecycle"
         )
-        await service._quarantine_record(rec, reason, actor, exc.current_metadata)
+        if not preview:
+            await service._quarantine_record(rec, reason, actor, exc.current_metadata)
         raise s.ConflictError(msg) from exc
     except s.art.ManagedArtifactConflictError as exc:
-        await service._quarantine_record(
-            rec, "active physical bytes disagree with their URI", actor, exc.current_metadata
-        )
+        if not preview:
+            await service._quarantine_record(
+                rec, "active physical bytes disagree with their URI", actor, exc.current_metadata
+            )
         raise s.ConflictError(
             f"{'active ' if is_replay else ''}managed artifact bytes disagree with their ledger"
         ) from exc
@@ -165,8 +169,9 @@ class ArtifactIoMixin:
         )
 
     async def read_managed_artifact(
-        self, *, org_id: str, project_id: str, uri: str, record_access: bool = True
+        self, *, org_id: str, project_id: str, uri: str, record_access: bool = True, preview: bool = False
     ) -> bytes:
+        """Preview verifies physical bytes without updating stamps, caches or quarantine state."""
         self._require_artifact_store()
         async with self._read_session() as tx:
             rec = await tx.get_managed_artifact(org_id, project_id, uri)
@@ -176,28 +181,29 @@ class ArtifactIoMixin:
                 raise s.ConflictError(f"managed artifact {uri!r} is {rec.state.value} and cannot be read")
         cache: _ImmutableReplayCache | None = None
         cache_key = None
-        if not record_access and rec.sha256:
+        if not preview and not record_access and rec.sha256:
             if (cache := getattr(self, "_immutable_replay_cache", None)) is None:
                 cache = self._immutable_replay_cache = _ImmutableReplayCache()
             cache_key = (org_id, project_id, uri, rec.object_version, rec.sha256)
             if (cached := cache.get(cache_key)) is not None:
                 return cached
-        obs = await _get_versioned(self, rec, actor="system:artifact-read", is_replay=False)
+        obs = await _get_versioned(self, rec, actor="system:artifact-read", is_replay=False, preview=preview)
         if (
             obs.metadata.size_bytes != rec.size_bytes
             or obs.metadata.sha256 != rec.sha256
             or s.hashlib.sha256(obs.payload).hexdigest() != rec.sha256
         ):
-            await self._quarantine_record(
-                rec, "active physical bytes disagree with their ledger", "system:artifact-read", obs.metadata
-            )
+            if not preview:
+                await self._quarantine_record(
+                    rec, "active physical bytes disagree with their ledger", "system:artifact-read", obs.metadata
+                )
             raise s.ConflictError("managed artifact bytes disagree with their ledger")
         msg = "managed artifact lifecycle changed while it was read"
         ver = obs.metadata.object_version
         async with self._read_session() as tx:
             cur = _require_active_same(await tx.get_managed_artifact(org_id, project_id, uri), rec, ver, msg)
         now = s.utcnow()
-        if record_access and _needs_stamp(cur, now):
+        if not preview and record_access and _needs_stamp(cur, now):
             async with self.repository.transaction() as tx:
                 latest = _require_active_same(await tx.get_managed_artifact(org_id, project_id, uri), rec, ver, msg)
                 if _needs_stamp(latest, now):

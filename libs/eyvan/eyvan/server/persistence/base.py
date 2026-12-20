@@ -24,6 +24,10 @@ class TransientRepositoryError(RuntimeError):
     """A serializable transaction must be retried from a fresh snapshot."""
 
 
+class LeaseAlreadyExists(RuntimeError):
+    """A new lease would replace an existing lease identifier."""
+
+
 class ReadOnlyQueryUnsupported(RuntimeError):
     """This repository cannot answer an ad-hoc read-only query."""
 
@@ -74,6 +78,11 @@ class RepositorySession(tp.Protocol):
     async def get_capacity_pool(self, pool_id: str) -> rec.CapacityPoolRecord | None: ...
     async def list_capacity_pools(self, *, fleet_name: str | None = None) -> list[rec.CapacityPoolRecord]: ...
     async def put_capacity_pool(self, pool: rec.CapacityPoolRecord) -> None: ...
+    async def get_cell_reservation(self, reservation_id: str) -> rec.CellReservationRecord | None: ...
+    async def put_cell_reservation(self, record: rec.CellReservationRecord) -> None: ...
+    async def list_cell_reservations(
+        self, *, pool_id: str | None = None, workload_id: str | None = None
+    ) -> list[rec.CellReservationRecord]: ...
     async def get_lease(self, lease_id: str) -> rec.LeaseRecord | None: ...
     async def list_leases(
         self,
@@ -84,6 +93,10 @@ class RepositorySession(tp.Protocol):
         state: rec.LeaseState | None = None,
         states: frozenset[rec.LeaseState] | None = None,
     ) -> list[rec.LeaseRecord]: ...
+    async def insert_lease(self, lease: rec.LeaseRecord) -> None:
+        """Insert a new lease or raise LeaseAlreadyExists in the admitting transaction."""
+        ...
+
     async def put_lease(self, lease: rec.LeaseRecord) -> None: ...
     async def get_policy(self, org_id: str, project_id: str) -> rec.PolicyRecord | None: ...
     async def list_policies(self, *, org_id: str | None = None) -> list[rec.PolicyRecord]: ...
@@ -99,6 +112,11 @@ class RepositorySession(tp.Protocol):
     async def list_role_grants(self, *, subject: str | None = None) -> list[rec.RoleGrantRecord]: ...
     async def put_role_grant(self, grant: rec.RoleGrantRecord) -> None: ...
     async def delete_role_grant(self, key: tuple[str, str, str, str]) -> bool: ...
+    async def get_local_grant(self, grant_id: str) -> rec.LocalGrantRecord | None: ...
+    async def put_local_grant(self, grant: rec.LocalGrantRecord) -> None: ...
+    async def list_local_grants(
+        self, *, subject: str | None = None, org_id: str | None = None, project_id: str | None = None
+    ) -> list[rec.LocalGrantRecord]: ...
     async def get_user(self, subject: str) -> rec.UserRecord | None: ...
     async def get_user_by_email(self, email: str) -> rec.UserRecord | None: ...
     async def list_users(self) -> list[rec.UserRecord]: ...
@@ -116,6 +134,22 @@ class RepositorySession(tp.Protocol):
         self, *, subject: str | None = None, state: str | None = None
     ) -> list[rec.TeamRequestRecord]: ...
     async def put_team_request(self, request: rec.TeamRequestRecord) -> None: ...
+    async def get_workload_watch(self, watch_id: str) -> rec.WorkloadWatchRecord | None: ...
+    async def put_workload_watch(self, watch: rec.WorkloadWatchRecord) -> None: ...
+    async def list_personal_watches(
+        self,
+        *,
+        subject: str,
+        org_id: str,
+        project_id: str,
+        now: datetime,
+        workload_id: str | None = None,
+        after_id: str | None = None,
+        limit: int = 51,
+    ) -> list[rec.WorkloadWatchRecord]: ...
+    async def list_due_watch_deliveries(self, *, now: datetime, limit: int = 50) -> list[rec.WorkloadWatchRecord]: ...
+    async def get_alert_ack(self, alert_id: str) -> rec.AlertAcknowledgmentRecord | None: ...
+    async def put_alert_ack(self, ack: rec.AlertAcknowledgmentRecord) -> None: ...
     async def get_assistant_provider(self, provider_id: str) -> rec.AssistantProviderRecord | None: ...
     async def list_assistant_providers(self) -> list[rec.AssistantProviderRecord]: ...
     async def put_assistant_provider(self, provider: rec.AssistantProviderRecord) -> None: ...
@@ -291,6 +325,7 @@ class RepositorySession(tp.Protocol):
     async def prune_outbox(self, *, before: datetime, limit: int = 1000) -> int: ...
     async def prune_events(self, *, before: datetime, limit: int = 1000) -> int: ...
     async def prune_idempotency(self, *, before: datetime, limit: int = 1000) -> int: ...
+    async def prune_workload_watches(self, *, before: datetime, limit: int = 1000) -> int: ...
     async def prune_deleted_cells(self, *, before: datetime, limit: int = 1000) -> int: ...
     async def append_event(self, event: rec.AuditEvent) -> rec.AuditEvent: ...
     async def list_events(
@@ -443,16 +478,20 @@ CRUD_DEFS: tp.Final[tuple[CrudDef, ...]] = (
     _cd("workload", "workloads"),
     _cd("cell", "cells"),
     _cd("capacity_pool", "capacity_pools", params="pool_id"),
+    _cd("cell_reservation", "cell_reservations", params="reservation_id"),
     _cd("lease", "leases"),
     _cd("policy", "policies", "gp", "org_id project_id", "hash:policy", "tuple", SORT_ORG_PROJ),
     _cd("quota", "quotas", "gpd", "org_id project_id principal_id", "quota", "quota", _quota_sort),
     _cd("budget", "budgets", "gp", "org_id project_id", "hash:budget", "tuple", SORT_ORG_PROJ),
     _cd("webhook", "webhooks", "gpD"),
     _cd("role_grant", "role_grants", "pd", "key", "role_grant", "", _G_KEY, sql_lock=False),
+    _cd("local_grant", "local_grants", params="grant_id"),
     _cd("user", "users", "gp", "subject", "", "", _G_SUBJ),
     _cd("invite", "invites"),
     _cd("api_token", "api_tokens", params="token_id"),
     _cd("team_request", "team_requests", params="request_id"),
+    _cd("workload_watch", "workload_watches", params="watch_id"),
+    _cd("alert_ack", "alert_acks", params="alert_id"),
     _cd("assistant_provider", "assistant_providers", "gpd", "provider_id"),
     _cd("assistant_conversation", "assistant_conversations", "gpd", "conversation_id"),
     _cd("research_plan", "research_plans", "gpd", "plan_id"),
@@ -577,10 +616,28 @@ LIST_DEFS: tp.Final[tuple[ListDef, ...]] = (
     _ld(
         "list_capacity_pools", "capacity_pools", "fleet_name", attrgetter("fleet_name", "node_type", "id"), sql_post=True
     ),
+    _ld(
+        "list_cell_reservations",
+        "cell_reservations",
+        "pool_id workload_id",
+        attrgetter("starts_at", "id"),
+        sql_order="starts_at id",
+        sql_sort=False,
+        sql_post=True,
+    ),
     _ld("list_leases", "leases", "org_id project_id workload_id state", SORT_CREATED_ID, states=True, sql_post=True),
     _ld("list_policies", "policies", "org_id", SORT_ORG_PROJ, sql_post=True),
     _ld("list_quotas", "quotas", "org_id project_id principal_id", _quota_sort, sql_post=True),
     _ld("list_role_grants", "role_grants", "subject", _G_KEY, sql_post=True),
+    _ld(
+        "list_local_grants",
+        "local_grants",
+        "subject org_id project_id",
+        SORT_CREATED_ID,
+        sql_order="created_at id",
+        sql_sort=False,
+        sql_post=True,
+    ),
     _ld("list_users", "users", "", _G_SUBJ),
     _ld("list_invites", "invites", "", SORT_CREATED_ID),
     _ld("list_api_tokens", "api_tokens", "subject", SORT_CREATED_ID),

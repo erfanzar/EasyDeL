@@ -23,11 +23,11 @@ from eyvan import capacity as _cap
 from eyvan import records as rec
 from eyvan._internal.json_types import JsonObject, JsonValue
 from eyvan.artifacts.managed import log_manifest_uri, log_uri
+from eyvan.capacity.audit import redact_provider_diagnostic
 from eyvan.capacity.drivers.base import CapacityProviderFailureCode, ExecutionWorkloadStatus, provision_outcome
 from eyvan.capacity.planning import cell_execution_runtime_is_pending
 from eyvan.domain import ProvisionOutcome
 from eyvan.records import CellState, LeaseState, WorkloadState, utcnow
-from eyvan.secrets import redact_secret_material
 from eyvan.server.controller import _support as _sup
 from eyvan.server.controller.settlement import _decode_jsonl, _is_rank, _parse_ranks, _split_jsonl
 from eyvan.server.controller.workload_commands import _ban_audit_payload
@@ -321,6 +321,29 @@ class _ControllerObservation:
         except Exception as exc:
             logger.info("workload %s %s became stale: %s", wl.id, label, exc)
             return False
+
+    _progress_cursor: str = ""
+
+    async def observe_progress_stalls_once(self, *, now: datetime | None = None) -> int:
+        """Rotate through a bounded batch so large fleets cannot monopolize reconciliation."""
+        threshold = self.settings.progress_stall_threshold_s
+        if not threshold:
+            return 0
+        remaining = sorted(
+            (w.id, w.attempt)
+            for w in await self._cached_live_workloads()
+            if w.state is _WS.RUNNING and w.id > self._progress_cursor
+        )
+        moment = now or utcnow()
+        count = 0
+        for wid, attempt in remaining[:128]:
+            self._progress_cursor = wid
+            count += await self.service.audit_progress_stall(
+                self._principal, wid, attempt=attempt, threshold_s=threshold, now=moment
+            )
+        if len(remaining) <= 128:
+            self._progress_cursor = ""
+        return count
 
     async def observe_workloads_once(self) -> int:
         """Poll active workloads concurrently and reconcile loss, recovery, or terminal outcomes."""
@@ -618,7 +641,14 @@ class _ControllerObservation:
                         if is_ban
                         else (message or "execution backend reported failure without a diagnostic")
                     )
-                    await self._release_terminal(wl, lease, _WS.FAILED, "workload.failed", failure_reason=failure_reason)
+                    await self._release_terminal(
+                        wl,
+                        lease,
+                        _WS.FAILED,
+                        "workload.failed",
+                        failure_reason=failure_reason,
+                        retries_exhausted=status is _ES.FAILED and not is_ban,
+                    )
                     if is_ban:
                         await self._audit_runtime_ban(wl, cell, raw_message, failure_reason)
             elif status in {_ES.LOST, _ES.NOT_FOUND}:
@@ -808,15 +838,11 @@ class _ControllerObservation:
         provider_preempted = (
             lost_cell is not None and lost_cell.provider_failure_code is CapacityProviderFailureCode.PREEMPTED
         )
-        spent, budget = (
-            (wl.preemption_count, wl.spec.max_preemption_retries)
-            if provider_preempted
-            else (wl.capacity_loss_count, wl.spec.max_retries)
-        )
+        spent, budget = wl.loss_retry_budget(provider_preempted=provider_preempted)
         if spent < budget and (wl.checkpoint_uri or preempt_owned or lost_cell is not None):
             if wl.checkpoint_uri or preempt_owned:
                 sched = (
-                    f"cell lost; resuming from {wl.checkpoint_uri} ({spent + 1} of {budget})"
+                    f"cell lost; retrying with a checkpoint hint ({spent + 1} of {budget})"
                     if wl.checkpoint_uri
                     else f"cell lost during preemption; restarting without a checkpoint ({spent + 1} of {budget})"
                 )
@@ -839,7 +865,14 @@ class _ControllerObservation:
             )
             return
         await self.service.settle_terminal_workload(
-            self._principal, wl.id, _WS.FAILED, action="workload.lost", failure_reason=reason, **expected
+            self._principal,
+            wl.id,
+            _WS.FAILED,
+            action="workload.lost",
+            failure_reason=reason,
+            retries_exhausted=spent >= budget,
+            provider_preempted=provider_preempted,
+            **expected,
         )
 
     async def observe_cells_once(self) -> int:
@@ -882,8 +915,14 @@ class _ControllerObservation:
 
         def finished(key: tuple[str, int], task: asyncio.Task[bool]) -> None:
             self._observing_cells.pop(key, None)
-            if not task.cancelled() and task.exception() is not None:
-                logger.warning("cell %s observation failed", key[0], exc_info=task.exception())
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                # The exception chain can contain an unredacted provider response.
+                logger.warning(
+                    "cell %s observation failed (%s): %s",
+                    key[0],
+                    type(exc).__name__,
+                    redact_provider_diagnostic(str(exc)),
+                )
 
         started: list[asyncio.Task[bool]] = []
         for cell in cells:
@@ -994,7 +1033,6 @@ class _ControllerObservation:
         agent_responded = False
         mat_assets = cell.materialized_assets
         proc_count = cell.runtime_process_count
-        provider_detail = None
         obs_vms = None
         fail_code = cell.provider_failure_code
         unavail_reason: str | None = cell.unavailable_reason if fail_code is not None else "agent_unreachable"
@@ -1012,29 +1050,31 @@ class _ControllerObservation:
             return False
         except _agent_err.CellAgentStaleMutationError as exc:
             logger.debug("cell %s reconciliation was superseded by a newer agent fence", cell.id)
-            diag = f"cell-agent reconciliation rejected the current fence{f': {exc}' if str(exc) else ''}"
+            diag = "cell-agent reconciliation rejected the current fence"
+            if detail := redact_provider_diagnostic(str(exc)):
+                diag += f": {detail}"
             await self._record_cell_agent_fence_conflict(cell_id=cell.id, generation=cell.generation, diagnostic=diag)
             return False
         except _agent_err.CellAgentUnavailableError as exc:
             (logger.warning if self._agent_backoff.failed(cell, now) else logger.debug)(
-                "cell %s could not be observed: %s", cell.id, exc
+                "cell %s could not be observed: %s", cell.id, redact_provider_diagnostic(str(exc))
             )
             return False
         except Exception as exc:
             if isinstance(exc, _agent_err.CellAgentCapacityProviderError):
                 self._note_agent_answered(cell)
-                provider_detail = redact_secret_material(str(exc))
+                raw_detail = str(exc)
                 fail_code = exc.code
                 unavail_reason = exc.code.value
             else:
-                provider_detail = redact_secret_material(str(exc)) or type(exc).__name__
+                raw_detail = str(exc) or type(exc).__name__
             state = _CS.UNAVAILABLE
             remote_state = _CapStatus.PROVIDER_ERROR
             avail = self._observe_capacity_belief(cell, ProvisionOutcome.PROVIDER_ERROR)
         else:
             agent_responded = True
             self._note_agent_answered(cell)
-            provider_detail = obs.detail or None
+            raw_detail = obs.detail
             remote_state = obs.state
             if obs.generation != cell.generation and remote_state not in _cap.DEFINITIVE_CAPACITY_LOSS_STATUSES:
                 msg = "cell %s reported generation %s while generation %s is desired"
@@ -1082,6 +1122,10 @@ class _ControllerObservation:
                     else self._observe_capacity_belief(cell, provision_outcome(reported_code, remote_state))
                 )
 
+        # Both successful RPCs and exceptions can echo credentials. Sanitize
+        # once before the cell, queue denial, and lifecycle paths diverge.
+        provider_detail = redact_provider_diagnostic(raw_detail) if raw_detail else None
+
         def _build_updated(base: _Cell) -> _Cell:
             upd: dict[str, tp.Any] = {
                 "state": state,
@@ -1092,7 +1136,7 @@ class _ControllerObservation:
                 "materialized_assets": mat_assets,
                 "provider_phase_started_at": _sup._provider_phase_start(base, remote_state, now),
                 "unavailable_reason": unavail_reason,
-                "unavailable_detail": (provider_detail or None) if unavail_reason else None,
+                "unavailable_detail": provider_detail[:2048] if unavail_reason and provider_detail else None,
                 "availability": avail,
                 "updated_at": now,
             }

@@ -14,6 +14,7 @@ async def _require_operated_service(service_mixin, tx, principal: s.Principal, s
     if service is None or service.coordination_kind is not s.rec.CoordinationKind.SERVICE:
         raise s.NotFoundError(f"service {service_id!r} was not found")
     service_mixin._auth(principal, s.Permission.OPERATE, service.org_id, service.project_id)
+    await s.require_unreviewed_workload(tx, service)
     return service
 
 
@@ -202,6 +203,7 @@ class ServicesMixin:
                 or await self._preemption_execution_started(tx, replica)
             ):
                 return None
+            await s.require_unreviewed_workload(tx, replica)
             lease = None if replica.lease_id is None else await tx.get_lease(replica.lease_id)
             cell = None if lease is None else await tx.get_cell(lease.cell_id)
             (verdict,) = plan_replica_lifecycle(

@@ -166,7 +166,7 @@ export function FleetPage(p: FleetPageProps) {
         [
           isFleetOccupancy ? "Mean fleet utilization" : "Mean scoped utilization",
           `${avgUtil}%`,
-          isFleetOccupancy ? "active leases across all projects" : "active leases in the configured project",
+          `Scheduler allocation · ${isFleetOccupancy ? "all projects" : "configured project"}, not device activity`,
           avgUtil > 85 ? "warning" : "positive",
         ],
         [
@@ -583,7 +583,7 @@ export function FleetPage(p: FleetPageProps) {
                     {res.used.toLocaleString()} / {res.total.toLocaleString()}
                   </strong>
                 </div>
-                {S.progress(util, `${name} ${res.name} utilization`, util > 85 ? "amber" : "accent")}
+                {S.progress(util, `${name} ${res.name} allocated`, util > 85 ? "amber" : "accent")}
               </div>
             );
           })}
@@ -606,7 +606,7 @@ export function FleetPage(p: FleetPageProps) {
           ))}
         <div className="cell-card-footer">
           <span>
-            {fleetScoped ? "Fleet utilization" : "Scoped utilization"} <strong>{utilization}%</strong>
+            {fleetScoped ? "Fleet allocation" : "Scoped allocation"} <strong>{utilization}%</strong>
           </span>
           <span title={hasHb ? formatDateTime(cell.lastHeartbeat) : undefined}>
             Heartbeat {hasHb ? formatRelativeTime(cell.lastHeartbeat) : "not received"}
@@ -719,7 +719,7 @@ export function FleetPage(p: FleetPageProps) {
                         <span>
                           <strong>{c.name}</strong>
                           <small>
-                            {c.backend} · {c.utilization}%
+                            {c.backend} · {c.utilization}% allocated
                           </small>
                         </span>
                       </>,

@@ -34,6 +34,14 @@ if tp.TYPE_CHECKING:
     import jwt
 
 _SAFE_METHODS: tp.Final = frozenset({"GET", "HEAD", "OPTIONS"})
+_NON_SESSION_HEADERS: tp.Final = (
+    "Authorization",
+    "X-Eyvan-User",
+    "X-Eyvan-Roles",
+    "X-Eyvan-Org",
+    "X-Eyvan-Project",
+    LOCAL_DEVELOPMENT_CREDENTIAL_HEADER,
+)
 _LOOPBACK_HOSTS: tp.Final = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 DEFAULT_DEVELOPMENT_SCOPE: tp.Final = "default"
 BOOTSTRAP_SUBJECT = "eyvan-bootstrap"
@@ -190,9 +198,12 @@ class RequestAuthenticator:
         self.dashboard_sessions = dashboard_sessions
         self.bootstrap_token = settings.bootstrap_token or None
 
-    async def authenticate(self, request: Request) -> Principal:
+    async def authenticate(self, request: Request, *, interactive: bool = False) -> Principal:
         def _deny(detail: str, code: int = 401) -> tp.NoReturn:
             raise HTTPException(status_code=code, detail=detail)
+
+        if interactive and any(header in request.headers for header in _NON_SESSION_HEADERS):
+            _deny("an interactive dashboard session is required")
 
         if authorization := request.headers.get("Authorization", ""):
             scheme, _, token = authorization.partition(" ")
@@ -221,28 +232,34 @@ class RequestAuthenticator:
         if self.settings.team_mode and (
             team_cookie := request.cookies.get(team_session_cookie_name(self.settings, request))
         ):
-            if request.method not in _SAFE_METHODS:
+            if interactive or request.method not in _SAFE_METHODS:
                 require_dashboard_origin(self.settings, request)
-            if (tp_p := await request.app.state.service.resolve_team_token(team_cookie)) is None:
+            tp_p = await request.app.state.service.resolve_team_token(team_cookie, session_only=interactive)
+            if tp_p is None:
                 _deny("your session has ended; sign in again")
             return tp_p
 
         if self.dashboard_sessions is not None and (session_token := request.cookies.get(SESSION_COOKIE)):
-            if request.method not in _SAFE_METHODS:
+            if interactive or request.method not in _SAFE_METHODS:
                 require_dashboard_origin(self.settings, request)
             if (session := self.dashboard_sessions.resolve(session_token)) is None:
                 _deny(DASHBOARD_SESSION_EXPIRED)
             if self.verifier is None:
                 _deny("invalid dashboard session")
             try:
-                return await self.verifier.verify(session.access_token)
+                principal = await self.verifier.verify(session.access_token)
             except Exception as exc:
                 raise HTTPException(
                     status_code=401,
                     detail="the identity provider no longer accepts this dashboard session; sign in again",
                 ) from exc
+            if interactive and self.settings.team_mode:
+                user = await request.app.state.service.get_team_user(principal.subject)
+                if user is not None and user.disabled:
+                    _deny("your session has ended; sign in again")
+            return principal
 
-        if not self.settings.dev_auth_enabled:
+        if interactive or not self.settings.dev_auth_enabled:
             _deny("authentication required")
         self._require_local_development_credential(request)
         return self._dev_principal(request)
@@ -285,9 +302,21 @@ class RequestAuthenticator:
 
 async def authenticated_principal(request: Request) -> Principal:
     """Resolve the caller, then union the grants this plane issued itself."""
+    return await _authenticated_principal(request, interactive=False)
+
+
+async def interactive_principal(request: Request) -> Principal:
+    """Require a same-origin dashboard session, never a bearer or development identity."""
+    return await _authenticated_principal(request, interactive=True)
+
+
+async def _authenticated_principal(request: Request, *, interactive: bool) -> Principal:
+    # Keep the policy choice out of FastAPI's request-bound dependency parameters.
     auth: RequestAuthenticator = request.app.state.authenticator
     try:
-        principal = await auth.authenticate(request)
+        principal = await auth.authenticate(request, interactive=interactive)
+        if interactive and principal.subject == BOOTSTRAP_SUBJECT:
+            raise HTTPException(status_code=401, detail="an interactive dashboard session is required")
     except HTTPException as refusal:
         if auth.settings.auth_audit_enabled and refusal.status_code in {401, 403}:
             try:

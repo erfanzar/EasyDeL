@@ -280,7 +280,8 @@ def test_provider_reports_the_first_provider_confirmed_queued_resource_state(
     assert observation.detail.startswith("queued resource was created")
 
 
-def test_provider_observes_only_an_owned_ready_tpu() -> None:
+@pytest.mark.parametrize("node_marked", [True, False])
+def test_provider_observes_only_an_owned_ready_tpu(node_marked: bool) -> None:
     calls: list[tuple[str, ...]] = []
 
     def runner(args):
@@ -294,16 +295,20 @@ def test_provider_observes_only_an_owned_ready_tpu() -> None:
                     "name": "projects/project-a/locations/us-central2-b/nodes/cell-a",
                     "state": "READY",
                     "acceleratorType": "v6e-8",
-                    "metadata": {"eyvan-uid": UID},
+                    "metadata": {"eyvan-uid": UID} if node_marked else {},
                     "networkEndpoints": [{"ipAddress": "10.2.0.4"}],
                 }
             )
         )
 
-    observation = GcloudTpuProvider(runner=runner).ensure(record())
-
-    assert observation.state is CapacityStatus.HEALTHY
-    assert observation.head_ip == "10.2.0.4"
+    provider = GcloudTpuProvider(runner=runner)
+    if node_marked:
+        observation = provider.ensure(record())
+        assert observation.state is CapacityStatus.HEALTHY
+        assert observation.head_ip == "10.2.0.4"
+    else:
+        with pytest.raises(GcloudError, match="not owned"):
+            provider.ensure(record())
     assert len(calls) == 2
 
 
@@ -859,6 +864,97 @@ def test_provider_rejects_partially_owned_node_labeled_multislice_qr() -> None:
 
     with pytest.raises(GcloudError, match="not owned"):
         GcloudTpuProvider._validate_qr(GcloudTpuProvider._parse_qr(foreign), spec())
+
+
+def test_malformed_slice_cannot_be_skipped_in_ownership_check() -> None:
+    payload = _multislice_qr()
+    payload["tpu"]["nodeSpec"][1] = None
+
+    def runner(args):
+        assert "describe" in args, tuple(args)
+        return result(stdout=json.dumps(payload))
+
+    with pytest.raises(GcloudError, match="invalid TPU nodeSpec"):
+        GcloudTpuProvider(runner=runner).delete(
+            "cell-a-r1", project="project-a", zone="us-central2-b", management_uid=UID
+        )
+
+
+@pytest.mark.parametrize("state", ["WAITING_FOR_RESOURCES", "ACTIVE", "FAILED"])
+@pytest.mark.parametrize("action", ["ensure", "delete"])
+def test_recorded_name_does_not_authorize_an_existing_unlabelled_qr(state: str, action: str) -> None:
+    payload = qr_payload(state=state)
+    del payload["labels"]
+
+    def runner(args):
+        assert "describe" in args, tuple(args)
+        if "tpu-vm" in args:
+            return result(1, stderr="NOT_FOUND")
+        return result(stdout=json.dumps(payload))
+
+    provider = GcloudTpuProvider(runner=runner, delete_wait_timeout_s=0)
+    if action == "ensure":
+        with pytest.raises(GcloudError, match="not owned"):
+            provider.ensure(record())
+    else:
+        with pytest.raises(GcloudError, match="refusing to delete"):
+            provider.delete("cell-a-r1", project="project-a", zone="us-central2-b", management_uid=UID)
+
+
+@pytest.mark.parametrize("outcome", ["already-visible", "success", "error", "timeout"])
+def test_create_replay_needs_uid_proof_even_for_the_recorded_name(outcome: str) -> None:
+    payload = qr_payload()
+    del payload["labels"]
+    creates = 0
+
+    def runner(args):
+        nonlocal creates
+        if "describe" in args:
+            if creates or outcome == "already-visible":
+                return result(stdout=json.dumps(payload))
+            return result(1, stderr="NOT_FOUND")
+        assert "create" in args, tuple(args)
+        creates += 1
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("gcloud", 5)
+        if outcome == "error":
+            return result(1, stderr="ALREADY_EXISTS")
+        return result()
+
+    with pytest.raises(GcloudError, match="not owned"):
+        GcloudTpuProvider(runner=runner).create(spec(), qr_id="cell-a-r1", recorded_qr_id="cell-a-r1")
+    assert creates == (0 if outcome == "already-visible" else 1)
+
+
+@pytest.mark.parametrize("replacement", ["unlabelled", "foreign", "wrong-id", "missing-node", "conflict"])
+def test_delete_rechecks_ownership_after_lost_reply(replacement: str) -> None:
+    payload = qr_payload()
+    if replacement == "unlabelled":
+        del payload["labels"]
+    elif replacement == "foreign":
+        payload["labels"]["eyvan-uid"] = "foreign"
+    elif replacement == "wrong-id":
+        payload["name"] = "cell-a-r2"
+    elif replacement == "missing-node":
+        payload = _multislice_qr()
+        del payload["tpu"]["nodeSpec"][1]["node"]
+    else:
+        payload["tpu"]["nodeSpec"][0]["node"]["metadata"] = {"eyvan-uid": "foreign"}
+    deletes: list[tuple[str, ...]] = []
+
+    def runner(args):
+        if "describe" in args:
+            return result(stdout=json.dumps(payload if deletes else qr_payload()))
+        assert "delete" in args, tuple(args)
+        deletes.append(tuple(args))
+        raise subprocess.TimeoutExpired("gcloud", 5)
+
+    provider = GcloudTpuProvider(runner=runner, delete_wait_timeout_s=0)
+    with pytest.raises(GcloudError, match="timed out"):
+        provider.delete("cell-a-r1", project="project-a", zone="us-central2-b", management_uid=UID)
+    with pytest.raises(GcloudError, match="refusing to delete"):
+        provider.delete("cell-a-r1", project="project-a", zone="us-central2-b", management_uid=UID)
+    assert len(deletes) == 1
 
 
 def test_delete_accepts_owned_node_labeled_qr() -> None:

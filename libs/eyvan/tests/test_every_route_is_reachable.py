@@ -15,12 +15,13 @@ enumerates the application's routes, scans ``eyvan/sdk`` for the paths it
 requests, and fails on any route neither reached nor *classified*. Adding a
 route without a client becomes a failing test rather than a quiet gap.
 
-Classification is the honest part, and there are exactly two legitimate reasons
-a route has no SDK caller:
+Classify other callers explicitly:
 
 * it is redeemed by a **capability token** from inside a running job, so the
   worker runtime reaches it and the SDK deliberately does not; or
-* it is reached through a **dynamically built path** the scanner cannot see.
+* it is reached through a **dynamically built path** the scanner cannot see;
+* the dashboard calls it directly; or
+* a separate protocol or ownership boundary makes a direct SDK call inappropriate.
 
 Both are listed with the caller that does reach them. "Nobody has got to it
 yet" is not on that list -- it is what this test exists to surface.
@@ -47,11 +48,48 @@ CAPABILITY_ROUTES: dict[str, str] = {
     "POST /api/v1/workloads/{}/progress-reports": "minted as EYVAN_PROGRESS_URL at dispatch",
     "POST /api/v1/workloads/{}/children": "minted as EYVAN_CHILDREN_URL at dispatch",
     "PUT /api/v1/workloads/{}/endpoint": "registered by the running service against its dispatch URL",
+    "GET /api/v1/inference/replicas/{}/runtime-config": "worker/runtime/inference_bootstrap.py",
+    "POST /api/v1/inference/replicas/{}/interruption": "worker/runtime/interruption_watcher.py",
+}
+
+#: EyvanApiClient prepends its base URL to these relative routes. Check each named method, not just a
+#: matching string elsewhere in the dashboard (e.g. the GET and PATCH paths are identical).
+CLIENT_ROUTES: dict[str, str] = {
+    "GET /api/v1/easydel/catalog": "getEasyDeLCatalog",
+    "GET /api/v1/easydel/trainers/{}": "getEasyDeLTrainerSchema",
+    "POST /api/v1/easydel/validate": "validateEasyDeLWorkflow",
+    "POST /api/v1/easydel/render": "renderEasyDeLWorkflow",
+    "GET /api/v1/workflows": "listWorkflows",
+    "POST /api/v1/workflows": "createWorkflow",
+    "GET /api/v1/workflows/{}": "getWorkflow",
+    "PATCH /api/v1/workflows/{}": "updateWorkflow",
+    "DELETE /api/v1/workflows/{}": "deleteWorkflow",
+    "GET /api/v1/workflows/{}/revisions": "listWorkflowRevisions",
+    "GET /api/v1/workflows/{}/revisions/{}": "getWorkflowRevision",
+    "GET /api/v1/workflows/{}/diff": "diffWorkflow",
+    "POST /api/v1/workflows/{}/fork": "forkWorkflow",
+    "POST /api/v1/workflows/{}/launch": "launchWorkflow",
+    "GET /api/v1/workflows/{}/launches": "listWorkflowLaunches",
+    "POST /api/v1/workflows/eval-kickoff/preview": "previewEvaluation",
+    "POST /api/v1/workflows/eval-kickoff": "kickoffEvaluation",
+    "GET /api/v1/evaluations": "listEvaluations",
+    "GET /api/v1/evaluations/{}": "getEvaluation",
+    "PATCH /api/v1/inference/deployments/{}": "updateInferenceDeployment",
+    "POST /api/v1/inference/deployment-approvals": "approveInferenceDeployment",
+    "POST /api/v1/inference/lifecycle-approvals": "approveInferenceLifecycle",
+    "GET /api/v1/workloads/{}/device-metrics": "getWorkloadDeviceMetrics",
+    "POST /api/v1/team/local-grants": "localGrants.issue",
+    "POST /api/v1/team/local-grants/preview": "localGrants.preview",
+    "POST /api/v1/team/local-grants/{}/revoke": "localGrants.revoke",
+    "POST /api/v1/team/reservations": "reservations.create",
+    "POST /api/v1/team/reservations/preview": "reservations.preview",
+    "POST /api/v1/team/reservations/{}/cancel": "reservations.cancel",
 }
 
 #: Routes the *browser* reaches. The dashboard is a first-class client and not
 #: part of the Python SDK, so a Python caller would be the wrong thing to add.
 BROWSER_ROUTES: dict[str, str] = {
+    **CLIENT_ROUTES,
     "GET /api/v1/dashboard/config": "dashboard/src/auth/oidc.ts, so one image can serve two identity providers",
     "GET /api/v1/dashboard/auth/login": "dashboard/src/auth/oidc.ts beginsLogin navigates to the server-side OIDC flow",
     "GET /api/v1/dashboard/auth/callback": "the provider redirects the browser here; the server completes the exchange",
@@ -353,6 +391,10 @@ def test_every_capability_route_still_has_something_that_mints_its_address() -> 
         assert hasattr(_ControllerWorkloadCommands, builder), (
             f"a capability route is exempted because {builder} builds its address, and it is gone"
         )
+    for route, caller in CAPABILITY_ROUTES.items():
+        if caller.startswith("worker/"):
+            runtime = (_package_root() / caller).read_text(encoding="utf-8")
+            assert route.split(" ", 1)[1] in re.sub(r"\{[^}]*\}", "{}", runtime), caller
 
 
 def test_the_deferred_list_states_a_reason_rather_than_a_placeholder() -> None:
@@ -412,8 +454,37 @@ def test_a_browser_route_is_reached_by_the_dashboard(route: str, caller: str) ->
     instance of it being handled.
     """
 
-    source = (pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "src").rglob("*.ts*")
+    dashboard = pathlib.Path(__file__).resolve().parent.parent / "dashboard" / "src"
     path = route.split(" ", 1)[1]
+    if route in CLIENT_ROUTES:
+        client = (dashboard / "api" / "client.ts").read_text(encoding="utf-8")
+        assert 'baseUrl = "/api/v1"' in client
+        if caller.startswith("reservations."):
+            action = caller.split(".")[1]
+            assert "`/team/reservations${path}`" in client
+            panel = client.split("readonly reservations = {", 1)[1].split("\n  };", 1)[0]
+            calls = {
+                "preview": '"/team/reservations/preview"',
+                "create": 'this.reservationWrite("",',
+                "cancel": "this.reservationWrite(`/${enc(reservation_id)}/cancel`,",
+            }
+            method = re.search(rf"^    {action}: .*?(?=^    \w+:|\Z)", panel, re.MULTILINE | re.DOTALL)
+            assert method and calls[action] in re.sub(r"\s+", "", method.group()), route
+            return
+        if caller.startswith("localGrants."):
+            action = caller.split(".")[1]
+            assert "`/team/local-grants${path}`" in client
+            calls = {"issue": 'this.grantWrite("",', "revoke": "this.grantWrite(`/${enc(grant.id)}/revoke`,"}
+            call = calls.get(action, 'this.post<unknown>("/team/local-grants/preview",')
+            assert re.search(rf"^    {action}: .*?{re.escape(call)}", client, re.MULTILINE | re.DOTALL)
+            return
+        # A multiline arrow signature closes at the same indentation as a class member.
+        method = re.search(rf"^  {re.escape(caller)} = .*?(?=^  [^\s)]|\Z)", client, re.MULTILINE | re.DOTALL)
+        assert method, caller
+        normalized = re.sub(r"\$\{[^}]*\}", "{}", method.group())
+        assert path.removeprefix("/api/v1") in re.findall(r'["`](/[^"`]+)["`]', normalized), route
+        return
+    source = dashboard.rglob("*.ts*")
     assert any(path in re.sub(r"\$\{[^}]*\}", "{}", file.read_text(encoding="utf-8")) for file in source), (
         f"{route} is exempted because {caller} reaches it, and no dashboard source requests it"
     )

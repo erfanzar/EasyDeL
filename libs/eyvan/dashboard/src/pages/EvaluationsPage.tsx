@@ -4,17 +4,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { workloadStatus } from "../api/client";
+import { ApiError, workloadStatus } from "../api/client";
 import { BUILTIN_EASYDEL_BENCHMARKS, BUILTIN_EASYDEL_CATALOG } from "../components/easydel/yamlSync";
 import * as S from "../components/ui";
 import { formatDateTime, formatDurationSeconds, formatSpend, groupShapeOffers, zonesForOffer } from "../lib/format";
-import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
+import { EvaluationReview, matchesEvaluation } from "./EvaluationReview";
 import { extractServeSummary, loadServeBundle, ServeSpecPills } from "./InferencePage";
 
 export interface EvaluationsPageProps {
+  initialEvaluationId?: string;
   initialInferenceWorkflowId?: string;
   initialEndpointUrl?: string;
   initialServedModel?: string;
@@ -22,9 +23,15 @@ export interface EvaluationsPageProps {
   loadWorkflows: (options: T.WorkflowListOptions, signal: AbortSignal) => Promise<T.WorkflowListResponse>;
   loadWorkflowDetail: (workflowId: string, signal?: AbortSignal) => Promise<T.WorkflowDetailResponse>;
   loadEvaluations: (options?: { limit?: number }, signal?: AbortSignal) => Promise<T.EvaluationListResponse>;
+  loadEvaluation: (workloadId: string, signal: AbortSignal) => Promise<T.EvaluationRunDetail>;
   loadShapes: () => Promise<T.AvailableShape[]>;
   loadExperiments?: (signal?: AbortSignal) => Promise<T.ExperimentRecord[]>;
-  onKickoffEvaluation: (input: T.EvalKickoffRequest) => Promise<T.EvalKickoffResponse>;
+  onPreviewEvaluation: (input: T.EvalKickoffRequest, signal: AbortSignal) => Promise<T.EvaluationPreflight>;
+  onKickoffEvaluation: (
+    input: T.EvalKickoffRequest,
+    key: string,
+    signal: AbortSignal,
+  ) => Promise<T.EvalKickoffResponse>;
   onCreateServeWorkflow?: () => void;
   onOpenWorkflow: (workflowId: string) => void;
   onOpenWorkload: (workloadId: string) => void;
@@ -34,6 +41,18 @@ export interface EvaluationsPageProps {
   canSubmit?: boolean;
   refreshRevision?: number;
 }
+
+type Admission =
+  | { phase: "checking" | "failed"; body: T.EvalKickoffRequest }
+  | {
+      phase: "review" | "sending" | "uncertain" | "rejected";
+      body: T.EvalKickoffRequest;
+      key: string;
+      report: T.EvaluationPreflight;
+    }
+  | { phase: "accepted"; workloadId: string; workflowId?: string };
+
+const validId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id);
 
 const SUITE_PRESETS: Array<[string, string, string, string[], number?, string?, string?]> = [
   [
@@ -133,7 +152,7 @@ const progressPct = (m: T.EvaluationBenchmarkMetrics, state: string) => {
         ? exp <= 1
           ? exp * 100
           : exp
-        : state === "succeeded" || state === "completed"
+        : (state === "succeeded" || state === "completed") && asNum(m.score) !== null
           ? 100
           : 0;
   return Math.max(0, Math.min(100, raw));
@@ -261,7 +280,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     agent: "claude-code",
     claudeMax: "",
   });
-  const [hw, patchHw, setH] = S.useForm({ offer: "", pods: 1, zone: "" });
+  const [hwOverrides, patchHw, setH, resetHw] = S.useForm<{ offer?: string; pods?: number; zone?: string }>({});
   const [meta, , setM] = S.useForm({
     name: "",
     experimentId: "",
@@ -270,10 +289,15 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     save: false,
     visibility: "team" as T.WorkflowVisibility,
   });
-  const [lastKickoff, setLastKickoff] = useState<T.EvalKickoffResponse | null>(null);
+  const [admission, setAdmission] = useState<Admission>();
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  const initialLookup = validId(p.initialEvaluationId) ? p.initialEvaluationId : "";
+  const [searchId, setSearchId] = useState(initialLookup);
+  const [lookupId, setLookupId] = useState(initialLookup);
+  const showStudio = !initialLookup || !lookupId;
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
-  const kickoffAct = useAsyncAction();
 
   useEffect(() => {
     if (initWfId) patchSrc({ mode: "workflow", wfId: initWfId });
@@ -298,15 +322,24 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       };
     },
     [p.loadCatalog, p.loadExperiments, p.loadShapes, p.loadWorkflowDetail, p.loadWorkflows],
-    { rev: refreshRevision },
+    { enabled: showStudio, rev: refreshRevision },
   );
   const evalsRes = S.useQuery(
-    async (sig) => ({
-      items: (await p.loadEvaluations({ limit: 50 }, sig)).items,
-      refreshedAt: new Date().toISOString(),
-    }),
-    [p.loadEvaluations],
-    { rev: refreshRevision, pollMs: 5000 },
+    async (sig) => {
+      const detail = lookupId ? await p.loadEvaluation(lookupId, sig) : null;
+      if (
+        lookupId &&
+        (detail?.workload_id !== lookupId ||
+          !Array.isArray(detail.missing_benchmarks) ||
+          !["available", "unconfigured", "unavailable"].includes(detail.tracker))
+      ) {
+        throw new Error("Invalid evaluation result");
+      }
+      const items = detail ? [detail] : (await p.loadEvaluations({ limit: 50 }, sig)).items;
+      return { items, refreshedAt: new Date().toISOString() };
+    },
+    [lookupId, p.loadEvaluation, p.loadEvaluations],
+    { rev: refreshRevision, pollMs: lookupId ? undefined : 5000, keep: false },
   );
   const serveWorkflows = useMemo(() => studioRes.data?.serveWorkflows ?? [], [studioRes.data?.serveWorkflows]);
   const serveDetails = useMemo(() => studioRes.data?.serveDetails ?? {}, [studioRes.data?.serveDetails]);
@@ -317,21 +350,27 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     if (!initWfId && !initUrl && serveWorkflows.length > 0 && !src.wfId) patchSrc({ wfId: serveWorkflows[0].id });
   }, [initUrl, initWfId, patchSrc, serveWorkflows, src.wfId]);
 
-  const [offers, availableZones] = useMemo(() => {
-    const grouped = groupShapeOffers(studioRes.data?.shapes ?? []);
-    return [grouped, zonesForOffer(grouped.find(([k]) => k === hw.offer)?.[1] ?? [])] as const;
-  }, [hw.offer, studioRes.data?.shapes]);
-  const inheritedHw =
-    src.mode === "workflow" ? (src.wfId ? serveDetails[src.wfId] : undefined)?.latest_revision.hardware : undefined;
-  useEffect(() => {
-    if (inheritedHw?.fleet && inheritedHw?.shape)
-      patchHw({
-        offer: `${inheritedHw.fleet}/${inheritedHw.shape}`,
-        pods: inheritedHw.pods || 1,
-        zone: inheritedHw.zone ?? "",
-      });
-    else if (!hw.offer && offers.length === 1) patchHw({ offer: offers[0][0] });
-  }, [hw.offer, inheritedHw, offers, patchHw]);
+  // Defaults may arrive asynchronously. Only a source switch discards the user's overrides, not a refetch.
+  const hwSource = src.mode === "workflow" ? src.wfId : null;
+  useEffect(() => resetHw({}), [hwSource, resetHw]);
+  const offers = useMemo(() => groupShapeOffers(studioRes.data?.shapes ?? []), [studioRes.data?.shapes]);
+  const inheritedHw = hwSource ? serveDetails[hwSource]?.latest_revision.hardware : undefined;
+  const inheritedOffer = inheritedHw?.fleet && inheritedHw?.shape ? `${inheritedHw.fleet}/${inheritedHw.shape}` : "";
+  // The service inherits an omitted zone independently of fleet and shape.
+  const inheritedZone = inheritedHw?.zone?.trim() ?? "";
+  const unknownPlacement = Boolean(hwSource && !inheritedHw);
+  const hw = {
+    offer: hwOverrides.offer ?? (inheritedOffer || (offers.length === 1 ? offers[0][0] : "")),
+    pods: hwOverrides.pods ?? (inheritedHw?.pods || 1),
+    zone: hwOverrides.zone || inheritedZone,
+  };
+  const pools = offers.find(([k]) => k === hw.offer)?.[1];
+  const staleOffer = Boolean(hwOverrides.offer && !pools);
+  const availableZones = zonesForOffer(pools ?? []);
+  const unlistedZone = Boolean(hw.zone && !availableZones.includes(hw.zone));
+  const zoneOptions: [string, string][] = availableZones.map((z) => [z, z === inheritedZone ? `${z} (inherited)` : z]);
+  if (unlistedZone) zoneOptions.unshift([hw.zone, `${hw.zone} (not listed)`]);
+  const zoneRequired = unknownPlacement && !hw.zone;
 
   const [allBenchmarks, byId, catCounts, filtered, selectedSet, hasAgentic] = useMemo(() => {
     const all = studioRes.data?.catalog.benchmarks?.length
@@ -374,23 +413,28 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     setU("custom")("");
   };
 
-  const step1Ready = src.mode === "workflow" ? Boolean(src.wfId) : Boolean(src.openai.trim() && src.model.trim());
+  const source = serveWfById.get(src.wfId);
+  const sourceVersion = serveDetails[src.wfId]?.latest_revision.version ?? source?.latest_version;
+  const step1Ready =
+    src.mode === "workflow"
+      ? Boolean(source && sourceVersion && Number.isSafeInteger(sourceVersion) && sourceVersion > 0)
+      : Boolean(src.openai.trim() && src.model.trim());
   const step2Ready = selected.length > 0;
-  const [offerFleet, offerShape] = hw.offer ? hw.offer.split("/", 2) : ["", ""];
-  const effectiveFleet = offerFleet || inheritedHw?.fleet || "";
-  const effectiveShape = offerShape || inheritedHw?.shape || "";
-  const step3Ready = Boolean(effectiveFleet && effectiveShape);
+  const [effectiveFleet, effectiveShape] = hw.offer.split("/", 2);
+  const step3Ready = Boolean(effectiveFleet && effectiveShape && !staleOffer && !unlistedZone && !zoneRequired);
 
-  const handleKickoff = async () => {
-    kickoffAct.clearError();
-    if (!step1Ready)
-      return kickoffAct.setError(
-        src.mode === "workflow"
-          ? "Select a saved Inference workflow in Step 1 (or switch to Attach to Running Endpoint)."
-          : "Enter both OpenAI URL and Served Model in Step 1.",
-      );
-    if (!step2Ready) return kickoffAct.setError("Attach at least one benchmark or custom lm-eval task in Step 2.");
-    if (!step3Ready) return kickoffAct.setError("Select a fleet and hardware shape in Step 3.");
+  const canReview = canSubmit && step1Ready && step2Ready && step3Ready;
+  const staleReview =
+    admission?.phase === "review" &&
+    (!canReview ||
+      admission.body.fleet !== effectiveFleet ||
+      admission.body.shape !== effectiveShape ||
+      admission.body.pods !== hw.pods ||
+      (admission.body.zone ?? "") !== hw.zone.trim() ||
+      (admission.body.inference_workflow_id !== undefined &&
+        (admission.body.inference_workflow_id !== src.wfId || admission.body.inference_version !== sourceVersion)));
+  const reviewKickoff = async () => {
+    if (!canReview || admission || pending.current) return;
     const evalOptions: T.EvalOptionsInput = {};
     if (cfg.maxTokens !== null) evalOptions.max_tokens = cfg.maxTokens;
     if (cfg.effort.trim()) evalOptions.reasoning_effort = cfg.effort.trim();
@@ -407,7 +451,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     const payload: T.EvalKickoffRequest = {
       ...(meta.name.trim() && { name: meta.name.trim() }),
       ...(src.mode === "workflow"
-        ? { inference_workflow_id: src.wfId }
+        ? { inference_workflow_id: src.wfId, inference_version: sourceVersion }
         : {
             live_endpoint: {
               openai_url: src.openai.trim(),
@@ -428,18 +472,62 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       save_as_workflow: meta.save,
       ...(meta.save && { visibility: meta.visibility }),
     };
-    const res = await kickoffAct.run(() => p.onKickoffEvaluation(payload), "Failed to kick off evaluation");
-    if (res) {
-      setLastKickoff(res);
-      p.onNotify?.(`Evaluation kicked off (${res.benchmarks.length} benchmarks)`);
-      evalsRes.reload();
+    const ctrl = new AbortController();
+    pending.current = ctrl;
+    setAdmission({ phase: "checking", body: payload });
+    try {
+      const report = await p.onPreviewEvaluation(payload, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      if (!matchesEvaluation(payload, report)) throw new Error("Unverified preview");
+      // The first submission and receipt recovery must use this exact snapshot, even after a refresh.
+      setAdmission({
+        phase: "review",
+        body: payload,
+        report,
+        key: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-"),
+      });
+    } catch {
+      if (!ctrl.signal.aborted) setAdmission({ phase: "failed", body: payload });
+    } finally {
+      if (pending.current === ctrl) pending.current = null;
     }
+  };
+
+  const handleKickoff = async () => {
+    if (
+      !canSubmit ||
+      staleReview ||
+      pending.current ||
+      (admission?.phase !== "review" && admission?.phase !== "uncertain")
+    )
+      return;
+    const ctrl = new AbortController();
+    pending.current = ctrl;
+    setAdmission({ ...admission, phase: "sending" });
+    try {
+      const res = await p.onKickoffEvaluation(admission.body, admission.key, ctrl.signal);
+      if (ctrl.signal.aborted) return;
+      if (!validId(res.workload?.id)) throw new Error("Unverified admission");
+      setAdmission({ phase: "accepted", workloadId: res.workload.id, workflowId: res.workflow?.id });
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      const status = err instanceof ApiError ? err.status : undefined;
+      const uncertain = !status || [408, 425, 429].includes(status) || status >= 500;
+      setAdmission({ ...admission, phase: uncertain ? "uncertain" : "rejected" });
+      return;
+    } finally {
+      pending.current = null;
+    }
+    p.onNotify?.(`Evaluation kicked off (${admission.body.benchmarks.length} benchmarks)`);
+    if (!lookupId) evalsRes.reload();
   };
 
   const sourceLabel =
     src.mode === "workflow"
-      ? (serveWfById.get(src.wfId)?.name ?? "Select Inference Workflow")
-      : src.model.trim() || "Attach Running Endpoint";
+      ? source
+        ? `Saved workflow v${sourceVersion}`
+        : "Select Inference Workflow"
+      : "Attach Running Endpoint";
   const flowNodes: Array<[boolean, number, string, string]> = [
     [step1Ready, 1, "Inference Source", sourceLabel],
     [
@@ -452,17 +540,22 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     ],
     [step3Ready, 3, "Live Metrics & Tracker", step3Ready ? `${effectiveFleet}/${effectiveShape}` : "Pick hardware"],
   ];
-  const kickoffWlId =
-    typeof (lastKickoff?.workload as { id?: string } | undefined)?.id === "string"
-      ? String((lastKickoff?.workload as { id?: string }).id)
-      : "";
 
-  const renderRunCard = (run: T.EvaluationRunSummary) => {
-    const allIds = [...new Set([...run.benchmarks, ...Object.keys(run.live_metrics)])];
-    const rawEntries = Object.entries(run.raw_metrics);
+  const renderRunCard = (run: T.EvaluationRunSummary | T.EvaluationRunDetail) => {
+    if (!validId(run.workload_id)) return null;
+    const detail = "missing_benchmarks" in run ? run : undefined;
+    const missing = new Set(detail?.missing_benchmarks);
+    const allIds = [...new Set([...run.benchmarks, ...Object.keys(run.live_metrics)])].filter(validId);
+    // Raw tracker fields can contain arbitrary strings. Only show numeric metrics for known tasks.
+    const rawEntries = Object.entries(run.raw_metrics).filter(([k, v]) => {
+      const match = /^eval\/([\w.-]+)\/(\w+)$/.exec(k);
+      return (
+        match && byId.has(match[1]) && Object.hasOwn(run.live_metrics[match[1]] ?? {}, match[2]) && asNum(v) !== null
+      );
+    });
     const expanded = Boolean(expandedRuns[run.workload_id]);
     const metaParts = [
-      run.fleet && run.shape && `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`,
+      validId(run.fleet) && validId(run.shape) && `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`,
       run.duration_seconds !== null && formatDurationSeconds(run.duration_seconds),
       run.spend_usd !== null && formatSpend(run.spend_usd),
       formatDateTime(run.created_at),
@@ -472,56 +565,66 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       <article key={run.workload_id} className="eval-run-card" data-testid={`eval-run-card-${run.workload_id}`}>
         <div className="eval-run-top">
           <div className="eval-run-identity">
-            {run.tracker_run_id && p.onCompareRuns && (
+            {validId(run.tracker_run_id) && p.onCompareRuns && (
               <input
                 type="checkbox"
                 className="eval-compare-check"
-                aria-label={`Select ${run.name} for comparison`}
+                aria-label={`Select ${run.workload_id} for comparison`}
                 checked={compareSet.has(run.tracker_run_id)}
                 onChange={toggleCmp}
               />
             )}
             <div>
               <div className="wf-card-title-group">
-                {S.uiBtn(null, run.name, () => p.onOpenWorkload(run.workload_id), "title")}
-                {S.badge(run.state, workloadStatus(run.state), true)}
-                {run.tracker_run_status && (
+                {S.uiBtn(null, run.workload_id, () => p.onOpenWorkload(run.workload_id), "title")}
+                {S.badge(validId(run.state) ? run.state : "Unknown", workloadStatus(run.state), true)}
+                {validId(run.tracker_run_status) && (
                   <span className="wf-pill wf-pill-hook">tracker: {run.tracker_run_status}</span>
                 )}
               </div>
-              <div className="wf-card-meta">
-                <span>
-                  by <strong>{run.submitted_by}</strong>
-                </span>
-                {metaParts.map((txt, i) => (
-                  <Fragment key={i}>
-                    <span>·</span>
-                    <span>{txt}</span>
-                  </Fragment>
-                ))}
-              </div>
+              <div className="wf-card-meta">{metaParts.join(" · ")}</div>
             </div>
           </div>
           <div className="eval-run-links">
-            {run.inference_workflow_id &&
+            {validId(run.inference_workflow_id) &&
               S.uiBtn(
                 Ic.Server,
-                run.inference_workflow_name ?? run.inference_workflow_id,
+                "Inference Workflow",
                 () => p.onOpenWorkflow(run.inference_workflow_id!),
                 "pill-model",
               )}
-            {run.workflow_id &&
+            {validId(run.workflow_id) &&
               S.uiBtn(Ic.Layers, "Eval Workflow", () => p.onOpenWorkflow(run.workflow_id!), "pill-flow")}
             {S.uiBtn(null, "Workload", () => p.onOpenWorkload(run.workload_id), "sm", { after: Ic.ExternalLink })}
-            {run.tracker_run_id &&
+            {validId(run.tracker_run_id) &&
               p.onOpenRun &&
               S.uiBtn(null, "Tracker Run", () => p.onOpenRun!(run.tracker_run_id!), "sm", { after: Ic.ExternalLink })}
           </div>
         </div>
+        {detail && (
+          <div className="wf-chip-row">
+            <span className="wf-pill">Tracker {detail.tracker}</span>
+            {Number.isSafeInteger(detail.inference_version) && (
+              <span className="wf-pill">Inference v{detail.inference_version}</span>
+            )}
+            {validId(detail.launch_id) && <span className="wf-pill">Launch {detail.launch_id}</span>}
+          </div>
+        )}
+        {missing.size > 0 && (
+          <p role="status">
+            Partial results · Missing scores: {[...missing].map((id) => (validId(id) ? id : "custom task")).join(", ")}
+          </p>
+        )}
         {allIds.length > 0 && (
           <div className="eval-metrics-grid">
             {allIds.map((id) =>
-              renderMetricCard(run.workload_id, run.state, id, byId.get(id), run.live_metrics[id] ?? {}),
+              renderMetricCard(
+                run.workload_id,
+                missing.has(id) ? "pending" : run.state,
+                id,
+                byId.get(id),
+                run.live_metrics[id] ?? {},
+              ),
             )}
           </div>
         )}
@@ -541,7 +644,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                     <div key={k} className="eval-raw-row">
                       <span className="mono">{k}</span>
                       <strong className="mono">
-                        {typeof v === "number" ? (Number.isInteger(v) ? v : v.toFixed(4)) : String(v)}
+                        {typeof v === "number" && (Number.isInteger(v) ? v : v.toFixed(4))}
                       </strong>
                     </div>
                   ))}
@@ -553,11 +656,100 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     );
   };
 
-  return (
-    <div className="page-stack">
-      <div className="index-heading">
-        <h1>Evaluations</h1>
-      </div>
+  const renderStudio = () => {
+    if (admission?.phase === "accepted") {
+      const { workloadId, workflowId } = admission;
+      return (
+        <section className="panel eval-studio" aria-label="Evaluation admission">
+          <div className="eval-kickoff-banner" role="status">
+            <span>
+              Launched evaluation workload <strong className="mono">{workloadId}</strong>.
+            </span>
+            <div className="wf-card-actions">
+              {S.uiBtn(null, "Open Workload", () => p.onOpenWorkload(workloadId), "sm")}
+              {S.uiBtn(null, "View results", () => lookup(workloadId), "sm")}
+              {validId(workflowId) &&
+                S.uiBtn(null, "Open Saved Eval Workflow", () => p.onOpenWorkflow(workflowId), "sm")}
+              {S.uiBtn(Ic.Plus, "New admission", () => setAdmission(undefined), "sm")}
+            </div>
+          </div>
+        </section>
+      );
+    }
+    if (admission) {
+      const { body, phase } = admission;
+      const busy = phase === "sending";
+      const retry = phase === "uncertain";
+      return (
+        <section className="panel eval-studio" aria-label="Evaluation review">
+          <h2>Review evaluation</h2>
+          <p>
+            {body.live_endpoint
+              ? "Running endpoint"
+              : `Saved inference workflow ${body.inference_workflow_id} v${body.inference_version}`}{" "}
+            · {body.fleet}/{body.shape} × {body.pods} · {body.zone || "Any available zone"} ·{" "}
+            {body.save_as_workflow ? `Save as ${body.visibility} workflow` : "One-time run"}
+          </p>
+          <div className="wf-chip-row">
+            {body.benchmarks.map((id) => (
+              <span className="wf-pill wf-pill-hook" key={id}>
+                {byId.get(id)?.display_name ?? "Custom task"}
+              </span>
+            ))}
+            {Object.entries(body.eval_options ?? {}).map(([k, v]) => (
+              <span className="wf-pill" key={k}>
+                {k}: {v}
+              </span>
+            ))}
+          </div>
+          {phase === "checking" && <p role="status">Checking eligibility, locality and estimated cost…</p>}
+          {phase === "failed" && (
+            <p role="alert">
+              Could not verify this evaluation. Check the request and project access, then review again.
+            </p>
+          )}
+          {staleReview && <p role="alert">The source or placement changed. Edit the request and review it again.</p>}
+          {"report" in admission && !staleReview && <EvaluationReview report={admission.report} />}
+          {retry && (
+            <p role="alert">
+              Outcome unknown. Retry here before leaving this page. A new admission may create another workload.
+            </p>
+          )}
+          {phase === "rejected" && (
+            <p role="alert">Could not admit this evaluation. Check your inputs and project access.</p>
+          )}
+          <div className="eval-kickoff-footer">
+            {S.uiBtn(
+              null,
+              retry || phase === "rejected" ? "New admission" : "Edit request",
+              () => {
+                if (busy) return;
+                pending.current?.abort();
+                pending.current = null;
+                setAdmission(undefined);
+              },
+              "sm",
+              busy,
+            )}
+            {!staleReview &&
+              (phase === "review" || retry || busy) &&
+              S.spinBtn(
+                retry ? "Retry same request" : `Kick Off Evaluation (${S.plural(body.benchmarks.length, "benchmark")})`,
+                busy,
+                "Launching Evaluation…",
+                () => void handleKickoff(),
+                {
+                  icon: Ic.Rocket,
+                  busyIcon: Ic.LoaderCircle,
+                  cls: "button button-primary",
+                  disabled: busy || !canSubmit,
+                },
+              )}
+          </div>
+        </section>
+      );
+    }
+    return (
       <section className="panel eval-studio" aria-label="Evaluation Kickoff Studio">
         <div className="eval-studio-header">
           <div>
@@ -621,12 +813,16 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                       onClick={() => setSrc("wfId")(wf.id)}
                     >
                       <div className="eval-source-card-top">
-                        <strong>{wf.name}</strong>
+                        <strong>{wf.visibility === "private" ? wf.id : wf.name}</strong>
                         {checkDot(active)}
                       </div>
-                      <div className="eval-source-model mono">{s?.model ?? "Model unset"}</div>
+                      {wf.visibility !== "private" && (
+                        <div className="eval-source-model mono">{s?.model ?? "Model unset"}</div>
+                      )}
                       <div className="wf-chip-row">
-                        <span className="wf-pill wf-pill-flow">v{wf.latest_version}</span>
+                        <span className="wf-pill wf-pill-flow">
+                          v{serveDetails[wf.id]?.latest_revision.version ?? wf.latest_version}
+                        </span>
                         <ServeSpecPills s={s} iconSz={9} />
                       </div>
                     </button>
@@ -636,7 +832,15 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
             )
           ) : (
             <div className="form-grid form-grid-two">
-              {ENDPOINT_FIELDS.map(([k, label, aria, ph, hint]) => S.inp(label, src[k], setSrc(k), { aria, ph, hint }))}
+              {ENDPOINT_FIELDS.map(([k, label, aria, ph, hint]) =>
+                S.inp(label, src[k], setSrc(k), {
+                  aria,
+                  ph,
+                  hint,
+                  type: k === "model" ? "text" : "password",
+                  autoComplete: "off",
+                }),
+              )}
             </div>
           ),
           S.segTabs("Inference source mode", src.mode, setSrc("mode"), [
@@ -798,14 +1002,15 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
               {S.fieldSel(
                 "Fleet / Hardware shape *",
                 hw.offer,
-                (offer) => patchHw({ offer, zone: "" }),
-                offers.map(([k, ps]) => [k, `${k} (${S.plural(ps.length, "zone")})`]),
+                (offer) => (!offer && inheritedOffer ? resetHw({}) : patchHw({ offer, zone: undefined })),
+                [
+                  ...(staleOffer ? [hw.offer] : []),
+                  ...offers.map(([k, ps]): [string, string] => [k, `${k} (${S.plural(ps.length, "zone")})`]),
+                ],
                 {
                   aria: "Evaluation hardware shape",
-                  empty:
-                    inheritedHw?.fleet && inheritedHw?.shape
-                      ? `Inherit ${inheritedHw.fleet}/${inheritedHw.shape}`
-                      : "Choose fleet / hardware shape…",
+                  empty: inheritedOffer ? `Inherit ${inheritedOffer}` : "Choose fleet / hardware shape…",
+                  hint: staleOffer ? "This shape is no longer listed. Choose another shape." : undefined,
                 },
               )}
               <div className="wf-dual-input">
@@ -815,11 +1020,24 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   min: 1,
                   max: 256,
                 })}
-                {S.fieldSel("Zone", hw.zone, setH("zone"), availableZones, {
-                  aria: "Evaluation zone",
-                  empty: "Any available zone",
-                })}
+                {S.fieldSel(
+                  "Zone",
+                  hw.zone,
+                  (zone) => setH("zone")(zone === inheritedZone ? undefined : zone),
+                  zoneOptions,
+                  {
+                    aria: "Evaluation zone",
+                    empty: inheritedZone ? undefined : unknownPlacement ? "Choose a zone…" : "Any available zone",
+                  },
+                )}
               </div>
+              {(unlistedZone || zoneRequired) && (
+                <small className="field-hint">
+                  {unlistedZone
+                    ? "Choose a listed zone or change hardware."
+                    : "Workflow placement unavailable. Choose a zone."}
+                </small>
+              )}
               {S.inp("Run name (optional)", meta.name, setM("name"), {
                 aria: "Evaluation run name",
                 ph: "Auto-generated from model & benchmarks",
@@ -860,53 +1078,38 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   </select>
                 )}
               </div>
-              {S.spinBtn(
-                `Kick Off Evaluation (${S.plural(selected.length, "benchmark")})`,
-                kickoffAct.busy,
-                "Launching Evaluation…",
-                () => void handleKickoff(),
-                {
-                  icon: Ic.Rocket,
-                  busyIcon: Ic.LoaderCircle,
-                  cls: "button button-primary",
-                  disabled: !canSubmit || kickoffAct.busy || !step1Ready || !step2Ready || !step3Ready,
-                },
-              )}
+              {S.uiBtn(Ic.ClipboardCheck, "Review evaluation", reviewKickoff, "primary", !canReview)}
             </div>
-            {kickoffAct.error && (
-              <div className="form-error" role="alert">
-                <span>{kickoffAct.error}</span>
-                {S.uiBtn(Ic.X, null, kickoffAct.clearError, "icon-sm", { aria: "Dismiss error" })}
-              </div>
-            )}
-            {lastKickoff && (
-              <div className="eval-kickoff-banner" role="status">
-                <span>
-                  {S.ico(Ic.CheckCircle2, 14)}Launched evaluation workload{" "}
-                  <strong className="mono">{kickoffWlId}</strong> covering{" "}
-                  <strong>{lastKickoff.benchmarks.join(", ")}</strong>.
-                </span>
-                <div className="wf-card-actions">
-                  {kickoffWlId && S.uiBtn(null, "Open Workload", () => p.onOpenWorkload(kickoffWlId), "sm")}
-                  {lastKickoff.workflow &&
-                    S.uiBtn(null, "Open Saved Eval Workflow", () => p.onOpenWorkflow(lastKickoff.workflow!.id), "sm")}
-                </div>
-              </div>
-            )}
           </>,
         )}
       </section>
+    );
+  };
 
+  const lookup = (id: string) => {
+    evalsRes.setError(null);
+    setSearchId(id);
+    if (lookupId === id) evalsRes.reload();
+    else setLookupId(id);
+  };
+
+  return (
+    <div className="page-stack">
+      <div className="index-heading">
+        <h1>Evaluations</h1>
+      </div>
+      {showStudio && renderStudio()}
       <section className="panel eval-scoreboard" aria-label="Live Evaluation Metrics Scoreboard">
         <div className="inf-section-head">
           <div>
             <div className="eval-live-title">
-              <h3>Live Evaluation Metrics &amp; Scoreboard</h3>
-              <span className="wf-pill wf-pill-hook">{S.ico(Ic.Activity, 10)}Auto-refreshing</span>
+              <h3>{lookupId ? "Evaluation results" : "Live Evaluation Metrics & Scoreboard"}</h3>
+              {!lookupId && <span className="wf-pill wf-pill-hook">{S.ico(Ic.Activity, 10)}Auto-refreshing</span>}
             </div>
             <p>
-              Real-time per-benchmark progress, primary scores, truncation, and throughput streamed from{" "}
-              <code>eyvan-tracker</code>.
+              {lookupId
+                ? "Refresh to check for new scores."
+                : "Showing the latest 50 evaluations. Look up an older evaluation by exact workload ID."}
               {evalsRes.data?.refreshedAt && ` Updated ${formatDateTime(evalsRes.data.refreshedAt)}.`}
             </p>
           </div>
@@ -922,7 +1125,32 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
             {S.uiBtn(Ic.RefreshCw, "Refresh", evalsRes.reload, "sm")}
           </div>
         </div>
-        {S.errCard(evalsRes.errorMessage, "Unable to load live evaluations", { retry: evalsRes.reload })}
+        <form
+          className="wf-inline-add-row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (validId(searchId.trim())) lookup(searchId.trim());
+          }}
+        >
+          <input
+            aria-label="Evaluation workload ID"
+            placeholder="Exact workload ID"
+            value={searchId}
+            onChange={(e) => setSearchId(e.target.value)}
+          />
+          {S.submitBtn("Look up evaluation", false, undefined, {
+            kind: "secondary",
+            disabled: !validId(searchId.trim()),
+          })}
+          {lookupId && S.uiBtn(null, "Recent evaluations", () => lookup(""), "sm")}
+        </form>
+        {evalsRes.error && (
+          <p role="alert">
+            {lookupId
+              ? "Evaluation unavailable. Check the workload ID and project access."
+              : "Unable to load live evaluations. Try refreshing."}
+          </p>
+        )}
         {evalsRes.error && !evaluations.length ? null : evalsRes.loading && evaluations.length === 0 ? (
           <S.LoadingState label="Loading evaluation runs and live tracker metrics" />
         ) : evaluations.length === 0 ? (

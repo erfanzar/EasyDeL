@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import functools
+import hashlib
 import json
 import shlex
 import typing as tp
@@ -27,7 +28,7 @@ from eyvan.capacity import READY_CAPACITY_STATUSES
 from eyvan.records import CrossRegionTransferPolicy, LeaseState, WorkloadState, utcnow
 from eyvan.secrets import redact_secret_material
 from eyvan.server.controller._support import StaleOutboxCommand, run_bounded
-from eyvan.server.service.errors import ConflictError
+from eyvan.server.service.errors import ConflictError, InputError
 from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
 from eyvan.storage import _region_guard as _rg
 from eyvan.storage._gcp import default_gcp_token_provider
@@ -35,6 +36,7 @@ from eyvan.storage._region_guard import resolve_bucket_location
 from eyvan.track._store import join_uri
 from eyvan.worker.agent import models as _am
 from eyvan.worker.agent.client import CellAgentInvalidConfigurationError
+from eyvan.worker.device_probe import DEVICE_SCOPES_KEY
 from eyvan.worker.distributed_environment import NATIVE_RENDEZVOUS_PORTS, chip_submission_id, tpu_chip_environment
 
 if tp.TYPE_CHECKING:
@@ -115,6 +117,10 @@ class PermanentDispatchRefusal(RuntimeError):
     """A dispatch refusal that retries cannot fix; settled terminally as FAILED."""
 
 
+class _ExpiredEvaluation(PermanentDispatchRefusal):
+    """The grant expired after reservation but before invoking the agent."""
+
+
 class UnreachableCallbackRefusal(PermanentDispatchRefusal):
     """A job requires a control-plane callback address the target cell cannot reach."""
 
@@ -179,8 +185,43 @@ def _chip_share_dispatch(submission_id: str, chips: tp.Sequence[int], cell: _Cel
             f"cell {cell.id!r} holds a TPU chip-share lease, but the hardware catalog does not record the chips "
             f"per host of {cell.accelerator_type!r}"
         )
-    host, local = host_local_chips(chips, shape.chips_per_host)
-    return chip_submission_id(submission_id, host), tpu_chip_environment(local)
+    try:
+        host, local = host_local_chips(chips, shape.chips_per_host)
+        return chip_submission_id(submission_id, host), tpu_chip_environment(local)
+    except ValueError as exc:
+        raise PermanentDispatchRefusal(f"Invalid TPU chip layout for cell {cell.id!r}: {exc}") from exc
+
+
+def _checkpoint_layout_digest(paired: tuple[_Member, ...], chip_env: dict[str, str]) -> str | None:
+    """Ordered cell widths determine all rank offsets and the world size.
+
+    Unlike the log cursor digest, this must survive new cell IDs, generations,
+    endpoints and equivalent physical chip assignments. Keep the persisted
+    workload bounded even for a large gang.
+    """
+    # Equal counts on two unidentified accelerators are not evidence of
+    # compatibility. Launches without a restore can still use manual cells.
+    for lease, cell in paired:
+        resources = lease.resources.per_replica
+        if (resources.tpu or resources.gpu) and (cell.accelerator_type or "").casefold() in {"", "unknown"}:
+            return None
+    layout = [
+        (
+            cell.runtime_process_count,
+            cell.worker_count,
+            cell.executor,
+            cell.accelerator_type,
+            cell.capacity.tpu,
+            cell.capacity.gpu,
+            lease.resources.replicas,
+            lease.resources.per_replica.tpu,
+            lease.resources.per_replica.gpu,
+        )
+        for lease, cell in paired
+    ]
+    payload = (layout, chip_env.get("TPU_CHIPS_PER_PROCESS_BOUNDS"))
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
 def _cloud_region(value: object) -> str | None:
@@ -358,7 +399,9 @@ class _ControllerWorkloadCommands:
             )
 
     @classmethod
-    def _freeze_attempt_topology(cls, wl: _WL, cells: tp.Sequence[_Cell]) -> rec.WorkloadAttemptTopology:
+    def _freeze_attempt_topology(
+        cls, wl: _WL, cells: tp.Sequence[_Cell], *, chip_share: bool = False
+    ) -> rec.WorkloadAttemptTopology:
         topo_cells = [
             rec.WorkloadTopologyCell(
                 cell_id=c.id,
@@ -371,7 +414,12 @@ class _ControllerWorkloadCommands:
         ]
         try:
             return rec.WorkloadAttemptTopology.freeze(
-                workload_id=wl.id, attempt=wl.attempt, generation=wl.generation, cells=topo_cells
+                workload_id=wl.id,
+                attempt=wl.attempt,
+                generation=wl.generation,
+                cells=topo_cells,
+                resume_uri=wl.checkpoint_uri,
+                chip_share=chip_share,
             )
         except ValueError as exc:
             raise AttemptRankSpaceTooLarge(
@@ -650,6 +698,22 @@ class _ControllerWorkloadCommands:
             env["EYVAN_TRACKING_URI"] = tracking_uri
 
         ex = wl.spec.execution
+        result_uri = ex.result_uri if ex.kind == "callable" else None
+        # A command restoring a checkpoint may not have a result artifact. Use the same
+        # generation-bound progress channel as a callable with an external result.
+        if (
+            (result_uri or wl.checkpoint_uri)
+            and not (result_uri and result_uri.startswith("eyvan://"))
+            and aa is not None
+            and self._callback_url_reachable(aa.public_url, cell_provider=cell_provider)
+        ):
+            tr = aa.progress_report_transfer(
+                org_id=wl.org_id, project_id=wl.project_id, workload_id=wl.id, generation=wl.generation
+            )
+            env["EYVAN_MANAGED_RESULT_TOKEN"] = tr.token
+            env["EYVAN_PROGRESS_URL"] = tr.url
+            if aa.public_url.startswith("http://"):
+                env["EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP"] = "1"
         if ex.kind == "command":
             cmd = ex.command
             if (ws := wl.spec.resolved_workspace()) is not None:
@@ -683,18 +747,6 @@ class _ControllerWorkloadCommands:
                 env["EYVAN_PROGRESS_URL"] = aa.progress_report_url(
                     workload_id=wl.id, org_id=wl.org_id, project_id=wl.project_id
                 )
-            elif aa is not None and self._callback_url_reachable(aa.public_url, cell_provider=cell_provider):
-                tr = aa.progress_report_transfer(
-                    org_id=wl.org_id,
-                    project_id=wl.project_id,
-                    workload_id=wl.id,
-                    generation=wl.generation,
-                    result_uri=ex.result_uri,
-                )
-                env["EYVAN_MANAGED_RESULT_TOKEN"] = tr.token
-                env["EYVAN_PROGRESS_URL"] = tr.url
-                if aa.public_url.startswith("http://"):
-                    env["EYVAN_ALLOW_INSECURE_ARTIFACT_HTTP"] = "1"
         if managed and aa is not None and aa.public_url.startswith("http://"):
             if not self._allow_insecure_http():
                 raise InsecureManagedArtifactTransport(
@@ -812,6 +864,14 @@ class _ControllerWorkloadCommands:
                     raise StaleOutboxCommand(f"workload is {wl.state.value}, not leased")
                 if any(lease.state not in _PENDING_DISPATCH_LEASE_STATES for lease in members):
                     raise StaleOutboxCommand("dispatch lease is not pending")
+                if wl.training_output is not None and wl.training_output.expired(utcnow()):
+                    raise PermanentDispatchRefusal("Training evaluation approval expired before dispatch")
+                try:
+                    await self.service._require_automatic_placement(tx, wl, cells)
+                    if wl.resolved_pool_id is not None:
+                        await self.service._require_current_placement(tx, wl, cells)
+                except (ConflictError, InputError) as exc:
+                    raise PermanentDispatchRefusal(str(exc)) from exc
                 if bad := next((c for c in cells if c.state is not _CS.READY), None):
                     raise RuntimeError(f"cell {bad.id!r} is {bad.state.value}, not ready for dispatch")
                 if any(lease.cell_generation != c.generation for lease, c in zip(members, cells, strict=True)):
@@ -899,8 +959,33 @@ class _ControllerWorkloadCommands:
                 workload_attempt=wl.attempt,
                 lease_ids=lease_ids,
             )
+        leader_lease, leader_cell = members[0], cells[0]
+        sub_id = f"{wl.id}-a{wl.attempt}-g{wl.generation}"
+        chip_env: dict[str, str] = {}
+        if not is_gang and leader_lease.tpu_chips:
+            sub_id, chip_env = _chip_share_dispatch(sub_id, leader_lease.tpu_chips, leader_cell)
+        topology = self._freeze_attempt_topology(wl, cells, chip_share=bool(chip_env))
+        layout = _checkpoint_layout_digest(paired, chip_env)
+        # A first launch can have an explicit restore hint. Only a retry is
+        # consuming the plane's checkpoint from a previous attempt.
+        if wl.checkpoint_uri and wl.attempt > 1 and (layout is None or wl.checkpoint_layout_digest != layout):
+            reason = "unknown" if wl.checkpoint_layout_digest is None else "incompatible with this placement"
+            raise PermanentDispatchRefusal(
+                f"Checkpoint source layout is {reason}; retry requires the original rank and accelerator layout. "
+                "Submit a new workload to start fresh."
+            )
+        # A replay may already have launched: never infer a legacy writer's
+        # layout from the replay, or replace its original reservation evidence.
+        if prior is not None and wl.checkpoint_layout_digest not in (None, layout):
+            raise RuntimeError("dispatch layout changed while submit acceptance is unknown")
         now = utcnow()
-        reserved = wl.model_copy(update={"dispatch_reservation": reservation, "updated_at": now})
+        reserved = wl.model_copy(
+            update={
+                "dispatch_reservation": reservation,
+                "checkpoint_layout_digest": layout if prior is None else wl.checkpoint_layout_digest,
+                "updated_at": now,
+            }
+        )
         payload = {**current_cmd.payload, _DISPATCH_RESERVATION_KEY: reservation.model_dump(mode="json")}
         await tx.put_outbox(
             current_cmd.model_copy(
@@ -924,9 +1009,16 @@ class _ControllerWorkloadCommands:
                 names=tuple(sorted(mounts)),
                 tx=tx,
             )
-        await tx.put_workload_topology(self._freeze_attempt_topology(reserved, cells))
-        leader_lease = members[0]
-        leader_cell = cells[0]
+        inventory = {}
+        if self.settings.device_metrics_interval_s and self.service.artifact_store is not None:
+            topology, inventory = self._device_dispatch(reserved, topology, paired)
+        if prior is not None and (original := await tx.get_workload_topology(reserved.id, reserved.attempt)):
+            if original.restore_uri_digests and original.restore_uri_digests != topology.restore_uri_digests:
+                raise RuntimeError("restore hints changed while submit acceptance is unknown")
+            if original.device_scope_hashes != topology.device_scope_hashes or original.digest != topology.digest:
+                inventory = {}
+        else:
+            await tx.put_workload_topology(topology)
         entrypoint, env = self._render_execution(
             reserved,
             runtime_environment=leader_cell.runtime.env,
@@ -945,10 +1037,7 @@ class _ControllerWorkloadCommands:
             env["EYVAN_INFERENCE_RUNTIME_CONFIG_B64"] = base64.b64encode(
                 json.dumps(cfg, separators=(",", ":")).encode("utf-8")
             ).decode("ascii")
-        sub_id = f"{reserved.id}-a{reserved.attempt}-g{reserved.generation}"
-        if not is_gang and leader_lease.tpu_chips:
-            sub_id, chip_env = _chip_share_dispatch(sub_id, leader_lease.tpu_chips, leader_cell)
-            env.update(chip_env)
+        env.update(chip_env)
         meta = {
             **reserved.spec.metadata,
             "eyvan_workload_id": reserved.id,
@@ -965,6 +1054,10 @@ class _ControllerWorkloadCommands:
             "gang": {**reserved.spec.gang.model_dump(mode="json"), "placement_strategy": "PACK"},
             "metadata": meta,
         }
+        if inventory:
+            spec[DEVICE_SCOPES_KEY] = {
+                cid: [scope.model_dump(mode="json") for scope in group] for cid, group in inventory.items()
+            }
         if is_gang:
             if member_regions := {c.id: r for _, c in paired if (r := _cloud_region(c.region))}:
                 spec["member_regions"] = member_regions
@@ -1161,18 +1254,33 @@ class _ControllerWorkloadCommands:
         except PermanentDispatchRefusal as exc:
             await self._settle_unlaunchable_attempt(cmd, lease_ids, exc)
             return
+        grant = prepared.workload.training_output
+
+        def check_approval() -> None:
+            if grant is not None and grant.expired(utcnow()):
+                raise _ExpiredEvaluation("Training evaluation approval expired during dispatch")
+
         try:
+            check_approval()
             agent = self._agent_factory(prepared.target_cell)
-            remote = await (
-                asyncio.to_thread(agent.submit_gang, prepared.target_lease.cell_id, prepared.request)
-                if is_gang
-                else asyncio.to_thread(agent.submit, prepared.target_cell.id, prepared.request)
-            )
-        except CellAgentInvalidConfigurationError as exc:
+
+            def submit() -> _am.WorkloadObservation:
+                # Both agent construction and waiting for an executor slot can block.
+                check_approval()
+                if isinstance(prepared.request, _am.GangWorkloadRequest):
+                    return agent.submit_gang(prepared.target_lease.cell_id, prepared.request)
+                return agent.submit(prepared.target_cell.id, prepared.request)
+
+            remote = await asyncio.to_thread(submit)
+        except (_ExpiredEvaluation, CellAgentInvalidConfigurationError) as exc:
             if not await self._release_dispatch_reservation(cmd, prepared.reservation):
                 raise StaleOutboxCommand("dispatch refusal lost ownership of the reservation") from exc
-            refusal = PermanentDispatchRefusal(
-                f"the cell refused this launch as invalid: {redact_secret_material(str(exc))}"
+            refusal = (
+                exc
+                if isinstance(exc, _ExpiredEvaluation)
+                else PermanentDispatchRefusal(
+                    f"the cell refused this launch as invalid: {redact_secret_material(str(exc))}"
+                )
             )
             await self._settle_unlaunchable_attempt(cmd, lease_ids, refusal)
             return

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import typing as tp
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import Enum
 from fractions import Fraction
@@ -17,6 +17,7 @@ from fractions import Fraction
 from eyvan.records import (
     POOL_ALTERNATES_LABEL,
     POOL_LABEL,
+    TRAINING_EVALUATION_OPERATION,
     PriorityBand,
     Role,
     RoleGrantRecord,
@@ -31,7 +32,9 @@ HELD_WORKLOAD_KEY: tp.Final = "held_workload_id"
 ADMIT: tp.Final = "admit"
 HOLD: tp.Final = "hold"
 REFUSE: tp.Final = "refuse"
-HOLDABLE_OPERATIONS = frozenset({"workload.submit", "workload.submit_pool", "workload.submit_pool_callable"})
+HOLDABLE_OPERATIONS = frozenset(
+    {"workload.submit", "workload.submit_pool", "workload.submit_pool_callable", TRAINING_EVALUATION_OPERATION}
+)
 CALLABLE_NEEDS_CAP = "ask a fleet admin to set a positive quota for each resource your callable reserves"
 _BAND_RANK: Mapping[str, int] = {band.value: index for index, band in enumerate(PriorityBand)}
 _FINISHED_STATES = frozenset({WorkloadState.SUCCEEDED, WorkloadState.FAILED, WorkloadState.CANCELLED})
@@ -62,6 +65,15 @@ def requested_units(spec: WorkloadDefinition) -> QuotaUnits:
 
 def requested_tpu_units(spec: WorkloadDefinition) -> int:
     return requested_units(spec).tpu
+
+
+def reclaim_checkpoint_ready(spec: WorkloadDefinition) -> bool:
+    """Whether the reclaim command can request a checkpoint, not proof it will save one."""
+    return bool(spec.checkpointable and spec.checkpoint_hook and spec.cell_group_count == 1)
+
+
+def reclaim_grace(spec: WorkloadDefinition, default_seconds: int) -> int:
+    return spec.checkpoint_grace_seconds or (default_seconds if default_seconds >= 0 else 600)
 
 
 def has_approval_gate(workload: WorkloadRecord) -> bool:
@@ -199,6 +211,11 @@ class UserRules:
         return None
 
 
+def user_rules(user: UserRecord) -> UserRules:
+    """Use exactly the persistent baseline, never a temporary grant, for borrowing decisions."""
+    return UserRules(**{field.name: getattr(user, field.name) for field in fields(UserRules)})
+
+
 def effective_can_borrow(rules: UserRules, tier: TeamTier) -> bool:
     """Return whether an account may borrow idle TPU capacity above its guarantee."""
     if rules.can_borrow is not None:
@@ -285,6 +302,13 @@ class ReclaimPlan:
     requester_usage: int = 0
     requester_guarantee: int | None = None
     borrowed_by: Mapping[str, int] | None = None
+    preview_id: str | None = None
+    checkpoint_ready: bool = False
+    can_requeue: bool = False
+    grace_seconds: tuple[int, ...] = ()
+    receipt_id: str | None = None
+    deadline_at: str | None = None
+    replayed: bool = False
 
 
 def usage_by_subject(jobs: Iterable[RunningJob]) -> dict[str, int]:
@@ -399,6 +423,8 @@ __all__ = (
     "enabled_fleet_admins",
     "has_approval_gate",
     "plan_reclaim",
+    "reclaim_checkpoint_ready",
+    "reclaim_grace",
     "requested_tpu_units",
     "requested_units",
     "targeted_pool_ids",

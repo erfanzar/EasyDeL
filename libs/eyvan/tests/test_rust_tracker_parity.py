@@ -610,6 +610,16 @@ def _seed_comprehensive_corpus(store: LocalTrackingStore) -> dict[str, Any]:
         [{"t": 50.0, "step": 1, "key": "m", "caption": None, "blob": other_ref}],
         run="run-other",
     )
+    # A sparse benchmark must survive even when higher-priority scores alone exceed the cap.
+    score_keys = ("score", "avg_at_k", "pass_rate", "pass_at_k", "acc_norm")
+    evaluation = {
+        f"eval/task{i:02}/{key}": i / 64
+        for i in range(63)
+        for key in (*score_keys, "agg_tok_per_s", "duration_s", "samples", "tokens")
+    }
+    evaluation["eval/task63/exact_match"] = 0.75
+    _put(store, "scalars", [{"step": 1, "t": 100.0, "v": evaluation}], run="run-other")
+    _put(store, "meta", [{"op": "start", "t": 300.0, "workload_id": ""}], run="run-empty")
     return {
         "digest": digest,
         "blob_bytes": blob_bytes,
@@ -618,7 +628,7 @@ def _seed_comprehensive_corpus(store: LocalTrackingStore) -> dict[str, Any]:
     }
 
 
-def test_differential_parity_across_all_16_endpoints(tmp_path: Path) -> None:
+def test_differential_parity_across_all_endpoints(tmp_path: Path) -> None:
     store = LocalTrackingStore(tmp_path / "store")
     meta = _seed_comprehensive_corpus(store)
     py_index = TrackingIndex(tmp_path / "py.sqlite3")
@@ -640,14 +650,28 @@ def test_differential_parity_across_all_16_endpoints(tmp_path: Path) -> None:
             assert py_hj["indexed_segments"] == rs_hj["indexed_segments"]
             assert isinstance(rs_hj["last_scan_at"], float)
 
-            # 2-15. All JSON endpoints + query variants
+            # All JSON endpoints + query variants
             cases: list[tuple[str, list[tuple[str, str]]]] = [
                 ("runs", [("org_id", "org"), ("project_id", "project")]),
                 ("runs", [("org_id", "org"), ("project_id", "project"), ("status", "finished")]),
                 ("runs", [("org_id", "org"), ("project_id", "project"), ("limit", "1")]),
+                # run-main belongs to wl/42, not to the workload named after its run ID.
+                ("runs", [*_SCOPE.items(), ("workload_id", "wl/42"), ("limit", "1")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "run-main")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "run-other"), ("limit", "1")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "run-empty")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "wl/42"), ("status", "running")]),
+                ("runs", [("org_id", "other"), ("project_id", "project"), ("workload_id", "wl/42")]),
+                ("runs", [("org_id", "org"), ("project_id", "other"), ("workload_id", "wl/42")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "x")]),
+                ("runs", [*_SCOPE.items(), ("workload_id", "é" * 128)]),
                 ("runs/run-main", [("org_id", "org"), ("project_id", "project")]),
                 ("runs/run-other", [("org_id", "org"), ("project_id", "project")]),
                 ("runs/missing", [("org_id", "org"), ("project_id", "project")]),
+                ("runs/run-main/samples", [*_SCOPE.items(), ("key", "train/loss")]),
+                ("runs/run-main/samples", [*_SCOPE.items(), ("key", "train/loss"), ("limit", "3"), ("offset", "2")]),
+                ("runs/run-main/samples", [*_SCOPE.items(), ("key", "absent")]),
+                ("runs/missing/samples", [*_SCOPE.items(), ("key", "train/loss")]),
                 (
                     "runs/run-main/series",
                     [("org_id", "org"), ("project_id", "project"), ("key", "train/loss"), ("key", "eval/loss")],
@@ -786,7 +810,7 @@ def test_differential_parity_across_all_16_endpoints(tmp_path: Path) -> None:
                             f"{route}: header {hdr} py={py_r.headers.get(hdr)!r} rs={rs_r.headers.get(hdr)!r}"
                         )
 
-            # 16. Blob endpoint: 200 bytes + security headers + X-Eyvan-* headers, 404 missing/other-run, 500 tampered
+            # Blob endpoint: 200 bytes + security headers + X-Eyvan-* headers, 404 missing/other-run, 500 tampered
             blob_route = f"{_BASE}/runs/run-main/blobs/{meta['digest']}"
             py_b = py_client.get(blob_route, params=_SCOPE, headers=_AUTH)
             rs_b = rs_client.get(f"{rs_url}{blob_route}", params=_SCOPE, headers=_AUTH)
@@ -848,9 +872,16 @@ def test_auth_error_redaction_and_invalid_queries_parity(tmp_path: Path) -> None
             invalid_cases: list[tuple[str, dict[str, Any]]] = [
                 ("runs", {"org_id": "../escape", "project_id": "project"}),
                 ("runs", {"org_id": "org", "project_id": "project", "limit": "0"}),
+                ("runs", {**_SCOPE, "workload_id": ""}),
+                ("runs", {**_SCOPE, "workload_id": "x" * 129}),
                 ("runs/bad%20id", _SCOPE),
                 ("runs/run/series", {**_SCOPE, "key": "loss", "points": "0"}),
                 ("runs/run/series", {**_SCOPE, "key": "loss", "points": "5001"}),
+                ("runs/run/samples", _SCOPE),
+                ("runs/run/samples", {**_SCOPE, "key": "loss", "limit": "+1"}),
+                ("runs/run/samples", {**_SCOPE, "key": "loss", "limit": "101"}),
+                ("runs/run/samples", {**_SCOPE, "key": "loss", "offset": str(2**53)}),
+                ("runs/run/samples", {**_SCOPE, "key": ["loss", "loss"]}),
                 ("runs/run/histograms", _SCOPE),
                 ("runs/run/histograms", {**_SCOPE, "key": "k", "bins": "257"}),
                 ("runs/run/episodes", {**_SCOPE, "kind": "invalid"}),

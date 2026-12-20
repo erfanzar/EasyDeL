@@ -269,7 +269,14 @@ async def enrich_runs_snapshot(
 
     lookup_wls: list[str] = []
     needs_exp = experiment_id is not None
-    dict_runs = [item for item in runs if isinstance(item, dict)]
+    # Older trackers omit the scope. Never enrich or expose a row that
+    # explicitly contradicts it, including to project administrators.
+    dict_runs = [
+        item
+        for item in runs
+        if isinstance(item, dict)
+        and (item.get("org_id", org_id), item.get("project_id", project_id)) == (org_id, project_id)
+    ]
     for item in dict_runs:
         rid = item.get("run_id") if isinstance(item.get("run_id"), str) else None
         ov = overlays.get(rid) if rid else None
@@ -531,6 +538,10 @@ async def tracker_get_json(
     return resp.status_code, _parse_json(resp)
 
 
+class TruncatedRunPage(Exception):
+    """The tracker returned a full page without a continuation token."""
+
+
 async def fetch_enriched_runs(
     app: FastAPI,
     settings: EyvanSettings,
@@ -541,15 +552,20 @@ async def fetch_enriched_runs(
     org_id: str,
     project_id: str,
     limit: int = 500,
+    workload_id: str | None = None,
+    require_complete: bool | tp.Literal["raise"] = False,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[bool, bool, dict[str, dict[str, tp.Any]], list[dict[str, tp.Any]]]:
     """Fetch and enrich tracker runs for one scope; returns ``(ok, unavailable, all_by_id, visible)``."""
+    params: list[tuple[str, str | int]] = [("org_id", org_id), ("project_id", project_id), ("limit", limit)]
+    if workload_id is not None:
+        params.append(("workload_id", workload_id))
     try:
         code, payload = await tracker_get_json(
             app,
             settings,
             "/api/v1/tracking/runs",
-            [("org_id", org_id), ("project_id", project_id), ("limit", limit)],
+            params,
             transport=transport,
         )
     except HTTPException as exc:
@@ -558,10 +574,65 @@ async def fetch_enriched_runs(
         raise
     if code != 200 or not isinstance(payload, dict) or not isinstance(payload.get("runs"), list):
         return False, True, {}, []
+    runs = payload["runs"]
+    if require_complete and len(runs) >= limit:
+        # This endpoint has no continuation token. Availability does not prove a
+        # unique workload binding when another candidate may be outside the page.
+        if require_complete == "raise":
+            raise TruncatedRunPage
+        return False, True, {}, []
+    if workload_id is not None:
+        # Older trackers may ignore the query. An explicit binding always wins over a run ID.
+        runs = [
+            run
+            for run in runs
+            if isinstance(run, dict)
+            and (run.get("workload_id") or run.get("run_id")) == workload_id
+            and (run.get("org_id", org_id), run.get("project_id", project_id)) == (org_id, project_id)
+        ]
     all_enr, vis = await enrich_runs_snapshot(
-        payload["runs"], service=service, store=store, principal=principal, org_id=org_id, project_id=project_id
+        runs, service=service, store=store, principal=principal, org_id=org_id, project_id=project_id
     )
     return True, False, all_enr, vis
+
+
+async def fetch_visible_workload_run(
+    app: FastAPI,
+    settings: EyvanSettings,
+    service: ControlPlaneService,
+    store: CollaborationStore | None,
+    *,
+    principal: Principal,
+    org_id: str,
+    project_id: str,
+    workload_id: str,
+    run_id: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, tp.Any] | None:
+    """Read attempt evidence without trusting list identity or carrying its stale ACL forward."""
+    try:
+        validate_run_id(run_id)
+    except ValueError:
+        return None
+    try:
+        _, run = await fetch_tracker_run_metadata(
+            app, settings, org_id=org_id, project_id=project_id, run_id=run_id, transport=transport
+        )
+    except HTTPException as exc:
+        if exc.status_code in {502, 503}:
+            return None
+        raise
+    if (
+        run is None
+        or run.get("run_id") != run_id
+        or (run.get("workload_id") or run_id) != workload_id
+        or (run.get("org_id", org_id), run.get("project_id", project_id)) != (org_id, project_id)
+    ):
+        return None
+    visible = await enrich_and_filter_runs(
+        [run], service=service, store=store, principal=principal, org_id=org_id, project_id=project_id
+    )
+    return visible[0] if visible else None
 
 
 def _flatten_config(config: tp.Any, prefix: str = "", depth: int = 0) -> dict[str, tp.Any]:
@@ -779,12 +850,14 @@ def register_tracking_routes(
         experiment_id: str | None = Query(default=None, max_length=128),
         group: str | None = Query(default=None, max_length=256),
         status: str | None = Query(default=None, max_length=32),
+        workload_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"),
         limit: int | None = Query(default=None, ge=1, le=1000),
     ) -> Response:
         no, np = org_id.strip(), project_id.strip()
         require_project_member(service, principal, org_id=no, project_id=np)
         admin = is_project_admin(service, principal, org_id=no, project_id=np)
-        has_filter = any(v is not None for v in (owner, visibility, experiment_id, group, status)) or not admin
+        filters = (owner, visibility, experiment_id, group, status, workload_id)
+        has_filter = not admin or any(v is not None for v in filters)
         req_limit = limit if limit is not None else 200
         resp = await upstream(
             request,
@@ -798,8 +871,19 @@ def register_tracking_routes(
         )
         payload = _parse_json(resp)
         if resp.status_code == 200 and isinstance(payload, dict) and isinstance(payload.get("runs"), list):
+            runs = payload["runs"]
+            if workload_id is not None:
+                # Forward the filter before the tracker's cutoff, but older trackers
+                # can ignore it. A run name alone is not proof of a workload link.
+                runs = [
+                    run
+                    for run in runs
+                    if isinstance(run, dict)
+                    and run.get("workload_id") == workload_id
+                    and run.get("workload_conflict", False) is False
+                ]
             filtered = await enrich_and_filter_runs(
-                payload["runs"],
+                runs,
                 service=service,
                 store=_store(request),
                 principal=principal,
@@ -938,6 +1022,8 @@ def register_tracking_routes(
         resp = await upstream(request, principal=principal, org_id=no, project_id=np, run_id=run_id, skip_post_auth=True)
         payload = _parse_json(resp)
         if resp.status_code == 200 and isinstance(payload, dict) and "run_id" in payload:
+            if payload["run_id"] != run_id or (payload.get("org_id", no), payload.get("project_id", np)) != (no, np):
+                raise HTTPException(status_code=502, detail="Tracker returned an unexpected run.")
             _, visible = await enrich_runs_snapshot(
                 [payload], service=service, store=_store(request), principal=principal, org_id=no, project_id=np
             )
@@ -952,7 +1038,7 @@ def register_tracking_routes(
         return await forward(request, principal=principal, org_id=org_id, project_id=project_id, run_id=run_id)
 
     _RUN_FWD_ROUTES = (
-        "series:tracking_series histograms:tracking_histograms episodes:tracking_episodes "
+        "series:tracking_series samples:tracking_samples histograms:tracking_histograms episodes:tracking_episodes "
         "episodes/curve:tracking_episode_curve episodes/breakdown:tracking_episode_breakdown "
         "rollouts:tracking_rollouts completions:tracking_completions completions/stats:tracking_completion_stats "
         "tables:tracking_tables media:tracking_media"

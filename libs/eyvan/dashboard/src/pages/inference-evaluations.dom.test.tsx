@@ -5,9 +5,11 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { EyvanApiClient } from "../api/client";
+import * as Oidc from "../auth/oidc";
 import {
   BUILTIN_EASYDEL_CATALOG,
   createDefaultHardware,
@@ -16,7 +18,9 @@ import {
 } from "../components/easydel";
 import type {
   AvailableShape,
+  EvalKickoffRequest,
   EvalKickoffResponse,
+  EvaluationPreflight,
   EvaluationRunSummary,
   WorkflowDetailResponse,
   WorkflowRecord,
@@ -25,7 +29,10 @@ import type {
 import { EvaluationsPage } from "./EvaluationsPage";
 import { InferencePage } from "./InferencePage";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const SERVE_WORKFLOW: WorkflowRecord = {
   id: "wf_serve_qwen3",
@@ -157,7 +164,358 @@ const LIVE_EVAL_RUN: EvaluationRunSummary = {
   },
 };
 
+describe("Inference operator authentication", () => {
+  afterEach(() => {
+    Oidc.setTeamState(false, false);
+    vi.restoreAllMocks();
+  });
+
+  const operatorHeaders = {
+    Authorization: "Bearer operator",
+    "X-Eyvan-User": "dev",
+    "X-Eyvan-Local-Credential": "test-local",
+  };
+
+  function setup() {
+    const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => Response.json({}));
+    vi.stubGlobal("fetch", request);
+    const auth = vi.spyOn(Oidc, "apiAuthHeaders").mockReturnValue(operatorHeaders);
+    const client = new EyvanApiClient("/api/v1", false, { orgId: "acme", projectId: "research" });
+    return { client, request, auth };
+  }
+
+  it.each([true, false])(
+    "uses only the appropriate credentials for all deployment mutations (team=%s)",
+    async (team) => {
+      const { client, request, auth } = setup();
+      Oidc.setTeamState(team, team);
+      await client.revealInferenceApiKey("dep");
+      await client.rotateInferenceApiKey("dep");
+      await client.updateInferenceDeployment("dep", { name: "renamed" });
+      await client.scaleInferenceDeployment("dep", { desired_replicas: 2 });
+      await client.pauseInferenceDeployment("dep");
+      await client.resumeInferenceDeployment("dep");
+      await client.drainInferenceReplica("dep", "replica");
+      await client.deleteInferenceDeployment("dep");
+      await client.createInferenceDeployment({
+        slug: "new",
+        name: "New",
+        engine_spec: { engine: "esurge" },
+        capacity_policy: { shape: "v6e-8" },
+      });
+      expect(request).toHaveBeenCalledTimes(9);
+      expect(auth).toHaveBeenCalledTimes(team ? 0 : 9);
+      for (const [url, init] of request.mock.calls) {
+        const headers = new Headers(init.headers);
+        if (url === "/api/v1/inference/deployments") {
+          expect(headers.get("Idempotency-Key")).toBeTruthy();
+          headers.delete("Idempotency-Key");
+        }
+        if (team) {
+          expect(init).toMatchObject({ credentials: "same-origin", mode: "same-origin", redirect: "error" });
+          expect(Object.fromEntries(headers)).toEqual({
+            accept: "application/json",
+            "content-type": "application/json",
+          });
+        } else {
+          for (const [name, value] of Object.entries(operatorHeaders)) expect(headers.get(name)).toBe(value);
+        }
+      }
+    },
+  );
+
+  it.each([false, true])("uses only same-origin OIDC cookies for both approvals (team plane=%s)", async (team) => {
+    const { client, request, auth } = setup();
+    Oidc.setTeamState(team, false);
+    const configured = vi.spyOn(Oidc, "isOidcConfigured").mockReturnValue(true);
+    const scope = { orgId: "lab", projectId: "training" };
+    const spec = {
+      expected_subject: "alice",
+      slug: "serve",
+      name: "Serve",
+      max_hourly_cost: 20,
+      engine_spec: { workflow_id: "wf", workflow_version: 2 },
+      capacity_policy: { fleet: "east", shape: "v6e-8", pods: 1 },
+      autoscale_policy: { min_replicas: 1, target_replicas: 1, max_replicas: 2 },
+    };
+    const change = {
+      expected_subject: "alice",
+      action: "pause" as const,
+      deployment_id: "dep",
+      revision: 2,
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    await client.approveInferenceDeployment(spec, scope);
+    await client.approveInferenceLifecycle(change, scope);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/inference/deployment-approvals",
+      "/api/v1/inference/lifecycle-approvals",
+    ]);
+    for (const [url, init] of request.mock.calls) {
+      expect(init).toMatchObject({
+        method: "POST",
+        credentials: "same-origin",
+        mode: "same-origin",
+        redirect: "error",
+      });
+      expect(Object.fromEntries(new Headers(init.headers))).toEqual({
+        accept: "application/json",
+        "content-type": "application/json",
+      });
+      expect(JSON.parse(String(init.body))).toEqual({
+        org_id: "lab",
+        project_id: "training",
+        ...(url.endsWith("/deployment-approvals") ? spec : change),
+      });
+    }
+    const remote = new EyvanApiClient("https://elsewhere.invalid/api/v1", false);
+    await expect(remote.approveInferenceDeployment(spec, scope)).rejects.toMatchObject({ status: 403 });
+    await expect(remote.approveInferenceLifecycle(change, scope)).rejects.toMatchObject({ status: 403 });
+    configured.mockReturnValue(false);
+    await expect(client.approveInferenceDeployment(spec, scope)).rejects.toMatchObject({ status: 403 });
+    await expect(client.approveInferenceLifecycle(change, scope)).rejects.toMatchObject({ status: 403 });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(auth).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to local credentials on team session loss or a cross-origin API", async () => {
+    const { client, request, auth } = setup();
+    Oidc.setTeamState(true, true);
+    const remote = new EyvanApiClient("https://elsewhere.invalid/api/v1", false);
+    await expect(remote.revealInferenceApiKey("dep")).rejects.toMatchObject({ status: 403 });
+    Oidc.setTeamState(true, false);
+    await expect(client.rotateInferenceApiKey("dep")).rejects.toMatchObject({ status: 403 });
+    await expect(client.pauseInferenceDeployment("dep")).rejects.toMatchObject({ status: 403 });
+    expect(request).not.toHaveBeenCalled();
+    expect(auth).not.toHaveBeenCalled();
+  });
+});
+
 describe("InferencePage", () => {
+  const receipt = { approval_id: "approval_exact", expires_at: "2099-01-02T00:00:00Z", max_pods: 6 };
+
+  afterEach(() => {
+    Oidc.setTeamState(false, false);
+    vi.restoreAllMocks();
+  });
+
+  function approvalPage(baseUrl = "/api/v1") {
+    Oidc.setTeamState(true, true);
+    const client = new EyvanApiClient(baseUrl, false, { orgId: "wrong", projectId: "wrong" });
+    const scope = { orgId: "acme", projectId: "research" };
+    const props = {
+      workloads: [],
+      loadWorkflows: vi.fn().mockResolvedValue({ items: [SERVE_WORKFLOW], total: 1 }),
+      loadWorkflowDetail: vi.fn().mockResolvedValue(SERVE_DETAIL),
+      onLaunchWorkflow: vi.fn(),
+      loadShapes: vi.fn(),
+      onCreateServeWorkflow: vi.fn(),
+      onEditWorkflow: vi.fn(),
+      onOpenWorkflow: vi.fn(),
+      onOpenWorkload: vi.fn(),
+      onAttachEvals: vi.fn(),
+      onCreateInferenceDeployment: vi.fn(),
+    };
+    const page = (projectId = scope.projectId, subject = "alice", canSubmit = true) => (
+      <InferencePage
+        {...props}
+        canSubmit={canSubmit}
+        approvalAccess={{
+          ...scope,
+          projectId,
+          subject,
+          approve: (spec, signal) => client.approveInferenceDeployment(spec, { ...scope, projectId }, signal),
+        }}
+      />
+    );
+    return { ...render(page()), page, props };
+  }
+
+  const change = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  async function openApproval() {
+    fireEvent.click(await screen.findByRole("button", { name: "Review MCP approval" }));
+    change("Deployment name", "  Qwen spot  ");
+    change("Slug", "  qwen-spot  ");
+    change("Fleet", "  main  ");
+    change("Shape", " v6e-8 ");
+    change("Pods per replica", "2");
+    change("Max replicas", "3");
+    change("Max hourly cost", "25.50");
+    const dialog = within(screen.getByRole("dialog"));
+    return {
+      dialog,
+      review: dialog.getByRole("checkbox", { name: /I reviewed/ }),
+      submit: dialog.getByRole("button", { name: "Record approval" }),
+    };
+  }
+
+  it("only approves the reviewed, pinned spot spec in the selected scope and clears it on edit", async () => {
+    vi.spyOn(Oidc, "apiAuthHeaders").mockReturnValue({
+      Authorization: "Bearer never-send",
+      "X-Eyvan-User": "dev",
+      "X-Eyvan-Local-Credential": "never-send",
+    });
+    const request = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(Response.json({ ...receipt, api_key: "never-display" }));
+    vi.stubGlobal("fetch", request);
+    const { props } = approvalPage();
+    const { dialog, review, submit } = await openApproval();
+    const spec = {
+      name: "Qwen spot",
+      slug: "qwen-spot",
+      max_hourly_cost: 25.5,
+      engine_spec: { workflow_id: SERVE_WORKFLOW.id, workflow_version: 2 },
+      capacity_policy: { fleet: "main", shape: "v6e-8", pods: 2 },
+      autoscale_policy: { min_replicas: 1, target_replicas: 1, max_replicas: 3 },
+    };
+    expect(JSON.parse(dialog.getByLabelText("MCP deployment spec").textContent ?? "")).toEqual(spec);
+    expect(review.closest("label")?.textContent).toMatch(/acme\/research.*v2.*spot.*main.*v6e-8.*2 pods.*3 replicas/i);
+    expect(review.closest("label")?.textContent).toContain("25.5");
+    expect(screen.getByRole("dialog").textContent).toMatch(/priced, strict spot pools/i);
+    expect(screen.getByRole("dialog").textContent).toMatch(/not a total spend limit/i);
+    expect(dialog.queryByLabelText(/override|api key|environment|secret/i)).toBeNull();
+    fireEvent.click(submit);
+    expect(request).not.toHaveBeenCalled();
+    expect(dialog.queryByRole("spinbutton", { name: /workflow version/i })).toBeNull();
+    expect(dialog.getByText(/pinned to latest workflow version 2/i)).toBeTruthy();
+    for (const invalid of ["", "0", "-2", "1e999"]) {
+      change("Max hourly cost", invalid);
+      expect(review.matches(":disabled")).toBe(true);
+      expect(dialog.queryByLabelText("MCP deployment spec")).toBeNull();
+    }
+    change("Max hourly cost", "25.5");
+    fireEvent.click(review);
+    change("Pods per replica", "1.5");
+    expect(review.matches(":disabled")).toBe(true);
+    change("Pods per replica", "2");
+    expect(review.matches(":checked")).toBe(false);
+    fireEvent.click(review);
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(submit);
+    await dialog.findByText(receipt.approval_id);
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, init] = request.mock.calls[0];
+    expect(url).toBe("/api/v1/inference/deployment-approvals");
+    expect(init.method).toBe("POST");
+    expect(init).toMatchObject({ credentials: "same-origin", mode: "same-origin", redirect: "error" });
+    expect(Object.fromEntries(new Headers(init.headers))).toEqual({
+      accept: "application/json",
+      "content-type": "application/json",
+    });
+    expect(JSON.parse(String(init.body))).toEqual({
+      org_id: "acme",
+      project_id: "research",
+      expected_subject: "alice",
+      ...spec,
+    });
+    expect(JSON.parse(dialog.getByLabelText("MCP deployment spec").textContent ?? "")).toEqual(spec);
+    expect(document.body.textContent).toContain(receipt.expires_at);
+    expect(document.body.textContent).toContain("create_deployment");
+    expect(document.body.textContent).not.toContain("never-display");
+    expect(props.onLaunchWorkflow).not.toHaveBeenCalled();
+    expect(props.onCreateInferenceDeployment).not.toHaveBeenCalled();
+    change("Max hourly cost", "26");
+    expect(dialog.queryByText(receipt.approval_id)).toBeNull();
+    expect(review.matches(":checked")).toBe(false);
+  });
+
+  it("drops the receipt on a new latest revision and requires reviewing that exact revision", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json(receipt)),
+    );
+    const { props, page, rerender } = approvalPage();
+    const { review, submit } = await openApproval();
+    fireEvent.click(review);
+    fireEvent.click(submit);
+    await screen.findByText(receipt.approval_id);
+    props.loadWorkflows = vi.fn().mockResolvedValue({ items: [{ ...SERVE_WORKFLOW, latest_version: 3 }], total: 1 });
+    rerender(page());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const next = await openApproval();
+    expect(next.dialog.queryByText(receipt.approval_id)).toBeNull();
+    expect(next.review.matches(":checked")).toBe(false);
+    expect(JSON.parse(next.dialog.getByLabelText("MCP deployment spec").textContent ?? "").engine_spec).toEqual({
+      workflow_id: SERVE_WORKFLOW.id,
+      workflow_version: 3,
+    });
+  });
+
+  it.each(["expired session", "cross-origin API"])("blocks approval before fetch for %s", async (reason) => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    approvalPage(reason === "cross-origin API" ? "https://elsewhere.invalid/api/v1" : "/api/v1");
+    const { review, submit } = await openApproval();
+    if (reason === "expired session") Oidc.setTeamState(true, false);
+    fireEvent.click(review);
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("discards approvals on identity or scope changes and hides the action without submit access", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () => Response.json(receipt)),
+    );
+    const { page, rerender } = approvalPage();
+    for (const next of [page("research", "bob"), page("other")]) {
+      const { review, submit } = await openApproval();
+      fireEvent.click(review);
+      fireEvent.click(submit);
+      await screen.findByText(receipt.approval_id);
+      rerender(next);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByText(receipt.approval_id)).toBeNull();
+    }
+    expect(screen.queryByRole("button", { name: "Review MCP approval" })).toBeNull();
+    rerender(page("research", "alice", false));
+    expect(screen.queryByRole("button", { name: "Review MCP approval" })).toBeNull();
+  });
+
+  it.each(["project", "reviewer"])("aborts an in-flight approval when switching %s", async (kind) => {
+    const request = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(
+      (_, { signal }) => new Promise((_, reject) => signal?.addEventListener("abort", () => reject(new Error()))),
+    );
+    vi.stubGlobal("fetch", request);
+    const { page, rerender } = approvalPage();
+    const { review, submit } = await openApproval();
+    fireEvent.click(review);
+    fireEvent.click(submit);
+    expect(request.mock.calls[0][1].signal?.aborted).toBe(false);
+    rerender(kind === "project" ? page("other") : page("research", "bob"));
+    expect(request.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("never offers an already expired approval for use", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(Response.json({ ...receipt, expires_at: "2000-01-01T00:00:00Z" })),
+    );
+    approvalPage();
+    const { review, submit } = await openApproval();
+    fireEvent.click(review);
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(screen.queryByText(receipt.approval_id)).toBeNull();
+  });
+
+  it("does not leak server diagnostics or automatically retry rejected approvals", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({ detail: "secret://private/error" }, { status: 403 }));
+    vi.stubGlobal("fetch", request);
+    approvalPage();
+    const { review, submit } = await openApproval();
+    fireEvent.click(review);
+    fireEvent.click(submit);
+    await screen.findByRole("alert");
+    expect(document.body.textContent).not.toContain("secret://private/error");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(review.matches(":checked")).toBe(false);
+  });
+
   it("renders saved serve workflows, serving specs, live endpoints, and wires Attach Evals", async () => {
     const onAttachEvals = vi.fn();
     const onCreateServeWorkflow = vi.fn();
@@ -219,6 +577,469 @@ describe("InferencePage", () => {
 });
 
 describe("EvaluationsPage", () => {
+  const scope = { orgId: "acme", projectId: "research" };
+  function report(body: EvalKickoffRequest): EvaluationPreflight {
+    return {
+      org_id: scope.orgId,
+      project_id: scope.projectId,
+      review_id: "a".repeat(32),
+      submitted: false,
+      target: body.live_endpoint ? "live_endpoint" : "workflow",
+      inference_workflow_id: body.inference_workflow_id ?? null,
+      inference_version: body.inference_version ?? null,
+      benchmarks: body.benchmarks,
+      hardware: {
+        fleet: body.fleet ?? "main",
+        shape: body.shape ?? "v5p-16",
+        pods: body.pods ?? 1,
+        zone: body.zone ?? null,
+      },
+      eligibility: { approval_required: false, placeable_now: true, requires_preemption: false },
+      locality: { named_asset_count: 2, preferred_cell_count: 1, cross_region_transfer_policy: "ban" },
+      estimated_duration_seconds: 3600,
+      estimated_cost: 16,
+      estimated_cost_with_retries: 208,
+      max_retries: 12,
+      budget_blocked: false,
+    };
+  }
+
+  function evaluationProps() {
+    const client = new EyvanApiClient("/api/v1", false, { orgId: "wrong", projectId: "wrong" });
+    return {
+      initialInferenceWorkflowId: SERVE_WORKFLOW.id,
+      loadCatalog: vi.fn().mockResolvedValue(BUILTIN_EASYDEL_CATALOG),
+      loadWorkflows: vi.fn().mockResolvedValue({ items: [SERVE_WORKFLOW], total: 1 }),
+      loadWorkflowDetail: vi.fn().mockResolvedValue(SERVE_DETAIL),
+      loadEvaluations: vi.fn().mockResolvedValue({ items: [LIVE_EVAL_RUN], total: 1 }),
+      loadEvaluation: (id: string, signal: AbortSignal) => client.getEvaluation(id, scope, signal),
+      loadShapes: vi.fn().mockResolvedValue(SHAPES),
+      onPreviewEvaluation: vi.fn(async (body: EvalKickoffRequest, _signal: AbortSignal) => report(body)),
+      onKickoffEvaluation: (body: EvalKickoffRequest, key: string, signal: AbortSignal) =>
+        client.kickoffEvaluation(body, key, scope, signal),
+      onOpenWorkflow: vi.fn(),
+      onOpenWorkload: vi.fn(),
+      onOpenRun: vi.fn(),
+      canSubmit: true,
+    };
+  }
+
+  it("preflights the scoped payload before kickoff and shows server placement, locality and retry costs", async () => {
+    const client = new EyvanApiClient("/api/v1", false, { orgId: "wrong", projectId: "wrong" });
+    const request = vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith("/preview")) {
+        const review_id = new Headers(init.headers).get("X-Eyvan-Review-Id");
+        return Response.json({ ...report(JSON.parse(String(init.body))), review_id });
+      }
+      return Response.json({ workload: { id: "wl_reviewed" } });
+    });
+    vi.stubGlobal("fetch", request);
+    render(
+      <EvaluationsPage
+        {...evaluationProps()}
+        onPreviewEvaluation={(body, sig) => client.previewEvaluation(body, scope, sig)}
+      />,
+    );
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    const launch = await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, init] = request.mock.calls[0];
+    expect(url).toBe("/api/v1/workflows/eval-kickoff/preview");
+    expect(init).toMatchObject({ method: "POST", cache: "no-store" });
+    expect(new Headers(init.headers).has("Idempotency-Key")).toBe(false);
+    expect(new Headers(init.headers).get("X-Eyvan-Review-Id")).toMatch(/^[a-f0-9]{32}$/);
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      org_id: "acme",
+      project_id: "research",
+      inference_version: 2,
+    });
+    const review = screen.getByRole("region", { name: "Evaluation review" }).textContent;
+    for (const text of [
+      "Placeable now: Yes",
+      "2 named assets",
+      "1 preferred cell",
+      "Cross-region transfers: Ban",
+      "$16.00",
+      "12 retries",
+      "$208.00",
+    ])
+      expect(review).toContain(text);
+    fireEvent.click(launch);
+    await screen.findByText("wl_reviewed");
+    expect(request.mock.calls[1][1].body).toBe(init.body);
+  });
+
+  it("never treats missing prices or unknown scheduling as zero, free or placeable", async () => {
+    const props = evaluationProps();
+    props.onPreviewEvaluation.mockImplementation(async (body) => ({
+      ...report(body),
+      eligibility: { placeable_now: null, approval_required: false },
+      estimated_cost: null,
+      estimated_cost_with_retries: null,
+      budget_blocked: null,
+    }));
+    render(<EvaluationsPage {...props} />);
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    const review = screen.getByRole("region", { name: "Evaluation review" }).textContent;
+    expect(review).toContain("Placeable now: Unknown");
+    expect(review).toContain("With 12 retries: Unknown");
+    expect(review).toContain("Budget blocked: Unknown");
+    expect(review).not.toContain("$0");
+  });
+
+  it.each([
+    ["transport error", null],
+    ["stale review", { review_id: "stale" }],
+    ["wrong project", { project_id: "wrong" }],
+    ["wrong revision", { inference_version: 4 }],
+    ["missing benchmarks", { benchmarks: [] }],
+    ["missing hardware", { hardware: {} }],
+    ["already submitted", { submitted: true }],
+    ["negative estimate", { estimated_cost_with_retries: -3 }],
+    ["missing locality", { locality: null }],
+  ] as const)("fails closed on evaluation preflight: %s", async (_, mismatch) => {
+    const props = evaluationProps();
+    const client = new EyvanApiClient("/api/v1", false, scope);
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      if (!mismatch) throw new Error("secret://private/error");
+      const body = JSON.parse(String(init.body));
+      const review_id = new Headers(init.headers).get("X-Eyvan-Review-Id");
+      return Response.json({ ...report(body), review_id, ...mismatch });
+    });
+    vi.stubGlobal("fetch", request);
+    render(
+      <EvaluationsPage {...props} onPreviewEvaluation={(body, sig) => client.previewEvaluation(body, scope, sig)} />,
+    );
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not verify");
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(document.body.innerHTML).not.toContain("secret://");
+    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit request" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("refuses demo preflight before sending a request", async () => {
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    await expect(
+      new EyvanApiClient("/api/v1", true, scope).previewEvaluation({ benchmarks: ["aime25"] }),
+    ).rejects.toThrow(/Demo/);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("aborts cancelled and out-of-scope preflights and ignores their late responses", async () => {
+    const props = evaluationProps();
+    const complete: Array<() => void> = [];
+    props.onPreviewEvaluation.mockImplementation(
+      (body) => new Promise((resolve) => complete.push(() => resolve(report(body)))),
+    );
+    const page = render(<EvaluationsPage key="a" {...props} />);
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    const review = () => fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    review();
+    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit request" }));
+    expect(props.onPreviewEvaluation.mock.calls[0][1].aborted).toBe(true);
+    review();
+    await act(async () => complete[0]());
+    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+    page.rerender(<EvaluationsPage key="b" {...props} />);
+    expect(props.onPreviewEvaluation.mock.calls[1][1].aborted).toBe(true);
+    await act(async () => complete[1]());
+    expect(screen.queryByRole("region", { name: "Evaluation review" })).toBeNull();
+  });
+
+  it("reviews the inherited zone on a different shape and never submits a hidden stale override", async () => {
+    const props = evaluationProps();
+    const inherited = "us-central1-a";
+    const alternate = "us-central1-b";
+    const other = { ...SHAPES[0], shape: "v6e-8" };
+    props.loadShapes.mockResolvedValue([...SHAPES, other, { ...other, zone: alternate }]);
+    props.loadWorkflowDetail.mockResolvedValue({
+      ...SERVE_DETAIL,
+      latest_revision: {
+        ...SERVE_DETAIL.latest_revision,
+        hardware: { ...SERVE_DETAIL.latest_revision.hardware, zone: inherited },
+      },
+    });
+    const kickoff = vi.fn().mockResolvedValue({ workload: { id: "wl_inherited" } });
+    const page = (rev: number) => <EvaluationsPage {...props} refreshRevision={rev} onKickoffEvaluation={kickoff} />;
+    const view = render(page(0));
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    const zone = screen.getByLabelText<HTMLSelectElement>("Evaluation zone");
+    const review = screen.getByRole<HTMLButtonElement>("button", { name: "Review evaluation" });
+    fireEvent.change(screen.getByLabelText("Evaluation hardware shape"), { target: { value: "main/v6e-8" } });
+    expect(zone.value).toBe(inherited);
+    expect(zone.textContent).not.toContain("Any available zone");
+    fireEvent.change(zone, { target: { value: alternate } });
+    props.loadShapes.mockResolvedValue([...SHAPES, other]);
+    view.rerender(page(1));
+    await waitFor(() => expect(review.disabled).toBe(true));
+    expect(zone.selectedOptions[0].textContent).toContain(alternate);
+    fireEvent.change(zone, { target: { value: inherited } });
+    fireEvent.click(review);
+    expect(screen.getByRole("region", { name: "Evaluation review" }).textContent).toContain(inherited);
+    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    await screen.findByText("wl_inherited");
+    expect(kickoff.mock.calls[0][0]).toMatchObject({ shape: "v6e-8", zone: inherited });
+  });
+
+  it("defaults hardware on source selection but submits the user's shape, pods and zone after a refetch", async () => {
+    const props = evaluationProps();
+    const second = { ...SERVE_WORKFLOW, id: "wf_second", name: "Second source" };
+    const otherShape = { ...SHAPES[0], fleet: "batch", shape: "v6e-8", zone: "us-central1-b" };
+    props.loadShapes.mockResolvedValue([...SHAPES, otherShape]);
+    props.loadWorkflows.mockResolvedValue({ items: [SERVE_WORKFLOW, second], total: 2 });
+    let version = 2;
+    props.loadWorkflowDetail.mockImplementation(async (id: string) => {
+      const first = id === SERVE_WORKFLOW.id;
+      const { fleet, shape, zone } = first ? SHAPES[0] : otherShape;
+      return {
+        ...SERVE_DETAIL,
+        workflow: first ? SERVE_WORKFLOW : second,
+        latest_revision: {
+          ...SERVE_DETAIL.latest_revision,
+          workflow_id: id,
+          version,
+          hardware: { fleet, shape, zone, pods: first ? 2 : 3 },
+        },
+      };
+    });
+    const kickoff = vi.fn().mockResolvedValue({ workload: { id: "wl_custom_hw" } });
+    const page = (rev: number) => <EvaluationsPage {...props} refreshRevision={rev} onKickoffEvaluation={kickoff} />;
+    const view = render(page(0));
+    const firstSource = await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    const offer = screen.getByLabelText<HTMLSelectElement>("Evaluation hardware shape");
+    const pods = screen.getByLabelText<HTMLInputElement>("Evaluation pods");
+    const zone = screen.getByLabelText<HTMLSelectElement>("Evaluation zone");
+    const hardware = () => [offer.value, pods.value, zone.value];
+    await waitFor(() => expect(hardware()).toEqual(["main/v5p-16", "2", "us-central1-a"]));
+    fireEvent.change(pods, { target: { value: "5" } });
+    fireEvent.click(screen.getByTestId(`eval-source-workflow-${second.id}`));
+    expect(hardware()).toEqual(["batch/v6e-8", "3", "us-central1-b"]);
+    fireEvent.click(firstSource);
+    expect(hardware()).toEqual(["main/v5p-16", "2", "us-central1-a"]);
+    fireEvent.change(offer, { target: { value: "batch/v6e-8" } });
+    expect(zone.textContent).not.toContain("Any available zone");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Review evaluation" }).disabled).toBe(true);
+    fireEvent.change(pods, { target: { value: "4" } });
+    fireEvent.change(zone, { target: { value: "us-central1-b" } });
+    expect(hardware()).toEqual(["batch/v6e-8", "4", "us-central1-b"]);
+    version = 3;
+    view.rerender(page(1));
+    await within(firstSource).findByText("v3");
+    expect(hardware()).toEqual(["batch/v6e-8", "4", "us-central1-b"]);
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    await screen.findByText("wl_custom_hw");
+    expect(kickoff.mock.calls[0][0]).toMatchObject({
+      inference_workflow_id: SERVE_WORKFLOW.id,
+      inference_version: 3,
+      fleet: "batch",
+      shape: "v6e-8",
+      pods: 4,
+      zone: "us-central1-b",
+    });
+  });
+
+  it("invalidates an unsubmitted review when its workflow revision changes", async () => {
+    const props = evaluationProps();
+    const page = render(<EvaluationsPage {...props} />);
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    await screen.findByRole("button", { name: /Kick Off Evaluation \(/ });
+    props.loadWorkflowDetail.mockResolvedValue({
+      ...SERVE_DETAIL,
+      latest_revision: { ...SERVE_DETAIL.latest_revision, version: 3 },
+    });
+    page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("changed");
+    expect(screen.queryByRole("button", { name: /Kick Off Evaluation \(/ })).toBeNull();
+  });
+
+  it("replays a lost kickoff response with the reviewed body and key, even after a source refresh", async () => {
+    const receipt = { workload: { id: "wl_accepted" }, workflow: null, benchmarks: ["aime25"] };
+    const request = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new Error("https://private.example/lost"))
+      .mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(Response.json({ detail: "secret://private/error" }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(receipt));
+    vi.stubGlobal("fetch", request);
+    const props = evaluationProps();
+    const page = render(<EvaluationsPage {...props} />);
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    const review = () => fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    const launch = async () => fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    const key = (n: number) => new Headers(request.mock.calls[n][1].headers).get("Idempotency-Key");
+    review();
+    expect(request).not.toHaveBeenCalled();
+    await launch();
+    await screen.findByRole("alert");
+    expect(document.body.textContent).not.toContain("private.example");
+    props.loadWorkflows.mockResolvedValue({ items: [{ ...SERVE_WORKFLOW, latest_version: 3 }], total: 1 });
+    props.loadWorkflowDetail.mockResolvedValue({
+      ...SERVE_DETAIL,
+      latest_revision: { ...SERVE_DETAIL.latest_revision, version: 3 },
+    });
+    page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
+    await waitFor(() => expect(props.loadWorkflowDetail).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByRole("button", { name: "Retry same request" }));
+    await screen.findByText("wl_accepted");
+    expect(key(0)).toBeTruthy();
+    expect(key(1)).toBe(key(0));
+    expect(props.onPreviewEvaluation).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][0]).toBe("/api/v1/workflows/eval-kickoff");
+    const first = request.mock.calls[0][1];
+    expect(first.method).toBe("POST");
+    expect(request.mock.calls[1][1].body).toBe(first.body);
+    expect(JSON.parse(String(first.body))).toMatchObject({
+      org_id: "acme",
+      project_id: "research",
+      inference_workflow_id: SERVE_WORKFLOW.id,
+      inference_version: 2,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "New admission" }));
+    fireEvent.change(screen.getByLabelText("Evaluation pods"), { target: { value: "2" } });
+    review();
+    await launch();
+    await screen.findByRole("alert");
+    expect(document.body.textContent).not.toContain("secret://private/error");
+    expect(key(2)).not.toBe(key(0));
+    expect(JSON.parse(String(request.mock.calls[2][1].body))).toMatchObject({ inference_version: 3, pods: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "New admission" }));
+    review();
+    await launch();
+    await screen.findByText("wl_accepted");
+    expect(request.mock.calls[3][1].body).toBe(request.mock.calls[2][1].body);
+    expect(key(3)).not.toBe(key(2));
+  });
+
+  it("aborts a pending admission and clears the review and lookup on scope remount", async () => {
+    const props = evaluationProps();
+    const notify = vi.fn();
+    const kickoff = vi.fn<typeof props.onKickoffEvaluation>(() => new Promise(() => {}));
+    const page = (key: string) => (
+      <EvaluationsPage key={key} {...props} onNotify={notify} onKickoffEvaluation={kickoff} />
+    );
+    const view = render(page("a"));
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value: "wl_previous" } });
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(/ }));
+    expect(kickoff.mock.calls[0][2].aborted).toBe(false);
+    view.rerender(page("b"));
+    await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    expect(kickoff.mock.calls[0][2].aborted).toBe(true);
+    expect(screen.getByRole("button", { name: "Review evaluation" })).toBeTruthy();
+    expect(screen.getByLabelText<HTMLInputElement>("Evaluation workload ID").value).toBe("");
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it("looks up an older evaluation by exact scoped ID, showing partial scores and safe internal links", async () => {
+    const id = "wl_old";
+    const detail = {
+      ...LIVE_EVAL_RUN,
+      workload_id: id,
+      name: "private-run",
+      submitted_by: "private-user",
+      inference_workflow_name: "private-source",
+      inference_version: 7,
+      launch_id: "launch_7",
+      tracker: "unavailable",
+      missing_benchmarks: ["deep_swe_1_1"],
+      state: "succeeded",
+      live_metrics: { aime25: LIVE_EVAL_RUN.live_metrics.aime25 },
+      raw_metrics: { "eval/aime25/completed": 24, endpoint: "https://private.example", "secret://private/key": 1 },
+    };
+    const request = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json(detail))
+      .mockResolvedValueOnce(Response.json({ detail: "secret://private/not-found" }, { status: 404 }));
+    vi.stubGlobal("fetch", request);
+    const props = evaluationProps();
+    render(<EvaluationsPage {...props} canSubmit={false} />);
+    await screen.findByTestId(`eval-run-card-${LIVE_EVAL_RUN.workload_id}`);
+    const lookup = (value: string) => {
+      fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Look up evaluation" }));
+    };
+    lookup(` ${id} `);
+    const card = await screen.findByTestId(`eval-run-card-${id}`);
+    expect(request.mock.calls[0][0]).toBe(`/api/v1/evaluations/${id}?org_id=acme&project_id=research`);
+    expect(request.mock.calls[0][1].method ?? "GET").toBe("GET");
+    expect(card.textContent).toContain("83.3%");
+    expect(card.textContent).toMatch(/partial results/i);
+    expect(card.textContent).toMatch(/tracker unavailable/i);
+    expect(card.textContent).toContain("deep_swe_1_1");
+    expect(card.textContent).toContain("v7");
+    fireEvent.click(within(card).getByRole("button", { name: /Live tracker metrics/ }));
+    expect(card.textContent).toContain("eval/aime25/completed");
+    expect(card.innerHTML).not.toMatch(/private|https:|secret:/);
+    expect(within(card).queryByText("100%")).toBeNull();
+    fireEvent.click(within(card).getByRole("button", { name: "Workload" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Tracker Run" }));
+    expect(props.onOpenWorkload).toHaveBeenCalledWith(id);
+    expect(props.onOpenRun).toHaveBeenCalledWith(LIVE_EVAL_RUN.tracker_run_id);
+    lookup("wl_missing");
+    await screen.findByRole("alert");
+    expect(screen.queryByTestId(`eval-run-card-${id}`)).toBeNull();
+    expect(document.body.textContent).not.toContain("private/not-found");
+    fireEvent.click(screen.getByRole("button", { name: "Recent evaluations" }));
+    await screen.findByTestId(`eval-run-card-${LIVE_EVAL_RUN.workload_id}`);
+  });
+
+  it("opens a trial evaluation by exact ID without loading the scoreboard or submitting", async () => {
+    const props = evaluationProps();
+    const loadEvaluation = vi.fn().mockResolvedValue({
+      ...LIVE_EVAL_RUN,
+      workload_id: "wl_trial",
+      tracker: "available",
+      missing_benchmarks: [],
+    });
+    const loadEvaluations = vi.fn().mockResolvedValue({ items: [LIVE_EVAL_RUN], total: 1 });
+    const onKickoffEvaluation = vi.fn();
+    render(
+      <EvaluationsPage
+        {...props}
+        initialEvaluationId="wl_trial"
+        loadEvaluation={loadEvaluation}
+        loadEvaluations={loadEvaluations}
+        onKickoffEvaluation={onKickoffEvaluation}
+      />,
+    );
+    await screen.findByTestId("eval-run-card-wl_trial");
+    expect(loadEvaluation).toHaveBeenCalledWith("wl_trial", expect.any(AbortSignal));
+    expect(screen.getByDisplayValue("wl_trial")).toBeTruthy();
+    expect(loadEvaluations).not.toHaveBeenCalled();
+    expect(props.loadCatalog).not.toHaveBeenCalled();
+    expect(props.loadWorkflows).not.toHaveBeenCalled();
+    expect(props.loadShapes).not.toHaveBeenCalled();
+    expect(props.onPreviewEvaluation).not.toHaveBeenCalled();
+    expect(onKickoffEvaluation).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Recent evaluations" }));
+    await screen.findByTestId(`eval-run-card-${LIVE_EVAL_RUN.workload_id}`);
+    expect(props.loadWorkflows).toHaveBeenCalledTimes(1);
+    expect(props.loadCatalog).toHaveBeenCalledTimes(1);
+    expect(props.loadShapes).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a mismatched exact lookup without displaying a different workload", async () => {
+    const props = evaluationProps();
+    const loadEvaluation = vi.fn().mockResolvedValue({ ...LIVE_EVAL_RUN, workload_id: "wl_wrong" });
+    render(<EvaluationsPage {...props} loadEvaluation={loadEvaluation} />);
+    fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value: "wl_requested" } });
+    fireEvent.click(screen.getByRole("button", { name: "Look up evaluation" }));
+    await screen.findByRole("alert");
+    expect(screen.queryByTestId("eval-run-card-wl_wrong")).toBeNull();
+    expect(screen.queryByTestId(`eval-run-card-${LIVE_EVAL_RUN.workload_id}`)).toBeNull();
+  });
+
   it("loads catalog benchmarks, applies Agentic SWE preset, kicks off eval, and renders live metrics", async () => {
     const kickoffResp: EvalKickoffResponse = {
       workload: { id: "wl_eval_new_99" },
@@ -232,18 +1053,9 @@ describe("EvaluationsPage", () => {
 
     render(
       <EvaluationsPage
-        initialInferenceWorkflowId={SERVE_WORKFLOW.id}
-        loadCatalog={vi.fn().mockResolvedValue(BUILTIN_EASYDEL_CATALOG)}
-        loadWorkflows={vi.fn().mockResolvedValue({ items: [SERVE_WORKFLOW], total: 1 })}
-        loadWorkflowDetail={vi.fn().mockResolvedValue(SERVE_DETAIL)}
-        loadEvaluations={vi.fn().mockResolvedValue({ items: [LIVE_EVAL_RUN], total: 1 })}
-        loadShapes={vi.fn().mockResolvedValue(SHAPES)}
+        {...evaluationProps()}
         onKickoffEvaluation={onKickoffEvaluation}
-        onOpenWorkflow={vi.fn()}
-        onOpenWorkload={vi.fn()}
-        onOpenRun={vi.fn()}
         onCompareRuns={onCompareRuns}
-        canSubmit
       />,
     );
 
@@ -275,8 +1087,8 @@ describe("EvaluationsPage", () => {
     fireEvent.change(screen.getByLabelText("Custom lm-eval task name"), { target: { value: "minerva_math" } });
     fireEvent.click(screen.getByRole("button", { name: /Add task/i }));
 
-    // Click Kick Off Evaluation -> submits payload inheriting fleet/shape from inference workflow
-    fireEvent.click(screen.getByRole("button", { name: /Kick Off Evaluation \(4 benchmarks\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(4 benchmarks\)/i }));
 
     await waitFor(() => {
       expect(onKickoffEvaluation).toHaveBeenCalledTimes(1);
@@ -284,6 +1096,7 @@ describe("EvaluationsPage", () => {
     expect(onKickoffEvaluation).toHaveBeenCalledWith(
       expect.objectContaining({
         inference_workflow_id: SERVE_WORKFLOW.id,
+        inference_version: 2,
         benchmarks: ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro", "minerva_math"],
         fleet: "main",
         shape: "v5p-16",
@@ -292,6 +1105,8 @@ describe("EvaluationsPage", () => {
           agent: "claude-code",
         }),
       }),
+      expect.any(String),
+      expect.any(AbortSignal),
     );
 
     // Verify live scoreboard renders progress bar, primary score, and secondary pills
@@ -325,7 +1140,9 @@ describe("EvaluationsPage", () => {
         loadWorkflows={vi.fn().mockResolvedValue({ items: [], total: 0 })}
         loadWorkflowDetail={vi.fn()}
         loadEvaluations={vi.fn().mockResolvedValue({ items: [], total: 0 })}
+        loadEvaluation={vi.fn()}
         loadShapes={vi.fn().mockResolvedValue(SHAPES)}
+        onPreviewEvaluation={evaluationProps().onPreviewEvaluation}
         onKickoffEvaluation={onKickoffEvaluation}
         onOpenWorkflow={vi.fn()}
         onOpenWorkload={vi.fn()}
@@ -343,7 +1160,9 @@ describe("EvaluationsPage", () => {
       target: { value: "secret://acme/research/esurge" },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Kick Off Evaluation \(3 benchmarks\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
+    expect(document.body.innerHTML).not.toMatch(/10\.0\.0\.15|secret:\/\/acme/);
+    fireEvent.click(await screen.findByRole("button", { name: /Kick Off Evaluation \(3 benchmarks\)/i }));
 
     await waitFor(() => {
       expect(onKickoffEvaluation).toHaveBeenCalledTimes(1);
@@ -359,6 +1178,8 @@ describe("EvaluationsPage", () => {
         fleet: "main",
         shape: "v5p-16",
       }),
+      expect.any(String),
+      expect.any(AbortSignal),
     );
   });
 });

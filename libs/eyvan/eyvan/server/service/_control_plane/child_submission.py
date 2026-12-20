@@ -57,7 +57,7 @@ class ChildSubmissionMixin:
         scoped_key, fp = self._idemp_key_fp(f"{parent.id}:{idempotency_key}", spec)
         scope = s._scope(parent.org_id, parent.project_id)
         async with self.repository.transaction() as tx:
-            await self._require_live_parent(
+            current = await self._require_live_parent(
                 tx,
                 parent.id,
                 parent.org_id,
@@ -65,6 +65,7 @@ class ChildSubmissionMixin:
                 expected_generation=expected_parent_generation,
                 after_scope_check=lambda cur: self._require_child_authority(cur, spec, service_replica),
             )
+            await s.require_unreviewed_workload(tx, current)
             if (
                 replayed := await self._replayed_workload(tx, scope, "workload.submit_child", scoped_key, fp)
             ) is not None:

@@ -345,7 +345,7 @@ async def test_protection_released_between_queries_then_restored_is_never_counte
     transaction = repository.transaction
     count = SqlAlchemySession.count_managed_artifact_protections
     released = False
-    first_transaction = True
+    restored = False
 
     async def release_after_count(self, **kwargs):
         nonlocal released
@@ -354,21 +354,25 @@ async def test_protection_released_between_queries_then_restored_is_never_counte
             released = True
             async with transaction() as tx:
                 await tx.put_managed_artifact(record)
+            # The writer committed, but this reader must retain its original snapshot.
+            assert await count(self, **kwargs) == result
         return result
 
     @asynccontextmanager
     async def restore_after_snapshot():
-        nonlocal first_transaction
+        nonlocal restored
         async with transaction() as tx:
             yield tx
-        if first_transaction:
-            first_transaction = False
+        if released and not restored:
             async with transaction() as tx:
+                assert await tx.get_managed_artifact("acme", "research", uri) == record
                 await tx.put_managed_artifact(held_record)
+            restored = True
 
     monkeypatch.setattr(SqlAlchemySession, "count_managed_artifact_protections", release_after_count)
     monkeypatch.setattr(repository, "transaction", restore_after_snapshot)
     result = await service.collect_artifacts_once(org_id="acme", project_id="research", grace_period_s=0, dry_run=False)
+    assert restored
     assert result.held == 1
     assert result.collected_uris == ()
     assert store.get(uri, org_id="acme", project_id="research") == payload

@@ -321,6 +321,41 @@ def test_run_metrics_are_read_through_the_tracker_in_the_callers_scope() -> None
     assert failed and foreign["status"] == 403
 
 
+def test_non_utf8_id_is_rejected_before_submission() -> None:
+    http = _client()
+    frame = {
+        "jsonrpc": "2.0",
+        "id": "\ud800",
+        "method": "tools/call",
+        "params": {"name": "submit_workload", "arguments": {"spec": HELLO}},
+    }
+    response = http.post("/api/v1/mcp", content=json.dumps(frame), headers={**DEV_ALICE, **ACCEPT})
+    assert response.status_code == 400 and response.json()["id"] is None
+    assert _call(http, "list_workloads", {}, headers=DEV_ALICE)[1]["total"] == 0
+
+
+@pytest.mark.parametrize("action", ["submit_workload", "cancel_workload"])
+def test_curated_write_lost_receipt_preserves_generated_key(monkeypatch, action) -> None:
+    http = _client()
+    args = {"spec": HELLO}
+    if action == "cancel_workload":
+        args = {"workload_id": _call(http, "submit_workload", args, headers=DEV_ALICE)[1]["workload"]["id"]}
+    service = http.app.state.service
+    original = getattr(service, action)
+
+    async def lost_reply(*a, **kw):
+        await original(*a, **kw)
+        raise RuntimeError("never show internal errors")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, action, lost_reply)
+        failed, doc = _call(http, action, args, headers=DEV_ALICE)
+    assert failed and doc["type"] == "WriteOutcomeUnknown" and "internal errors" not in str(doc)
+    failed, replay = _call(http, action, {**args, "idempotency_key": doc["idempotency_key"]}, headers=DEV_ALICE)
+    assert not failed and replay["replayed"]
+    assert _call(http, "list_workloads", {}, headers=DEV_ALICE)[1]["total"] == 1
+
+
 def test_request_bodies_and_tool_results_are_bounded() -> None:
     http = _client()
     oversized = (
@@ -340,8 +375,141 @@ def test_request_bodies_and_tool_results_are_bounded() -> None:
     text = reply["result"]["content"][0]["text"]
     assert reply["result"]["isError"] is False
     assert len(text) <= mcp_routes.MAX_RESULT_CHARS and "truncated" in text
+    assert json.loads(text)["truncated"] is True
 
     assert mcp_routes.bounded_text({"a": 1}) == '{"a":1}'
+
+
+def test_oversize_mcp_result_is_still_json_and_keeps_the_receipt() -> None:
+    value = {
+        "status": 201,
+        "body": {"workload": {"id": "wl-17", "spec": {"command": "λ" * 50_000}}},
+        "idempotency_key": "eval-17",
+        "replayed": False,
+    }
+    text = mcp_routes.bounded_text(value)
+    assert len(text) <= mcp_routes.MAX_RESULT_CHARS
+    result = json.loads(text)
+    assert result["truncated"] is True
+    assert result["body"]["workload"]["id"] == "wl-17"
+    assert result["idempotency_key"] == "eval-17"
+    assert result["replayed"] is False
+    assert "spec" not in result["body"]["workload"]
+    assert result["omitted"] and result["next_action"]
+
+
+def test_bridge_eval_large_success_and_lost_reply_replay(tmp_path) -> None:
+    from test_eval_kickoff_api import ORG, PROJECT, SHA_MAIN, _auth, _build_env, _create_serve_workflow
+
+    http, _, _ = _build_env(tmp_path, ref_resolver=lambda repo, ref: SHA_MAIN)
+    workflow = _create_serve_workflow(http)["workflow"]
+    args = {
+        "path": "/api/v1/workflows/eval-kickoff",
+        "method": "POST",
+        "body": {
+            "org_id": ORG,
+            "project_id": PROJECT,
+            "inference_workflow_id": workflow["id"],
+            "benchmarks": ["aime25", "lcb_v6", "gpqa_diamond"],
+        },
+        "idempotency_key": "durable-eval-id",
+    }
+    results = []
+    for replay in (False, True):
+        failed, receipt = _call(http, "eyvan_api_call", args, headers=_auth("bob"))
+        assert not failed, receipt
+        assert receipt["truncated"] and receipt["replayed"] is replay
+        assert receipt["idempotency_key"] == args["idempotency_key"]
+        assert receipt["body"]["workload"]["state"] == "pending"
+        results.append(receipt["body"]["workload"]["id"])
+    records = http.get("/api/v1/workloads", params={"org_id": ORG, "project_id": PROJECT}, headers=_auth("bob"))
+    assert [row["id"] for row in records.json()] == [results[0]] == [results[1]]
+    failed, record = _call(http, "get_workload", {"workload_id": results[0]}, headers=_auth("bob"))
+    assert not failed and record["truncated"] and record["id"] == results[0]
+
+
+@pytest.mark.parametrize("version", [None, *mcp_routes.SUPPORTED_PROTOCOL_VERSIONS])
+def test_structured_content_matches_sanitized_text_only_on_supported_requests(version, monkeypatch) -> None:
+    http = _client()
+    headers = {**DEV_ALICE, **({"MCP-Protocol-Version": version} if version else {})}
+
+    async def echo(*args):
+        return {"nested": [{"api_key": "confidential", "log": "eyvs1.part.secret Bearer abcdefghijkl"}]}
+
+    monkeypatch.setitem(mcp_routes.TOOLS, "echo", mcp_routes.McpTool("echo", "test", {}, echo))
+    for name in ("echo", "get_workload"):
+        result = _rpc(http, "tools/call", {"name": name}, headers=headers).json()["result"]
+        assert result["isError"] is (name == "get_workload")
+        text = result["content"][0]["text"]
+        assert not any(token in json.dumps(result) for token in ("confidential", "eyvs1.part", "abcdefghijkl"))
+        if version == "2025-06-18":
+            assert result["structuredContent"] == json.loads(text)
+        else:
+            assert "structuredContent" not in result
+
+
+def test_safe_bounds_for_escaped_secrets_nonfinite_numbers_and_oversize_errors() -> None:
+    secret = 'credential"\\\nwith-escapes'
+    raw = {secret: [secret, float("nan"), float("inf"), "\ud800"]}
+    text = mcp_routes.bounded_text(raw, secrets=[secret])
+    assert "credential" not in text and "NaN" not in text and "Infinity" not in text
+    assert json.loads(text.encode())["<redacted>"][1:3] == [None, None]
+    for limit in (2, 32, 500, 16000):
+        text = mcp_routes.bounded_text({"error": "\n" * 50_000, "status": 409, "idempotency_key": "k"}, limit)
+        assert len(text) <= limit
+        error = json.loads(text)
+        if limit >= 500:
+            assert error["error"] and error["status"] == 409 and error["idempotency_key"] == "k"
+
+
+def test_partial_scope_does_not_inherit_the_other_half_or_submit() -> None:
+    http = _client()
+    alice = _bearer(http, "alice")
+    for args, headers in (({"org_id": "acme"}, alice), ({}, {**alice, "X-Eyvan-Project": "r"})):
+        failed, result = _call(http, "submit_workload", {"spec": HELLO, **args}, headers=headers)
+        assert failed and result["status"] == 400
+    assert http.get("/api/v1/workloads", params={"org_id": "acme", "project_id": "r"}, headers=alice).json() == []
+
+
+def test_workload_mutation_receipts_support_reconciliation() -> None:
+    http = _client()
+    failed, created = _call(http, "submit_workload", {"spec": HELLO}, headers=DEV_ALICE)
+    wid = created["workload"]["id"]
+    assert not failed and created["next_action"] == {"tool": "get_workload", "arguments": {"workload_id": wid}}
+    args = {"workload_id": wid}
+    failed, first = _call(http, "cancel_workload", args, headers=DEV_ALICE)
+    assert not failed and first["idempotency_key"] and not first["replayed"]
+    retry = {**args, "idempotency_key": first["idempotency_key"]}
+    failed, second = _call(http, "cancel_workload", retry, headers=DEV_ALICE)
+    assert not failed and second["replayed"] and second["workload"]["id"] == wid
+
+
+def test_agent_tools_advertise_scope_and_mutation_boundaries() -> None:
+    http = _client()
+    items = _rpc(http, "tools/list", headers=DEV_ALICE).json()["result"]["tools"]
+    by_name = {item["name"]: item for item in items}
+    for name in (
+        "get_context",
+        "explain_access",
+        "preflight_workload",
+        "diagnose_workload",
+        "recovery_status",
+        "queue_status",
+        "run_manifest",
+        "compare_runs",
+        "experiment_summary",
+        "list_benchmarks",
+        "get_evaluation",
+        "preview_workflow",
+    ):
+        assert by_name[name]["annotations"]["readOnlyHint"] is True
+    for name in ("launch_workflow", "start_evaluation", "checkpoint_workload", "retry_workload"):
+        assert by_name[name]["annotations"]["readOnlyHint"] is False
+        assert {"confirm", "idempotency_key"} <= set(by_name[name]["inputSchema"]["required"])
+    for name in ("checkpoint_workload", "retry_workload"):
+        assert {"workload_id", "expected_generation"} <= set(by_name[name]["inputSchema"]["required"])
+    assert "mode" in by_name["retry_workload"]["inputSchema"]["required"]
+    assert {"limit", "cursor"} <= by_name["eyvan_api_operations"]["inputSchema"]["properties"].keys()
 
 
 def test_cross_origin_browsers_are_refused() -> None:

@@ -16,7 +16,16 @@ from pathlib import PurePosixPath
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_serializer, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    model_serializer,
+    model_validator,
+)
 from pydantic import JsonValue as PydanticJsonValue
 
 from eyvan._internal.compat import UTC, StrEnum
@@ -32,11 +41,13 @@ from eyvan.capacity.drivers.base import (
 )
 from eyvan.domain import costing
 from eyvan.domain.models import InfeasibilityCode, PlacementMode, WorkerResourceScope
+from eyvan.domain.reservations import ReservationStatus, ReservationWindow
 from eyvan.identity.rotation import CredentialRotationState
 from eyvan.worker.distributed_environment import (
     DISTRIBUTED_TOPOLOGY_ENVIRONMENT_NAMES,
     is_distributed_topology_environment_name,
     is_runtime_owned_environment_name,
+    rank_checkpoint_uri,
 )
 
 JsonDocument: tp.TypeAlias = dict[str, PydanticJsonValue]
@@ -748,10 +759,98 @@ class RoleGrantRecord(_CheckedModel, pre="grant ", req="subject granted_by"):
         _ok(e is None or e > self.granted_at, "grant expiry must be after the moment it was granted")
 
 
+class LocalGrantRecord(
+    _ReqScopedModel,
+    _AwareCreatedModel,
+    _CheckedModel,
+    pre="local grant ",
+    req="org_id project_id issuer fleet shape",
+    opt="revoked_by",
+):
+    """Time-limited quota or priority exception for one team member and fleet shape."""
+
+    id: str = Field(pattern=r"^local_[0-9a-f]{16}$")
+    subject: str = Field(pattern=TEAM_SUBJECT_PATTERN)
+    issuer: str
+    fleet: str
+    shape: str
+    tpu_quota_delta: int = Field(default=0, ge=0, le=1_000_000, strict=True)
+    priority_ceiling: int | None = Field(default=None, ge=0, le=1000, strict=True)
+    reason: _Str256
+    starts_at: _AwareDt
+    expires_at: _AwareDt
+    revoked_at: _OptAwareDt = None
+    revoked_by: str | None = None
+    revision: int = Field(default=1, ge=1, strict=True)
+
+    def _check(self) -> None:
+        _ok(self.reason.strip(), "local grant reason must not be blank")
+        _ok(self.tpu_quota_delta > 0 or self.priority_ceiling is not None, "local grant requires quota or priority")
+        duration = self.expires_at.astimezone(UTC) - self.starts_at.astimezone(UTC)
+        _ok(timedelta(0) < duration <= timedelta(days=7), "local grant duration must be positive and at most seven days")
+        _ok((self.revoked_at is None) == (self.revoked_by is None), "local grant revocation needs both time and actor")
+
+    def active_at(self, now: datetime) -> bool:
+        _ok(now.utcoffset() is not None, "local grant observation time must include a timezone")
+        return self.revoked_at is None and self.starts_at <= now.astimezone(UTC) < self.expires_at
+
+
+class CellReservationRecord(
+    _ReqScopedModel,
+    _AwareTimestampedModel,
+    _CheckedModel,
+    pre="cell reservation ",
+    req="id org_id project_id owner workload_id pool_id template_fingerprint created_by",
+    lst="cell_ids",
+):
+    """A whole-cell window bound to a workload generation and pool template."""
+
+    id: _ReqId96
+    owner: _SubjectStr
+    workload_id: _ReqId96
+    generation: int = Field(ge=1, strict=True)
+    pool_id: str = Field(min_length=1, max_length=192)
+    template_fingerprint: _ReqScopeId
+    cell_ids: tuple[_ReqId96, ...] = Field(min_length=1)
+    starts_at: _AwareDt
+    ends_at: _AwareDt
+    deadline: _AwareDt
+    grace_seconds: int = Field(ge=1, strict=True)
+    cold_start_seconds: int = Field(default=0, ge=0, strict=True)
+    best_effort: bool = Field(default=False, strict=True)
+    status: ReservationStatus = ReservationStatus.BOOKED
+    revision: int = Field(default=1, ge=1, strict=True)
+    created_by: _SubjectStr
+    reason: _Str512 = ""
+
+    def _check(self) -> None:
+        self.to_window()
+
+    def to_window(self) -> ReservationWindow:
+        """Apply the same window invariants at rest and during scheduling."""
+        return ReservationWindow(
+            reservation_id=self.id,
+            owner=self.owner,
+            workload_id=self.workload_id,
+            pool_id=self.pool_id,
+            cell_ids=self.cell_ids,
+            starts_at=self.starts_at,
+            ends_at=self.ends_at,
+            deadline=self.deadline,
+            grace_seconds=self.grace_seconds,
+            cold_start_seconds=self.cold_start_seconds,
+            best_effort=self.best_effort,
+            status=self.status,
+            revision=self.revision,
+        )
+
+
 class Principal(EyvanModel):
     subject: str = Field(min_length=1)
     display_name: str | None = None
     grants: tuple[RoleGrant, ...] = ()
+    # Server-only provenance survives grant merging via model_copy, never wire input/output.
+    _team_token_id: str | None = PrivateAttr(default=None)
 
 
 @_cfg(
@@ -809,6 +908,42 @@ class ApiTokenRecord(_AwareCreatedModel):
 
     def active_at(self, moment: datetime) -> bool:
         return self.revoked_at is None and (self.expires_at is None or self.expires_at > moment)
+
+
+WatchDestinationId = Annotated[str, Field(pattern=r"^(inbox|wh_[0-9a-f]{32})$")]
+
+
+class WorkloadWatchRecord(_AwareCreatedModel):
+    """One subscriber's position in the committed workload event stream."""
+
+    id: str = Field(pattern=r"^watch_[0-9a-f]{32}$")
+    subject: _SubjectStr
+    org_id: _ScopeId
+    project_id: _ScopeId
+    workload_id: _ReqId96
+    event_types: tuple[str, ...] = Field(default=(), max_length=32)
+    destination_id: WatchDestinationId = "inbox"
+    delivery_due_at: _OptAwareDt = None
+    delivery_claim: _ReqId96 | None = None
+    delivery_cursor: _ReqId96 | None = None
+    delivered_sequence: _NonNegInt = 0
+    delivery_attempts: _NonNegInt = 0
+    delivery_error: _Str512 | None = None
+    delivery_muted: bool = False
+    source_sequence: _PosInt
+    source_id: _ReqId96
+    attempt: _NonNegInt
+    expires_at: _AwareDt
+    stopped_at: _OptAwareDt = None
+
+
+class AlertAcknowledgmentRecord(_AwareCreatedModel):
+    """Keyed by watch and immutable source event, not by project or delivery."""
+
+    id: _ReqId96
+    subject: _SubjectStr
+    watch_id: _ReqId96
+    source_sequence: _PosInt
 
 
 class TeamRequestRecord(_AwareCreatedModel):
@@ -888,27 +1023,66 @@ class ResearchJob(_CheckedModel, pre="research job ", req="name"):
         _ok(sz <= mx, f"a research job spec must be at most {mx} bytes")
 
 
+_ResearchLabel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$")]
+
+
+class ResearchDataset(EyvanModel):
+    """Owner-declared data provenance, not proof of what a training script read."""
+
+    variant: _ResearchLabel
+    revision: _ResearchLabel
+    split: _ResearchLabel | None = None
+
+    @model_validator(mode="after")
+    def pinned(self) -> ResearchDataset:
+        if self.revision.lower() in {"latest", "main", "head", "master"}:
+            raise ValueError("a research dataset must name a version")
+        return self
+
+
+class ResearchObjective(EyvanModel):
+    metric: Literal["loss", "accuracy", "eval_loss", "eval_accuracy"]
+    direction: Literal["min", "max"]
+    target: float | None = Field(default=None, strict=True)
+    plateau_rounds: int | None = Field(default=None, ge=1, le=MAX_RESEARCH_ROUNDS, strict=True)
+    min_delta: float = Field(default=0, ge=0, strict=True)
+
+
+class ResearchScore(EyvanModel):
+    job_index: int = Field(ge=0, lt=MAX_RESEARCH_JOBS)
+    value: float
+    source: Literal["progress_report", "training_log"]
+    attempt: _NonNegInt
+    step: _NonNegInt | None = None
+    rank: _NonNegInt | None = None
+
+
 class ResearchBudget(EyvanModel):
     max_jobs: int = Field(ge=1, le=MAX_RESEARCH_JOBS)
     max_chip_hours: float = Field(gt=0, le=10_000_000)
+    max_cost_usd: float | None = Field(default=None, gt=0)
     max_wall_seconds: int = Field(gt=0, le=MAX_RESEARCH_WALL_SECONDS)
     max_rounds: int | None = Field(default=None, ge=1, le=MAX_RESEARCH_ROUNDS)
 
 
-class ResearchLoss(EyvanModel):
+class ResearchLoss(_WireOmitModel, omit="attempt"):
+    # Older snapshots lack attempt provenance; do not infer it from the latest workload.
+    attempt: _NonNegInt | None = None
     final: float | None = None
     last_step: _NonNegInt | None = None
     total_steps: _NonNegInt | None = None
     points: tuple[tuple[int | None, float], ...] = Field(default=(), max_length=MAX_RESEARCH_LOSS_POINTS)
 
 
-class ResearchSubmission(_WireOmitModel, _CheckedModel, omit="loss"):
+class ResearchSubmission(_WireOmitModel, _CheckedModel, omit="loss estimated_cost_usd"):
     job_index: int = Field(ge=0, lt=MAX_RESEARCH_JOBS)
     round: int = Field(ge=0, le=MAX_RESEARCH_ROUNDS)
     workload_id: _Id96 | None = None
     error: str | None = Field(default=None, max_length=500)
     submitted_at: _AwareDt
     loss: ResearchLoss | None = None
+    # Freeze the admission quote. Chip-hours are derivable from the immutable job spec.
+    estimated_cost_usd: _NonNegFloat | None = None
 
     def _check(self) -> None:
         wid = self.workload_id
@@ -918,6 +1092,10 @@ class ResearchSubmission(_WireOmitModel, _CheckedModel, omit="loss"):
 
 class ResearchSpend(EyvanModel):
     chip_hours: _NonNegFloat = 0
+    reserved_chip_hours: _NonNegFloat = 0
+    reserved_cost_usd: _NonNegFloat = 0
+    settled_cost_usd: _NonNegFloat = 0
+    price_coverage_complete: bool = True
     jobs_submitted: _NonNegInt = 0
     rounds: _NonNegInt = 0
 
@@ -936,6 +1114,9 @@ class ResearchPlanRecord(_ReqScopedModel, _AwareTimestampedModel, _LlmTargetMode
     goal: str = Field(default="", max_length=MAX_RESEARCH_GOAL_CHARS)
     jobs: tuple[ResearchJob, ...] = Field(min_length=1, max_length=MAX_RESEARCH_JOBS)
     budget: ResearchBudget
+    objective: ResearchObjective | None = None
+    scores: tuple[ResearchScore, ...] = Field(default=(), max_length=MAX_RESEARCH_JOBS)
+    provider_updated_at: _OptAwareDt = None
     iterate: bool = False
     state: ResearchPlanState = "proposed"
     current_round: int = Field(default=0, ge=0, le=MAX_RESEARCH_ROUNDS)
@@ -958,6 +1139,10 @@ class ResearchPlanRecord(_ReqScopedModel, _AwareTimestampedModel, _LlmTargetMode
             idx = [item.job_index for item in self.submitted]
             _ok(len(set(idx)) == len(idx), "a research plan submits each job at most once")
             _ok(all(i < len(self.jobs) for i in idx), "a research submission must name a planned job")
+        if self.scores:
+            submitted = {item.job_index for item in self.submitted if item.workload_id}
+            indices = {score.job_index for score in self.scores}
+            _ok(len(indices) == len(self.scores) and indices <= submitted, "scores require distinct submitted jobs")
         mr = max(j.round for j in self.jobs)
         _ok(self.current_round <= mr, "a research plan's current round must have planned jobs")
 
@@ -1290,7 +1475,13 @@ class WorkloadTopologyCell(_CheckedModel, pre="topology ", req="cell_id", unq="w
             raise ValueError("topology worker endpoints must match the cell runtime process count")
 
 
-class WorkloadAttemptTopology(_CheckedModel, pre="topology ", req="workload_id"):
+class WorkloadAttemptTopology(
+    _WireOmitModel,
+    _CheckedModel,
+    pre="topology ",
+    req="workload_id",
+    omit_false="device_scope_hashes restore_uri_digests",
+):
     workload_id: _Id96
     attempt: _PosInt
     generation: _PosInt
@@ -1298,6 +1489,12 @@ class WorkloadAttemptTopology(_CheckedModel, pre="topology ", req="workload_id")
     total_rank_count: int = Field(ge=1, le=MAX_ATTEMPT_RANK_COUNT)
     digest: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
     frozen_at: datetime = Field(default_factory=utcnow)
+    # Bind optional measurements without changing the rank digest used by existing log cursors.
+    device_scope_hashes: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], ...] = Field(default=(), max_length=64)
+    # Indexed by application rank, not physical host. Later saves replace the workload's URI.
+    restore_uri_digests: tuple[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")], ...] = Field(
+        default=(), max_length=MAX_ATTEMPT_RANK_COUNT
+    )
 
     def _check(self) -> None:
         ids = [c.cell_id for c in self.cells]
@@ -1308,6 +1505,7 @@ class WorkloadAttemptTopology(_CheckedModel, pre="topology ", req="workload_id")
             _ok(cell.global_rank_offset == offset, "attempt topology rank offsets must be contiguous from zero")
             offset += cell.runtime_process_count
         _ok(offset == self.total_rank_count, "attempt topology total rank count must equal the sum of cell widths")
+        _ok(len(self.restore_uri_digests) in {0, 1, offset}, "restore hints must cover the application rank space")
         exp = topology_digest(self.cells, total_rank_count=self.total_rank_count)
         _ok(self.digest == exp, "attempt topology digest does not describe its cells")
 
@@ -1320,6 +1518,8 @@ class WorkloadAttemptTopology(_CheckedModel, pre="topology ", req="workload_id")
         generation: int,
         cells: tp.Sequence[WorkloadTopologyCell],
         frozen_at: datetime | None = None,
+        resume_uri: str | None = None,
+        chip_share: bool = False,
     ) -> WorkloadAttemptTopology:
         placed, off = [], 0
         for cell in sorted(cells, key=lambda c: c.cell_id):
@@ -1330,7 +1530,23 @@ class WorkloadAttemptTopology(_CheckedModel, pre="topology ", req="workload_id")
         fr = tuple(placed)
         dig = topology_digest(fr, total_rank_count=off)
         kw: dict[str, tp.Any] = {"workload_id": workload_id, "attempt": attempt, "generation": generation, "cells": fr}
+        if resume_uri and resume_uri.strip():
+            # The native registry fans out whole slices and gangs only. Direct
+            # launches and chip shares receive the base URI on one process.
+            count = 1 if chip_share else off
+            kw["restore_uri_digests"] = tuple(
+                hashlib.sha256(rank_checkpoint_uri(resume_uri, rank if count > 1 else None).strip().encode()).hexdigest()
+                for rank in range(count)
+            )
         return cls(**kw, total_rank_count=off, digest=dig, frozen_at=frozen_at or utcnow())
+
+    def matches_restore(self, rank: int, reported_digest: str) -> bool:
+        """Check the dispatched address, not the contents of the checkpoint."""
+        return (
+            self.contains_rank(rank)
+            and rank < len(self.restore_uri_digests)
+            and reported_digest == self.restore_uri_digests[rank]
+        )
 
     def cell_for_rank(self, rank: int) -> WorkloadTopologyCell | None:
         return next(
@@ -1349,10 +1565,53 @@ def topology_digest(cells: tp.Sequence[WorkloadTopologyCell], *, total_rank_coun
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
-@_cfg(omit="reclaim_deadline_at reclaim_requested_by")
+class TrainingOutputApproval(BaseModel):
+    """An exact output and aggregate Spot allowance. Set on records by admission, never via workload specs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    workload_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
+    generation: int = Field(ge=1, le=2**63 - 1)
+    manifest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    max_estimated_cost_usd: float = Field(gt=0)
+    max_retries: int = Field(ge=0, le=10)
+
+
+class VerifiedTrainingOutput(TrainingOutputApproval):
+    """The publisher, not the submitting client, sets the last permitted start time."""
+
+    expires_at_epoch_s: int = Field(default=0, ge=0, le=253402300799)
+
+    def expired(self, now: datetime) -> bool:
+        return now.timestamp() >= self.expires_at_epoch_s
+
+
+class QueuePriorityChange(_CheckedModel, req="actor reason", no_ctrl="actor reason"):
+    """One generation's queue-only override. The submitted spec remains the source of execution rights."""
+
+    revision: _PosInt
+    generation: _PosInt
+    actor: _Str256
+    reason: _Str512
+    band: Literal["batch", "interactive", "production", "debug", "short"]
+    intra_band_priority: int = Field(strict=True, ge=0, le=1000)
+    changed_at: _AwareDt
+    expires_at: _OptAwareDt = None
+
+    @property
+    def scheduler_band(self) -> PriorityBand:
+        return PriorityBand.INTERACTIVE if self.band in ("short", "debug") else PriorityBand(self.band)
+
+
+@_cfg(
+    omit="reclaim_deadline_at reclaim_requested_by training_output priority_change "
+    "checkpoint_layout_digest resolved_pool_id"
+)
 class WorkloadRecord(_WireOmitModel, _ScopedModel, _TimestampedModel, _WorkloadBlockModel):
     id: _Id96
     spec: WorkloadDefinition
+    # Admission evidence is not part of the user-supplied workload spec or labels.
+    resolved_pool_id: str | None = Field(default=None, min_length=1, max_length=192)
+    priority_change: QueuePriorityChange | None = None
     state: WorkloadState = WorkloadState.PENDING
     attempt: int = 1
     failure_count: _NonNegInt = 0
@@ -1365,16 +1624,39 @@ class WorkloadRecord(_WireOmitModel, _ScopedModel, _TimestampedModel, _WorkloadB
     remote_id: str | None = None
     service_endpoint: _Str512 | None = None
     checkpoint_uri: str | None = None
+    # Frozen before submit, so a later checkpoint receipt never needs live cell observations.
+    checkpoint_layout_digest: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")] | None = None
     failure_reason: str | None = None
     scheduling_reason: str | None = None
     preemption_id: _Id96 | None = None
     reclaim_deadline_at: datetime | None = None
     reclaim_requested_by: _Str256 | None = None
+    training_output: VerifiedTrainingOutput | None = None
     parent_workload_id: _Id96 | None = None
     schedulable: bool = True
     coordination_kind: CoordinationKind | None = None
     depends_on: tuple[str, ...] = ()
     created_by: _Str256
+
+    def queue_override(self, now: datetime, ceiling: int) -> QueuePriorityChange | None:
+        change = self.priority_change
+        if (
+            change is None
+            or self.state is not WorkloadState.PENDING
+            or self.generation != change.generation
+            or change.intra_band_priority > ceiling
+            or (change.expires_at is not None and now >= change.expires_at)
+        ):
+            return None
+        return change
+
+    def loss_retry_budget(self, *, provider_preempted: bool) -> tuple[int, int]:
+        """Return used and allowed retries. Approved evaluations share one budget across Spot loss causes."""
+        if self.training_output is not None:
+            return self.capacity_loss_count + self.preemption_count, self.training_output.max_retries
+        if provider_preempted:
+            return self.preemption_count, self.spec.max_preemption_retries
+        return self.capacity_loss_count, self.spec.max_retries
 
     @model_validator(mode="after")
     def validate_identity(self) -> WorkloadRecord:
@@ -1418,6 +1700,8 @@ class CapacityBeliefState(EyvanModel):
 
 
 class _CapacityTemplateModel(_WireOmitModel, _TimestampedModel):
+    automatic_project_id: _ReqScopeId | None = None
+    automatic_policy_id: _ReqScopeId | None = None
     provider: str
     capacity_backend: str | None = None
     provider_project: str | None = None
@@ -1445,10 +1729,11 @@ _CAPACITY_TEMPLATE_KEYS = tuple(k for k in _CapacityTemplateModel.model_fields i
 
 @_cfg(
     omit="provider_failure_occurred_at provider_failure_event_id provider_failure_generation "
-    "allocated active_workloads active_projects"
+    "allocated active_workloads active_projects automatic_project_id automatic_policy_id automatic_org_id"
 )
 class CellRecord(_CapacityTemplateModel, omit_false="chip_sharing"):
     id: _Id96
+    automatic_org_id: _ReqScopeId | None = None
     state: CellState = CellState.REGISTERING
     endpoint: str | None = None
     pool_id: str | None = None
@@ -1510,6 +1795,9 @@ class CellRecord(_CapacityTemplateModel, omit_false="chip_sharing"):
         if not _opt_ok(cb, pp, z, at, ep, pid, aw):
             _check_fields(self, (), _CELL_OPT_FIELDS, prefix="cell ")
         _ok(aw is None or pid is not None, "autoscale request workload id requires a capacity pool")
+        scope = (self.automatic_org_id, self.automatic_project_id, self.automatic_policy_id)
+        if any(scope) and (not all(scope) or not pid):
+            raise ValueError("automatic cells require a pool, organization, project and policy")
         if ex in {"native-local", "eyvan-native"} and self.max_gang_replicas not in {None, 1}:
             raise ValueError(f"{ex} cells support exactly one gang replica")
         rt_ne = not self.runtime.is_empty
@@ -1554,7 +1842,12 @@ class CellRecord(_CapacityTemplateModel, omit_false="chip_sharing"):
         return self
 
 
-class CapacityPoolRecord(_CapacityTemplateModel, _CheckedModel, omit="provider_account", omit_false="chip_sharing"):
+class CapacityPoolRecord(
+    _CapacityTemplateModel,
+    _CheckedModel,
+    omit="provider_account automatic_project_id automatic_policy_id",
+    omit_false="chip_sharing",
+):
     id: str = Field(max_length=192)
     fleet_name: _Id96
     node_type: _Id96
@@ -1580,7 +1873,8 @@ class CapacityPoolRecord(_CapacityTemplateModel, _CheckedModel, omit="provider_a
     generation: _PosInt = 1
 
     def _cell_kwargs(self, **overrides: tp.Any) -> dict[str, tp.Any]:
-        return {**{k: getattr(self, k) for k in _CAPACITY_TEMPLATE_KEYS}, **overrides}
+        org = self.owner_org_id if self.automatic_project_id is not None else None
+        return {**{k: getattr(self, k) for k in _CAPACITY_TEMPLATE_KEYS}, "automatic_org_id": org, **overrides}
 
     def _check(self) -> None:
         if self.capacity_class is CapacityClass.FLEX_START and self.max_hold_s is None:
@@ -1628,6 +1922,8 @@ class CapacityPoolRecord(_CapacityTemplateModel, _CheckedModel, omit="provider_a
     @property
     def template_fingerprint(self) -> str:
         inc = set(_POOL_FINGERPRINT_FIELDS) | ({"provider_account"} if self.provider_account is not None else set())
+        if self.automatic_project_id is not None:
+            inc.update(("owner_org_id", "automatic_project_id", "automatic_policy_id"))
         raw = json.dumps(
             self.model_dump(mode="json", include=inc), sort_keys=True, separators=(",", ":"), ensure_ascii=True
         )
@@ -2055,6 +2351,8 @@ class WebhookRecord(_ScopedModel, _TimestampedModel, _CheckedModel):
     id: _Id96
     url: str = Field(min_length=1, max_length=2048)
     secret: str = Field(min_length=16, max_length=256)
+    # A dedicated personal receiver is never a project audit subscription.
+    watch_subject: Annotated[str, Field(pattern=TEAM_SUBJECT_PATTERN)] | None = None
     entity_types: tuple[str, ...] = ()
     actions: tuple[str, ...] = ()
     enabled: bool = True
@@ -2183,13 +2481,58 @@ def artifact_reference_id(org_id: str, project_id: str, uri: str, workload_id: s
     return f"ref-{hashlib.sha256(raw).hexdigest()[:40]}"
 
 
-class IdempotencyRecord(EyvanModel):
+class TeamReclaimReceipt(EyvanModel):
+    """Immutable issuance data. A later workload state is not a replay of this decision."""
+
+    preview_id: str
+    victims: tuple[_Id96, ...]
+    freed_tpu_units: _NonNegInt
+    requester_usage: _NonNegInt
+    requester_guarantee: _NonNegInt
+    grace_seconds: tuple[int, ...]
+    deadline_at: datetime
+
+
+# The server-generated key for one approved output is a permanent uniqueness
+# constraint, unlike the caller's short-lived evaluation.kickoff transport key.
+TRAINING_EVALUATION_OPERATION: tp.Final = "evaluation.training"
+
+
+class DeploymentCreationReceipt(EyvanModel):
+    id: _ReqId64
+    slug: _ReqId64
+    state: InferenceDeploymentState
+    revision: _PosInt
+
+
+class DeploymentChangeReceipt(EyvanModel):
+    state: InferenceDeploymentState
+    previous_replicas: _NonNegInt
+    desired_replicas: _NonNegInt
+
+
+class IdempotencyRecord(
+    _WireOmitModel,
+    omit=(
+        "request_subject team_reclaim deployment_creation deployment_change "
+        "default_workload_name default_inference_version"
+    ),
+):
     scope: _Str256
     operation: _Id96
     key: _Str200
     fingerprint: str
     resource_type: str
     resource_id: str
+    # A project-wide mutation can be performed by someone other than the resource owner.
+    # Older rows without this evidence remain replayable but cannot identify the operator.
+    request_subject: str | None = None
+    team_reclaim: TeamReclaimReceipt | None = None
+    deployment_creation: DeploymentCreationReceipt | None = None
+    deployment_change: DeploymentChangeReceipt | None = None
+    # Freeze only values resolved from mutable defaults, never explicit inputs.
+    default_workload_name: _Str200 | None = None
+    default_inference_version: _PosInt | None = None
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -2263,7 +2606,22 @@ class CapacityRetryProgress(EyvanModel):
     failure_code: CapacityProviderFailureCode | None = None
 
 
-class UserProgressReport(_CheckedModel):
+class ApplicationRestoreState(EyvanModel):
+    step: int = Field(strict=True, ge=0, lt=2**63)
+    input_state_restored: Annotated[bool, Field(strict=True)] | None = None
+    cache_restored: Annotated[bool, Field(strict=True)] | None = None
+
+
+class ApplicationRestoreReport(ApplicationRestoreState):
+    checkpoint_uri_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ApplicationRestoreReceipt(ApplicationRestoreState):
+    generation: _PosInt
+    reported_at: datetime
+
+
+class UserProgressReport(_WireOmitModel, _CheckedModel, omit="restore"):
     rank: _NonNegInt
     attempt: _PosInt
     step: _NonNegInt | None = None
@@ -2271,6 +2629,20 @@ class UserProgressReport(_CheckedModel):
     message: _Str512 = ""
     metrics: dict[str, float] = Field(default_factory=dict)
     reported_at: datetime = Field(default_factory=utcnow)
+    # Optional for pre-detector rows. Latest report and latest advancement are distinct.
+    high_water_step: _NonNegInt | None = None
+    high_water_total: _NonNegInt | None = None
+    advanced_at: datetime | None = None
+    stall_notified_at: datetime | None = None
+    restore: ApplicationRestoreReceipt | None = None
+
+    @property
+    def best_step(self) -> int | None:
+        return self.step if self.high_water_step is None else self.high_water_step
+
+    @property
+    def best_total(self) -> int | None:
+        return self.total if self.high_water_step is None else self.high_water_total
 
     def _check(self) -> None:
         _ok(self.total is None or self.step is None or self.step <= self.total, "progress step must not exceed total")
@@ -2840,6 +3212,8 @@ class InferenceRouterPolicy(EyvanModel):
 
 
 class InferenceReplicaTelemetry(EyvanModel):
+    # Older serialized records cannot distinguish zero defaults or retained gauges from observations.
+    observed_metrics: tuple[str, ...] = ()
     running_requests: _NonNegInt = 0
     waiting_requests: _NonNegInt = 0
     kv_cache_utilization: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -2855,7 +3229,9 @@ class InferenceReplicaTelemetry(EyvanModel):
 
 
 @_cfg("inference deployment ", "id name org_id project_id owner coordinator_workload_id")
-class InferenceDeploymentRecord(_ReqScopedModel, _AwareTimestampedModel, _CheckedModel):
+class InferenceDeploymentRecord(
+    _WireOmitModel, _ReqScopedModel, _AwareTimestampedModel, _CheckedModel, omit="reviewed_hourly_limit"
+):
     id: _ReqId64
     name: str = Field(min_length=1, max_length=160)
     description: str = Field(default="", max_length=4000)
@@ -2863,6 +3239,7 @@ class InferenceDeploymentRecord(_ReqScopedModel, _AwareTimestampedModel, _Checke
     slug: _ReqId64
     coordinator_workload_id: _ReqId96
     state: InferenceDeploymentState = InferenceDeploymentState.ACTIVE
+    reviewed_hourly_limit: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     desired_replicas: int = Field(default=1, ge=0, le=256)
     revision: _PosInt = 1
     engine_spec: InferenceEngineSpec

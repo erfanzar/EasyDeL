@@ -231,6 +231,10 @@ class StaleOutboxCommand(RuntimeError):
     """An at-least-once command no longer owns the current aggregate generation."""
 
 
+class ReclaimClaimTimeout(TimeoutError):
+    """Retry via the outbox: repeated renewals outpaced a read or an unsent mutation."""
+
+
 class CapacityApplySuperseded(StaleOutboxCommand):
     def __init__(self, message: str, *, provider_diagnostic: str | None = None) -> None:
         super().__init__(message)

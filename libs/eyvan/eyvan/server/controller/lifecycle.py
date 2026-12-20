@@ -155,14 +155,17 @@ class _ControllerLifecycle:
 
     async def _cycle_list(self, key: str, loader: tp.Callable[[RepositorySession], tp.Awaitable[list[_R]]]) -> list[_R]:
         cache = self._cycle_cache
+        revision = self._repo_revision() if cache is not None else None
         if cache is not None:
-            hit, value = cache.get(key, self._repo_revision())
+            hit, value = cache.get(key, revision)
             if hit:
                 return tp.cast(list[_R], value)
         async with self._read_session() as tx:
             loaded = list(await loader(tx))
-        if cache is not None:
-            cache.set(key, loaded, self._repo_revision())
+        # A concurrent admission may have created the first pool while the
+        # snapshot was open. Never tag the old list with the newer revision.
+        if cache is not None and revision == self._repo_revision():
+            cache.set(key, loaded, revision)
         return loaded
 
     async def _cached_non_deleted_cells(self) -> list[rec.CellRecord]:

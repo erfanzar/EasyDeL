@@ -15,17 +15,30 @@ from pydantic import BaseModel
 from eyvan._internal.json_types import JsonObject, model_json
 from eyvan.artifacts import StoredCallableArtifact
 from eyvan.artifacts.managed import ManagedArtifactKind, parse_managed_uri
+from eyvan.capacity.intent import CapacityIntent
 from eyvan.records import CallableExecution, CapacityClass, WorkloadState, WorkspaceRef
 from eyvan.sdk.client.jobs import reject_remote_callable_signature, reject_remote_callable_signing_environment
 from eyvan.sdk.client.types import QueryParams
-from eyvan.server.api.schemas import PoolCallableSubmitRequest, PoolWorkloadSubmitRequest
+from eyvan.server.api.schemas import PoolCallableSubmitRequest, PoolWorkloadSubmitRequest, WorkloadSubmitRequest
 from eyvan.worker.runtime.callables import CallableArtifact
 
 UNREACHABLE_GRACE_S = 90.0
 
 _ModelT = tp.TypeVar("_ModelT", bound=BaseModel)
-_OMIT_WHEN_NONE = frozenset({"tpu_chips", "setup", "reclaim_policy", "cross_region_transfer_policy"})
+_OMIT_WHEN_NONE = frozenset(
+    {"tpu_chips", "setup", "reclaim_policy", "cross_region_transfer_policy", "capacity", "capacity_fingerprint"}
+)
 _MAPPING_FIELDS = frozenset({"environment", "secret_mounts", "metadata"})
+
+
+def workload_request_json(request: WorkloadSubmitRequest) -> JsonObject:
+    """Leave implicit placement constraints to the review without stripping execution discriminators."""
+    document = model_json(request)
+    if request.capacity is not None and isinstance(spec := document["spec"], dict):
+        constraints = {"capacity_class", "worker_count", "estimated_duration_seconds"}
+        for field in constraints - request.spec.model_fields_set:
+            spec.pop(field, None)
+    return document
 
 
 def pool_request_json(request: BaseModel) -> JsonObject:
@@ -34,6 +47,8 @@ def pool_request_json(request: BaseModel) -> JsonObject:
     document = model_json(request)
     for field_name in set(type(request).model_fields) - request.model_fields_set:
         document.pop(field_name, None)
+    if isinstance(capacity := document.get("capacity"), dict):
+        document["capacity"] = {key: value for key, value in capacity.items() if value is not None}
     return document
 
 
@@ -64,6 +79,8 @@ def pool_workload_request(
     command: str,
     zone: str | None = None,
     workspace: WorkspaceRef | None = None,
+    capacity: CapacityIntent | JsonObject | None = None,
+    capacity_fingerprint: str | None = None,
     **common: tp.Any,
 ) -> PoolWorkloadSubmitRequest:
     """Build the shared pool-command request payload."""
@@ -75,6 +92,8 @@ def pool_workload_request(
         command=command,
         zone=zone,
         workspace=workspace,
+        capacity=capacity,
+        capacity_fingerprint=capacity_fingerprint,
         **common,
     )
 
@@ -88,6 +107,8 @@ def pool_callable_request(
     capacity_class: CapacityClass,
     execution: CallableExecution,
     atomic: bool = False,
+    capacity: CapacityIntent | JsonObject | None = None,
+    capacity_fingerprint: str | None = None,
     **common: tp.Any,
 ) -> PoolCallableSubmitRequest:
     """Build the shared pool-callable request payload."""
@@ -103,6 +124,8 @@ def pool_callable_request(
         atomic=atomic,
         capacity_class=capacity_class,
         execution=execution,
+        capacity=capacity,
+        capacity_fingerprint=capacity_fingerprint,
         **common,
     )
 
@@ -117,12 +140,15 @@ def capacity_list_params(
     project_id: str,
     accelerator_type: str | None = None,
     capacity_class: CapacityClass | None = None,
+    legacy_only: bool = False,
 ) -> QueryParams:
-    params: QueryParams = {"org_id": org_id, "project_id": project_id}
+    params: dict[str, str | bool] = {"org_id": org_id, "project_id": project_id}
     if accelerator_type is not None:
         params["accelerator_type"] = accelerator_type
     if capacity_class is not None:
         params["capacity_class"] = capacity_class.value
+    if legacy_only:
+        params["legacy_only"] = True
     return params
 
 

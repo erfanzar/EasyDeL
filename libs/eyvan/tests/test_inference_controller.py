@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,6 +18,7 @@ from eyvan.domain.inference_telemetry import ReplicaTelemetrySample
 from eyvan.identity.inference_keys import InferenceKeySealer
 from eyvan.records import (
     CapacityClass,
+    CapacityPoolRecord,
     CellRecord,
     CellState,
     HostInterruptionNotice,
@@ -45,6 +47,7 @@ from eyvan.records import (
 from eyvan.server.controller import EyvanController, InferenceTelemetryScrapeResult
 from eyvan.server.persistence.memory import InMemoryRepository
 from eyvan.server.service.control_plane import ControlPlaneService
+from eyvan.server.service.errors import ConflictError
 
 pytestmark = pytest.mark.fast
 
@@ -54,6 +57,7 @@ T0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 class _FakeScraper:
     def __init__(self) -> None:
         self.samples: dict[str, InferenceTelemetryScrapeResult] = {}
+        self.keys: list[str | None] = []
 
     async def __call__(
         self,
@@ -63,7 +67,8 @@ class _FakeScraper:
         api_key: str | None,
         timeout_s: float,
     ) -> InferenceTelemetryScrapeResult:
-        del deployment, api_key, timeout_s
+        del deployment, timeout_s
+        self.keys.append(api_key)
         return self.samples.get(
             replica.replica_id,
             InferenceTelemetryScrapeResult(
@@ -176,6 +181,7 @@ async def _mark_workload_serving(repo: InMemoryRepository, replica_id: str, endp
         lease = LeaseRecord(
             id=f"lease-{replica_id}",
             workload_id=replica_id,
+            generation=wl.generation,
             cell_id=cell_id,
             org_id=wl.org_id,
             project_id=wl.project_id,
@@ -464,12 +470,8 @@ def test_loopback_cell_agent_uses_observed_head_ip_and_self_heals_stale_loopback
     asyncio.run(_run())
 
 
-def test_capacity_planner_bursts_all_pending_replicas_in_one_wave_and_records_telemetry_history() -> None:
-    from eyvan.capacity.planning import CapacityPlanner, PoolDemand
-    from eyvan.records import CapacityPoolRecord, InferenceCapacityPolicy
-    from eyvan.server.service._inference_helpers import select_candidate_pools
-
-    pool_a = CapacityPoolRecord(
+def _spot_pool() -> CapacityPoolRecord:
+    return CapacityPoolRecord(
         id="eyvan-ex-us-central2-b-v6e-8",
         fleet_name="eyvan-ex-us-central2-b",
         node_type="v6e-8",
@@ -487,6 +489,96 @@ def test_capacity_planner_bursts_all_pending_replicas_in_one_wave_and_records_te
         launch_batch=5,
         upscaling_speed=1.0,
     )
+
+
+async def _other_deployment(service: ControlPlaneService, dep: InferenceDeploymentRecord) -> InferenceDeploymentRecord:
+    other, _, _ = await service.create_inference_deployment(
+        Principal(
+            subject=dep.owner,
+            grants=(RoleGrant(role=Role.PROJECT_SUBMITTER, org_id=dep.org_id, project_id=dep.project_id),),
+        ),
+        org_id=dep.org_id,
+        project_id=dep.project_id,
+        slug="other",
+        name="Other deployment",
+        engine_spec=dep.engine_spec,
+        capacity_policy=dep.capacity_policy,
+        idempotency_key="create-other",
+    )
+    return other
+
+
+async def test_replacement_conflict_records_claimed_drain_and_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+    controller, service, repo, _, events, dep = await _make_env(target_replicas=1)
+    other = await _other_deployment(service, dep)
+    notice = HostInterruptionNotice(
+        kind=InterruptionKind.OPERATOR_DRAIN, source=InterruptionSource.OPERATOR, detected_at=T0, notice_window_s=0
+    )
+    expected = []
+    for deployment in (dep, other):
+        rep = await service.spawn_inference_replica(deployment.id)
+        assert rep is not None
+        await service.apply_inference_replica_update(rep.replica_id, state=InferenceReplicaState.READY)
+        await service.record_replica_interruption(replica_id=rep.replica_id, notice=notice)
+        expected.append((deployment.id, rep.replica_id))
+    monkeypatch.setattr(controller, "_cached_inference_deployments", AsyncMock(return_value=[dep, other]))
+    spawn = AsyncMock(side_effect=[ConflictError("capacity changed"), None])
+    monkeypatch.setattr(service, "spawn_inference_replica", spawn)
+    assert await controller.reconcile_inference_lifecycle_once(now=T0) == 2
+    assert events == expected
+    assert spawn.await_args_list[0].args == (dep.id,)
+    async with repo.transaction() as tx:
+        for deployment_id, rid in expected:
+            draining = await tx.get_inference_replica(rid)
+            assert draining.state is InferenceReplicaState.DRAINING and draining.drain_started_at == T0
+            decisions = await tx.list_inference_decisions(deployment_id)
+            assert [(d.kind, d.replica_id, d.replacement_replica_id) for d in decisions] == [
+                (InferenceDecisionKind.DRAIN_START, rid, None)
+            ]
+
+
+async def test_repriced_spawn_does_not_starve_paused_deployment_drain(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    controller, service, repo, _, events, dep = await _make_env(target_replicas=2, max_replicas=2)
+    reviewed = dep.model_copy(update={"reviewed_hourly_limit": 16.0})
+    pool = _spot_pool().model_copy(update={"unit_prices": {"tpu": 1.0}})
+    async with repo.transaction() as tx:
+        await tx.put_inference_deployment(reviewed)
+        await tx.put_capacity_pool(pool)
+    first = await service.spawn_inference_replica(reviewed.id)
+    assert first is not None
+    other = await _other_deployment(service, dep)
+    rep = await service.spawn_inference_replica(other.id)
+    assert rep is not None
+    paused = other.model_copy(update={"state": InferenceDeploymentState.PAUSED})
+    async with repo.transaction() as tx:
+        await tx.put_inference_replica(rep.model_copy(update={"state": InferenceReplicaState.READY}))
+        await tx.put_inference_deployment(paused)
+        await tx.put_capacity_pool(pool.model_copy(update={"unit_prices": {"tpu": 2.0}}))
+    monkeypatch.setattr(controller, "_cached_inference_deployments", AsyncMock(return_value=[reviewed, paused]))
+    assert await controller.reconcile_inference_replicas_once(now=T0) == 1
+    assert events == [(paused.id, rep.replica_id)]
+    assert reviewed.id in caplog.text and "Reviewed hourly ceiling exceeded" in caplog.text
+    async with repo.transaction() as tx:
+        assert list(await tx.list_inference_replicas(reviewed.id)) == [first]
+        assert len(await tx.list_child_workloads(reviewed.coordinator_workload_id)) == 1
+        draining = await tx.get_inference_replica(rep.replica_id)
+        assert draining.state is InferenceReplicaState.DRAINING and draining.drain_started_at == T0
+
+
+async def test_unexpected_spawn_failure_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    controller, service, *_ = await _make_env()
+    monkeypatch.setattr(service, "spawn_inference_replica", AsyncMock(side_effect=RuntimeError("unexpected failure")))
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        await controller.reconcile_inference_replicas_once(now=T0)
+
+
+def test_capacity_planner_bursts_all_pending_replicas_in_one_wave_and_records_telemetry_history() -> None:
+    from eyvan.capacity.planning import CapacityPlanner, PoolDemand
+    from eyvan.server.service._inference_helpers import select_candidate_pools
+
+    pool_a = _spot_pool()
     existing_cell = pool_a.make_cell("eyvan-ex-us-central2-b-v6e-8-0001").model_copy(update={"state": CellState.READY})
 
     # Even with 1 existing READY cell and default upscaling_speed=1.0, 7 pending

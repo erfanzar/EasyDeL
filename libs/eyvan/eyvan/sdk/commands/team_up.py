@@ -542,7 +542,7 @@ class TeamUpInstaller:
 
 @click.group("team")
 def team_group() -> None:
-    """Run a team-mode Eyvan plane on this machine."""
+    """Manage a team-mode Eyvan plane and inspect the project calendar."""
 
 
 _opt = click.option
@@ -620,6 +620,9 @@ def team_up(**opts: tp.Any) -> None:
 
 def register_team_up_commands(group: click.Group) -> None:
     """Attach ``eyvan team`` to the CLI root."""
+    from eyvan.sdk.commands.team import team_calendar
+
+    team_group.add_command(team_calendar)
     group.add_command(team_group)
 
 

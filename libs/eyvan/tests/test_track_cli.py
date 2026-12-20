@@ -271,6 +271,20 @@ def test_runs_show_and_series_hit_the_run_routes_with_encoded_ids(tmp_path) -> N
     assert all(call[2]["x"] == "env_steps" and call[2]["points"] == 50 for call in client.calls[1:])
 
 
+def test_runs_samples_pages_scoped_raw_rows_without_downsampling() -> None:
+    path = "/api/v1/tracking/runs/wl_1/samples"
+    payload = {"samples": [[2, 0, 7, 0.1, None]], "revision": "a" * 64, "has_more": False}
+    session, client = _runs_session({path: payload})
+    args = ["samples", "wl_1", "--key", "train/loss"]
+    for bad in (["--offset", "-1"], ["--limit", "101"]):
+        assert CliRunner().invoke(commands.runs, [*args, *bad], obj=session).exit_code != 0
+    result = CliRunner().invoke(commands.runs, [*args, "--limit", "10", "--offset", "20"], obj=session)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == payload
+    query = {"org_id": "acme", "project_id": "rl", "key": "train/loss", "limit": 10, "offset": 20}
+    assert client.calls == [("GET", path, query)]
+
+
 def test_runs_refuses_path_escaping_ids_before_any_request() -> None:
     session, client = _runs_session({})
     result = CliRunner().invoke(commands.runs, ["show", "../escape"], obj=session)

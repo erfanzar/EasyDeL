@@ -478,19 +478,11 @@ describe("AssistantDock", () => {
     expect(within(card).queryByRole("button", { name: "Stop" })).toBeNull();
   });
 
-  it("approves a plan after confirmation, never through the draft submission path, then stops it", async () => {
-    const client = mockClient(answer("Proposed.", [{ type: "plan", plan: PLAN }]));
+  it("keeps Stop available for a running plan without going through the draft submission path", async () => {
+    const client = mockClient(answer("Running.", [{ type: "plan", plan: { ...PLAN, state: "running" } }]));
     renderDock(client, { currentSubject: "alice" });
     await ask("plan it");
     const card = await screen.findByTestId("assistant-plan");
-    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
-    expect(client.approveResearchPlan).not.toHaveBeenCalled();
-    expect(card.textContent).toContain("under your identity");
-    fireEvent.click(within(card).getByRole("button", { name: "Confirm approve" }));
-    await waitFor(() => expect(within(card).getByTestId("research-state").textContent).toBe("approved"));
-    expect(client.approveResearchPlan).toHaveBeenCalledWith(PLAN.id);
-    expect(client.submitAssistantDraft).not.toHaveBeenCalled();
-
     fireEvent.click(within(card).getByRole("button", { name: "Stop" }));
     fireEvent.click(within(card).getByRole("button", { name: "Confirm stop" }));
     await waitFor(() => expect(within(card).getByTestId("research-state").textContent).toBe("stopping"));
@@ -498,16 +490,38 @@ describe("AssistantDock", () => {
     expect(client.submitAssistantDraft).not.toHaveBeenCalled();
   });
 
-  it("shows why an approval failed and keeps the plan approvable", async () => {
+  it("removes every copy of a plan's evidence on an owner-only stop receipt", async () => {
+    const plan = { ...PLAN, state: "running" as const };
+    const client = mockClient(
+      answer("Running.", [
+        { type: "plan", plan },
+        { type: "plan", plan },
+      ]),
+    );
+    client.stopResearchPlan.mockResolvedValueOnce({ id: PLAN.id, state: "stopping" });
+    renderDock(client, { currentSubject: "alice" });
+    await ask("plan it");
+    const [card] = await screen.findAllByTestId("assistant-plan");
+    fireEvent.click(within(card).getByRole("button", { name: "Stop" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Confirm stop" }));
+    await waitFor(() => expect(document.body.textContent).toContain(PLAN.id));
+    expect(document.body.textContent).not.toContain(PLAN.title);
+    for (const receipt of screen.getAllByTestId("assistant-plan")) {
+      expect(within(receipt).getByTestId("research-state").textContent).toBe("stopping");
+      expect(within(receipt).queryByTestId("plan-budget")).toBeNull();
+      expect(within(receipt).queryByRole("button")).toBeNull();
+      expect(within(receipt).queryByRole("link")).toBeNull();
+    }
+  });
+
+  it("sends the owner to Research rather than approving the streamed summary", async () => {
     const client = mockClient(answer("Proposed.", [{ type: "plan", plan: PLAN }]));
-    client.approveResearchPlan.mockRejectedValueOnce(new Error("Eyvan API request failed with 409: already approved"));
     renderDock(client, { currentSubject: "alice" });
     await ask("plan it");
     const card = await screen.findByTestId("assistant-plan");
-    fireEvent.click(within(card).getByRole("button", { name: "Approve" }));
-    fireEvent.click(within(card).getByRole("button", { name: "Confirm approve" }));
-    expect((await within(card).findByRole("alert")).textContent).toContain("already approved");
-    expect(within(card).getByRole("button", { name: "Approve" })).toBeTruthy();
+    expect(within(card).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(within(card).getByRole("link", { name: "Open in Research" })).toBeTruthy();
+    expect(client.approveResearchPlan).not.toHaveBeenCalled();
     expect(client.submitAssistantDraft).not.toHaveBeenCalled();
   });
 
@@ -750,6 +764,7 @@ describe("AssistantDock", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Requests" }));
     const panel = screen.getByRole("tabpanel", { name: "Requests" });
     await within(panel).findByText("need a v5p-32");
+    expect(within(panel).getByText(/does not allocate or reclaim/i)).toBeTruthy();
     fireEvent.click(within(panel).getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(admin.resolveTeamRequest).toHaveBeenCalledWith(REQUEST.id, "approved"));
     cleanup();
@@ -759,6 +774,7 @@ describe("AssistantDock", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Requests" }));
     const mine = screen.getByRole("tabpanel", { name: "Requests" });
     await within(mine).findByText("need a v5p-32");
+    expect(within(mine).queryByText(/ask the assistant to file/i)).toBeNull();
     expect(within(mine).queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(within(mine).getByRole("button", { name: "Withdraw" }));
     await waitFor(() => expect(filer.resolveTeamRequest).toHaveBeenCalledWith(REQUEST.id, "withdrawn"));

@@ -9,19 +9,57 @@ from __future__ import annotations
 
 import typing as tp
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, localcontext
 from uuid import uuid4
 
 from eyvan import domain as dom
 from eyvan import records as rec
+from eyvan._internal.identifiers import stable_id
 from eyvan.domain import CheckpointMode as CheckpointMode
 from eyvan.domain._fast_scheduler import FastScheduler
 from eyvan.domain.availability import p95_latency
 from eyvan.server.service import federation as fed
+from eyvan.server.service.reservation_calendar import ReservationCalendar
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 _G = tp.TypeVar("_G", fed.BudgetGrantRecord, fed.QuotaGrantRecord)
+
+# Project the server-owned partition onto the existing hard label predicate in
+# both schedulers. Never accept this value from either side's submitted labels.
+_PARTITION = "__eyvan_capacity_partition"
+
+
+def automatic(record: rec.CapacityPoolRecord | rec.CellRecord) -> bool:
+    return record.automatic_project_id is not None or record.automatic_policy_id is not None
+
+
+def _has_exact_spot_pin(job: rec.WorkloadRecord) -> bool:
+    labels = job.spec.required_labels
+    return (
+        job.spec.capacity_class is rec.CapacityClass.SPOT
+        and job.resolved_pool_id is not None
+        and labels.get(rec.POOL_LABEL) == job.resolved_pool_id
+        and bool(labels.get(rec.POOL_TEMPLATE_LABEL))
+        and rec.POOL_ALTERNATES_LABEL not in labels
+        and rec.POOL_ALTERNATE_TEMPLATES_LABEL not in labels
+    )
+
+
+def resolved_for_pool(job: rec.WorkloadRecord, pool: rec.CapacityPoolRecord) -> bool:
+    return (
+        job.resolved_pool_id == pool.id
+        and job.spec.required_labels.get(rec.POOL_LABEL) == pool.id
+        and job.spec.required_labels.get(rec.POOL_TEMPLATE_LABEL) == pool.template_fingerprint
+        and (
+            not automatic(pool)
+            or (
+                job.org_id == pool.owner_org_id
+                and job.project_id == pool.automatic_project_id
+                and _has_exact_spot_pin(job)
+            )
+        )
+    )
 
 
 class SchedulingService(tp.Protocol):
@@ -40,6 +78,7 @@ class SchedulingService(tp.Protocol):
         quota_grants: tp.Iterable[fed.QuotaGrantRecord] = (),
         plane_id: str = "",
         now: datetime | None = None,
+        calendar: ReservationCalendar | None = None,
     ) -> dom.SchedulingResult: ...
 
 
@@ -112,9 +151,44 @@ def _pool_choices(
     return choices, ()
 
 
+def _queue_entries(
+    pending: list[rec.WorkloadRecord],
+    policies: dict[tuple[str, str], rec.PolicyRecord],
+    now: datetime,
+) -> list[dom.WorkloadSpec]:
+    """Feed the same ranks to both backends. Age only within the principal's strict band and DRF share."""
+    # Once an hour old, serve in FIFO order ahead of even newly arrived priority 1000 jobs.
+    # Count ranks instead of encoding a timestamp in the native queue_position integer.
+    cutoff = now - timedelta(hours=1)
+    aged = []
+    for job in pending:
+        created = job.created_at if job.created_at.tzinfo else job.created_at.replace(tzinfo=UTC)
+        if created <= cutoff:
+            aged.append((created, job.id))
+    ranks = {wid: i for i, (_, wid) in enumerate(sorted(aged))}
+    entries = []
+    for job in pending:
+        policy = policies.get((job.org_id, job.project_id))
+        entry = to_core_workload(job, policy)
+        change = job.queue_override(now, policy.max_priority if policy else 1000)
+        if change is not None:
+            # A queue edit changes rank, never authority to interrupt a running worker.
+            entry = replace(
+                entry,
+                priority=_PRIORITY_MAP[change.scheduler_band],
+                queue_position=1000 - change.intra_band_priority,
+                may_preempt=False,
+            )
+        if ranks:
+            entry = replace(entry, queue_position=ranks.get(job.id, len(ranks) + entry.queue_position))
+        entries.append(entry)
+    return entries
+
+
 def to_core_workload(record: rec.WorkloadRecord, policy: rec.PolicyRecord | None = None) -> dom.WorkloadSpec:
     spec = record.spec
     req_labels = dict(spec.required_labels)
+    req_labels.pop(_PARTITION, None)
     for k, v in (("provider", spec.provider), ("region", spec.region), ("accelerator_type", spec.accelerator_type)):
         if v:
             req_labels[k] = v
@@ -136,6 +210,12 @@ def to_core_workload(record: rec.WorkloadRecord, policy: rec.PolicyRecord | None
         )
         if ch
     ] + pool_choices
+    # A reviewed request may also name an ordinary, operator-managed pool.
+    # Its exact pool/template pin remains mandatory in either partition.
+    partitions = ["ordinary"]
+    if record.resolved_pool_id and _has_exact_spot_pin(record):
+        partitions.append(stable_id("private", record.org_id, record.project_id, record.resolved_pool_id))
+    allowed.append((_PARTITION, tuple(partitions)))
     denied: list[tuple[str, tuple[str, ...]]] = []
     if policy is not None:
         if not spec.provider and policy.allowed_providers:
@@ -193,8 +273,16 @@ def to_core_cell(
     _price_cache: dict[tuple[tuple[str, float], ...], dom.ResourceVector] | None = None,
     _runtime_cache: dict[str, frozenset[str]] | None = None,
 ) -> dom.CapacityCell:
+    # The scheduler includes actual label values in mismatch diagnostics; do
+    # not emit another tenant's org, project or pool name in those messages.
+    partition = "ordinary"
+    if automatic(record):
+        partition = stable_id(
+            "private", record.automatic_org_id or "", record.automatic_project_id or "", record.pool_id or ""
+        )
     labels = {
         **record.labels,
+        _PARTITION: partition,
         rec.WORKER_COUNT_LABEL: str(record.worker_count),
         "provider": record.provider,
         "region": record.region,
@@ -264,6 +352,7 @@ def to_core_lease(
     landed_capacity_class: rec.CapacityClass | None = None,
     landed_worker_count: int | None = None,
     *,
+    protected: bool = False,
     _rv_cache: dict[tuple[tp.Any, ...], dom.ResourceVector] | None = None,
 ) -> dom.CapacityLease:
     resources = _resources(record.resources.per_replica, _rv_cache)
@@ -293,6 +382,7 @@ def to_core_lease(
             (landed_capacity_class or workload.spec.capacity_class) is rec.CapacityClass.SPOT
             or workload.spec.checkpointable
         )
+        and not protected
         and (policy is None or policy.preemption_enabled),
         fencing_epoch=record.generation,
         tpu_chips=record.tpu_chips or (),
@@ -468,6 +558,7 @@ class CoreSchedulingService:
         quota_grants: tp.Iterable[fed.QuotaGrantRecord] = (),
         plane_id: str = "",
         now: datetime | None = None,
+        calendar: ReservationCalendar | None = None,
     ) -> dom.SchedulingResult:
         wl_recs = list(workloads)
         wl_by_id = {w.id: w for w in wl_recs}
@@ -509,12 +600,15 @@ class CoreSchedulingService:
             rv_cache: dict[tuple[tp.Any, ...], dom.ResourceVector] = {}
             price_cache: dict[tuple[tuple[str, float], ...], dom.ResourceVector] = {}
             rt_cache: dict[str, frozenset[str]] = {}
+            entries = _queue_entries(pending, policy_by_scope, moment)
+            core_cells = [
+                to_core_cell(c, _rv_cache=rv_cache, _price_cache=price_cache, _runtime_cache=rt_cache) for c in cell_recs
+            ]
+            if calendar is not None:
+                entries, core_cells = calendar.constrain(entries, core_cells, wl_by_id, cell_recs)
             return self.scheduler.schedule(
-                (to_core_workload(w, policy_by_scope.get((w.org_id, w.project_id))) for w in pending),
-                (
-                    to_core_cell(c, _rv_cache=rv_cache, _price_cache=price_cache, _runtime_cache=rt_cache)
-                    for c in cell_recs
-                ),
+                entries,
+                core_cells,
                 leases=(
                     to_core_lease(
                         ls,
@@ -522,6 +616,7 @@ class CoreSchedulingService:
                         policy_by_scope.get((ls.org_id, ls.project_id)),
                         class_by_cell.get(ls.cell_id),
                         workers_by_cell.get(ls.cell_id),
+                        protected=calendar is not None and ls.cell_id in calendar.held,
                         _rv_cache=rv_cache,
                     )
                     for ls in active_leases

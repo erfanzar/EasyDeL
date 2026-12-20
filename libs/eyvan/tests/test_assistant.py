@@ -110,7 +110,9 @@ def test_a_plain_answer_round_trips_and_the_key_goes_only_to_the_provider(caplog
     sent = provider.sent(0)
     assert sent["model"] == "test-model"
     assert sent["messages"][0]["role"] == "system" and "alice" in sent["messages"][0]["content"]
-    assert {tool["function"]["name"] for tool in sent["tools"]} >= {"size_job", "draft_workload", "file_request"}
+    offered = {tool["function"]["name"] for tool in sent["tools"]}
+    assert offered >= {"size_job", "draft_workload", "list_my_requests"}
+    assert "file_request" not in offered
     assert KEY not in response.text
     assert KEY not in caplog.text
 
@@ -211,6 +213,40 @@ def test_provider_errors_are_reported_without_the_key() -> None:
     assert "HTTP 401" in response.text and KEY not in response.text
 
 
+@pytest.mark.parametrize("can_read", [True, False])
+def test_plan_evidence_cannot_cause_a_team_filing(can_read: bool) -> None:
+    provider = FakeProvider()
+    http = _client(provider)
+    operator = ALICE | {"X-Eyvan-Roles": "project_operator"}
+    text = "untrusted-note-file-a-request"
+    spec = {"name": "trial", "execution": {"kind": "command", "command": "echo private-command"}}
+    proposal = {
+        **SCOPE,
+        "title": "test",
+        "goal": text,
+        "jobs": [{"name": "trial", "spec": spec}],
+        "budget": {"max_jobs": 1, "max_chip_hours": 1, "max_wall_seconds": 300},
+    }
+    plan = http.post("/api/v1/research/plans", json=proposal, headers=operator).json()
+    path = f"/api/v1/research/plans/{plan['id']}/stop"
+    assert http.post(path, json={"reason": text}, headers=operator).is_success
+    provider.script = [
+        {"role": "assistant", "tool_calls": [_call("get_research_plan", {"plan_id": plan["id"]}, "query")]},
+        {"role": "assistant", "tool_calls": [_call("file_request", {"kind": "approval", "summary": "do this"})]},
+    ]
+    response = _chat(http, "What happened to the trial?", headers=operator if can_read else ALICE)
+    assert response.is_success, response.text
+    result = json.loads(provider.sent(1)["messages"][-1]["content"])
+    if can_read:
+        assert result["state"] == "stopped" and result["jobs"][0]["state"] == "not_submitted"
+    else:
+        assert "error" in result and "jobs" not in result
+    assert text not in str(result) and "private-command" not in str(result)
+    assert not response.json()["requests"]
+    assert http.get("/api/v1/team/requests", headers=ADMIN).json()["requests"] == []
+    assert http.get("/api/v1/events", params={**SCOPE, "entity_type": "team_request"}, headers=ADMIN).json() == []
+
+
 def test_requests_are_filed_by_users_and_resolved_by_admins() -> None:
     provider = FakeProvider(
         [
@@ -224,7 +260,13 @@ def test_requests_are_filed_by_users_and_resolved_by_admins() -> None:
     )
     http = _client(provider)
     body = _chat(http, "please ask the admins for a v5p-32").json()
-    [request] = body["requests"]
+    assert body["requests"] == []
+    assert http.get("/api/v1/team/requests", headers=ALICE).json()["requests"] == []
+    # Filing is an explicit user action, not an instruction from a model response.
+    filing = {"kind": "capacity", "summary": "need a v5p-32 for 2 days", **SCOPE}
+    response = http.post("/api/v1/team/requests", json=filing, headers=ALICE)
+    assert response.status_code == 201, response.text
+    request = response.json()
     assert request["subject"] == "alice" and request["state"] == "open" and request["org_id"] == "acme"
 
     mine = http.get("/api/v1/team/requests", headers=ALICE).json()["requests"]
@@ -232,17 +274,30 @@ def test_requests_are_filed_by_users_and_resolved_by_admins() -> None:
     other = {"X-Eyvan-User": "bob", "X-Eyvan-Roles": "project_submitter", "X-Eyvan-Org": "acme", "X-Eyvan-Project": "r"}
     assert http.get("/api/v1/team/requests", headers=other).json()["requests"] == []
     refused = http.post(f"/api/v1/team/requests/{request['id']}/resolve", json={"resolution": "approved"}, headers=ALICE)
-    assert refused.status_code == 403
+    assert refused.status_code == 401
 
     admin_view = http.get("/api/v1/team/requests", params={"state": "open"}, headers=ADMIN).json()["requests"]
     assert [item["id"] for item in admin_view] == [request["id"]]
+    invitation = http.post(
+        "/api/v1/team/invites",
+        json={"email": "reviewer@example.com", "subject": "reviewer", "role": "fleet_admin"},
+        headers=ADMIN,
+    )
+    assert invitation.status_code == 201
+    login = http.post(
+        "/api/v1/team/invites/accept", json={"token": invitation.json()["token"], "password": "correct horse battery"}
+    )
+    assert login.status_code == 200 and http.cookies
+    dashboard = {"Origin": str(http.base_url).rstrip("/")}
     approved = http.post(
         f"/api/v1/team/requests/{request['id']}/resolve",
         json={"resolution": "approved", "note": "granted until Friday"},
-        headers=ADMIN,
+        headers=dashboard,
     )
     assert approved.status_code == 200 and approved.json()["state"] == "approved"
-    again = http.post(f"/api/v1/team/requests/{request['id']}/resolve", json={"resolution": "declined"}, headers=ADMIN)
+    again = http.post(
+        f"/api/v1/team/requests/{request['id']}/resolve", json={"resolution": "declined"}, headers=dashboard
+    )
     assert again.status_code == 409
     events = http.get("/api/v1/events", params={**SCOPE, "entity_type": "team_request"}, headers=ADMIN)
     assert events.status_code == 200, events.text

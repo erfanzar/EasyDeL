@@ -18,6 +18,8 @@ from eyvan.capacity.drivers.base import CapacityProviderFailureCode
 from eyvan.identity.mtls import MutualTlsFiles
 from eyvan.worker.agent import models as _m
 from eyvan.worker.agent.models import AgentBuild as AgentBuild
+from eyvan.worker.device_metrics import DeviceSample, DeviceScope
+from eyvan.worker.device_probe import DeviceProbeRequest, decode_samples
 from eyvan.worker.runtime._runtime_common import HTTP_STATUS_ERRORS, HTTP_TRANSPORT_ERRORS, build_mtls_httpx_client
 
 _M = tp.TypeVar("_M", bound=BaseModel)
@@ -225,6 +227,19 @@ class CellAgentClient:
 
     def workload(self, cell_id: str, remote_id: str) -> _m.WorkloadObservation:
         return self._model("GET", self._wl(cell_id, remote_id), _m.WorkloadObservation)
+
+    def device_metrics(self, cell_id: str, remote_id: str, scopes: list[DeviceScope]) -> list[DeviceSample]:
+        request = DeviceProbeRequest.for_target(remote_id, scopes, cell_id=cell_id)
+        response = self._opt(
+            "POST",
+            self._wl(cell_id, remote_id, "/device-metrics"),
+            json=_wire(request),
+            allow_unsupported=True,
+            timeout=10.0,
+        )
+        if response is None or response.status_code != 200:
+            return []
+        return decode_samples(request.scopes, response.content)
 
     def gang_workload(self, coordinator_cell_id: str, workload_id: str, remote_id: str) -> _m.WorkloadObservation:
         return self._model("GET", self._gang(coordinator_cell_id, workload_id, remote_id), _m.WorkloadObservation)

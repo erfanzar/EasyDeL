@@ -106,7 +106,7 @@ _FINITE_NONNEG_RULES: tp.Final[tuple[tuple[tuple[str, ...], str], ...]] = (
         ("service_health_interval_s", "service_replica_lifecycle_interval_s", "service_autoscale_interval_s"),
         "must be finite and non-negative; use 0 to disable the phase",
     ),
-    (("log_archive_interval_s",), "must be finite and non-negative; use 0 to disable it"),
+    (("log_archive_interval_s", "progress_stall_threshold_s"), "must be finite and non-negative; use 0 to disable it"),
     (("cell_stage_interval_s",), "must be finite and non-negative; use 0 to disable staging"),
     (_FINITE_NONNEG_DEFAULT_FIELDS, "must be finite and non-negative"),
 )
@@ -146,6 +146,7 @@ class EyvanSettings:
     oidc_dashboard_client_id: str | None = None
     dev_auth_enabled: bool = False
     team_mode: bool = False
+    reservations_enabled: bool = False
     auth_audit_enabled: bool = False
     correlation_enabled: bool = False
     min_client_version: str | None = None
@@ -165,6 +166,7 @@ class EyvanSettings:
     # Scheduler, cell reconciliation, leases, outbox, and retention
     scheduler_interval_s: float = 2.0
     scheduler_idle_interval_s: float = 15.0
+    progress_stall_threshold_s: float = 900.0
     cell_reconcile_interval_s: float = 15.0
     cell_reconcile_concurrency: int = 8
     cell_heartbeat_persist_interval_s: float = 300.0
@@ -194,6 +196,7 @@ class EyvanSettings:
 
     # Log archiving, racing, services, inference, and billing
     log_archive_interval_s: float = 60.0
+    device_metrics_interval_s: float = 0.0
     log_archive_chunk_lines: int = 2000
     log_archive_concurrency: int = 8
     capacity_race_width: int = 1
@@ -283,6 +286,7 @@ class EyvanSettings:
         ("EYVAN_ARTIFACT_TOKEN_TTL_S", "EYVAN_ARTIFACT_MAX_CALLABLE_BYTES", "EYVAN_ARTIFACT_MAX_RESULT_BYTES"),
         ("EYVAN_SECRET_TOKEN_TTL_S", "EYVAN_READONLY_QUERY_TIMEOUT_MS", "EYVAN_ARTIFACT_MAX_WORKSPACE_BYTES"),
         ("EYVAN_SCHEDULER_INTERVAL_S", "EYVAN_SCHEDULER_IDLE_INTERVAL_S", "EYVAN_CELL_RECONCILE_INTERVAL_S"),
+        ("EYVAN_PROGRESS_STALL_THRESHOLD_S", "EYVAN_DEVICE_METRICS_INTERVAL_S", "EYVAN_RESERVATIONS_ENABLED"),
         ("EYVAN_CELL_RECONCILE_CONCURRENCY", "EYVAN_CELL_HEARTBEAT_PERSIST_INTERVAL_S"),
         ("EYVAN_CELL_AGENT_BACKOFF_MAX_S", "EYVAN_LEASE_TTL_S", "EYVAN_CHECKPOINT_GRACE_S"),
         ("EYVAN_PREEMPTION_STOP_GRACE_S", "EYVAN_DEFAULT_RECLAIM_GRACE_S", "EYVAN_OUTBOX_CLAIM_TTL_S"),
@@ -319,6 +323,10 @@ class EyvanSettings:
     )
     _ENV_FIELD_ALIASES: ClassVar[dict[str, str]] = {"EYVAN_INSECURE_PLAINTEXT_BIND": "allow_insecure_plaintext_bind"}
 
+    @property
+    def progress_stall_interval_s(self) -> float:
+        return min(60.0, self.progress_stall_threshold_s)
+
     def mutual_tls_files(self) -> MutualTlsFiles:
         """Return this process's mutual-TLS paths, never its key material."""
         return MutualTlsFiles(
@@ -335,6 +343,8 @@ class EyvanSettings:
         """Validate settings that participate in durable controller ownership."""
         if self.tracker_url is not None:
             _validate_tracker_url(self.tracker_url)
+        if self.device_metrics_interval_s != 0 and not 15 <= self.device_metrics_interval_s <= 600:
+            raise ValueError("device_metrics_interval_s must be 0 (disabled) or between 15 and 600 seconds")
         for name in _POSITIVE_FIELDS:
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")

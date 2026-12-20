@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import logging
 import typing as tp
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic as monotonic  # re-exported test seam
 
 import httpx
@@ -27,7 +28,7 @@ from eyvan.capacity.drivers.base import (
     UnsupportedCapabilityError,
 )
 from eyvan.identity.mtls import MutualTlsFiles, client_ssl_context
-from eyvan.worker.distributed_environment import DEFAULT_NATIVE_COORDINATOR_PORT, chip_host_of
+from eyvan.worker.distributed_environment import DEFAULT_NATIVE_COORDINATOR_PORT, chip_host_of, chip_submission_id
 from eyvan.worker.runtime import _native_fanout as _nf
 from eyvan.worker.runtime._multihost_site import DEFAULT_GANG_INITIALIZATION, GangInitializationPolicy
 from eyvan.worker.runtime._native_fanout import _EXEC_CONCURRENCY_LIMIT
@@ -464,6 +465,13 @@ class NativeSliceExecutor(_nf._NativeFanoutBase):
         self._mutate_fanout("retire", ((w, context) for _, w in self._targets(remote_id)), remote_id)
 
     def checkpoint(self, remote_id: str, *, hook: str, output_uri: str | None, context: MutationContext) -> str:
+        if (host := chip_host_of(remote_id)) is not None:
+            # Workers use the mutation key as the hook's job ID. Keep the route
+            # on that ID even after a restart, without growing a full-length key.
+            if not context.idempotency_key.strip():
+                raise ValueError("native slice checkpoint requires a non-empty idempotency key")
+            key = hashlib.sha256(context.idempotency_key.encode()).hexdigest()
+            context = replace(context, idempotency_key=chip_submission_id(f"checkpoint-{key}", host))
         return self._checkpoint_fanout(
             (
                 (

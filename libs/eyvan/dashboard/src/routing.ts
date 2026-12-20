@@ -34,7 +34,8 @@ export type Route =
   | { section: "workloads"; workloadId: string }
   | { section: "workflows"; workflowId: string; tab?: WorkflowTab; diffQuery?: WorkflowDiffQuery }
   | { section: "inference"; deploymentId: string }
-  | { section: "evaluations"; inferenceWorkflowId?: string; endpointUrl?: string; servedModel?: string }
+  | { section: "evaluations"; evaluationId: string }
+  | { section: "evaluations"; inferenceWorkflowId?: string }
   | { section: "runs"; compareIds: string[] }
   | { section: "runs"; runId: string; tab?: RunTab }
   | { section: "experiments"; experimentId: string }
@@ -72,6 +73,9 @@ function tryDecode(value: string): string | null {
 
 export const accessibleRoute = (route: Route, availability: SectionAvailability): Route =>
   availability[route.section] === false ? { section: "overview" } : route;
+
+export const isEvidenceId = (id: unknown): id is string =>
+  typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id);
 
 export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
   const raw = hash.replace(/^#\/?/, "");
@@ -132,23 +136,19 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
 
   if (section === "evaluations" && query) {
     const params = new URLSearchParams(query);
-    const inferenceWorkflowId = params.get("inference")?.trim() || undefined;
-    const endpointUrl = params.get("endpoint")?.trim() || undefined;
-    const servedModel = params.get("model")?.trim() || undefined;
-    if (inferenceWorkflowId || endpointUrl || servedModel) {
-      return {
-        section: "evaluations",
-        ...(inferenceWorkflowId ? { inferenceWorkflowId } : {}),
-        ...(endpointUrl ? { endpointUrl } : {}),
-        ...(servedModel ? { servedModel } : {}),
-      };
+    const evaluationId = params.get("workload");
+    if (evaluationId !== null) {
+      return isEvidenceId(evaluationId) ? { section, evaluationId } : { section };
     }
+    const inferenceWorkflowId = params.get("inference")?.trim() || undefined;
+    if (inferenceWorkflowId) return { section, inferenceWorkflowId };
   }
   if (SECTIONS.has(section)) return { section: section as Section };
   return { section: section === "users" ? "settings" : "overview" };
 }
 
 export function routeHash(route: Route): string {
+  if ("evaluationId" in route) return `#/evaluations?workload=${encodeURIComponent(route.evaluationId)}`;
   if ("compareIds" in route) {
     const ids = route.compareIds.map(encodeURIComponent).join(",");
     return ids ? `#/runs/compare?ids=${ids}` : "#/runs/compare";
@@ -170,16 +170,8 @@ export function routeHash(route: Route): string {
     const qs = params.toString();
     return `#/workflows/${encodeURIComponent(route.workflowId)}${suffix}${qs ? `?${qs}` : ""}`;
   }
-  if (
-    route.section === "evaluations" &&
-    ("inferenceWorkflowId" in route || "endpointUrl" in route || "servedModel" in route)
-  ) {
-    const params = new URLSearchParams();
-    if ("inferenceWorkflowId" in route && route.inferenceWorkflowId) params.set("inference", route.inferenceWorkflowId);
-    if ("endpointUrl" in route && route.endpointUrl) params.set("endpoint", route.endpointUrl);
-    if ("servedModel" in route && route.servedModel) params.set("model", route.servedModel);
-    const qs = params.toString();
-    return qs ? `#/evaluations?${qs}` : "#/evaluations";
+  if ("inferenceWorkflowId" in route && route.inferenceWorkflowId) {
+    return `#/evaluations?${new URLSearchParams({ inference: route.inferenceWorkflowId })}`;
   }
   if ("workloadId" in route) return `#/workloads/${encodeURIComponent(route.workloadId)}`;
   if ("planId" in route) return `#/research/${encodeURIComponent(route.planId)}`;

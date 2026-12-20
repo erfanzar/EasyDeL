@@ -13,10 +13,13 @@ from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
+from test_reclaim import FailedCheckpointAgent, _reclaim_commands, _running, _workload
 
+from eyvan import records as rec
 from eyvan.capacity.drivers.base import ExecutionWorkloadStatus
 from eyvan.capacity.providers.gcp.quota_discovery import TpuQuotaAvailability
 from eyvan.config import EyvanSettings
+from eyvan.domain import Infeasibility, InfeasibilityCode, SchedulingResult
 from eyvan.domain.governance import (
     QuotaUnits,
     RunningJob,
@@ -304,6 +307,140 @@ def test_plan_reclaim_selects_victims_on_compatible_pools_only() -> None:
 # ------------------------------------------------------------ automatic owner reclamation
 
 
+async def _blocked_owner(units: int = 8):
+    repo, service, controller, victim = await _running(FailedCheckpointAgent())
+    service.governance_enabled = True
+    async with repo.transaction() as tx:
+        await tx.put_user(
+            UserRecord(subject="bob", email="bob@example.com", created_by="admin", guaranteed_tpu_units=units)
+        )
+    owner, _ = await service.submit_workload(
+        BOB,
+        org_id="acme",
+        project_id="research",
+        spec=_tpu_spec("owner", tpu=units, accelerator_type=None),
+        idempotency_key="owner",
+    )
+    failure = Infeasibility(owner.id, InfeasibilityCode.INSUFFICIENT_CAPACITY, "busy")
+    return repo, service, controller, victim, owner, SchedulingResult((), (), (failure,), (owner.id,))
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_reason_does_not_disclose_the_owner_to_the_borrower() -> None:
+    repo, _, controller, victim, owner, result = await _blocked_owner()
+    assert await controller._auto_reclaim_for_infeasible_owners(result) == {owner.id}
+    (command,) = await _reclaim_commands(repo)
+    for reason in (command.payload["reason"], (await _workload(repo, victim.id)).scheduling_reason):
+        assert isinstance(reason, str) and owner.created_by not in reason and owner.id not in reason
+
+
+@pytest.mark.asyncio
+async def test_queue_edit_cannot_trigger_automatic_reclaim() -> None:
+    repo, service, controller, victim, owner, result = await _blocked_owner()
+    await service.reprioritize_workload(
+        ADMIN,
+        owner.id,
+        band="production",
+        intra_band_priority=300,
+        reason="Urgent, not permission to stop a borrower",
+        expected_generation=owner.generation,
+        expected_revision=0,
+        expires_at=rec.utcnow() + timedelta(minutes=5),
+        idempotency_key="promote",
+    )
+    assert not await controller._auto_reclaim_for_infeasible_owners(result)
+    assert (await _workload(repo, victim.id)).state is WorkloadState.RUNNING
+    assert not await _reclaim_commands(repo)
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_locks_policy_before_owner(monkeypatch) -> None:
+    repo, _, controller, _, _, result = await _blocked_owner()
+    async with repo.transaction() as tx:
+        session = type(tx)
+    order = []
+    get_user, get_policy = session.get_user, session.get_policy
+
+    async def user(tx, subject):
+        if subject == "bob":
+            order.append("user")
+        return await get_user(tx, subject)
+
+    async def policy(tx, org_id, project_id):
+        order.append("policy")
+        return await get_policy(tx, org_id, project_id)
+
+    monkeypatch.setattr(session, "get_user", user)
+    monkeypatch.setattr(session, "get_policy", policy)
+    assert await controller._auto_reclaim_for_infeasible_owners(result)
+    assert order.index("policy") < order.index("user")
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_refuses_wrong_template_in_same_pool() -> None:
+    repo, _, controller, victim, owner, result = await _blocked_owner()
+    pool = _tpu_pool("west/train", tpu=8)
+    labels = {rec.POOL_LABEL: pool.id, rec.POOL_TEMPLATE_LABEL: pool.template_fingerprint}
+    async with repo.transaction() as tx:
+        await tx.put_capacity_pool(pool)
+        lease = await tx.get_lease(victim.lease_id)
+        cell = await tx.get_cell(lease.cell_id)
+        stale = labels | {rec.POOL_TEMPLATE_LABEL: "obsolete"}
+        await tx.put_cell(cell.model_copy(update={"pool_id": pool.id, "labels": stale}))
+        spec = owner.spec.model_copy(update={"required_labels": labels})
+        await tx.put_workload(owner.model_copy(update={"spec": spec}))
+    assert not await controller._auto_reclaim_for_infeasible_owners(result)
+    assert (await _workload(repo, victim.id)).state is WorkloadState.RUNNING
+    assert not await _reclaim_commands(repo)
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_rechecks_owner_after_planning(monkeypatch) -> None:
+    repo, service, controller, victim, owner, result = await _blocked_owner()
+    plan = service.plan_reclaim_for
+
+    async def cancel_after_plan(*args, **kwargs):
+        decision = await plan(*args, **kwargs)
+        assert decision.victims == (victim.id,)
+        if (tx := kwargs.get("tx")) is None:
+            await service.cancel_workload(BOB, owner.id, idempotency_key="cancel")
+        else:
+            await tx.put_workload(owner.model_copy(update={"state": WorkloadState.CANCELLED}))
+        return decision
+
+    monkeypatch.setattr(service, "plan_reclaim_for", cancel_after_plan)
+    assert not await controller._auto_reclaim_for_infeasible_owners(result)
+    assert (await _workload(repo, victim.id)).state is WorkloadState.RUNNING
+    assert not await _reclaim_commands(repo)
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_rolls_back_first_victim_on_second_lease_conflict() -> None:
+    repo, service, controller, victim, owner, result = await _blocked_owner(16)
+    async with repo.transaction() as tx:
+        await tx.put_workload(victim.model_copy(update={"id": "a-missing-lease", "lease_id": None, "lease_ids": ()}))
+    assert (await service.plan_reclaim_for(BOB, tpu_units=16)).victims == (victim.id, "a-missing-lease")
+    assert not await controller._auto_reclaim_for_infeasible_owners(result)
+    assert (await _workload(repo, victim.id)).state is WorkloadState.RUNNING
+    assert (await _workload(repo, owner.id)).reclaim_deadline_at is None
+    assert not await _reclaim_commands(repo)
+
+
+@pytest.mark.asyncio
+async def test_auto_reclaim_aborted_checkpoint_clears_wait_and_replay_does_not_renew_it() -> None:
+    repo, _, controller, victim, owner, result = await _blocked_owner()
+    assert await controller._auto_reclaim_for_infeasible_owners(result) == {owner.id}
+    assert (await _workload(repo, owner.id)).reclaim_deadline_at is not None
+    await controller.dispatch_outbox_once()
+    assert (await _workload(repo, victim.id)).state is WorkloadState.RUNNING
+    for _ in range(2):
+        assert not await controller._auto_reclaim_for_infeasible_owners(result)
+        pending = await _workload(repo, owner.id)
+        assert pending.reclaim_deadline_at is None and pending.reclaim_requested_by is None
+        assert "Reclaiming" not in (pending.scheduling_reason or "")
+    assert len(await _reclaim_commands(repo)) == 1
+
+
 @pytest.mark.asyncio
 async def test_scheduler_automatically_reclaims_borrowed_tpu_for_guaranteed_owner_with_10min_deadline() -> None:
     repository = InMemoryRepository()
@@ -320,7 +457,9 @@ async def test_scheduler_automatically_reclaims_borrowed_tpu_for_guaranteed_owne
 
     async with repository.transaction() as tx:
         await tx.put_user(
-            UserRecord(subject="alice", email="alice@example.com", created_by="admin", guaranteed_tpu_units=0)
+            UserRecord(
+                subject="alice", email="alice@example.com", created_by="admin", guaranteed_tpu_units=0, can_borrow=True
+            )
         )
         await tx.put_user(
             UserRecord(subject="bob", email="bob@example.com", created_by="admin", guaranteed_tpu_units=128)
@@ -378,7 +517,8 @@ async def test_scheduler_automatically_reclaims_borrowed_tpu_for_guaranteed_owne
     assert victim.reclaim_requested_by == "bob"
     assert waiting is not None and waiting.state is WorkloadState.PENDING
     assert waiting.reclaim_deadline_at == victim.reclaim_deadline_at
-    assert "Reclaiming borrowed capacity from alice" in (waiting.scheduling_reason or "")
+    assert "Reclaiming borrowed capacity" in (waiting.scheduling_reason or "")
+    assert "alice" not in waiting.scheduling_reason and alice_job.id not in waiting.scheduling_reason
     assert "checkpoint deadline in" in (waiting.scheduling_reason or "")
 
     # 3. A second scheduling tick before dispatch must not overwrite Bob's reclaim reason or duplicate commands.
@@ -386,9 +526,7 @@ async def test_scheduler_automatically_reclaims_borrowed_tpu_for_guaranteed_owne
     async with repository.transaction() as tx:
         waiting_again = await tx.get_workload(bob_job.id)
         reclaim_cmds = [c for c in await tx.list_outbox() if c.topic == "workload.reclaim"]
-    assert waiting_again is not None and "Reclaiming borrowed capacity from alice" in (
-        waiting_again.scheduling_reason or ""
-    )
+    assert waiting_again is not None and waiting_again.scheduling_reason == waiting.scheduling_reason
     assert len(reclaim_cmds) == 1
 
     # 4. Outbox delivers the graceful 600s notice; Alice's job saves checkpoint and exits cleanly -> requeued!
@@ -406,6 +544,8 @@ async def test_scheduler_automatically_reclaims_borrowed_tpu_for_guaranteed_owne
     assert requeued_alice.generation == running_alice.generation + 1
     assert requeued_alice.checkpoint_uri == "gs://example-ckpt/alice/step-500"
     assert requeued_alice.reclaim_deadline_at is None
+    assert "bob" not in (requeued_alice.scheduling_reason or "")
+    assert bob_job.id not in (requeued_alice.scheduling_reason or "")
 
     # 5. Next reconcile places Bob onto the freed cell and clears his waiting reclaim deadline!
     await controller.reconcile_once()
@@ -545,7 +685,13 @@ def test_multi_project_per_pool_provider_account_and_governance_summary_api() ->
         service = ControlPlaneService(repository, scheduler=CoreSchedulingService(), governance_enabled=True)
         async with repository.transaction() as tx:
             await tx.put_user(
-                UserRecord(subject="alice", email="alice@example.com", created_by="admin", guaranteed_tpu_units=0)
+                UserRecord(
+                    subject="alice",
+                    email="alice@example.com",
+                    created_by="admin",
+                    guaranteed_tpu_units=0,
+                    can_borrow=True,
+                )
             )
             await tx.put_user(
                 UserRecord(subject="bob", email="bob@example.com", created_by="admin", guaranteed_tpu_units=128)
@@ -914,6 +1060,11 @@ async def test_governance_and_reclaim_edge_case_regressions() -> None:
                 created_by="bob",
             )
         )
+    with pytest.raises(ConflictError, match="borrowing disabled"):
+        await service.submit_workload(
+            ALICE, org_id="acme", project_id="research", spec=_pool_spec("no-borrow"), idempotency_key="no-borrow"
+        )
+    await service.set_user_rules(ADMIN, "alice", can_borrow=True)
     alice_pending, _ = await service.submit_workload(
         ALICE,
         org_id="acme",
@@ -959,7 +1110,11 @@ async def test_governance_and_reclaim_edge_case_regressions() -> None:
         agent_factory=lambda _cell: agent2,  # type: ignore[arg-type,return-value]
     )
     async with repo2.transaction() as tx:
-        await tx.put_user(UserRecord(subject="alice", email="a@example.com", created_by="root", guaranteed_tpu_units=0))
+        await tx.put_user(
+            UserRecord(
+                subject="alice", email="a@example.com", created_by="root", guaranteed_tpu_units=0, can_borrow=True
+            )
+        )
         await tx.put_user(UserRecord(subject="bob", email="b@example.com", created_by="root", guaranteed_tpu_units=16))
         await tx.put_capacity_pool(_tpu_pool("research/pool-a", accelerator_type="v5p-8", tpu=8))
         await tx.put_capacity_pool(_tpu_pool("research/pool-b", accelerator_type="v6e-8", tpu=8))
@@ -1125,7 +1280,11 @@ async def test_governance_and_reclaim_edge_case_regressions() -> None:
         agent_factory=lambda _cell: agent4,  # type: ignore[arg-type,return-value]
     )
     async with repo4.transaction() as tx:
-        await tx.put_user(UserRecord(subject="alice", email="a@example.com", created_by="root", guaranteed_tpu_units=0))
+        await tx.put_user(
+            UserRecord(
+                subject="alice", email="a@example.com", created_by="root", guaranteed_tpu_units=0, can_borrow=True
+            )
+        )
         await tx.put_user(UserRecord(subject="bob", email="b@example.com", created_by="root", guaranteed_tpu_units=8))
         await tx.put_capacity_pool(_tpu_pool("research/pool-gen", accelerator_type="v5p-8", tpu=8))
         await tx.put_cell(_cell("cell-gen", pool_id="research/pool-gen", accelerator_type="v5p-8", tpu=8))

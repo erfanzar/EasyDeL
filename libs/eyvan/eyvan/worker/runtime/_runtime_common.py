@@ -45,6 +45,7 @@ from eyvan._internal.json_types import JsonObject, JsonValue, is_json_object
 from eyvan._internal.workspace import create_private_directory
 from eyvan.capacity.drivers.base import ExecutionWorkloadStatus, MutationContext, StaleMutationError
 from eyvan.identity.mtls import MutualTlsFiles, client_ssl_context
+from eyvan.worker.device_probe import DEVICE_SCOPES_KEY
 from eyvan.worker.distributed_environment import without_distributed_topology_overrides
 from eyvan.worker.runtime.preemption import read_checkpoint_receipt
 
@@ -434,6 +435,7 @@ def extract_spec_environment(
     result = validate_env_map(
         (*legacy.items(), *neutral.items()), label=label, strict_names=strict_names, forbid_newlines=forbid_newlines
     )
+    result.pop(DEVICE_SCOPES_KEY, None)
     result.setdefault("EYVAN_REPLICA_INDEX", "0")
     result.setdefault("EYVAN_REPLICA_COUNT", "1")
     return result
@@ -603,10 +605,6 @@ def checkpoint_rank(environment: tp.Mapping[str, str]) -> int | None:
             except ValueError:
                 continue
     return None
-
-
-def rank_checkpoint_uri(output_uri: str | None, rank: int | None) -> str:
-    return f"{output_uri.rstrip('/')}/rank-{rank}" if output_uri and rank is not None else (output_uri or "")
 
 
 def rank_profile_uri(output_uri: str | None, rank: int | None) -> str:

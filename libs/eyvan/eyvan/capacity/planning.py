@@ -64,6 +64,9 @@ _SUPPLY_STATES = frozenset({CellState.READY, CellState.REGISTERING, CellState.UN
 _ACQUIRING_STATES = frozenset({CellState.REGISTERING, CellState.UNAVAILABLE})
 _RECLAIMING_STATES = frozenset({CellState.DRAINING, CellState.DELETING})
 _REPLACEMENT_FIELDS = (
+    "automatic_org_id",
+    "automatic_project_id",
+    "automatic_policy_id",
     "provider",
     "capacity_backend",
     "provider_project",
@@ -483,12 +486,24 @@ class CapacitySimulation:
                 and cell.provider_failure_code is not CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED
                 and cache.cell_provides_supply(cell, pool, now)
             )
-            if supplies and cell.autoscale_request_workload_id is not None:
-                (
-                    stalled_pools
-                    if cell.state is CellState.UNAVAILABLE and cell.provider_failure_code is not None
-                    else owned_pools
-                ).setdefault(cell.autoscale_request_workload_id, set()).add(pool.id)
+            if (owner := cell.autoscale_request_workload_id) is not None:
+                # An inconclusive reply or a pending release is not a refusal. The
+                # provider may still grant this request even after its queue timeout.
+                inconclusive = cell.provider_failure_code in {
+                    None,
+                    CapacityProviderFailureCode.PROVIDER_UNAVAILABLE,
+                    CapacityProviderFailureCode.PROVIDER_ERROR,
+                }
+                if supplies:
+                    stalled = cell.state is CellState.UNAVAILABLE and not inconclusive
+                    (stalled_pools if stalled else owned_pools).setdefault(owner, set()).add(pool.id)
+                elif (
+                    inconclusive
+                    and (cell.state in _ACQUIRING_STATES or cell.state in _RECLAIMING_STATES)
+                    and cell.provider_phase not in DEFINITIVE_CAPACITY_LOSS_STATUSES
+                ):
+                    owned_pools.setdefault(owner, set()).add(pool.id)
+                    stalled_pools.setdefault(owner, set()).add(pool.id)
             if supplies and cell.state is CellState.READY:
                 scheduler_cells.append(cell)
             elif supplies and cell.state in _ACQUIRING_STATES:
@@ -513,7 +528,7 @@ class CapacitySimulation:
             scheduler_cells.append(_materialize_from_template(tpl, cell_id, width))
 
         for workload in workloads:
-            if workload.state is not WorkloadState.PENDING:
+            if workload.state is not WorkloadState.PENDING or not workload.schedulable:
                 continue
             named = [p for pid in _candidate_pool_ids(workload) if (p := pools_by_id.get(pid)) is not None and p.enabled]
             denied_here = queue_denied_pools.get(workload.id, set()) | pool_queue_denied
@@ -701,6 +716,8 @@ class CapacitySimulation:
         race_width: int = 1,
     ) -> dict[str, PoolDemand]:
         """Resolve scheduler placements to physical cell shapes per pool."""
+        if isinstance(race_width, bool) or not isinstance(race_width, int) or race_width < 1:
+            raise ValueError("race_width must be a positive integer")
         real_ids: dict[str, set[str]] = {p.id: set() for p in pools}
         v_counts: dict[str, list[int]] = {p.id: [] for p in pools}
         v_wids: dict[str, list[str]] = {p.id: [] for p in pools}
@@ -717,6 +734,8 @@ class CapacitySimulation:
                 prev = cell_prios[pid].get(lease.cell_id)
                 cell_prios[pid][lease.cell_id] = band if prev is None else max(prev, band)
         race_seeds: list[tuple[str, str, int]] = []
+        primaries: list[tuple[str, str, int]] = []
+        occupied = {wid: set(pids) for wid, pids in self.owned_pool_ids.items()}
         for placement in result.placements:
             for lease in placement.all_leases:
                 if (pid := self.pool_by_cell_id.get(lease.cell_id)) not in real_ids:
@@ -724,10 +743,23 @@ class CapacitySimulation:
                 if (wc := self.virtual_worker_count_by_cell_id.get(lease.cell_id)) is None:
                     real_ids[pid].add(lease.cell_id)
                     if lease.cell_id in self.acquiring_cell_ids:
+                        occupied.setdefault(lease.workload_id, set()).add(pid)
                         race_seeds.append((pid, lease.workload_id, self.acquiring_cell_ids[lease.cell_id]))
                 else:
-                    v_counts[pid].append(wc)
-                    v_wids[pid].append(lease.workload_id)
+                    primaries.append((pid, lease.workload_id, wc))
+        # Account for in-flight supply first, regardless of gang member order.
+        # Additional slices in a selected pool don't spend another pool slot.
+        for pid, wid, wc in primaries:
+            slots = occupied.setdefault(wid, set())
+            if pid in slots and pid in self.stalled_pool_ids.get(wid, ()):
+                # Not supplying capacity, but not released yet either.
+                race_seeds.append((pid, wid, wc))
+                continue
+            if pid not in slots and len(slots) >= race_width:
+                continue
+            slots.add(pid)
+            v_counts[pid].append(wc)
+            v_wids[pid].append(wid)
         if race_width > 1:
             pools_by_id = {p.id: p for p in pools}
             rc = _PoolTemplateCache(self.policies or ()) if self.policies is not None else None
@@ -784,33 +816,36 @@ class CapacitySimulation:
         counts: Counter[tuple[str, str]] = Counter(
             (pid, wid) for pid, wids in virtual_workload_ids.items() for wid in wids
         )
-        for pid, wid, wc in entries:
+        # Width is a per-workload pool budget, not a fresh allowance for each
+        # lease. Members of one multislice placement share the same alternates.
+        occupied: dict[str, set[str]] = {}
+        for pid, wid, _ in entries:
+            occupied.setdefault(wid, set()).add(pid)
+        for wid, pids in occupied.items():
+            pids.update((owned_pool_ids or {}).get(wid, ()))
+        alternates: dict[str, set[str]] = {}
+        for _, wid, wc in entries:
             if (workload := by_workload_id.get(wid)) is None:
                 continue
             denied = (denied_pool_ids or {}).get(wid, frozenset())
-            owned = (owned_pool_ids or {}).get(wid, frozenset())
             stalled = (stalled_pool_ids or {}).get(wid, frozenset())
-            if not (slots := max(race_width - 1 - len(owned - {pid}), 0)):
-                continue
-            picked = 0
+            picked = alternates.setdefault(wid, set())
             for cand in _candidate_pool_ids(workload):
                 if (
-                    cand == pid
+                    cand in occupied[wid]
                     or cand not in virtual_counts
                     or cand in denied
                     or cand in exhausted_pool_ids
-                    or cand in owned
+                    or (cand not in picked and len(occupied[wid]) + len(picked) >= race_width)
                     or cand in stalled
                     or (eligible_pool is not None and not eligible_pool(workload, cand, wc))
                 ):
                     continue
-                picked += 1
+                picked.add(cand)
                 if counts[(cand, wid)] < workload.spec.cell_group_count:
                     virtual_counts[cand].append(wc)
                     virtual_workload_ids[cand].append(wid)
                     counts[(cand, wid)] += 1
-                if picked >= slots:
-                    break
 
 
 @dataclass(frozen=True, slots=True)

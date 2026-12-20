@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import typing as tp
 from contextlib import contextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -52,7 +53,7 @@ class FakeEc2:
         self.instances: dict[str, Ec2Instance] = {}
         self.launches: list[dict[str, str]] = []
         self.terminated: list[str] = []
-        self._tokens: dict[str, str] = {}
+        self._tokens: dict[tuple[str, str], str] = {}
         self._next = 1
         self._fail: Exception | None = None
         self.spot_statuses: dict[str, str] = {}
@@ -77,10 +78,10 @@ class FakeEc2:
         self._check()
         self.launches.append(dict(params))
         token = params.get("ClientToken", "")
-        if token and token in self._tokens:
-            # EC2's own idempotency: the same token inside its window returns the
-            # original instance. Without this the driver's retry story is untested.
-            return [self.instances[self._tokens[token]]]
+        # An explicit AZ or an implicit one (a subnet) makes idempotency zonal.
+        scope = (token, params.get("Placement.AvailabilityZone") or params.get("SubnetId", ""))
+        if token and scope in self._tokens:
+            return [self.instances[self._tokens[scope]]]
         instance_id = f"i-{self._next:012x}"
         self._next += 1
         tags = {
@@ -98,7 +99,7 @@ class FakeEc2:
         )
         self.instances[instance_id] = instance
         if token:
-            self._tokens[token] = instance_id
+            self._tokens[scope] = instance_id
         return [instance]
 
     def describe_instances(self, filters: tp.Mapping[str, str]) -> list[Ec2Instance]:
@@ -147,9 +148,7 @@ class FakeEc2:
 
     def live_for(self, cell_id: str) -> int:
         return sum(
-            1
-            for item in self.instances.values()
-            if item.tags.get(CELL_TAG) == cell_id and item.state not in {"terminated", "shutting-down"}
+            1 for item in self.instances.values() if item.tags.get(CELL_TAG) == cell_id and item.state != "terminated"
         )
 
 
@@ -234,6 +233,44 @@ def test_the_client_token_is_derived_from_the_fence_rather_than_generated(driver
     assert len(first) <= 64, "EC2 bounds the token at 64 characters"
 
 
+@pytest.mark.parametrize("placement", ["zone", "subnet_id"])
+@pytest.mark.parametrize("hidden", [False, True])
+def test_launch_retries_cannot_change_idempotency_scope(tmp_path, placement, hidden) -> None:
+    class Hidden(FakeEc2):
+        def describe_instances(self, filters):
+            return []
+
+        def run_instances(self, params):
+            instances = super().run_instances(params)
+            if len(self.launches) == 1:
+                raise TimeoutError("reply lost")
+            return instances
+
+    api = Hidden() if hidden else FakeEc2()
+    path = tmp_path / "state.json"
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(str(path)), api=api)
+    secret = "private-bootstrap-material"
+    original = desired(zone=None, subnet_id=None, user_data=secret)
+    original[placement] = "us-east-1a" if placement == "zone" else "subnet-abc"
+    if hidden:
+        with pytest.raises(TimeoutError):
+            driver.apply_capacity("cell-a", original, context("apply"))
+    else:
+        assert driver.apply_capacity("cell-a", original, context("apply")).state is CapacityStatus.HEALTHY
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(str(path)), api=api)
+    changed = {**original, placement: "us-east-1b" if placement == "zone" else "subnet-def"}
+    for key in ("apply", "retry"):
+        with pytest.raises(CapacityProviderError) as refused:
+            replay.apply_capacity("cell-a", changed, context(key))
+        assert refused.value.code is CapacityProviderFailureCode.CONFIGURATION
+    assert len(api.launches) == api.live_for("cell-a") == 1
+    assert replay.state.get("cell-a").zone == original["zone"]
+    assert replay.apply_capacity("cell-a", original, context("retry")).state is CapacityStatus.HEALTHY
+    assert api.launches == [api.launches[0]] * (2 if hidden else 1) and api.live_for("cell-a") == 1
+    for value in (secret, api.launches[0]["UserData"]):
+        assert value not in path.read_text() and value not in str(refused.value)
+
+
 def test_a_spot_cell_asks_for_a_one_time_request(driver) -> None:
     """A persistent request re-launches behind Eyvan's back.
 
@@ -291,6 +328,80 @@ def test_another_owners_instance_is_not_adopted(driver) -> None:
     observation = driver.apply_capacity("cell-a", desired(), context("apply-1"))
 
     assert observation.metadata["instance_id"] != "i-other"
+
+
+def test_an_adopted_launch_without_request_parameters_cannot_be_reissued_when_hidden(driver) -> None:
+    adopted = Ec2Instance(
+        instance_id="i-existing",
+        state="running",
+        tags={CELL_TAG: "cell-a", GENERATION_TAG: "1", FENCE_TAG: "fence-1"},
+    )
+    driver.api.instances[adopted.instance_id] = adopted
+    assert driver.apply_capacity("cell-a", desired(), context("apply")).state is CapacityStatus.HEALTHY
+    driver.api.instances.clear()
+    with pytest.raises(CapacityProviderError):
+        driver.apply_capacity("cell-a", desired(zone="us-east-1b"), context("retry"))
+    assert not driver.api.launches
+    driver.api.instances[adopted.instance_id] = adopted
+    driver.drain("cell-a", context("drain", generation=2, token="fence-2"))
+    assert driver.release("cell-a", context("release", generation=3, token="fence-3")).state is CapacityStatus.RELEASED
+    assert driver.api.terminated == [adopted.instance_id]
+
+
+def test_visible_adoption_binds_retries_but_never_authorizes_a_launch(tmp_path) -> None:
+    api = FakeEc2()
+    path = tmp_path / "state.json"
+    adopted = Ec2Instance(
+        instance_id="i-existing",
+        state="running",
+        tags={CELL_TAG: "cell-a", GENERATION_TAG: "1", FENCE_TAG: "fence-1"},
+    )
+    api.instances[adopted.instance_id] = adopted
+    original = desired(user_data="private-bootstrap-material")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(str(path)), api=api)
+    assert driver.apply_capacity("cell-a", original, context("apply")).state is CapacityStatus.HEALTHY
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(str(path)), api=api)
+    for changed in ({"zone": "us-east-1b"}, {"subnet_id": "subnet-other"}, {"image_id": "ami-other"}):
+        for key in ("apply", "retry"):
+            with pytest.raises(CapacityProviderError) as refused:
+                replay.apply_capacity("cell-a", {**original, **changed}, context(key))
+            assert refused.value.code is CapacityProviderFailureCode.CONFIGURATION
+    assert replay.state.get("cell-a").zone == original["zone"]
+    assert replay.apply_capacity("cell-a", original, context("retry")).state is CapacityStatus.HEALTHY
+    api.instances.clear()
+    with pytest.raises(CapacityProviderError) as refused:
+        replay.apply_capacity("cell-a", original, context("hidden"))
+    assert refused.value.code is CapacityProviderFailureCode.CONFIGURATION
+    assert not api.launches and not api.terminated
+    assert "private-bootstrap-material" not in path.read_text()
+
+
+@pytest.mark.parametrize("has_owner", [False, True])
+def test_legacy_adoption_checks_known_placement_before_binding_a_request(driver, has_owner) -> None:
+    driver.apply_capacity("cell-a", desired(), context("apply"))
+
+    def downgrade(record):
+        if has_owner:
+            record.metadata["aws_launch_owner"].pop("request_sha256")
+        else:
+            record.metadata.pop("aws_launch_owner")
+            record.metadata.pop("aws_launch_instance_ids")
+
+    with driver.state.exclusive():
+        driver.state.mutate_record("cell-a", downgrade)
+    iid, hidden = driver.api.instances.popitem()
+    with pytest.raises(CapacityProviderError) as refused:
+        driver.apply_capacity("cell-a", desired(), context("hidden"))
+    assert refused.value.code is CapacityProviderFailureCode.CONFIGURATION
+    driver.api.instances[iid] = hidden
+    for changed in (desired(zone="us-east-1b"), desired(region="us-west-2"), desired(instance_type="m6i.xlarge")):
+        with pytest.raises(CapacityProviderError) as refused:
+            driver.apply_capacity("cell-a", changed, context("retry"))
+        assert refused.value.code is CapacityProviderFailureCode.CONFIGURATION
+    assert driver.apply_capacity("cell-a", desired(), context("retry")).state is CapacityStatus.HEALTHY
+    with pytest.raises(CapacityProviderError):
+        driver.apply_capacity("cell-a", desired(subnet_id="subnet-other"), context("retry"))
+    assert len(driver.api.launches) == 1 and not driver.api.terminated
 
 
 def test_a_cell_whose_instance_vanished_waits_rather_than_reporting_health(driver) -> None:
@@ -359,6 +470,541 @@ def test_a_stale_generation_cannot_release(driver) -> None:
         driver.release("cell-a", context("release-1", generation=2, token="fence-2"))
 
     assert driver.api.live_for("cell-a") == 1
+
+
+def test_direct_legacy_release_fences_takeover_before_provider_calls(driver, monkeypatch) -> None:
+    driver.apply_capacity("cell", desired(), context("launch"))
+    driver.state.mutate_record("cell", lambda cur: cur.metadata.pop("aws_launch_owner"))
+    (instance,) = driver.api.instances.values()
+    driver.api.instances[instance.instance_id] = replace(instance, state="shutting-down")
+    first = context("delete-2", generation=2, token="fence-2")
+    takeover = context("delete-3", generation=3, token="fence-3")
+    describe = driver.api.describe_instances
+    fences = []
+
+    def observe_fence(filters):
+        record = driver.state.get("cell")
+        fences.append((record.generation, record.fencing_token, record.metadata.get("aws_launch_owner")))
+        return describe(filters)
+
+    monkeypatch.setattr(driver.api, "describe_instances", observe_fence)
+    for release in (first, takeover):
+        with pytest.raises(CapacityProviderError) as pending:
+            driver.release("cell", release)
+        assert pending.value.retryable
+        assert driver.state.get("cell").metadata["aws_pending_termination_ids"] == [instance.instance_id]
+
+    with driver.api.failing(AssertionError("stale release reached EC2")):
+        for stale in (first, replace(takeover, fencing_token="wrong")):
+            with pytest.raises(StaleMutationError):
+                driver.release("cell", stale)
+    owner = {"generation": 1, "fencing_token": "fence-1"}
+    assert fences == [(2, "fence-2", owner), (3, "fence-3", owner)]
+    driver.api.instances[instance.instance_id] = replace(instance, state="terminated")
+    assert driver.release("cell", takeover).state is CapacityStatus.RELEASED
+    assert driver.state.cell_tombstone("cell")["aws_launch_owner"] == owner
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_new_release_takes_over_denied_termination_without_changing_launch_ownership(tmp_path, monkeypatch, partial):
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell", desired(), context("apply"))
+    (first,) = api.instances.values()
+    extra = replace(first, instance_id="i-extra")
+    api.instances[extra.instance_id] = extra
+    owner = driver.state.get("cell").metadata["aws_launch_owner"]
+    denied = context("delete-2", generation=2, token="fence-2")
+    takeover = context("delete-3", generation=3, token="fence-3")
+
+    def deny(ids):
+        assert set(ids) == {first.instance_id, extra.instance_id}
+        raise failure_for("UnauthorizedOperation", "TerminateInstances denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "terminate_instances", deny)
+        with pytest.raises(CapacityProviderError, match="TerminateInstances denied") as error:
+            driver.release("cell", denied)
+        assert not error.value.retryable
+    record = driver.state.get("cell")
+    assert record.generation == 2 and record.metadata["aws_release_pending"]
+    assert set(record.metadata["aws_pending_termination_ids"]) == {first.instance_id, extra.instance_id}
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    with pytest.raises(StaleMutationError):
+        driver.release("cell", replace(denied, fencing_token="wrong"))
+    foreign_tags = {**first.tags, GENERATION_TAG: "3", FENCE_TAG: takeover.fencing_token}
+    api.instances["foreign"] = replace(first, instance_id="foreign", tags=foreign_tags)
+    if partial:
+        del api.instances[extra.instance_id]
+        with pytest.raises(CapacityProviderError) as pending:
+            driver.release("cell", takeover)
+        assert pending.value.retryable
+        record = driver.state.get("cell")
+        assert (record.generation, record.fencing_token) == (3, "fence-3")
+        assert record.metadata["aws_launch_owner"] == owner
+        assert record.metadata["aws_pending_termination_ids"] == [extra.instance_id]
+        api.instances[extra.instance_id] = extra
+        for stale in (denied, replace(takeover, fencing_token="wrong")):
+            with pytest.raises(StaleMutationError):
+                driver.release("cell", stale)
+        assert api.terminated == [first.instance_id]
+    result = driver.release("cell", takeover)
+    assert result.state is CapacityStatus.RELEASED and result.generation == takeover.generation
+    assert api.terminated == [first.instance_id, extra.instance_id]
+    assert driver.state.get("cell") is None
+    assert driver.state.cell_tombstone("cell")["aws_launch_owner"] == owner
+
+
+def test_replacing_capacity_reaps_only_the_previous_launch_before_starting_another(driver) -> None:
+    driver.apply_capacity("cell-a", desired(), context("apply-1"))
+    first = next(iter(driver.api.instances.values()))
+    foreign = replace(first, instance_id="foreign", tags={**first.tags, FENCE_TAG: "other"})
+    driver.api.instances[foreign.instance_id] = foreign
+
+    second = driver.apply_capacity("cell-a", desired(), context("apply-2", generation=2, token="fence-2"))
+    assert driver.api.terminated == [first.instance_id]
+    assert second.metadata["instance_id"] != first.instance_id
+    driver.drain("cell-a", context("drain", generation=3, token="fence-3"))
+    release = context("release", generation=4, token="fence-4")
+    assert driver.release("cell-a", release).state is CapacityStatus.RELEASED
+    assert driver.api.terminated == [first.instance_id, second.metadata["instance_id"]]
+    assert driver.api.instances[foreign.instance_id] == foreign
+
+
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_a_hidden_launch_cannot_be_replaced_or_forgotten(tmp_path, replace_first) -> None:
+    class LostReply(FakeEc2):
+        def run_instances(self, params):
+            if self.launches:
+                return super().run_instances(params)
+            (self.late,) = super().run_instances(params)
+            self.instances.clear()
+            raise TimeoutError("reply lost")
+
+    api = LostReply()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    with pytest.raises(TimeoutError):
+        driver.apply_capacity("cell-a", desired(), context("apply-1"))
+    if replace_first:
+        with pytest.raises(CapacityProviderError) as blocked:
+            driver.apply_capacity("cell-a", desired(), context("apply-2", generation=2, token="fence-2"))
+        assert blocked.value.retryable
+        assert len(api.launches) == 1
+
+    release = context("release", generation=3, token="fence-3")
+    with pytest.raises(CapacityProviderError) as pending:
+        driver.release("cell-a", release)
+    assert pending.value.code is CapacityProviderFailureCode.PROVIDER_UNAVAILABLE and pending.value.retryable
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    record = replay.state.get("cell-a")
+    assert record is not None and record.desired_state == "down" and record.generation == release.generation
+    with pytest.raises(StaleMutationError):
+        replay.apply_capacity("cell-a", desired(), context("apply-1"))
+    with pytest.raises(CapacityProviderError):
+        replay.apply_capacity("cell-a", desired(), context("apply-4", generation=4, token="fence-4"))
+    assert len(api.launches) == 1
+    foreign = replace(api.late, instance_id="foreign", tags={**api.late.tags, GENERATION_TAG: "2"})
+    api.instances[foreign.instance_id] = foreign
+    with pytest.raises(CapacityProviderError):
+        replay.release("cell-a", release)
+    api.instances[api.late.instance_id] = api.late
+    with pytest.raises(StaleMutationError):
+        replay.release("cell-a", replace(release, fencing_token="other"))
+    with pytest.raises(StaleMutationError):
+        replay.release("cell-a", replace(release, generation=4))
+    assert not api.terminated
+    assert replay.release("cell-a", release).state is CapacityStatus.RELEASED
+    assert replay.release("cell-a", release).state is CapacityStatus.RELEASED
+    assert api.terminated == [api.late.instance_id]
+    assert replay.state.get("cell-a") is None
+
+
+def test_an_apply_at_the_drain_fence_cannot_terminate_the_launch(driver) -> None:
+    driver.apply_capacity("cell-a", desired(), context("apply"))
+    drain = context("drain", generation=2, token="fence-2")
+    driver.drain("cell-a", drain)
+    with pytest.raises(StaleMutationError):
+        driver.apply_capacity("cell-a", desired(), replace(drain, idempotency_key="apply-2"))
+    assert not driver.api.terminated
+    assert driver.release("cell-a", replace(drain, idempotency_key="release")).state is CapacityStatus.RELEASED
+
+
+def test_a_terminal_instance_is_positive_evidence_for_cleanup(driver) -> None:
+    driver.apply_capacity("cell-a", desired(), context("apply"))
+    instance = next(iter(driver.api.instances.values()))
+    driver.api.instances[instance.instance_id] = replace(instance, state="terminated")
+    assert driver.release("cell-a", context("release")).state is CapacityStatus.RELEASED
+    assert not driver.api.terminated
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("initial_state", ["running", "shutting-down"])
+def test_cleanup_waits_for_confirmed_termination_across_restarts(tmp_path, replacement, initial_state) -> None:
+    class Delayed(FakeEc2):
+        def terminate_instances(self, instance_ids):
+            for iid in instance_ids:
+                self.terminated.append(iid)
+                self.instances[iid] = replace(self.instances[iid], state="shutting-down")
+
+    api = Delayed()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    api.instances[first.instance_id] = replace(first, state=initial_state)
+    foreign = replace(first, instance_id="foreign", tags={**first.tags, FENCE_TAG: "other"})
+    api.instances[foreign.instance_id] = foreign
+    driver.drain("cell-a", context("drain", generation=2, token="fence-2"))
+    next_fence = context("cleanup", generation=3, token="fence-3")
+
+    def cleanup():
+        replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+        if replacement:
+            return replay.apply_capacity("cell-a", desired(), next_fence)
+        return replay.release("cell-a", next_fence)
+
+    for _ in range(2):
+        with pytest.raises(CapacityProviderError) as pending:
+            cleanup()
+        assert pending.value.code is CapacityProviderFailureCode.PROVIDER_UNAVAILABLE and pending.value.retryable
+        assert len(api.launches) == 1
+        assert driver.state.get("cell-a") is not None
+        assert api.terminated == ([first.instance_id] if initial_state == "running" else [])
+    api.instances[first.instance_id] = replace(first, state="terminated")
+    assert cleanup().state is (CapacityStatus.HEALTHY if replacement else CapacityStatus.RELEASED)
+    assert api.instances[foreign.instance_id] == foreign
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_a_partial_describe_cannot_settle_another_instances_termination(tmp_path, replacement) -> None:
+    class Partial(FakeEc2):
+        def terminate_instances(self, instance_ids):
+            super().terminate_instances(instance_ids)
+            if "second" in instance_ids:
+                self.hidden = self.instances.pop("second")
+
+    api = Partial()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    api.instances["second"] = replace(first, instance_id="second")
+    next_fence = context("cleanup", generation=2, token="fence-2")
+
+    def cleanup():
+        replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+        if replacement:
+            return replay.apply_capacity("cell-a", desired(), next_fence)
+        return replay.release("cell-a", next_fence)
+
+    for _ in range(2):
+        with pytest.raises(CapacityProviderError) as pending:
+            cleanup()
+        assert pending.value.retryable
+        assert api.terminated == [first.instance_id, "second"] and len(api.launches) == 1
+    # Confirmations need not all arrive on the same page or in the same attempt.
+    api.instances = {"second": api.hidden}
+    assert cleanup().state is (CapacityStatus.HEALTHY if replacement else CapacityStatus.RELEASED)
+
+
+def test_pending_replacement_remembers_an_instance_seen_only_by_reconcile(tmp_path) -> None:
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    api.instances[first.instance_id] = replace(first, state="shutting-down")
+    replacement = context("replace", generation=2, token="fence-2")
+    with pytest.raises(CapacityProviderError) as pending:
+        driver.apply_capacity("cell-a", desired(), replacement)
+    assert pending.value.retryable
+
+    second = replace(first, instance_id="second")
+    api.instances = {second.instance_id: second}
+    assert driver.reconcile("cell-a", context("reconcile")).metadata["instance_id"] == second.instance_id
+    api.instances = {first.instance_id: replace(first, state="terminated")}
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    with pytest.raises(CapacityProviderError) as pending:
+        replay.apply_capacity("cell-a", desired(), replacement)
+    assert pending.value.retryable and len(api.launches) == 1
+
+    # The first confirmation remains conclusive even when only the second ID is visible.
+    api.instances = {second.instance_id: second}
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    assert replay.apply_capacity("cell-a", desired(), replacement).state is CapacityStatus.HEALTHY
+    assert api.terminated == [second.instance_id] and len(api.launches) == 2
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_reconcile_retains_every_new_owned_id_across_partial_cleanup_and_restart(tmp_path, replacement) -> None:
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    cleanup = context("cleanup", generation=2, token="fence-2")
+    if replacement:
+        api.instances[first.instance_id] = replace(first, state="shutting-down")
+        with pytest.raises(CapacityProviderError):
+            driver.apply_capacity("cell-a", desired(), cleanup)
+    second = replace(first, instance_id="second")
+    third = replace(first, instance_id="third")
+    foreign = replace(first, instance_id="foreign", tags={**first.tags, FENCE_TAG: "other"})
+    api.instances = {i.instance_id: i for i in (second, third, foreign)}
+    assert driver.reconcile("cell-a", context("reconcile")).metadata["instance_id"] == second.instance_id
+
+    def retry():
+        replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+        if replacement:
+            return replay.apply_capacity("cell-a", desired(), cleanup)
+        return replay.release("cell-a", cleanup)
+
+    for confirmed in (first, second):
+        api.instances = {confirmed.instance_id: replace(confirmed, state="terminated")}
+        with pytest.raises(CapacityProviderError) as pending:
+            retry()
+        assert pending.value.retryable and len(api.launches) == 1
+    api.instances = {third.instance_id: third}
+    assert retry().state is (CapacityStatus.HEALTHY if replacement else CapacityStatus.RELEASED)
+    assert api.terminated == [third.instance_id]
+
+
+@pytest.mark.parametrize("operation", ["reconcile", "apply"])
+def test_spot_lookup_failure_cannot_lose_owned_ids_before_replacement(tmp_path, monkeypatch, operation) -> None:
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    second = replace(first, instance_id="second")
+    api.instances[second.instance_id] = second
+
+    def fail_lookup(ids):
+        assert ids == [first.instance_id]
+        raise TimeoutError("spot lookup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "describe_spot_instance_requests", fail_lookup)
+        with pytest.raises(TimeoutError, match="spot lookup failed"):
+            if operation == "apply":
+                driver.apply_capacity("cell-a", desired(), context("retry"))
+            else:
+                driver.reconcile("cell-a", context("reconcile"))
+
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    replacement = context("replacement", generation=2, token="fence-2")
+    api.instances[first.instance_id] = replace(first, state="terminated")
+    with monkeypatch.context() as patch:
+        patch.setattr(api, "describe_instances", lambda filters: [api.instances[first.instance_id]])
+        with pytest.raises(CapacityProviderError) as pending:
+            replay.apply_capacity("cell-a", desired(), replacement)
+    assert pending.value.retryable and len(api.launches) == 1 and not api.terminated
+    assert replay.apply_capacity("cell-a", desired(), replacement).state is CapacityStatus.HEALTHY
+    assert api.terminated == [second.instance_id]
+
+
+@pytest.mark.parametrize("reconcile", [False, True])
+def test_another_terminal_id_is_not_confirmation_for_a_hidden_known_launch(driver, reconcile) -> None:
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = driver.api.instances.values()
+    driver.api.instances = {"other": replace(first, instance_id="other", state="terminated")}
+    if reconcile:
+        driver.reconcile("cell-a", context("reconcile"))
+    with pytest.raises(CapacityProviderError) as pending:
+        driver.release("cell-a", context("release"))
+    assert pending.value.retryable and not driver.api.terminated
+    driver.api.instances[first.instance_id] = first
+    assert driver.release("cell-a", context("release")).state is CapacityStatus.RELEASED
+    assert driver.api.terminated == [first.instance_id]
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_observation_cannot_write_into_a_released_or_replaced_cell(driver, monkeypatch, remove) -> None:
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = driver.api.instances.values()
+    describe = driver.api.describe_instances
+
+    def race(filters):
+        monkeypatch.setattr(driver.api, "describe_instances", describe)
+        driver.release("cell-a", context("release", generation=2, token="fence-2"))
+        if not remove:
+            driver.apply_capacity("cell-a", desired(), context("next", generation=3, token="fence-3"))
+        return [first, replace(first, instance_id="late")]
+
+    monkeypatch.setattr(driver.api, "describe_instances", race)
+    with pytest.raises(StaleMutationError):
+        driver.observe("cell-a")
+    current = driver.state.get("cell-a")
+    if remove:
+        assert current is None
+    else:
+        assert current.generation == 3
+        assert current.metadata["aws_launch_instance_ids"] == [current.metadata["aws_instance_id"]]
+    assert driver.api.terminated == [first.instance_id]
+
+
+def test_observation_of_known_or_unrelated_ids_needs_no_write(driver, monkeypatch) -> None:
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = driver.api.instances.values()
+    driver.api.instances["foreign"] = replace(first, instance_id="foreign", tags={**first.tags, FENCE_TAG: "other"})
+    driver.api.instances["gone"] = replace(first, instance_id="gone", state="terminated")
+    monkeypatch.setattr(driver.state, "exclusive", lambda: pytest.fail("unexpected write lease"))
+    driver.observe("cell-a")
+    assert not driver.api.terminated and len(driver.api.launches) == 1
+
+
+@pytest.mark.parametrize("phase", ["up", "second-page", "drain", "legacy-drain", "release"])
+def test_observation_retains_unselected_owned_instances_across_restart(tmp_path, monkeypatch, phase) -> None:
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    cleanup = context("cleanup", generation=2, token="fence-2")
+    if phase == "release":
+        api.instances[first.instance_id] = replace(first, state="shutting-down")
+        with pytest.raises(CapacityProviderError):
+            driver.release("cell-a", cleanup)
+    second = replace(first, instance_id="second")
+    third = replace(first, instance_id="third", state="shutting-down")
+    foreign = replace(first, instance_id="foreign", tags={**first.tags, FENCE_TAG: "other"})
+    api.instances.update({i.instance_id: i for i in (second, third, foreign)})
+    if phase == "legacy-drain":
+        driver.state.mutate_record("cell-a", lambda cur: cur.metadata.pop("aws_launch_owner"))
+    if phase == "second-page":
+        describe = api.describe_instances
+
+        def partial(filters):
+            monkeypatch.setattr(api, "describe_instances", describe)
+            return [first]
+
+        monkeypatch.setattr(api, "describe_instances", partial)
+    if phase in ("drain", "legacy-drain"):
+        driver.drain("cell-a", cleanup)
+    else:
+        driver.observe("cell-a")
+    assert not api.terminated and len(api.launches) == 1
+    for confirmed in (first, third):
+        api.instances = {confirmed.instance_id: replace(confirmed, state="terminated")}
+        with pytest.raises(CapacityProviderError) as pending:
+            AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api).release("cell-a", cleanup)
+        assert pending.value.retryable
+    api.instances = {second.instance_id: second}
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    assert replay.release("cell-a", cleanup).state is CapacityStatus.RELEASED
+    assert api.terminated == [second.instance_id]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_drain_cannot_erase_late_release_evidence(tmp_path, monkeypatch, pending) -> None:
+    api = FakeEc2()
+    uri = str(tmp_path / "state.json")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = api.instances.values()
+    release = context("release", generation=2, token="fence-2")
+    driver.release("cell-a", release)
+    clean = driver.state.cell_tombstone("cell-a")
+    assert clean and "aws_launch_owner" in clean and "aws_pending_termination_ids" not in clean
+    late = replace(first, instance_id="late", state="pending")
+
+    def hide_on_terminate(instance_ids):
+        api.terminated.extend(instance_ids)
+        api.instances.clear()
+
+    monkeypatch.setattr(api, "terminate_instances", hide_on_terminate)
+
+    def discover_late(current):
+        api.instances = {late.instance_id: late}
+        with pytest.raises(CapacityProviderError):
+            current.release("cell-a", release)
+        assert api.terminated == [first.instance_id, late.instance_id]
+
+    if pending:
+        discover_late(driver)
+    api.instances.clear()
+    next_fence = context("next", generation=3, token="fence-3")
+    driver = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    before = driver.state.cell_tombstone("cell-a")
+    for fence in (release, next_fence):
+        with pytest.raises(StaleMutationError):
+            driver.drain("cell-a", fence)
+        assert driver.state.cell_tombstone("cell-a") == before
+    replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    if not pending:
+        # The late launch was still invisible when drain saw a clean tombstone.
+        # Once discovered, even a subsequent empty describe cannot settle it.
+        discover_late(replay)
+        replay = AwsEc2CapacityDriver(FleetStateStore.from_uri(uri), api=api)
+    with pytest.raises(CapacityProviderError):
+        replay.release("cell-a", release)
+    with pytest.raises(CapacityProviderError):
+        replay.apply_capacity("cell-a", desired(), next_fence)
+    api.instances = {late.instance_id: replace(late, state="terminated")}
+    assert replay.release("cell-a", release).state is CapacityStatus.RELEASED
+    assert api.terminated == [first.instance_id, late.instance_id]
+
+
+def test_release_replay_remembers_a_late_termination_even_when_describe_goes_empty(driver, monkeypatch) -> None:
+    driver.apply_capacity("cell-a", desired(), context("launch"))
+    (first,) = driver.api.instances.values()
+    release = context("release", generation=2, token="fence-2")
+    assert driver.release("cell-a", release).state is CapacityStatus.RELEASED
+    late = replace(first, instance_id="second")
+    driver.api.instances = {late.instance_id: late}
+
+    def hide(instance_ids):
+        assert instance_ids == [late.instance_id]
+        driver.api.instances.clear()
+
+    monkeypatch.setattr(driver.api, "terminate_instances", hide)
+    for _ in range(2):
+        with pytest.raises(CapacityProviderError) as pending:
+            driver.release("cell-a", release)
+        assert pending.value.retryable
+    with pytest.raises(CapacityProviderError):
+        driver.apply_capacity("cell-a", desired(), context("next", generation=3, token="fence-3"))
+    driver.api.instances[late.instance_id] = replace(late, state="terminated")
+    assert driver.release("cell-a", release).state is CapacityStatus.RELEASED
+    driver.api.instances.clear()
+    assert driver.release("cell-a", release).state is CapacityStatus.RELEASED
+
+
+def test_a_refused_retry_does_not_disprove_a_hidden_launch(driver, monkeypatch) -> None:
+    launch = driver.api.run_instances
+
+    def lose_then_refuse(params):
+        if driver.api.launches:
+            raise failure_for("InsufficientInstanceCapacity", "stockout")
+        launch(params)
+        raise TimeoutError("reply lost")
+
+    monkeypatch.setattr(driver.api, "run_instances", lose_then_refuse)
+    with pytest.raises(TimeoutError):
+        driver.apply_capacity("cell-a", desired(), context("launch"))
+    iid, hidden = driver.api.instances.popitem()
+    with pytest.raises(CapacityProviderError) as refused:
+        driver.apply_capacity("cell-a", desired(), context("retry"))
+    assert refused.value.code is CapacityProviderFailureCode.STOCKOUT
+    with pytest.raises(CapacityProviderError) as pending:
+        driver.release("cell-a", context("release"))
+    assert pending.value.retryable
+    driver.api.instances[iid] = hidden
+    assert driver.release("cell-a", context("release")).state is CapacityStatus.RELEASED
+    assert driver.api.terminated == [iid]
+
+
+def test_a_definitive_launch_refusal_does_not_leave_an_inconclusive_create(driver, monkeypatch) -> None:
+    def reject(params):
+        raise failure_for("InsufficientInstanceCapacity", "stockout")
+
+    monkeypatch.setattr(driver.api, "run_instances", reject)
+    with pytest.raises(CapacityProviderError) as refused:
+        driver.apply_capacity("cell-a", desired(), context("apply"))
+    assert refused.value.code is CapacityProviderFailureCode.STOCKOUT
+    assert driver.release("cell-a", context("release")).state is CapacityStatus.RELEASED
 
 
 # --------------------------------------------------------------------------- refusing a bad document

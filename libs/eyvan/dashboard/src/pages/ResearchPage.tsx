@@ -3,32 +3,31 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft, ChevronDown, ChevronRight, FlaskConical, Sparkles } from "lucide-react";
-import { Fragment, useCallback, useMemo, useState } from "react";
+import { ArrowLeft, FlaskConical, Sparkles } from "lucide-react";
+import { useCallback, useMemo } from "react";
 import {
   ACTIVE_PLAN_REFRESH_MS,
   ACTIVE_PLAN_STATES,
   PlanActions,
   ResearchStateBadge,
+  ResearchStopNotice,
   budgetSummary,
   stopReasonLabel,
   useLivePlan,
 } from "../components/ResearchPlanCard";
+import { ResearchPlanReview } from "../components/ResearchPlanReview";
 import * as U from "../components/ui";
-import {
-  formatChipHours,
-  formatChipHoursAgainst,
-  formatDateTime,
-  formatDurationSeconds,
-  knownPercent,
-} from "../lib/format";
+import { formatDateTime } from "../lib/format";
+import { usePolledResource } from "../lib/usePolledResource";
+import { isEvidenceId } from "../routing";
 import type * as T from "../types";
+import { ResearchBudgetCell, ResearchBudgetMeters } from "./researchBudget";
 
 export { ACTIVE_PLAN_REFRESH_MS };
 
 export interface ResearchActions {
   approve: (planId: string) => Promise<T.ResearchPlan>;
-  stop: (planId: string) => Promise<T.ResearchPlan>;
+  stop: (planId: string) => Promise<T.ResearchStopResult>;
   currentSubject?: string;
   canAdminister: boolean;
 }
@@ -48,13 +47,103 @@ const jobTone = (s: string) =>
               ? "queued"
               : "unknown";
 const when = (v: string | null | undefined) => (v ? formatDateTime(v) : "—");
-const elapsedSec = (p: T.ResearchPlan) =>
-  p.started_at
-    ? Math.max(
-        0,
-        ((p.finished_at ? new Date(p.finished_at).getTime() : Date.now()) - new Date(p.started_at).getTime()) / 1000,
-      )
-    : 0;
+const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const recordedScore = (job: T.ResearchPlanJob) =>
+  job.workload_id && job.score?.job_index === job.index && finite(job.score.value) ? job.score : null;
+const objectiveMetrics = {
+  loss: "loss",
+  accuracy: "accuracy",
+  eval_loss: "evaluation loss",
+  eval_accuracy: "evaluation accuracy",
+} as const;
+const objectiveStops = new Map([
+  ["target_reached", "Target reached"],
+  ["plateau", "Objective plateaued"],
+  ["no_score", "No score recorded for the round"],
+]);
+
+const trialState = (state: string) => {
+  switch (state) {
+    case "not_submitted":
+      return "Proposal · not submitted";
+    case "pending":
+      return "Submitted · awaiting admission";
+    case "admitted":
+      return "Admitted";
+    case "refused":
+      return "Submission refused";
+    case "unknown":
+      return "Workload state unknown";
+    default:
+      return state.replace(/_/g, " ");
+  }
+};
+
+const field = (record: unknown, key: string): unknown =>
+  record !== null && typeof record === "object" ? Object.getOwnPropertyDescriptor(record, key)?.value : undefined;
+const datasetLabel = (value: unknown) =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,95}$/.test(value) ? value : null;
+
+function trialDataset(spec: T.ResearchPlanJob["spec"]) {
+  const dataset = field(field(spec, "backend_options"), "research_dataset");
+  const variant = datasetLabel(field(dataset, "variant"));
+  const revision = datasetLabel(field(dataset, "revision"));
+  const split = datasetLabel(field(dataset, "split"));
+  if (!variant || !revision || /^(latest|main|head|master)$/i.test(revision)) return "Not recorded";
+  return [variant, revision, split].filter(Boolean).join(" · ");
+}
+
+// Match the runner's allowlist. Do not display arbitrary spec fields, env vars or backend options.
+const tunables = [
+  ["learning_rate", "Learning rate", (n: number) => n > 0 && n <= 1],
+  ["weight_decay", "Weight decay", (n: number) => n >= 0 && n <= 1],
+  ["dropout", "Dropout", (n: number) => n >= 0 && n < 1],
+  ["seed", "Seed", (n: number) => Number.isInteger(n) && n >= 0 && n < 2 ** 32],
+] as const;
+
+function TrialDeltas({ job, baseline }: { job: T.ResearchPlanJob; baseline: T.ResearchPlanJob | undefined }) {
+  if (!baseline) return "Trial 0 not recorded";
+  if (job.index === baseline.index) return "Baseline (trial 0)";
+  const params = field(field(job.spec, "backend_options"), "hyperparameters");
+  const baseParams = field(field(baseline.spec, "backend_options"), "hyperparameters");
+  const deltas = tunables.flatMap(([key, label, valid]) => {
+    const previous = field(baseParams, key),
+      current = field(params, key);
+    const from = finite(previous) && valid(previous) ? previous : null;
+    const to = finite(current) && valid(current) ? current : null;
+    return from === to
+      ? []
+      : [
+          <small key={key} className="run-id">
+            {label}: {from ?? "not recorded"} → {to ?? "not recorded"}
+          </small>,
+        ];
+  });
+  return deltas.length ? <>{deltas}</> : "No recorded changes";
+}
+
+function TrialScore({ job, score }: { job: T.ResearchPlanJob; score: T.ResearchScore | null }) {
+  const finalLoss = job.loss?.final;
+  return (
+    <>
+      {score ? (
+        <>
+          <strong>{score.value}</strong>
+          <small className="run-id">
+            {score.source === "progress_report" ? "Progress report" : "Training log"} · Attempt {score.attempt}
+            {score.step != null && ` · Step ${score.step}`}
+            {score.rank != null && ` · Rank ${score.rank}`}
+          </small>
+        </>
+      ) : (
+        "No score recorded"
+      )}
+      {finite(finalLoss) && score?.source !== "training_log" && (
+        <small className="run-id">Recorded final loss: {finalLoss}</small>
+      )}
+    </>
+  );
+}
 
 function keyedNotes(notes: T.ResearchPlanNote[]) {
   const seen = new Map<string, number>();
@@ -129,12 +218,8 @@ export function ResearchPage({
       U.col("state", "State", (p) => <ResearchStateBadge state={p.state} />),
       U.col("owner", "Owner", (p) => p.subject),
       U.col("jobs", "Jobs", (p) => `${p.spent.jobs_submitted} / ${p.budget.max_jobs}`, "H:numeric"),
-      U.col(
-        "ch",
-        "Chip-hours",
-        (p) => formatChipHoursAgainst(p.spent.chip_hours, p.budget.max_chip_hours).join(" / "),
-        "H:numeric",
-      ),
+      U.col("ch", "Chip-hours", (p) => <ResearchBudgetCell plan={p} kind="chip-hours" />),
+      U.col("cost", "Cost (USD)", (p) => <ResearchBudgetCell plan={p} kind="cost" />),
       ...(ordered.some((p) => p.iterate || p.current_round > 0)
         ? [U.col<T.ResearchPlanSummary>("round", "Round", (p) => p.current_round, "H:numeric")]
         : []),
@@ -204,68 +289,183 @@ export function ResearchPlanPage(
     loadPlan: (id: string, s: AbortSignal) => Promise<T.ResearchPlan>;
     onBack: () => void;
     onOpenWorkload: (id: string) => void;
+    project?: T.OrgScope;
+    loadRuns?: (
+      signal: AbortSignal,
+    ) => Promise<Pick<T.RunSummary, "org_id" | "project_id" | "workload_id" | "workload_conflict" | "run_id">[]>;
+    loadEvaluations?: (
+      options: { limit: number },
+      signal: AbortSignal,
+    ) => Promise<{ items: Pick<T.EvaluationRunSummary, "workload_id" | "tracker_run_id">[] }>;
+    onOpenRun?: (id: string) => void;
+    onCompareRuns?: (ids: string[]) => void;
+    onOpenEvaluation?: (workloadId: string) => void;
     refreshRevision?: number;
   },
 ) {
   const { planId, loadPlan, refreshRevision = 0 } = p;
-  const [expandedJobs, setExpandedJobs] = useState<Set<number>>(() => new Set());
-  const { plan, error, active, show, invalidate, reload, setError } = useLivePlan<T.ResearchPlan>(planId, loadPlan, {
-    initial: null,
-    revision: refreshRevision,
-  });
+  const { plan, receipt, error, active, reading, show, invalidate, reload, setError } = useLivePlan<T.ResearchPlan>(
+    planId,
+    loadPlan,
+    {
+      initial: null,
+      revision: refreshRevision,
+    },
+  );
   const updated = useCallback(
-    (next: T.ResearchPlan) => {
+    (next: T.ResearchStopResult) => {
       show(next);
       setError(null);
     },
     [setError, show],
   );
-  const notes = useMemo(() => (plan ? keyedNotes(plan.notes) : []), [plan?.notes]);
+  const notes = useMemo(() => (plan?.notes ? keyedNotes(plan.notes) : []), [plan?.notes]);
+  // Research plans can span projects in the list. Never use another project's
+  // tracker or evaluation routes to resolve a workload with the same ID.
+  const inProject = Boolean(
+    !error &&
+      plan &&
+      plan.id === planId &&
+      plan.org_id === p.project?.org_id &&
+      plan.project_id === p.project?.project_id,
+  );
+  const submitted = Array.isArray(plan?.workload_ids) ? plan.workload_ids : [];
+  const tracking = Boolean(inProject && submitted.length && p.onOpenRun && p.loadRuns);
+  // A new revision must clear old evidence immediately, not refresh it in the background.
+  const recent = usePolledResource(p.loadRuns, {
+    enabled: tracking,
+    deps: [
+      planId,
+      p.currentSubject,
+      p.project?.org_id,
+      p.project?.project_id,
+      JSON.stringify(submitted),
+      refreshRevision,
+    ],
+    keepPreviousData: false,
+    pollMs: active ? 30_000 : undefined,
+  });
+  const runs = new Map<string, Set<string>>();
+  if (tracking && plan && !recent.error && Array.isArray(recent.data)) {
+    for (const run of recent.data.slice(0, 200)) {
+      if (
+        run?.org_id !== plan.org_id ||
+        run.project_id !== plan.project_id ||
+        run.workload_conflict ||
+        !run.workload_id ||
+        !submitted.includes(run.workload_id) ||
+        !isEvidenceId(run.run_id) ||
+        run.run_id === "compare"
+      )
+        continue;
+      const candidates = runs.get(run.workload_id) ?? new Set<string>();
+      candidates.add(run.run_id);
+      runs.set(run.workload_id, candidates);
+    }
+  }
+  const needsBindings =
+    Array.isArray(plan?.jobs) &&
+    plan.jobs.some(
+      (job) =>
+        job.is_evaluation === true &&
+        job.state !== "unknown" &&
+        isEvidenceId(job.workload_id) &&
+        runs.has(job.workload_id),
+    );
+  const { loadEvaluations } = p;
+  // A retry can change the binding even when the candidate IDs are unchanged.
+  // Associate one scoped list with this exact run snapshot, never a previous poll.
+  const loadBindings = useMemo(() => {
+    if (!needsBindings || !loadEvaluations) return undefined;
+    const snapshot = recent.data;
+    return async (signal: AbortSignal) => {
+      const { items } = await loadEvaluations({ limit: 200 }, signal);
+      const bindings = new Map<string, string | null>();
+      if (Array.isArray(items)) {
+        for (const item of items.slice(0, 200)) {
+          if (!isEvidenceId(item?.workload_id)) continue;
+          // Duplicate rows are ambiguous, including a bound and an unbound row.
+          bindings.set(item.workload_id, bindings.has(item.workload_id) ? null : item.tracker_run_id);
+        }
+      }
+      return { snapshot, bindings };
+    };
+  }, [needsBindings, loadEvaluations, recent.data]);
+  const evaluations = usePolledResource(loadBindings, { keepPreviousData: false });
 
-  if (error && !plan) return <U.ErrorState message={error.message} onRetry={reload} />;
-  if (!plan) return <U.LoadingState label="Loading research plan" />;
+  if (receipt?.id === planId) {
+    return (
+      <div className="page-stack">
+        {U.tb("All plans", p.onBack, undefined, { icon: ArrowLeft })}
+        <ResearchStopNotice receipt={receipt} />
+      </div>
+    );
+  }
+  if (error && plan?.id !== planId) return <U.ErrorState message={error.message} onRetry={reload} />;
+  if (!plan || plan.id !== planId) return <U.LoadingState label="Loading research plan" />;
+  if (!Array.isArray(plan.jobs) || !Array.isArray(plan.workload_ids) || !plan.remaining || !plan.budget) {
+    return <U.ErrorState message="The full research plan is unavailable." onRetry={reload} />;
+  }
 
-  const owner = p.currentSubject === undefined || plan.subject === p.currentSubject,
-    elapsed = elapsedSec(plan);
-  const meters: Array<[string, number, number, string]> = [
-    [
-      "Jobs",
-      plan.spent.jobs_submitted,
-      plan.budget.max_jobs,
-      `${plan.spent.jobs_submitted} of ${plan.budget.max_jobs} submitted`,
-    ],
-    [
-      "Chip-hours",
-      plan.spent.chip_hours,
-      plan.budget.max_chip_hours,
-      `${formatChipHoursAgainst(plan.spent.chip_hours, plan.budget.max_chip_hours)[0]} of ${formatChipHours(plan.budget.max_chip_hours)}`,
-    ],
-    [
-      "Wall time",
-      elapsed,
-      plan.budget.max_wall_seconds,
-      `${plan.started_at ? formatDurationSeconds(elapsed) : "not started"} of ${formatDurationSeconds(plan.budget.max_wall_seconds)}`,
-    ],
-    ...(plan.budget.max_rounds != null
-      ? ([
-          ["Rounds", plan.spent.rounds, plan.budget.max_rounds, `${plan.spent.rounds} of ${plan.budget.max_rounds}`],
-        ] as Array<[string, number, number, string]>)
-      : []),
-  ];
+  const owner = Boolean(p.currentSubject && plan.subject === p.currentSubject);
+  const actions = {
+    plan,
+    canApprove: owner,
+    canStop: owner || p.canAdminister,
+    stop: p.stop,
+    onUpdated: updated,
+    onActionStart: invalidate,
+  };
+  const approval = plan.approved_at
+    ? `${when(plan.approved_at)}${plan.approved_by ? ` by ${plan.approved_by}` : ""}`
+    : "No approval recorded";
+  const { objective } = plan;
+  const baseline = plan.jobs.find((job) => job.index === 0);
+  const visibleRun = (job: T.ResearchPlanJob) => {
+    if (!job.workload_id || job.state === "unknown") return undefined;
+    const candidates = runs.get(job.workload_id);
+    if (job.is_evaluation !== true) return candidates?.values().next().value;
+    if (!loadBindings || evaluations.error || evaluations.data?.snapshot !== recent.data) return undefined;
+    const bound = evaluations.data?.bindings.get(job.workload_id);
+    return bound && candidates?.has(bound) ? bound : undefined;
+  };
+  const reference = baseline && visibleRun(baseline);
+  function links(job: T.ResearchPlanJob) {
+    const id = job.workload_id;
+    if (!id) return "—";
+    const run = visibleRun(job);
+    const { onOpenRun, onCompareRuns, onOpenEvaluation } = p;
+    return (
+      <div className="research-actions">
+        {U.tb(id, () => p.onOpenWorkload(id))}
+        {run && onOpenRun && U.tb(`Run ${run}`, () => onOpenRun(run))}
+        {reference &&
+          run &&
+          reference !== run &&
+          onCompareRuns &&
+          U.tb("Compare with trial 0", () => onCompareRuns([reference, run]))}
+        {inProject &&
+          job.is_evaluation === true &&
+          submitted.includes(id) &&
+          isEvidenceId(id) &&
+          onOpenEvaluation &&
+          U.tb("Evaluation results", () => onOpenEvaluation(id))}
+      </div>
+    );
+  }
+  const trials = plan.jobs.map((job) => ({ job, score: recordedScore(job) }));
+  const scored = trials.filter(({ score }) => score !== null).length;
   const metaRows: Array<[string, string | number, string?]> = [
     ["Iterates", plan.iterate ? "yes" : "no"],
     ["Round", plan.current_round],
-    [
-      "Approved",
-      plan.approved_at ? `${when(plan.approved_at)}${plan.approved_by ? ` by ${plan.approved_by}` : ""}` : "—",
-    ],
+    ...(plan.iterate ? [] : [["Approved", approval] satisfies [string, string]]),
     ["Started", when(plan.started_at)],
     ["Finished", when(plan.finished_at)],
     ...(plan.stop_reason
       ? [
           [
-            stopReasonLabel(plan.state),
-            plan.stop_reason,
+            plan.state === "finished" ? "Stop reason" : stopReasonLabel(plan.state),
+            objectiveStops.get(plan.stop_reason) ?? plan.stop_reason,
             plan.state === "failed" ? "text-critical" : plan.state === "over_budget" ? "text-warning" : undefined,
           ] as [string, string, string?],
         ]
@@ -295,16 +495,19 @@ export function ResearchPlanPage(
           </h2>
           {plan.goal && <p className="research-goal">{plan.goal}</p>}
           <p className="research-budget-line">Budget · {budgetSummary(plan.budget)}</p>
+          <p className="research-budget-line">
+            Workloads: {plan.payer === "project_workload_budget" ? "project workload budget" : "payer not recorded"}
+            {plan.iterate &&
+              (plan.iteration_payer === "configured_provider_account"
+                ? " · Iteration calls: configured provider account"
+                : " · Iteration calls: payer not recorded")}
+          </p>
           <div className="research-actions">
-            <PlanActions
-              plan={plan}
-              canApprove={owner}
-              canStop={owner || p.canAdminister}
-              approve={p.approve}
-              stop={p.stop}
-              onUpdated={updated}
-              onActionStart={invalidate}
-            />
+            {owner && plan.state === "proposed" ? (
+              <ResearchPlanReview key={plan.id} {...actions} approve={p.approve} stale={reading || Boolean(error)} />
+            ) : (
+              <PlanActions {...actions} />
+            )}
           </div>
         </div>
         <div className="run-heading-meta">
@@ -317,27 +520,57 @@ export function ResearchPlanPage(
       </section>
 
       {U.region(
+        { aria: "Objective", title: "Objective" },
+        <div className="research-meters">
+          {objective ? (
+            U.kvList(
+              [
+                [
+                  "Goal",
+                  `${objective.direction === "min" ? "Minimize" : "Maximize"} ${objectiveMetrics[objective.metric]}`,
+                ],
+                ["Target", objective.target ?? "Not set"],
+                [
+                  "Plateau",
+                  objective.plateau_rounds === null ? "Not set" : U.plural(objective.plateau_rounds, "round"),
+                ],
+                ["Minimum improvement", objective.min_delta],
+              ],
+              "run-kv",
+            )
+          ) : (
+            <span>No explicit objective. Any recorded trial score uses loss.</span>
+          )}
+        </div>,
+      )}
+
+      {plan.iterate &&
+        U.region(
+          {
+            aria: "Iteration authorization",
+            title: "Iteration authorization",
+            sub: "Approval allows further research jobs under the plan owner’s identity, in this project and within the plan’s budget. It does not guarantee admission.",
+          },
+          <div className="research-meters">
+            {U.kvList(
+              [
+                ["Authorization scope", `${plan.org_id}/${plan.project_id} · ${plan.subject}`],
+                ["Approved", approval],
+                ["Provider", plan.provider_id || "Not recorded"],
+                ["Model", plan.model || "Not recorded"],
+              ],
+              "run-kv",
+            )}
+          </div>,
+        )}
+
+      {U.region(
         {
           aria: "Spend against budget",
           title: "Spend against budget",
-          sub: "The plan stops when it reaches any budget limit.",
+          sub: "Committed includes measured or settled spend plus active reservations. Remaining budget comes from the control plane; measured usage can lag.",
         },
-        <div className="research-meters">
-          {meters.map(([label, used, limit, detail]) => {
-            const value = knownPercent(used, limit);
-            const tone =
-              value !== null && limit > 0 && used >= limit ? "red" : value !== null && value >= 80 ? "amber" : "accent";
-            return (
-              <div key={label} className="research-meter">
-                <div className="research-meter-head">
-                  <span>{label}</span>
-                  <span className="numeric">{detail}</span>
-                </div>
-                {U.progress(value, `${label} used`, tone)}
-              </div>
-            );
-          })}
-        </div>,
+        <ResearchBudgetMeters plan={plan} />,
       )}
 
       {U.region(
@@ -345,9 +578,21 @@ export function ResearchPlanPage(
           aria: "Jobs",
           cls: "data-panel",
           title: "Jobs",
-          sub: `${plan.jobs.length} planned · ${plan.workload_ids.length} submitted · ${plan.remaining.jobs} more allowed`,
+          sub: `${plan.jobs.length} planned · ${plan.workload_ids.length} submitted · ${plan.remaining.jobs} more allowed · ${U.plural(scored, "scored trial")}. Dataset versions are declared in the plan, not verified at runtime. Review and deployment are not automatic.`,
         },
         <div className="table-scroll">
+          {tracking &&
+            (recent.error ? (
+              <p role="status">Tracking unavailable. {U.tb("Retry tracking", recent.reload)}</p>
+            ) : (
+              <p>
+                Run links use the 200 most recent visible runs. Evaluation trials link only to the run reported by the
+                evaluation.
+              </p>
+            ))}
+          {loadBindings && evaluations.error && (
+            <p role="status">Evaluation run links unavailable. {U.tb("Retry evaluation links", evaluations.reload)}</p>
+          )}
           <table className="data-table research-jobs-table responsive-table">
             <thead>
               <tr>
@@ -356,58 +601,41 @@ export function ResearchPlanPage(
                 <th className="numeric">Round</th>
                 <th>State</th>
                 <th>Workload</th>
+                <th>Objective score</th>
+                <th>Dataset version</th>
+                <th>Parameter changes vs. trial 0</th>
                 <th>Submitted</th>
               </tr>
             </thead>
             <tbody>
-              {plan.jobs.map((job) => {
-                const hasSpec = job.spec && Object.keys(job.spec).length > 0,
-                  open = expandedJobs.has(job.index);
-                return (
-                  <Fragment key={job.index}>
-                    <tr data-testid="research-job">
-                      <td data-label="Job number" className="numeric">
-                        {job.index}
-                      </td>
-                      <td data-label="Job">
-                        <div className="research-job-cell">
-                          <strong>{job.name}</strong>
-                          {hasSpec &&
-                            U.tb(
-                              open ? "Hide spec" : "Inspect spec",
-                              () => setExpandedJobs((s) => U.toggleSet(s, job.index)),
-                              undefined,
-                              {
-                                expanded: open,
-                                icon: open ? ChevronDown : ChevronRight,
-                              },
-                            )}
-                        </div>
-                        {(job.error || job.failure_reason) && (
-                          <small className="research-job-error">{job.error ?? job.failure_reason}</small>
-                        )}
-                      </td>
-                      <td data-label="Round" className="numeric">
-                        {job.round}
-                      </td>
-                      <td data-label="State">{U.statusPill(jobTone(job.state), job.state.replace(/_/g, " "))}</td>
-                      <td data-label="Workload">
-                        {job.workload_id ? U.tb(job.workload_id, () => p.onOpenWorkload(job.workload_id!)) : "—"}
-                      </td>
-                      <td data-label="Submitted" className="nowrap">
-                        {when(job.submitted_at)}
-                      </td>
-                    </tr>
-                    {hasSpec && open && (
-                      <tr className="research-job-spec-row">
-                        <td colSpan={6}>
-                          <pre className="research-job-spec-pre">{JSON.stringify(job.spec, null, 2)}</pre>
-                        </td>
-                      </tr>
+              {trials.map(({ job, score }) => (
+                <tr key={job.index} data-testid="research-job">
+                  <td data-label="Job number" className="numeric">
+                    {job.index}
+                  </td>
+                  <td data-label="Job">
+                    <strong>{job.name}</strong>
+                    {(job.error || job.failure_reason) && (
+                      <small className="research-job-error">{job.error ?? job.failure_reason}</small>
                     )}
-                  </Fragment>
-                );
-              })}
+                  </td>
+                  <td data-label="Round" className="numeric">
+                    {job.round}
+                  </td>
+                  <td data-label="State">{U.statusPill(jobTone(job.state), trialState(job.state))}</td>
+                  <td data-label="Workload">{links(job)}</td>
+                  <td data-label="Objective score">
+                    <TrialScore job={job} score={score} />
+                  </td>
+                  <td data-label="Dataset version">{trialDataset(job.spec)}</td>
+                  <td data-label="Parameter changes vs. trial 0">
+                    <TrialDeltas job={job} baseline={baseline} />
+                  </td>
+                  <td data-label="Submitted" className="nowrap">
+                    {when(job.submitted_at)}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>,

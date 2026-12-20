@@ -382,13 +382,21 @@ def run_with_startup_script(
     run_fn: Callable[[Sequence[str]], subprocess.CompletedProcess[str]],
     build_args: Callable[[str | None], Sequence[str]],
     startup_script: str | None,
+    *,
+    before_run: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    def run(path: str | None) -> subprocess.CompletedProcess[str]:
+        args = build_args(path)
+        if before_run is not None:
+            before_run()
+        return run_fn(args)
+
     if not startup_script:
-        return run_fn(build_args(None))
+        return run(None)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as script:
         script.write(startup_script)
         script.flush()
-        return run_fn(build_args(script.name))
+        return run(script.name)
 
 
 def wait_for_deletion(

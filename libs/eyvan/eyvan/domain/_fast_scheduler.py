@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import typing as tp
+import warnings
 from decimal import ROUND_HALF_EVEN, Decimal, getcontext
 
 from .models import (
@@ -67,11 +68,20 @@ def _load_native() -> _EyvanCoreModule | None:
         module = importlib.import_module("eyvancore")
     except ImportError:
         return None
-    return tp.cast(_EyvanCoreModule, module) if hasattr(module, "schedule_snapshot") else None
+    if not hasattr(module, "schedule_snapshot"):
+        return None
+    if getattr(module, "SUPPORTS_MAY_PREEMPT", False) is not True:
+        warnings.warn(
+            "Ignoring outdated eyvancore: rebuild it with per-workload preemption permissions",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    return tp.cast(_EyvanCoreModule, module)
 
 
 def is_eyvancore_available() -> bool:
-    """Return whether the optional native ``eyvancore`` extension is importable."""
+    """Return whether a compatible native ``eyvancore`` extension is importable."""
     return _load_native() is not None
 
 
@@ -149,7 +159,7 @@ class FastScheduler(Scheduler):
             native = _load_native()
             if use_native is True and native is None:
                 raise RuntimeError(
-                    "eyvancore native scheduler extension is requested (use_native=True) but not installed"
+                    "eyvancore native scheduler extension is requested (use_native=True) but missing or incompatible"
                 )
             self._native = native
 

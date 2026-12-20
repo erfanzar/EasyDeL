@@ -49,6 +49,35 @@ class SchemaRevisionRow(Base):
     applied_at: Mapped[datetime] = mapped_column(_TZ_DT, default=_utcnow)
 
 
+class WorkloadWatchRow(_JsonRow):
+    __tablename__ = "workload_watches"
+    __table_args__ = (
+        Index("ix_workload_watches_personal", "subject", "org_id", "project_id", "stopped_at", "id"),
+        Index("ix_workload_watches_job", "subject", "org_id", "project_id", "workload_id", "stopped_at", "id"),
+        Index(
+            "ix_workload_watches_due",
+            "delivery_due_at",
+            "id",
+            postgresql_where=text("stopped_at IS NULL AND delivery_due_at IS NOT NULL"),
+            sqlite_where=text("stopped_at IS NULL AND delivery_due_at IS NOT NULL"),
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    subject: Mapped[str] = mapped_column(String(256))
+    org_id: Mapped[str] = mapped_column(String(128))
+    project_id: Mapped[str] = mapped_column(String(128))
+    workload_id: Mapped[str] = mapped_column(String(96))
+    expires_at: Mapped[datetime] = mapped_column(_TZ_DT, index=True)
+    stopped_at: Mapped[datetime | None] = mapped_column(_TZ_DT)
+    delivery_due_at: Mapped[datetime | None] = mapped_column(_TZ_DT)
+
+
+class AlertAcknowledgmentRow(_JsonRow):
+    __tablename__ = "alert_acks"
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    watch_id: Mapped[str] = mapped_column(String(96), index=True)
+
+
 class WorkloadRow(_JsonRow):
     __tablename__ = "workloads"
     id: Mapped[str] = mapped_column(String(96), primary_key=True)
@@ -68,6 +97,18 @@ class CapacityPoolRow(_JsonRow):
     __tablename__ = "capacity_pools"
     id: Mapped[str] = mapped_column(String(192), primary_key=True)
     fleet_name: Mapped[str | None] = mapped_column(String(96), index=True)
+
+
+class CellReservationRow(_JsonRow):
+    __tablename__ = "cell_reservations"
+    __table_args__ = (
+        Index("ix_cell_reservations_pool", "pool_id", "starts_at", "id"),
+        Index("ix_cell_reservations_workload", "workload_id", "starts_at", "id"),
+    )
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    pool_id: Mapped[str] = mapped_column(String(192))
+    workload_id: Mapped[str] = mapped_column(String(96))
+    starts_at: Mapped[datetime] = mapped_column(_TZ_DT)
 
 
 class LeaseRow(_JsonRow):
@@ -115,6 +156,16 @@ class RoleGrantRow(_JsonRow):
     org_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     project_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     expires_at: Mapped[datetime | None] = mapped_column(_TZ_DT, index=True)
+
+
+class LocalGrantRow(_JsonRow):
+    __tablename__ = "local_grants"
+    __table_args__ = (Index("ix_local_grants_scope", "subject", "org_id", "project_id", "created_at", "id"),)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    subject: Mapped[str] = mapped_column(String(64))
+    org_id: Mapped[str] = mapped_column(String(128))
+    project_id: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(_TZ_DT)
 
 
 class UserRow(_JsonRow):

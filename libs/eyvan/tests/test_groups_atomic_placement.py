@@ -295,11 +295,11 @@ async def test_an_interrupted_commit_leaves_no_member_leased() -> None:
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-        async def put_lease(self, lease):
+        async def insert_lease(self, lease):
             self._written += 1
             if self._written > 1:
                 raise TransientRepositoryError("connection lost while committing the group")
-            return await self._inner.put_lease(lease)
+            return await self._inner.insert_lease(lease)
 
     class _InterruptingRepository:
         def __init__(self, inner) -> None:

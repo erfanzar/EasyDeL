@@ -10,7 +10,7 @@ daemon configuration is exactly what environments are for. The rule this
 document enforces instead is **no unlisted variable**: a name either
 appears below or must not exist.
 
-234 variables are currently referenced. Names set on workload
+242 variables are currently referenced. Names set on workload
 processes as part of the dispatch envelope (attempt ids, batch indices,
 candidate digests) sit in the same namespace but are transport, not
 configuration; they are listed for completeness because the boundary
@@ -33,6 +33,10 @@ is easier to audit when everything is in one table.
 | `EYVAN_CELL_STAGE_DIR` | `eyvan` |
 | `EYVAN_CELL_STAGE_SOURCES` | `eyvan` |
 | `EYVAN_CHILDREN_URL` | `eyvan` |
+| `EYVAN_COLAB_SESSION` | `eyvan` |
+| `EYVAN_CONTROL_PLANE_CA_B64` | `eyvan` |
+| `EYVAN_CONTROL_PLANE_CA_FILE` | `eyvan` |
+| `EYVAN_CONTROL_PLANE_URL` | `eyvan` |
 | `EYVAN_CORRELATION_ENABLED` | `eyvan` |
 | `EYVAN_CROSS_REGION_` | `eyvan` |
 | `EYVAN_CROSS_REGION_KILL` | `eyvan` |
@@ -45,6 +49,9 @@ is easier to audit when everything is in one table.
 | `EYVAN_HOST_REGION` | `eyvan` |
 | `EYVAN_HOST_REPLACEMENT_BUDGET` | `eyvan` |
 | `EYVAN_HOST_REPLACEMENT_WINDOW_S` | `eyvan` |
+| `EYVAN_INFERENCE_METRICS_PORT` | `eyvan` |
+| `EYVAN_INFERENCE_PORT` | `eyvan` |
+| `EYVAN_INFERENCE_RUNTIME_CONFIG_B64` | `eyvan` |
 | `EYVAN_KUBERNETES_NAMESPACE` | `eyvan` |
 | `EYVAN_MANAGED_RESULT_TOKEN` | `eyvan` |
 | `EYVAN_MAX_EXPANSION_CHILDREN` | `eyvan` |
@@ -55,8 +62,6 @@ is easier to audit when everything is in one table.
 | `EYVAN_MUTUAL_TLS_TRUST_BUNDLE` | `eyvan` |
 | `EYVAN_NATIVE_WORKER_ARTIFACT_ROOT_URI` | `eyvan` |
 | `EYVAN_NATIVE_WORKER_PACKAGE` | `eyvan` |
-| `EYVAN_NATIVE_WORKER_PACKAGE_GENERATION` | `eyvan` |
-| `EYVAN_NATIVE_WORKER_PACKAGE_SHA256` | `eyvan` |
 | `EYVAN_NATIVE_WORKER_PORT` | `eyvan` |
 | `EYVAN_NATIVE_WORKER_ROOT_SECRET` | `eyvan` |
 | `EYVAN_NATIVE_WORKER_STATE_DIR` | `eyvan` |
@@ -64,6 +69,8 @@ is easier to audit when everything is in one table.
 | `EYVAN_OIDC_ISSUER` | `eyvan` |
 | `EYVAN_PROGRESS_URL` | `eyvan` |
 | `EYVAN_PUBLIC_URL` | `eyvan` |
+| `EYVAN_REPLICA_COUNT` | `eyvan` |
+| `EYVAN_REPLICA_INDEX` | `eyvan` |
 | `EYVAN_REPOSITORY_BACKEND` | `eyvan` |
 | `EYVAN_RESUME_CHECKPOINT_URI` | `eyvan` |
 | `EYVAN_SECRET_` | `eyvan` |
@@ -73,14 +80,16 @@ is easier to audit when everything is in one table.
 | `EYVAN_TOKEN` | `eyvan` |
 | `EYVAN_TRACKER_TOKEN` | `eyvan` |
 | `EYVAN_TRACKER_URL` | `eyvan` |
+| `EYVAN_TRACKING_STORE_URI` | `eyvan` |
 | `EYVAN_TRACKING_URI` | `eyvan` |
 | `EYVAN_TRUSTED_CALLABLE_PROJECTS` | `eyvan` |
 | `EYVAN_WORKLOAD_ID` | `eyvan` |
 | `EYVAN_WORKLOAD_OWNER` | `eyvan` |
 | `EYVAN_WORKLOAD_TOKEN` | `eyvan` |
-| `EYVAN_CONTROL_PLANE_CA_B64` | `eyvan/_internal/plane_tls` |
-| `EYVAN_CONTROL_PLANE_CA_FILE` | `eyvan/_internal/plane_tls` |
 | `EYVAN_TEAM_MODE` | `eyvan/_internal/platform` |
+| `EYVAN_WORKFLOW_ID` | `eyvan/assistant_knowledge/runtime` |
+| `EYVAN_WORKFLOW_LAUNCH_ID` | `eyvan/assistant_knowledge/runtime` |
+| `EYVAN_WORKFLOW_VERSION` | `eyvan/assistant_knowledge/runtime` |
 | `EYVAN_CLUSTER_CAPACITY_MAX_AGE_S` | `eyvan/capacity/autoscale/pool_capacity` |
 | `EYVAN_CLUSTER_CAPACITY_PLANNING` | `eyvan/capacity/autoscale/pool_capacity` |
 | `EYVAN_KUBERNETES_CLUSTER_CAPACITY_DETAIL` | `eyvan/capacity/drivers/kubernetes` |
@@ -90,6 +99,7 @@ is easier to audit when everything is in one table.
 | `EYVAN_GCLOUD_COMPUTE_TIMEOUT_S` | `eyvan/capacity/providers/gcp/compute_instances` |
 | `EYVAN_GCLOUD_INGRESS_TIMEOUT_S` | `eyvan/capacity/providers/gcp/native_worker_ingress` |
 | `EYVAN_GCLOUD_TPU_TIMEOUT_S` | `eyvan/capacity/providers/gcp/queued_resources` |
+| `EYVAN_NATIVE_WORKER_UNIT` | `eyvan/capacity/providers/gcp/runtime/binary_bootstrap` |
 | `EYVAN_CELL_ID` | `eyvan/capacity/providers/kubernetes/workers` |
 | `EYVAN_PROVIDER_GENERATION` | `eyvan/capacity/providers/kubernetes/workers` |
 | `EYVAN_WORKER_INDEX` | `eyvan/capacity/providers/kubernetes/workers` |
@@ -129,6 +139,7 @@ is easier to audit when everything is in one table.
 | `EYVAN_DASHBOARD_AUTH_TRANSACTION_TTL_S` | `eyvan/config` |
 | `EYVAN_DASHBOARD_SESSION_TTL_S` | `eyvan/config` |
 | `EYVAN_DEFAULT_RECLAIM_GRACE_S` | `eyvan/config` |
+| `EYVAN_DEVICE_METRICS_INTERVAL_S` | `eyvan/config` |
 | `EYVAN_EXECUTION_BACKEND` | `eyvan/config` |
 | `EYVAN_EXPANSION_WAVE_SIZE` | `eyvan/config` |
 | `EYVAN_GANG_HEARTBEAT_TIMEOUT_S` | `eyvan/config` |
@@ -146,6 +157,8 @@ is easier to audit when everything is in one table.
 | `EYVAN_METRICS_EXPORT_INTERVAL_S` | `eyvan/config` |
 | `EYVAN_MIN_CLIENT_VERSION` | `eyvan/config` |
 | `EYVAN_MUTUAL_TLS_CLIENT_ENABLED` | `eyvan/config` |
+| `EYVAN_NATIVE_WORKER_PACKAGE_GENERATION` | `eyvan/config` |
+| `EYVAN_NATIVE_WORKER_PACKAGE_SHA256` | `eyvan/config` |
 | `EYVAN_NATIVE_WORKER_PUBLIC_INGRESS_TAG` | `eyvan/config` |
 | `EYVAN_NATIVE_WORKER_WHEELHOUSE` | `eyvan/config` |
 | `EYVAN_NATIVE_WORKER_WHEELHOUSE_GENERATION` | `eyvan/config` |
@@ -158,6 +171,7 @@ is easier to audit when everything is in one table.
 | `EYVAN_PLANE_ID` | `eyvan/config` |
 | `EYVAN_PLATFORM_CONFIG_PATH` | `eyvan/config` |
 | `EYVAN_PREEMPTION_STOP_GRACE_S` | `eyvan/config` |
+| `EYVAN_PROGRESS_STALL_THRESHOLD_S` | `eyvan/config` |
 | `EYVAN_PROVIDER_METADATA_IDENTITY_ENABLED` | `eyvan/config` |
 | `EYVAN_PROVIDER_METADATA_IDENTITY_TIMEOUT_S` | `eyvan/config` |
 | `EYVAN_READONLY_QUERY_TIMEOUT_MS` | `eyvan/config` |
@@ -173,7 +187,6 @@ is easier to audit when everything is in one table.
 | `EYVAN_SERVICE_RECONCILE_INTERVAL_S` | `eyvan/config` |
 | `EYVAN_SERVICE_REPLICA_LIFECYCLE_INTERVAL_S` | `eyvan/config` |
 | `EYVAN_SOAK_EVIDENCE_MAX_AGE_S` | `eyvan/config` |
-| `EYVAN_TRACKING_STORE_URI` | `eyvan/config` |
 | `EYVAN_WEBHOOK_ALLOW_PRIVATE_TARGETS` | `eyvan/config` |
 | `EYVAN_WEBHOOK_DELIVERY_INTERVAL_S` | `eyvan/config` |
 | `EYVAN_DEV_USER` | `eyvan/sdk` |
@@ -181,13 +194,9 @@ is easier to audit when everything is in one table.
 | `EYVAN_PROJECT` | `eyvan/sdk` |
 | `EYVAN_ROLE` | `eyvan/sdk` |
 | `EYVAN_URL` | `eyvan/sdk` |
+| `EYVAN_JOB_ID` | `eyvan/sdk/colab` |
 | `EYVAN_SOAK_PROOF_ID` | `eyvan/sdk/commands` |
 | `EYVAN_DASHBOARD_API` | `eyvan/sdk/commands/dashboard` |
-| `EYVAN_AGENT_UNIT` | `eyvan/sdk/commands/head` |
-| `EYVAN_HEAD_PASSWORD` | `eyvan/sdk/commands/head` |
-| `EYVAN_HEAD_ROLE` | `eyvan/sdk/commands/head` |
-| `EYVAN_HEAD_UNIT` | `eyvan/sdk/commands/head` |
-| `EYVAN_PLATFORM` | `eyvan/sdk/commands/head` |
 | `EYVAN_CANDIDATE_SHA` | `eyvan/sdk/commands/soak` |
 | `EYVAN_SOURCE_SHA` | `eyvan/sdk/commands/soak` |
 | `EYVAN_CONFIG_FILE` | `eyvan/sdk/contexts` |
@@ -195,21 +204,16 @@ is easier to audit when everything is in one table.
 | `EYVAN_FLEET` | `eyvan/sdk/execution` |
 | `EYVAN_NODE_FILE` | `eyvan/sdk/node` |
 | `EYVAN_LOG_ARCHIVE_MANIFEST_V2_ENABLED` | `eyvan/server/controller/settlement` |
-| `EYVAN_MANAGED_CALLABLE_TOKEN` | `eyvan/server/controller/workload_commands` |
-| `EYVAN_MANAGED_CALLABLE_URL` | `eyvan/server/controller/workload_commands` |
-| `EYVAN_MANAGED_RESULT_URL` | `eyvan/server/controller/workload_commands` |
-| `EYVAN_MANAGED_WORKSPACE_TOKEN` | `eyvan/server/controller/workload_commands` |
-| `EYVAN_MANAGED_WORKSPACE_URL` | `eyvan/server/controller/workload_commands` |
+| `EYVAN_ELARGE_CONFIG_PATH` | `eyvan/server/service/_inference_helpers` |
+| `EYVAN_INFERENCE_API_KEY` | `eyvan/server/service/_inference_helpers` |
+| `EYVAN_INFERENCE_DEPLOYMENT_ID` | `eyvan/server/service/_inference_helpers` |
+| `EYVAN_INFERENCE_REVISION` | `eyvan/server/service/_inference_helpers` |
 | `EYVAN_BATCH_COUNT` | `eyvan/server/service/batch` |
 | `EYVAN_BATCH_INDEX` | `eyvan/server/service/batch` |
 | `EYVAN_CROSS_REGION_ALLOWED_BUCKETS` | `eyvan/storage/_region_guard` |
 | `EYVAN_CROSS_REGION_ALLOW_MULTIREGION` | `eyvan/storage/_region_guard` |
-| `EYVAN_DISTRIBUTED_PROCESS_COUNT` | `eyvan/worker` |
-| `EYVAN_JAX_CLUSTER_DETECTION` | `eyvan/worker` |
-| `EYVAN_JAX_MULTIHOST` | `eyvan/worker` |
-| `EYVAN_REPLICA_COUNT` | `eyvan/worker` |
-| `EYVAN_REPLICA_INDEX` | `eyvan/worker` |
 | `EYVAN_AGENT_ALLOW_UNAUTHENTICATED` | `eyvan/worker/agent/cli` |
+| `EYVAN_SERVICE_PORT` | `eyvan/worker/agent/service` |
 | `EYVAN_GPU_GLOBAL_DEVICE_COUNT` | `eyvan/worker/distributed_environment` |
 | `EYVAN_GPU_GLOBAL_DEVICE_OFFSET` | `eyvan/worker/distributed_environment` |
 | `EYVAN_GPU_HOST_COUNT` | `eyvan/worker/distributed_environment` |
@@ -217,25 +221,31 @@ is easier to audit when everything is in one table.
 | `EYVAN_GPU_LOCAL_DEVICE_COUNT` | `eyvan/worker/distributed_environment` |
 | `EYVAN_GPU_MODEL` | `eyvan/worker/distributed_environment` |
 | `EYVAN_JAX_` | `eyvan/worker/distributed_environment` |
+| `EYVAN_CALL_ARGS_JSON` | `eyvan/worker/runtime` |
+| `EYVAN_CALL_KWARGS_JSON` | `eyvan/worker/runtime` |
 | `EYVAN_CHECKPOINT_URI` | `eyvan/worker/runtime` |
+| `EYVAN_DISTRIBUTED_PROCESS_COUNT` | `eyvan/worker/runtime` |
+| `EYVAN_JAX_CLUSTER_DETECTION` | `eyvan/worker/runtime` |
+| `EYVAN_JAX_MULTIHOST` | `eyvan/worker/runtime` |
 | `EYVAN_RUNTIME_ENV_DIR` | `eyvan/worker/runtime` |
 | `EYVAN_SOURCE_JOB_ID` | `eyvan/worker/runtime` |
-| `EYVAN_SUPERSEDE_POLL_S` | `eyvan/worker/runtime` |
 | `EYVAN_SUPERSEDE_WAIT_TIMEOUT_S` | `eyvan/worker/runtime` |
 | `EYVAN_WORKSPACE_DIR` | `eyvan/worker/runtime` |
 | `EYVAN_JAX_HEARTBEAT_TIMEOUT_S` | `eyvan/worker/runtime/_multihost_site` |
 | `EYVAN_JAX_INIT_FATAL` | `eyvan/worker/runtime/_multihost_site` |
 | `EYVAN_JAX_INIT_TIMEOUT_S` | `eyvan/worker/runtime/_multihost_site` |
-| `EYVAN_CALL_ARGS_JSON` | `eyvan/worker/runtime/callable_protocol` |
-| `EYVAN_CALL_KWARGS_JSON` | `eyvan/worker/runtime/callable_protocol` |
+| `EYVAN_SUPERSEDE_POLL_S` | `eyvan/worker/runtime/_runtime_common` |
 | `EYVAN_CONTAINER_RUNTIME` | `eyvan/worker/runtime/container` |
 | `EYVAN_CONTAINER_STOP_POLL_S` | `eyvan/worker/runtime/container` |
 | `EYVAN_CONTAINER_STOP_SETTLE_S` | `eyvan/worker/runtime/container` |
 | `EYVAN_PYTHON` | `eyvan/worker/runtime/dependency_entry` |
+| `EYVAN_ADVERTISE_HOST` | `eyvan/worker/runtime/inference_bootstrap` |
+| `EYVAN_CELL_HEAD_IP` | `eyvan/worker/runtime/inference_bootstrap` |
+| `EYVAN_ENDPOINT_URL` | `eyvan/worker/runtime/inference_bootstrap` |
+| `EYVAN_HOST_IP` | `eyvan/worker/runtime/inference_bootstrap` |
+| `EYVAN_RANK` | `eyvan/worker/runtime/inference_bootstrap` |
 | `EYVAN_LOCAL_RUNTIME_DIR` | `eyvan/worker/runtime/local_process` |
 | `EYVAN_LOG_CURSOR_V2_EMISSION_ENABLED` | `eyvan/worker/runtime/log_records` |
-| `EYVAN_MULTIHOST_SITECUSTOMIZE` | `eyvan/worker/runtime/native_bootstrap` |
-| `EYVAN_NATIVE_WORKER_UNIT` | `eyvan/worker/runtime/native_bootstrap` |
 | `EYVAN_GANG_CELL_ID` | `eyvan/worker/runtime/native_gang` |
 | `EYVAN_GANG_CELL_INDEX` | `eyvan/worker/runtime/native_gang` |
 | `EYVAN_NATIVE_WORKER_HOST` | `eyvan/worker/runtime/native_worker` |
@@ -247,8 +257,6 @@ is easier to audit when everything is in one table.
 | `EYVAN_CHECKPOINT_RECEIPT_PATH` | `eyvan/worker/runtime/preemption` |
 | `EYVAN_RECLAIM_NOTICE_PATH` | `eyvan/worker/runtime/preemption` |
 | `EYVAN_GPU_RANK_LAYOUT` | `eyvan/worker/runtime/registry` |
-| `EYVAN_CHECKPOINT_BASE_URI` | `eyvan/worker/runtime/systemd_transient` |
 | `EYVAN_CHECKPOINT_RANK` | `eyvan/worker/runtime/systemd_transient` |
-| `EYVAN_PROFILE_URI` | `eyvan/worker/runtime/systemd_transient` |
 | `EYVAN_SOURCE_CONTROL_GROUP` | `eyvan/worker/runtime/systemd_transient` |
 | `EYVAN_SYSTEMD_RUNTIME_DIR` | `eyvan/worker/runtime/systemd_transient` |

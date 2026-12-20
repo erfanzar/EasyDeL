@@ -471,7 +471,7 @@ class Scheduler:
 
         preemption_plans: list[_PreemptionCandidate] = []
         unsafe_preemption = False
-        for cell in () if workload.tpu_chip_count is not None else budget_allowed_cells:
+        for cell in budget_allowed_cells if workload.may_preempt and workload.tpu_chip_count is None else ():
             candidate, unsafe = self._preemption_candidate(workload, requested, cell, accounting, quotas)
             unsafe_preemption |= unsafe
             if candidate is not None:

@@ -69,21 +69,34 @@ class RunTarget:
     fleet: str
     pool: str
 
-    @classmethod
-    def parse(cls, value: str, *, default_fleet: str | None = None) -> RunTarget:
+    @staticmethod
+    def split(value: str) -> tuple[str | None, str]:
+        """Validate the selector without turning an implicit fleet into an explicit one."""
+
         parts = value.split("/")
-        if len(parts) == 1 and parts[0] and default_fleet is not None:
-            fleet = default_fleet
+        if len(parts) == 1 and parts[0]:
+            fleet = None
             pool = parts[0]
         elif len(parts) == 2 and all(parts):
             fleet, pool = parts
         else:
             raise ValueError("run target must be TYPE or FLEET/TYPE")
         try:
-            validate_fleet_name(fleet)
+            if fleet is not None:
+                validate_fleet_name(fleet)
             validate_fleet_name(pool)
         except ValueError as exc:
             raise ValueError(f"invalid run target: {exc}") from exc
+        return fleet, pool
+
+    @classmethod
+    def parse(cls, value: str, *, default_fleet: str | None = None) -> RunTarget:
+        fleet, pool = cls.split(value)
+        if fleet is None:
+            if default_fleet is None:
+                raise ValueError("run target must be TYPE or FLEET/TYPE")
+            fleet = default_fleet
+            validate_fleet_name(fleet)
         return cls(fleet=fleet, pool=pool)
 
 

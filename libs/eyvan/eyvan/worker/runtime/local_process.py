@@ -29,6 +29,8 @@ from eyvan.storage._region_guard import (
     CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
     CROSS_REGION_TRANSFER_BANNED_REASON,
 )
+from eyvan.worker.device_probe import DeviceLaunch, device_launch_fields
+from eyvan.worker.distributed_environment import rank_checkpoint_uri
 from eyvan.worker.runtime import _runtime_common as _rc
 from eyvan.worker.runtime._multihost_site import extract_cross_region_ban_marker
 from eyvan.worker.runtime._runtime_common import TERMINAL_STATES as _TERMINAL_STATES
@@ -365,6 +367,11 @@ class LocalProcessExecutor:
     def _workload_fence_path(self, workload_id: str) -> Path:
         return self.workloads_dir / f"{_rc.record_name(workload_id)}.json"
 
+    def device_launch(self, remote_id: str, workload_id: str) -> DeviceLaunch | None:
+        return DeviceLaunch.from_record(
+            remote_id, _read_record(self._paths(remote_id)[0]), _load_json(self._workload_fence_path(workload_id))
+        )
+
     def _claim_logical_workload(self, workload_id: str, remote_id: str, context: MutationContext) -> None:
         _rc.claim_logical_workload_fence(
             self._workload_fence_path(workload_id),
@@ -423,6 +430,7 @@ class LocalProcessExecutor:
                     notice_path=str(notice_path),
                     receipt_path=str(receipt_path),
                     reclaim_notified=False,
+                    **device_launch_fields(spec, remote_id, workload_id, context.generation),
                     **dict.fromkeys(
                         "worker_pid worker_start_marker exit_code command_pid "
                         "command_start_marker stop_grace_s checkpoint_uri".split()
@@ -699,12 +707,9 @@ class LocalProcessExecutor:
         if (source := _read_record(self._paths(remote_id)[0])) is None:
             raise RuntimeError(f"local execution {remote_id!r} is absent")
         self._validate_fence(remote_id, source, context)
-        return self.submit(
-            _rc.build_checkpoint_spec(
-                remote_id, hook, {"EYVAN_SOURCE_JOB_ID": remote_id, "EYVAN_CHECKPOINT_URI": output_uri or ""}, context
-            ),
-            context,
-        )
+        rank = _rc.checkpoint_rank(_rc.extract_spec_environment(source, label="native-local"))
+        environment = {"EYVAN_SOURCE_JOB_ID": remote_id, "EYVAN_CHECKPOINT_URI": rank_checkpoint_uri(output_uri, rank)}
+        return self.submit(_rc.build_checkpoint_spec(remote_id, hook, environment, context), context)
 
     def logs(self, remote_id: str) -> str:
         try:

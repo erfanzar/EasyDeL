@@ -182,10 +182,17 @@ async def _local_api(mode, *, lose_responses=False):
         api = TestClient(app)
 
         def handler(request):
-            response = api.send(request)
+            # TestClient may use a different HTTP transport version from the SDK.
+            response = api.request(
+                request.method, str(request.url), headers=request.headers.raw, content=request.content
+            )
             if lose_responses and request.method == "POST" and len(seen) <= _RETRY.max_attempts:
                 raise httpx.ReadError("admitted response lost", request=request)
-            return response
+            # Preserve replay headers, but the body has already been decoded.
+            headers = httpx.Headers(response.headers.raw)
+            headers.pop("content-encoding", None)
+            headers.pop("content-length", None)
+            return httpx.Response(response.status_code, headers=headers, content=response.content)
     else:
         api = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 

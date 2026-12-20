@@ -70,10 +70,23 @@ def observed_provider(qr: dict, node: dict) -> GcloudTpuProvider:
     return GcloudTpuProvider(runner=runner)
 
 
-def test_persisted_qr_membership_authorizes_provider_omitted_node_marks() -> None:
+@pytest.mark.parametrize("marks", [{}, {"eyvan-cell": "cell-a"}, {"enable-oslogin": "TRUE"}])
+def test_owned_qr_membership_and_shape_cannot_authorize_node_without_uid(marks: dict) -> None:
+    qr = qr_payload(marked=True)
+    qr["tpu"]["nodeSpec"][0]["node"]["metadata"] = GcloudTpuProvider._spec(cell_record()).metadata
+    node = node_payload()
+    node["metadata"] = marks
+    with pytest.raises(GcloudError, match="not owned"):
+        observed_provider(qr, node).ensure(cell_record())
+
+
+@pytest.mark.parametrize("field", ["labels", "metadata"])
+def test_node_uid_authorizes_owned_qr_member(field: str) -> None:
     value = cell_record()
     value.state = CapacityStatus.HEALTHY
-    observation = observed_provider(qr_payload(), node_payload()).ensure(value)
+    node = node_payload()
+    node[field] = getattr(GcloudTpuProvider._spec(value), field)
+    observation = observed_provider(qr_payload(marked=True), node).ensure(value)
 
     assert observation.state is CapacityStatus.HEALTHY
     assert observation.execution_endpoint == "http://10.2.0.4:8100"
@@ -84,7 +97,8 @@ def test_persisted_qr_membership_authorizes_provider_omitted_node_marks() -> Non
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed-response", "timeout", "already-visible"])
-def test_recorded_create_readback_recovers_omitted_qr_marks(outcome: str) -> None:
+@pytest.mark.parametrize("marked", [False, True])
+def test_recorded_create_readback_requires_ownership_marks(outcome: str, marked: bool) -> None:
     landed = False
     qr_reads = 0
     emitted: list[tuple[str, ...]] = []
@@ -104,20 +118,25 @@ def test_recorded_create_readback_recovers_omitted_qr_marks(outcome: str) -> Non
             return response(None)
         qr_reads += 1
         if outcome == "already-visible" and qr_reads == 2:
-            # The QR appears between ensure's first read and create's replay
-            # read; no new command should be necessary to recover it.
+            # The QR appears between ensure's first read and create's replay read.
             landed = True
-        return response(qr_payload(state="WAITING_FOR_RESOURCES") if landed else None)
+        return response(qr_payload(marked=marked, state="WAITING_FOR_RESOURCES") if landed else None)
 
-    observation = GcloudTpuProvider(runner=runner).ensure(cell_record())
-    assert observation.state is CapacityStatus.WAITING
-    assert observation.detail.startswith("queued resource was created")
+    provider = GcloudTpuProvider(runner=runner)
+    if marked:
+        observation = provider.ensure(cell_record())
+        assert observation.state is CapacityStatus.WAITING
+        assert observation.detail.startswith("queued resource was created")
+    else:
+        with pytest.raises(GcloudError, match="not owned"):
+            provider.ensure(cell_record())
+    assert not any("delete" in args for args in emitted)
     assert sum("create" in args for args in emitted) == (0 if outcome == "already-visible" else 1)
 
 
 @pytest.mark.parametrize("foreign_field", ["qr-uid", "node-uid", "node-cell", "conflicting-metadata"])
 def test_explicit_foreign_ownership_overrides_recorded_membership(foreign_field: str) -> None:
-    qr = qr_payload()
+    qr = qr_payload(marked=True)
     node = node_payload()
     if foreign_field == "qr-uid":
         qr["labels"] = {"eyvan-cell": "cell-a", "eyvan-uid": "foreign"}
@@ -137,7 +156,7 @@ def test_explicit_foreign_ownership_overrides_recorded_membership(foreign_field:
     "invalid", ["unrecorded-qr", "wrong-qr-id", "outside-qr", "wrong-type", "missing-type", "missing-membership"]
 )
 def test_omitted_marks_do_not_authorize_arbitrary_resources(invalid: str) -> None:
-    qr = qr_payload()
+    qr = qr_payload(marked=invalid != "unrecorded-qr")
     node = node_payload()
     value = cell_record()
     if invalid == "unrecorded-qr":
@@ -157,12 +176,12 @@ def test_omitted_marks_do_not_authorize_arbitrary_resources(invalid: str) -> Non
         observed_provider(qr, node).ensure(value)
 
 
-@pytest.mark.parametrize("unexpected_prefix", [False, True])
-def test_unmarked_multislice_children_require_validated_qr_prefix_membership(unexpected_prefix: bool) -> None:
+@pytest.mark.parametrize("invalid", [None, "prefix", "unmarked-child"])
+def test_multislice_children_require_validated_prefix_and_individual_uids(invalid: str | None) -> None:
     value = cell_record()
     value.metadata["tpu_config"] = {"node_count": 2}
-    qr = qr_payload()
-    prefix = "foreign-node" if unexpected_prefix else "cell-a-r1-node"
+    qr = qr_payload(marked=True)
+    prefix = "foreign-node" if invalid == "prefix" else "cell-a-r1-node"
     qr["tpu"]["nodeSpec"] = [{"nodeId": f"{prefix}-{index}", "node": {"acceleratorType": "v6e-8"}} for index in range(2)]
 
     def runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -171,13 +190,15 @@ def test_unmarked_multislice_children_require_validated_qr_prefix_membership(une
             return response(qr)
         node_id = args[args.index("describe") + 1]
         node = node_payload()
+        if invalid != "unmarked-child" or node_id.endswith("-0"):
+            node["metadata"] = GcloudTpuProvider._spec(value).metadata
         node["name"] = f"projects/project-a/locations/us-central2-b/nodes/{node_id}"
         node["networkEndpoints"] = [{"ipAddress": "10.2.0.4" if node_id.endswith("-0") else "10.2.0.5"}]
         return response(node)
 
     provider = GcloudTpuProvider(runner=runner)
-    if unexpected_prefix:
-        with pytest.raises(GcloudError, match="expected TPU node prefix"):
+    if invalid:
+        with pytest.raises(GcloudError, match="expected TPU node prefix" if invalid == "prefix" else "not owned"):
             provider.ensure(value)
     else:
         observation = provider.ensure(value)
@@ -238,7 +259,7 @@ def test_missing_new_or_planned_tpu_incarnation_can_be_created(previous_state: C
             return response({})
         if "tpu-vm" in args:
             return response(None)
-        return response(qr_payload(state="WAITING_FOR_RESOURCES") if created else None)
+        return response(qr_payload(marked=True, state="WAITING_FOR_RESOURCES") if created else None)
 
     value = cell_record()
     value.state = previous_state
@@ -272,14 +293,21 @@ def test_missing_tpu_real_driver_persists_new_incarnation_and_derives_new_token_
             )
             created.append(qr_id)
             payload = qr_payload(state="WAITING_FOR_RESOURCES")
+            labels = dict(item.split("=", 1) for item in args[args.index("--labels") + 1].split(","))
+            assert labels["eyvan-uid"] == current.metadata["management_uid"]
+            payload["labels"] = labels
+            metadata = dict(item.split("=", 1) for item in args[args.index("--metadata") + 1].split(","))
+            assert metadata["eyvan-uid"] == labels["eyvan-uid"]
+            payload["tpu"]["nodeSpec"][0]["node"]["metadata"] = metadata
             payload["name"] = f"projects/project-a/locations/us-central2-b/queuedResources/{qr_id}"
             cloud[qr_id] = payload
             return response({})
         assert "describe" in args, tuple(args)
         if "queued-resources" in args:
             return response(cloud.get(args[args.index("describe") + 1]))
-        if any(payload["state"]["state"] == "ACTIVE" for payload in cloud.values()):
-            return response(node_payload())
+        for payload in cloud.values():
+            if payload["state"]["state"] == "ACTIVE":
+                return response({**node_payload(), "metadata": payload["tpu"]["nodeSpec"][0]["node"]["metadata"]})
         return response(None)
 
     driver = GcpTpuCapacityDriver(

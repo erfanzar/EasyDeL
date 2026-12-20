@@ -16,6 +16,8 @@ def test_mypy_import_reporting_is_explicit_without_skipping_type_analysis():
         "eyvan/domain",
         "eyvan/config.py",
         "eyvan/records.py",
+        "eyvan/identity/inference_keys.py",
+        "eyvan/assistant_knowledge/security.py",
         "eyvan/server/api/dashboard_sessions.py",
         "eyvan/server/api/server_bind.py",
         "eyvan/server/api/server_startup.py",
@@ -23,8 +25,11 @@ def test_mypy_import_reporting_is_explicit_without_skipping_type_analysis():
         "eyvan/sdk/commands/assistant.py",
         "eyvan/server/api/assistant.py",
         "eyvan/server/api/team_routes.py",
+        "eyvan/server/api/workflow_routes.py",
         "eyvan/server/api/bootstrap_admin.py",
+        "eyvan/server/service/_workflow_helpers.py",
         "eyvan/server/service/_control_plane/accounts.py",
         "eyvan/server/service/_control_plane/team_requests.py",
+        "eyvan/server/service/_control_plane/workflows.py",
     ]
     assert not config.get("ignore_errors", False)

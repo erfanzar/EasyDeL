@@ -326,16 +326,30 @@ def test_alembic_0026_inference_deployments_upgrade_downgrade_and_postgres_ddl(t
     database_url = f"sqlite+aiosqlite:///{db_path}"
     alembic_cfg = build_alembic_config(database_url)
 
-    async def _seed_0025_stamp() -> None:
+    # Put a decision in the last pre-MCP schema before applying the additive migrations.
+    command.stamp(alembic_cfg, "0025_workflows")
+    command.upgrade(alembic_cfg, "0026_inference_deployments")
+    previous = _sample_decision(deployment_id="inf_legacy")
+
+    async def _seed_0026_decision() -> None:
         engine = create_async_engine(database_url)
         try:
             async with engine.begin() as conn:
-                await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
-                await conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0025_workflows')"))
+                await conn.execute(
+                    Base.metadata.tables["inference_decisions"]
+                    .insert()
+                    .values(
+                        deployment_id=previous.deployment_id,
+                        sequence=previous.sequence,
+                        kind=previous.kind.value,
+                        decided_at=previous.decided_at,
+                        data=previous.model_dump(mode="json"),
+                    )
+                )
         finally:
             await engine.dispose()
 
-    asyncio.run(_seed_0025_stamp())
+    asyncio.run(_seed_0026_decision())
     command.upgrade(alembic_cfg, "head")
 
     async def _verify_upgraded() -> None:
@@ -353,7 +367,8 @@ def test_alembic_0026_inference_deployments_upgrade_downgrade_and_postgres_ddl(t
 
                 tables, dep_indexes, rep_indexes, dec_pk = await conn.run_sync(_inspect)
                 version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                assert version == SCHEMA_REVISION == "0026_inference_deployments"
+                assert version == SCHEMA_REVISION == "0029_cell_reservations"
+                assert {"workload_watches", "alert_acks", "local_grants", "cell_reservations"} <= tables
                 assert {"inference_deployments", "inference_replicas", "inference_decisions"} <= tables
                 assert dep_indexes["ix_inference_deployments_api_key_sha256"]
                 assert dep_indexes["ix_inference_deployments_coordinator_workload_id"]
@@ -372,6 +387,8 @@ def test_alembic_0026_inference_deployments_upgrade_downgrade_and_postgres_ddl(t
 
             repo = SqlAlchemyRepository(engine)
             await repo.open()
+            async with repo.transaction() as tx:
+                assert await tx.list_inference_decisions(previous.deployment_id) == [previous]
             await _exercise_repository(repo)
         finally:
             await engine.dispose()
@@ -387,6 +404,7 @@ def test_alembic_0026_inference_deployments_upgrade_downgrade_and_postgres_ddl(t
                 tables = await conn.run_sync(lambda sync_conn: set(inspect(sync_conn).get_table_names()))
                 version = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
                 assert version == "0025_workflows"
+                assert not ({"workload_watches", "alert_acks", "local_grants", "cell_reservations"} & tables)
                 assert not ({"inference_deployments", "inference_replicas", "inference_decisions"} & tables)
         finally:
             await engine.dispose()

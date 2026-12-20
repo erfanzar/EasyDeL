@@ -16,6 +16,7 @@ import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
 
+from eyvan.capacity import CapacityStatus
 from eyvan.config import EyvanSettings
 from eyvan.records import (
     CellRecord,
@@ -36,6 +37,7 @@ from eyvan.server.controller import EyvanController
 from eyvan.server.persistence.memory import InMemoryRepository
 from eyvan.server.service import ControlPlaneService
 from eyvan.server.service.errors import ConflictError
+from eyvan.worker.agent.models import AgentObservation, WorkloadMutationRequest
 
 
 def _admin() -> Principal:
@@ -126,6 +128,74 @@ def test_cloud_cell_release_404_does_not_silently_delete() -> None:
         assert outbox[0].state is OutboxState.FAILED
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("reply", ["pending", "absent", "wrong_cell", "wrong_generation"])
+def test_release_requires_matching_confirmation_and_retries_the_same_command(reply: str) -> None:
+    calls: list[WorkloadMutationRequest] = []
+
+    class Agent:
+        def release(self, cell_id: str, request: WorkloadMutationRequest) -> AgentObservation:
+            calls.append(request)
+            observation = AgentObservation(
+                cell_id=cell_id, generation=request.mutation.generation, state=CapacityStatus.RELEASED
+            )
+            if len(calls) > 1:
+                return observation
+            return observation.model_copy(
+                update={
+                    "pending": {"state": CapacityStatus.DELETING},
+                    "absent": {"state": CapacityStatus.ABSENT},
+                    "wrong_cell": {"cell_id": "another-cell"},
+                    "wrong_generation": {"generation": observation.generation - 1},
+                }[reply]
+            )
+
+    async def run() -> None:
+        repository = InMemoryRepository()
+        await repository.open()
+        service = ControlPlaneService(repository)
+
+        def controller() -> EyvanController:
+            return EyvanController(repository, service, settings=EyvanSettings(), agent_factory=lambda _: Agent())
+
+        cell = _cell(cell_id="gcp-late", provider="gcp")
+        async with repository.transaction() as tx:
+            await tx.put_cell(cell)
+        first = controller()
+        await first.delete_cell(_admin(), cell.id, idempotency_key="release-late")
+        assert await first.dispatch_outbox_once() == 1
+        async with repository.transaction() as tx:
+            assert (await tx.get_cell(cell.id)).state is CellState.DELETING
+            (command,) = await tx.list_outbox()
+            assert command.state is OutboxState.FAILED
+            await tx.put_outbox(command.model_copy(update={"available_at": utcnow() - timedelta(seconds=1)}))
+        assert await controller().dispatch_outbox_once() == 1
+        assert len(calls) == 2 and calls[0].mutation == calls[1].mutation
+        async with repository.transaction() as tx:
+            assert (await tx.get_cell(cell.id)).state is CellState.DELETED
+            assert (await tx.get_outbox(command.id)).state is OutboxState.SUCCEEDED
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_another_delete_or_drain_cannot_supersede_a_live_release() -> None:
+    repository = InMemoryRepository()
+    service = ControlPlaneService(repository)
+    cell = _cell(cell_id="pending-release", provider="gcp")
+    async with repository.transaction() as tx:
+        await tx.put_cell(cell)
+    pending, _ = await service.delete_cell(_admin(), cell.id, idempotency_key="delete")
+    duplicate, _ = await service.delete_cell(_admin(), cell.id, idempotency_key="second-delete")
+    assert duplicate == pending
+    assert (await service.delete_cell(_admin(), cell.id, idempotency_key="second-delete"))[1]
+    with pytest.raises(ConflictError, match="drain"):
+        await service.drain_cell(_admin(), cell.id, idempotency_key="late-drain")
+    async with repository.transaction() as tx:
+        assert await tx.get_cell(cell.id) == pending
+        (command,) = await tx.list_outbox()
+        assert command.topic == "capacity.release" and command.generation == pending.generation
 
 
 def test_force_delete_cell_clears_stuck_outbox_and_is_idempotent() -> None:

@@ -25,13 +25,22 @@ rather than a principal -- is exempt *with a stated reason*, not omitted.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
 import pytest
+from fastapi import Response
 from fastapi.testclient import TestClient
+from test_mcp_reservations import SPEC as RESERVATION_SPEC
+from test_mcp_server import ORIGIN, PASSWORD, _client
 
 from eyvan.config import EyvanSettings
 from eyvan.server.api.app import create_app
 
 # --------------------------------------------------------------------------- classification
+
+_INFERENCE_ACTIONS = ("chat/completions", "completions", "responses", "messages", "messages/count_tokens")
 
 #: Routes exercised below for cross-tenant denial, mapped to the concrete
 #: attempt. Every entry is "org B's operator, aimed at org A's resource".
@@ -48,6 +57,11 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
     "GET /api/v1/workloads/{workload_id}/log-page": "read another org's structured logs",
     "GET /api/v1/workloads/{workload_id}/logs/stream": "follow another org's logs",
     "GET /api/v1/workloads/{workload_id}/progress": "read another org's progress",
+    "GET /api/v1/workloads/{workload_id}/device-metrics": "inspect another org's device utilization",
+    "POST /api/v1/workloads/{workload_id}/priority/preview": "review another org's workload priority",
+    "POST /api/v1/workloads/{workload_id}/priority": "reprioritize another org's workload",
+    "GET /api/v1/team/reservations": "inspect another project's reservation calendar",
+    "GET /api/v1/team/local-grants": "inspect another operator's temporary grants",
     "GET /api/v1/workloads/{workload_id}/process-status": "read another org's process state",
     "GET /api/v1/workloads/{workload_id}/children": "enumerate another org's job tree",
     "GET /api/v1/workloads/{workload_id}/endpoints": "read another org's service endpoints",
@@ -58,7 +72,52 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
     "POST /api/v1/workloads/{workload_id}/retry": "retry another org's workload",
     "POST /api/v1/workloads/{workload_id}/checkpoint": "checkpoint another org's workload",
     "POST /api/v1/workloads/{workload_id}/exec": "run a command beside another org's workload",
+    "POST /api/v1/watches": "subscribe to another org's workload events",
+    "GET /api/v1/watches": "list another tenant's private watches or receivers",
+    "POST /api/v1/watches/{watch_id}/delivery": "change another tenant's delivery controls",
+    "DELETE /api/v1/watches/{watch_id}": "stop another tenant's subscription",
+    "GET /api/v1/alerts": "read another tenant's workload alerts",
+    "POST /api/v1/alerts/{alert_id}/ack": "acknowledge another tenant's alert",
+    "POST /api/v1/easydel/validate": "validate against another project's policy",
+    "POST /api/v1/easydel/render": "render a workflow in another project's scope",
+    "GET /api/v1/workflows": "enumerate another org's team workflows",
+    "POST /api/v1/workflows": "save a workflow inside another project",
+    "GET /api/v1/workflows/{workflow_id}": "read another org's workflow and latest revision",
+    "PATCH /api/v1/workflows/{workflow_id}": "edit another org's workflow",
+    "DELETE /api/v1/workflows/{workflow_id}": "archive another org's workflow",
+    "GET /api/v1/workflows/{workflow_id}/revisions": "enumerate another org's revision history",
+    "GET /api/v1/workflows/{workflow_id}/revisions/{version}": "read another org's saved configuration",
+    "GET /api/v1/workflows/{workflow_id}/diff": "compare another org's revisions",
+    "POST /api/v1/workflows/{workflow_id}/fork": "copy a foreign workflow into the caller's project",
+    "POST /api/v1/workflows/{workflow_id}/launch": "launch another org's workflow",
+    "GET /api/v1/workflows/{workflow_id}/launches": "read another org's launch history",
+    "POST /api/v1/workflows/eval-kickoff/preview": "preview evaluation of another org's inference workflow",
+    "POST /api/v1/workflows/eval-kickoff": "evaluate another org's inference workflow",
+    "GET /api/v1/evaluations": "read another org's evaluation results",
+    "GET /api/v1/evaluations/{workload_id}": "read an individual evaluation in another org",
+    "POST /api/v1/inference/deployment-approvals": "approve a new deployment in another org",
+    "POST /api/v1/inference/lifecycle-approvals": "approve pausing another org's deployment",
+    "GET /api/v1/inference/deployments": "enumerate another org's deployments",
+    "POST /api/v1/inference/deployments": "create a deployment in another org",
+    "GET /api/v1/inference/deployments/{deployment_id}": "inspect another org's model and replicas",
+    "PATCH /api/v1/inference/deployments/{deployment_id}": "modify another org's deployment",
+    "DELETE /api/v1/inference/deployments/{deployment_id}": "delete another org's deployment",
+    "GET /api/v1/inference/deployments/{deployment_id}/decisions": "inspect another org's scaling decisions",
+    "POST /api/v1/inference/deployments/{deployment_id}/pause": "pause another org's serving fleet",
+    "POST /api/v1/inference/deployments/{deployment_id}/resume": "resume another org's serving fleet",
+    "POST /api/v1/inference/deployments/{deployment_id}/scale": "resize another org's serving fleet",
+    "POST /api/v1/inference/deployments/{deployment_id}/api-key/reveal": "steal another org's serving key",
+    "POST /api/v1/inference/deployments/{deployment_id}/api-key/rotate": "invalidate another org's serving key",
+    "POST /api/v1/inference/deployments/{deployment_id}/replicas/{replica_id}/drain": "drain a foreign replica",
+    "GET /inference/v1/models": "discover another org's models through the unified router",
+    "GET /inference/{deployment_ref}/v1/models": "discover models by naming a foreign deployment",
+    **{f"POST /inference/v1/{action}": "invoke another org's model by name" for action in _INFERENCE_ACTIONS},
+    **{
+        f"POST /inference/{{deployment_ref}}/v1/{action}": "invoke a foreign deployment directly"
+        for action in _INFERENCE_ACTIONS
+    },
     "POST /api/v1/workloads/estimate": "price work in another org",
+    "POST /api/v1/capacity/resolve": "preview Spot TPU capacity against another org's policy and quota",
     "POST /api/v1/batches": "fan out into another org",
     "POST /api/v1/dags": "release a graph into another org",
     "POST /api/v1/groups": "place a heterogeneous group into another org",
@@ -96,6 +155,7 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
     "GET /api/v1/tracking/runs": "list another org's tracked training runs",
     "GET /api/v1/tracking/runs/{run_id}": "read another org's run config, summary and attempts",
     "GET /api/v1/tracking/runs/{run_id}/series": "read another org's metric history",
+    "GET /api/v1/tracking/runs/{run_id}/samples": "read another org's raw scalar samples",
     "GET /api/v1/tracking/runs/{run_id}/histograms": "read another org's logged distributions",
     "GET /api/v1/tracking/runs/{run_id}/episodes": "list another org's RL episodes",
     "GET /api/v1/tracking/runs/{run_id}/episodes/curve": "read another org's episode return curves",
@@ -127,6 +187,12 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
 #: question does not arise -- but they are listed rather than omitted, because
 #: "needs fleet admin" is a claim worth failing on if it ever stops being true.
 FLEET_ONLY_ROUTES: dict[str, str] = {
+    "POST /api/v1/team/reservations/preview": "review a fleet cell booking",
+    "POST /api/v1/team/reservations": "reserve fleet cells",
+    "POST /api/v1/team/reservations/{reservation_id}/cancel": "cancel a fleet cell booking",
+    "POST /api/v1/team/local-grants/preview": "review a temporary admission override",
+    "POST /api/v1/team/local-grants": "grant a temporary admission override",
+    "POST /api/v1/team/local-grants/{grant_id}/revoke": "revoke a temporary admission override",
     # Reads whatever the schema holds, across every tenant, so no filter applied
     # to the rows afterwards could make it project-scoped. Fleet administration
     # is the only role whose scope is also the whole database.
@@ -194,6 +260,10 @@ FLEET_ONLY_ROUTES: dict[str, str] = {
 
 #: Routes that carry no principal-scoped tenancy at all, each with the reason.
 EXEMPT_ROUTES: dict[str, str] = {
+    "GET /api/v1/easydel/catalog": "bundled EasyDeL catalog, independent of stored workflows",
+    "GET /api/v1/easydel/trainers/{trainer_id}": "bundled trainer schema, not a tenant's configuration",
+    "GET /api/v1/inference/replicas/{workload_id}/runtime-config": "replica workload capability, not a principal",
+    "POST /api/v1/inference/replicas/{workload_id}/interruption": "replica workload capability, not a principal",
     "GET /api/v1/dashboard/config": "public OIDC discovery hints; no tenant data and no secret",
     "GET /api/v1/dashboard/auth/login": "starts the OIDC redirect; names no tenant; sets the transaction cookie",
     "GET /api/v1/dashboard/auth/callback": "completes sign-in; the code exchange is tenant-agnostic",
@@ -231,6 +301,7 @@ EXEMPT_ROUTES: dict[str, str] = {
     "POST /api/v1/team/login": "password sign-in; the caller's own credentials, no tenant data",
     "POST /api/v1/team/logout": "ends the caller's own session cookie",
     "GET /api/v1/team/me": "authenticated self-introspection; only the caller's account and grants",
+    "GET /api/v1/team/me/capacity": "the caller's own account capacity totals; no subject or scope selector",
     "POST /api/v1/team/tokens": "mints a token for the caller's own account only",
     "GET /api/v1/team/tokens": "lists the caller's own tokens; another subject's needs fleet admin",
     "DELETE /api/v1/team/tokens/{token_id}": "own token, or any token for a fleet admin (test_team_accounts)",
@@ -341,9 +412,11 @@ RIVAL = _headers("mallory", "operator", "rival", "research")
 
 
 @pytest.fixture
-def plane() -> TestClient:
+def plane(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """One control plane serving two registered, unrelated tenants."""
 
+    # Workflow and evaluation reads enrich from a tracker. Never discover the developer's local daemon.
+    monkeypatch.setattr("eyvan.server.api.tracking_proxy.read_tracker_record", lambda: None)
     client = TestClient(_app())
     for org in ("acme", "rival"):
         client.put(
@@ -422,6 +495,7 @@ def test_a_tenant_cannot_see_or_touch_another_tenants_workload(plane: TestClient
         "log-page": plane.get(f"/api/v1/workloads/{workload}/log-page", headers=RIVAL),
         "log-stream": plane.get(f"/api/v1/workloads/{workload}/logs/stream", params={"follow": "false"}, headers=RIVAL),
         "progress": plane.get(f"/api/v1/workloads/{workload}/progress", headers=RIVAL),
+        "device-metrics": plane.get(f"/api/v1/workloads/{workload}/device-metrics", headers=RIVAL),
         "process-status": plane.get(f"/api/v1/workloads/{workload}/process-status", headers=RIVAL),
         "children": plane.get(f"/api/v1/workloads/{workload}/children", headers=RIVAL),
         "endpoints": plane.get(f"/api/v1/workloads/{workload}/endpoints", headers=RIVAL),
@@ -431,7 +505,15 @@ def test_a_tenant_cannot_see_or_touch_another_tenants_workload(plane: TestClient
         "service-health": plane.get(f"/api/v1/workloads/{workload}/service-health", headers=RIVAL),
         "service-decisions": plane.get(f"/api/v1/workloads/{workload}/service-decisions", headers=RIVAL),
     }
+    priority = f"/api/v1/workloads/{workload}/priority"
+    proposal = {"band": "batch", "intra_band_priority": 25, "reason": "reschedule"}
     writes = {
+        "priority-preview": plane.post(f"{priority}/preview", headers=RIVAL, json=proposal),
+        "priority": plane.post(
+            priority,
+            headers={**RIVAL, "Idempotency-Key": "priority"},
+            json={**proposal, "expected_generation": 1, "expected_revision": 0, "confirm": True},
+        ),
         "cancel": plane.post(f"/api/v1/workloads/{workload}/cancel", headers={**RIVAL, "Idempotency-Key": "x1"}),
         "retry": plane.post(f"/api/v1/workloads/{workload}/retry", headers={**RIVAL, "Idempotency-Key": "x2"}),
         "checkpoint": plane.post(f"/api/v1/workloads/{workload}/checkpoint", headers={**RIVAL, "Idempotency-Key": "x3"}),
@@ -460,6 +542,7 @@ def test_a_tenant_cannot_read_another_tenants_tracked_runs(plane: TestClient) ->
         "series": plane.get(
             "/api/v1/tracking/runs/wl_acme/series", params={**scope, "key": "loss", "x": "step"}, headers=RIVAL
         ),
+        "samples": plane.get("/api/v1/tracking/runs/wl_acme/samples", params={**scope, "key": "loss"}, headers=RIVAL),
         "histograms": plane.get(
             "/api/v1/tracking/runs/wl_acme/histograms", params={**scope, "key": "adv"}, headers=RIVAL
         ),
@@ -480,7 +563,7 @@ def test_a_tenant_cannot_read_another_tenants_tracked_runs(plane: TestClient) ->
 
     # The owner passes authorization; without a tracker the honest answer is 503, never 403.
     own = plane.get("/api/v1/tracking/runs", params=scope, headers=ACME)
-    assert own.status_code not in {401, 403, 404}, own.text
+    assert own.status_code == 503, own.text
 
 
 def test_a_tenant_cannot_reach_another_tenants_collaboration_or_compare_routes(plane: TestClient) -> None:
@@ -569,6 +652,15 @@ def test_a_tenant_cannot_submit_into_another_tenants_scope(plane: TestClient) ->
             },
             headers={**RIVAL, "Idempotency-Key": "s1"},
         ),
+        "capacity": plane.post(
+            "/api/v1/capacity/resolve",
+            json={
+                "org_id": "acme",
+                "project_id": "research",
+                "capacity": {"accelerator_type": "v6e-8", "zone": "us-east5-a", "capacity_class": "spot"},
+            },
+            headers=RIVAL,
+        ),
         "estimate": plane.post(
             "/api/v1/workloads/estimate",
             json={
@@ -620,6 +712,324 @@ def test_a_tenant_cannot_submit_into_another_tenants_scope(plane: TestClient) ->
 
     for name, response in submissions.items():
         assert response.status_code in {403, 422}, f"{name} placed work into another tenant: {response.status_code}"
+
+
+def test_a_tenant_cannot_watch_or_acknowledge_another_tenants_workload(plane: TestClient) -> None:
+    scope = {"org_id": "acme", "project_id": "research"}
+    workload = _submit(plane, ACME, "acme", "watched")
+    watch = plane.post(
+        "/api/v1/watches",
+        json={**scope, "workload_id": workload},
+        headers={**ACME, "Idempotency-Key": "subscribe"},
+    )
+    assert watch.status_code == 201, watch.text
+    watch_id = watch.json()["watch_id"]
+    cancel = plane.post(f"/api/v1/workloads/{workload}/cancel", headers={**ACME, "Idempotency-Key": "cancel"})
+    assert cancel.status_code == 200, cancel.text
+    alerts = plane.get("/api/v1/alerts", params={**scope, "watch_id": watch_id}, headers=ACME)
+    assert alerts.status_code == 200, alerts.text
+    (alert,) = alerts.json()["alerts"]
+    assert alert["action"] == "workload.cancel_requested" and not alert["acknowledged"]
+    ack = f"/api/v1/alerts/{alert['alert_id']}/ack"
+    stop = f"/api/v1/watches/{watch_id}"
+
+    # Neither claiming the victim's scope nor presenting real IDs inside an authorized scope works.
+    for org, denied in (("acme", 403), ("rival", 404)):
+        target = {**scope, "org_id": org}
+        subscribe = plane.post(
+            "/api/v1/watches",
+            json={**target, "workload_id": workload},
+            headers={**RIVAL, "Idempotency-Key": "subscribe"},
+        )
+        assert subscribe.status_code == denied
+        listing = plane.get("/api/v1/watches", params={**target, "workload_id": workload}, headers=RIVAL)
+        assert listing.status_code == denied
+        change = plane.post(f"{stop}/delivery", json={**target, "action": "mute"}, headers=RIVAL)
+        assert change.status_code == denied
+        assert plane.get("/api/v1/alerts", params={**target, "watch_id": watch_id}, headers=RIVAL).status_code == denied
+        assert plane.post(ack, params=target, headers=RIVAL).status_code == denied
+        assert plane.delete(stop, params=target, headers=RIVAL).status_code == denied
+
+    acknowledged = plane.post(ack, params=scope, headers=ACME)
+    assert acknowledged.status_code == 200 and acknowledged.json()["replayed"] is False
+    stopped = plane.delete(stop, params=scope, headers=ACME)
+    assert stopped.status_code == 200 and stopped.json()["replayed"] is False
+
+
+# --------------------------------------------------------------------------- saved workflows
+
+
+def test_team_workflows_and_their_evaluations_stay_inside_the_project(plane: TestClient) -> None:
+    # Register only a placement target: launch and evaluation create pending records, not live jobs.
+    resources = {"cpu": 112, "memory_gib": 192, "tpu": 16}
+    pool = plane.post(
+        "/api/v1/capacity-pools",
+        headers={**ADMIN, "Idempotency-Key": "pool"},
+        json={
+            "id": "test-pool",
+            "fleet_name": "main",
+            "node_type": "v5litepod-16",
+            "accelerator_type": "v5litepod-16",
+            "provider": "gcp",
+            "provider_project": "test-project",
+            "region": "us-central1",
+            "zone": "us-central1-a",
+            "agent_endpoint": "http://127.0.0.1:9100",
+            "capacity": resources,
+            "allocatable": resources,
+        },
+    )
+    assert pool.status_code == 200, pool.text
+    scope = {"org_id": "acme", "project_id": "research"}
+    config = {
+        **scope,
+        "elarge_config": {"model": {"name_or_path": "acme/model"}, "actions": [{"serve": {"port": 8000}}]},
+        "runtime": {"install_mode": "preinstalled"},
+        "hardware": {"fleet": "main", "shape": "v5litepod-16"},
+    }
+    for action in ("validate", "render"):
+        path = f"/api/v1/easydel/{action}"
+        assert plane.post(path, headers=RIVAL, json=config).status_code == 403
+        own = plane.post(path, headers=ACME, json=config)
+        assert own.status_code == 200, own.text
+        if action == "validate":
+            assert own.json()["valid"] is True
+
+    workflows = "/api/v1/workflows"
+    body = {**config, "name": "acme-serve", "visibility": "team"}
+    assert plane.post(workflows, headers=RIVAL, json=body).status_code == 403
+    created = plane.post(workflows, headers=ACME, json=body)
+    assert created.status_code == 201, created.text
+    workflow_id = created.json()["workflow"]["id"]
+    path = f"{workflows}/{workflow_id}"
+    updated = plane.patch(path, headers=ACME, json={"environment": {"MODEL_REVISION": "second"}})
+    assert updated.status_code == 200 and updated.json()["created_new_revision"], updated.text
+    launched = plane.post(f"{path}/launch", headers=ACME, json={})
+    assert launched.status_code == 201, launched.text
+    evaluation = {"inference_workflow_id": workflow_id, "benchmarks": ["aime25"]}
+    preview = plane.post(f"{workflows}/eval-kickoff/preview", headers=ACME, json={**scope, **evaluation})
+    assert preview.status_code == 200, preview.text
+    kickoff = plane.post(f"{workflows}/eval-kickoff", headers=ACME, json=evaluation)
+    assert kickoff.status_code == 201, kickoff.text
+
+    assert plane.get(workflows, params=scope, headers=RIVAL).status_code == 403
+    assert plane.get(workflows, headers=RIVAL).json()["items"] == []
+    assert [row["id"] for row in plane.get(workflows, headers=ACME).json()["items"]] == [workflow_id]
+    assert plane.get("/api/v1/evaluations", params=scope, headers=RIVAL).status_code == 403
+    evaluations = plane.get("/api/v1/evaluations", params=scope, headers=ACME)
+    assert [row["workload_id"] for row in evaluations.json()["items"]] == [kickoff.json()["workload"]["id"]]
+    detail = f"/api/v1/evaluations/{kickoff.json()['workload']['id']}"
+    assert plane.get(detail, params=scope, headers=ACME).status_code == 200
+    assert plane.get(detail, params=scope, headers=RIVAL).status_code == 403
+    assert plane.get(detail, params={**scope, "org_id": "rival"}, headers=RIVAL).status_code == 404
+    for suffix in ("", "/revisions", "/revisions/1", "/diff", "/launches"):
+        assert plane.get(path + suffix, headers=RIVAL).status_code == 404, suffix
+        own = plane.get(path + suffix, headers=ACME)
+        assert own.status_code == 200, own.text
+        if suffix == "/launches":
+            assert [row["launch"]["id"] for row in own.json()["launches"]] == [launched.json()["launch"]["id"]]
+
+    # A writable destination must not be enough to copy or evaluate a foreign source.
+    target = {"target_org_id": "rival", "target_project_id": "research"}
+    assert plane.post(f"{path}/fork", headers=RIVAL, json=target).status_code == 404
+    foreign_eval = {**evaluation, "org_id": "rival", "project_id": "research"}
+    assert plane.post(f"{workflows}/eval-kickoff/preview", headers=RIVAL, json=foreign_eval).status_code == 404
+    assert plane.post(f"{workflows}/eval-kickoff", headers=RIVAL, json=foreign_eval).status_code == 404
+    assert plane.post(f"{path}/launch", headers=RIVAL, json={}).status_code == 404
+    assert plane.patch(path, headers=RIVAL, json={"name": "hijacked"}).status_code == 404
+    assert plane.delete(path, headers=RIVAL).status_code == 404
+    original = plane.get(path, headers=ACME).json()["workflow"]
+    assert original["name"] == body["name"] and not original["archived"]
+    assert original["launch_count"] == 1 and original["fork_count"] == 0
+
+
+# --------------------------------------------------------------------------- managed inference
+
+
+_DEPLOYMENTS = "/api/v1/inference/deployments"
+
+
+def _deployment_body(org: str) -> dict[str, object]:
+    return {
+        "org_id": org,
+        "project_id": "research",
+        "name": f"{org} serving",
+        "slug": f"{org}-serving",
+        "engine_spec": {"engine": "esurge", "model": f"{org}/model", "served_model_name": f"{org}-model"},
+        "capacity_policy": {"shape": "v6e-8", "zones": ["us-central2-b"]},
+    }
+
+
+@pytest.fixture
+def deployment(plane: TestClient) -> dict[str, str]:
+    body = _deployment_body("acme")
+    assert plane.post(_DEPLOYMENTS, headers=RIVAL, json=body).status_code == 403
+    result = plane.post(_DEPLOYMENTS, headers=ACME, json=body)
+    assert result.status_code == 201, result.text
+    dep = result.json()["deployment"]
+    return {
+        "id": dep["id"],
+        "slug": dep["slug"],
+        "model": dep["engine_spec"]["served_model_name"],
+        "api_key": result.json()["api_key"],
+    }
+
+
+def _sign_in_operator(client: TestClient, subject: str, org: str) -> None:
+    # Interactive review requires a real same-origin session, not a development header.
+    client.cookies.clear()
+    invite = client.post(
+        "/api/v1/team/invites",
+        headers=ADMIN,
+        json={
+            "subject": subject,
+            "email": f"{subject}@example.com",
+            "role": "project_operator",
+            "org_id": org,
+            "project_id": "research",
+        },
+    )
+    assert invite.status_code == 201, invite.text
+    accepted = client.post("/api/v1/team/invites/accept", json={"token": invite.json()["token"], "password": PASSWORD})
+    assert accepted.status_code == 200 and client.cookies
+    client.headers["Origin"] = ORIGIN
+
+
+def test_an_interactive_operator_cannot_approve_another_tenants_deployments() -> None:
+    client = _client(public_url=ORIGIN)
+    _sign_in_operator(client, "alice", "acme")
+    created = client.post(_DEPLOYMENTS, json=_deployment_body("acme"))
+    assert created.status_code == 201, created.text
+    dep = created.json()["deployment"]
+    _sign_in_operator(client, "mallory", "rival")
+    reviewer = {"expected_subject": "mallory", "org_id": "acme", "project_id": "research"}
+    deployment = {
+        **reviewer,
+        "name": "New deployment",
+        "slug": "new-deployment",
+        "engine_spec": {"workflow_id": "acme-serve", "workflow_version": 1},
+        "capacity_policy": {"fleet": "research", "shape": "v6e-8", "pods": 1},
+        "autoscale_policy": {"min_replicas": 1, "target_replicas": 1, "max_replicas": 2},
+        "max_hourly_cost": 32,
+    }
+    change = {
+        **reviewer,
+        "action": "pause",
+        "deployment_id": dep["id"],
+        "revision": dep["revision"],
+        "updated_at": dep["updated_at"],
+    }
+    assert client.post("/api/v1/inference/deployment-approvals", json=deployment).status_code == 403
+    assert client.post("/api/v1/inference/lifecycle-approvals", json=change).status_code == 403
+
+
+def test_team_capacity_reads_are_scoped_and_changes_require_fleet_admin() -> None:
+    client = _client(public_url=ORIGIN)
+    workload = _submit(client, ACME, "acme", "acme-booking")
+    _sign_in_operator(client, "mallory", "rival")
+    reservations = "/api/v1/team/reservations"
+    grants = "/api/v1/team/local-grants"
+    scope = {"org_id": "acme", "project_id": "research"}
+    assert client.get(reservations, params={**scope, "org_id": "rival"}).status_code == 200
+    assert client.get(reservations, params=scope).status_code == 403
+    assert client.get(grants).status_code == 200
+    assert client.get(grants, params={"subject": "alice"}).status_code == 403
+
+    booking = {**RESERVATION_SPEC, **scope, "workload_id": workload}
+    review = {**scope, "expected_subject": "mallory", "confirm": True}
+    start = datetime.now(UTC) + timedelta(minutes=5)
+    grant = {
+        **scope,
+        "subject": "alice",
+        "fleet": "west",
+        "shape": "v6e-8",
+        "reason": "extra capacity",
+        "starts_at": start.isoformat(),
+        "expires_at": (start + timedelta(hours=2)).isoformat(),
+        "tpu_quota_delta": 8,
+    }
+    for path, body in (
+        (f"{reservations}/preview", booking),
+        (reservations, {**booking, **review, "expected_template_fingerprint": "template"}),
+        (f"{reservations}/book_1/cancel", {**review, "expected_revision": 1}),
+        (f"{grants}/preview", grant),
+        (grants, {"spec": grant, "expected_subject": "mallory"}),
+        (f"{grants}/grant_1/revoke", {"expected_subject": "mallory", "expected_revision": 1}),
+    ):
+        response = client.post(path, headers={"Idempotency-Key": path}, json=body)
+        assert response.status_code == 403, (path, response.text)
+
+
+def test_inference_management_stays_inside_the_project(plane: TestClient, deployment: dict[str, str]) -> None:
+    # A real provisioning record, never assigned a worker or upstream endpoint.
+    replica = asyncio.run(plane.app.state.service.spawn_inference_replica(deployment["id"]))
+    assert replica is not None
+    path = f"{_DEPLOYMENTS}/{deployment['id']}"
+    scope = {"org_id": "acme", "project_id": "research"}
+    for params in ({}, scope):
+        listed = plane.get(_DEPLOYMENTS, params=params, headers=RIVAL)
+        assert listed.status_code == 200 and listed.json() == []
+    own = plane.get(_DEPLOYMENTS, headers=ACME)
+    assert [row["deployment"]["id"] for row in own.json()] == [deployment["id"]]
+
+    attempts = {
+        "detail": plane.get(path, headers=RIVAL),
+        "decisions": plane.get(f"{path}/decisions", headers=RIVAL),
+        "update": plane.patch(path, json={"name": "hijacked"}, headers=RIVAL),
+        "scale": plane.post(f"{path}/scale", json={"desired_replicas": 2}, headers=RIVAL),
+        "pause": plane.post(f"{path}/pause", headers=RIVAL),
+        "resume": plane.post(f"{path}/resume", headers=RIVAL),
+        "reveal": plane.post(f"{path}/api-key/reveal", headers=RIVAL),
+        "rotate": plane.post(f"{path}/api-key/rotate", headers=RIVAL, json={}),
+        "drain": plane.post(f"{path}/replicas/{replica.replica_id}/drain", headers=RIVAL, json={}),
+        "delete": plane.delete(path, headers=RIVAL),
+    }
+    for name, response in attempts.items():
+        assert response.status_code == 403, name
+    detail = plane.get(path, headers=ACME)
+    assert detail.status_code == 200 and detail.json()["can_manage"]
+    assert [r["replica_id"] for r in detail.json()["replicas"]] == [replica.replica_id]
+    assert plane.get(f"{path}/decisions", headers=ACME).status_code == 200
+    assert plane.post(f"{path}/api-key/reveal", headers=ACME).json()["api_key"] == deployment["api_key"]
+
+
+def test_inference_router_filters_models_and_rejects_foreign_requests(
+    plane: TestClient, deployment: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep real credential and deployment resolution; intercept only the final forwarding boundary.
+    proxy = AsyncMock(return_value=Response(status_code=204))
+    monkeypatch.setattr(plane.app.state.inference_router, "route_and_proxy", proxy)
+    rival = plane.post(_DEPLOYMENTS, headers=RIVAL, json=_deployment_body("rival"))
+    assert rival.status_code == 201, rival.text
+    rival_id = rival.json()["deployment"]["id"]
+    rival_key = {"Authorization": f"Bearer {rival.json()['api_key']}"}
+    unified = "/inference/v1"
+    for headers in (RIVAL, rival_key):
+        listed = plane.get(f"{unified}/models", headers=headers)
+        assert listed.status_code == 200, listed.text
+        assert [(m["id"], m["eyvan_deployment_id"]) for m in listed.json()["data"]] == [("rival-model", rival_id)]
+    for prefix in (unified, f"/inference/{deployment['slug']}/v1", f"/inference/{deployment['id']}/v1"):
+        models = plane.get(f"{prefix}/models", headers=ACME)
+        assert models.status_code == 200, models.text
+        assert [(m["id"], m["eyvan_deployment_id"]) for m in models.json()["data"]] == [
+            (deployment["model"], deployment["id"])
+        ]
+        if prefix != unified:
+            assert plane.get(f"{prefix}/models", headers=RIVAL).status_code == 404
+            assert plane.get(f"{prefix}/models", headers=rival_key).status_code == 403
+        for action in _INFERENCE_ACTIONS:
+            path = f"{prefix}/{action}"
+            body = {"model": deployment["model"]}
+            denied = plane.post(path, headers=RIVAL, json=body)
+            assert denied.status_code == 404 and denied.json()["error"]["type"] == "not_found_error", path
+            # A valid deployment key can neither select a foreign model nor override its scope via the URL.
+            wrong_key = plane.post(path, headers=rival_key, json=body)
+            assert wrong_key.status_code == (404 if prefix == unified else 403), path
+            proxy.assert_not_called()
+            assert plane.post(path, headers=ACME, json=body).status_code == 204, path
+            proxy.assert_awaited_once()
+            assert proxy.await_args.kwargs["deployment"].id == deployment["id"]
+            proxy.reset_mock()
 
 
 # --------------------------------------------------------------------------- governance

@@ -10,6 +10,11 @@ unsupported interpreter declarations are refused. Native bootstrap selects a
 supported host interpreter, or reports that `runtime.python` must be set when
 none is available.
 
+**Using a team plane?** If the operator has already configured a matching pool
+or [automatic Spot capacity](operate.md#automatic-spot-tpu-capacity), sign in
+and [request a TPU by shape and zone](reference/sdk-and-cli.md#3-execute--init-contracts).
+You don't need to install an agent, apply a fleet, or run your own plane.
+
 ## Ask before you start
 
 Ask `doctor` for all applicable startup refusals before starting the server:

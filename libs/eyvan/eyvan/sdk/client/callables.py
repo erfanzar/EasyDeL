@@ -677,7 +677,7 @@ class EyvanCallableSubmitter(tp.Generic[R]):
             return None
         try:
             pools = self.client.list_capacity(
-                org_id=request.org_id, project_id=request.project_id, accelerator_type=request.tpu.type
+                org_id=request.org_id, project_id=request.project_id, accelerator_type=request.tpu.type, legacy_only=True
             )
         except (EyvanHTTPError, EyvanUnavailableError):
             return None
@@ -688,7 +688,7 @@ class EyvanCallableSubmitter(tp.Generic[R]):
 
     def _fleet_owning_pool(self, request: CallableSubmission) -> str | None:
         try:
-            pools = self.client.list_capacity(org_id=request.org_id, project_id=request.project_id)
+            pools = self.client.list_capacity(org_id=request.org_id, project_id=request.project_id, legacy_only=True)
         except (EyvanHTTPError, EyvanUnavailableError):
             return None
         owners = {pool.fleet for pool in pools if pool.pool == request.fleet and pool.fleet != request.fleet}
@@ -720,6 +720,8 @@ class EyvanCallableSubmitter(tp.Generic[R]):
                 project_id=request.project_id,
                 pods=tpu.pods,
                 capacity_class=capacity_class,
+                capacity=request.capacity,
+                capacity_fingerprint=request.capacity_fingerprint,
                 name=request.callable_name[:200],
                 metadata=metadata,
                 secret_mounts=tpu.secret_mounts,
@@ -744,7 +746,8 @@ class EyvanCallableSubmitter(tp.Generic[R]):
             return submit(tpu.capacity_class, key)
         except EyvanHTTPError as error:
             if (
-                _placement_error(error, config=tpu) is not None
+                request.capacity is not None
+                or _placement_error(error, config=tpu) is not None
                 or (substitute := self._reserved_substitute(request, error)) is None
             ):
                 raise
@@ -765,7 +768,9 @@ class EyvanCallableSubmitter(tp.Generic[R]):
             placement_error = _placement_error(error, config=request.tpu)
             if placement_error is None:
                 raise
-            owner = None if placement_error.available_accelerator_types else self._fleet_owning_pool(request)
+            if request.capacity is not None or placement_error.available_accelerator_types:
+                raise placement_error from None
+            owner = self._fleet_owning_pool(request)
             if owner is None:
                 raise placement_error from None
             self._terminal_output.note(

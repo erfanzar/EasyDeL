@@ -31,6 +31,8 @@ from eyvan.server.service._inference_helpers import (
     replica_endpoint_for_metrics,
     resolve_cell_head_ip,
 )
+from eyvan.server.service._inference_preview import _load_exclusion, _status
+from eyvan.server.service.errors import ConflictError
 from eyvan.server.service.state import TERMINAL_WORKLOAD_STATES
 
 _Dep: tp.TypeAlias = rec.InferenceDeploymentRecord
@@ -47,6 +49,7 @@ _RS = rec.InferenceReplicaState
 _DK = rec.InferenceDecisionKind
 _DS = rec.InferenceDeploymentState
 _READY_STATES = frozenset({_RS.READY, _RS.PREEMPTION_WARN})
+_SCRAPE_STATES = frozenset({_DS.ACTIVE, _DS.PAUSED})
 _WARMING_STATES = frozenset({_RS.PROVISIONING, _RS.WARMING})
 _RETIRING_STATES = frozenset({_RS.DRAINING, _RS.REPLACING})
 _INACTIVE_STATES = _RETIRING_STATES | frozenset({_RS.TERMINATED})
@@ -216,6 +219,49 @@ def _parse_cell_interruption_notice(raw: object, *, now: datetime) -> rec.HostIn
     )
 
 
+def _replica_fence(dep: _Dep, rep: _Rep) -> dict[str, object]:
+    return dict(
+        expected_deployment=dep,
+        expected_revision=rep.deployment_revision,
+        expected_cell_id=rep.cell_id,
+        expected_endpoint_url=rep.endpoint_url,
+        expected_workload_generation=rep.workload_generation,
+        expected_states=frozenset({rep.state}),
+    )
+
+
+def _lifecycle_signal(dep: _Dep, rep: _Rep) -> inf_policy.InterruptionSignal | None:
+    notice = rep.interruption_notice
+    if notice is None:
+        return None
+    if dep.reviewed_hourly_limit is not None and notice.kind is rec.InterruptionKind.OPERATOR_DRAIN:
+        # A zero notice window means stop admission now, not cancel calls now.
+        return inf_policy.InterruptionSignal(notice.kind.value, notice.detected_at, detail=notice.detail)
+    return inf_policy.InterruptionSignal(
+        notice.kind.value, notice.detected_at, notice.deadline_at, notice.notice_window_s, notice.detail
+    )
+
+
+def _drain_load(dep: _Dep, rep: _Rep, now: datetime) -> int:
+    t = rep.telemetry
+    if rep.deployment_revision != dep.revision and rep.state is _RS.DRAINING:
+        # Never probe retired endpoints with the new key. Wait for the bounded deadline instead.
+        return 1
+    if dep.reviewed_hourly_limit is None or rep.state is not _RS.DRAINING:
+        return t.running_requests
+    # The planner only distinguishes empty from nonempty. Unknown is busy until the deadline;
+    # pre-drain readings cannot prove that the last admitted request has finished.
+    if (
+        rep.drain_started_at is None
+        or t.observed_at is None
+        or t.observed_at <= rep.drain_started_at
+        or _status(t, now, dep.autoscale_policy.telemetry_staleness_s) != "fresh"
+        or not {"running_requests", "waiting_requests"}.issubset(t.observed_metrics)
+    ):
+        return 1
+    return t.running_requests + t.waiting_requests
+
+
 class _ControllerInference:
     """Leader-elected managed inference reconciliation loops."""
 
@@ -233,7 +279,8 @@ class _ControllerInference:
         total = 0
         with trace_span(span):
             for dep in await self._cached_inference_deployments():
-                total += await fn(dep)
+                if dep.state is not _DS.DELETED:
+                    total += await fn(dep)
         return total
 
     async def _sync_cell_ingress_ports_best_effort(self, cell: _Cell, dep: _Dep, *, force: bool = False) -> None:
@@ -304,23 +351,24 @@ class _ControllerInference:
                 continue
             wl = workloads.get(r.replica_id)
             cell = cells.get(r.replica_id)
+            fence = _replica_fence(dep, r)
             if wl is None or wl.state in TERMINAL_WORKLOAD_STATES:
-                await apply(r.replica_id, state=_RS.TERMINATED)
-                self._clear_probe_error(r.replica_id)
-                updates += 1
+                if await apply(r.replica_id, state=_RS.TERMINATED, **fence) is not None:
+                    self._clear_probe_error(r.replica_id)
+                    updates += 1
                 continue
 
             lost_lease = wl.lease_id is None or cell is None
-            retiring = r.state in _RETIRING_STATES
+            # Retirement belongs to one workload generation. Adopting a new generation
+            # must clear the old drain and deadline in the same fenced write.
+            generation_changed = wl.generation != r.workload_generation
+            retiring = r.state in _RETIRING_STATES and not generation_changed
             dirty = (
                 any(x is not None for x in (r.cell_id, r.endpoint_url, r.interruption_notice))
                 or r.state is not _RS.PROVISIONING
             )
-            reset = (not retiring) and (
-                (cell is not None and r.cell_id is not None and cell.id != r.cell_id)
-                or wl.generation != r.workload_generation
-                or (lost_lease and dirty)
-            )
+            moved = cell is not None and r.cell_id is not None and cell.id != r.cell_id
+            reset = generation_changed or (not retiring and (moved or (lost_lease and dirty)))
             if lost_lease and not retiring:
                 next_cid = next_zone = None
             else:
@@ -347,16 +395,24 @@ class _ControllerInference:
             )
             cur_state = (r.cell_id, r.zone, r.endpoint_url, r.state, r.workload_generation)
             if reset or (next_cid, next_zone, next_ep, next_state, wl.generation) != cur_state:
-                extra = {**_RESET_KWARGS, "telemetry": rec.InferenceReplicaTelemetry()} if reset else {}
-                await apply(
+                extra = _RESET_KWARGS.copy() if reset else {}
+                if reset or (
+                    dep.reviewed_hourly_limit is not None
+                    and (next_cid, next_ep, wl.generation) != (r.cell_id, r.endpoint_url, r.workload_generation)
+                ):
+                    extra["telemetry"] = rec.InferenceReplicaTelemetry()
+                updated = await apply(
                     r.replica_id,
                     state=next_state,
                     workload_generation=wl.generation,
                     cell_id=next_cid,
                     zone=next_zone,
                     endpoint_url=next_ep,
+                    **fence,
                     **extra,
                 )
+                if updated is None:
+                    continue
                 if reset:
                     self._notify_replica_draining(dep.id, r.replica_id)
                 updates += 1
@@ -378,14 +434,15 @@ class _ControllerInference:
                         notice_window_s=0,
                         detail=f"backing cell {cell.id!r} entered {cell.state.value}",
                     )
-                if notice is not None:
-                    await self.service.record_replica_interruption(
+                if notice is not None and notice != r.interruption_notice:
+                    recorded = await self.service.record_replica_interruption(
                         replica_id=r.replica_id,
                         notice=notice,
                         expected_cell_id=cell.id,
                         expected_workload_generation=wl.generation,
                     )
-                    updates += 1
+                    if recorded is not None and recorded.interruption_notice == notice:
+                        updates += 1
         return updates
 
     async def scrape_inference_telemetry_once(self, *, now: datetime | None = None) -> int:
@@ -394,21 +451,31 @@ class _ControllerInference:
         timeout_s = float(getattr(self.settings, "inference_telemetry_timeout_s", 4.0))
         scraped = 0
         with trace_span("eyvan.controller.inference_scrape_telemetry"):
-            active = [d for d in await self._cached_inference_deployments() if d.state in {_DS.ACTIVE, _DS.PAUSED}]
-            if not active:
-                return 0
+            active = []
             tasks: list[tuple[_Dep, _Rep, str | None, _Cell | None]] = []
-            for dep in active:
+            for dep in await self._cached_inference_deployments():
+                drain_only = dep.state not in _SCRAPE_STATES
+                if drain_only and (dep.reviewed_hourly_limit is None or dep.state is _DS.DELETED):
+                    continue
                 async with self._read_session() as tx:
-                    replicas = await tx.list_inference_replicas(dep.id)
+                    replicas = [
+                        r for r in await tx.list_inference_replicas(dep.id) if r.deployment_revision == dep.revision
+                    ]
+                    if drain_only:
+                        replicas = [r for r in replicas if r.state is _RS.DRAINING and r.endpoint_url]
+                        if not replicas:
+                            continue
                     cells = {
                         cid: c for r in replicas if (cid := r.cell_id) and (c := await tx.get_cell(cid)) is not None
                     }
                 try:
-                    api_key = await self.service.open_inference_deployment_key_internal(dep.id)
+                    api_key = await self.service.open_inference_telemetry_key_internal(dep.id, revision=dep.revision)
                 except Exception as exc:
                     logger.warning("failed to unseal shared API key for inference deployment %s: %s", dep.id, exc)
-                    api_key = None
+                    continue
+                if not api_key:
+                    continue
+                active.append(dep)
                 tasks.extend(
                     (dep, r, api_key, cells.get(r.cell_id or ""))
                     for r in replicas
@@ -428,7 +495,9 @@ class _ControllerInference:
             if callable(record_sample := getattr(self.service, "record_inference_telemetry_sample", None)):
                 for dep in active:
                     async with self._read_session() as tx:
-                        latest = await tx.list_inference_replicas(dep.id)
+                        latest = [
+                            r for r in await tx.list_inference_replicas(dep.id) if r.deployment_revision == dep.revision
+                        ]
                     tels = [r.telemetry for r in latest if r.state in _SAMPLE_STATES]
                     means = {
                         k: (
@@ -462,22 +531,24 @@ class _ControllerInference:
     ) -> bool:
         prev = rep.telemetry
         apply = self.service.apply_inference_replica_update
-        cas = dict(
-            expected_cell_id=rep.cell_id,
-            expected_endpoint_url=rep.endpoint_url,
-            expected_workload_generation=rep.workload_generation,
-            expected_states=frozenset({rep.state}),
-        )
+        cas = _replica_fence(dep, rep)
         if res.ok and res.sample is not None:
             s = res.sample
+            observed_at = now
+            if dep.reviewed_hourly_limit is not None and s.observed_at is not None:
+                # A cached sample isn't a new observation merely because the scrape just completed.
+                observed_at = s.observed_at
+                if observed_at.utcoffset() is None or observed_at > now:
+                    return False
             promote = rep.state in _WARMING_STATES
             fields = {
+                "observed_metrics": tuple(sorted(s.observed_metrics)),
                 "running_requests": s.running_requests,
                 "waiting_requests": s.waiting_requests,
                 "active_tokens": s.active_tokens,
                 "consecutive_health_failures": 0,
                 "last_probe_error": None,
-                "observed_at": now,
+                "observed_at": observed_at,
                 **{k: v for k in _OPTIONAL_TEL_FIELDS if (v := getattr(s, k)) is not None},
             }
             ready_at = now if promote and rep.ready_at is None else rep.ready_at
@@ -503,7 +574,23 @@ class _ControllerInference:
             )
         else:
             upd = {"last_probe_error": err} if prev.last_probe_error != err else None
+        if upd is not None:
+            upd["observed_metrics"] = ()
         return upd is not None and await apply(rep.replica_id, telemetry=prev.model_copy(update=upd), **cas) is not None
+
+    async def _try_spawn_replica(self, dep: _Dep, reason: str, *, predecessor: _Rep | None = None) -> _Rep | None:
+        try:
+            return await self.service.spawn_inference_replica(
+                dep.id,
+                expected_deployment=dep,
+                is_surge=predecessor is not None,
+                expected_predecessor=predecessor,
+                reason=reason,
+            )
+        except ConflictError as exc:
+            # Defer this spawn without losing an already claimed drain or blocking other deployments.
+            logger.warning("inference deployment %s replica spawn deferred: %s", dep.id, exc)
+            return None
 
     async def reconcile_inference_lifecycle_once(self, *, now: datetime | None = None) -> int:
         ts = now or utcnow()
@@ -525,7 +612,7 @@ class _ControllerInference:
         by_id = {r.replica_id: r for r in replicas}
         actions = 0
         for r in replicas:
-            if not (r.is_surge and r.replacing_replica_id):
+            if r.deployment_revision != dep.revision or not (r.is_surge and r.replacing_replica_id):
                 continue
             pred = by_id.get(r.replacing_replica_id)
             if (
@@ -533,22 +620,22 @@ class _ControllerInference:
                 or pred.state in {_RS.REPLACING, _RS.TERMINATED}
                 or (pred.replaced_by_replica_id != r.replica_id and pred.state in _WARMING_STATES | {_RS.READY})
             ):
-                await apply(r.replica_id, is_surge=False, replacing_replica_id=None)
-                actions += 1
+                promoted = await apply(r.replica_id, is_surge=False, replacing_replica_id=None, **_replica_fence(dep, r))
+                actions += int(promoted is not None)
 
         dp = dep.drain_policy
+        max_replicas = dep.autoscale_policy.max_replicas
+        if dep.reviewed_hourly_limit is not None:
+            # The lifecycle planner spends *both* spare steady slots and the surge allowance.
+            # Reviewed capacity is allocated only by ordinary count reconciliation.
+            max_replicas = 0
+            dp = dp.model_copy(update={"max_surge_replicas": 0})
         snapshots = [
             inf_policy.ReplicaLifecycleSnapshot(
                 **r.model_dump(include=_SNAPSHOT_FIELDS),
                 state=inf_policy.ReplicaLifecycleState(r.state.value),
-                interruption=(
-                    None
-                    if (n := r.interruption_notice) is None
-                    else inf_policy.InterruptionSignal(
-                        n.kind.value, n.detected_at, n.deadline_at, n.notice_window_s, n.detail
-                    )
-                ),
-                inflight_requests=r.telemetry.running_requests,
+                interruption=_lifecycle_signal(dep, r),
+                inflight_requests=_drain_load(dep, r, now),
                 consecutive_health_failures=r.telemetry.consecutive_health_failures,
                 workload_terminal=r.state is not _RS.TERMINATED
                 and ((wl := workloads.get(r.replica_id)) is None or wl.state in TERMINAL_WORKLOAD_STATES),
@@ -558,7 +645,7 @@ class _ControllerInference:
         planned = inf_policy.plan_replica_lifecycle_actions(
             snapshots,
             policy=inf_policy.DrainPolicyConfig(**dp.model_dump()),
-            max_replicas=dep.autoscale_policy.max_replicas,
+            max_replicas=max_replicas,
             now=now,
         )
         active_count = sum(1 for r in replicas if r.state not in _INACTIVE_STATES)
@@ -571,6 +658,7 @@ class _ControllerInference:
         ) -> None:
             await commit(
                 dep.id,
+                expected_deployment=dep,
                 kind=kind,
                 from_replicas=active_count,
                 to_replicas=to_rep,
@@ -581,41 +669,60 @@ class _ControllerInference:
 
         for action in planned:
             rid = action.replica_id
-            repl_id = None
-            if action.spawn_replacement and dep.state is _DS.ACTIVE:
-                spawned = await self.service.spawn_inference_replica(
-                    dep.id, is_surge=True, replacing_replica_id=rid, reason=action.reason
+            old_r = by_id[rid]
+            if (
+                old_r.deployment_revision != dep.revision
+                and action.kind is inf_policy.InterruptionActionKind.START_PREEMPTION_WARN
+            ):
+                # Count reconciliation drains obsolete workers without soft overlap.
+                continue
+            next_state = _RS(action.next_state.value)
+            fence = _replica_fence(dep, old_r)
+            # Claim the observed incarnation before spawning its replacement or notifying the router.
+            if action.kind is inf_policy.InterruptionActionKind.START_PREEMPTION_WARN:
+                if old_r.state is next_state:
+                    # The planner is retrying just the spawn. Check the fence without rewriting the warning.
+                    updated = await apply(rid, **fence)
+                else:
+                    updated = await apply(
+                        rid,
+                        state=next_state,
+                        soft_overlap_until=action.soft_overlap_until,
+                        drain_deadline_at=action.drain_deadline_at,
+                        **fence,
+                    )
+            elif action.kind is inf_policy.InterruptionActionKind.ENTER_DRAINING:
+                updated = await apply(
+                    rid, state=next_state, drain_started_at=now, drain_deadline_at=action.drain_deadline_at, **fence
                 )
+            elif action.kind is inf_policy.InterruptionActionKind.RETIRE_REPLICA:
+                updated = await apply(rid, state=next_state, cancel_workload=True, **fence)
+            else:
+                continue
+            if updated is None:
+                continue
+            if action.kind is inf_policy.InterruptionActionKind.RETIRE_REPLICA:
+                self._clear_probe_error(rid)
+            if next_state in _INACTIVE_STATES:
+                self._notify_replica_draining(dep.id, rid)
+
+            repl_id = None
+            if action.spawn_replacement and dep.state is _DS.ACTIVE and old_r.deployment_revision == dep.revision:
+                spawned = await self._try_spawn_replica(dep, action.reason, predecessor=updated)
                 if spawned is not None:
                     repl_id = spawned.replica_id
-                    old_r = by_id.get(rid)
                     kind = (
                         _DK.HEALTH_REPLACE
-                        if old_r and old_r.telemetry.consecutive_health_failures >= dp.unhealthy_failure_threshold
+                        if old_r.telemetry.consecutive_health_failures >= dp.unhealthy_failure_threshold
                         else _DK.PROACTIVE_REPLACE
                     )
                     await _commit(action, kind, active_count + 1, repl_id)
 
-            next_state = _RS(action.next_state.value)
-            if action.kind is inf_policy.InterruptionActionKind.START_PREEMPTION_WARN:
-                await apply(
-                    rid,
-                    state=next_state,
-                    soft_overlap_until=action.soft_overlap_until,
-                    drain_deadline_at=action.drain_deadline_at,
-                )
-            elif action.kind is inf_policy.InterruptionActionKind.ENTER_DRAINING:
-                await apply(rid, state=_RS.DRAINING, drain_started_at=now, drain_deadline_at=action.drain_deadline_at)
-                self._notify_replica_draining(dep.id, rid)
+            if action.kind is inf_policy.InterruptionActionKind.ENTER_DRAINING:
                 await _commit(action, _DK.DRAIN_START, max(0, active_count - 1), repl_id)
             elif action.kind is inf_policy.InterruptionActionKind.RETIRE_REPLICA:
-                await apply(rid, state=next_state, cancel_workload=True)
-                self._clear_probe_error(rid)
-                self._notify_replica_draining(dep.id, rid)
                 await _commit(action, _DK.RETIRE_REPLICA, active_count)
-            else:
-                continue
-            actions += 1
+            actions += int(next_state is not old_r.state or repl_id is not None)
         return actions
 
     async def autoscale_inference_deployments_once(self, *, now: datetime | None = None) -> int:
@@ -627,8 +734,15 @@ class _ControllerInference:
         if dep.state is not _DS.ACTIVE or not ap.enabled:
             return 0
         async with self._read_session() as tx:
-            replicas = await tx.list_inference_replicas(dep.id)
+            replicas = [r for r in await tx.list_inference_replicas(dep.id) if r.deployment_revision == dep.revision]
             decisions = await tx.list_inference_decisions(dep.id, limit=50)
+        # Match the reviewed preview: a failed/partial probe can retain old KV or report default zeros.
+        if dep.reviewed_hourly_limit is not None and any(
+            _load_exclusion(r.telemetry, now, ap.telemetry_staleness_s) is not None
+            for r in replicas
+            if r.state in _READY_STATES and not r.is_surge
+        ):
+            return 0
         loads = [
             inf_autoscale.AutoscaleReplicaLoad(
                 replica_id=r.replica_id,
@@ -662,8 +776,9 @@ class _ControllerInference:
             "mean_kv_utilization": dec.mean_kv_utilization,
         }
         next_state = _DS.SCALED_TO_ZERO if dec.kind is inf_autoscale.AutoscaleActionKind.SCALE_TO_ZERO else _DS.ACTIVE
-        await self.service.commit_inference_decision(
+        decision = await self.service.commit_inference_decision(
             dep.id,
+            expected_deployment=dep,
             kind=_AUTOSCALE_KIND_MAP[dec.kind],
             from_replicas=dec.from_replicas,
             to_replicas=dec.to_replicas,
@@ -672,7 +787,7 @@ class _ControllerInference:
             desired_replicas=dec.to_replicas,
             deployment_state=next_state,
         )
-        return 1
+        return int(decision is not None)
 
     async def reconcile_inference_replicas_once(self, *, now: datetime | None = None) -> int:
         ts = now or utcnow()
@@ -690,11 +805,23 @@ class _ControllerInference:
             if dep.state is _DS.ACTIVE and dep.desired_replicas > 0
             else 0
         )
-        steady = [r for r in replicas if not r.is_surge and r.state in _STEADY_STATES]
-        if len(steady) < target:
+        steady = []
+        retire = []
+        for r in replicas:
+            if r.state not in _STEADY_STATES:
+                continue
+            if r.deployment_revision != dep.revision:
+                retire.append(r)
+            elif not r.is_surge:
+                steady.append(r)
+        if len(steady) < target and not retire:
             reason = f"converging replica count from {len(steady)} to {target}"
-            for _ in range(target - len(steady)):
-                if await self.service.spawn_inference_replica(dep.id, is_surge=False, reason=reason) is None:
+            allocated = len(steady)
+            if dep.reviewed_hourly_limit is not None:
+                allocated = sum(r.state is not _RS.TERMINATED for r in replicas)
+            for _ in range(target - allocated):
+                spawned = await self._try_spawn_replica(dep, reason)
+                if spawned is None:
                     break
                 changes += 1
         elif len(steady) > target:
@@ -702,22 +829,32 @@ class _ControllerInference:
                 steady,
                 key=lambda r: (_DRAIN_RANK.get(r.state, 9), r.telemetry.running_requests, r.created_at, r.replica_id),
             )
+            retire.extend(cands[: len(steady) - target])
+        if retire:
             deadline = now + timedelta(seconds=dep.drain_policy.drain_timeout_s)
-            for v in cands[: len(steady) - target]:
+            for v in retire:
+                fence = _replica_fence(dep, v)
                 if v.state in _WARMING_STATES:
-                    await apply(v.replica_id, state=_RS.TERMINATED, cancel_workload=True)
+                    updated = await apply(v.replica_id, state=_RS.TERMINATED, cancel_workload=True, **fence)
                 else:
-                    await apply(v.replica_id, state=_RS.DRAINING, drain_started_at=now, drain_deadline_at=deadline)
-                self._notify_replica_draining(dep.id, v.replica_id)
-                changes += 1
+                    updated = await apply(
+                        v.replica_id,
+                        state=_RS.DRAINING,
+                        drain_started_at=now,
+                        drain_deadline_at=min(deadline, v.drain_deadline_at or deadline),
+                        **fence,
+                    )
+                if updated is not None:
+                    self._notify_replica_draining(dep.id, v.replica_id)
+                    changes += 1
 
         terminated = [r for r in replicas if r.state is _RS.TERMINATED]
         if len(terminated) > _MAX_RETAINED_TERMINATED_REPLICAS:
             terminated.sort(key=lambda r: (r.updated_at, r.replica_id))
             stale = terminated[: len(terminated) - _MAX_RETAINED_TERMINATED_REPLICAS]
-            for old in stale:
-                self._clear_probe_error(old.replica_id)
             async with self.repository.transaction() as tx:
                 for old in stale:
-                    await tx.delete_inference_replica(old.replica_id)
+                    if await tx.get_inference_replica(old.replica_id) == old:
+                        await tx.delete_inference_replica(old.replica_id)
+                        self._clear_probe_error(old.replica_id)
         return changes

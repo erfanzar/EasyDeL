@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from eyvan.domain.pricing import PriceKey, PriceSample, PricingCatalog
-from eyvan.records import CapacityPoolRecord, CellRecord, utcnow
+from eyvan.records import CapacityPoolRecord, CellRecord, ResourceLimits, utcnow
 
 ACCELERATOR_DIMENSIONS: tuple[str, ...] = ("tpu", "gpu")
 
@@ -38,13 +38,27 @@ class PriceDrift:
         return (self.observed_hourly_unit - self.expected_hourly_unit) / self.expected_hourly_unit
 
 
-def accelerator_unit_price(unit_prices: tp.Mapping[str, float]) -> tuple[str, Decimal] | None:
-    """Return the priced accelerator dimension and hourly Decimal price, if set."""
+def accelerator_unit_price(
+    unit_prices: tp.Mapping[str, float], *, capacity: ResourceLimits | None = None
+) -> tuple[str, Decimal] | None:
+    """When capacity is known, only count a rate for hardware the cell actually supplies."""
 
     for dim in ACCELERATOR_DIMENSIONS:
+        if capacity is not None and not getattr(capacity, dim):
+            continue
         if (price := unit_prices.get(dim)) is not None:
             return dim, Decimal(str(price))
     return None
+
+
+def has_capacity_price(cell: CellRecord) -> bool:
+    """CPU rates cover CPU-only supply, never a missing accelerator rate."""
+    capacity = cell.capacity
+    if capacity.tpu or capacity.gpu:
+        return (not capacity.tpu or cell.unit_prices.get("tpu", 0) > 0) and (
+            not capacity.gpu or cell.unit_prices.get("gpu", 0) > 0
+        )
+    return capacity.cpu > 0 and cell.unit_prices.get("cpu", 0) > 0
 
 
 def _price_key(record: CapacityPoolRecord | CellRecord) -> PriceKey:
@@ -64,7 +78,7 @@ def catalog_from_pools(pools: tp.Sequence[CapacityPoolRecord]) -> PricingCatalog
     catalog = PricingCatalog()
     observed_at = utcnow()
     for pool in pools:
-        priced = accelerator_unit_price(pool.unit_prices)
+        priced = accelerator_unit_price(pool.unit_prices, capacity=pool.capacity)
         if priced is None or not pool.accelerator_type:
             continue
         catalog.put(
@@ -85,7 +99,7 @@ def audit_price_drift(
     catalog = catalog_from_pools(pools)
     findings: list[PriceDrift] = []
     for cell in cells:
-        priced = accelerator_unit_price(cell.unit_prices)
+        priced = accelerator_unit_price(cell.unit_prices, capacity=cell.capacity)
         if priced is None or not cell.accelerator_type:
             continue
         try:

@@ -43,7 +43,10 @@ LOCAL_CONTROL_PLANE_CONVERSATIONS_SCHEMA_VERSION = 10
 LOCAL_CONTROL_PLANE_RESEARCH_SCHEMA_VERSION = 11
 LOCAL_CONTROL_PLANE_WORKFLOWS_SCHEMA_VERSION = 12
 LOCAL_CONTROL_PLANE_INFERENCE_SCHEMA_VERSION = 13
-LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = tuple(range(1, 14))
+LOCAL_CONTROL_PLANE_WATCH_SCHEMA_VERSION = 14
+LOCAL_CONTROL_PLANE_LOCAL_GRANT_SCHEMA_VERSION = 15
+LOCAL_CONTROL_PLANE_RESERVATION_SCHEMA_VERSION = 16
+LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS = tuple(range(1, LOCAL_CONTROL_PLANE_RESERVATION_SCHEMA_VERSION + 1))
 LOCAL_CONTROL_PLANE_V1_BACKUP_SUFFIX = ".v1.bak"
 LOCAL_CONTROL_PLANE_MAX_BYTES = 64 * 1024 * 1024
 _MAX_INT_DIGITS = 128
@@ -231,6 +234,10 @@ _COLLECTION_SPECS: tp.Final[tuple[_CollectionSpec, ...]] = (
     _spec("inference_deployments", 13, rec.InferenceDeploymentRecord, extra=_INF_EXTRA, refusal=_INF_REF),
     _spec("inference_replicas", 13, rec.InferenceReplicaRecord, "replica_id", "replica IDs", refusal=_INF_REF),
     _spec("inference_decisions", 13, rec.InferenceDecisionRecord, "key", "deployment/sequence keys", refusal=_INF_REF),
+    _spec("workload_watches", 14, rec.WorkloadWatchRecord),
+    _spec("alert_acks", 14, rec.AlertAcknowledgmentRecord),
+    _spec("local_grants", 15, rec.LocalGrantRecord),
+    _spec("cell_reservations", 16, rec.CellReservationRecord),
 )
 
 _SPECS_UP_TO: tp.Final[dict[int, tuple[_CollectionSpec, ...]]] = {
@@ -341,7 +348,7 @@ def _build_version_models() -> dict[int, type[_LocalControlPlaneDocumentBase]]:
 
     _mk("_LocalControlPlaneV1Document", 1, _LocalControlPlaneDocumentBase)
     prev = _mk("LocalControlPlaneDocument", 2, _LocalControlPlaneDocumentBase, inc_v1=True)
-    for ver in range(3, 14):
+    for ver in LOCAL_CONTROL_PLANE_READABLE_SCHEMA_VERSIONS[2:]:
         prev = _mk(f"LocalControlPlaneV{ver}Document", ver, prev)
     return models
 

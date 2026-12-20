@@ -442,6 +442,13 @@ _O_EXP = (_ch("--kind", ("experiment", "speedrun")), _flags("--subject +vis"))
 get("/api/v1/tracking/health", "Ask the plane whether it can reach its run tracker.", view="health", scoped=False)
 get("/api/v1/tracking/runs", "List tracked runs in the active org/project.", *_O_LIST, name="list", view="runs")
 get("/api/v1/tracking/runs/{run_id}", "Show run status, attempts, keys and drop counters.", name="show", view="show")
+get(
+    "/api/v1/tracking/runs/{run_id}/samples",
+    "Page one raw metric across ranks and attempts. Restart at offset 0 if the revision changes.",
+    _flags("--key!"),
+    _int("--limit", 100, 50),
+    _o("--offset", type=_R(0, 2**53 - 1), default=0, show_default=True),
+)
 get("/api/v1/tracking/runs/{run_id}/histograms", "Print one histogram key as JSON columns.", *_O_HIST, name="hist")
 get("/api/v1/tracking/runs/{run_id}/episodes/curve", "Print bucketed episode curve as JSON.", *_O_CURVE)
 get("/api/v1/tracking/runs/{run_id}/tables", "List table keys, or print one table as JSON.", *_O_TAB)

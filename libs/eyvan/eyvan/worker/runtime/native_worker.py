@@ -23,6 +23,8 @@ from eyvan._internal.trace_context import remote_trace_parent
 from eyvan.capacity.drivers.base import ExecutionDriver, ExecutionWorkloadReport, StaleMutationError
 from eyvan.records import NativeContainerConfig, NativeRuntimeConfig
 from eyvan.worker.agent import models as _m
+from eyvan.worker.device_metrics import DeviceSample, TpuSnapshot
+from eyvan.worker.device_probe import HostDeviceProbe, NativeDeviceProbeRequest
 from eyvan.worker.runtime import _runtime_common as _rc
 from eyvan.worker.runtime.local_process import LocalProcessExecutor
 from eyvan.worker.runtime.registry import ExecCapableExecutionDriver, IntrospectableExecutionDriver
@@ -64,6 +66,7 @@ def create_native_worker_app(
     runtime_container: NativeContainerConfig | None = None,
     container_artifact_mounts: tp.Sequence[str] = (),
     stager: AssetStageDriver | None = None,
+    tpu_snapshots: tp.Callable[[], tp.Sequence[TpuSnapshot]] | None = None,
 ) -> FastAPI:
     """Create one authenticated native execution-worker FastAPI application."""
     if executor is not None and (
@@ -134,6 +137,7 @@ def create_native_worker_app(
     app = FastAPI(title="Eyvan Native Worker", version="1.0.0", docs_url=None, redoc_url=None)
     app.state.executor = executor
     app.state.stager = stager
+    probe = HostDeviceProbe(tpu_snapshots)
 
     def authenticate_credentials(authorization: str | None = Header(default=None)) -> None:
         _rc.verify_bearer_credential(authorization, secret, detail="invalid native worker credential")
@@ -192,6 +196,10 @@ def create_native_worker_app(
     def _mutate(action: str, remote_id: str, body: _m.WorkloadMutationRequest) -> ExecutionWorkloadReport:
         getattr(executor, action)(remote_id, _context(body))
         return executor.status(remote_id)
+
+    @app.post(f"{w}/device-metrics", dependencies=auth)
+    def device_metrics(remote_id: str, body: NativeDeviceProbeRequest) -> list[DeviceSample]:
+        return probe.collect(executor, remote_id, body, fencing_token=body.fencing_token)
 
     @app.post(f"{w}/stop", dependencies=auth)
     def stop(remote_id: str, body: _m.WorkloadMutationRequest) -> ExecutionWorkloadReport:

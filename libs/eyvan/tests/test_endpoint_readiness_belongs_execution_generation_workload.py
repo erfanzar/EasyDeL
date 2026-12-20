@@ -59,7 +59,7 @@ async def _admit_on_fresh_cells(controller, replica, prefix):
             org_id=replica.org_id,
             project_id=replica.project_id,
             generation=replica.generation,
-            state=LeaseState.ACTIVE,
+            state=LeaseState.PENDING,
             resources=replica.spec.gang,
             fencing_token=f"fence-{cell.id}",
             group_id=prefix,
@@ -70,6 +70,8 @@ async def _admit_on_fresh_cells(controller, replica, prefix):
     )
     await controller.service.create_lease_group(controller._principal, leases, idempotency_key=prefix)
     await controller.service.transition_workload(controller._principal, replica.id, WorkloadState.DISPATCHING)
+    for lease in leases:
+        await controller.service.transition_lease(controller._principal, lease.id, LeaseState.ACTIVE)
     return await controller.service.transition_workload(controller._principal, replica.id, WorkloadState.RUNNING)
 
 

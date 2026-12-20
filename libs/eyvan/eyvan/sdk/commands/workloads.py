@@ -23,9 +23,9 @@ if tp.TYPE_CHECKING:
     from datetime import timedelta
 
     from eyvan import records as _rec
-    from eyvan._internal.json_types import JsonValue
+    from eyvan._internal.json_types import JsonObject, JsonValue
     from eyvan.sdk.client.idempotency import IdempotencyKeyFactory
-    from eyvan.sdk.commands.state import CliSession, WorkloadScope
+    from eyvan.sdk.commands.state import CliSession, RunTarget, WorkloadScope
     from eyvan.server.api import schemas as _sch
 
 WorkloadAction = tp.Literal["cancel", "checkpoint", "retry"]
@@ -369,6 +369,58 @@ class WorkloadCommandService:
         click.echo(f"  workspace  {size_mb}", err=True)
         return ws_ref_cls(uri=_imp("eyvan.artifacts.managed", "workspace_uri")(bundle.sha256), sha256=bundle.sha256)
 
+    def _resolve_spot(
+        self, scope: WorkloadScope, selector: str, *, zone: str, pods: int, duration: int
+    ) -> tuple[RunTarget, JsonObject, str]:
+        from eyvan._internal.json_types import model_json
+        from eyvan.capacity.intent import CapacityDecision, CapacityIntent
+        from eyvan.domain.accelerators import parse_tpu_accelerator_type
+        from eyvan.records import CapacityClass
+        from eyvan.sdk.commands.state import RunTarget
+
+        fleet, shape = RunTarget.split(selector)
+        if parse_tpu_accelerator_type(shape) is None or not re.fullmatch(r"[a-z][a-z0-9-]*\d-[a-z]", zone):
+            raise click.UsageError("--spot requires a TPU shape and an exact GCP --zone (for example us-east5-a)")
+        active = self.session.active_context
+        if fleet is None and active is not None and active.fleet is not None:
+            raise click.ClickException("An active fleet is configured; specify FLEET/TYPE explicitly for --spot.")
+        intent = CapacityIntent(
+            accelerator_type=shape,
+            zone=zone,
+            capacity_class=CapacityClass.SPOT,
+            pods=pods,
+            estimated_duration_seconds=duration,
+            fleet_name=fleet,
+        )
+        capacity = model_json(intent, exclude_none=True)
+        response = self.session.client.request(
+            "POST",
+            "/api/v1/capacity/resolve",
+            json={"org_id": scope.org_id, "project_id": scope.project_id, "capacity": capacity},
+            headers=self.session.workload_headers(scope),
+        )
+        decision = CapacityDecision.model_validate(response)
+        if decision.decision == "blocked" or decision.blocking_reasons:
+            raise click.ClickException("Spot capacity blocked: " + "; ".join(decision.blocking_reasons))
+        if (
+            not decision.fleet_name
+            or not decision.fingerprint
+            or not decision.pool_id
+            or decision.hourly_cost_usd is None
+            or decision.estimated_cost_usd is None
+        ):
+            raise click.ClickException("Incomplete capacity decision; refusing to submit.")
+        resolved = model_json(decision)
+        if any(resolved.get(k) != v for k, v in capacity.items()):
+            raise click.ClickException("Capacity decision does not match the requested placement.")
+        target = RunTarget.parse(shape, default_fleet=decision.fleet_name)
+        click.echo(
+            f"Spot {decision.decision}: {target.fleet}/{shape} in {zone}; "
+            f"${decision.hourly_cost_usd}/h, estimated ${decision.estimated_cost_usd}; supply not guaranteed.",
+            err=True,
+        )
+        return target, capacity, decision.fingerprint
+
     def run(
         self, *, target_value: str, org_id: str | None, project_id: str | None, command: tuple[str, ...], **opts: tp.Any
     ) -> int:
@@ -376,12 +428,26 @@ class WorkloadCommandService:
 
         val_err = _imp("pydantic", "ValidationError")
         scope = self.session.workload_scope(org_id=org_id, project_id=project_id)
-        default_fleet = None if "/" in target_value else self.default_fleet(scope)
+        dry_run = opts.pop("dry_run", False)
+        spot = opts.pop("spot", False)
         workspace = opts.pop("workspace", None)
         key = opts.pop("idempotency_key", None)
         wait = opts.pop("wait", True)
         try:
-            target = _imp("eyvan.sdk.commands.state", "RunTarget").parse(target_value, default_fleet=default_fleet)
+            if spot:
+                target, capacity, fingerprint = self._resolve_spot(
+                    scope,
+                    target_value,
+                    zone=opts["zone"],
+                    pods=opts["pods"],
+                    duration=opts["estimated_duration_seconds"],
+                )
+                if dry_run:
+                    return 0
+                opts.update(capacity=capacity, capacity_fingerprint=fingerprint)
+            else:
+                default_fleet = None if "/" in target_value else self.default_fleet(scope)
+                target = _imp("eyvan.sdk.commands.state", "RunTarget").parse(target_value, default_fleet=default_fleet)
             ws_ref = self._upload_workspace(workspace, scope, fleet_name=target.fleet) if workspace is not None else None
             req = _imp("eyvan.sdk.client.requests", "pool_workload_request")(
                 org_id=scope.org_id,
@@ -399,7 +465,8 @@ class WorkloadCommandService:
             raise click.ClickException(str(exc)) from exc
         headers = {**self.session.workload_headers(scope), "Idempotency-Key": self.keys.create("run", key)}
         path = f"/api/v1/fleets/{target.fleet}/node-types/{target.pool}/workloads"
-        resp = self.session.client.request("POST", path, json=_mjson(req), headers=headers)
+        payload = _imp("eyvan.sdk.client.requests", "pool_request_json")(req) if spot else _mjson(req)
+        resp = self.session.client.request("POST", path, json=payload, headers=headers)
         wid = resp.get("id") if isinstance(resp, dict) else None
         if not wait or not (isinstance(wid, str) and wid):
             self.renderer.emit(resp)
@@ -671,6 +738,8 @@ def _runtime_options() -> tp.Callable[[F], F]:
 @click.option("--tpu", "tpu_type", metavar="TYPE", help="TPU shape to run on, for example v6e-8.")
 @click.option("--gpu", "gpu_type", metavar="TYPE", help="GPU shape to run on, for example nvidia-tesla-a100.")
 @_flag("--cpu", "cpu_only", help_text="Run on CPU capacity.")
+@_flag("--spot", help_text="Resolve Spot TPU capacity in the exact --zone, allowing creation if needed.")
+@_flag("--dry-run", help_text="Preview --spot capacity and cost without submitting a job.")
 @_int_opt("--pods", default=1, help_text="Number of slices to allocate atomically.")
 @click.option("--chips", type=int, default=None, help="Run on this many chips of one TPU host.")
 @click.option("--chip-index", "chip_indexes", type=int, multiple=True, help="Global TPU chip index (repeatable).")
@@ -704,9 +773,16 @@ def run_workload(session: CliSession, **opts: tp.Any) -> None:
     if not command or target is None:
         raise click.UsageError("Missing argument 'COMMAND...'.")
     accel = "cuda" if gpu_type is not None else "cpu" if cpu_only else "tpu"
-    deps, setup, policy = _extract_runtime_inputs(opts, accelerator=accel)
-    run_kw = {"dependencies": deps, "wait": not no_wait, "setup": setup, "cross_region_transfer_policy": policy}
-    if code := WorkloadCommandService(session).run(target_value=target, command=command, **run_kw, **opts):
+    if opts["dry_run"] and not opts["spot"]:
+        raise click.UsageError("--dry-run requires --spot and an exact --zone")
+    if opts["spot"] and (accel != "tpu" or not opts["zone"]):
+        raise click.UsageError("--spot requires a TPU shape and an exact --zone")
+    if opts["spot"] and (opts["chips"] is not None or opts["chip_indexes"]):
+        raise click.UsageError("--spot requires a whole TPU pool; remove --chips and --chip-index")
+    if not opts["dry_run"]:
+        deps, setup, policy = _extract_runtime_inputs(opts, accelerator=accel)
+        opts.update(dependencies=deps, setup=setup, cross_region_transfer_policy=policy)
+    if code := WorkloadCommandService(session).run(target_value=target, command=command, wait=not no_wait, **opts):
         raise SystemExit(code)
 
 
@@ -1074,6 +1150,165 @@ def list_workloads(session: CliSession, org_id: str | None, project_id: str | No
 
     scope = session.workload_scope(org_id=org_id, project_id=project_id)
     WorkloadCommandService(session).list(scope, None if state is None else _records("WorkloadState")(state))
+
+
+def _priority_options() -> tp.Callable[[F], F]:
+    def exact_id(ctx: click.Context, param: click.Parameter, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value):
+            raise click.BadParameter("expected an exact workload ID", ctx, param)
+        return value
+
+    return _compose(
+        click.argument("workload_id", callback=exact_id),
+        click.option("--band", required=True, type=click.Choice((*_PRIORITY_BANDS, "debug", "short"))),
+        click.option("--intra-band-priority", required=True, type=click.IntRange(0, 1000)),
+        click.option("--reason", required=True),
+        click.option(
+            "--expires-at",
+            help="Future ISO 8601 timestamp with timezone. Required within these limits: debug (15 minutes), "
+            "short (30 minutes), interactive (1 hour), production (7 days). Optional for batch (7 days).",
+        ),
+    )
+
+
+@workload.command("priority-preview")
+@_priority_options()
+@click.pass_obj
+def preview_priority(session: CliSession, workload_id: str, **proposal: JsonValue) -> None:
+    """Compare current and proposed queue priority without applying it."""
+    _c.emit_json(session.client.request("POST", f"/api/v1/workloads/{workload_id}/priority/preview", json=proposal))
+
+
+@workload.command("reprioritize")
+@_priority_options()
+@click.option("--expected-generation", required=True, type=click.IntRange(min=1))
+@click.option("--expected-revision", required=True, type=click.IntRange(min=0))
+@click.option("--idempotency-key", required=True, help="Retry the identical request with this same key.")
+@click.option("--confirm", is_flag=True, required=True, help="Apply the reviewed priority change.")
+@click.pass_obj
+def reprioritize(
+    session: CliSession, workload_id: str, idempotency_key: str, confirm: bool, **change: JsonValue
+) -> None:
+    """Apply a pending workload's priority change using the generation and revision from priority-preview."""
+    source = click.get_current_context().get_parameter_source("confirm")
+    if not confirm or source != click.core.ParameterSource.COMMANDLINE:
+        raise click.UsageError("Explicit --confirm is required.")
+    if not re.fullmatch(r"[!-~]{1,200}", idempotency_key):
+        raise click.BadParameter("expected 1-200 visible ASCII characters", param_hint="--idempotency-key")
+    change["confirm"] = confirm
+    receipt = session.client.request(
+        "POST", f"/api/v1/workloads/{workload_id}/priority", json=change, headers={"Idempotency-Key": idempotency_key}
+    )
+    _c.emit_json(receipt)
+
+
+@workload.command("watch")
+@click.argument("workload_id")
+@click.option("--destination-id", default="inbox", show_default=True, help="Approved ID from workload watches.")
+@click.option("--event-type", "event_types", multiple=True, help="Filter by workload.* action. Repeat to include more.")
+@click.option("--ttl-seconds", default=604800, show_default=True, type=click.IntRange(1, 2592000))
+@_c.idempotency_option("Reuse this key to recover a watch if the response is lost.")
+@_c.scope_options()
+@click.pass_obj
+def watch_workload(
+    session: CliSession,
+    workload_id: str,
+    destination_id: str,
+    event_types: tuple[str, ...],
+    ttl_seconds: int,
+    idempotency_key: str | None,
+    org_id: str | None,
+    project_id: str | None,
+) -> None:
+    """Subscribe to future events in your personal inbox. Save the returned watch_id."""
+    resolved = WorkloadCommandService(session).resolve(workload_id, org_id=org_id, project_id=project_id)
+    body = _c.scoped_params(
+        session,
+        org_id=org_id,
+        project_id=project_id,
+        workload_id=resolved,
+        destination_id=destination_id,
+        event_types=list(event_types),
+        ttl_seconds=ttl_seconds,
+    )
+    headers = _c.idempotency_headers("watch", idempotency_key)
+    _c.emit_json(session.client.request("POST", "/api/v1/watches", json=body, headers=headers))
+
+
+def _inbox_id(ctx: click.Context, param: click.Parameter, value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}", value):
+        raise click.BadParameter("expected a single inbox ID", ctx, param)
+    return value
+
+
+@workload.command("watches")
+@click.option("--workload-id", help="Only show subscriptions to this workload ID.")
+@click.option("--cursor", help="Continue with next_cursor and the same filters.")
+@click.option("--limit", type=click.IntRange(1, 20), default=20, show_default=True)
+@_c.scope_options()
+@click.pass_obj
+def list_watches(
+    session: CliSession,
+    workload_id: str | None,
+    cursor: str | None,
+    limit: int,
+    org_id: str | None,
+    project_id: str | None,
+) -> None:
+    """List your active watches, delivery status and approved destinations."""
+    params = _c.scoped_params(
+        session, org_id=org_id, project_id=project_id, workload_id=workload_id, cursor=cursor, limit=limit
+    )
+    _c.emit_json(session.client.request("GET", "/api/v1/watches", params=params))
+
+
+@workload.command("delivery")
+@click.argument("watch_id", callback=_inbox_id)
+@click.argument("action", type=click.Choice(["mute", "unmute", "retry"]))
+@_c.scope_options()
+@click.pass_obj
+def set_watch_delivery(
+    session: CliSession, watch_id: str, action: str, org_id: str | None, project_id: str | None
+) -> None:
+    """Pause, resume or retry delivery without affecting the inbox or workload."""
+    body = _c.scoped_params(session, org_id=org_id, project_id=project_id, action=action)
+    _c.emit_json(session.client.request("POST", f"/api/v1/watches/{watch_id}/delivery", json=body))
+
+
+@workload.command("alerts")
+@click.argument("watch_id", callback=_inbox_id)
+@click.option("--cursor", help="Continue with next_cursor or poll later with resume_cursor.")
+@click.option("--limit", type=click.IntRange(1, 20), default=20, show_default=True)
+@_c.scope_options()
+@click.pass_obj
+def workload_alerts(
+    session: CliSession, watch_id: str, cursor: str | None, limit: int, org_id: str | None, project_id: str | None
+) -> None:
+    """Read a page of events without acknowledging them."""
+    params = _c.scoped_params(
+        session, org_id=org_id, project_id=project_id, watch_id=watch_id, cursor=cursor, limit=limit
+    )
+    _c.emit_json(session.client.request("GET", "/api/v1/alerts", params=params))
+
+
+@workload.command("ack-alert")
+@click.argument("alert_id", callback=_inbox_id)
+@_c.scope_options()
+@click.pass_obj
+def acknowledge_alert(session: CliSession, alert_id: str, org_id: str | None, project_id: str | None) -> None:
+    """Acknowledge one alert in your own inbox."""
+    params = _c.scoped_params(session, org_id=org_id, project_id=project_id)
+    _c.emit_json(session.client.request("POST", f"/api/v1/alerts/{alert_id}/ack", params=params))
+
+
+@workload.command("unwatch")
+@click.argument("watch_id", callback=_inbox_id)
+@_c.scope_options()
+@click.pass_obj
+def unwatch_workload(session: CliSession, watch_id: str, org_id: str | None, project_id: str | None) -> None:
+    """Stop a personal watch without stopping the workload."""
+    params = _c.scoped_params(session, org_id=org_id, project_id=project_id)
+    _c.emit_json(session.client.request("DELETE", f"/api/v1/watches/{watch_id}", params=params))
 
 
 @workload.command("logs")

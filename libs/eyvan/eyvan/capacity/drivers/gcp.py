@@ -13,6 +13,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from subprocess import TimeoutExpired
 from threading import RLock
 
 from eyvan._internal.compat import UTC
@@ -46,6 +47,7 @@ from eyvan.capacity.fleet_state import (
     _holder_is_dead,
 )
 from eyvan.capacity.providers.gcp import (
+    ComputeInstance,
     ComputeProviderConfig,
     GcloudComputeProvider,
     GcloudDefaultComputeServiceAccountResolver,
@@ -56,6 +58,7 @@ from eyvan.capacity.providers.gcp import (
     NativeWorkerEndpointMode,
     NativeWorkerPublicIngress,
     ProviderObservation,
+    QueuedResource,
     compute_instance_name,
     endpoint_mode_from_metadata,
     ensure_public_ingress_ports,
@@ -78,6 +81,7 @@ _CELL_MUTATION_LOCKS: dict[tuple[str, str], RLock] = {}
 _CELL_MUTATION_LOCK_USERS: dict[tuple[str, str], int] = {}
 _CELL_MUTATION_LOCKS_GUARD = RLock()
 PROVIDER_OPERATION_KEY = "provider_operation"
+_PENDING_CREATE = "gcp_pending_create"
 PROVIDER_OPERATION_TTL_S = 1800.0
 _KNOWN_CAPACITY_CLASSES = frozenset(c.value.replace("_", "-") for c in CapacityClass)
 _COMPUTE_DESIRED_KEYS = ("machine_type", "gpu_type", "gpu_count", "tpu_type", "tpu_count", "image", "image_family")
@@ -141,7 +145,8 @@ def _provider_operation_lapsed(claim: JsonObject, now: datetime) -> bool:
 
 class CapacityProvider(tp.Protocol):
     def ensure(self, record: FleetCellRecord) -> ProviderObservation: ...
-    def delete(self, resource_id: str, *, project: str, zone: str, management_uid: str | None = None) -> None: ...
+    # Only True certifies an acknowledged deletion; None includes absent-on-entry.
+    def delete(self, resource_id: str, *, project: str, zone: str, management_uid: str | None = None) -> bool | None: ...
 
 
 class NativeWorkerSecretStore(tp.Protocol):
@@ -363,7 +368,7 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
     @staticmethod
     def _observation(record: FleetCellRecord, *, detail: str = "") -> CellObservation:
         metadata: JsonObject = {
-            **{k: v for k, v in record.metadata.items() if k != PROVIDER_OPERATION_KEY},
+            **{k: v for k, v in record.metadata.items() if k not in {PROVIDER_OPERATION_KEY, _PENDING_CREATE}},
             "provider": record.metadata.get("provider", record.metadata.get("capacity_backend", "gcp-tpu")),
             "project": record.project,
             "zone": record.zone,
@@ -421,6 +426,11 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
             if report.execution_endpoint is not None or not ready:
                 record.execution_endpoint = report.execution_endpoint
             meta = record.metadata
+            if report.state is not CapacityStatus.UNAVAILABLE and report.failure_code not in {
+                CapacityProviderFailureCode.PROVIDER_ERROR,
+                CapacityProviderFailureCode.PROVIDER_UNAVAILABLE,
+            }:
+                meta.pop(_PENDING_CREATE, None)
             if report.worker_endpoints:
                 meta["native_worker_endpoints"] = list(report.worker_endpoints)
             elif not ready:
@@ -506,7 +516,9 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
             self._fence_missing_cell(cell_id, context, phase="capacity reconciliation could begin")
         if record.desired_state != "up":
             return self._observation(record, detail=f"capacity desired state is {record.desired_state}")
-        if recreate_terminal and isinstance(record.metadata.get("recreate_intent"), dict):
+        # Only reconcile may plan a replacement, but apply can replay a plan
+        # interrupted before the old resource was deleted.
+        if isinstance(record.metadata.get("recreate_intent"), dict):
             self._assert_same_owner(
                 record, context, f"cell {record.name!r} recreate intent is owned by another generation"
             )
@@ -527,14 +539,65 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                 cell_id, context, phase="native worker bootstrap could be persisted", expected_record=record
             )
         record = finalized
-        report = self.provider.ensure(record)
+        report = self._ensure_provider(record, context)
         if recreate_terminal and report.state is CapacityStatus.NEEDS_RECREATE:
             if record.state is not CapacityStatus.NEEDS_RECREATE:
                 return self._persist_provider_observation(cell_id, report, context, record)
             record = self._plan_recreate(record, context)
             self._delete_previous_capacity(record)
-            report = self.provider.ensure(record)
+            report = self._ensure_provider(record, context)
         return self._persist_provider_observation(cell_id, report, context, record)
+
+    def _set_create_pending(self, record: FleetCellRecord, context: MutationContext, *, pending: bool) -> None:
+        def update(current: FleetCellRecord) -> None:
+            message = f"cell {record.name!r} changed ownership during provider operation"
+            self._assert_same_owner(current, context, message)
+            if (
+                current.provider_generation != record.provider_generation
+                or current.qr_id != record.qr_id
+                or current.project != record.project
+                or current.zone != record.zone
+                or _management_uid(current) != _management_uid(record)
+                or current.desired_state != record.desired_state
+            ):
+                raise StaleMutationError(message)
+            if pending:
+                current.metadata[_PENDING_CREATE] = True
+            else:
+                current.metadata.pop(_PENDING_CREATE, None)
+
+        if self._fenced_mutate(record.name, update, context) is None:
+            raise StaleMutationError(f"cell {record.name!r} disappeared during provider operation")
+
+    def _ensure_provider(self, record: FleetCellRecord, context: MutationContext) -> ProviderObservation:
+        # Both gcloud providers only submit creates in these two states. A
+        # failed bootstrap or a failed read of established capacity isn't one.
+        if record.state not in {CapacityStatus.UNOBSERVED, CapacityStatus.RECREATING}:
+            self._resolve_pending_create(record, context)
+            return self.provider.ensure(record)
+        already_pending = _PENDING_CREATE in record.metadata
+
+        def before_create() -> None:
+            self._set_create_pending(record, context, pending=True)
+
+        try:
+            if isinstance(self.provider, (GcloudTpuProvider, GcloudComputeProvider)):
+                # Both providers perform read-only checks, including a final
+                # ownership lookup inside create, before submitting the request.
+                return self.provider.ensure(record, before_create=before_create)
+            # An opaque provider may submit as soon as ensure is entered.
+            if not already_pending:
+                before_create()
+            return self.provider.ensure(record)
+        except CapacityProviderError as exc:
+            # A definitive refusal of this request cannot settle an earlier lost reply.
+            if not already_pending and exc.code in {
+                CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED,
+                CapacityProviderFailureCode.QUOTA_EXCEEDED,
+                CapacityProviderFailureCode.STOCKOUT,
+            }:
+                self._set_create_pending(record, context, pending=False)
+            raise
 
     @staticmethod
     def _normalize_persisted_config(raw: tp.Mapping[str, JsonValue]) -> tp.Any:
@@ -695,8 +758,22 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                 accepted = self._accept_mutation(record, context)
                 self._claim_provider_operation(record)
                 claimed["claim"] = True
+                if record.state is CapacityStatus.DELETING or (
+                    _PENDING_CREATE in record.metadata
+                    and (record.desired_state != "up" or record.project != project or record.zone != zone)
+                ):
+                    raise CapacityProviderError(
+                        f"cell {cell_id!r} still has outstanding GCP cleanup",
+                        code=CapacityProviderFailureCode.PROVIDER_UNAVAILABLE,
+                    )
                 if not accepted:
                     return
+                if record.qr_id is not None and (record.project, record.zone) != (project, zone):
+                    # The pending marker can clear while the owned resource is still live.
+                    raise CapacityProviderError(
+                        f"cell {cell_id!r} must be released before changing GCP project or zone",
+                        code=CapacityProviderFailureCode.CONFIGURATION,
+                    )
                 if (kind := record.metadata.get("capacity_kind")) not in {None, self.capacity_kind}:
                     raise ValueError(
                         f"cell {cell_id!r} is already managed by {kind!r} capacity; delete it before changing"
@@ -718,7 +795,9 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                 record.desired_state = "up"
                 self._stamp(record, context)
 
-            self._fenced_mutate_or_create(cell_id, mutate, context)
+            with self._mutation_lock, self.state.exclusive():
+                self._check_pending_tombstone(cell_id)
+                self._mutate_or_create_locked(cell_id, mutate, context)
             return self._ensure_owned(cell_id, context)
 
     def _validate_normalized_document(self, document: JsonObject, runtime: NativeRuntimeConfig) -> None:
@@ -986,6 +1065,7 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
 
     def drain(self, cell_id: str, context: MutationContext) -> CellObservation:
         with self._cell_mutation(cell_id), self._mutation_lock, self.state.exclusive():
+            self._check_pending_tombstone(cell_id)
 
             def mutate(record: FleetCellRecord) -> None:
                 accepted = self._accept_mutation(record, context)
@@ -1015,26 +1095,113 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
 
     def _release_claimed(self, cell_id: str, context: MutationContext) -> CellObservation:
         released_project = None
-        released_uid = None
+        metadata: JsonObject = {}
         with self._provider_op_scope(cell_id) as claim_taken:
             record = self._claim_for_release(cell_id, context, claim_taken)
             if isinstance(record, CellObservation):
+                if record.state is CapacityStatus.RELEASED:
+                    self._retry_pending_create_cleanup(cell_id, context)
                 return record
             if record is not None:
-                self._delete_owned_capacity(record)
+                if _PENDING_CREATE in record.metadata:
+                    self._resolve_pending_create(record, context, release=True)
+                    self._delete_previous_capacity(record)
+                else:
+                    self._delete_owned_capacity(record)
                 self._release_auxiliary_resources(record)
                 if isinstance(record.project, str) and (uid := _management_uid(record)):
                     released_project = record.project
-                    released_uid = uid
+                    metadata["management_uid"] = uid
             result = self._tombstone_after_release(
                 cell_id,
                 context,
                 claimed=record is not None,
-                extra_metadata={"management_uid": released_uid} if released_uid is not None else None,
+                extra_metadata=metadata or None,
             )
         if released_project is not None:
             self._sweep_orphaned_native_worker_secrets(released_project)
         return result
+
+    def _require_visible_create(self, resource_id: str, project: str, zone: str, uid: str) -> None:
+        # A recorded name alone cannot establish that the lost create landed.
+        lookup = getattr(self.provider, "describe_qr" if self.capacity_kind == "tpu" else "describe", None)
+        found = lookup(resource_id, project=project, zone=zone) if callable(lookup) else None
+        if self.capacity_kind == "tpu" and isinstance(found, QueuedResource) and found.qr_id == resource_id:
+            if GcloudTpuProvider._has_ownership_labels(found, management_uid=uid):
+                return
+        if self.capacity_kind == "compute" and isinstance(found, ComputeInstance) and found.name == resource_id:
+            if is_json_object(labels := found.raw.get("labels")) and labels.get("eyvan-uid") == uid:
+                return
+        raise CapacityProviderError(
+            f"GCP create for {resource_id!r} is unresolved; waiting for the owned resource to become visible",
+            code=CapacityProviderFailureCode.PROVIDER_UNAVAILABLE,
+        )
+
+    def _delete_pending_create(self, resource_id: str, project: str, zone: str, uid: str) -> None:
+        try:
+            acknowledged = self.provider.delete(resource_id, project=project, zone=zone, management_uid=uid)
+        except CapacityProviderError as exc:
+            if not isinstance(exc.__cause__, TimeoutExpired):
+                raise
+            raise CapacityProviderError(exc.diagnostic, code=CapacityProviderFailureCode.PROVIDER_UNAVAILABLE) from exc
+        if acknowledged is not True:
+            raise CapacityProviderError(
+                f"GCP delete for {resource_id!r} was not acknowledged; create remains unresolved",
+                code=CapacityProviderFailureCode.PROVIDER_UNAVAILABLE,
+            )
+
+    def _resolve_pending_create(
+        self, record: FleetCellRecord, context: MutationContext, *, release: bool = False
+    ) -> None:
+        if _PENDING_CREATE not in record.metadata:
+            return
+        uid = _management_uid(record)
+        if not (
+            record.project
+            and record.zone
+            and record.qr_id
+            and uid
+            and record.metadata.get("capacity_kind") == self.capacity_kind
+        ):
+            raise StaleMutationError(f"invalid GCP cleanup identity for {record.name!r}")
+        self._require_visible_create(record.qr_id, record.project, record.zone, uid)
+        if release:
+            # Recheck the fence after lookup without clearing the durable marker.
+            self._set_create_pending(record, context, pending=True)
+            self._delete_pending_create(record.qr_id, record.project, record.zone, uid)
+        self._set_create_pending(record, context, pending=False)
+
+    def _check_pending_tombstone(self, cell_id: str) -> None:
+        # Older agents stored an unresolved cleanup on the tombstone. Only
+        # an exact replay can retire it, not a drain or a replacement apply.
+        tomb = self.state.cell_tombstone(cell_id)
+        if tomb is not None and _PENDING_CREATE in tomb:
+            raise StaleMutationError(f"pending GCP cleanup for {cell_id!r} requires an exact replay")
+
+    def _retry_pending_create_cleanup(self, cell_id: str, context: MutationContext) -> None:
+        tomb = self.state.cell_tombstone(cell_id)
+        if tomb is None or _PENDING_CREATE not in tomb:
+            return
+        cleanup = self._validate_tombstone_replay(
+            cell_id,
+            context,
+            tomb,
+            cleanup_key=_PENDING_CREATE,
+            on_malformed=lambda field: StaleMutationError(f"invalid GCP release {field}"),
+        )
+        if not cleanup or tomb.get("capacity_kind") != self.capacity_kind or self.state.get(cell_id) is not None:
+            raise StaleMutationError(f"GCP cleanup no longer owns cell {cell_id!r}")
+        generation = cleanup.get("provider_generation")
+        if not is_positive_int(generation):
+            raise StaleMutationError(f"invalid GCP cleanup generation for {cell_id!r}")
+        resource_id = self._resource_id(cell_id, generation)
+        project, zone = _req_str(cleanup, "project"), _req_str(cleanup, "zone")
+        uid = _req_str(tomb, "management_uid")
+        self._require_visible_create(resource_id, project, zone, uid)
+        if self.state.cell_tombstone(cell_id) != tomb or self.state.get(cell_id) is not None:
+            raise StaleMutationError(f"GCP cleanup no longer owns cell {cell_id!r}")
+        self._delete_pending_create(resource_id, project, zone, uid)
+        self._tombstone_after_release(cell_id, context, claimed=False, extra_metadata={"management_uid": uid})
 
     def _claim_for_release(
         self, cell_id: str, context: MutationContext, claim_taken: dict[str, bool] | None = None
@@ -1058,6 +1225,10 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                     self._stamp(record, context)
                 owned["record"] = record
 
+            tomb = self.state.cell_tombstone(cell_id)
+            if tomb is not None and _PENDING_CREATE in tomb:
+                if self.state.get(cell_id) is not None or tomb.get("generation") != context.generation:
+                    raise StaleMutationError(f"pending GCP cleanup for {cell_id!r} requires an exact replay")
             try:
                 self.state.mutate_record(cell_id, claim, generation=context.generation)
             except FleetCellNotRegisteredError:
@@ -1073,7 +1244,9 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
                     return status_observation(cell_id, CapacityStatus.RELEASED, context.generation)
                 raise StaleMutationError(str(exc)) from exc
             record = owned.get("record")
-            return self.observe(cell_id) if record is None and self.state.get(cell_id) is not None else record
+            if record is None and self.state.get(cell_id) is not None:
+                raise StaleMutationError(f"cell {cell_id!r} changed ownership during release")
+            return record
 
     def _tombstone_after_release(
         self,
@@ -1081,11 +1254,11 @@ class GcpTpuCapacityDriver(FencedCapacityDriverBase):
         context: MutationContext,
         *,
         claimed: bool,
-        extra_metadata: tp.Mapping[str, str] | None = None,
+        extra_metadata: tp.Mapping[str, JsonValue] | None = None,
     ) -> CellObservation:
         with self._mutation_lock, self.state.exclusive():
             if not claimed and self.state.get(cell_id) is not None:
-                return self.observe(cell_id)
+                raise StaleMutationError(f"cell {cell_id!r} changed ownership during release")
             try:
                 removed = self.state.tombstone_record(
                     cell_id,
@@ -1344,7 +1517,8 @@ class GcpCapacityDriver:
             return self.mode
         if (record := self.state.get(cell_id)) is None:
             tomb = self.state.cell_tombstone(cell_id)
-            return "attach" if tomb is not None and tomb.get("capacity_kind") == "attach" else "tpu"
+            kind = tomb.get("capacity_kind") if tomb is not None else None
+            return str(kind) if kind in ("attach", "compute") else "tpu"
         if (kind := record.metadata.get("capacity_kind")) in {"tpu", "compute", "attach"}:
             return str(kind)
         if isinstance(backend := record.metadata.get("capacity_backend"), str) and backend.strip():

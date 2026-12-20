@@ -24,6 +24,7 @@ import {
   __resetRuntimeOidcConfigForTests,
   loadRuntimeOidcConfig,
   NO_AUTH_CAPABILITIES,
+  setTeamState,
   type AuthIdentity,
   type AuthScope,
 } from "./auth/oidc";
@@ -34,6 +35,7 @@ import type {
   SchedulingPolicy,
   SessionAuthority,
   SessionPermission,
+  TeamTokenCreated,
   WorkloadDetail,
   WorkloadSummary,
 } from "./types";
@@ -306,6 +308,7 @@ function deferred<T>() {
 
 afterEach(() => {
   cleanup();
+  setTeamState(false, false);
   __resetRuntimeOidcConfigForTests();
   localStorage.removeItem(SELECTED_SCOPE_STORAGE_KEY);
   window.history.replaceState(null, "", "/");
@@ -314,6 +317,38 @@ afterEach(() => {
 });
 
 describe("App composes server session authority", () => {
+  it("offers scoped MCP approval to an OIDC session without a team login, not a development identity", async () => {
+    await loadRuntimeOidcConfig(async () => Response.json({ issuer: "https://id.invalid", client_id: "dashboard" }));
+    const { client } = fakeClient(authority("project_operator"));
+    client.approveInferenceDeployment = vi.fn();
+    client.listWorkflows = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: "wf",
+          name: "serve",
+          mode: "serve",
+          visibility: "team",
+          owner: "alice",
+          launch_count: 0,
+          org_id: "acme",
+          project_id: "research",
+          latest_version: 2,
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+      total: 1,
+    });
+    client.getWorkflow = vi.fn().mockRejectedValue(new Error("No detail"));
+    window.history.replaceState(null, "", "/#/inference");
+    const { rerender } = render(<App client={client} />);
+    await screen.findByRole("button", { name: "Launch Server" });
+    fireEvent.click(screen.getByRole("button", { name: "Review MCP approval" }));
+    expect(screen.getByText(/Signed in as alice/)).toBeTruthy();
+    rerender(<App client={client} identityProvider={() => ({ ...identity(), mode: "development" })} />);
+    expect(screen.queryByRole("button", { name: "Review MCP approval" })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("refreshes registered inventory without requesting host-only discovery on a remote plane", async () => {
     await loadRuntimeOidcConfig(async () => Response.json({ local_attachments_available: false }));
     window.location.hash = "#/fleet";
@@ -551,6 +586,78 @@ describe("App composes server session authority", () => {
 });
 
 describe("App scope and authority race guards", () => {
+  it("drops the previous account's snapshot while the same project reloads", async () => {
+    let session = authority("project_viewer");
+    const pending = deferred<WorkloadSummary[]>();
+    const { client, calls } = fakeClient(session, { getSessionAuthority: async () => session });
+    renderApp(client);
+    await screen.findByText("acme-research-workload");
+    session = { ...session, subject: "bob", displayName: "Bob" };
+    calls.listWorkloads.mockReturnValueOnce(pending.promise);
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(calls.listWorkloads).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("acme-research-workload")).toBeNull();
+    await act(async () => pending.resolve([]));
+  });
+
+  it.each(["shown", "late"])("discards a %s agent config on a same-project account change", async (timing) => {
+    setTeamState(true, true);
+    window.history.replaceState(null, "", "/#/settings");
+    let session = authority("project_operator");
+    const { client, calls } = fakeClient(session, { getSessionAuthority: async () => session });
+    const pending = deferred<TeamTokenCreated>();
+    client.listTeamTokens = vi.fn().mockResolvedValue([]);
+    client.createTeamToken = vi.fn(() => pending.promise);
+    const finish = () =>
+      pending.resolve({
+        token: "dummy-agent-config",
+        record: {
+          id: "tok_9",
+          name: "agent",
+          prefix: "dummy",
+          created_at: "2026-01-01T00:00:00Z",
+          expires_at: null,
+          last_used_at: null,
+          revoked_at: null,
+        },
+      });
+    renderApp(client);
+    const mint = { name: /Create token and show config/ };
+    fireEvent.click(await screen.findByRole("button", mint));
+    expect(client.createTeamToken).toHaveBeenCalledOnce();
+    if (timing === "shown") {
+      await act(async () => finish());
+      expect(screen.getByTestId("secret-once").textContent).toContain("dummy-agent-config");
+    }
+    session = { ...session, subject: "bob", displayName: "Bob" };
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(calls.listWorkloads).toHaveBeenCalledTimes(2));
+    if (timing === "late") await act(async () => finish());
+    expect(screen.queryByTestId("secret-once")).toBeNull();
+    await screen.findByRole("button", mint);
+  });
+
+  it("attaches a live endpoint in memory without putting its address or model in history", async () => {
+    window.history.replaceState(null, "", "/#/inference");
+    const session = authority("project_operator");
+    const serviceEndpoint = "https://private.example.test/v1?sig=dummy";
+    const wl = { ...scopedWorkload(session.scopes[0], "internal-model"), serviceEndpoint };
+    const { client } = fakeClient(session, { listWorkloads: async () => [wl] });
+    client.listWorkflows = vi.fn().mockResolvedValue({ items: [], total: 0 });
+    client.listEvaluations = vi.fn().mockResolvedValue({ items: [], total: 0 });
+    client.getEasyDeLCatalog = vi.fn().mockRejectedValue(new Error("Use built-in catalog"));
+    renderApp(client);
+    fireEvent.click(await screen.findByRole("button", { name: "Attach Evals" }));
+    expect(await screen.findByLabelText("Live endpoint OpenAI URL")).toHaveProperty("value", serviceEndpoint);
+    expect(screen.getByLabelText("Live endpoint served model")).toHaveProperty("value", wl.name);
+    expect(window.location.hash).toBe("#/evaluations");
+    window.location.hash = "#/inference";
+    await screen.findByRole("button", { name: "Attach Evals" });
+    window.location.hash = "#/evaluations";
+    await waitFor(() => expect(client.listEvaluations).toHaveBeenCalledTimes(2));
+    expect(screen.queryByDisplayValue(serviceEndpoint)).toBeNull();
+  });
+
   it("never lets a deferred A refresh overwrite a fast B scope", async () => {
     const a = { orgId: "acme", projectId: "research" };
     const b = { orgId: "other", projectId: "research" };
@@ -752,6 +859,7 @@ describe("App scope and authority race guards", () => {
     window.location.hash = "#/workloads/wl-outside-authority";
     const operator = authority("project_operator");
     const submitter = authority("project_submitter");
+    const detail = deferred<WorkloadDetail>();
     const reconciliation = deferred<SessionAuthority>();
     let sessionCall = 0;
     const { client, calls } = fakeClient(operator, {
@@ -759,13 +867,15 @@ describe("App scope and authority race guards", () => {
         sessionCall += 1;
         return sessionCall === 1 ? operator : reconciliation.promise;
       },
-      getWorkload: async () => {
-        throw new ApiError("Workload belongs to a project you cannot access", 403);
-      },
+      getWorkload: async () => detail.promise,
     });
     renderApp(client);
 
-    await waitFor(() => expect(calls.getSessionAuthority).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(calls.getWorkload).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Submit workload" })).toBeDefined();
+    // The second /session call starts before React commits the denial, so flush the 403 in act.
+    await act(async () => detail.reject(new ApiError("Workload belongs to a project you cannot access", 403)));
+    expect(calls.getSessionAuthority).toHaveBeenCalledTimes(2);
     // The denial fences all stale presentation authority before /session settles.
     expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
@@ -982,6 +1092,60 @@ describe("App scope and authority race guards", () => {
     expect(calls.getSessionAuthority.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 
+  it("resolves research trials with one bounded evaluation list in the active scope", async () => {
+    const id = "rp_0123456789abcdef";
+    window.location.hash = `#/research/${id}`;
+    const { client } = fakeClient(authority("project_viewer"));
+    const project = { org_id: "acme", project_id: "research" };
+    const workload_ids = ["wl_a", "wl_b"];
+    const listEvaluations = vi.fn(async () => ({
+      items: workload_ids.map((workload_id) => ({ workload_id, tracker_run_id: `current_${workload_id}` })),
+      total: 2,
+    }));
+    const listRuns = vi.fn(async () =>
+      workload_ids.flatMap((workload_id) =>
+        ["old", "current"].map((attempt) => ({ ...project, workload_id, run_id: `${attempt}_${workload_id}` })),
+      ),
+    );
+    Object.assign(client, {
+      listResearchPlans: vi.fn(async () => []),
+      getResearchPlan: vi.fn(async () => ({
+        ...project,
+        id,
+        title: "Evaluate",
+        subject: "alice",
+        state: "finished",
+        budget: { max_jobs: 2, max_chip_hours: 1, max_wall_seconds: 600, max_rounds: null },
+        spent: { chip_hours: 1, jobs_submitted: 2, rounds: 0 },
+        remaining: { jobs: 0, chip_hours: 0 },
+        workload_ids,
+        jobs: workload_ids.map((workload_id, index) => ({
+          index,
+          name: workload_id,
+          workload_id,
+          state: "succeeded",
+          round: 0,
+          spec: {},
+          is_evaluation: true,
+        })),
+      })),
+      listRuns,
+      listEvaluations,
+      getEvaluation: vi.fn(),
+    });
+    renderApp(client);
+    await screen.findByRole("button", { name: "Compare with trial 0" });
+    expect(screen.getAllByRole("button", { name: /^Run current_/ })).toHaveLength(2);
+    expect(listRuns).toHaveBeenCalledTimes(1);
+    expect(listEvaluations).toHaveBeenCalledTimes(1);
+    expect(listEvaluations).toHaveBeenCalledWith(
+      { limit: 200 },
+      expect.objectContaining({ orgId: "acme", projectId: "research" }),
+      expect.any(AbortSignal),
+    );
+    expect(client.getEvaluation).not.toHaveBeenCalled();
+  });
+
   it.each(["approve", "stop"] as const)(
     "re-resolves authority when the plane refuses to %s a research plan",
     async (action) => {
@@ -995,6 +1159,7 @@ describe("App scope and authority race guards", () => {
         org_id: "acme",
         project_id: "research",
         state: action === "approve" ? "proposed" : "running",
+        payer: "project_workload_budget",
         iterate: false,
         provider_id: null,
         model: null,
@@ -1010,7 +1175,7 @@ describe("App scope and authority race guards", () => {
         created_at: "2026-10-28T10:00:00+00:00",
         updated_at: "2026-10-28T10:00:00+00:00",
         goal: "",
-        jobs: [],
+        jobs: [{ index: 0, name: "trial", round: 0, state: "not_submitted", spec: { command: "python train.py" } }],
         workload_ids: [],
         remaining: { jobs: 1, chip_hours: 1 },
         notes: [],
@@ -1027,6 +1192,7 @@ describe("App scope and authority race guards", () => {
       renderApp(client);
 
       const label = action === "approve" ? "Approve" : "Stop";
+      if (action === "approve") fireEvent.click(await screen.findByRole("checkbox", { name: /I reviewed/i }));
       fireEvent.click(await screen.findByRole("button", { name: label }));
       const before = calls.getSessionAuthority.mock.calls.length;
       fireEvent.click(screen.getByRole("button", { name: `Confirm ${action}` }));

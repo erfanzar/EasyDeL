@@ -17,7 +17,7 @@ from eyvan.capacity.drivers.base import ExecutionWorkloadStatus
 from eyvan.server.controller import _support as _sup
 from eyvan.server.persistence.base import RepositorySession
 from eyvan.server.service.control_plane import storage_scope
-from eyvan.server.service.errors import InputError
+from eyvan.server.service.errors import ConflictError, InputError
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 from eyvan.worker.agent.client import CellAgentClient, CellAgentStaleMutationError
 from eyvan.worker.agent.models import CheckpointRequest
@@ -134,6 +134,8 @@ class _ControllerPreemption:
         ckpt_uris: dict[str, str | None] = {}
         outcomes: dict[str, _sup._PreemptionVictimOutcome] = {}
         hooks: list[_sup._LaunchedCheckpointHook] = []
+        checkpointing: str | None = None
+        saved: set[str] = set()
         try:
             for victim in self._preemption_victims(prepared):
                 prepared = await self._renew_preemption_claim(prepared)
@@ -157,6 +159,7 @@ class _ControllerPreemption:
                         hook=victim.hook,
                         output_uri=victim.output_uri,
                     )
+                    checkpointing = wl.id
                     ckpt = await self._run_blocking(agent.checkpoint, cell.id, wl.remote_id, req)
                     hooks.append(
                         _sup._LaunchedCheckpointHook(
@@ -170,13 +173,16 @@ class _ControllerPreemption:
                         timeout_s=victim.grace_period_seconds or self.settings.checkpoint_grace_s,
                     )
                     uri = ckpt.checkpoint_uri or victim.output_uri
+                    checkpointing = None
+                    if uri:
+                        saved.add(wl.id)
                 ckpt_uris[wl.id] = uri or ckpt_uris.get(wl.id)
-            return await self._advance_preemption_to_stopping(prepared, ckpt_uris, outcomes)
+            return await self._advance_preemption_to_stopping(prepared, ckpt_uris, outcomes, saved=saved)
         except _sup.StaleOutboxCommand:
             raise
         except Exception as exc:
             reason = "; ".join([str(exc), *await self._retire_checkpoint_hooks(prepared, hooks)])
-            if await self._abort_preemption_checkpoint_phase(prepared, reason):
+            if await self._abort_preemption_checkpoint_phase(prepared, reason, failed_workload_id=checkpointing):
                 raise _sup.StaleOutboxCommand(f"preemption checkpoint phase aborted: {reason}") from exc
             return await self._renew_preemption_claim(prepared)
 
@@ -261,10 +267,11 @@ class _ControllerPreemption:
                         ):
                             stale = True
                             break
-                if not stale and (policy := await tx.get_policy(target.org_id, target.project_id)) is not None:
+                if not stale and cell is not None:
                     try:
-                        self.service._validate_workload_policy(target.spec, policy)
-                    except InputError:
+                        await self.service._require_current_placement(tx, target, [cell])
+                        await self.service._require_automatic_placement(tx, target, [cell])
+                    except (ConflictError, InputError):
                         stale = True
                 if not stale:
                     active = await tx.list_leases(states=ACTIVE_LEASE_STATES)
@@ -315,6 +322,8 @@ class _ControllerPreemption:
         command: rec.OutboxRecord,
         ckpt_uris: dict[str, str | None],
         outcomes: dict[str, _sup._PreemptionVictimOutcome],
+        *,
+        saved: set[str] | None = None,
     ) -> rec.OutboxRecord:
         async with self.repository.transaction() as tx:
             cur = await self._require_live_outbox(tx, command.id, "preemption")
@@ -323,6 +332,11 @@ class _ControllerPreemption:
                 return cur
             if phase != "checkpointing" or cur.payload.get("execution_completed"):
                 raise _sup.StaleOutboxCommand("preemption checkpoint phase is no longer active")
+            # A URI from a previous execution or an observation is not a new successful hook.
+            for wid in sorted(saved or ()):
+                wl = await tx.get_workload(wid)
+                if wl is not None and wl.preemption_id == cur.id and wl.state is _WS.CHECKPOINTING:
+                    await self._audit_workload(tx, wl, "workload.checkpoint_saved")
             return await self._update_preemption_outbox(
                 tx,
                 cur,
@@ -395,7 +409,11 @@ class _ControllerPreemption:
             )
 
     async def _retire_checkpoint_hooks(
-        self, cmd: rec.OutboxRecord, hooks: tp.Sequence[_sup._LaunchedCheckpointHook]
+        self,
+        cmd: rec.OutboxRecord,
+        hooks: tp.Sequence[_sup._LaunchedCheckpointHook],
+        *,
+        reclaim: rec.WorkloadRecord | None = None,
     ) -> list[str]:
         errors: list[str] = []
         for h in hooks:
@@ -403,24 +421,37 @@ class _ControllerPreemption:
                 cmd, lease_id=h.lease_id, generation=h.generation, fencing_token=h.fencing_token, suffix="hook-retire"
             )
             try:
-                await self._run_blocking(self._agent_factory(h.cell).retire, h.cell.id, h.remote_id, req)
-            except Exception as exc:
-                errors.append(f"checkpoint hook {h.remote_id} was not retired: {exc}")
-                _sup.logger.warning(
-                    "orphaned checkpoint hook %s on cell %s after aborted %s: %s", h.remote_id, h.cell.id, cmd.id, exc
-                )
+                retire = self._agent_factory(h.cell).retire
+                if reclaim is None:
+                    await self._run_blocking(retire, h.cell.id, h.remote_id, req)
+                else:
+                    await self._run_reclaim_mutation(cmd, reclaim, retire, h.cell.id, h.remote_id, req)
+            except (_sup.StaleOutboxCommand, _sup.ReclaimClaimTimeout):
+                raise
+            except Exception:
+                # Both the warning and the persisted abort reason can outlive the worker's private output.
+                errors.append(f"checkpoint hook on cell {h.cell.id} was not retired")
+                _sup.logger.warning("orphaned checkpoint hook on cell %s after aborted %s", h.cell.id, cmd.id)
         return errors
 
-    async def _abort_preemption_checkpoint_phase(self, cmd: rec.OutboxRecord, reason: str) -> bool:
+    async def _abort_preemption_checkpoint_phase(
+        self, cmd: rec.OutboxRecord, reason: str, *, failed_workload_id: str | None = None
+    ) -> bool:
         victims = self._preemption_victims(cmd)
         async with self.repository.transaction() as tx:
             cur = await self._require_live_outbox(tx, cmd.id, "preemption")
-            if str(cur.payload.get("phase") or "checkpointing") != "checkpointing":
+            if (
+                cur.payload.get("execution_completed")
+                or str(cur.payload.get("phase") or "checkpointing") != "checkpointing"
+            ):
                 return False
             wls, leases = await self._load_and_lock_plan(
                 tx, victims, extra_wids=(str(cmd.payload["target_workload_id"]),)
             )
             await self._rollback_preemption_plan(tx, cur, wls, leases)
+            if failed_workload_id is not None and (wl := wls.get(failed_workload_id)) is not None:
+                if wl.preemption_id == cur.id and wl.state is _WS.CHECKPOINTING:
+                    await self._audit_workload(tx, wl, "workload.checkpoint_failed")
             await self._update_preemption_outbox(
                 tx,
                 cur,
@@ -496,33 +527,14 @@ class _ControllerPreemption:
                     await tx.put_workload(term.model_copy(update={"preemption_id": None, "updated_at": rec.utcnow()}))
                     continue
                 uri = ckpt_uris.get(wl.id) or wl.checkpoint_uri
-                nxt = wl.generation + 1
-                resumed = wl.model_copy(
-                    update={
-                        "state": _WS.PENDING,
-                        "attempt": wl.attempt + 1,
-                        "generation": nxt,
-                        "spec": self.service.result_spec_for_generation(wl.spec, workload_id=wl.id, generation=nxt),
-                        "lease_id": None,
-                        "lease_ids": (),
-                        "dispatch_reservation": None,
-                        "remote_id": None,
-                        "service_endpoint": None,
-                        "checkpoint_uri": uri,
-                        "scheduling_reason": "preempted; waiting to resume",
-                        "preemption_id": None,
-                        "updated_at": rec.utcnow(),
-                    }
-                )
-                await self.service._put_workload_keeping_references(tx, resumed)
-                await self.service._audit(
+                await self.service._retry_after_settlement(
                     tx,
                     self._principal,
-                    resumed,
-                    "workload.preempted",
-                    previous_state=wl.state.value,
-                    new_state=resumed.state.value,
-                    payload={"checkpoint_uri": uri, "released_lease_id": settled.id},
+                    wl,
+                    action="workload.preempted",
+                    reason="preempted; waiting to resume",
+                    evidence={"checkpoint_recorded": bool(uri), "released_lease_id": settled.id},
+                    extra={"attempt": wl.attempt + 1, "checkpoint_uri": uri, "preemption_id": None},
                 )
             now = rec.utcnow()
             await self._update_preemption_outbox(

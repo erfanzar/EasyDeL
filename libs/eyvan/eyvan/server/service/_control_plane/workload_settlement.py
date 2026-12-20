@@ -38,7 +38,39 @@ class WorkloadSettlementMixin:
             "updated_at": now,
             **(extra or {}),
         }
+        # A cold retry can change shape. A carried checkpoint keeps the
+        # layout recorded at submit, including through unstarted requeues.
+        if not upd.get("checkpoint_uri", workload.checkpoint_uri):
+            upd["checkpoint_layout_digest"] = None
         return workload.model_copy(update=upd)
+
+    async def _retry_after_settlement(
+        self, tx, principal, workload, *, action: str, reason: str, evidence: s.JsonObject, extra=None
+    ) -> s.WorkloadRecord:
+        """Deny a new attempt without rolling back release of the interrupted attempt's leases."""
+        try:
+            await self._governance_readmission(tx, workload, "cannot resume: ")
+        except (s.AuthorizationError, s.ConflictError, s.InputError) as exc:
+            return await self._transition_workload(
+                tx,
+                principal,
+                workload,
+                s.WorkloadState.FAILED,
+                "workload.retry_denied",
+                updates={
+                    "failure_reason": f"Retry denied: {exc}",
+                    "checkpoint_uri": (extra or {}).get("checkpoint_uri") or workload.checkpoint_uri,
+                    "preemption_id": None,
+                },
+                evidence={"requested_action": action, "denial": type(exc).__name__},
+            )
+        await self._release_workload_reservations(tx, principal, workload)
+        resumed = self._build_requeued_workload(workload, now=s.utcnow(), scheduling_reason=reason, extra=extra)
+        await self._put_workload_keeping_references(tx, resumed)
+        await self._audit(
+            tx, principal, resumed, action, evidence, previous_state=workload.state.value, new_state=resumed.state.value
+        )
+        return resumed
 
     async def _settle_workload_leases(self, tx, principal, workload, leases, reason: str):
         settled = []
@@ -47,6 +79,30 @@ class WorkloadSettlementMixin:
             sl, budget, _ = await self._settle_lease(tx, principal, workload, ls, reason=reason)
             settled.append(sl)
         return settled, budget
+
+    async def _reclaim_leases(
+        self, tx: s.RepositorySession, wl: s.WorkloadRecord, cmd: s.OutboxRecord
+    ) -> tuple[s.LeaseRecord, ...]:
+        """Check the same workload and complete lease group at dispatch and settlement."""
+        if (
+            wl.id != cmd.aggregate_id
+            or wl.generation != cmd.generation
+            or wl.state not in {s.WorkloadState.CHECKPOINTING, s.WorkloadState.CANCELLING}
+            or wl.preemption_id is not None
+            or wl.lease_id is None
+            or wl.lease_id != cmd.payload.get("lease_id")
+            or list(self._workload_lease_ids(wl)) != cmd.payload.get("lease_ids")
+        ):
+            raise s.ConflictError("reclaim no longer owns the workload generation and lease group")
+        leases = await self._current_leases(tx, wl)
+        if any(
+            ls.generation != cmd.generation
+            or ls.revocation_reason != "preemption"
+            or ls.state not in {s.LeaseState.REVOKING, s.LeaseState.QUARANTINED}
+            for ls in leases
+        ):
+            raise s.ConflictError("reclaim no longer owns the workload leases")
+        return leases
 
     async def _lock_settlement_scope(
         self,
@@ -61,10 +117,26 @@ class WorkloadSettlementMixin:
         expected_unavailable_reason: str | None = None,
         expected_cell_id: str | None = None,
         expected_dispatch_command: s.OutboxRecord | None = None,
+        expected_reclaim_command: s.OutboxRecord | None = None,
     ) -> s.WorkloadRecord:
+        # Match reclaim checkpoint/abort lock order: outbox, settlement, workload, leases, admission.
+        reclaim = await tx.get_outbox(expected_reclaim_command.id) if expected_reclaim_command is not None else None
         await self._lock_settlement(tx, workload_id)
         wl = await self._require_workload(tx, workload_id)
         self._validate_expected_workload(wl, expected_generation, expected_lease_id, expected_state)
+        if expected_reclaim_command is not None:
+            rc = expected_reclaim_command
+            if (
+                reclaim is None
+                or (reclaim.topic, reclaim.aggregate_type, reclaim.aggregate_id, reclaim.generation, reclaim.attempts)
+                != ("workload.reclaim", "workload", wl.id, wl.generation, rc.attempts)
+                or reclaim.state is not s.OutboxState.PROCESSING
+                or reclaim.claimed_by is None
+                or reclaim.claimed_by != rc.claimed_by
+                or "aborted_reason" in reclaim.payload
+            ):
+                raise s.ConflictError("reclaim no longer owns the original command attempt")
+            await self._reclaim_leases(tx, wl, rc)
         if expected_dispatch_command is not None:
             dc = expected_dispatch_command
             cmd = await tx.get_outbox(dc.id)
@@ -90,6 +162,11 @@ class WorkloadSettlementMixin:
             expected_unavailable_reason,
             expected_cell_id,
         )
+        if reclaim is not None:
+            if reclaim.claimed_until is None or reclaim.claimed_until <= s.utcnow():
+                raise s.ConflictError("reclaim claim expired while locking settlement")
+            # Persist only with the terminal transition, retry-limit failure or next generation.
+            wl = wl.model_copy(update={"reclaim_deadline_at": None, "reclaim_requested_by": None})
         return wl
 
     async def transition_workload(
@@ -124,6 +201,8 @@ class WorkloadSettlementMixin:
         remote_id: str | None = None,
         checkpoint_uri: str | None = None,
         failure_reason: str | None = None,
+        retries_exhausted: bool = False,
+        provider_preempted: bool = False,
         settle_without_leases: bool = False,
         expected_generation: int | None = None,
         expected_lease_id: str | None = None,
@@ -133,6 +212,8 @@ class WorkloadSettlementMixin:
         expected_unavailable_reason: str | None = None,
         expected_cell_id: str | None = None,
         expected_dispatch_command: s.OutboxRecord | None = None,
+        expected_reclaim_command: s.OutboxRecord | None = None,
+        reclaim_stop_reason: str | None = None,
     ) -> tuple[s.WorkloadRecord, s.LeaseRecord | None, s.rec.BudgetRecord | None]:
         """Atomically finish a workload and settle its current lease reservation."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
@@ -150,10 +231,18 @@ class WorkloadSettlementMixin:
                 expected_unavailable_reason=expected_unavailable_reason,
                 expected_cell_id=expected_cell_id,
                 expected_dispatch_command=expected_dispatch_command,
+                expected_reclaim_command=expected_reclaim_command,
             )
             if wl.state is not target:
                 upd = _non_null_updates(remote_id, checkpoint_uri, failure_reason)
-                wl = await self._transition_workload(tx, principal, wl, target, action, updates=upd)
+                if expected_reclaim_command is not None and reclaim_stop_reason is not None:
+                    upd["scheduling_reason"] = reclaim_stop_reason
+                evidence: s.JsonObject = {}
+                if retries_exhausted:
+                    evidence["retries_exhausted"] = True
+                if provider_preempted:
+                    evidence["provider_preempted"] = True
+                wl = await self._transition_workload(tx, principal, wl, target, action, updates=upd, evidence=evidence)
             try:
                 leases = await self._current_leases(tx, wl)
             except s.ConflictError:
@@ -175,6 +264,7 @@ class WorkloadSettlementMixin:
         action: str,
         *,
         require_preempt: bool = False,
+        expected_reclaim_command: s.OutboxRecord | None = None,
         expected_generation: int | None = None,
         expected_lease_id: str | None = None,
         expected_state: s.WorkloadState | None = None,
@@ -196,6 +286,7 @@ class WorkloadSettlementMixin:
                 expected_cell_state=expected_cell_state,
                 expected_unavailable_reason=expected_unavailable_reason,
                 expected_cell_id=expected_cell_id,
+                expected_reclaim_command=expected_reclaim_command,
             )
             if wl.state is s.WorkloadState.PENDING and wl.lease_id is None:
                 return wl, None, await tx.get_budget(wl.org_id, wl.project_id)
@@ -209,14 +300,32 @@ class WorkloadSettlementMixin:
                 raise s.ConflictError(f"{label} workload does not have a current lease")
             if require_preempt and any(ls.revocation_reason != "preemption" for ls in leases):
                 raise s.ConflictError("preemption no longer owns the workload lease")
+            if wl.training_output is not None:
+                # All interruption paths converge here, including administrative
+                # kick, reclaim and recycle. Never requeue a stopped job for free.
+                used, ceiling = wl.loss_retry_budget(provider_preempted=counter_field == "preemption_count")
+                if used >= ceiling:
+                    ended = await self._transition_workload(
+                        tx,
+                        principal,
+                        wl,
+                        s.WorkloadState.FAILED,
+                        "workload.failed",
+                        updates={"failure_reason": "Approved evaluation retry limit exhausted"},
+                        evidence={"retries_exhausted": True},
+                    )
+                    settled, budget = await self._settle_workload_leases(tx, principal, ended, leases, "failed")
+                    return ended, settled[0], budget
+                counter_field = counter_field or "capacity_loss_count"
             settled, budget = await self._settle_workload_leases(tx, principal, wl, leases, label)
             bump = {counter_field: getattr(wl, counter_field) + 1} if counter_field else {}
+            ckpt = ckpt or wl.checkpoint_uri
             extra = {"attempt": wl.attempt + 1, "checkpoint_uri": ckpt, **bump}
-            resumed = self._build_requeued_workload(wl, now=s.utcnow(), scheduling_reason=reason, extra=extra)
-            await self._put_workload_keeping_references(tx, resumed)
-            ev = {"checkpoint_uri": ckpt, "released_lease_ids": [ls.id for ls in settled]}
-            await self._audit(
-                tx, principal, resumed, action, ev, previous_state=wl.state.value, new_state=resumed.state.value
+            ev = {"checkpoint_recorded": bool(ckpt), "released_lease_ids": [ls.id for ls in settled]}
+            if counter_field == "preemption_count":
+                ev["provider_preempted"] = True
+            resumed = await self._retry_after_settlement(
+                tx, principal, wl, action=action, reason=reason, evidence=ev, extra=extra
             )
             return resumed, settled[0], budget
 
@@ -229,6 +338,7 @@ class WorkloadSettlementMixin:
         scheduling_reason: str = "preempted; waiting to resume",
         action: str = "workload.preempted",
         require_preemption_owner: bool = False,
+        expected_reclaim_command: s.OutboxRecord | None = None,
         provider_preempted: bool = False,
         recycle: bool = False,
         expected_generation: int | None = None,
@@ -250,6 +360,7 @@ class WorkloadSettlementMixin:
             scheduling_reason,
             action,
             require_preempt=require_preemption_owner,
+            expected_reclaim_command=expected_reclaim_command,
             expected_generation=expected_generation,
             expected_lease_id=expected_lease_id,
             expected_state=expected_state,
@@ -335,23 +446,19 @@ class WorkloadSettlementMixin:
                 "updated_at": now,
             }
             released = tuple(ls.model_copy(update=upd) for ls in leases)
-            resumed = self._build_requeued_workload(wl, now=now, scheduling_reason=scheduling_reason)
             for r in released:
                 await tx.put_lease(r)
-            await self._put_workload_keeping_references(tx, resumed)
             sc = (wl.org_id, wl.project_id)
             st = (leases[0].state.value, released[0].state.value)
             await self._audit_scoped(
                 tx, principal, "lease", leases[0].id, "lease.released_unstarted", scope=sc, states=st
             )
-            ev = {"released_lease_ids": [ls.id for ls in released]}
-            await self._audit(
+            resumed = await self._retry_after_settlement(
                 tx,
                 principal,
-                resumed,
-                "workload.dispatch_requeued",
-                ev,
-                previous_state=wl.state.value,
-                new_state=resumed.state.value,
+                wl,
+                action="workload.dispatch_requeued",
+                reason=scheduling_reason,
+                evidence={"released_lease_ids": [ls.id for ls in released]},
             )
             return resumed, released[0]

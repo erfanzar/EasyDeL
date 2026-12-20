@@ -5,21 +5,83 @@
 
 from __future__ import annotations
 
-from eyvan.domain.governance import has_approval_gate
+from eyvan.domain.governance import has_approval_gate, reclaim_checkpoint_ready, reclaim_grace
 from eyvan.server.service._control_plane import shared as s
 
 _ACTIVE_OUTBOX_STATES = frozenset({s.OutboxState.FAILED, s.OutboxState.PENDING, s.OutboxState.PROCESSING})
+_PRIORITY_OP = "workload.reprioritize"
+_INTERACTIVE_WINDOWS = {"debug": 15 * 60, "short": 30 * 60, "interactive": 60 * 60}
+
+
+def _priority_input(
+    principal: s.Principal,
+    band: str,
+    intra_band_priority: int,
+    reason: str,
+    expires_at: s.datetime | None,
+    *,
+    generation: int,
+    revision: int,
+) -> s.rec.QueuePriorityChange:
+    if type(generation) is not int or generation < 1 or type(revision) is not int or revision < 0:
+        raise s.InputError("expected a positive generation and nonnegative priority revision")
+    if expires_at is not None and not isinstance(expires_at, s.datetime):
+        raise s.InputError("priority expiry must be a timezone-aware timestamp")
+    try:
+        return s.rec.QueuePriorityChange.model_validate(
+            {
+                "generation": generation,
+                "revision": revision + 1,
+                "actor": principal.subject,
+                "reason": reason,
+                "band": band,
+                "intra_band_priority": intra_band_priority,
+                "changed_at": s.utcnow(),
+                "expires_at": expires_at,
+            }
+        )
+    except s.ValidationError as exc:
+        raise s.InputError("invalid priority band, integer priority, reason or expiry") from exc
+
+
+def _priority_summary(band: str, priority: int) -> s.JsonObject:
+    return {"band": band, "intra_band_priority": priority}
 
 
 def _key_hash(key: str) -> str:
     return s.hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-async def _load_operated(service, tx, principal, workload_id: str, op: str, key: str, fp: str):
+def _recovery_request(
+    subject: str, workload_id: str, expected_generation: int | None, mode: str | None = None
+) -> dict[str, str | int]:
+    # Keep the original fingerprint for existing unfenced REST requests.
+    data: dict[str, str | int] = {"workload_id": workload_id}
+    if expected_generation is not None:
+        if type(expected_generation) is not int or expected_generation < 1:
+            raise s.InputError("expected_generation must be a positive integer")
+        data["expected_generation"] = expected_generation
+        data["subject"] = subject
+    if mode is not None:
+        if mode not in ("fresh", "resume"):
+            raise s.InputError("mode must be fresh or resume")
+        data["mode"] = mode
+    return data
+
+
+async def _load_operated(
+    service, tx, principal, workload_id: str, op: str, key: str, fp: str, expected_scope: tuple[str, str] | None = None
+):
     wl = await service._require_workload(tx, workload_id)
     service._auth(principal, s.Permission.OPERATE, wl.org_id, wl.project_id)
+    if expected_scope is not None and (wl.org_id, wl.project_id) != expected_scope:
+        raise s.AuthorizationError("workload is outside the selected project")
+    await s.require_unreviewed_workload(tx, wl)
     scope = s._scope(wl.org_id, wl.project_id)
-    return wl, scope, await service._idempotent_resource(tx, scope, op, key, fp) is not None
+    record = await service._idempotent_resource(tx, scope, op, key, fp)
+    if record is not None and record.request_subject not in (None, principal.subject):
+        raise s.ConflictError("Idempotency-Key was already used with a different request")
+    return wl, scope, record is not None
 
 
 def _require_nonempty_reason(reason: str, label: str, *, max_len: int | None = None) -> str:
@@ -34,23 +96,172 @@ def _require_nonempty_reason(reason: str, label: str, *, max_len: int | None = N
 class WorkloadLifecycleMixin:
     """Transactional workload lifecycle operations."""
 
+    def _authorize_priority_change(self, principal, wl, band: str, expected_scope: tuple[str, str] | None) -> None:
+        self._auth(principal, s.Permission.MANAGE_PROJECT, wl.org_id, wl.project_id)
+        if expected_scope is not None and (wl.org_id, wl.project_id) != expected_scope:
+            raise s.AuthorizationError("workload is outside the selected project")
+        if band == "production":
+            self._auth(principal, s.Permission.MANAGE_FLEET)
+
+    async def _check_priority_change(
+        self, tx, wl: s.WorkloadRecord, change: s.rec.QueuePriorityChange
+    ) -> tuple[s.datetime, s.JsonObject]:
+        if (
+            wl.state is not s.WorkloadState.PENDING
+            or not wl.schedulable
+            or wl.coordination_kind is not None
+            or wl.preemption_id is not None
+            or wl.reclaim_deadline_at is not None
+            or wl.lease_id is not None
+            or wl.training_output is not None
+        ):
+            raise s.ConflictError("priority edits require an unreserved, schedulable pending workload")
+        if change.generation != wl.generation:
+            raise s.ConflictError("workload generation changed; refresh the priority preview")
+        revision = wl.priority_change.revision if wl.priority_change else 0
+        if change.revision != revision + 1:
+            raise s.ConflictError("priority revision changed; refresh the priority preview")
+        await s.require_unreviewed_workload(tx, wl)
+        await self._require_registered_scope(tx, wl.org_id, wl.project_id)
+        policy = await tx.get_policy(wl.org_id, wl.project_id)
+        ceiling = policy.max_priority if policy else 1000
+        if change.intra_band_priority > ceiling:
+            raise s.InputError(f"intra-band priority exceeds project maximum {ceiling}")
+        # Admission, idempotency and policy reads can block. Stamp only after those waits.
+        now = s.utcnow()
+        expiry = change.expires_at
+        if change.band == "production" and expiry is None:
+            raise s.InputError("production requires a priority expiry within seven days")
+        if expiry is not None and not now < expiry <= now + s.timedelta(days=7):
+            raise s.InputError("priority expiry must be in the next seven days")
+        if limit := _INTERACTIVE_WINDOWS.get(change.band):
+            if wl.spec.estimated_duration_seconds > limit or expiry is None or expiry > now + s.timedelta(seconds=limit):
+                raise s.InputError(f"{change.band} requires an estimate and priority expiry within {limit} seconds")
+        active = wl.queue_override(now, ceiling)
+        return now, {
+            "workload_id": wl.id,
+            "state": wl.state.value,
+            "generation": wl.generation,
+            "revision": revision,
+            "current": (
+                _priority_summary(active.band, active.intra_band_priority)
+                if active
+                else _priority_summary(wl.spec.priority_band.value, wl.spec.intra_band_priority)
+            ),
+            "proposed": _priority_summary(change.band, change.intra_band_priority),
+            "expires_at": expiry.isoformat() if expiry else None,
+        }
+
+    async def preview_priority_change(
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        band: str,
+        intra_band_priority: int,
+        reason: str,
+        expires_at: s.datetime | None = None,
+        expected_scope: tuple[str, str] | None = None,
+    ) -> s.JsonObject:
+        """Preview queue ordering only. Reordering cannot authorize a stop or a new attempt."""
+        async with self._read_session() as tx:
+            wl = await self._require_workload(tx, workload_id)
+            self._authorize_priority_change(principal, wl, band, expected_scope)
+            change = _priority_input(
+                principal,
+                band,
+                intra_band_priority,
+                reason,
+                expires_at,
+                generation=wl.generation,
+                revision=wl.priority_change.revision if wl.priority_change else 0,
+            )
+            _, review = await self._check_priority_change(tx, wl, change)
+            return review
+
+    async def reprioritize_workload(
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        band: str,
+        intra_band_priority: int,
+        reason: str,
+        expected_generation: int,
+        expected_revision: int,
+        idempotency_key: str,
+        expires_at: s.datetime | None = None,
+        expected_scope: tuple[str, str] | None = None,
+    ) -> s.JsonObject:
+        """Serialize edits with lease admission. Rebuild the immutable receipt from the bound request."""
+        async with self.repository.transaction() as tx:
+            wl = await self._require_workload(tx, workload_id)
+            self._authorize_priority_change(principal, wl, band, expected_scope)
+            await self._lock_admission_scope(tx, wl.org_id, wl.project_id)
+            change = _priority_input(
+                principal,
+                band,
+                intra_band_priority,
+                reason,
+                expires_at,
+                generation=expected_generation,
+                revision=expected_revision,
+            )
+            request = change.model_dump(mode="json", exclude={"changed_at"})
+            key, fp = self._idemp_key_fp(idempotency_key, {"workload_id": wl.id, **request})
+            scope = s._scope(wl.org_id, wl.project_id)
+            replayed = await self._idempotent_resource(tx, scope, _PRIORITY_OP, key, fp) is not None
+            if not replayed:
+                now, review = await self._check_priority_change(tx, wl, change)
+                change = change.model_copy(update={"changed_at": now})
+                updated = wl.model_copy(update={"priority_change": change, "updated_at": now})
+                await tx.put_workload(updated)
+                await self._audit(tx, principal, updated, _PRIORITY_OP, {**request, "previous": review["current"]})
+                await self._bind_idempotency(
+                    tx, scope, _PRIORITY_OP, key, fp, updated, request_subject=principal.subject
+                )
+            return {
+                "workload_id": wl.id,
+                "generation": change.generation,
+                "revision": change.revision,
+                "status": "applied",
+                "replayed": replayed,
+                "band": change.band,
+                "intra_band_priority": change.intra_band_priority,
+                "expires_at": change.expires_at.isoformat() if change.expires_at else None,
+            }
+
     async def cancel_workload(
-        self, principal: s.Principal, workload_id: str, *, idempotency_key: str, cascade: bool = True
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        idempotency_key: str,
+        cascade: bool = True,
+        expected_scope: tuple[str, str] | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Request cancellation; pending work cancels synchronously and cascades to descendants by default."""
         key, fp = self._idemp_key_fp(idempotency_key, {"workload_id": workload_id, "cascade": cascade})
         async with self.repository.transaction() as tx:
-            wl, scope, replayed = await _load_operated(self, tx, principal, workload_id, "workload.cancel", key, fp)
+            wl, scope, replayed = await _load_operated(
+                self, tx, principal, workload_id, "workload.cancel", key, fp, expected_scope
+            )
             if replayed:
                 return wl, True
             if wl.state in {s.WorkloadState.SUCCEEDED, s.WorkloadState.FAILED}:
                 raise s.ConflictError(f"cannot cancel a {wl.state.value} workload")
-            updated = await self._cancel_one(tx, principal, wl, "workload.cancel_requested")
+            children = []
             if cascade:
                 for child in await s.subjobs_svc.collect_descendants(workload_id, tx.list_child_workloads):
                     if child.state not in s.TERMINAL_WORKLOAD_STATES:
-                        await self._cancel_one(tx, principal, child, "workload.cancel_cascaded")
-            await self._bind_idempotency(tx, scope, "workload.cancel", key, fp, updated)
+                        await s.require_unreviewed_workload(tx, child)
+                        children.append(child)
+            updated = await self._cancel_one(tx, principal, wl, "workload.cancel_requested")
+            for child in children:
+                await self._cancel_one(tx, principal, child, "workload.cancel_cascaded")
+            await self._bind_idempotency(
+                tx, scope, "workload.cancel", key, fp, updated, request_subject=principal.subject
+            )
             return updated, False
 
     async def _cancel_one(self, tx, principal: s.Principal, workload: s.WorkloadRecord, action: str) -> s.WorkloadRecord:
@@ -81,19 +292,57 @@ class WorkloadLifecycleMixin:
             )
         return updated
 
+    @staticmethod
+    async def _checkpoint_blocker(tx: s.RepositorySession, wl: s.WorkloadRecord) -> str | None:
+        """Check the execution targeted by a fenced request, not just its declared capability."""
+        if not reclaim_checkpoint_ready(wl.spec) or not wl.spec.checkpoint_output_uri:
+            return "checkpoint requires a single-cell workload with a hook and durable output URI"
+        if wl.state is not s.WorkloadState.RUNNING or not wl.remote_id:
+            return "checkpoint requires a running remote execution"
+        if wl.preemption_id is not None or wl.reclaim_deadline_at is not None:
+            return "preemption or reclaim is already in progress"
+        lease = await tx.get_lease(wl.lease_id) if wl.lease_id else None
+        if (
+            lease is None
+            or lease.state is not s.LeaseState.ACTIVE
+            or lease.expires_at <= s.utcnow()
+            or lease.revocation_reason is not None
+            or (lease.workload_id, lease.org_id, lease.project_id, lease.generation)
+            != (wl.id, wl.org_id, wl.project_id, wl.generation)
+        ):
+            return "checkpoint requires an active lease for this generation"
+        cell = await tx.get_cell(lease.cell_id)
+        if cell is None or cell.generation != lease.cell_generation:
+            return "checkpoint lease no longer targets the current cell generation"
+        return None
+
     async def checkpoint_workload(
-        self, principal: s.Principal, workload_id: str, *, idempotency_key: str
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        idempotency_key: str,
+        expected_generation: int | None = None,
+        expected_scope: tuple[str, str] | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Request an execution-cell checkpoint for a running workload."""
-        key, fp = self._idemp_key_fp(idempotency_key, {"workload_id": workload_id})
+        key, fp = self._idemp_key_fp(
+            idempotency_key, _recovery_request(principal.subject, workload_id, expected_generation)
+        )
         async with self.repository.transaction() as tx:
-            wl, scope, replayed = await _load_operated(self, tx, principal, workload_id, "workload.checkpoint", key, fp)
+            await self._lock_settlement(tx, workload_id)
+            wl, scope, replayed = await _load_operated(
+                self, tx, principal, workload_id, "workload.checkpoint", key, fp, expected_scope
+            )
             if replayed:
                 return wl, True
+            self._validate_expected_workload(wl, expected_generation, None)
             if not wl.spec.checkpointable:
                 raise s.InputError("workload is not checkpointable")
             if wl.spec.cell_group_count > 1:
                 raise s.InputError("checkpoint hooks are not supported for multi-cell TPU pod groups")
+            if expected_generation is not None and (reason := await self._checkpoint_blocker(tx, wl)):
+                raise s.ConflictError(reason)
             updated = await self._transition_workload(
                 tx, principal, wl, s.WorkloadState.CHECKPOINTING, "workload.checkpoint_requested"
             )
@@ -106,7 +355,9 @@ class WorkloadLifecycleMixin:
             }
             cmd_key = f"checkpoint:{updated.id}:{updated.generation}:{_key_hash(key)}"
             await self._outbox(tx, "workload.checkpoint", "workload", updated.id, cmd_key, updated.generation, pl)
-            await self._bind_idempotency(tx, scope, "workload.checkpoint", key, fp, updated)
+            await self._bind_idempotency(
+                tx, scope, "workload.checkpoint", key, fp, updated, request_subject=principal.subject
+            )
             return updated, False
 
     async def reclaim_workload(
@@ -118,6 +369,7 @@ class WorkloadLifecycleMixin:
         reason: str,
         grace_seconds: int | None = None,
         requested_by: str | None = None,
+        tx: s.RepositorySession | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Administratively preempt one running workload and requeue it after checkpoint/stop."""
         self._auth(principal, s.Permission.MANAGE_FLEET)
@@ -128,9 +380,10 @@ class WorkloadLifecycleMixin:
             idempotency_key,
             {"workload_id": workload_id, "reason": reason, "grace_seconds": grace_seconds, "requested_by": requested_by},
         )
-        async with self.repository.transaction() as tx:
+        async with self._tx_scope(tx) as tx:
             await self._lock_settlement(tx, workload_id)
             wl = await self._require_workload(tx, workload_id)
+            await s.require_unreviewed_workload(tx, wl)
             scope = s._scope(wl.org_id, wl.project_id)
             if await self._idempotent_resource(tx, scope, "workload.reclaim", key, fp) is not None:
                 return wl, True
@@ -150,16 +403,11 @@ class WorkloadLifecycleMixin:
                 ):
                     raise s.ConflictError(f"lease {ls.id!r} is already being revoked")
             spec = wl.spec
-            checkpoint = bool(spec.checkpointable and spec.checkpoint_hook and spec.cell_group_count == 1)
+            checkpoint = reclaim_checkpoint_ready(spec)
             target = s.WorkloadState.CHECKPOINTING if checkpoint else s.WorkloadState.CANCELLING
             s.ensure_workload_transition(wl.state, target)
             now = s.utcnow()
-            default_grace = int(getattr(self, "default_reclaim_grace_s", 600))
-            eff_grace = (
-                grace_seconds
-                if grace_seconds is not None
-                else (spec.checkpoint_grace_seconds or (default_grace if default_grace >= 0 else 600))
-            )
+            eff_grace = grace_seconds if grace_seconds is not None else reclaim_grace(spec, self.default_reclaim_grace_s)
             deadline_at = now + s.timedelta(seconds=eff_grace)
             deadline_iso = deadline_at.isoformat()
             req_trimmed = requested_by.strip() if isinstance(requested_by, str) else ""
@@ -224,7 +472,19 @@ class WorkloadLifecycleMixin:
             return updated, False
 
     @staticmethod
-    def _manual_retry_budget_update(wl: s.WorkloadRecord) -> dict[str, int]:
+    def _manual_retry_budget_update(wl: s.WorkloadRecord, mode: str | None = None) -> dict[str, int]:
+        # Dispatch passes the recorded URI as an environment hint. It cannot require
+        # application restore, or omit that hint without discarding the checkpoint.
+        if mode == "resume":
+            raise s.ConflictError("resume is unsupported: application restore cannot be enforced")
+        if mode == "fresh" and wl.checkpoint_uri:
+            raise s.ConflictError("fresh retry cannot suppress the recorded checkpoint; submit a new workload")
+        if wl.state not in {s.WorkloadState.FAILED, s.WorkloadState.CANCELLED}:
+            raise s.ConflictError("only failed or cancelled workloads can be retried")
+        if has_approval_gate(wl):
+            raise s.ConflictError("workload was never released from approval; resubmit it as a new workload")
+        if wl.training_output is not None:
+            raise s.ConflictError("A terminal training evaluation requires a new reviewed evaluation, not manual retry")
         failure = ("failure_count", wl.failure_count, wl.spec.max_failure_retries)
         capacity = ("capacity_loss_count", wl.capacity_loss_count, wl.spec.max_retries)
         for field_name, count, limit in (
@@ -235,19 +495,30 @@ class WorkloadLifecycleMixin:
         raise s.ConflictError("workload retry limit has been exhausted")
 
     async def retry_workload(
-        self, principal: s.Principal, workload_id: str, *, idempotency_key: str
+        self,
+        principal: s.Principal,
+        workload_id: str,
+        *,
+        idempotency_key: str,
+        expected_generation: int | None = None,
+        expected_scope: tuple[str, str] | None = None,
+        mode: str | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Return a failed or cancelled workload to pending with a new generation."""
-        key, fp = self._idemp_key_fp(idempotency_key, {"workload_id": workload_id})
+        key, fp = self._idemp_key_fp(
+            idempotency_key, _recovery_request(principal.subject, workload_id, expected_generation, mode)
+        )
+        plan_id = await self._research_retry_plan_id(principal, workload_id)
         async with self.repository.transaction() as tx:
-            wl, scope, replayed = await _load_operated(self, tx, principal, workload_id, "workload.retry", key, fp)
+            plan = s.require_record(await tx.get_research_plan(plan_id), "research plan", plan_id) if plan_id else None
+            await self._lock_settlement(tx, workload_id)
+            wl, scope, replayed = await _load_operated(
+                self, tx, principal, workload_id, "workload.retry", key, fp, expected_scope
+            )
             if replayed:
                 return wl, True
-            if wl.state not in {s.WorkloadState.FAILED, s.WorkloadState.CANCELLED}:
-                raise s.ConflictError("only failed or cancelled workloads can be retried")
-            if has_approval_gate(wl):
-                raise s.ConflictError("workload was never released from approval; resubmit it as a new workload")
-            budget_update = self._manual_retry_budget_update(wl)
+            self._validate_expected_workload(wl, expected_generation, None)
+            budget_update = self._manual_retry_budget_update(wl, mode)
             s.ensure_workload_transition(wl.state, s.WorkloadState.PENDING)
             await self._governance_readmission(tx, wl, f"cannot retry {wl.id}: ")  # type: ignore[attr-defined]
             extra = {
@@ -259,6 +530,8 @@ class WorkloadLifecycleMixin:
             }
             updated = self._build_requeued_workload(wl, now=s.utcnow(), extra=extra)
             await self._put_workload_keeping_references(tx, updated)
+            if plan is not None:
+                await self._reserve_research_retry(tx, plan, updated)
             ev = {"attempt": updated.attempt, "generation": updated.generation}
             await self._audit(
                 tx,
@@ -269,7 +542,9 @@ class WorkloadLifecycleMixin:
                 previous_state=wl.state.value,
                 new_state=updated.state.value,
             )
-            await self._bind_idempotency(tx, scope, "workload.retry", key, fp, updated)
+            await self._bind_idempotency(
+                tx, scope, "workload.retry", key, fp, updated, request_subject=principal.subject
+            )
             return updated, False
 
     async def force_finalize_stuck_workload(
@@ -357,6 +632,7 @@ class WorkloadLifecycleMixin:
             }
             settled = wl.model_copy(update=upd)
             await tx.put_workload(settled)
+            await self._release_workload_reservations(tx, principal, wl)
             await self._release_artifact_references(tx, settled, now=moment)
             await self._bind_idempotency(tx, "fleet", "workload.force_finalize", key, fp, settled)
             ev: s.JsonObject = {

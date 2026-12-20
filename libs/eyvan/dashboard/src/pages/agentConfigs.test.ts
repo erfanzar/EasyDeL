@@ -14,6 +14,7 @@ const URL = "https://plane.example.com/api/v1/mcp";
 describe("agent config templates", () => {
   it("builds the MCP url from the origin", () => {
     expect(mcpUrl(ORIGIN)).toBe(URL);
+    expect(mcpUrl("https://user:dummy@plane.example.com/dummy?token=dummy#dummy")).toBe(URL);
   });
 
   it("embeds the token and url in every client's config, plus the CLI line", () => {
@@ -30,11 +31,23 @@ describe("agent config templates", () => {
     const xerxes = JSON.parse(agentConfig("xerxes", ORIGIN, TOKEN).text);
     expect(xerxes.eyvan).toEqual({
       transport: "streamable_http",
+      allowPrivateNetwork: false,
       url: URL,
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
     const cursor = JSON.parse(agentConfig("cursor", ORIGIN, TOKEN).text);
     expect(cursor.mcpServers.eyvan).toEqual({ url: URL, headers: { Authorization: `Bearer ${TOKEN}` } });
+  });
+
+  it("opts Xerxes into private networking only for local and private hosts", () => {
+    for (const host of ["localhost", "127.0.0.1", "10.1.2.3", "172.31.0.1", "192.168.1.2", "[::1]", "[fd00::1]"]) {
+      const config = agentConfig("xerxes", `http://${host}:8080`, TOKEN);
+      expect(config.target).toContain("~/.xerxes/mcp.json");
+      expect(JSON.parse(config.text).eyvan.allowPrivateNetwork).toBe(true);
+    }
+    for (const host of ["localhost.example", "10.example.com", "172.32.0.1", "8.8.8.8", "[2606:4700:4700::1111]"]) {
+      expect(JSON.parse(agentConfig("xerxes", `https://${host}`, TOKEN).text).eyvan.allowPrivateNetwork).toBe(false);
+    }
   });
 
   it("gives Claude Code only the JSON entry, never a command line with the token", () => {

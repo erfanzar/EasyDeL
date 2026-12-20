@@ -4,12 +4,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Plug } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 
 import * as S from "../components/ui";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type { TeamTokenCreated } from "../types";
-import { AGENT_CLIENTS, EXPIRY_CHOICES, agentConfig, agentTokenName, type AgentClient } from "./agentConfigs";
+import {
+  AGENT_CLIENTS,
+  EXPIRY_CHOICES,
+  agentConfig,
+  agentTokenName,
+  installCommand,
+  type AgentClient,
+  type AgentConfig,
+} from "./agentConfigs";
 
 export interface ConnectAgentClient {
   createTeamToken?: (name: string, expiresInDays: number | null) => Promise<TeamTokenCreated>;
@@ -28,21 +36,29 @@ export function ConnectAgentPanel({
 }) {
   const [choice, setChoice] = useState<AgentClient>("xerxes");
   const [days, setDays] = useState<number | null>(90);
-  const [shown, setShown] = useState<{ client: AgentClient; token: string; days: number | null } | null>(null);
+  const [shown, setShown] = useState<{ config: AgentConfig; tokenId: string } | null>(null);
   const action = useAsyncAction();
+  const mint = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      mint.current++;
+    },
+    [],
+  );
 
   const connect = async (e: FormEvent) => {
     e.preventDefault();
-    setShown(null);
+    if (action.busy || shown) return;
+    const request = ++mint.current;
     await action.run(async () => {
       const created = await client.createTeamToken?.(agentTokenName(choice), days);
-      if (!created) throw new Error("This plane cannot mint tokens");
-      setShown({ client: choice, token: created.token, days });
+      if (request !== mint.current) return;
+      if (!created?.token) throw new Error("This plane cannot mint tokens");
+      const config = agentConfig(choice, origin ?? window.location.origin, created.token);
+      setShown({ config, tokenId: created.record.id });
       onMinted?.();
     }, "Could not create the token");
   };
-
-  const config = shown ? agentConfig(shown.client, origin ?? window.location.origin, shown.token) : null;
 
   return (
     <S.RegionPanel
@@ -50,40 +66,69 @@ export function ConnectAgentPanel({
       title="Connect an agent"
       subtitle={
         <>
-          Let Xerxes, Claude Code, Codex or Cursor use this plane as you, with your permissions. This creates a personal
-          token named <span className="monospace">agent-&lt;client&gt;-&lt;date-time&gt;</span>; revoke it above at any
-          time. <span className="monospace">eyvan mcp install</span> mints its own separate token, so you do not need
-          both.
+          Agents act with your permissions. Run <code className="monospace">eyvan mcp doctor</code> to check your CLI
+          connection and scope without creating a token. Choose either CLI install or manual setup, not both. Each
+          creates a separate personal token. Revoke unused tokens above.
         </>
       }
     >
-      {S.errCard(action.error, "Could not create token", { wrap: true, onDismiss: action.clearError })}
+      {S.errCard(action.error ? "Check your sign-in and token list before retrying." : null, "Could not create token", {
+        wrap: true,
+        onDismiss: action.clearError,
+      })}
       <form className="form-grid form-grid-two panel-form" onSubmit={(e) => void connect(e)}>
         {S.fieldSel(
           "Agent",
           choice,
-          (v) => setChoice(v as AgentClient),
+          (v) => {
+            const selected = AGENT_CLIENTS.find((c) => c.id === v);
+            if (selected) setChoice(selected.id);
+            setShown(null);
+          },
           AGENT_CLIENTS.map((c) => [c.id, c.label]),
+          { disabled: action.busy },
         )}
         {S.fieldSel(
           "Expires",
           expiryVal(days),
-          (v) => setDays(v === "never" ? null : Number(v)),
+          (v) => {
+            setDays(v === "never" ? null : Number(v));
+            setShown(null);
+          },
           EXPIRY_CHOICES.map((c) => [expiryVal(c.days), c.label]),
+          { disabled: action.busy },
         )}
-        <div className="field field-action">
-          <span>&nbsp;</span>
-          {S.submitBtn(" Create token and show config", action.busy, undefined, { icon: Plug })}
-        </div>
+        {!shown && (
+          <>
+            <p className="panel-note">
+              Signed in to this plane? Install privately with{" "}
+              <code className="monospace">{installCommand(choice, days)}</code>.
+              {days === null && " This token stays valid until revoked."}
+            </p>
+            <div className="field field-action">
+              <span>Manual setup instead</span>
+              {S.submitBtn(" Create token and show config", action.busy, undefined, { icon: Plug })}
+            </div>
+          </>
+        )}
       </form>
-      {config && (
+      {shown && (
         <>
           <p className="panel-note">
-            {config.target}. Token expires: {shown?.days == null ? "never" : `in ${shown.days} days`}.
+            Merge into {shown.config.target}. Keep this file private and out of version control. Token expires:{" "}
+            {days === null ? "never" : `in ${days} days`}.
           </p>
-          <S.CopyOnce label="Config" value={config.text} block />
+          <S.CopyOnce label="Config" value={shown.config.text} block />
+          {S.btn("Dismiss config", () => setShown(null))}
           <p className="panel-note">
-            Or on a machine where you are signed in: <code className="monospace">{config.cli}</code>
+            Restart the agent and ask it to call get_context. Dismissing does not revoke the token. Revoke it above
+            {/^tok_[a-f0-9]{1,64}$/.test(shown.tokenId) && (
+              <>
+                {" "}
+                or run <code className="monospace">eyvan tokens revoke {shown.tokenId}</code>
+              </>
+            )}
+            .
           </p>
         </>
       )}

@@ -126,6 +126,7 @@ try {
   // it is written in, so a credential stored under any key still fails this check.
   const unexpectedStorage = await page.evaluate(() => {
     const allowed = {
+      "eyvan.theme": /^(dark|light)$/,
       "eyvan.rail.collapsed": /^[01]$/,
       "eyvan.assistant.open": /^[01]$/,
       "eyvan.assistant.width": /^[0-9]{3,4}$/,

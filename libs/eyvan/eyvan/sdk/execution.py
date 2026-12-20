@@ -51,6 +51,7 @@ from eyvan.sdk.client.jobs import (
 
 if tp.TYPE_CHECKING:
     from eyvan.artifacts import ArtifactStore
+    from eyvan.capacity.intent import CapacityIntent
     from eyvan.capacity.providers.gcp.runtime.profile import GcpNativeRuntimeProfile, GcpNativeRuntimeProfileStore
     from eyvan.records import CapacityClass, CrossRegionTransferPolicy
     from eyvan.sdk.client.easydel_setup import EasyDeLSetup
@@ -453,6 +454,9 @@ def _callable_workspace_root(fn: tp.Callable[..., tp.Any]) -> Path | None:
     if not isinstance(filename, str) or not filename.endswith(".py"):
         return None
     source = Path(filename).resolve()
+    # A loose script in HOME is not consent to upload the user's entire directory.
+    if Path.home().resolve().is_relative_to(source.parent):
+        return None
     return source.parent if source.is_file() else None
 
 
@@ -468,6 +472,7 @@ def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorC
         project_id=context.project_id,
         accelerator_type=tpu.type,
         capacity_class=tpu.capacity_class if explicit else None,
+        **({"legacy_only": True} if isinstance(tpu, TpuConfig) else {}),
     )
     if not explicit:
         cap_cls = _attr("CapacityClass")
@@ -484,6 +489,44 @@ def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorC
             config_name=config_name,
         )
     return next((p.fleet for p in pools if p.max_cells >= tpu.pods), pools[0].fleet)
+
+
+def _callable_placement(
+    context: ExecutionContext[R], config: AcceleratorConfig, *, fleet: str | None, python: str
+) -> tuple[str, CapacityIntent | None, str | None]:
+    """Keep legacy pool lookup separate from an exact, fingerprinted TPU request."""
+    if not isinstance(config, TpuConfig) or config.zone is None:
+        return fleet or _resolve_fleet_from_tpu(context, config), None, None
+    if not config.capacity_class_explicit:
+        raise ValueError("An exact TPU zone requires an explicit capacity_class or spot=True")
+
+    from eyvan.capacity.intent import CapacityIntent
+
+    capacity = CapacityIntent(
+        accelerator_type=config.type,
+        zone=config.zone,
+        capacity_class=config.capacity_class,
+        pods=config.pods,
+        python=python,
+        fleet_name=fleet,
+    )
+    if not isinstance(context.submitter, _attr("EyvanCallableSubmitter")):
+        if fleet is None:
+            raise RuntimeError("An exact TPU request with a custom submitter requires fleet=")
+        return fleet, capacity, None
+
+    decision = context.submitter.client.resolve_capacity(
+        org_id=context.org_id, project_id=context.project_id, capacity=capacity
+    )
+    if decision.decision == "blocked" or decision.blocking_reasons:
+        reason = "; ".join(decision.blocking_reasons) or "no compatible capacity"
+        raise RuntimeError(f"TPU capacity blocked for {config.type} in {config.zone}: {reason}")
+    if not decision.fleet_name or not decision.pool_id or not decision.fingerprint:
+        raise RuntimeError("Incomplete TPU capacity decision; refusing to submit")
+    for field_name, expected in capacity.model_dump(exclude_none=True).items():
+        if getattr(decision, field_name) != expected:
+            raise RuntimeError(f"TPU capacity decision does not match requested {field_name}; refusing to submit")
+    return decision.fleet_name, capacity, decision.fingerprint
 
 
 def _refuse_unplaceable_config(config: AcceleratorConfig) -> None:
@@ -590,13 +633,14 @@ class Executable(tp.Generic[P, R]):
                 stacklevel=2,
             )
         inspect.signature(self._fn).bind(*args, **kwargs)
-        artifact = context.artifact_store.put(
-            _attr("dump_callable")(_zero_arg_invocation(self._fn, *args, **kwargs), signing_key=context.signing_key)
+        callable_artifact = _attr("dump_callable")(
+            _zero_arg_invocation(self._fn, *args, **kwargs), signing_key=context.signing_key
         )
+        fleet, capacity, fingerprint = _callable_placement(
+            context, self._config, fleet=self._fleet or context.fleet, python=callable_artifact.python
+        )
+        artifact = context.artifact_store.put(callable_artifact)
         invocation_id = f"call-{uuid.uuid4().hex}"
-        fleet = (
-            self._fleet if self._fleet is not None else (context.fleet or _resolve_fleet_from_tpu(context, self._config))
-        )
 
         workspace_uri = workspace_sha256 = workspace_signature = None
         if (bundle := self._build_workspace_bundle()) is not None:
@@ -613,6 +657,8 @@ class Executable(tp.Generic[P, R]):
                 project_id=context.project_id,
                 callable_name=f"{self._fn.__module__}.{self._fn.__qualname__}",
                 tpu=self._config,
+                capacity=capacity,
+                capacity_fingerprint=fingerprint,
                 artifact=artifact,
                 result_uri=context.artifact_store.allocate_result_uri(invocation_id),
                 workspace_uri=workspace_uri,
@@ -666,8 +712,11 @@ def _resolve_cross_region_transfer_option(
 
 
 def execute(
-    config: AcceleratorConfig | str,
+    config: AcceleratorConfig | str | None = None,
     *,
+    tpu: str | None = None,
+    zone: str | None = None,
+    spot: bool | None = None,
     context: ExecutionContext[R] | None = None,
     workspace: str | os.PathLike[str] | bool | None = None,
     setup: SetupValue = None,
@@ -679,7 +728,21 @@ def execute(
     ban_cross_region_transfer: bool = False,
     cross_region_transfer: CrossRegionTransferPolicy | str | None = None,
 ) -> tp.Callable[[tp.Callable[P, R]], Executable[P, R]]:
-    """Decorate a function for durable, scale-from-zero Eyvan execution."""
+    """Decorate a function for durable execution. A zone and explicit class request exact TPU capacity."""
+
+    if tpu is not None:
+        if config is not None:
+            raise ValueError("Pass either config or tpu=, not both")
+        if not isinstance(tpu, str):
+            raise TypeError("tpu= requires a TPU shape string")
+        config = tpu
+    if spot is not None:
+        if spot is not True:
+            raise ValueError("Use spot=True to request spot capacity or name a capacity_class explicitly")
+        spot_class = _attr("CapacityClass").SPOT
+        if capacity_class is not None and _resolve_capacity_class(capacity_class) is not spot_class:
+            raise ValueError("spot=True conflicts with the requested capacity_class")
+        capacity_class = spot_class
 
     normalized_fleet: str | None = None
     if fleet is not None:
@@ -696,6 +759,7 @@ def execute(
         tpu_type, pods = _parse_tpu_shorthand(config)
         tpu_kwargs: dict[str, tp.Any] = {
             "type": tpu_type,
+            "zone": zone,
             "pods": pods,
             "dependencies": tuple(packages),
             "setup": setup,
@@ -721,6 +785,7 @@ def execute(
         for bad, flag, target_arg in (
             (setup is not None, "setup=", "setup="),
             (has_packages, "packages=", "dependencies="),
+            (zone is not None, "zone=", "zone="),
             (capacity_class is not None, "capacity_class=", "capacity_class="),
         ):
             if bad:

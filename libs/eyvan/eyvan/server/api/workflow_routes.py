@@ -7,17 +7,37 @@
 
 from __future__ import annotations
 
+import asyncio
 import typing as tp
 from collections.abc import Sequence
 
-from fastapi import Depends, FastAPI, Query, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from pydantic import Field
 
 from eyvan.config import EyvanSettings
-from eyvan.records import EasyDeLWorkflowMode, Principal, PriorityBand, TpuChipRequest, WorkflowVisibility
-from eyvan.server.api._http import OptIdempotencyHeader, OptScopeQuery, StrictModel, model_fields
+from eyvan.records import (
+    EasyDeLWorkflowMode,
+    Principal,
+    PriorityBand,
+    TpuChipRequest,
+    TrainingOutputApproval,
+    WorkflowVisibility,
+)
+from eyvan.server.api._http import (
+    OptIdempotencyHeader,
+    OptScopeQuery,
+    SafePathId,
+    StrictModel,
+    finite_number,
+    model_fields,
+)
 from eyvan.server.api.auth import DEFAULT_DEVELOPMENT_SCOPE, authenticated_principal
-from eyvan.server.api.tracking_proxy import fetch_enriched_runs, sanitize_json_value
+from eyvan.server.api.tracking_proxy import (
+    TruncatedRunPage,
+    fetch_enriched_runs,
+    fetch_visible_workload_run,
+    sanitize_json_value,
+)
 from eyvan.server.service._workflow_helpers import (
     _UNSET,
     EvaluationRunRow,
@@ -25,7 +45,8 @@ from eyvan.server.service._workflow_helpers import (
     has_any_active_permission,
 )
 from eyvan.server.service.collaboration import CollaborationStore
-from eyvan.server.service.errors import AuthorizationError, NotFoundError
+from eyvan.server.service.errors import AuthorizationError, InputError, NotFoundError
+from eyvan.track._format import MAX_ATTEMPT
 
 if tp.TYPE_CHECKING:
     import httpx
@@ -33,6 +54,8 @@ if tp.TYPE_CHECKING:
     from eyvan.server.service.control_plane import ControlPlaneService
 
 _Principal = tp.Annotated[Principal, Depends(authenticated_principal)]
+_EVALUATION_LIST_TRACKER_BUDGET = 128
+_EVALUATION_LIST_TIMEOUT_S = 5.0
 _SCORE_FALLBACK_KEYS: tuple[str, ...] = ("avg_at_k", "pass_rate", "pass_at_k", "acc_norm", "acc", "exact_match")
 _WF_UPDATE_UNSET_FIELDS: tuple[str, ...] = tuple(
     "name description mode tags visibility shared_with archived elarge_config elarge_yaml "
@@ -163,6 +186,7 @@ class EvalKickoffRequest(_PlacementOverrideBody):
 
     inference_workflow_id: str | None = Field(default=None, min_length=1, max_length=64)
     inference_version: int | None = Field(default=None, ge=1)
+    training_output: TrainingOutputApproval | None = None
     live_endpoint: EvalLiveEndpointRequest | None = None
     benchmarks: list[str] = Field(min_length=1, max_length=64)
     eval_options: EvalOptionsRequest | None = None
@@ -287,6 +311,232 @@ def _evaluation_summary_payload(
     }
 
 
+async def _workload_tracker_run(
+    app: FastAPI,
+    settings: EyvanSettings,
+    service: ControlPlaneService,
+    store: CollaborationStore | None,
+    *,
+    principal: Principal,
+    org_id: str,
+    project_id: str,
+    workload_id: str,
+    generation: int,
+    visible: Sequence[dict[str, tp.Any]],
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, tp.Any] | None:
+    """Bind a unique, single-attempt tracker aggregate to this workload generation.
+
+    The producer emits EYVAN_ATTEMPT, not generation. Both summary and latest_metrics
+    aggregate across attempts, so even the latest attempt's topology cannot make a
+    reused run's scores current. A fresh run's sole attempt needs a frozen topology
+    after retry; only generation one's legacy attempt-one binding needs no topology.
+    """
+    candidates = [
+        run
+        for run in visible
+        if (run.get("workload_id") or run.get("run_id")) == workload_id
+        and (run.get("org_id", org_id), run.get("project_id", project_id)) == (org_id, project_id)
+    ]
+    if not candidates:
+        return None
+    try:
+        workload = await service.get_workload(principal, workload_id, for_status=True)
+    except (AuthorizationError, NotFoundError):
+        return None
+    if (workload.org_id, workload.project_id, workload.generation) != (org_id, project_id, generation):
+        return None
+    matched = []
+    for candidate in candidates:
+        rid = candidate.get("run_id")
+        if not isinstance(rid, str) or not rid or candidate.get("workload_conflict", False) is not False:
+            return None
+        run = await fetch_visible_workload_run(
+            app,
+            settings,
+            service,
+            store,
+            principal=principal,
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            run_id=rid,
+            transport=transport,
+        )
+        # An unreadable candidate leaves uniqueness unproven, not permission to pick another.
+        if run is None or run.get("workload_conflict", False) is not False:
+            return None
+        attempts = run.get("attempt_list")
+        if (
+            type(run.get("attempts")) is not int
+            or not isinstance(attempts, list)
+            or not attempts
+            or len(attempts) != run["attempts"]
+        ):
+            return None
+        numbers = set()
+        for entry in attempts:
+            number = entry.get("attempt") if isinstance(entry, dict) else None
+            if type(number) is not int or not 1 <= number <= MAX_ATTEMPT or number in numbers:
+                return None
+            numbers.add(number)
+        if len(numbers) > 1:
+            # Only a complete history strictly before the active attempt can be
+            # ruled out. Never use a mixed aggregate, even alongside a fresh run.
+            if max(numbers) < workload.attempt:
+                continue
+            return None
+        attempt = attempts[0]["attempt"]
+        # Do not let an explicit conflicting annotation fall back to the legacy path.
+        if any(
+            "generation" in source and (type(source["generation"]) is not int or source["generation"] != generation)
+            for source in (run, attempts[0])
+        ):
+            continue
+        async with service._read_session() as tx:
+            topology = await tx.get_workload_topology(workload_id, attempt)
+        if topology is not None and topology.generation != generation:
+            continue
+        legacy = generation == 1 and attempt == 1 and workload.attempt in (0, 1)
+        if not legacy and not (
+            topology is not None and attempt == workload.attempt and run.get("workload_id") == workload_id
+        ):
+            continue
+        matched.append(run)
+    return matched[0] if len(matched) == 1 else None
+
+
+async def _workload_list_enrichment(
+    app: FastAPI,
+    settings: EyvanSettings,
+    service: ControlPlaneService,
+    store: CollaborationStore | None,
+    *,
+    principal: Principal,
+    org_id: str,
+    project_id: str,
+    generations: tp.Mapping[str, int],
+    transport: httpx.AsyncBaseTransport | None,
+) -> tuple[dict[str, dict[str, tp.Any]], set[str]]:
+    """Bound the entire page's sequential list and detail requests, never sampling candidates."""
+    runs: dict[str, dict[str, object]] = {}
+    unavailable = set(generations)
+    if not generations:
+        return runs, unavailable
+    remaining = _EVALUATION_LIST_TRACKER_BUDGET
+
+    async def snapshot(workload_id: str | None = None):
+        nonlocal remaining
+        remaining -= 1
+        return await fetch_enriched_runs(
+            app,
+            settings,
+            service,
+            store,
+            principal=principal,
+            org_id=org_id,
+            project_id=project_id,
+            workload_id=workload_id,
+            limit=32 if workload_id else 500,
+            require_complete=True if workload_id else "raise",
+            transport=transport,
+        )
+
+    try:
+        async with asyncio.timeout(_EVALUATION_LIST_TIMEOUT_S):
+            try:
+                ok, _, _, project_runs = await snapshot()
+                if not ok:
+                    return runs, unavailable
+            except TruncatedRunPage:
+                project_runs = None
+            for wid, generation in generations.items():
+                if project_runs is None:
+                    if remaining <= 0:
+                        break
+                    ok, _, _, candidates = await snapshot(wid)
+                    if not ok:
+                        continue
+                else:
+                    candidates = [r for r in project_runs if (r.get("workload_id") or r.get("run_id")) == wid]
+                if len(candidates) > remaining:
+                    continue
+                remaining -= len(candidates)
+                run = await _workload_tracker_run(
+                    app,
+                    settings,
+                    service,
+                    store,
+                    principal=principal,
+                    org_id=org_id,
+                    project_id=project_id,
+                    workload_id=wid,
+                    generation=generation,
+                    visible=candidates,
+                    transport=transport,
+                )
+                if run is not None:
+                    runs[wid] = run
+                unavailable.discard(wid)
+    except TimeoutError:
+        # Preserve completed rows; unfinished rows retain the explicit unavailable marker.
+        pass
+    return runs, unavailable
+
+
+async def evaluation_detail(
+    app: FastAPI,
+    settings: EyvanSettings,
+    service: ControlPlaneService,
+    store: CollaborationStore | None,
+    *,
+    principal: Principal,
+    org_id: str,
+    project_id: str,
+    workload_id: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, tp.Any]:
+    """Resolve authoritative status before optional, visibility-filtered tracker enrichment."""
+    row = await service.get_evaluation_run(principal, org_id=org_id, project_id=project_id, workload_id=workload_id)
+    ok, unavailable, _, visible = await fetch_enriched_runs(
+        app,
+        settings,
+        service,
+        store,
+        principal=principal,
+        org_id=org_id,
+        project_id=project_id,
+        workload_id=workload_id,
+        require_complete=True,
+        transport=transport,
+    )
+    run = await _workload_tracker_run(
+        app,
+        settings,
+        service,
+        store,
+        principal=principal,
+        org_id=org_id,
+        project_id=project_id,
+        workload_id=workload_id,
+        generation=row.generation,
+        visible=visible,
+        transport=transport,
+    )
+    runs = {workload_id: run} if run else {}
+    result = _evaluation_summary_payload(row, runs, primary_metric_by_bench=_primary_metric_by_benchmark())
+    result["tracker"] = "available" if ok else ("unavailable" if unavailable else "unconfigured")
+    result["launch_id"] = row.launch_id
+    result["generation"] = row.generation
+    result["inference_version"] = row.inference_version
+    result["missing_benchmarks"] = [
+        bench
+        for bench in result["benchmarks"]
+        if finite_number(result["live_metrics"].get(bench, {}).get("score")) is None
+    ]
+    return result
+
+
 def register_workflow_routes(
     app: FastAPI,
     *,
@@ -309,10 +559,12 @@ def register_workflow_routes(
             response.status_code = status.HTTP_200_OK
             response.headers["Idempotent-Replay"] = "true"
 
-    async def _runs_by_wl(
-        request: Request, principal: Principal, org_id: str, project_id: str
-    ) -> dict[str, dict[str, tp.Any]]:
-        ok, _, _, visible = await fetch_enriched_runs(
+    async def _serialize_launches(
+        request: Request, *, principal: Principal, org_id: str, project_id: str, rows: Sequence[WorkflowLaunchEnrichment]
+    ) -> list[dict[str, tp.Any]]:
+        if not rows:
+            return []
+        runs, _ = await _workload_list_enrichment(
             app,
             settings,
             service,
@@ -320,23 +572,9 @@ def register_workflow_routes(
             principal=principal,
             org_id=org_id,
             project_id=project_id,
+            generations={r.launch.workload_id: r.workload_generation for r in rows if r.workload_generation is not None},
             transport=transport,
         )
-        if not ok:
-            return {}
-        by_wl: dict[str, dict[str, tp.Any]] = {}
-        for run in visible:
-            for key in ("workload_id", "run_id"):
-                if isinstance(ident := run.get(key), str) and ident:
-                    by_wl.setdefault(ident, run)
-        return by_wl
-
-    async def _serialize_launches(
-        request: Request, *, principal: Principal, org_id: str, project_id: str, rows: Sequence[WorkflowLaunchEnrichment]
-    ) -> list[dict[str, tp.Any]]:
-        if not rows:
-            return []
-        runs = await _runs_by_wl(request, principal, org_id, project_id)
         return [_launch_payload(row, runs) for row in rows]
 
     @app.get("/api/v1/easydel/catalog", tags=["easydel", "workflows"])
@@ -419,6 +657,29 @@ def register_workflow_routes(
         wf, rev = await service.create_workflow(principal, **kw)
         return {"workflow": _dump(wf), "revision": _dump(rev)}
 
+    @app.post("/api/v1/workflows/eval-kickoff/preview", tags=["evaluations", "workflows"])
+    async def preview_evaluation(
+        body: EvalKickoffRequest,
+        response: Response,
+        principal: _Principal,
+        review_id: tp.Annotated[str | None, Header(alias="X-Eyvan-Review-Id", pattern="^[a-f0-9]{32}$")] = None,
+    ) -> dict[str, object]:
+        """Screen one scoped REST kickoff; never echo endpoint, credentials, config or command."""
+        from eyvan.server.api.mcp_routes import McpToolError
+        from eyvan.server.api.mcp_workflows import evaluation_preflight
+
+        try:
+            # REST kickoff supports custom tasks and project-authorized local endpoints.
+            report = await evaluation_preflight(service, principal, body, require_approved_endpoint=False)
+        except McpToolError as exc:
+            raise HTTPException(exc.status or 400, "Invalid evaluation preflight request") from None
+        except AuthorizationError:
+            raise AuthorizationError("Evaluation preflight is not permitted") from None
+        except InputError:
+            raise InputError("Invalid evaluation inputs or policy constraints") from None
+        response.headers["Cache-Control"] = "no-store"
+        return {**report, "org_id": body.org_id, "project_id": body.project_id, "review_id": review_id}
+
     @app.post("/api/v1/workflows/eval-kickoff", status_code=status.HTTP_201_CREATED, tags=["evaluations", "workflows"])
     async def kickoff_evaluation(
         body: EvalKickoffRequest, response: Response, principal: _Principal, idempotency_key: OptIdempotencyHeader = None
@@ -455,12 +716,45 @@ def register_workflow_routes(
     ) -> dict[str, tp.Any]:
         r_org, r_proj = org_id or DEFAULT_DEVELOPMENT_SCOPE, project_id or DEFAULT_DEVELOPMENT_SCOPE
         rows, total = await service.list_evaluation_runs(principal, org_id=r_org, project_id=r_proj, limit=limit)
-        runs = await _runs_by_wl(request, principal, r_org, r_proj) if rows else {}
+        runs, unavailable = await _workload_list_enrichment(
+            app,
+            settings,
+            service,
+            _collab_store(request),
+            principal=principal,
+            org_id=r_org,
+            project_id=r_proj,
+            generations={row.workload_id: row.generation for row in rows},
+            transport=transport,
+        )
         primary = _primary_metric_by_benchmark()
-        return {
-            "items": [_evaluation_summary_payload(r, runs, primary_metric_by_bench=primary) for r in rows],
-            "total": total,
-        }
+        items = []
+        for row in rows:
+            item = _evaluation_summary_payload(row, runs, primary_metric_by_bench=primary)
+            if row.workload_id in unavailable:
+                item["tracker"] = "unavailable"
+            items.append(item)
+        return {"items": items, "total": total}
+
+    @app.get("/api/v1/evaluations/{workload_id}", tags=["evaluations"])
+    async def get_evaluation(
+        workload_id: SafePathId,
+        request: Request,
+        principal: _Principal,
+        org_id: OptScopeQuery = None,
+        project_id: OptScopeQuery = None,
+    ) -> dict[str, tp.Any]:
+        return await evaluation_detail(
+            app,
+            settings,
+            service,
+            _collab_store(request),
+            principal=principal,
+            org_id=org_id or DEFAULT_DEVELOPMENT_SCOPE,
+            project_id=project_id or DEFAULT_DEVELOPMENT_SCOPE,
+            workload_id=workload_id,
+            transport=transport,
+        )
 
     @app.get("/api/v1/workflows/{workflow_id}", tags=["workflows"])
     async def get_workflow(

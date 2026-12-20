@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Icon from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 
+import type { EyvanApiClient } from "../api/client";
+import { AUTH_CHANGED_EVENT, authRevision } from "../auth/oidc";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LogViewer } from "../components/LogViewer";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
@@ -19,8 +21,10 @@ import {
 import { formatAcceleratorRequest, formatDateTime, formatMoney, formatSpend, percent } from "../lib/format";
 import { errorMessageOf, useKeyedQuery } from "../lib/usePolledResource";
 import type * as T from "../types";
+import { DeviceMetricsPanel } from "./DeviceMetricsPanel";
+import { PersonalWatches, type WatchAccess } from "./PersonalWatches";
 
-type DetailTab = "overview" | "timeline" | "logs";
+type DetailTab = "overview" | "timeline" | "logs" | "alerts";
 type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";
 type ActionBtn = readonly [string, Icon.LucideIcon, string, () => void, string?];
 type CardSpec = readonly [Icon.LucideIcon, string, string, ReactNode, string?];
@@ -55,6 +59,7 @@ export interface LogFollowHandlers {
 
 interface WorkloadDetailPageProps {
   workload: T.WorkloadDetail;
+  watchAccess?: WatchAccess & { client: Partial<Pick<EyvanApiClient, "getWorkloadDeviceMetrics">> };
   onBack: () => void;
   onAction: (action: ActionKind) => void;
   canOperate: boolean;
@@ -168,11 +173,18 @@ function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
   );
 }
 
+function subscribeAuth(notify: () => void) {
+  window.addEventListener(AUTH_CHANGED_EVENT, notify);
+  return () => window.removeEventListener(AUTH_CHANGED_EVENT, notify);
+}
+
 export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   const { workload: w, onBack, onAction, canOperate, onOpenRun, onOpenWorkflow } = props;
+  const revision = useSyncExternalStore(subscribeAuth, authRevision, authRevision);
   const [pendingAction, setPendingAction] = useState<"kick" | "cancel" | null>(null);
   const [tab, setTab] = useState<DetailTab>("overview");
   const [logsMounted, setLogsMounted] = useState(false);
+  const [alertsMounted, setAlertsMounted] = useState(false);
   const [pipe, setPipe] = useState<PipelineVariant>("rail");
   const [copiedKey, copy] = S.useCopied(undefined, 1800);
 
@@ -332,6 +344,8 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
     { id: "timeline", label: `Timeline (${w.timeline.length})` },
     { id: "logs", label: `Logs (${shownLogs.length})` },
   ];
+  if (props.watchAccess) tabs.push({ id: "alerts", label: "My alerts" });
+  const activeTab = tab === "alerts" && !props.watchAccess ? "overview" : tab;
   const waitBanner = (bad: boolean, role: "alert" | "status", msg: ReactNode, age?: string) => (
     <div className={S.cx("detail-wait-banner", bad && "detail-wait-banner-bad")} role={role}>
       {S.ico(bad ? Icon.AlertTriangle : Icon.Loader2, 15, bad ? undefined : "spin")}
@@ -559,17 +573,24 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
 
       {S.segTabs(
         "Workload detail sections",
-        tab,
+        activeTab,
         (next) => {
           setTab(next);
           if (next === "logs") setLogsMounted(true);
+          if (next === "alerts") setAlertsMounted(true);
         },
         tabs,
         "tabs",
         "tab-active",
       )}
 
-      {tab === "overview" && (
+      {alertsMounted && props.watchAccess && (
+        <div hidden={tab !== "alerts"}>
+          <PersonalWatches {...props.watchAccess} orgId={w.org} projectId={w.project} workloadId={w.id} />
+        </div>
+      )}
+
+      {activeTab === "overview" && (
         <div className="detail-overview-grid">
           {cards.map((c) => {
             if (!c) return null;
@@ -581,6 +602,16 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             );
           })}
         </div>
+      )}
+
+      {activeTab === "overview" && (
+        <DeviceMetricsPanel
+          key={JSON.stringify([revision, props.watchAccess?.subject, w.org, w.project, w.id, w.attempt])}
+          workloadId={w.id}
+          attempt={w.attempt}
+          loadMetrics={props.watchAccess?.client.getWorkloadDeviceMetrics}
+          guard={props.watchAccess?.guard}
+        />
       )}
 
       {tab === "timeline" && (

@@ -100,6 +100,10 @@ async def test_accepting_an_invite_creates_the_user_issues_its_grants_and_signs_
     assert invite.token_hash == token_hash(raw) and raw not in invite.model_dump_json()
     principal = await service.resolve_team_token(session)
     assert principal is not None and principal.subject == "alice"
+    # Keep the transaction's credential reference out of wire and persisted principals.
+    assert principal.model_dump().keys() == {"subject", "display_name", "grants"}
+    with pytest.raises(ValueError):
+        Principal.model_validate({**principal.model_dump(), "_team_token_id": "tok_0123456789abcdef"})
     # Authority comes from durable grants, exactly like any other subject.
     grants = await service.active_grants_for("alice")
     assert SUBMITTER in grants

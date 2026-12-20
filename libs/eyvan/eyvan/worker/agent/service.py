@@ -37,8 +37,16 @@ from eyvan.capacity.fleet_state import FleetStateStore, StaleFenceError
 from eyvan.config import EyvanSettings
 from eyvan.identity.mtls import MutualTlsConfigurationError, MutualTlsFiles
 from eyvan.worker.agent import models as _m
+from eyvan.worker.device_metrics import DeviceSample
+from eyvan.worker.device_probe import (
+    DEVICE_SCOPES_KEY,
+    DeviceProbeRequest,
+    matching_samples,
+    restrict_device_scopes,
+)
 from eyvan.worker.runtime import _runtime_common as _rc
-from eyvan.worker.runtime.native_slice import MultiHostStageCapableDriver
+from eyvan.worker.runtime.native_remote import NativeRemoteExecutor
+from eyvan.worker.runtime.native_slice import MultiHostStageCapableDriver, NativeSliceExecutor
 from eyvan.worker.runtime.registry import (
     ExecCapableExecutionDriver,
     IntrospectableExecutionDriver,
@@ -353,7 +361,18 @@ class CellAgentService:
 
         def _launch() -> tuple[str, tp.Callable[[bool], None]]:
             ex = self._executor(cell_id)
-            rid = ex.submit(request.spec, context)
+            spec = request.spec
+            if DEVICE_SCOPES_KEY in spec:
+                spec = dict(spec)
+                # A native-local fence identifies a process, not exclusive ownership of host devices.
+                if self.execution_backend == "eyvan-native" and isinstance(
+                    ex, (NativeRemoteExecutor, NativeSliceExecutor)
+                ):
+                    rank = None if isinstance(ex, NativeSliceExecutor) else 0
+                    restrict_device_scopes(spec, cell_id=cell_id, rank=rank)
+                else:
+                    spec.pop(DEVICE_SCOPES_KEY)
+            rid = ex.submit(spec, context)
             return rid, lambda _stale: ex.retire(rid, rollback_context(context))
 
         return self._run_fenced_submit(
@@ -740,6 +759,48 @@ class CellAgentService:
     def workload(self, cell_id: str, remote_id: str) -> _m.WorkloadObservation:
         executor = self._executor(cell_id)
         return _attach_checkpoint_uri(_workload_observation(executor.status(remote_id)), remote_id, (executor,))
+
+    def _probe_fence(self, cell_id: str, remote_id: str, request: DeviceProbeRequest) -> str | None:
+        scope = request.scopes[0]
+        if not scope.workload_id:
+            return None
+        try:
+            fence = self.state.workload_fence(scope.workload_id)
+            if not isinstance(fence, dict) or fence.get("remote_id") != remote_id:
+                return None
+            if type(fence.get("generation")) is not int or fence["generation"] != scope.workload_generation:
+                return None
+            if fence.get("kind") == "gang":
+                members = self._parse_gang_members(fence.get("members"), "invalid device probe gang")
+                if members[0].cell_id != fence.get("coordinator_cell_id"):
+                    return None
+                for member in members:
+                    if member.cell_id == cell_id and member.mutation.generation == scope.workload_generation:
+                        return member.mutation.fencing_token
+                return None
+            if fence.get("kind", "single") != "single" or fence.get("cell_id") != cell_id:
+                return None
+            token = fence.get("fencing_token")
+            return token if isinstance(token, str) and token else None
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def device_metrics(self, cell_id: str, remote_id: str, request: DeviceProbeRequest) -> list[DeviceSample]:
+        request.check_target(remote_id, cell_id=cell_id)
+        if self.execution_backend != "eyvan-native":
+            return []
+        if not (token := self._probe_fence(cell_id, remote_id, request)):
+            return []
+        observation = self.capacity.observe(cell_id)
+        if observation.cell_id != cell_id or observation.state not in READY_CAPACITY_STATUSES:
+            return []
+        executor = self.executors.resolve(cell_id, observation)
+        if not isinstance(executor, (NativeRemoteExecutor, NativeSliceExecutor)):
+            return []
+        samples = executor.device_metrics(remote_id, request.scopes, fencing_token=token)
+        if not samples or self._probe_fence(cell_id, remote_id, request) != token:
+            return []
+        return matching_samples(request.scopes, samples)
 
     def reclaim_notice(self, cell_id: str, remote_id: str, request: _m.ReclaimNoticeRequest) -> _m.WorkloadObservation:
         executor = self._executor(cell_id)

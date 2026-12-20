@@ -8,8 +8,10 @@ from __future__ import annotations
 from typing import Literal
 
 from eyvan.capacity.hardware_catalog import shape_for
+from eyvan.capacity.intent import CapacityIntent
 from eyvan.domain.tpu_chips import chip_request_error
 from eyvan.records import ResourceVector, TpuChipRequest
+from eyvan.server.service import capacity_resolution as resolution
 from eyvan.server.service._control_plane import shared as s
 
 _SCALAR_OPT_DEFAULTS: dict[str, s.tp.Any] = {
@@ -165,15 +167,40 @@ class CallableSubmissionMixin:
             )
 
     async def _store_pinned_pool_workload(
-        self, tx, principal, pool, alts, execution, pods, opts, meta, *, placement=s.PlacementMode.ATOMIC
+        self,
+        tx,
+        principal,
+        pool,
+        alts,
+        execution,
+        pods,
+        opts,
+        meta,
+        *,
+        placement=s.PlacementMode.ATOMIC,
     ) -> tuple[s.WorkloadRecord, bool]:
         org_id, project_id, fleet_name, default_name, op, key, fp = meta
+        spec = self._pool_execution_spec(
+            pool, alts, execution, pods, opts, fleet_name=fleet_name, default_name=default_name, placement=placement
+        )
+        return await self._store_workload(
+            tx,
+            principal,
+            org_id=org_id,
+            project_id=project_id,
+            spec=spec,
+            operation=op,
+            key=key,
+            fingerprint=fp,
+        )
+
+    def _pool_execution_spec(self, pool, alts, execution, pods, opts, *, fleet_name, default_name, placement):
         alt_ids, alt_templates = alts
         if (tpu_chips := opts.get("tpu_chips")) is not None:
             self._require_chip_sharing_pool(pool, tpu_chips, fleet_name=fleet_name)
             alt_ids = ()
             alt_templates = ()
-        spec = self._pinned_pool_workload_spec(
+        return self._pinned_pool_workload_spec(
             pool=pool,
             execution=execution,
             alternate_pool_ids=alt_ids,
@@ -183,9 +210,28 @@ class CallableSubmissionMixin:
             placement=placement,
             **{**opts, "name": opts["name"] if opts["name"] is not None else default_name},
         )
-        return await self._store_workload(
-            tx, principal, org_id=org_id, project_id=project_id, spec=spec, operation=op, key=key, fingerprint=fp
+
+    def _reviewed_pool_spec(self, pool, capacity, fleet_name, pods, opts, execution, placement):
+        resolution.check_overrides(opts["metadata"])
+        if (
+            fleet_name != pool.fleet_name
+            or type(pods) is not int
+            or pods != capacity.pods
+            or opts["tpu_chips"] is not None
+            or opts["estimated_duration_seconds"] != capacity.estimated_duration_seconds
+        ):
+            raise s.InputError("Pool request conflicts with reviewed capacity")
+        spec = self._pool_execution_spec(
+            pool,
+            ((), ()),
+            execution,
+            pods,
+            opts,
+            fleet_name=fleet_name,
+            default_name=f"{fleet_name}/{capacity.accelerator_type}",
+            placement=placement,
         )
+        return spec.model_copy(update={"allowed_zones": (capacity.zone,)})
 
     async def submit_pool_callable(
         self,
@@ -200,6 +246,8 @@ class CallableSubmissionMixin:
         capacity_class: s.rec.CapacityClass = s.rec.CapacityClass.SPOT,
         atomic: bool = False,
         idempotency_key: str,
+        capacity: CapacityIntent | None = None,
+        capacity_fingerprint: str | None = None,
         **options: s.tp.Any,
     ) -> tuple[s.WorkloadRecord, bool]:
         """Queue one callable on ``pods`` workers, packed or atomic."""
@@ -231,12 +279,34 @@ class CallableSubmissionMixin:
             **self._pool_submit_fingerprint_fields(opts),
         }
         key, fp = self._idemp_key_fp(idempotency_key, fp_data)
+        resolution.require_review(capacity, capacity_fingerprint)
+        if capacity is not None:
+            if (
+                accelerator_type != capacity.accelerator_type
+                or capacity_class != capacity.capacity_class
+                or execution.python != capacity.python
+            ):
+                raise s.InputError("Callable request conflicts with reviewed capacity")
+            placement = s.PlacementMode.ATOMIC if atomic else s.PlacementMode.ELASTIC
+            return await self._submit_with_capacity(
+                principal,
+                org_id=org_id,
+                project_id=project_id,
+                capacity=capacity,
+                capacity_fingerprint=capacity_fingerprint,
+                operation=op,
+                key=key,
+                fingerprint=fp,
+                build=lambda pool: self._reviewed_pool_spec(
+                    pool, capacity, fleet_name, pods, opts, execution, placement
+                ),
+            )
         async with self.repository.transaction() as tx:
             if (replayed := await self._replayed_workload(tx, scope, op, key, fp)) is not None:
                 return replayed, True
-            fleet_pools = await tx.list_capacity_pools(fleet_name=fleet_name)
-            if not (exact_matches := [p for p in fleet_pools if p.enabled and p.accelerator_type == accelerator_type]):
-                in_scope = [p for p in await tx.list_capacity_pools() if p.enabled]
+            fleet_pools = await resolution.legacy_pools(tx, fleet_name=fleet_name)
+            if not (exact_matches := [p for p in fleet_pools if p.accelerator_type == accelerator_type]):
+                in_scope = await resolution.legacy_pools(tx)
                 raise s.NoMatchingCapacityPoolError(
                     fleet=fleet_name,
                     requested_accelerator_type=accelerator_type,

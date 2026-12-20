@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service._training_output import manifest_uri
 
 
 class WorkloadStorageMixin:
@@ -47,34 +48,47 @@ class WorkloadStorageMixin:
         fingerprint: str,
         parent_workload_id: str | None = None,
         expected_parent_generation: int | None = None,
+        training_output: s.rec.VerifiedTrainingOutput | None = None,
         schedulable: bool = True,
         coordination_kind: s.rec.CoordinationKind | None = None,
         depends_on: tuple[str, ...] = (),
         created_by: str | None = None,
+        resolved_pool_id: str | None = None,
     ) -> tuple[s.WorkloadRecord, bool]:
         scope = scope or s._scope(org_id, project_id)
         if (replayed := await self._replayed_workload(tx, scope, operation, key, fingerprint)) is not None:
+            if operation == "workload.submit" and (replayed.org_id, replayed.project_id, replayed.created_by) != (
+                org_id,
+                project_id,
+                created_by or principal.subject,
+            ):
+                raise s.ConflictError("Idempotency-Key was already used with a different request")
             return replayed, True
         await self._require_registered_scope(tx, org_id, project_id)
-        if (policy := await tx.get_policy(org_id, project_id)) is not None:
-            self._validate_workload_policy(spec, policy)
+        owner = created_by or principal.subject
+        policy = await tx.get_policy(org_id, project_id)
+        allowance = await self._local_allowance(tx, owner, org_id, project_id, spec)
+        if policy is not None:
+            self._validate_workload_policy(spec, allowance.policy(policy))
         self._validate_secret_mounts(spec, policy)
         if parent_workload_id is not None:
             await self._require_live_parent(
                 tx, parent_workload_id, org_id, project_id, expected_generation=expected_parent_generation
             )
-        owner = created_by or principal.subject
         if isinstance(spec.execution, s.rec.CallableExecution):
             await self._require_team_callable(tx, subject=owner, org_id=org_id, project_id=project_id, spec=spec)  # type: ignore[attr-defined]
         verdict = await self._governance_admission(  # type: ignore[attr-defined]
             tx,
             spec=spec,
             subject=owner,
+            allowance=allowance,
             operation=operation,
             top_level=parent_workload_id is None and schedulable and coordination_kind is None and not depends_on,
             holds_capacity=coordination_kind is None,
         )
         held = verdict is not None and verdict.action == "hold"
+        if training_output is not None and training_output.expired(s.utcnow()):
+            raise s.ConflictError("Training evaluation approval expired during admission")
         workload_id = s._new_id("wl")
         workload = s.WorkloadRecord(
             id=workload_id,
@@ -82,6 +96,8 @@ class WorkloadStorageMixin:
             project_id=project_id,
             spec=self.result_spec_for_generation(spec, workload_id=workload_id, generation=1),
             created_by=owner,
+            resolved_pool_id=resolved_pool_id,
+            training_output=training_output,
             parent_workload_id=parent_workload_id,
             schedulable=schedulable and not held,
             coordination_kind=coordination_kind,
@@ -105,7 +121,10 @@ class WorkloadStorageMixin:
 
     async def _put_workload_keeping_references(self, tx, workload: s.WorkloadRecord) -> None:
         await tx.put_workload(workload)
-        for uri in self.referenced_artifact_uris(workload.spec):
+        uris = self.referenced_artifact_uris(workload.spec)
+        if workload.training_output is not None:
+            uris += (manifest_uri(workload.training_output),)
+        for uri in uris:
             art = await tx.get_managed_artifact(workload.org_id, workload.project_id, uri)
             if art is not None and art.state is not s.ManagedArtifactState.ACTIVE:
                 raise s.ConflictError(

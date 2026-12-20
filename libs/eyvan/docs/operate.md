@@ -6,6 +6,65 @@ installation lives in [install](install.md). The
 separates workload admission from experimental proof and defines the still-open
 cross-scheduler comparison protocol.
 
+## Automatic Spot TPU capacity
+
+This is **off by default**. Researchers can already resolve a matching declared
+pool without this setting. Enable it only if the plane may add a missing GCP
+Spot TPU pool for a specific organization and project. The researcher needs a
+stored, enabled account and an active submit grant for the project. Fleet
+restrictions, project policy, budgets and workload approval rules still apply.
+The operator remains responsible for the plane, GCP access, artifact storage,
+agent and worker runtime described in [installation](install.md).
+
+Add one `automatic_capacity` section to the server's `platform.yaml`. Keep the
+other settings. This example uses illustrative prices, identity, endpoint and
+zone, **not** a statement of availability or a current GCP quote:
+
+```yaml
+version: 1
+team: true
+automatic_capacity:
+  org_id: acme
+  project_id: r
+  provider_project: example-project
+  provider_account: worker@example.com
+  fleet_prefix: auto
+  zones: [us-east5-a]
+  accelerator_types: [v6e-8]
+  runtime_python: "3.12"
+  agent_endpoint: https://agent.example.org
+  max_workers: 4
+  quota_limit: 32
+  unit_prices: {tpu: 1.25}
+  idle_timeout_s: 600
+```
+
+Use the same profile on every replica. The account is an identity, not a
+credential; configure credentials separately. Match Python to callable clients.
+Set a positive hourly price per TPU unit. `max_workers` bounds pool width;
+`quota_limit` bounds the shared zone/generation group in **provider quota
+units**, not dollars or jobs. Set independent project spend limits. Reserve
+the generated fleet prefix for this policy; don't manage the same quota with a
+second fleet. Conflicting quota ownership blocks creation.
+
+1. Use the [read-only preview](reference/sdk-and-cli.md#3-execute--init-contracts)
+   as a team user. A missing pool needs a matching, fresh Spot quota balance
+   and a supported shape. Missing or stale usage, exhausted quota and recent
+   queue denials can block it. Verify the configured provider account can read
+   both quota and usage. Never work around a refusal by switching zones or
+   billing classes without the user's approval.
+2. Submission repeats the checks. The plane writes the missing pool with zero
+   initial and minimum workers in the workload transaction, without applying a
+   fleet or replacing sibling pools. A held job is not launch demand. The
+   existing controller acquires hardware only for eligible demand and releases
+   idle cells after shrink stabilization and the idle timeout. The declaration
+   remains available for reuse. Observe the actual release, not just job exit.
+3. Before changing or removing the profile, review queued jobs and drain
+   managed pools deliberately. A changed policy does not silently rewrite old
+   declarations. Disabled or stale pools require operator review. Removing the
+   profile is not a cancellation or proof of provider cleanup. Use `eyvan up`
+   for operator-managed fleets, not as a per-job prerequisite.
+
 ## Production design contracts
 
 - **Durable state wins.** Cells, workloads, fleets, and leases live in the

@@ -33,6 +33,7 @@ import { useAssistantDockState } from "./components/assistantDockState";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/usePolledResource";
+import type { AttachEvalsTarget } from "./pages/InferencePage";
 import type { LogFollowHandlers } from "./pages/WorkloadDetailPage";
 import { accessibleRoute, navigate, parseRoute, type Route, type Section, type SectionAvailability } from "./routing";
 import type * as T from "./types";
@@ -203,7 +204,11 @@ const capsFor = (a: T.SessionAuthority | null, orgId: string, projectId: string)
 const hasAnyRead = (a: T.SessionAuthority | null) =>
   Boolean(a?.globalPermissions.includes("read") || a?.scopes.some((s) => s.permissions.includes("read")));
 const authFingerprint = (a: T.SessionAuthority) =>
-  JSON.stringify([a.globalPermissions, a.scopes.map((s) => [scopeKey(s), s.permissions, s.acceptsNewWork, s.enabled])]);
+  JSON.stringify([
+    a.subject,
+    a.globalPermissions,
+    a.scopes.map((s) => [scopeKey(s), s.permissions, s.acceptsNewWork, s.enabled]),
+  ]);
 
 interface AppSnapshot {
   authority: T.SessionAuthority | null;
@@ -239,6 +244,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     loadingDetail: false,
     error: null as string | null,
     detailFailure: null as DetailFailure | null,
+    evalTarget: null as AttachEvalsTarget | null,
     submit: null as SubmitInteraction | null,
     shapes: { shapes: [] as T.AvailableShape[], loading: false, error: null as string | null },
     submissionAck: null as { id: string; name: string; orgId: string; projectId: string } | null,
@@ -313,6 +319,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         detailAuthority: null,
         loadingDetail: false,
         detailFailure: keepFail,
+        evalTarget: null,
         submit: null,
         submissionAck: null,
         mobileNavOpen: false,
@@ -360,9 +367,10 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           const scopeChanged = !prev.selectedScope || scopeKey(prev.selectedScope) !== scopeKey(selected);
           const authChanged = !prev.authority || authFingerprint(prev.authority) !== authFingerprint(session);
           if (scopeChanged || authChanged) {
-            const pf = detailFailureRef.current;
+            const sameSubject = prev.authority?.subject === session.subject;
+            const pf = prev.authority && !sameSubject ? null : detailFailureRef.current;
             invalidateScopeOps();
-            let retained = !scopeChanged && perms.includes("read") ? prev.data : null;
+            let retained = sameSubject && !scopeChanged && perms.includes("read") ? prev.data : null;
             if (retained && !caps.manageFleet) {
               retained = {
                 ...retained,
@@ -501,7 +509,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   useEffect(() => {
     mountedRef.current = true;
     void refreshDashboard(readSavedScope() ?? Oidc.configuredScope());
-    const onHash = () => startTransition(() => setRoute(parseRoute()));
+    const onHash = () => {
+      const next = parseRoute();
+      if (next.section !== "evaluations" || "evaluationId" in next || "inferenceWorkflowId" in next)
+        patchUi({ evalTarget: null });
+      startTransition(() => setRoute(next));
+    };
     globalThis.addEventListener("hashchange", onHash);
     return () => {
       mountedRef.current = false;
@@ -510,7 +523,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       scopeOpAbortRef.current.abort();
       globalThis.removeEventListener("hashchange", onHash);
     };
-  }, [refreshDashboard]);
+  }, [patchUi, refreshDashboard]);
 
   const { authority, selectedScope, data } = snapshot;
   const canRead = selectedScope
@@ -549,6 +562,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   });
 
   const canProject = canRead || capabilities.submitWorkloads;
+  const hasWatches = !client.forceDemo && typeof client.listWatches === "function";
   const sectionAvailability: SectionAvailability = {
     workloads: canProject,
     workflows: canProject,
@@ -562,7 +576,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     capacity: capabilities.manageFleet,
     billing: capabilities.manageFleet,
     audit: canRead,
-    settings: Oidc.isTeamMode() || capabilities.manageFleet,
+    settings: Oidc.isTeamMode() || capabilities.manageFleet || (canRead && hasWatches),
     assistant: false,
   };
   const routed = accessibleRoute(route, sectionAvailability);
@@ -573,7 +587,10 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const routeDetailId = "workloadId" in route ? route.workloadId : undefined;
   const detailRouteId = "workloadId" in activeRoute ? activeRoute.workloadId : undefined;
   detailRouteIdRef.current = routeDetailId;
-  const scopeIdentity = selectedScope ? scopeKey(selectedScope) : "authority-pending";
+  const scopeIdentity =
+    selectedScope && authority
+      ? JSON.stringify([scopeKey(selectedScope), authFingerprint(authority)])
+      : "authority-pending";
 
   useEffect(() => {
     if (!detailRouteId || ui.error) {
@@ -887,6 +904,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       loadGovernanceSummary: (sig: AbortSignal) =>
         typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(sig) : Promise.resolve(null),
       loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
+      loadResearchRuns: (sig: AbortSignal) => client.listRuns({ limit: 200 }, s, sig),
       loadFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
       compareRuns: s1(client.compareRuns),
       updateRunSharing: s2(client.updateRunSharing),
@@ -910,7 +928,9 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       },
       loadCatalog: guard(client.getEasyDeLCatalog),
       loadEvaluations: (o?: { limit?: number }, sig?: AbortSignal) => g(() => client.listEvaluations(o, s, sig)),
-      kickoffEvaluation: gs1(client.kickoffEvaluation),
+      loadEvaluation: gs1(client.getEvaluation),
+      previewEvaluation: gs1(client.previewEvaluation),
+      kickoffEvaluation: gs2(client.kickoffEvaluation),
       loadResearchPlans: (sig: AbortSignal) => g(() => client.listResearchPlans(undefined, sig)),
       loadResearchPlan: guard(client.getResearchPlan),
       approveResearchPlan: guard(client.approveResearchPlan),
@@ -920,6 +940,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           ? g(() => client.listInferenceDeployments(capabilities.manageFleet ? null : s, sig))
           : Promise.resolve([]),
       createInferenceDeployment: gs1(client.createInferenceDeployment),
+      approveInferenceDeployment: gs1(client.approveInferenceDeployment),
+      approveInferenceLifecycle: gs1(client.approveInferenceLifecycle),
       easydelBridge:
         typeof client.getEasyDeLCatalog === "function"
           ? ({
@@ -980,12 +1002,26 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     capabilities,
   };
 
+  const watchAccess = (org: string, project: string, session = authority) => {
+    if (!hasWatches || !session?.subject || session.subject !== authority?.subject) return undefined;
+    const permissions = permsFor(session, org, project);
+    if (!permissions.includes("read")) return undefined;
+    return { client, subject: session.subject, canWrite: permissions.includes("submit"), guard: withAuthorityRefresh };
+  };
   const detailCaps = ui.selectedWorkload
     ? capsFor(ui.detailAuthority ?? authority, ui.selectedWorkload.org, ui.selectedWorkload.project)
     : capabilities;
   const canOpenRuns = sectionAvailability.runs !== false;
   const canOpenWorkflows = sectionAvailability.workflows !== false;
   const canAdmin = capabilities.manageProject || capabilities.manageFleet;
+  const approvalIdentity =
+    (Oidc.isTeamSession() || (identity?.mode === "oidc" && Oidc.isOidcConfigured())) &&
+    authority?.subject &&
+    selectedScope &&
+    !client.forceDemo &&
+    identity?.mode !== "demo"
+      ? { ...fleetScope, subject: authority.subject }
+      : undefined;
   const ifFn = <V,>(k: keyof EyvanApiClient, v: V, extra = true) =>
     extra && typeof client[k] === "function" ? v : undefined;
   const fleetOp = <A extends unknown[]>(fn: (...a: A) => (sig: AbortSignal) => Promise<unknown>) =>
@@ -1011,6 +1047,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       return (
         <WorkloadDetailPage
           workload={ui.selectedWorkload}
+          watchAccess={watchAccess(explainOrg, explainProject, ui.detailAuthority ?? authority)}
           onBack={() => goTo("workloads")}
           onAction={(a) => void operateWorkload(a)}
           canOperate={detailCaps.operateWorkloads}
@@ -1108,9 +1145,22 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       case "research":
         return "planId" in activeRoute ? (
           <ResearchPlanPage
-            key={activeRoute.planId}
+            key={JSON.stringify([authority?.subject, scopeIdentity, activeRoute.planId])}
             planId={activeRoute.planId}
             loadPlan={api.loadResearchPlan}
+            project={canRead ? { org_id: fleetScope.orgId, project_id: fleetScope.projectId } : undefined}
+            loadRuns={ifFn("listRuns", api.loadResearchRuns, canOpenRuns)}
+            loadEvaluations={ifFn(
+              "listEvaluations",
+              api.loadEvaluations,
+              canOpenRuns && sectionAvailability.evaluations !== false,
+            )}
+            {...runNav}
+            onOpenEvaluation={ifFn(
+              "getEvaluation",
+              (evaluationId: string) => navigate({ section: "evaluations", evaluationId }),
+              sectionAvailability.evaluations !== false,
+            )}
             onBack={() => goTo("research")}
             onOpenWorkload={openWorkload}
             approve={api.approveResearchPlan}
@@ -1160,8 +1210,13 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       case "inference":
         return "deploymentId" in activeRoute ? (
           <InferenceDetailPage
+            key={activeRoute.deploymentId}
             deploymentId={activeRoute.deploymentId}
             {...api.infDetail}
+            approvalAccess={
+              approvalIdentity &&
+              ifFn("approveInferenceLifecycle", { ...approvalIdentity, approve: api.approveInferenceLifecycle })
+            }
             onBack={() => goTo("inference")}
             onOpenWorkload={openWorkload}
             onNotify={notify}
@@ -1173,26 +1228,38 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             {...wfNav}
             onCreateServeWorkflow={serveSubmit}
             onEditWorkflow={editWorkflow}
-            onAttachEvals={(target) => navigate({ section: "evaluations", ...target })}
+            onAttachEvals={(target) => {
+              // Live addresses and model names belong only to this visit, never browser history.
+              patchUi({ evalTarget: target.endpointUrl ? target : null });
+              navigate({ section: "evaluations", inferenceWorkflowId: target.inferenceWorkflowId });
+            }}
             loadInferenceDeployments={api.loadInferenceDeployments}
             onCreateInferenceDeployment={api.createInferenceDeployment}
+            approvalAccess={
+              approvalIdentity &&
+              ifFn("approveInferenceDeployment", { ...approvalIdentity, approve: api.approveInferenceDeployment })
+            }
             onOpenInferenceDeployment={(deploymentId) => navigate({ section: "inference", deploymentId })}
           />
         );
       case "evaluations":
         return (
           <EvaluationsPage
+            key={JSON.stringify([authority?.subject, activeRoute])}
+            initialEvaluationId={"evaluationId" in activeRoute ? activeRoute.evaluationId : undefined}
             initialInferenceWorkflowId={
               "inferenceWorkflowId" in activeRoute ? activeRoute.inferenceWorkflowId : undefined
             }
-            initialEndpointUrl={"endpointUrl" in activeRoute ? activeRoute.endpointUrl : undefined}
-            initialServedModel={"servedModel" in activeRoute ? activeRoute.servedModel : undefined}
+            initialEndpointUrl={ui.evalTarget?.endpointUrl}
+            initialServedModel={ui.evalTarget?.servedModel}
             loadCatalog={api.loadCatalog}
             loadWorkflows={api.wfCommon.loadWorkflows}
             loadWorkflowDetail={api.wfCommon.loadWorkflowDetail}
             loadEvaluations={api.loadEvaluations}
+            loadEvaluation={api.loadEvaluation}
             loadShapes={api.wfCommon.loadShapes}
             loadExperiments={ifFn("listExperiments", api.loadExperiments)}
+            onPreviewEvaluation={api.previewEvaluation}
             onKickoffEvaluation={api.kickoffEvaluation}
             onCreateServeWorkflow={serveSubmit}
             {...wfNav}
@@ -1263,6 +1330,22 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         return (
           <SettingsPage
             client={client}
+            capacityAccess={
+              Oidc.isTeamSession() &&
+              authority?.subject &&
+              selectedScope &&
+              !client.forceDemo &&
+              identity?.mode !== "demo"
+                ? {
+                    client,
+                    subject: authority.subject,
+                    authorityKey: authFingerprint(authority),
+                    guard: withAuthorityRefresh,
+                  }
+                : undefined
+            }
+            watchAccess={watchAccess(fleetOrg, fleetProject)}
+            onOpenWorkload={openWorkload}
             teamMode={Oidc.isTeamMode()}
             canManageFleet={capabilities.manageFleet}
             defaultOrg={fleetOrg}
@@ -1306,6 +1389,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         }
       >
         <AssistantDock
+          key={scopeIdentity}
           client={client}
           open={dock.open}
           width={dock.width}

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 
 from eyvan._internal.compat import StrEnum
 from eyvan.capacity import DEFINITIVE_CAPACITY_LOSS_STATUSES, READY_CAPACITY_STATUSES, CapacityStatus
 from eyvan.records import CellRecord, CellState
+from eyvan.secrets import redact_secret_material
 
 
 class CapacityLifecycleEvent(StrEnum):
@@ -51,6 +53,13 @@ _WARNING_EVENTS = frozenset(
     }
 )
 _QUOTED_FIELDS = frozenset({"fleet", "pool", "cell", "provider", "project", "location", "resource", "reason"})
+# Leave the closing quote of a gcloud JSON message intact for later extraction.
+_BEARER = re.compile(r'\bbearer\s+\S[^\s"]*', re.IGNORECASE)
+
+
+def redact_provider_diagnostic(raw: str) -> str:
+    """Strip capabilities and echoed HTTP bearer credentials before logging or storage."""
+    return _BEARER.sub("Bearer <redacted>", redact_secret_material(raw))
 
 
 def _encoded(value: str) -> str:
@@ -149,7 +158,7 @@ class CapacityLifecycleLogger:
             else previous.provider_phase.value,
         }
         if reason is not None:
-            record["reason"] = reason[:500]
+            record["reason"] = redact_provider_diagnostic(reason)[:500]
         parts = [
             f"{k}={_encoded(str(v if v is not None else '-')) if k in _QUOTED_FIELDS else v}" for k, v in record.items()
         ]
@@ -163,4 +172,9 @@ class CapacityLifecycleLogger:
                 self.logger.warning("capacity lifecycle sink write failed: %s", error)
 
 
-__all__ = ("CapacityLifecycleEvent", "CapacityLifecycleLogger", "CapacityReplacementReason")
+__all__ = (
+    "CapacityLifecycleEvent",
+    "CapacityLifecycleLogger",
+    "CapacityReplacementReason",
+    "redact_provider_diagnostic",
+)

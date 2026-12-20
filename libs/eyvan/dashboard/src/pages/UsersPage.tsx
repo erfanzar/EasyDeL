@@ -12,6 +12,8 @@ import { percent } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { ConnectAgentPanel } from "./ConnectAgentPanel";
+import { LocalGrants, type LocalGrantClient } from "./LocalGrants";
+import { ReservationCalendar, type ReservationClient } from "./ReservationCalendar";
 
 type BorrowSetting = "" | "allow" | "deny";
 type RuleNumKey = (typeof RULE_NUM_FIELDS)[number][0];
@@ -68,6 +70,8 @@ const BADGE_META: Record<string, readonly [string, "admin" | "borrow" | "own", s
 };
 
 export interface TeamClient {
+  localGrants?: LocalGrantClient;
+  reservations?: ReservationClient;
   listTeamUsers: (signal?: AbortSignal) => Promise<T.TeamUser[]>;
   setTeamUserDisabled: (subject: string, disabled: boolean) => Promise<T.TeamUser>;
   setTeamUserRules?: (subject: string, rules: Partial<T.TeamUserRules>) => Promise<T.TeamUser>;
@@ -659,6 +663,25 @@ export function UsersPage({
             </div>
           )}
         </S.RegionPanel>
+      )}
+
+      {canAdminister && client.localGrants && (
+        <LocalGrants
+          key={JSON.stringify([defaultOrg, defaultProject])}
+          api={client.localGrants}
+          users={users}
+          org={defaultOrg}
+          project={defaultProject}
+        />
+      )}
+
+      {canAdminister && client.reservations && (
+        <ReservationCalendar
+          key={JSON.stringify(["reservations", defaultOrg, defaultProject])}
+          api={client.reservations}
+          org={defaultOrg}
+          project={defaultProject}
+        />
       )}
 
       {canAdminister && (

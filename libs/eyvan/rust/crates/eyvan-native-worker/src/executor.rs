@@ -465,6 +465,25 @@ pub fn build_diagnostic_env(
     env
 }
 
+pub(crate) fn checkpoint_rank(env: &BTreeMap<String, String>) -> Option<u64> {
+    ["EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"]
+        .into_iter()
+        .find_map(|key| env.get(key)?.trim().parse::<u64>().ok())
+}
+
+pub(crate) fn rank_uri(output_uri: Option<&str>, sub: Option<&str>, rank: Option<u64>) -> String {
+    let Some(uri) = output_uri.filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let trimmed = uri.trim_end_matches('/');
+    match (sub, rank) {
+        (Some(s), Some(r)) => format!("{trimmed}/{s}/rank-{r}"),
+        (Some(s), None) => format!("{trimmed}/{s}"),
+        (None, Some(r)) => format!("{trimmed}/rank-{r}"),
+        (None, None) => uri.to_string(),
+    }
+}
+
 pub fn build_checkpoint_spec(
     hook: &str,
     idem_key: &str,

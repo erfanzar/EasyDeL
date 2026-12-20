@@ -211,7 +211,8 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
 
   const mSub =
     (aux.length && `Aux roles: ${aux.join(", ")}`) ||
-    (Object.keys(quant).length && "Quantization configured") ||
+    (Boolean(quant.apply_quantization || quant.method || quant.model || quant.kv_cache || quant.training) &&
+      "Quantization requested") ||
     sv(model.task, "causal-language-model");
   const dTitle =
     (informs.length && sv(inf0.data_files ?? inf0.type, "Dataset mixture")) ||

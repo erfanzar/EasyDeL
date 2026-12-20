@@ -38,7 +38,6 @@ const MAX_LATEST_METRICS: usize = 256;
 const DEFAULT_READ_POOL_SIZE: usize = 8;
 const SCAN_CONCURRENCY: usize = 16;
 const SCAN_CHANNEL_BOUND: usize = 32;
-const ACCESS_CACHE_MAX_ENTRIES: usize = 512;
 const BATCH_TIERS: [usize; 4] = [500, 100, 20, 1];
 
 #[derive(Clone, Copy)]
@@ -119,6 +118,9 @@ CREATE TRIGGER IF NOT EXISTS invalidate_content_summary AFTER UPDATE ON content_
 BEGIN DELETE FROM content_summaries WHERE segment = OLD.segment AND line = OLD.line; END;
 "#;
 
+const SAMPLE_SEGMENTS_SQL: &str =
+    "SELECT segment FROM segments WHERE org = ?1 AND project = ?2 AND run = ?3 \
+     AND stream = 'scalars' AND error IS NULL";
 const RUN_RECORD_STATS_SQL: &str =
     "SELECT s.attempt, MIN(st.first_t), MAX(st.last_t), MIN(st.first_step), MAX(st.last_step) \
      FROM segments s JOIN segment_record_stats st USING(segment) \
@@ -213,7 +215,24 @@ fn like_prefix(s: &str, pat: &str) -> bool {
     true
 }
 
-fn metric_priority(m: &str) -> u8 {
+fn metric_priority(m: &str) -> i8 {
+    // Match workflow_routes score precedence and the Python index's _LATEST_PRI.
+    if let Some((_, key)) = m
+        .strip_prefix("eval/")
+        .and_then(|s| s.split_once('/'))
+        .filter(|(bench, _)| !bench.is_empty())
+    {
+        return match key {
+            "score" => -7,
+            "avg_at_k" => -6,
+            "pass_rate" => -5,
+            "pass_at_k" => -4,
+            "acc_norm" => -3,
+            "acc" => -2,
+            "exact_match" => -1,
+            _ => 0,
+        };
+    }
     if [
         "grad_norm/parameters/",
         "parameters/",
@@ -242,7 +261,31 @@ fn sort_and_cap_latest(rows: &mut Vec<(String, f64)>) {
             .cmp(&metric_priority(&b.0))
             .then_with(|| a.0.cmp(&b.0))
     });
-    rows.truncate(MAX_LATEST_METRICS);
+    // Only an overflowing score prefix can crowd out another benchmark.
+    if rows.len() > MAX_LATEST_METRICS && metric_priority(&rows[MAX_LATEST_METRICS].0) < 0 {
+        let mut seen = HashSet::new();
+        let mut winners = Vec::new();
+        let mut extras = Vec::new();
+        for row in rows.drain(..) {
+            if metric_priority(&row.0) >= 0 {
+                break;
+            }
+            // Negative priorities are exclusively eval/<benchmark>/<score key>.
+            let bench = row.0.rsplit_once('/').unwrap().0;
+            if seen.insert(bench.to_owned()) {
+                winners.push(row);
+                if winners.len() == MAX_LATEST_METRICS {
+                    break;
+                }
+            } else if extras.len() < MAX_LATEST_METRICS {
+                extras.push(row);
+            }
+        }
+        winners.extend(extras.into_iter().take(MAX_LATEST_METRICS - winners.len()));
+        *rows = winners;
+    } else {
+        rows.truncate(MAX_LATEST_METRICS);
+    }
     rows.retain(|(_, v)| v.is_finite());
 }
 
@@ -521,14 +564,18 @@ impl ReadPool {
     }
 }
 
-type AccessCacheKey = (String, String, String);
+/// A single run and a single WAL transaction (or the in-memory writer lock).
+/// Queries on this view cannot check out another connection or re-lock the writer.
+pub(crate) struct RunSnapshot<'a> {
+    scope: RunScope<'a>,
+    db: ReadGuard<'a>,
+}
 
 pub struct TrackingIndex {
     db_path: PathBuf,
     writer: Mutex<Connection>,
     read_pool: Option<ReadPool>,
     scan_lock: tokio::sync::Mutex<()>,
-    access_cache: Mutex<HashMap<AccessCacheKey, Option<RunAccessMetadata>>>,
 }
 
 impl TrackingIndex {
@@ -585,7 +632,6 @@ impl TrackingIndex {
             writer: Mutex::new(conn),
             read_pool,
             scan_lock: tokio::sync::Mutex::new(()),
-            access_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -594,7 +640,6 @@ impl TrackingIndex {
     }
 
     pub fn close(&self) {
-        self.access_cache.lock().unwrap().clear();
         if let Some(ref pool) = self.read_pool {
             pool.close();
         }
@@ -607,10 +652,24 @@ impl TrackingIndex {
         }
     }
 
-    fn open_run(&self, s: RunScope<'_>) -> Result<Option<ReadGuard<'_>>, IndexError> {
-        validate_scope(s)?;
-        let db = self.reader()?;
-        Ok(run_exists(&db, s)?.then_some(db))
+    fn snapshot<'a>(&'a self, scope: RunScope<'a>) -> Result<RunSnapshot<'a>, IndexError> {
+        validate_scope(scope)?;
+        Ok(RunSnapshot {
+            scope,
+            db: self.reader()?,
+        })
+    }
+
+    pub(crate) fn with_run_access<T>(
+        &self,
+        scope: RunScope<'_>,
+        query: impl FnOnce(&RunSnapshot<'_>) -> Result<Option<T>, IndexError>,
+    ) -> Result<Option<(T, RunAccessMetadata)>, IndexError> {
+        let snapshot = self.snapshot(scope)?;
+        let Some(value) = query(&snapshot)? else {
+            return Ok(None);
+        };
+        Ok(Some((value, snapshot.access_metadata()?)))
     }
 
     pub fn scan_state(&self) -> Result<(i64, Option<f64>), IndexError> {
@@ -661,9 +720,6 @@ impl TrackingIndex {
             wres?
         };
 
-        if ingested > 0 {
-            self.access_cache.lock().unwrap().clear();
-        }
         let now = unix_now();
         let this = Arc::clone(self);
         let total = tokio::task::spawn_blocking(move || -> Result<i64, IndexError> {
@@ -759,48 +815,11 @@ impl TrackingIndex {
         &self,
         s: RunScope<'_>,
     ) -> Result<Option<RunAccessMetadata>, IndexError> {
-        validate_scope(s)?;
-        let cache_key = (s.0.to_owned(), s.1.to_owned(), s.2.to_owned());
-        if let Some(cached) = self.access_cache.lock().unwrap().get(&cache_key).cloned() {
-            return Ok(cached);
+        let snapshot = self.snapshot(s)?;
+        if !run_exists(&snapshot.db, s)? {
+            return Ok(None);
         }
-        let result = match self.open_run(s)? {
-            None => None,
-            Some(db) => {
-                let mut id = RunIdentityState::new(s.2);
-                let sql = "SELECT m.t, m.line, m.payload, s.attempt, s.rank, s.writer, s.seq
-                    FROM metadata m JOIN segments s USING(segment)
-                    WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND m.op = 'start'
-                    ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
-                for_each_row(&db, sql, params![s.0, s.1, s.2], |r| {
-                    if let Ok(Value::Object(rec)) =
-                        serde_json::from_str::<Value>(&r.get::<_, String>(2)?)
-                    {
-                        let o = MetaOrder(
-                            r.get(3)?,
-                            r.get(0)?,
-                            r.get(6)?,
-                            r.get(1)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        );
-                        id.apply_start(&rec, &o);
-                    }
-                    Ok(())
-                })?;
-                Some(RunAccessMetadata {
-                    owner: id.owner,
-                    visibility: id.visibility,
-                    workload_id: id.workload_id,
-                })
-            }
-        };
-        let mut cache = self.access_cache.lock().unwrap();
-        if cache.len() >= ACCESS_CACHE_MAX_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(cache_key, result.clone());
-        Ok(result)
+        snapshot.access_metadata().map(Some)
     }
 
     pub fn list_runs(
@@ -809,6 +828,7 @@ impl TrackingIndex {
         project: &str,
         status_filter: Option<&str>,
         limit: usize,
+        workload_id: Option<&str>,
     ) -> Result<Vec<Value>, IndexError> {
         validate_run_id(org)?;
         validate_run_id(project)?;
@@ -817,22 +837,27 @@ impl TrackingIndex {
         let db = self.reader()?;
         let p = params![org, project];
 
-        let mut attempts_by_run: HashMap<String, Vec<i64>> = HashMap::new();
-        let sql = "SELECT DISTINCT run, attempt FROM segments WHERE org = ?1 AND project = ?2";
+        let mut segments_by_run: HashMap<String, RunSegments> = HashMap::new();
+        let sql = "SELECT DISTINCT run, attempt, rank, writer, stream = 'scalars' AND error IS NULL
+            FROM segments WHERE org = ?1 AND project = ?2";
         for_each_row(&db, sql, p, |r| {
-            attempts_by_run
-                .entry(r.get(0)?)
-                .or_default()
-                .push(r.get(1)?);
+            let segments = segments_by_run.entry(r.get(0)?).or_default();
+            let attempt = r.get(1)?;
+            segments.attempts.insert(attempt);
+            if r.get::<_, bool>(4)? {
+                segments
+                    .scalar_writers
+                    .insert((attempt, r.get(2)?, r.get(3)?));
+            }
             Ok(())
         })?;
-        if attempts_by_run.is_empty() {
+        if segments_by_run.is_empty() {
             return Ok(Vec::new());
         }
 
         let mut meta_by_run: HashMap<String, Vec<MetaRow>> = HashMap::new();
         let sql = "SELECT s.run, m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq
-            FROM segments s JOIN metadata m USING(segment) WHERE s.org = ?1 AND s.project = ?2
+            FROM segments s JOIN metadata m USING(segment) WHERE s.org = ?1 AND s.project = ?2 AND s.error IS NULL
             ORDER BY s.run, m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
         for_each_row(&db, sql, p, |r| {
             meta_by_run
@@ -860,7 +885,7 @@ impl TrackingIndex {
         })?;
 
         let mut latest_by_run: HashMap<String, Vec<(String, f64)>> =
-            HashMap::with_capacity(attempts_by_run.len());
+            HashMap::with_capacity(segments_by_run.len());
         let mut last_run = String::new();
         let mut last_metric = String::new();
         let sql = "SELECT run, metric, value FROM latest_scalars WHERE org = ?1 AND project = ?2 ORDER BY run, metric, rank";
@@ -885,17 +910,27 @@ impl TrackingIndex {
         })?;
         latest_by_run.values_mut().for_each(sort_and_cap_latest);
 
-        let mut summaries = Vec::with_capacity(attempts_by_run.len());
-        for (run, att_nums) in attempts_by_run {
+        let mut summaries = Vec::with_capacity(segments_by_run.len());
+        for (run, segments) in segments_by_run {
             let built = build_run_summary(
                 RunScope(org, project, &run),
-                &att_nums,
+                segments,
                 meta_by_run.get(&run).map_or(&[], Vec::as_slice),
                 stats_by_run.get(&run).map_or(&[], Vec::as_slice),
                 keys_count_by_run.get(&run).copied().unwrap_or(0),
                 latest_by_run.get(&run).map_or(&[], Vec::as_slice),
                 now,
-            );
+            )?;
+            if let Some(want) = workload_id {
+                let effective = built
+                    .workload_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(&run);
+                if effective != want {
+                    continue;
+                }
+            }
             if status_filter.is_none_or(|want| built.status == want) {
                 summaries.push((built.updated_at, run, Value::Object(built.summary_map)));
             }
@@ -910,26 +945,217 @@ impl TrackingIndex {
     }
 
     pub fn run_detail(&self, s: RunScope<'_>) -> Result<Option<Value>, IndexError> {
-        validate_scope(s)?;
+        self.snapshot(s)?.run_detail()
+    }
+
+    pub fn series(
+        &self,
+        s: RunScope<'_>,
+        keys: &[String],
+        x: &str,
+        points: usize,
+        rank: Option<i64>,
+        include_replayed: bool,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?
+            .series(keys, x, points, rank, include_replayed)
+    }
+
+    pub fn samples(
+        &self,
+        s: RunScope<'_>,
+        key: &str,
+        limit: usize,
+        offset: u64,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.samples(key, limit, offset)
+    }
+
+    pub fn histograms(
+        &self,
+        s: RunScope<'_>,
+        key: &str,
+        x: &str,
+        points: usize,
+        bins: usize,
+        rank: Option<i64>,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.histograms(key, x, points, bins, rank)
+    }
+
+    pub fn episodes(
+        &self,
+        s: RunScope<'_>,
+        kind: Option<&str>,
+        actor: Option<&str>,
+        env: Option<&str>,
+        page: Page,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.episodes(kind, actor, env, page)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn episode_curve(
+        &self,
+        s: RunScope<'_>,
+        metric: &str,
+        kind: &str,
+        x: &str,
+        points: usize,
+        env: Option<&str>,
+        actor: Option<&str>,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?
+            .episode_curve(metric, kind, x, points, env, actor)
+    }
+
+    pub fn episode_breakdown(
+        &self,
+        s: RunScope<'_>,
+        kind: &str,
+        last: usize,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.episode_breakdown(kind, last)
+    }
+
+    pub fn rollouts_db(
+        &self,
+        s: RunScope<'_>,
+        kind: Option<&str>,
+        actor: Option<&str>,
+        page: Page,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.rollouts_db(kind, actor, page)
+    }
+
+    pub fn rollout_detail_db(
+        &self,
+        s: RunScope<'_>,
+        rollout_id: &str,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.rollout_detail_db(rollout_id)
+    }
+
+    pub fn completions(
+        &self,
+        s: RunScope<'_>,
+        step: Option<i64>,
+        sort: &str,
+        page: Page,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.completions(step, sort, page)
+    }
+
+    pub fn completion_detail(
+        &self,
+        s: RunScope<'_>,
+        cid: &str,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.completion_detail(cid)
+    }
+
+    pub fn completion_stats(
+        &self,
+        s: RunScope<'_>,
+        points: usize,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.completion_stats(points)
+    }
+
+    pub fn tables_db(
+        &self,
+        s: RunScope<'_>,
+        key: Option<&str>,
+        step: Option<i64>,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.tables_db(key, step)
+    }
+
+    pub fn media_db(
+        &self,
+        s: RunScope<'_>,
+        key: Option<&str>,
+        page: Page,
+    ) -> Result<Option<Value>, IndexError> {
+        self.snapshot(s)?.media_db(key, page)
+    }
+
+    pub fn blob_reference(
+        &self,
+        s: RunScope<'_>,
+        digest: &str,
+    ) -> Result<Option<BlobReference>, IndexError> {
+        self.snapshot(s)?.blob_reference(digest)
+    }
+}
+
+impl RunSnapshot<'_> {
+    fn existing_run(&self) -> Result<Option<(RunScope<'_>, &Connection)>, IndexError> {
+        let db: &Connection = &self.db;
+        Ok(run_exists(db, self.scope)?.then_some((self.scope, db)))
+    }
+
+    fn access_metadata(&self) -> Result<RunAccessMetadata, IndexError> {
+        let s = self.scope;
+        let mut id = RunIdentityState::new(s.2);
+        let sql = "SELECT m.t, m.line, m.payload, s.attempt, s.rank, s.writer, s.seq
+            FROM metadata m JOIN segments s USING(segment)
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL AND m.op = 'start'
+            ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
+        for_each_row(&self.db, sql, params![s.0, s.1, s.2], |r| {
+            let rec = serde_json::from_str::<Map<String, Value>>(&r.get::<_, String>(2)?).map_err(
+                |err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                },
+            )?;
+            let o = MetaOrder(
+                r.get(3)?,
+                r.get(0)?,
+                r.get(6)?,
+                r.get(1)?,
+                r.get(4)?,
+                r.get(5)?,
+            );
+            id.apply_start(&rec, &o);
+            Ok(())
+        })?;
+        Ok(RunAccessMetadata {
+            owner: id.owner,
+            visibility: id.visibility,
+            workload_id: id.workload_id,
+        })
+    }
+
+    pub(crate) fn run_detail(&self) -> Result<Option<Value>, IndexError> {
+        let s = self.scope;
         let now = unix_now();
-        let db = self.reader()?;
+        let db = &self.db;
         let p = params![s.0, s.1, s.2];
-        let mut attempts = Vec::new();
+        let mut segments = RunSegments::default();
         let mut seg_errors = Vec::new();
         let mut has_scalars = false;
         let mut has_hist = false;
         let mut has_ep = false;
         let mut has_p3 = false;
-        let sql = "SELECT segment, stream, attempt, error FROM segments \
+        let sql = "SELECT segment, stream, attempt, error, rank, writer FROM segments \
             WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY segment";
-        for_each_row(&db, sql, p, |r| {
+        for_each_row(db, sql, p, |r| {
             let seg: String = r.get(0)?;
             let stream: String = r.get(1)?;
             let att: i64 = r.get(2)?;
             let err: Option<String> = r.get(3)?;
-            attempts.push(att);
+            segments.attempts.insert(att);
             match stream.as_str() {
-                STREAM_SCALARS => has_scalars = true,
+                STREAM_SCALARS => {
+                    has_scalars = true;
+                    if err.is_none() {
+                        segments.scalar_writers.insert((att, r.get(4)?, r.get(5)?));
+                    }
+                }
                 STREAM_HIST => has_hist = true,
                 STREAM_EPISODES => has_ep = true,
                 st if is_phase3_stream(st) => has_p3 = true,
@@ -940,29 +1166,29 @@ impl TrackingIndex {
             }
             Ok(())
         })?;
-        if attempts.is_empty() {
+        if segments.attempts.is_empty() {
             return Ok(None);
         }
 
         let meta_sql = "SELECT m.t, m.line, m.op, m.payload, s.attempt, s.rank, s.writer, s.seq \
             FROM metadata m JOIN segments s USING(segment) \
-            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 \
+            WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL \
             ORDER BY m.t, s.attempt, s.seq, m.line, s.rank, s.writer";
-        let meta = query_vec(&db, meta_sql, p, |r| MetaRow::from_row(r, 0))?;
-        let stats = query_vec(&db, RUN_RECORD_STATS_SQL, p, |r| {
+        let meta = query_vec(db, meta_sql, p, |r| MetaRow::from_row(r, 0))?;
+        let stats = query_vec(db, RUN_RECORD_STATS_SQL, p, |r| {
             RecordStatRow::from_row(r, 0)
         })?;
         let (keys, latest, axes_set) = if has_scalars {
-            load_run_scalar_meta(&db, s)?
+            load_run_scalar_meta(db, s)?
         } else {
             Default::default()
         };
-        let built = build_run_summary(s, &attempts, &meta, &stats, keys.len() as i64, &latest, now);
+        let built = build_run_summary(s, segments, &meta, &stats, keys.len() as i64, &latest, now)?;
 
         let hist_keys = if has_hist {
             let sql = "SELECT DISTINCT metric FROM histogram_records JOIN segments USING(segment) \
                 WHERE org = ?1 AND project = ?2 AND run = ?3 ORDER BY metric";
-            query_vec(&db, sql, p, |r| Ok(Value::String(r.get(0)?)))?
+            query_vec(db, sql, p, |r| Ok(Value::String(r.get(0)?)))?
         } else {
             Vec::new()
         };
@@ -973,7 +1199,7 @@ impl TrackingIndex {
         let mut envs = BTreeSet::new();
         let mut actors = HashSet::new();
         if has_ep {
-            for row in load_episode_rows(&db, s)?
+            for row in load_episode_rows(db, s)?
                 .into_iter()
                 .filter(|r| !r.replayed)
             {
@@ -996,12 +1222,12 @@ impl TrackingIndex {
         let mut table_keys = Vec::new();
         let mut media_keys = Vec::new();
         if has_p3 {
-            for_each_row(&db, p3_counts_sql(), p, |r| {
+            for_each_row(db, p3_counts_sql(), p, |r| {
                 p3_counts.insert(r.get(0)?, r.get(1)?);
                 Ok(())
             })?;
             let fetch_p3 = |st: &str| -> Result<Vec<Value>, IndexError> {
-                let rows = query_vec(&db, p3_keys_sql(), params![s.0, s.1, s.2, st], |r| {
+                let rows = query_vec(db, p3_keys_sql(), params![s.0, s.1, s.2, st], |r| {
                     r.get::<_, Option<String>>(0)
                 })?;
                 Ok(rows.into_iter().flatten().map(Value::String).collect())
@@ -1050,9 +1276,8 @@ impl TrackingIndex {
         Ok(Some(Value::Object(out)))
     }
 
-    pub fn series(
+    pub(crate) fn series(
         &self,
-        s: RunScope<'_>,
         keys: &[String],
         x: &str,
         points: usize,
@@ -1072,19 +1297,76 @@ impl TrackingIndex {
         }
         validate_metric_key(x)?;
         ensure(rank.is_none_or(|r| (0..=9999).contains(&r)), "invalid rank")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let list = keys
             .iter()
-            .map(|k| query_one_series(&db, s, k, x, points, rank, include_replayed))
+            .map(|k| query_one_series(db, s, k, x, points, rank, include_replayed))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Some(json!({ "run_id": s.2, "x": x, "series": list })))
     }
 
-    pub fn histograms(
+    fn sample_revision(&self) -> Result<String, IndexError> {
+        let s = self.scope;
+        let ordered = format!("{SAMPLE_SEGMENTS_SQL} ORDER BY segment COLLATE BINARY ASC");
+        let mut names = Vec::new();
+        for_each_row(&self.db, &ordered, params![s.0, s.1, s.2], |r| {
+            names.extend_from_slice(r.get::<_, String>(0)?.as_bytes());
+            names.push(b'\n');
+            Ok(())
+        })?;
+        Ok(sha256_hex(&names))
+    }
+
+    pub(crate) fn samples(
         &self,
-        s: RunScope<'_>,
+        key: &str,
+        limit: usize,
+        offset: u64,
+    ) -> Result<Option<Value>, IndexError> {
+        validate_metric_key(key)?;
+        ensure((1..=100).contains(&limit), "invalid sample limit")?;
+        ensure(offset < (1_u64 << 53), "invalid sample offset")?;
+
+        // Hold the pooled snapshot (or in-memory writer lock) across revision and page.
+        let Some((s, db)) = self.existing_run()? else {
+            return Ok(None);
+        };
+        let revision = self.sample_revision()?;
+
+        // Keep scalars as the outer loop so SQLite can page in (segment, metric, line)
+        // primary-key order without sorting all matching samples for a deep offset.
+        let sql = format!(
+            "SELECT s.attempt, s.rank, v.step, v.t, v.value \
+             FROM scalars v CROSS JOIN segments s USING(segment) \
+             WHERE v.segment IN ({SAMPLE_SEGMENTS_SQL}) AND v.metric = ?4 \
+             ORDER BY v.segment COLLATE BINARY ASC, v.line ASC LIMIT ?5 OFFSET ?6"
+        );
+        let mut samples = query_vec(
+            db,
+            &sql,
+            params![s.0, s.1, s.2, key, limit + 1, offset],
+            |r| {
+                Ok(json!([
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, f64>(3)?,
+                    opt_f64_value(r.get(4)?)
+                ]))
+            },
+        )?;
+        let has_more = samples.len() > limit;
+        samples.truncate(limit);
+        Ok(Some(json!({
+            "run_id": s.2, "key": key, "offset": offset, "samples": samples,
+            "has_more": has_more, "revision": revision,
+        })))
+    }
+
+    pub(crate) fn histograms(
+        &self,
         key: &str,
         x: &str,
         points: usize,
@@ -1098,7 +1380,7 @@ impl TrackingIndex {
             "invalid histogram query",
         )?;
         ensure(rank.is_none_or(|r| (0..=9999).contains(&r)), "invalid rank")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let sel_rank: i64 = match rank {
@@ -1106,7 +1388,7 @@ impl TrackingIndex {
             None => {
                 let sql = "SELECT MIN(rank) FROM histogram_records JOIN segments USING(segment) \
                     WHERE org = ?1 AND project = ?2 AND run = ?3 AND metric = ?4";
-                query_opt(&db, sql, params![s.0, s.1, s.2, key], |r| r.get(0))?
+                query_opt(db, sql, params![s.0, s.1, s.2, key], |r| r.get(0))?
                     .flatten()
                     .unwrap_or(0)
             }
@@ -1115,7 +1397,7 @@ impl TrackingIndex {
         let sql = "SELECT h.payload, h.step, s.attempt FROM histogram_records h JOIN segments s USING(segment) \
             WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND h.metric = ?4 AND s.rank = ?5 \
             ORDER BY s.attempt, s.seq, h.line, s.writer";
-        for_each_row(&db, sql, params![s.0, s.1, s.2, key, sel_rank], |r| {
+        for_each_row(db, sql, params![s.0, s.1, s.2, key, sel_rank], |r| {
             display.insert(r.get(1)?, (r.get(2)?, r.get(0)?));
             Ok(())
         })?;
@@ -1177,9 +1459,8 @@ impl TrackingIndex {
         })))
     }
 
-    pub fn episodes(
+    pub(crate) fn episodes(
         &self,
-        s: RunScope<'_>,
         kind: Option<&str>,
         actor: Option<&str>,
         env: Option<&str>,
@@ -1187,16 +1468,16 @@ impl TrackingIndex {
     ) -> Result<Option<Value>, IndexError> {
         validate_episode_filters(kind, actor, env)?;
         let (inc, lim, off) = page.sql_args(1000, "invalid episode limit")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let total = query_i64(
-            &db,
+            db,
             episodes_count_sql(),
             params![s.0, s.1, s.2, inc, kind, actor, env],
         )?;
         let p = params![s.0, s.1, s.2, inc, kind, actor, env, lim, off];
-        let items = query_vec(&db, episodes_page_sql(), p, |r| {
+        let items = query_vec(db, episodes_page_sql(), p, |r| {
             let mut m: Map<String, Value> =
                 serde_json::from_str(&r.get::<_, String>(0)?).unwrap_or_default();
             m.insert(
@@ -1213,10 +1494,8 @@ impl TrackingIndex {
         Ok(Some(json!({ "episodes": items, "total": total })))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn episode_curve(
+    pub(crate) fn episode_curve(
         &self,
-        s: RunScope<'_>,
         metric: &str,
         kind: &str,
         x: &str,
@@ -1231,10 +1510,10 @@ impl TrackingIndex {
         )?;
         validate_metric_key(x)?;
         ensure((1..=2000).contains(&points), "invalid points")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
-        let all = load_episode_rows(&db, s)?;
+        let all = load_episode_rows(db, s)?;
         let filtered: Vec<&EpisodeRow> = all
             .iter()
             .filter(|r| {
@@ -1260,18 +1539,17 @@ impl TrackingIndex {
         })))
     }
 
-    pub fn episode_breakdown(
+    pub(crate) fn episode_breakdown(
         &self,
-        s: RunScope<'_>,
         kind: &str,
         last: usize,
     ) -> Result<Option<Value>, IndexError> {
         validate_episode_filters(Some(kind), None, None)?;
         ensure((1..=5000).contains(&last), "invalid last window")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
-        let all = load_episode_rows(&db, s)?;
+        let all = load_episode_rows(db, s)?;
         let excluded = all.iter().filter(|r| r.replayed).count();
         let vis: Vec<&EpisodeRow> = all.iter().filter(|r| !r.replayed).collect();
         let mut out = aggregates::breakdown(&vis, kind, last);
@@ -1282,25 +1560,24 @@ impl TrackingIndex {
         Ok(Some(Value::Object(out)))
     }
 
-    pub fn rollouts_db(
+    pub(crate) fn rollouts_db(
         &self,
-        s: RunScope<'_>,
         kind: Option<&str>,
         actor: Option<&str>,
         page: Page,
     ) -> Result<Option<Value>, IndexError> {
         validate_episode_filters(kind, actor, None)?;
         let (inc, lim, off) = page.sql_args(500, "invalid rollouts limit")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let total = query_i64(
-            &db,
+            db,
             rollouts_count_sql(),
             params![s.0, s.1, s.2, inc, kind, actor],
         )?;
         let p = params![s.0, s.1, s.2, inc, kind, actor, lim, off];
-        let items = query_vec(&db, rollouts_page_sql(), p, |row| {
+        let items = query_vec(db, rollouts_page_sql(), p, |row| {
             let mut m = decode_rich_row(row)?;
             strip_keys(&mut m, &["writer", "_stream", "_refs"]);
             if let Some(v) = m.get_mut("video") {
@@ -1311,16 +1588,12 @@ impl TrackingIndex {
         Ok(Some(json!({ "rollouts": items, "total": total })))
     }
 
-    pub fn rollout_detail_db(
-        &self,
-        s: RunScope<'_>,
-        rollout_id: &str,
-    ) -> Result<Option<Value>, IndexError> {
+    pub(crate) fn rollout_detail_db(&self, rollout_id: &str) -> Result<Option<Value>, IndexError> {
         let parsed = parse_rich_id(rollout_id)?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
-        let Some(mut m) = fetch_rich_detail(&db, s, "rollouts", &parsed)? else {
+        let Some(mut m) = fetch_rich_detail(db, s, "rollouts", &parsed)? else {
             return Ok(None);
         };
         strip_keys(&mut m, &["writer", "_stream", "seq", "line"]);
@@ -1330,9 +1603,8 @@ impl TrackingIndex {
         Ok(Some(Value::Object(m)))
     }
 
-    pub fn completions(
+    pub(crate) fn completions(
         &self,
-        s: RunScope<'_>,
         step: Option<i64>,
         sort: &str,
         page: Page,
@@ -1343,16 +1615,16 @@ impl TrackingIndex {
             "invalid completion sort",
         )?;
         let (inc, lim, off) = page.sql_args(500, "invalid completions limit")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let total = query_i64(
-            &db,
+            db,
             completions_count_sql(),
             params![s.0, s.1, s.2, inc, step],
         )?;
         let p = params![s.0, s.1, s.2, inc, step, lim, off];
-        let raw = query_vec(&db, completions_page_sql(sort), p, decode_rich_row)?;
+        let raw = query_vec(db, completions_page_sql(sort), p, decode_rich_row)?;
         let mut groups = Vec::with_capacity(raw.len());
         for mut m in raw {
             let needs = m
@@ -1378,7 +1650,7 @@ impl TrackingIndex {
             if let Some((att, rk, wr, seq, ln)) = coords {
                 let qp = params![s.0, s.1, s.2, att, rk, wr, seq, ln];
                 let full: Option<String> =
-                    query_opt(&db, completion_prompt_sql(), qp, |r| r.get(0))?.flatten();
+                    query_opt(db, completion_prompt_sql(), qp, |r| r.get(0))?.flatten();
                 let fb = m.get("prompt").and_then(Value::as_str).unwrap_or("");
                 let prev = aggregates::extract_prompt_preview(full.as_deref().unwrap_or(fb), 240);
                 m.insert("prompt_preview".into(), Value::String(prev));
@@ -1386,7 +1658,7 @@ impl TrackingIndex {
             groups.push(Value::Object(m));
         }
         let steps = query_vec(
-            &db,
+            db,
             completions_steps_sql(),
             params![s.0, s.1, s.2, inc],
             |r| r.get::<_, i64>(0),
@@ -1396,16 +1668,12 @@ impl TrackingIndex {
         ))
     }
 
-    pub fn completion_detail(
-        &self,
-        s: RunScope<'_>,
-        cid: &str,
-    ) -> Result<Option<Value>, IndexError> {
+    pub(crate) fn completion_detail(&self, cid: &str) -> Result<Option<Value>, IndexError> {
         let parsed = parse_rich_id(cid)?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
-        let Some(mut row) = fetch_rich_detail(&db, s, "completions", &parsed)? else {
+        let Some(mut row) = fetch_rich_detail(db, s, "completions", &parsed)? else {
             return Ok(None);
         };
         let id = row
@@ -1425,17 +1693,13 @@ impl TrackingIndex {
         Ok(Some(Value::Object(merged)))
     }
 
-    pub fn completion_stats(
-        &self,
-        s: RunScope<'_>,
-        points: usize,
-    ) -> Result<Option<Value>, IndexError> {
+    pub(crate) fn completion_stats(&self, points: usize) -> Result<Option<Value>, IndexError> {
         ensure((1..=2000).contains(&points), "invalid points")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let mut by_step: BTreeMap<i64, Vec<Map<String, Value>>> = BTreeMap::new();
-        for_each_row(&db, completion_stats_sql(), params![s.0, s.1, s.2], |r| {
+        for_each_row(db, completion_stats_sql(), params![s.0, s.1, s.2], |r| {
             let m = decode_rich_row(r)?;
             if let Some(st) = m.get("step").and_then(Value::as_i64) {
                 by_step.entry(st).or_default().push(m);
@@ -1447,9 +1711,8 @@ impl TrackingIndex {
         ))
     }
 
-    pub fn tables_db(
+    pub(crate) fn tables_db(
         &self,
-        s: RunScope<'_>,
         key: Option<&str>,
         step: Option<i64>,
     ) -> Result<Option<Value>, IndexError> {
@@ -1457,11 +1720,11 @@ impl TrackingIndex {
             validate_metric_key(k)?;
         }
         ensure(step.is_none_or(|v| v >= 0), "invalid step")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let Some(tkey) = key else {
-            let keys = query_vec(&db, tables_keys_sql(), params![s.0, s.1, s.2], |r| {
+            let keys = query_vec(db, tables_keys_sql(), params![s.0, s.1, s.2], |r| {
                 let k: String = r.get(0)?;
                 let cnt: i64 = r.get(1)?;
                 let last: Option<i64> = r.get(2)?;
@@ -1470,7 +1733,7 @@ impl TrackingIndex {
             return Ok(Some(json!({ "keys": keys })));
         };
         let Some(m) = query_opt(
-            &db,
+            db,
             tables_select_sql(),
             params![s.0, s.1, s.2, tkey, step],
             decode_rich_row,
@@ -1478,7 +1741,7 @@ impl TrackingIndex {
         else {
             return Ok(None);
         };
-        let steps = query_vec(&db, tables_steps_sql(), params![s.0, s.1, s.2, tkey], |r| {
+        let steps = query_vec(db, tables_steps_sql(), params![s.0, s.1, s.2, tkey], |r| {
             r.get::<_, i64>(0)
         })?;
         let rows: Vec<Value> = m
@@ -1506,9 +1769,8 @@ impl TrackingIndex {
         ))
     }
 
-    pub fn media_db(
+    pub(crate) fn media_db(
         &self,
-        s: RunScope<'_>,
         key: Option<&str>,
         page: Page,
     ) -> Result<Option<Value>, IndexError> {
@@ -1516,12 +1778,12 @@ impl TrackingIndex {
             validate_metric_key(k)?;
         }
         let (_, lim, off) = page.sql_args(1000, "invalid media limit")?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
-        let total = query_i64(&db, media_count_sql(), params![s.0, s.1, s.2, key])?;
+        let total = query_i64(db, media_count_sql(), params![s.0, s.1, s.2, key])?;
         let items = query_vec(
-            &db,
+            db,
             media_page_sql(),
             params![s.0, s.1, s.2, key, lim, off],
             |row| {
@@ -1537,13 +1799,9 @@ impl TrackingIndex {
         Ok(Some(json!({ "media": items, "total": total })))
     }
 
-    pub fn blob_reference(
-        &self,
-        s: RunScope<'_>,
-        digest: &str,
-    ) -> Result<Option<BlobReference>, IndexError> {
+    pub(crate) fn blob_reference(&self, digest: &str) -> Result<Option<BlobReference>, IndexError> {
         validate_sha256(digest)?;
-        let Some(db) = self.open_run(s)? else {
+        let Some((s, db)) = self.existing_run()? else {
             return Ok(None);
         };
         let sql =
@@ -1553,7 +1811,7 @@ impl TrackingIndex {
             WHERE s.org = ?1 AND s.project = ?2 AND s.run = ?3 AND s.error IS NULL \
               AND json_extract(ref.value, '$.sha256') = ?4 \
             ORDER BY s.attempt, s.seq, c.line, s.writer, s.rank, s.stream LIMIT 1";
-        query_opt(&db, sql, params![s.0, s.1, s.2, digest], |r| {
+        query_opt(db, sql, params![s.0, s.1, s.2, digest], |r| {
             Ok(BlobReference {
                 content_type: r.get(0)?,
                 bytes: r.get(1)?,
@@ -2336,6 +2594,7 @@ struct RunIdentityState {
     group: Value,
     tags: Value,
     workload_id: Option<String>,
+    workload_conflict: bool,
     owner: Option<String>,
     visibility: String,
     experiment: Option<String>,
@@ -2349,6 +2608,7 @@ impl RunIdentityState {
             group: Value::Null,
             tags: Value::Array(Vec::new()),
             workload_id: None,
+            workload_conflict: false,
             owner: None,
             visibility: "team".to_owned(),
             experiment: None,
@@ -2360,9 +2620,18 @@ impl RunIdentityState {
         let ok = |m: &HashMap<&'static str, MetaOrder>, k: &'static str, w: Ordering| {
             m.get(k).is_none_or(|prev| ord.cmp_order(prev) == w)
         };
+        // Run-wide aggregates belong to the first logical start, including
+        // an unscoped start whose workload lookup falls back to the run ID.
+        let workload_id = rec.get("workload_id").and_then(Value::as_str);
+        if self.orders.contains_key("workload_id") && self.workload_id.as_deref() != workload_id {
+            self.workload_conflict = true;
+        }
+        if ok(&self.orders, "workload_id", Ordering::Less) {
+            self.workload_id = workload_id.map(str::to_owned);
+            self.orders.insert("workload_id", ord.clone());
+        }
         for (k, w, dst) in [
             ("owner", Ordering::Less, &mut self.owner),
-            ("workload_id", Ordering::Greater, &mut self.workload_id),
             ("experiment", Ordering::Greater, &mut self.experiment),
         ] {
             if let Some(Value::String(s)) = rec.get(k) {
@@ -2393,6 +2662,12 @@ impl RunIdentityState {
     }
 }
 
+#[derive(Default)]
+struct RunSegments {
+    attempts: BTreeSet<i64>,
+    scalar_writers: HashSet<(i64, i64, String)>,
+}
+
 struct MetaRow {
     t: f64,
     line: i64,
@@ -2404,6 +2679,10 @@ struct MetaRow {
     seq: i64,
 }
 impl MetaRow {
+    fn writer_id(&self) -> (i64, i64, String) {
+        (self.attempt, self.rank, self.writer.clone())
+    }
+
     fn from_row(r: &Row<'_>, o: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             t: r.get(o)?,
@@ -2439,6 +2718,7 @@ impl RecordStatRow {
 
 struct BuiltRunSummary {
     summary_map: Map<String, Value>,
+    workload_id: Option<String>,
     status: String,
     updated_at: Option<f64>,
     attempt_list: Vec<Value>,
@@ -2465,15 +2745,15 @@ impl AttemptEntry {
 
 fn build_run_summary(
     s: RunScope<'_>,
-    attempt_nums: &[i64],
+    segments: RunSegments,
     meta: &[MetaRow],
     scalar_stats: &[RecordStatRow],
     keys_count: i64,
     latest_rows: &[(String, f64)],
     now: f64,
-) -> BuiltRunSummary {
+) -> Result<BuiltRunSummary, IndexError> {
     let mut attempts: BTreeMap<i64, AttemptEntry> = BTreeMap::new();
-    for &a in attempt_nums {
+    for a in segments.attempts {
         attempts.entry(a).or_insert_with(|| AttemptEntry {
             attempt: a,
             ..Default::default()
@@ -2499,10 +2779,16 @@ fn build_run_summary(
     let mut cfg_ord: Option<MetaOrder> = None;
     let mut id = RunIdentityState::new(s.2);
     let mut wstats = HashMap::new();
+    // Collect evidence before applying starts: a writer may start after its data arrives.
+    let mut unbound = segments.scalar_writers;
+    unbound.extend(
+        meta.iter()
+            .filter(|row| matches!(row.op.as_str(), "summary" | "finish" | "config"))
+            .map(MetaRow::writer_id),
+    );
     for row in meta {
-        let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(&row.payload) else {
-            continue;
-        };
+        let rec = serde_json::from_str::<Map<String, Value>>(&row.payload)
+            .map_err(|err| IndexError::Db(err.to_string()))?;
         if let Some(e) = attempts.get_mut(&row.attempt) {
             e.observe_time(row.t);
         }
@@ -2515,7 +2801,10 @@ fn build_run_summary(
             row.writer.clone(),
         );
         match row.op.as_str() {
-            "start" => id.apply_start(&rec, &ord),
+            "start" => {
+                unbound.remove(&row.writer_id());
+                id.apply_start(&rec, &ord);
+            }
             "config"
                 if cfg_ord
                     .as_ref()
@@ -2542,7 +2831,7 @@ fn build_run_summary(
                 }
             }
             "stats" => {
-                wstats.insert((row.attempt, row.rank, row.writer.clone()), rec);
+                wstats.insert(row.writer_id(), rec);
             }
             _ => {}
         }
@@ -2587,7 +2876,7 @@ fn build_run_summary(
         .iter()
         .map(|(m, v)| (m.clone(), f64_value(*v)))
         .collect();
-    let summary_map = match json!({
+    let mut summary_map = match json!({
         "run_id": s.2, "org_id": s.0, "project_id": s.1,
         "name": id.name, "group": id.group, "tags": id.tags,
         "workload_id": id.workload_id, "owner": id.owner, "visibility": id.visibility, "experiment": id.experiment,
@@ -2598,14 +2887,18 @@ fn build_run_summary(
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    BuiltRunSummary {
+    if id.workload_conflict || !unbound.is_empty() {
+        summary_map.insert("workload_conflict".into(), Value::Bool(true));
+    }
+    Ok(BuiltRunSummary {
         summary_map,
+        workload_id: id.workload_id,
         status,
         updated_at,
         attempt_list,
         config,
         writer_stats: wstats,
-    }
+    })
 }
 
 fn query_one_series(
@@ -2975,6 +3268,171 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wal_commit_cannot_split_sample_revision_rows_and_access() {
+        let dir =
+            std::env::temp_dir().join(format!("eyvan-tracker-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let index = TrackingIndex::open_with_pool_size(dir.join("index.sqlite3"), 1).unwrap();
+        let scope = RunScope("org", "project", "run");
+        let write = |sql| index.writer.lock().unwrap().execute_batch(sql).unwrap();
+        write(
+            "INSERT INTO segments VALUES ('b','org','project','run','scalars',1,0,'w',1,NULL);
+             INSERT INTO scalars VALUES ('b',0,'loss',2,2.0,0.5,'{}');",
+        );
+
+        let (page, access) = index
+            .with_run_access(scope, |snapshot| {
+                let revision = snapshot.sample_revision()?;
+                assert_eq!(revision, sha256_hex(b"b\n"));
+                // Commit on the other connection after pinning the WAL snapshot. A
+                // fresh page would now start with 'a' and have private access.
+                write(
+                    r#"BEGIN;
+                       INSERT INTO segments VALUES
+                         ('a','org','project','run','scalars',1,0,'w',0,NULL),
+                         ('m','org','project','run','meta',1,0,'w',0,NULL);
+                       INSERT INTO scalars VALUES ('a',0,'loss',1,1.0,0.75,'{}');
+                       INSERT INTO metadata VALUES
+                         ('m',0,0,'start','{"visibility":"private","owner":"alice"}');
+                       COMMIT;"#,
+                );
+                snapshot.samples("loss", 1, 0)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(page["revision"], sha256_hex(b"b\n"));
+        assert_eq!(page["samples"], json!([[1, 0, 2, 2.0, 0.5]]));
+        assert_eq!(page["has_more"], false);
+        assert_eq!(access.visibility, "team");
+        assert_eq!(access.owner, None);
+
+        let next = index.samples(scope, "loss", 1, 0).unwrap().unwrap();
+        assert_eq!(next["revision"], sha256_hex(b"a\nb\n"));
+        assert_eq!(next["samples"], json!([[1, 0, 1, 1.0, 0.75]]));
+        assert_eq!(next["has_more"], true);
+        let access = index.run_access_metadata(scope).unwrap().unwrap();
+        assert_eq!(access.visibility, "private");
+        assert_eq!(access.owner.as_deref(), Some("alice"));
+        drop(index);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn samples_page_raw_lines_and_revision_within_run_scope() {
+        let index = TrackingIndex::open(":memory:").unwrap();
+        let scope = RunScope("org", "project", "run");
+        let fixture = "INSERT INTO segments VALUES
+                ('b','org','project','run','scalars',2,0,'w',0,NULL),
+                ('Z','org','project','run','scalars',1,3,'w',0,NULL),
+                ('a','org','project','run','scalars',1,4,'w',0,NULL),
+                ('bad','org','project','run','scalars',1,0,'w',1,'bad'),
+                ('meta','org','project','run','meta',1,0,'w',0,NULL),
+                ('org2','other','project','run','scalars',1,0,'w',0,NULL),
+                ('proj2','org','other','run','scalars',1,0,'w',0,NULL),
+                ('run2','org','project','other','scalars',1,0,'w',0,NULL);
+             INSERT INTO scalars VALUES
+                ('Z',1,'loss',7,9.0,NULL,'{}'), ('Z',0,'loss',7,10.25,0.125,'{}'),
+                ('Z',0,'acc',7,10.25,1,'{}'), ('a',0,'loss',7,8.0,2.5,'{}'),
+                ('b',0,'loss',1,3.0,0.5,'{}');
+             INSERT INTO scalars SELECT segment,0,'loss',0,0,999,'{}' FROM segments
+                WHERE segment NOT IN ('Z','a','b');";
+        index.writer.lock().unwrap().execute_batch(fixture).unwrap();
+        let page = |offset| index.samples(scope, "loss", 2, offset).unwrap().unwrap();
+        // SHA-256 of b"Z\na\nb\n", including the final newline.
+        let revision = "056ca2d5c976245e6600bb7b71a5988f2ab67969b7ac64b05ccac3cbab5f09ef";
+        assert_eq!(
+            page(0),
+            json!({"run_id":"run", "key":"loss", "offset":0, "has_more":true,
+                "samples":[[1,3,7,10.25,0.125],[1,3,7,9.0,null]], "revision":revision})
+        );
+        assert_eq!(
+            page(2),
+            json!({"run_id":"run", "key":"loss", "offset":2, "has_more":false,
+                "samples":[[1,4,7,8.0,2.5],[2,0,1,3.0,0.5]], "revision":revision})
+        );
+        let end = page(9_007_199_254_740_991);
+        assert_eq!(end["samples"], json!([]));
+        assert_eq!(end["has_more"], false);
+        assert_eq!(end["revision"], revision);
+        // Even a new segment without the requested metric invalidates the cursor.
+        let add =
+            "INSERT INTO segments VALUES ('c','org','project','run','scalars',2,0,'w',1,NULL);
+                   INSERT INTO scalars VALUES ('c',0,'acc',1,12.0,0.9,'{}');";
+        index.writer.lock().unwrap().execute_batch(add).unwrap();
+        assert_eq!(page(0)["revision"], sha256_hex(b"Z\na\nb\nc\n"));
+    }
+
+    #[test]
+    fn workload_conflict_checks_each_contributor_in_its_own_run() {
+        let index = TrackingIndex::open(":memory:").unwrap();
+        let fixture = r#"INSERT INTO segments VALUES
+            ('scalar','org','project','scalar','scalars',1,0,'w',0,NULL),
+            ('summary','org','project','summary','meta',1,0,'w',0,NULL),
+            ('config','org','project','config','meta',1,0,'w',0,NULL),
+            ('finish','org','project','finish','meta',1,0,'w',0,NULL),
+            ('different-attempt','org','project','summary','meta',2,0,'w',0,NULL),
+            ('different-rank','org','project','config','meta',1,1,'w',0,NULL),
+            ('different-writer','org','project','finish','meta',1,0,'x',0,NULL),
+            ('start','org','project','clean','meta',1,0,'w',0,NULL),
+            ('good','org','project','clean','scalars',1,0,'w',1,NULL),
+            ('bad','org','project','clean','scalars',1,0,'x',0,'bad'),
+            ('episode','org','project','clean','episodes',1,1,'w',0,NULL),
+            ('stats','org','project','clean','meta',2,0,'w',0,NULL);
+            INSERT INTO metadata VALUES
+            ('summary',0,2,'summary','{"summary":{"score":1}}'),
+            ('config',0,2,'config','{"config":{"lr":1}}'),
+            ('finish',0,2,'finish','{"status":"finished"}'),
+            ('stats',0,2,'stats','{"records":1,"spilled":0,"dropped":{}}');
+            INSERT INTO metadata SELECT segment,0,1,'start','{"workload_id":"job"}'
+            FROM segments WHERE segment LIKE 'different-%' OR segment = 'start';"#;
+        index.writer.lock().unwrap().execute_batch(fixture).unwrap();
+        let runs = index.list_runs("org", "project", None, 10, None).unwrap();
+        assert_eq!(runs.len(), 5);
+        for row in runs {
+            let run = row["run_id"].as_str().unwrap();
+            let detail = index
+                .run_detail(RunScope("org", "project", run))
+                .unwrap()
+                .unwrap();
+            for view in [&row, &detail] {
+                if run == "clean" {
+                    assert!(view.get("workload_conflict").is_none());
+                } else {
+                    assert_eq!(view["workload_conflict"], true, "{run}");
+                }
+            }
+            match run {
+                "summary" => assert_eq!(detail["summary"]["score"], 1),
+                "config" => assert_eq!(detail["config"]["lr"], 1),
+                "finish" => assert_eq!(detail["status"], "finished"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn workload_binding_follows_first_start_even_when_rebuilt_out_of_order() {
+        for original in [Some("workload-a"), None] {
+            let mut id = RunIdentityState::new("run");
+            let first = json!({"workload_id": original, "name": "first"});
+            let other = json!({"workload_id": "workload-b"});
+            let retry = json!({"workload_id": original, "name": "retry"});
+            let earlier = MetaOrder(1, 100.0, 0, 0, 0, "bbbbbbbbbbbb".into());
+            let later = MetaOrder(1, 200.0, 0, 0, 0, "aaaaaaaaaaaa".into());
+            id.apply_start(other.as_object().unwrap(), &later);
+            assert!(!id.workload_conflict);
+            id.apply_start(first.as_object().unwrap(), &earlier);
+            assert!(id.workload_conflict);
+            assert_eq!(id.workload_id.as_deref(), original);
+            let resumed = MetaOrder(2, 50.0, 0, 0, 0, "cccccccccccc".into());
+            id.apply_start(retry.as_object().unwrap(), &resumed);
+            assert!(id.workload_conflict);
+            assert_eq!(id.workload_id.as_deref(), original);
+            assert_eq!(id.name, "retry");
+        }
+    }
+
     #[tokio::test]
     async fn test_scan_pool_and_corrupt_isolation() {
         let dir =
@@ -2994,7 +3452,7 @@ mod tests {
         std::fs::write(
             store_dir.join("org/project/run/meta").join(&seg0),
             encode_segment(&[
-                json!({"op": "start", "t": 100.0, "name": "PPO", "owner": "alice", "visibility": "private"}),
+                json!({"op": "start", "t": 100.0, "name": "PPO", "owner": "alice", "visibility": "private", "workload_id": "job"}),
                 json!({"op": "config", "t": 101.0, "config": {"lr": 0.01}}),
             ]).unwrap(),
         ).unwrap();
@@ -3024,6 +3482,52 @@ mod tests {
         assert_eq!(detail["visibility"], "private");
         assert_eq!(detail["errors"].as_array().unwrap().len(), 1);
         assert_eq!(detail["keys"], json!(["loss"]));
+        assert!(detail.get("workload_conflict").is_none());
+
+        let scope = RunScope("org", "project", "run");
+        let page = index.samples(scope, "loss", 1, 0).unwrap().unwrap();
+        assert_eq!(page["samples"], json!([[1, 0, 1, 102.0, 0.25]]));
+        assert_eq!(page["has_more"], false);
+
+        // A corrupt start cannot vouch for a second writer's successful scalar.
+        let other = SegmentName::new(1, 0, "aaaaaaaaaaaa".into(), 0)
+            .unwrap()
+            .filename();
+        std::fs::write(store_dir.join("org/project/run/meta").join(&other), b"bad").unwrap();
+        std::fs::write(
+            store_dir.join("org/project/run/scalars").join(&other),
+            encode_segment(&[json!({"step": 2, "t": 103.0, "v": {"loss": 0.5}})]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(index.scan(&store).await.unwrap().errors, 1);
+        let check_views = |conflict: bool| {
+            let runs = index
+                .list_runs("org", "project", None, 10, Some("job"))
+                .unwrap();
+            assert_eq!(runs.len(), 1);
+            let detail = index.run_detail(scope).unwrap().unwrap();
+            for view in [&runs[0], &detail] {
+                assert_eq!(
+                    view.get("workload_conflict"),
+                    conflict.then_some(&Value::Bool(true))
+                );
+                assert_eq!(view["workload_id"], "job");
+                assert_eq!(view["owner"], "alice");
+                assert_eq!(view["visibility"], "private");
+                assert_eq!(view["latest_metrics"]["loss"], 0.5);
+            }
+        };
+        check_views(true);
+        let late = SegmentName::new(1, 0, "aaaaaaaaaaaa".into(), 1)
+            .unwrap()
+            .filename();
+        std::fs::write(
+            store_dir.join("org/project/run/meta").join(late),
+            encode_segment(&[json!({"op": "start", "t": 104.0, "workload_id": "job"})]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(index.scan(&store).await.unwrap().ingested_segments, 1);
+        check_views(false);
 
         if let Some(ref pool) = index.read_pool {
             let (idle, checked) = pool.stats();

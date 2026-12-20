@@ -7,7 +7,8 @@ import { Plus } from "lucide-react";
 
 import type { EasyDeLCatalogResponse, EasyDeLRuntimeSpec } from "../../types";
 import * as F from "./inspectorFields";
-import { catalogEntryId, catalogEntrySummary } from "./yamlSync";
+import { quantizationControls } from "./quantization";
+import { catalogEntryId, catalogEntrySummary, getAtPath } from "./yamlSync";
 
 export interface EasyDeLModelAndDataInspectorProps {
   focusSection: "model" | "data";
@@ -24,7 +25,7 @@ reward_model|Reward Model|Neural reward model for RL rollouts
 teacher_model|Teacher Model|Teacher for Distillation / GKD / On-Policy Distillation
 target_model|Target Model|Target model for Speculative Decoding`);
 const AXIS_NAMES = ["pp", "dp", "fsdp", "ep", "tp", "sp"] as const;
-const SCHEMA_SECTIONS = ["model", "loader", "sharding", "quantization"] as const;
+const SCHEMA_SECTIONS = ["model", "loader", "sharding"] as const;
 
 const PRIMARY_FIELDS = F.fields(`
   t | model.name_or_path | Model name_or_path (HF ID or gs:// checkpoint) ~ Model name_or_path | Qwen/Qwen3-8B or gs://bucket/checkpoint | wide
@@ -34,11 +35,6 @@ const PRIMARY_FIELDS = F.fields(`
   s | loader.param_dtype | Param dtype   | bf16 | | bf16;fp32;fp16
   s | base_config.values.attn_mechanism         | Attention mechanism    | auto             | | auto;flash_attn2;ring;ragged_page_attention_v3;sdpa;vanilla
   s | base_config.values.gradient_checkpointing | Gradient checkpointing | nothing_saveable | | nothing_saveable;dots_saveable;checkpoint_dots;none
-`);
-const QUANT_FIELDS = F.fields(`
-  s | quantization.model.quant_type    | Model weight quantization                 | | del:quantization.model    | =Disabled (full precision);nf4=NF4 (4-bit);affine=Affine (4/8-bit);mxfp4=MXFP4;mxfp8=MXFP8;nvfp8=NVFP8
-  s | quantization.kv_cache.quant_type | KV Cache quantization ~ KV cache quantization | | del:quantization.kv_cache | =Disabled;turboquant=TurboQuant;fp8=FP8;int8=INT8
-  b | quantization.training.enabled    | Enable QAT / Quantized Training rules     | | wide del:quantization.training | Applies SpectraX quantization rules before state creation.
 `);
 const DATA_FLAGS = F.fields(`
   b | mixture.pack_tokens        | Sequence packing (pack_tokens) | | | Packs short examples tightly to maximize TPU/GPU utilization.
@@ -120,12 +116,32 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
       );
     };
     const drawerTitle = (n: number) => `All Model / Loader / Sharding Parameters (${n})`;
-    const drawerPh = "Search model, loader, sharding, quantization fields…";
+    const drawerPh = "Search model, loader, sharding fields…";
+    const { path, controls } = quantizationControls(config, catalog);
+    const primaryFields = PRIMARY_FIELDS.map((field) => {
+      if (field.path[0] !== "loader" || typeof field.options !== "string") return field;
+      const current = bind.get(field.path);
+      if (typeof current !== "string" || field.options.split(";").includes(current)) return field;
+      return { ...field, options: [current, ...field.options.split(";")] };
+    });
+    const changeQuantization = (key: string, dtype: string) => {
+      const next = { ...F.asObj(getAtPath(config, path)) };
+      if (!dtype) {
+        delete next[key];
+        if (key === "model") delete next.apply_quantization;
+      } else if (key === "model") {
+        next.model = { dtype };
+        next.apply_quantization = true;
+      } else if (key === "kv_cache") next.kv_cache = { dtype, simulate: true };
+      else next.training = dtype;
+      if (Object.keys(next).length) onSetPath(path, next);
+      else onDeletePath(path);
+    };
 
     return (
       <div className="wf-inspector-stack">
         <F.Header kind="model" />
-        <F.Card title="Primary Model & Precision" specs={PRIMARY_FIELDS} bind={bind} readOnly={readOnly} />
+        <F.Card title="Primary Model & Precision" specs={primaryFields} bind={bind} readOnly={readOnly} />
         <F.Card
           title="6-Axis Sharding Mesh (pp · dp · fsdp · ep · tp · sp)"
           hint="Use -1 on one axis to fill all remaining visible chips."
@@ -135,7 +151,35 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
         <F.Card title="Auxiliary Model Roles">
           <div className="wf-aux-list">{AUX_ROLES.map(auxRow)}</div>
         </F.Card>
-        <F.Card title="Quantization (PTQ / TurboQuant KV / QAT)" specs={QUANT_FIELDS} bind={bind} readOnly={readOnly} />
+        <F.Card
+          title="Quantization"
+          hint="Weight presets apply on load. KV simulation is for compatible transformer caches only, not paged serving or storage savings. Edit custom settings in YAML."
+        >
+          <div className="form-grid form-grid-two">
+            {controls.map(({ key, label, options, custom, unavailable, value }) => (
+              <label key={key} className="field">
+                <span>
+                  {label}
+                  {key === "kv_cache" && " (simulation only)"}
+                </span>
+                <select
+                  aria-label={label}
+                  disabled={readOnly || custom || (unavailable && !value)}
+                  value={custom ? "manual" : value}
+                  onChange={(e) => changeQuantization(key, e.target.value)}
+                >
+                  {custom && <option value="manual">Manual YAML{value && ` · ${value}`}</option>}
+                  <option value="">{unavailable ? "Disabled (incompatible cache)" : "Disabled"}</option>
+                  {options.map((dtype) => (
+                    <option key={dtype} disabled={unavailable} value={dtype}>
+                      {dtype}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+        </F.Card>
         {allItems.length > 0 && (
           <F.ParamDrawer
             title={drawerTitle}

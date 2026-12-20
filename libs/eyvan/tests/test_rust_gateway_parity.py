@@ -40,6 +40,7 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from fastapi import FastAPI
 
 from eyvan.config import EyvanSettings
 from eyvan.domain.inference_router import (
@@ -61,6 +62,7 @@ from eyvan.records import (
     RoleGrant,
 )
 from eyvan.server.api.app import create_app
+from eyvan.server.api.dashboard_sessions import SESSION_COOKIE
 from eyvan.server.persistence.memory import InMemoryRepository
 
 pytestmark = pytest.mark.fast
@@ -511,6 +513,11 @@ class _TestVerifier:
         return self._PRINCIPALS[token]
 
 
+def _dashboard_headers(app: FastAPI) -> dict[str, str]:
+    cookie = app.state.dashboard_sessions.create_session(access_token="alice", id_token=None, expires_in=600)
+    return {"Cookie": f"{SESSION_COOKIE}={cookie}", "Origin": app.state.authenticator.settings.public_url}
+
+
 async def _build_control_plane_app(tmp_path: Path):
     repo = InMemoryRepository()
     async with repo.transaction() as tx:
@@ -537,7 +544,7 @@ def test_gateway_internal_routes_auth_snapshot_revision_wake_and_activity(tmp_pa
         app, _ = await _build_control_plane_app(tmp_path)
         transport = httpx.ASGITransport(app=app)
         gw_headers = {"Authorization": f"Bearer {_SYNTHETIC_INTERNAL_TOKEN}"}
-        dev_headers = {"Authorization": "Bearer alice"}
+        dashboard = _dashboard_headers(app)
 
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
             # Missing or wrong bearer token must be rejected with 401 and no-store.
@@ -553,7 +560,7 @@ def test_gateway_internal_routes_auth_snapshot_revision_wake_and_activity(tmp_pa
             # Create a scaled-to-zero deployment via management API.
             create_resp = await client.post(
                 "/api/v1/inference/deployments",
-                headers=dev_headers,
+                headers=dashboard,
                 json={
                     "org_id": "org-a",
                     "project_id": "proj-a",
@@ -692,7 +699,7 @@ def test_gateway_internal_routes_auth_snapshot_revision_wake_and_activity(tmp_pa
             assert "ghost-replica-must-not-leak" not in app.state.inference_router._router_ttft_ms
 
             # Delete deployment -> next snapshot prunes router_runtime cleanly.
-            del_resp = await client.delete(f"/api/v1/inference/deployments/{dep_id}", headers=dev_headers)
+            del_resp = await client.delete(f"/api/v1/inference/deployments/{dep_id}", headers=dashboard)
             assert del_resp.status_code == 204
             s3 = await client.get(
                 f"/api/v1/internal/gateway/snapshot?since_revision={body2['revision']}",
@@ -949,13 +956,13 @@ def test_live_rust_gateway_e2e_streaming_failover_ssrf_scale_from_zero_and_zero_
         cp_base = f"http://127.0.0.1:{cp_port}"
         gw_base = f"http://127.0.0.1:{gw_port}"
         strict_base = f"http://127.0.0.1:{strict_gw_port}"
-        dev_headers = {"Authorization": "Bearer alice"}
+        dashboard = _dashboard_headers(app)
 
         with httpx.Client(timeout=10.0) as client:
             # 1. Create active deployment with 2 replicas.
             create = client.post(
                 f"{cp_base}/api/v1/inference/deployments",
-                headers=dev_headers,
+                headers=dashboard,
                 json={
                     "org_id": "org-a",
                     "project_id": "proj-a",
@@ -1136,7 +1143,7 @@ def test_live_rust_gateway_e2e_streaming_failover_ssrf_scale_from_zero_and_zero_
             # 7. Scale-from-zero hold + wake end-to-end!
             z_create = client.post(
                 f"{cp_base}/api/v1/inference/deployments",
-                headers=dev_headers,
+                headers=dashboard,
                 json={
                     "org_id": "org-a",
                     "project_id": "proj-a",
@@ -1186,16 +1193,16 @@ def test_live_rust_gateway_e2e_streaming_failover_ssrf_scale_from_zero_and_zero_
             assert z_resp.json()["replica"] == "rep-a"
 
             # 8. Zero-leak deployment & replica churn: delete all deployments and verify index drops to 0!
-            del_main = client.delete(f"{cp_base}/api/v1/inference/deployments/{dep_id}", headers=dev_headers)
+            del_main = client.delete(f"{cp_base}/api/v1/inference/deployments/{dep_id}", headers=dashboard)
             assert del_main.status_code == 204
-            del_zero = client.delete(f"{cp_base}/api/v1/inference/deployments/{z_dep_id}", headers=dev_headers)
+            del_zero = client.delete(f"{cp_base}/api/v1/inference/deployments/{z_dep_id}", headers=dashboard)
             assert del_zero.status_code == 204
             _wait_for_metric(gw_port, lambda m: "eyvan_gateway_routable_deployments 0" in m)
 
             for churn_idx in range(10):
                 c_resp = client.post(
                     f"{cp_base}/api/v1/inference/deployments",
-                    headers=dev_headers,
+                    headers=dashboard,
                     json={
                         "org_id": "org-a",
                         "project_id": "proj-a",
@@ -1238,7 +1245,7 @@ def test_live_rust_gateway_e2e_streaming_failover_ssrf_scale_from_zero_and_zero_
                     )
                 )
                 _wait_for_metric(gw_port, lambda m: "eyvan_gateway_prefix_index_entries 0" in m)
-                del_churn = client.delete(f"{cp_base}/api/v1/inference/deployments/{cid}", headers=dev_headers)
+                del_churn = client.delete(f"{cp_base}/api/v1/inference/deployments/{cid}", headers=dashboard)
                 assert del_churn.status_code == 204
                 _wait_for_metric(gw_port, lambda m: "eyvan_gateway_routable_deployments 0" in m)
 
@@ -1397,12 +1404,12 @@ def test_create_app_gateway_internal_token_e2e_with_rust_gateway_and_upstream(
 
         cp_base = f"http://127.0.0.1:{cp_port}"
         gw_base = f"http://127.0.0.1:{gw_port}"
-        dev_headers = {"Authorization": "Bearer alice"}
+        dashboard = _dashboard_headers(app)
 
         with httpx.Client(timeout=10.0) as client:
             created = client.post(
                 f"{cp_base}/api/v1/inference/deployments",
-                headers=dev_headers,
+                headers=dashboard,
                 json={
                     "org_id": "org-e2e",
                     "project_id": "proj-e2e",

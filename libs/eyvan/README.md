@@ -18,6 +18,10 @@ uv run eyvan doctor                      # what is missing, named together
 
 Eyvan supports Python `>=3.11,<3.14` (the range declared in `pyproject.toml`).
 
+Using an MCP agent? Run `eyvan mcp doctor` to check the active plane, tool
+count and scope without creating a token. The [MCP guide](docs/reference/mcp.md)
+covers client setup, reviewing changes, recovering receipts and following jobs.
+
 ```python
 from eyvan import CpuConfig, execute, init
 
@@ -34,7 +38,30 @@ Calling `train()` submits the callable and waits, narrating progress:
 `dispatching`, then your result. The job is durable — it keeps running if your
 client exits (`eyvan workload status <id>` to follow).
 
-### With a TPU fleet
+### Run a Spot TPU job without choosing a fleet
+
+These commands assume there is no active CLI fleet. Login can automatically
+select the only visible fleet. If a fleet is active, replace `--tpu v6e-8`
+in both commands with an explicit selector such as `research/v6e-8`.
+That limits the search to the named fleet and cannot add a missing pool.
+
+On a team plane, name the exact shape and zone. Preview first. The second
+command uploads the current directory and submits the job, so use a clean
+project directory containing `train.py` and no credentials.
+
+```bash
+eyvan run --tpu v6e-8 --zone us-east5-a --spot --dry-run -- python train.py
+eyvan run --tpu v6e-8 --zone us-east5-a --spot --workspace . -- python train.py
+```
+
+Eyvan reuses a compatible pool. If none exists, the plane can add one under
+an [operator-approved Spot policy](docs/operate.md#automatic-spot-tpu-capacity).
+Otherwise it reports why the request is blocked. You don't need a fleet YAML
+or `eyvan up`. The preview reserves nothing; quota is not a promise of supply.
+See [Python examples](docs/reference/sdk-and-cli.md#3-execute--init-contracts)
+and the [MCP workflow](docs/reference/mcp.md#run-on-an-exact-spot-tpu).
+
+### With a named TPU fleet
 
 First configure a fleet with matching TPU pools and a runtime that provides
 JAX. The laptop fleet above has only CPU capacity.
@@ -79,6 +106,7 @@ TPU config's full surface (`eyvan/sdk/client/jobs.py`):
 | field | default | meaning |
 |---|---|---|
 | `type` | — | accelerator type, e.g. `"v5p-16"`, `"v6e-8"` |
+| `zone` | `None` | request an exact TPU zone together with an explicit capacity class; only Spot can add a missing pool |
 | `pods` | `1` | workers — how many slices of `type` the job asks for |
 | `atomic` | `False` | `False` (**elastic**, node-pool style): pack warm cells of the same type and provision only the deficit — going `pods` 2→4 keeps the two warm slices and asks for two more, one lease group, one hardware world per cell. `True`: one exact-shape provider resource, one hardware world spanning every pod — what single-mesh training needs |
 | `capacity_class` | Spot preference | `SPOT`, `ON_DEMAND`, `RESERVED`, or `FLEX_START`; an explicit value is exact. If omitted, a reserved-only fleet may substitute `RESERVED` |

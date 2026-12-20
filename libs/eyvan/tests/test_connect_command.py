@@ -284,7 +284,9 @@ def test_probe_discovers_ready_fleets_for_non_admin_team_roles(tmp_path, monkeyp
     real_client = httpx.Client
 
     def handle(request: httpx.Request) -> httpx.Response:
-        resp = http.request(request.method, str(request.url), headers=dict(request.headers), content=request.content)
+        # TestClient decodes the body before this mock hands it back to HTTPX.
+        headers = dict(request.headers) | {"accept-encoding": "identity"}
+        resp = http.request(request.method, str(request.url), headers=headers, content=request.content)
         return httpx.Response(resp.status_code, headers=resp.headers, content=resp.content)
 
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handle), **kwargs))

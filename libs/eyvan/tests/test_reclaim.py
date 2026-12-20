@@ -140,7 +140,7 @@ def _spec(*, checkpointable: bool, cell_group_count: int = 1) -> WorkloadDefinit
 
 
 async def _running(
-    agent: FakeAgent, *, checkpointable: bool = True, cell_group_count: int = 1
+    agent: FakeAgent, *, checkpointable: bool = True, cell_group_count: int = 1, accelerator_type: str | None = None
 ) -> tuple[InMemoryRepository, ControlPlaneService, EyvanController, WorkloadRecord]:
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
@@ -160,6 +160,7 @@ async def _running(
                     state=CellState.READY,
                     capacity=ResourceVector(tpu=8),
                     allocatable=ResourceVector(tpu=8),
+                    accelerator_type=accelerator_type,
                     endpoint="http://agent:8090",
                 )
             )

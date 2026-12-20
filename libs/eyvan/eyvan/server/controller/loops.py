@@ -37,6 +37,7 @@ def _p(
 _PHASE_TABLE = (
     _p("unmanaged-capacity-recovery", "reconcile_unmanaged_capacity_recoveries_once", inv=("cells",)),
     _p("recycle-stale-builds", "recycle_stale_build_cells_once", "cell_reconcile_interval_s", inv=("cells",)),
+    _p("expire-training-evaluations", "expire_training_evaluations_once", inv=_WL),
     _p("capacity-pools", "reconcile_capacity_pools_once", inv=("cells", "capacity_pools", "workloads")),
     _p("observe-cells", "_observe_cells_once", "cell_reconcile_interval_s"),
     _p("quarantine-leases", "quarantine_expired_leases_once", inv=("leases",)),
@@ -44,6 +45,13 @@ _PHASE_TABLE = (
     _p("settle-orphans", "settle_orphaned_workloads_once", inv=("workloads", "leases")),
     _p("settle-orphan-leases", "settle_orphaned_leases_once", inv=("leases",)),
     _p("settle-coordinators", "settle_coordinator_workloads_once", inv=_WL),
+    _p(
+        "progress-stalls",
+        "observe_progress_stalls_once",
+        "progress_stall_interval_s",
+        zdis=True,
+        req=("observe-workloads",),
+    ),
     _p("release-dag-nodes", "release_ready_dag_nodes_once", req=_FRESH, inv=_WL),
     _p("place-groups", "place_admitted_groups_once", req=_FRESH, inv=("workloads", "leases")),
     _p("release-groups", "release_admitted_groups_once", req=_FRESH, inv=_WL),
@@ -96,6 +104,7 @@ _PHASE_TABLE = (
     _p("schedule", "reconcile_once", req=_FRESH, inv=("workloads", "leases", "cells")),
     _p("cell-billing", "accrue_cell_billing_once", "cell_billing_interval_s", zdis=True, inv=("cells",)),
     _p("archive-live-logs", "archive_running_logs_once", "log_archive_interval_s", zdis=True, bg=True),
+    _p("device-metrics", "collect_device_metrics_once", "device_metrics_interval_s", zdis=True, bg=True),
     _p("retention", "prune_retained_state_once", "retention_interval_s", zdis=True, bg=True),
     _p("mark-superseded", "mark_superseded_results_once", "artifact_collection_interval_s", zdis=True, bg=True),
     _p("collect-artifacts", "collect_artifacts_once", "artifact_collection_interval_s", zdis=True, bg=True),
@@ -104,6 +113,7 @@ _PHASE_TABLE = (
     _p("stage-assets", "stage_cell_assets_once", "cell_stage_interval_s", zdis=True),
     _p("evict-stages", "_evict_cell_stages_phase", "cell_stage_interval_s", zdis=True),
     _p("deliver-webhooks", "deliver_webhooks_once", "webhook_delivery_interval_s", zdis=True, bg=True),
+    _p("deliver-watch-alerts", "deliver_watch_alerts_once", "webhook_delivery_interval_s", zdis=True, bg=True),
 )
 
 

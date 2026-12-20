@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import os
 import typing as tp
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from eyvan._internal.json_types import JsonValue, is_json_object, is_json_value
 
 if tp.TYPE_CHECKING:
+    from eyvan.capacity.automatic import AutomaticCapacityProfile
     from eyvan.config import EyvanSettings
 
 DEFAULT_PLATFORM_CONFIG_PATH = Path("/etc/eyvan/platform.yaml")
@@ -32,12 +33,13 @@ class EyvanPlatformConfig:
 
     default_agent_endpoint: str | None = None
     team: bool = False
+    automatic_capacity: AutomaticCapacityProfile | None = field(default=None, repr=False)
 
     @classmethod
     def from_document(cls, value: JsonValue) -> EyvanPlatformConfig:
         if not is_json_object(value):
             raise ValueError("Eyvan platform YAML must be a mapping")
-        if unknown := sorted(set(value) - {"version", "agents", "team"}):
+        if unknown := sorted(set(value) - {"version", "agents", "team", "automatic_capacity"}):
             raise ValueError(f"unknown Eyvan platform field {unknown[0]!r}")
         version = value.get("version", 1)
         if isinstance(version, bool) or not isinstance(version, int) or version != 1:
@@ -45,6 +47,15 @@ class EyvanPlatformConfig:
         team = value.get("team", False)
         if not isinstance(team, bool):
             raise ValueError("Eyvan platform team must be true or false")
+        profile = None
+        if "automatic_capacity" in value:
+            from eyvan.capacity.automatic import AutomaticCapacityProfile
+
+            try:
+                profile = AutomaticCapacityProfile.model_validate(value["automatic_capacity"])
+            except ValueError:
+                # Validation errors can echo provider identity and runtime configuration.
+                raise ValueError("invalid automatic_capacity profile in Eyvan platform configuration") from None
         agents = value.get("agents", {})
         if not isinstance(agents, dict):
             raise ValueError("Eyvan platform agents must be a mapping")
@@ -52,13 +63,13 @@ class EyvanPlatformConfig:
             raise ValueError(f"unknown Eyvan platform agent {unknown_agents[0]!r}")
         default = agents.get("default")
         if default is None:
-            return cls(team=team)
+            return cls(team=team, automatic_capacity=profile)
         if not isinstance(default, dict) or set(default) != {"endpoint"}:
             raise ValueError("Eyvan platform default agent must contain only endpoint")
         endpoint = default.get("endpoint")
         if not isinstance(endpoint, str) or not endpoint.strip() or endpoint != endpoint.strip():
             raise ValueError("Eyvan platform default agent endpoint must be a non-empty trimmed string")
-        return cls(default_agent_endpoint=endpoint, team=team)
+        return cls(default_agent_endpoint=endpoint, team=team, automatic_capacity=profile)
 
 
 def load_platform_config(path: Path | str = DEFAULT_PLATFORM_CONFIG_PATH) -> EyvanPlatformConfig:

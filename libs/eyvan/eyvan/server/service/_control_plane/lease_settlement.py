@@ -114,6 +114,15 @@ class LeaseSettlementMixin:
                 "hard_limit": updated_budget.hard_limit,
             }
             await self._audit_scoped(tx, principal, "budget", scope, "budget.threshold_crossed", ev, scope=sc)
+        if (
+            crossed
+            and workload is not None
+            and (workload.org_id, workload.project_id) == sc
+            and workload.id == lease.workload_id
+            and workload.generation == lease.generation
+        ):
+            # One workload notification per settlement; amounts and thresholds stay in the budget audit.
+            await self._audit(tx, principal, workload, "workload.budget_threshold_crossed")
         b_ev = {
             "lease_id": lease.id,
             "cost_increment": settled_cost,
@@ -149,7 +158,17 @@ class LeaseSettlementMixin:
     def _rolled_budget(cls, budget: s.rec.BudgetRecord, now: s.datetime) -> s.rec.BudgetRecord:
         return rolled_budget(budget, now)
 
-    async def _transition_workload(self, tx, principal, workload, target: s.WorkloadState, action: str, *, updates=None):
+    async def _transition_workload(
+        self,
+        tx,
+        principal,
+        workload,
+        target: s.WorkloadState,
+        action: str,
+        *,
+        updates=None,
+        evidence: s.JsonObject | None = None,
+    ):
         try:
             s.ensure_workload_transition(workload.state, target)
         except s.InvalidTransition as exc:
@@ -161,8 +180,13 @@ class LeaseSettlementMixin:
         updated = workload.model_copy(update=changes)
         await tx.put_workload(updated)
         if target in s.TERMINAL_WORKLOAD_STATES:
+            await self._release_workload_reservations(tx, principal, workload)
             await self._release_artifact_references(tx, updated, now=now)
-        await self._audit(tx, principal, updated, action, previous_state=workload.state.value, new_state=target.value)
+        if action == "workload.checkpoint_completed":
+            evidence = {"checkpoint_recorded": bool(updates and updates.get("checkpoint_uri"))}
+        await self._audit(
+            tx, principal, updated, action, evidence, previous_state=workload.state.value, new_state=target.value
+        )
         return updated
 
     async def _idempotent_resource(
@@ -181,9 +205,17 @@ class LeaseSettlementMixin:
         return resource
 
     @staticmethod
-    async def _record_idempotency(tx, scope: str, operation: str, key: str, fp: str, rtype: str, rid: str) -> None:
+    async def _record_idempotency(
+        tx, scope: str, operation: str, key: str, fp: str, rtype: str, rid: str, *, request_subject: str | None = None
+    ) -> None:
         rec = s.IdempotencyRecord(
-            scope=scope, operation=operation, key=key, fingerprint=fp, resource_type=rtype, resource_id=rid
+            scope=scope,
+            operation=operation,
+            key=key,
+            fingerprint=fp,
+            resource_type=rtype,
+            resource_id=rid,
+            request_subject=request_subject,
         )
         await tx.put_idempotency(rec)
 
@@ -220,7 +252,9 @@ class LeaseSettlementMixin:
             and not cmd.payload.get("execution_completed")
         )
 
-    async def _bind_idempotency(self, tx, scope: str, operation: str, key: str, fp: str, resource) -> None:
+    async def _bind_idempotency(
+        self, tx, scope: str, operation: str, key: str, fp: str, resource, *, request_subject: str | None = None
+    ) -> None:
         for cls, rtype, get_id in (
             (s.WorkloadRecord, "workload", lambda r: r.id),
             (s.LeaseRecord, "lease", lambda r: r.id),
@@ -233,7 +267,9 @@ class LeaseSettlementMixin:
             (s.rec.OrganizationRecord, "organization", lambda r: r.id),
         ):
             if isinstance(resource, cls):
-                await self._record_idempotency(tx, scope, operation, key, fp, rtype, get_id(resource))
+                await self._record_idempotency(
+                    tx, scope, operation, key, fp, rtype, get_id(resource), request_subject=request_subject
+                )
                 return
         raise TypeError(f"no idempotency binding is defined for {type(resource).__name__}")
 
@@ -265,4 +301,6 @@ class LeaseSettlementMixin:
     ) -> s.AuditEvent:
         sc = (workload.org_id, workload.project_id)
         st = (previous_state, new_state)
+        if action.startswith("workload."):
+            payload = {"attempt": workload.attempt, **(payload or {})}
         return await self._audit_scoped(tx, principal, "workload", workload.id, action, payload, scope=sc, states=st)

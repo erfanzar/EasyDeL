@@ -56,6 +56,7 @@ from eyvan.server.persistence import InMemoryRepository
 from eyvan.server.service import ControlPlaneService
 from eyvan.server.service.callable_trust import CallableProjectTrustPolicy
 from eyvan.server.service.errors import ConflictError
+from eyvan.server.service.provider_diagnostics import redact_provider_diagnostic, safe_provider_diagnostic
 from eyvan.server.service.scheduling import CoreSchedulingService
 from eyvan.worker.agent.client import CellAgentBusyError, CellAgentClient, CellAgentStaleMutationError
 from eyvan.worker.agent.models import AgentObservation, CapacityRequest, WorkloadMutationRequest, WorkloadObservation
@@ -1280,16 +1281,24 @@ async def test_failed_outbox_delivery_is_retried_with_backoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_superseded_capacity_apply_keeps_the_original_provider_diagnostic() -> None:
+@pytest.mark.parametrize(
+    ("code", "state"),
+    [
+        (CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED, OutboxState.DISCARDED),
+        (CapacityProviderFailureCode.CONFIGURATION, OutboxState.DISCARDED),
+        (CapacityProviderFailureCode.PROVIDER_ERROR, OutboxState.FAILED),
+    ],
+)
+async def test_superseded_capacity_apply_keeps_the_original_provider_diagnostic(code, state, caplog) -> None:
     calls = 0
+    message = "GCP queued-resource admission denied"
+    if code is not CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED:
+        message = "ERROR: provider rejected request Authorization: Bearer synthetic-review-canary"
 
     def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(
-            502,
-            json={"detail": "GCP queued-resource admission denied", "code": "queue_admission_denied"},
-        )
+        return httpx.Response(502, json={"detail": message, "code": code})
 
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
@@ -1317,19 +1326,29 @@ async def test_superseded_capacity_apply_keeps_the_original_provider_diagnostic(
     assert await controller.dispatch_outbox_once() == 1
     _, cells, _, commands = await snapshot(repository)
     assert cells[0].state is CellState.UNAVAILABLE
-    assert commands[0].state is OutboxState.DISCARDED
+    assert commands[0].state is state
     diagnostic = commands[0].last_error
-    assert diagnostic == "GCP queued-resource admission denied"
-    assert commands[0].failure_code is CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED
+    assert diagnostic == message.replace("synthetic-review-canary", "<redacted>")
+    assert cells[0].unavailable_detail == diagnostic
+    assert "synthetic-review-canary" not in caplog.text
+    assert commands[0].failure_code is code
 
     assert await controller.dispatch_outbox_once() == 0
     _, cells, _, commands = await snapshot(repository)
     assert cells[0].state is CellState.UNAVAILABLE
-    assert commands[0].state is OutboxState.DISCARDED
+    assert commands[0].state is state
     assert commands[0].last_error == diagnostic
-    assert commands[0].failure_code is CapacityProviderFailureCode.QUEUE_ADMISSION_DENIED
+    assert commands[0].failure_code is code
     assert calls == 1
     agent.close()
+
+
+@pytest.mark.parametrize(
+    "raw", ['{"message": "ERROR: Bearer synthetic-review-canary"}', "ERROR: Bearer synthetic-review-canary"]
+)
+def test_legacy_provider_diagnostics_redact_bearer_before_display(raw):
+    assert safe_provider_diagnostic(raw) == "ERROR: Bearer <redacted>"
+    assert safe_provider_diagnostic(redact_provider_diagnostic(raw)) == "ERROR: Bearer <redacted>"
 
 
 @pytest.mark.asyncio
@@ -1535,10 +1554,18 @@ async def test_autoscaler_repairs_a_discarded_capacity_apply_for_the_current_poo
 
 
 @pytest.mark.asyncio
-async def test_capacity_apply_discards_its_writeback_when_another_controller_updates_the_pool() -> None:
+@pytest.mark.parametrize("failed", [False, True])
+async def test_capacity_apply_discards_its_writeback_when_another_controller_updates_the_pool(failed) -> None:
+    class SupersededAgent(BlockingCapacityAgent):
+        def apply_capacity(self, cell_id, request):
+            observation = super().apply_capacity(cell_id, request)
+            if failed:
+                raise RuntimeError("provider refused: eyvs1.test.example Authorization: Bearer synthetic-marker")
+            return observation
+
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
-    agent = BlockingCapacityAgent()
+    agent = SupersededAgent()
     controller = EyvanController(repository, service, agent_factory=lambda _cell: agent)
     admin = principal(Role.FLEET_ADMIN)
     pool = CapacityPoolRecord(
@@ -1576,6 +1603,10 @@ async def test_capacity_apply_discards_its_writeback_when_another_controller_upd
     assert commands[0].state is OutboxState.DISCARDED
     assert commands[0].payload["provider_rpc_started"] is True
     assert len(agent.capacity_requests) == 1
+    if failed:
+        assert "provider refused" in (commands[0].last_error or "")
+        assert "eyvs1.test.example" not in commands[0].last_error
+        assert "synthetic-marker" not in commands[0].last_error
 
 
 @pytest.mark.asyncio
@@ -2514,6 +2545,7 @@ async def test_the_daemon_stops_mid_cycle_when_it_loses_leadership() -> None:
 
     for name in (
         "reconcile_unmanaged_capacity_recoveries_once",
+        "expire_training_evaluations_once",
         "reconcile_capacity_pools_once",
         "quarantine_expired_leases_once",
         "observe_workloads_once",
@@ -2527,8 +2559,9 @@ async def test_the_daemon_stops_mid_cycle_when_it_loses_leadership() -> None:
     parked = {phase.name: 1e9 for phase in controller._leader_phases()}
     await controller._run_leader_phases(now=0.0, due=parked)
 
-    # The two phases granted leadership ran; everything after the loss did not.
-    assert ran == ["reconcile_unmanaged_capacity_recoveries_once", "reconcile_capacity_pools_once"]
+    # Leadership was denied just before the autoscaler; no later phase was attempted.
+    assert leader.acquisitions == 4
+    assert ran == ["reconcile_unmanaged_capacity_recoveries_once", "expire_training_evaluations_once"]
 
 
 @pytest.mark.asyncio
@@ -2571,6 +2604,61 @@ async def test_a_failing_retention_prune_cannot_pin_the_leader_loop() -> None:
     # The next attempt is a full interval away despite the failure.
     assert due["retention"] == 100.0 + controller.settings.retention_interval_s
     await controller.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [502, 200, 503, "exception"])
+async def test_cell_reconciliation_redacts_provider_diagnostics(outcome, caplog) -> None:
+    raw = "ERROR: reconcile failed Authorization: Bearer synthetic-review-canary"
+    expected = "ERROR: reconcile failed Authorization: Bearer <redacted>"
+    cell = CellRecord(
+        id="cell-a",
+        provider="gcp",
+        provider_project="gcp-project-a",
+        region="us-central2",
+        zone="us-central2-b",
+        capacity=ResourceVector(tpu=8),
+        allocatable=ResourceVector(tpu=8),
+        accelerator_type="v5p-8",
+        endpoint="http://agent:8090",
+        state=CellState.READY,
+        provider_phase=CapacityStatus.HEALTHY,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/reconcile")
+        if outcome == 502:
+            return httpx.Response(502, json={"code": "provider_error", "detail": raw})
+        if outcome == 503:
+            return httpx.Response(503, text=raw)
+        if outcome == "exception":
+            raise RuntimeError(raw)
+        observation = AgentObservation(
+            cell_id=cell.id, generation=cell.generation, state=CapacityStatus.PROVIDER_ERROR, detail=raw
+        )
+        return httpx.Response(200, json=observation.model_dump(mode="json"))
+
+    repository = InMemoryRepository()
+    async with repository.transaction() as tx:
+        await tx.put_cell(cell)
+    service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
+    with httpx.Client(base_url="http://agent", transport=httpx.MockTransport(handler)) as client:
+        agent = CellAgentClient("http://agent", client=client)
+        controller = EyvanController(repository, service, agent_factory=lambda _cell: agent)
+        try:
+            assert await controller.observe_cells_once() == (0 if outcome == 503 else 1)
+        finally:
+            await controller.close()
+    _, (observed,), _, commands = await snapshot(repository)
+    assert not commands
+    assert "synthetic-review-canary" not in caplog.text
+    assert expected in caplog.text
+    if outcome == 503:
+        assert observed.state is CellState.READY and observed.unavailable_detail is None
+    else:
+        assert observed.state is CellState.UNAVAILABLE and observed.unavailable_detail == expected
+        if outcome == 502:
+            assert observed.provider_failure_code is CapacityProviderFailureCode.PROVIDER_ERROR
 
 
 @pytest.mark.asyncio
@@ -2734,6 +2822,37 @@ async def test_metadata_update_preserves_provider_observed_runtime_process_count
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["live", "forced", "forced_after_observation", "released"])
+async def test_managed_cell_cannot_switch_agents_without_confirmed_release(stage) -> None:
+    repository = InMemoryRepository()
+    service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
+    admin = principal(Role.FLEET_ADMIN)
+    old, new = FakeAgent(), FakeAgent()
+    if stage == "forced_after_observation":
+        old.capacity_state = CapacityStatus.RELEASED
+    original = _denial_pool("research", "us-central1-c").make_cell("cell-a").model_copy(update={"pool_id": None})
+    moved = original.model_copy(update={"endpoint": "http://new-agent:8090"})
+    controller = EyvanController(
+        repository, service, agent_factory=lambda c: old if c.endpoint == original.endpoint else new
+    )
+    await service.upsert_cell(admin, original, idempotency_key="create")
+    assert await controller.dispatch_outbox_once() == 1
+    if stage != "live":
+        await service.delete_cell(admin, original.id, idempotency_key="delete", force=stage.startswith("forced"))
+    if stage == "released":
+        assert await controller.dispatch_outbox_once() == 1
+        assert len(old.releases) == 1
+        await service.upsert_cell(admin, moved, idempotency_key="move")
+        assert await controller.dispatch_outbox_once() == 1
+        assert len(new.capacity_requests) == 1
+    else:
+        with pytest.raises(ConflictError, match="release"):
+            await service.upsert_cell(admin, moved, idempotency_key="move")
+        assert await controller.dispatch_outbox_once() == 0
+        assert not new.capacity_requests
+
+
+@pytest.mark.asyncio
 async def test_agent_endpoint_change_advances_incarnation_and_reapplies_route() -> None:
     repository = InMemoryRepository()
     service = ControlPlaneService(repository, scheduler=CoreSchedulingService())
@@ -2853,6 +2972,22 @@ async def test_lost_spot_cell_recovers_from_durable_checkpoint_only_within_retry
         assert workloads[0].failure_reason
     assert leases[0].state is LeaseState.RELEASED
     assert leases[0].settlement_reason == ("preempted" if expected_state is WorkloadState.PENDING else "failed")
+    async with repository.transaction() as tx:
+        events = await tx.list_events(entity_type="workload", entity_id=workload.id)
+    exhausted = [ev for ev in events if ev.payload.get("retries_exhausted")]
+    assert [ev.action for ev in exhausted] == (["workload.lost"] if expected_state is WorkloadState.FAILED else [])
+
+
+async def _watch_preemption(service, operator, workload_id):
+    scope = {"org_id": "acme", "project_id": "research"}
+    receipt = await service.watch_workload(
+        operator,
+        **scope,
+        workload_id=workload_id,
+        idempotency_key="watch-preemption",
+        event_types=("workload.checkpoint_requested", "workload.checkpoint_saved", "workload.checkpoint_failed"),
+    )
+    return {**scope, "watch_id": receipt["watch_id"]}
 
 
 @pytest.mark.asyncio
@@ -2915,6 +3050,7 @@ async def test_higher_priority_workload_checkpoint_preempts_whole_gang() -> None
         idempotency_key="high",
     )
 
+    query = await _watch_preemption(service, operator, low.id)
     result = await controller.reconcile_once()
     assert result.preemptions[0].workload_id == high.id
     async with repository.transaction() as transaction:
@@ -2933,6 +3069,10 @@ async def test_higher_priority_workload_checkpoint_preempts_whole_gang() -> None
     assert leases[0].state is LeaseState.RELEASED
     assert fake_agent.checkpoints and fake_agent.stops
     assert all(command.state is OutboxState.SUCCEEDED for command in commands)
+    requested, saved = (await service.list_alerts(operator, **query))["alerts"]
+    assert "workload.checkpoint_requested" in requested["signals"]
+    assert "workload.checkpoint_saved" in saved["signals"]
+    assert requested["attempt"] == saved["attempt"] == 1
 
     resumed_result = await controller.reconcile_once()
     assert resumed_result.placements[0].workload_id == high.id
@@ -3201,9 +3341,14 @@ async def test_failed_preemption_checkpoint_aborts_before_stopping_victim() -> N
         ),
         idempotency_key="high",
     )
+    query = await _watch_preemption(service, operator, low.id)
     assert (await controller.reconcile_once()).preemptions
 
     assert await controller.dispatch_outbox_once() == 1
+    requested, failed = (await service.list_alerts(operator, **query))["alerts"]
+    assert "workload.checkpoint_requested" in requested["signals"]
+    assert "workload.checkpoint_failed" in failed["signals"]
+    assert requested["attempt"] == failed["attempt"] == 1
 
     workloads, _, leases, commands = await snapshot(repository)
     restored = next(workload for workload in workloads if workload.id == low.id)

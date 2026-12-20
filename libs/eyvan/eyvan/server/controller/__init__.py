@@ -21,6 +21,7 @@ from eyvan.server.controller._support import (
     logger,
 )
 from eyvan.server.controller.capacity_commands import _ControllerCapacityCommands
+from eyvan.server.controller.device_metrics import _ControllerDeviceMetrics
 from eyvan.server.controller.expansion import _ControllerExpansion
 from eyvan.server.controller.fleets import _ControllerFleets
 from eyvan.server.controller.inference import (
@@ -58,6 +59,7 @@ class EyvanController(
     _ControllerInference,
     _ControllerObservation,
     _ControllerLogArchival,
+    _ControllerDeviceMetrics,
     _ControllerStaging,
     _ControllerExpansion,
     _ControllerWebhookDelivery,

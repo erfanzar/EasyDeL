@@ -133,6 +133,7 @@ def test_claude_code_user_scope_entry_is_merged_into_claude_json(tmp_path) -> No
     days = (datetime.fromisoformat(minted[0]["expires_at"]) - datetime.now(UTC)).total_seconds() / 86400
     assert 89 < days <= 90  # the dashboard's Connect-an-agent default, not "never"
     assert "expires in 90 days" in result.output
+    assert "eyvan tokens revoke" in result.output and "eyvan mcp doctor" in result.output
 
     before = path.read_bytes()
     refused = CliRunner().invoke(mcp, ["install", "--client", "claude-code"], obj=session)
@@ -143,6 +144,16 @@ def test_claude_code_user_scope_entry_is_merged_into_claude_json(tmp_path) -> No
     again = json.loads(path.read_text(encoding="utf-8"))
     assert set(again["mcpServers"]) == {"other", "eyvan"} and again["projects"] == existing["projects"]
     assert again["mcpServers"]["eyvan"]["headers"]["Authorization"] != entry["headers"]["Authorization"]
+    assert "previous token" in replaced.output
+
+
+@pytest.mark.parametrize("command", [["doctor"], ["config"], ["install", "--client", "cursor"]])
+def test_unsafe_base_url_is_not_used_or_printed(tmp_path, command) -> None:
+    _, _, session, client = _team(tmp_path)
+    session.base_url = "https://alice:do-not-print@example.test/?key=do-not-print"
+    result = CliRunner().invoke(mcp, command, obj=session)
+    assert result.exit_code == 1 and "do-not-print" not in result.output and "--url" in result.output
+    assert not client.calls
 
 
 @pytest.mark.parametrize(
@@ -305,6 +316,24 @@ def test_an_interrupt_after_minting_still_revokes_the_token(tmp_path, monkeypatc
     minted = [item for item in _tokens(http, login) if item["name"].startswith("agent-cursor-")]
     assert len(minted) == 1 and minted[0]["revoked_at"] is not None
     assert ("DELETE", f"/api/v1/team/tokens/{minted[0]['id']}") in client.calls
+
+
+def test_install_rejects_token_in_place_of_record_id_without_echoing_it(tmp_path, monkeypatch) -> None:
+    _, _, session, client = _team(tmp_path)
+    path = tmp_path / "mcp.json"
+    calls = []
+
+    def request(method, route, **kwargs):
+        calls.append(method)
+        if method == "GET":
+            return {"team_mode": True}
+        return {"record": {"id": "eyv_example", "name": "eyv_example"}, "token": "eyv_example"}
+
+    monkeypatch.setattr(client, "request", request)
+    result = CliRunner().invoke(mcp, ["install", "--client", "xerxes", "--path", str(path)], obj=session)
+    assert result.exit_code == 1 and "eyv_example" not in result.output
+    assert "eyvan tokens list" in result.output and not path.exists()
+    assert calls == ["GET", "POST"]
 
 
 def test_a_mint_answer_without_the_token_revokes_the_record(tmp_path) -> None:

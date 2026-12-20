@@ -27,7 +27,8 @@ from eyvan.records import CellState, WorkloadState, utcnow
 from eyvan.server.controller import _support as _sup
 from eyvan.server.controller.workload_commands import _call_if_attr, _format_build_skew
 from eyvan.server.persistence.base import RepositorySession
-from eyvan.server.service.errors import ConflictError
+from eyvan.server.service.errors import AcquisitionSupersededError, ConflictError, InputError
+from eyvan.server.service.scheduling import automatic
 from eyvan.server.service.state import ACTIVE_LEASE_STATES
 
 logger = _sup.logger
@@ -49,7 +50,8 @@ _BACKOFF_EVENT_SCAN_LIMIT = 50
 class _PoolSyncCtx:
     cells: list[_Cell]
     cell_ids: set[str]
-    leased: set[str]
+    occupied: set[str]
+    superseded: set[str]
     wl_by_id: dict[str, _WL]
     elastic_max: int
     atomic_sizes: set[int]
@@ -330,80 +332,63 @@ class _ControllerFleets:
             await self._record_infeasibilities(result)
         return result
 
-    async def _load_scheduling_snapshot(self, tx: _Tx) -> dict[str, tp.Any]:
-        leases = await tx.list_leases(states=ACTIVE_LEASE_STATES)
-        by_id = {w.id: w for w in await tx.list_workloads(states=_sup._NON_TERMINAL_WORKLOAD_STATES)}
-        await _sup.load_missing_records(by_id, (lease.workload_id for lease in leases), tx.get_workload)
-        has_plane = bool(self.service.plane_id)
-        return {
-            "pools": await tx.list_capacity_pools(),
-            "leases": leases,
-            "workloads": list(by_id.values()),
-            "cells": await tx.list_cells(),
-            "budgets": await tx.list_budgets(),
-            "quotas": await tx.list_quotas(),
-            "policies": await tx.list_policies(),
-            "grants": await tx.list_budget_grants() if has_plane else [],
-            "quota_grants": await tx.list_quota_grants() if has_plane else [],
-        }
+    async def _release_inactive_autoscale_request_ownership(self, cells: list[_Cell]) -> tuple[list[_Cell], set[str]]:
+        """Release usable supply and identify unstarted requests that must drain instead."""
 
-    def _simulate_schedule(
-        self, snap: dict[str, tp.Any], cells: tp.Sequence[_Cell], now: datetime
-    ) -> tuple[_cp.CapacitySimulation, SchedulingResult]:
-        sim = _cp.CapacitySimulation.build(
-            tuple(snap["pools"]),
-            tuple(cells),
-            tuple(snap["workloads"]),
-            tuple(snap["leases"]),
-            now,
-            policies=tuple(snap["policies"]),
-        )
-        assert self.service.scheduler is not None
-        res = self.service.scheduler.schedule(
-            snap["workloads"],
-            sim.cells,
-            leases=snap["leases"],
-            budgets=snap["budgets"],
-            quotas=snap["quotas"],
-            policies=snap["policies"],
-            grants=snap["grants"],
-            quota_grants=snap["quota_grants"],
-            plane_id=self.service.plane_id,
-        )
-        return sim, res
-
-    async def _release_inactive_autoscale_request_ownership(self, cells: list[_Cell]) -> list[_Cell]:
-        """Clear autoscale cell reservations whose owning workload is no longer waiting or admissible."""
-
+        superseded: set[str] = set()
         if not (candidates := tuple(c for c in cells if c.autoscale_request_workload_id is not None)):
-            return cells
+            return cells, superseded
         released_by_id: dict[str, _Cell] = {}
         async with self.repository.transaction() as tx:
             refused_owners = set()
             leased_ids = set()
+            if self.service.governance_enabled or any(automatic(c) for c in candidates):
+                snapshot = await self.service._load_scheduling_snapshot(tx)
+                refused_owners.update(snapshot["local_blocks"])
+                leased_ids.update(ls.cell_id for ls in snapshot["leases"])
             if self.service.plane_id and self.service.scheduler is not None:
                 grants = await tx.list_budget_grants()
                 quota_grants = await tx.list_quota_grants()
                 if grants or quota_grants:
-                    snap = await self._load_scheduling_snapshot(tx)
-                    snap["grants"] = grants
-                    snap["quota_grants"] = quota_grants
+                    snap = await self.service._load_scheduling_snapshot(tx)
+                    snap["policy_context"].update(grants=grants, quota_grants=quota_grants)
                     leased_ids = {lease.cell_id for lease in snap["leases"]}
-                    _, result = self._simulate_schedule(snap, snap["cells"], utcnow())
-                    refused_owners = {
+                    _, result = self.service._simulate_schedule(snap, snap["cells"], utcnow())
+                    refused_owners |= {
                         f.workload_id
                         for f in result.infeasibilities
                         if f.code in {InfeasibilityCode.BUDGET_EXCEEDED, InfeasibilityCode.QUOTA_EXCEEDED}
                     }
+            # Lock in booking order before deciding which ownerships remain
+            # valid. A no-show releases the cell but still bars a late launch.
+            owner_ids = {c.autoscale_request_workload_id for c in candidates if c.autoscale_request_workload_id}
+            owners = {wid: await tx.get_workload(wid) for wid in sorted(owner_ids)}
+            current = {c.id: await tx.get_cell(c.id) for c in sorted(candidates, key=lambda c: c.id)}
+            calendar = await self.service._reservation_calendar(tx)
             for sc in candidates:
-                cur = await tx.get_cell(sc.id)
+                cur = current[sc.id]
                 owner_id = sc.autoscale_request_workload_id
                 if cur is None or (cur.generation, cur.autoscale_request_workload_id) != (sc.generation, owner_id):
                     continue
                 assert owner_id is not None
-                owner = await tx.get_workload(owner_id)
+                owner = owners.get(owner_id)
+                if calendar is not None:
+                    if cur.id in calendar.held:
+                        continue
+                    if owner is not None and calendar.claim(owner) is not None:
+                        if cur.state is _CS.REGISTERING and cur.provider_phase is None:
+                            # Keep the owner fence until this unstarted request
+                            # drains; releasing it would requeue it as warm supply.
+                            continue
+                        refused_owners.add(owner_id)
                 still_valid = owner is not None and owner.state in _WAITING_FOR_CAPACITY
                 if still_valid and (owner_id not in refused_owners or cur.id in leased_ids):
+                    continue
+                if cur.state is _CS.REGISTERING and cur.provider_phase in (None, CapacityStatus.REQUESTING):
+                    # Preserve ownership until drain fences the apply. A request
+                    # between RPC checks is still owned by the dispatcher.
+                    if cur.provider_phase is None:
+                        superseded.add(cur.id)
                     continue
                 released = cur.model_copy(update={"autoscale_request_workload_id": None, "updated_at": utcnow()})
                 await tx.put_cell(released)
@@ -413,17 +398,20 @@ class _ControllerFleets:
                     released.id,
                     owner_id,
                 )
-        return [released_by_id.get(c.id, c) for c in cells]
+        return [released_by_id.get(c.id, c) for c in cells], superseded
 
     def _cluster_capacity(self) -> ClusterCapacityPass:
         if (existing := getattr(self, "_cluster_capacity_pass", None)) is None:
             existing = self._cluster_capacity_pass = ClusterCapacityPass.from_env()
         return existing
 
-    async def _sync_pool_cells(self, raw_cells: list[_Cell], pools_by_id: dict[str, _Pool]) -> list[_Cell]:
+    async def _sync_pool_cells(
+        self, raw_cells: list[_Cell], pools_by_id: dict[str, _Pool], held: set[str], superseded: set[str]
+    ) -> list[_Cell]:
         cells: list[_Cell] = []
-        for cell in await self._release_inactive_autoscale_request_ownership(raw_cells):
-            if (pool := pools_by_id.get(cell.pool_id or "")) is not None and pool.enabled:
+        skip = held | superseded
+        for cell in raw_cells:
+            if cell.id not in skip and (pool := pools_by_id.get(cell.pool_id or "")) is not None and pool.enabled:
                 if (
                     cell.state not in {_CS.DRAINING, _CS.DELETING, _CS.DELETED}
                     and not _cp.cell_requires_replacement(cell, pool)
@@ -443,6 +431,10 @@ class _ControllerFleets:
                 if cell.state is _CS.REGISTERING and cell.provider_phase is None and _cp.cell_matches_pool(cell, pool):
                     try:
                         cell = (await self._autoscale_requeue_unprovisioned_cell(pool, cell))[0] or cell
+                    except AcquisitionSupersededError:
+                        # The owner may still be pending but have lost the slot to
+                        # higher priority work. A rejected request isn't supply.
+                        superseded.add(cell.id)
                     except ConflictError as exc:
                         logger.info("cell %s provisioning recovery became stale: %s", cell.id, exc)
             cells.append(cell)
@@ -454,25 +446,32 @@ class _ControllerFleets:
         if self.service.scheduler is None or not await self._cached_capacity_pools():
             return {"launched": 0, "drained": 0, "deleted": 0}
         async with self._read_session() as tx:
-            snap = await self._load_scheduling_snapshot(tx)
+            snap = await self.service._load_scheduling_snapshot(tx)
         pools: list[_Pool] = snap["pools"]
         if not pools:
             return {"launched": 0, "drained": 0, "deleted": 0}
         leases = snap["leases"]
-        workloads = snap["workloads"]
+        workloads = snap["demand_workloads"]
+        calendar = snap["policy_context"].get("calendar")
+        held = set(calendar.held) if calendar is not None else set()
+        cells, superseded = await self._release_inactive_autoscale_request_ownership(snap["cells"])
+        # An unstarted automatic request cannot acquire without its original owner.
+        # Drain it even if the planner counts it toward a replacement job's demand.
+        superseded |= {
+            c.id
+            for c in cells
+            if c.state is _CS.REGISTERING
+            and c.provider_phase is None
+            and (
+                c.autoscale_request_workload_id in snap["claimants"]
+                or (automatic(c) and c.autoscale_request_workload_id is None)
+            )
+        } - held
         now = utcnow()
-        cells = await self._sync_pool_cells(snap["cells"], {p.id: p for p in pools})
-        cells_by_pool: dict[str, list[_Cell]] = {p.id: [] for p in pools}
-        for cell in cells:
-            if cell.pool_id in cells_by_pool:
-                cells_by_pool[cell.pool_id].append(cell)
-
+        cells = await self._sync_pool_cells(cells, {p.id: p for p in pools}, held, superseded)
         pool_records = tuple(pools)
-        simulation, simulated = self._simulate_schedule(snap, cells, now)
         race = max(int(self.settings.capacity_race_width), 1)
-        demand = simulation.demand(pool_records, tuple(leases), simulated, tuple(workloads), now, race_width=race)
-        planner = _cp.CapacityPlanner(pool_records, cells_by_pool, now)
-        plans = planner.plan(demand)
+        simulation, planner, plans = self.service._plan_capacity(snap, cells, now, race_width=race)
         await self._persist_shrink_clocks(pool_records, plans, now)
         await self._record_autoscale_quota_blocks(tuple(workloads), planner.quota_blocked_workload_ids)
         await self._record_acquisition_exhausted(tuple(workloads), simulation.acquisition_exhausted_workload_ids)
@@ -486,7 +485,8 @@ class _ControllerFleets:
         ctx = _PoolSyncCtx(
             cells=cells,
             cell_ids={c.id for c in cells},
-            leased={lease.cell_id for lease in leases if lease.state in ACTIVE_LEASE_STATES},
+            occupied=held | {lease.cell_id for lease in leases if lease.state in ACTIVE_LEASE_STATES},
+            superseded=superseded,
             wl_by_id={w.id: w for w in workloads},
             elastic_max=max((s.worker_count for s in pending if s.placement is PlacementMode.ELASTIC), default=0),
             atomic_sizes={s.worker_count for s in pending if s.placement is not PlacementMode.ELASTIC},
@@ -547,7 +547,7 @@ class _ControllerFleets:
                 if (
                     c.state is _CS.READY
                     and c.worker_count < wc
-                    and c.id not in ctx.leased
+                    and c.id not in ctx.occupied
                     and c.autoscale_request_workload_id is None
                     and c.id not in plan.protected_cell_ids
                     and c.worker_count > ctx.elastic_max
@@ -582,7 +582,7 @@ class _ControllerFleets:
         to_drain: list[_Cell] = []
         reasons: dict[str, CapacityReplacementReason] = {}
         for c in live:
-            if c.id in ctx.leased or c.state is _CS.DELETING:
+            if c.id in ctx.occupied or c.state is _CS.DELETING:
                 continue
             if c.state is _CS.DRAINING:
                 try:
@@ -597,7 +597,9 @@ class _ControllerFleets:
                 except ConflictError:
                     pass
                 continue
-            if c.id not in matching_ids:
+            if c.id in ctx.superseded:
+                to_drain.append(c)
+            elif c.id not in matching_ids:
                 if pool.enabled and c.state is _CS.READY and c.id not in plan.forced_drain_cell_ids:
                     if ready_drain_budget <= 0:
                         continue
@@ -619,8 +621,12 @@ class _ControllerFleets:
 
         if updates:
             async with self.repository.transaction() as tx:
+                current = {cid: await tx.get_cell(cid) for cid, _, _ in sorted(updates)}
+                calendar = await self.service._reservation_calendar(tx)
                 for cid, gen, new_idle in updates:
-                    if (cur := await tx.get_cell(cid)) is not None and cur.generation == gen:
+                    if calendar is not None and cid in calendar.held:
+                        continue
+                    if (cur := current[cid]) is not None and cur.generation == gen:
                         await tx.put_cell(cur.model_copy(update={"idle_since": new_idle, "updated_at": ctx.now}))
         for c in {c.id: c for c in to_drain}.values():
             res = await self._try_drain_cell(
@@ -633,7 +639,12 @@ class _ControllerFleets:
             if res is None:
                 continue
             draining_cell, replayed = res
-            if not replayed and c.state is not _CS.READY and not c.availability.provision_latencies_s:
+            if (
+                not replayed
+                and c.id not in ctx.superseded
+                and c.state is not _CS.READY
+                and not c.availability.provision_latencies_s
+            ):
                 await self._record_capacity_stockout(c)
             if (repl_reason := reasons.get(c.id)) is not None and not replayed:
                 self._capacity_lifecycle.event(
@@ -799,7 +810,19 @@ class _ControllerFleets:
 
     async def _require_current_pool_template(self, tx: _Tx, cell: _Cell) -> None:
         if cell.pool_id is None:
+            if automatic(cell):
+                raise _sup.CapacityApplySuperseded("automatic cell has no pool")
             return
+        # Already queued before the booking? Fence a speculative apply before
+        # requesting capacity, but keep the exact best-effort cold hold valid.
+        owner = None
+        if cell.autoscale_request_workload_id:
+            owner = await tx.get_workload(cell.autoscale_request_workload_id)
+        if owner is not None and (cell.provider_phase is None or automatic(cell) or owner.resolved_pool_id is not None):
+            calendar = await self.service._reservation_calendar(tx)
+            if calendar is not None and (claim := calendar.claim(owner)) is not None:
+                if calendar.held.get(cell.id) != claim:
+                    raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} cannot replace reserved capacity")
         pool = await tx.get_capacity_pool(cell.pool_id)
         if pool is None:
             raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} belongs to a removed capacity pool")
@@ -807,6 +830,11 @@ class _ControllerFleets:
             raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} belongs to disabled fleet {pool.fleet_name!r}")
         if not _cp.cell_matches_pool(cell, pool):
             raise _sup.CapacityApplySuperseded(f"cell {cell.id!r} no longer matches pool {pool.id!r}'s active template")
+        if automatic(pool) or cell.autoscale_request_workload_id is not None:
+            try:
+                await self.service._require_reviewed_acquisition(tx, cell, owner)
+            except (ConflictError, InputError) as exc:
+                raise _sup.CapacityApplySuperseded(str(exc)) from exc
 
     async def _probe_agent_endpoints(
         self, endpoints: dict[str, list[_Cell]], method: str, warn_msg: str

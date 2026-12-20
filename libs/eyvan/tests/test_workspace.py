@@ -114,6 +114,47 @@ def test_build_workspace_does_not_ship_credentials_that_sit_in_a_project(tmp_pat
     assert names == ["README.md", "pkg/__init__.py", "pkg/train.py"]
 
 
+@pytest.mark.parametrize("git_candidates", [True, False])
+def test_workspace_omits_eyvan_and_agent_credentials(tmp_path: Path, monkeypatch, git_candidates: bool) -> None:
+    root = _tree(tmp_path / "project")
+    monkeypatch.setenv("CODEX_HOME", str(root / "custom-codex"))
+    for relative in (
+        ".eyvan/team-credentials.json",
+        "pkg/.EYVAN/local-development-credential",
+        ".config/eyvan/config.json",
+        "head.env",
+        "plane.env",
+        ".claude.json",
+        ".claude.json.backup",
+        "..claude.json-incomplete",
+        ".mcp.json",
+        ".mcp.json-incomplete",
+        "pkg/.cursor/mcp.json",
+        ".xerxes/mcp.json",
+        ".codex/config.toml",
+        "custom-codex/config.toml",
+        "custom-codex/.config.toml-incomplete",
+        "custom-codex/auth.json",
+        "pkg/mcp.json",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("private-test-data")
+    (root / "config.toml").write_text("project = true")
+    monkeypatch.setattr("eyvan._internal.workspace._git_tracked_paths", lambda p: list(p.rglob("*")))
+    names = _member_names(build_workspace(root, respect_gitignore=git_candidates).payload)
+    assert names == ["README.md", "config.toml", "pkg/__init__.py", "pkg/train.py"]
+
+
+@pytest.mark.parametrize("directory", [".eyvan", ".codex", ".xerxes", ".cursor", ".config/eyvan"])
+def test_workspace_rejects_credential_directory_as_root(tmp_path: Path, directory: str) -> None:
+    root = tmp_path / directory
+    root.mkdir(parents=True)
+    (root / "config.toml").write_text("private-test-data")
+    with pytest.raises(WorkspaceError):
+        build_workspace(root, respect_gitignore=False)
+
+
 def test_egg_info_contents_are_excluded_not_just_the_directory_name(tmp_path: Path) -> None:
     """``.egg-info`` was in the *file suffix* set, which matched nothing.
 

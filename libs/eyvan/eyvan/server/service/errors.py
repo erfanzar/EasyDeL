@@ -32,6 +32,10 @@ class ConflictError(EyvanServiceError):
     """Request conflicts with durable state or prior idempotent input."""
 
 
+class AcquisitionSupersededError(ConflictError):
+    """An unstarted capacity request no longer has matching, authorized demand."""
+
+
 class AuthorizationError(EyvanServiceError):
     """Verified principal lacks the required scoped permission."""
 
@@ -127,6 +131,7 @@ class CapacityClassUnavailableError(ConflictError):
 
 
 __all__ = (
+    "AcquisitionSupersededError",
     "AuthorizationError",
     "CapacityClassUnavailableError",
     "ConflictError",

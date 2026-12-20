@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.pricing_resolver import has_capacity_price
 
 _CROSS_ZONE_IGNORED_LABELS = frozenset(
     {
@@ -27,20 +28,45 @@ class EstimatesMixin:
         """Estimate what one workload would cost from declared pool rates before submission."""
         self._auth(principal, s.Permission.READ, org_id, project_id)
         async with self.repository.transaction() as tx:
-            pools = await tx.list_capacity_pools()
-            budget = await tx.get_budget(org_id, project_id)
+            return await self._estimate_in_transaction(tx, principal, org_id, project_id, spec)
+
+    async def _estimate_in_transaction(
+        self,
+        tx: s.RepositorySession,
+        principal: s.Principal,
+        org_id: str,
+        project_id: str,
+        spec: s.WorkloadDefinition,
+        *,
+        lock_pricing: bool = False,
+    ) -> s.rec.WorkloadEstimate:
+        budget = await tx.get_budget(org_id, project_id)
+        if lock_pricing:
+            # Follow capacity admission's budget -> declaration lock order.
+            # A new pool can change the highest matching rate just like an edit.
+            await self._lock_capacity_declaration(tx)
+        pools = await self._visible_capacity(tx, principal, org_id, project_id)
+        if budget is not None:
+            budget = self._rolled_budget(budget, s.utcnow())
         hours = spec.estimated_duration_seconds / 3_600
         candidates = []
         unpriced = []
+        pinned = s.cap_plan.candidate_pool_templates(spec.required_labels)
+        labels = {k: v for k, v in spec.required_labels.items() if not pinned or k not in _CROSS_ZONE_IGNORED_LABELS}
         for pool in pools:
             if not pool.enabled or not self._pool_admits_spec(pool, spec):
+                continue
+            if pinned and (pool.id not in pinned or pinned[pool.id] not in (None, pool.template_fingerprint)):
                 continue
             try:
                 template = pool.make_cell(f"estimate-{pool.id}", worker_count=spec.worker_count)
             except ValueError:
                 continue
+            # Scheduler-owned labels (fleet, worker count) exist on cells, not the raw pool.
+            if any(template.labels.get(k) != v for k, v in labels.items()):
+                continue
             hourly = s.costing.cost_for_hours(template.hourly_cost(), spec.cell_group_count)
-            priced = s.accelerator_unit_price(pool.unit_prices) is not None
+            priced = has_capacity_price(template)
             if not priced:
                 unpriced.append(pool.id)
             candidates.append(
@@ -80,18 +106,15 @@ class EstimatesMixin:
             (spec.required_executor is not None and pool.executor != spec.required_executor)
             or (spec.worker_count > 1 and not pool.hosts_multi_worker_cells)
             or (spec.accelerator_type and pool.accelerator_type != spec.accelerator_type)
-            or spec.capacity_class is not pool.capacity_class
+            or pool.capacity_class not in spec.capacity_class_portfolio
+            or (spec.allowed_accelerator_types and pool.accelerator_type not in spec.allowed_accelerator_types)
+            or (spec.allowed_regions and pool.region not in spec.allowed_regions)
+            or (spec.allowed_zones and pool.zone not in spec.allowed_zones)
             or (spec.provider and pool.provider != spec.provider)
         ):
             return False
         cross_zone = bool(spec.required_labels.get(s.cap_plan.POOL_ALTERNATES_LABEL))
-        if spec.region and pool.region != spec.region and not cross_zone:
-            return False
-        if cross_zone and (choices := s.cap_plan.candidate_pool_templates(spec.required_labels)):
-            return pool.id in choices and all(
-                pool.labels.get(k) == v for k, v in spec.required_labels.items() if k not in _CROSS_ZONE_IGNORED_LABELS
-            )
-        return all(pool.labels.get(k) == v for k, v in spec.required_labels.items())
+        return not spec.region or pool.region == spec.region or cross_zone
 
     async def queue_trend(
         self,

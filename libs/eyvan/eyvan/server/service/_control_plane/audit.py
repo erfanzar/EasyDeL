@@ -8,9 +8,26 @@ from __future__ import annotations
 from eyvan._internal.correlation import canonical_correlation_id
 from eyvan._internal.trace_context import snapshot_trace_parent
 from eyvan.server.service._control_plane import shared as s
+from eyvan.server.service.restore_evidence import summarize_restore
 
 _SAFE_REJECTION_REASONS = frozenset({"expired", "invalid_capability", "mount_mismatch", "out_of_scope"})
 _ACTIVE_EXEC_STATES = frozenset({s.WorkloadState.DISPATCHING, s.WorkloadState.RUNNING, s.WorkloadState.CHECKPOINTING})
+
+
+def _stall_candidate(
+    reports: list[s.rec.UserProgressReport], attempt: int, now: s.datetime, threshold_s: float
+) -> tuple[s.rec.UserProgressReport, s.datetime] | None:
+    current = [r for r in reports if r.attempt == attempt and r.best_step is not None]
+    if not current or any(r.stall_notified_at is not None for r in current):
+        return None
+    advanced_at = max(r.advanced_at or r.reported_at for r in current)
+    if (now - advanced_at).total_seconds() < threshold_s:
+        return None
+    unfinished = [r for r in current if r.best_total != r.best_step]
+    if not unfinished:
+        return None
+    owner = max(unfinished, key=lambda r: (r.advanced_at or r.reported_at, -r.rank))
+    return owner, advanced_at
 
 
 class AuditMixin:
@@ -33,12 +50,18 @@ class AuditMixin:
         total: int | None = None,
         message: str = "",
         metrics: s.tp.Mapping[str, float] | None = None,
+        expected_generation: int | None = None,
+        restore: s.rec.ApplicationRestoreReport | None = None,
         now: s.datetime | None = None,
     ) -> s.rec.UserProgressReport:
-        moment = now or s.utcnow()
         async with self.repository.transaction() as tx:
             wl = await self._require_workload(tx, workload_id)
+            moment = now or s.utcnow()
+            if expected_generation is not None and wl.generation != expected_generation:
+                raise s.ConflictError("Workload changed after progress authorization")
             if attempt < wl.attempt:
+                if restore is not None:
+                    raise s.ConflictError("Stale checkpoint restore attempt")
                 existing = await tx.list_progress_reports(workload_id)
                 return next(
                     (i for i in existing if i.rank == rank), s.rec.UserProgressReport(rank=rank, attempt=wl.attempt)
@@ -54,6 +77,67 @@ class AuditMixin:
                     f"workload {workload_id!r} attempt {wl.attempt} has ranks "
                     f"0..{topo.total_rank_count - 1}; rank {rank} is outside its frozen topology"
                 )
+            current = [r for r in await tx.list_progress_reports(workload_id) if r.attempt == attempt]
+            previous = next((r for r in current if r.rank == rank), None)
+            if restore is not None:
+                # A child can start before its submit RPC returns. Only a reserved dispatch
+                # can report this early, not an arbitrary queued or leased workload.
+                live = wl.state in _ACTIVE_EXEC_STATES or (
+                    wl.state is s.WorkloadState.LEASED and await self._dispatch_reservation_may_have_started(tx, wl)
+                )
+                if (
+                    not live
+                    or expected_generation is None
+                    or topo is None
+                    or topo.generation != wl.generation
+                    or not topo.matches_restore(rank, restore.checkpoint_uri_sha256)
+                ):
+                    raise s.ConflictError("Restore does not match the live dispatch and its checkpoint hint")
+                prior = previous.restore if previous else None
+                receipt = s.rec.ApplicationRestoreReceipt(
+                    generation=wl.generation,
+                    reported_at=prior.reported_at if prior else moment,
+                    step=restore.step,
+                    input_state_restored=restore.input_state_restored,
+                    cache_restored=restore.cache_restored,
+                )
+                if previous and prior:
+                    if prior != receipt:
+                        raise s.ConflictError("This rank already reported a different restore")
+                    return previous
+                # A restore does not reset progress, rearm the stall detector or advance its clock.
+                row = previous or s.rec.UserProgressReport(rank=rank, attempt=attempt, reported_at=moment)
+                updated = row.model_copy(update={"restore": receipt})
+                await tx.put_progress_report(workload_id, updated)
+                summary = summarize_restore(wl, topo, [*current, updated])
+                if summary["status"] == "reported":
+                    await self._audit_scoped(
+                        tx,
+                        f"workload:{wl.id}",
+                        "workload",
+                        wl.id,
+                        "workload.restore_reported",
+                        {"attempt": attempt, "generation": wl.generation, **summary},
+                        scope=(wl.org_id, wl.project_id),
+                    )
+                return updated
+            if previous and moment < previous.reported_at:
+                return previous
+            high = previous.best_step if previous else None
+            target = previous.best_total if previous else None
+            advanced_at = (previous.advanced_at or previous.reported_at) if previous and high is not None else None
+            marker = previous.stall_notified_at if previous else None
+            if step is not None and (high is None or step > high):
+                if total is not None or (target is not None and step > target):
+                    target = total
+                high, advanced_at, marker = step, moment, None
+                # Only one rank owns the attempt's marker. A different rank can rearm it.
+                for other in current:
+                    if other.rank != rank and other.stall_notified_at is not None:
+                        await tx.put_progress_report(workload_id, other.model_copy(update={"stall_notified_at": None}))
+            elif step == high and total is not None:
+                target = total
+            receipt = previous.restore if previous else None
             report = s.rec.UserProgressReport(
                 rank=rank,
                 attempt=attempt,
@@ -62,9 +146,49 @@ class AuditMixin:
                 message=message,
                 metrics=dict(metrics or {}),
                 reported_at=moment,
+                high_water_step=high,
+                high_water_total=target,
+                advanced_at=advanced_at,
+                stall_notified_at=marker,
+                restore=receipt if receipt and receipt.generation == wl.generation else None,
             )
             await tx.put_progress_report(workload_id, report)
             return report
+
+    async def audit_progress_stall(
+        self, principal: s.Principal, workload_id: str, *, attempt: int, threshold_s: float, now: s.datetime
+    ) -> bool:
+        """Recheck under the same workload row lock as reports; commit event and marker together."""
+        self._auth(principal, s.Permission.MANAGE_FLEET)
+        if threshold_s <= 0:
+            return False
+        async with s.read_view(self.repository) as view:
+            if not _stall_candidate(await view.list_progress_reports(workload_id), attempt, now, threshold_s):
+                return False
+        async with self.repository.transaction() as tx:
+            wl = await tx.get_workload(workload_id)
+            if wl is None or wl.state is not s.WorkloadState.RUNNING or wl.attempt != attempt:
+                return False
+            candidate = _stall_candidate(await tx.list_progress_reports(workload_id), attempt, now, threshold_s)
+            if candidate is None:
+                return False
+            owner, advanced_at = candidate
+            await self._audit(
+                tx,
+                principal,
+                wl,
+                "workload.progress_stalled",
+                {
+                    "rank": owner.rank,
+                    "step": owner.best_step,
+                    "total": owner.best_total,
+                    "last_advanced_at": advanced_at.isoformat(),
+                    "stalled_s": (now - advanced_at).total_seconds(),
+                    "threshold_s": threshold_s,
+                },
+            )
+            await tx.put_progress_report(workload_id, owner.model_copy(update={"stall_notified_at": now}))
+            return True
 
     async def list_progress_reports(self, principal: s.Principal, workload_id: str) -> list[s.rec.UserProgressReport]:
         async with self.repository.transaction() as tx:

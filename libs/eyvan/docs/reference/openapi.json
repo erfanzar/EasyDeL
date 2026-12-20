@@ -30,6 +30,56 @@
         "title": "AcceptBody",
         "type": "object"
       },
+      "ApplicationRestoreReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "cache_restored": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Restored"
+          },
+          "generation": {
+            "minimum": 1.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "input_state_restored": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input State Restored"
+          },
+          "reported_at": {
+            "format": "date-time",
+            "title": "Reported At",
+            "type": "string"
+          },
+          "step": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Step",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "step",
+          "generation",
+          "reported_at"
+        ],
+        "title": "ApplicationRestoreReceipt",
+        "type": "object"
+      },
       "ArtifactCollection": {
         "additionalProperties": false,
         "properties": {
@@ -1310,6 +1360,48 @@
         "title": "CallableExecution",
         "type": "object"
       },
+      "CancelReservationBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "const": true,
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "expected_subject": {
+            "maxLength": 256,
+            "pattern": "\\S",
+            "title": "Expected Subject",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_subject",
+          "confirm",
+          "org_id",
+          "project_id",
+          "expected_revision"
+        ],
+        "title": "CancelReservationBody",
+        "type": "object"
+      },
       "CandidateZone": {
         "additionalProperties": false,
         "properties": {
@@ -1445,6 +1537,212 @@
         "title": "CapacityClass",
         "type": "string"
       },
+      "CapacityDecision": {
+        "additionalProperties": false,
+        "description": "Snapshot of a target and its estimated rate. It does not reserve anything.",
+        "properties": {
+          "accelerator_type": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Accelerator Type",
+            "type": "string"
+          },
+          "blocking_reasons": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "candidates": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Candidates",
+            "type": "array"
+          },
+          "capacity_class": {
+            "$ref": "#/components/schemas/CapacityClass"
+          },
+          "decision": {
+            "enum": [
+              "reuse",
+              "would_create",
+              "blocked"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "estimated_cost_usd": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimated Cost Usd"
+          },
+          "estimated_duration_seconds": {
+            "default": 3600,
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Estimated Duration Seconds",
+            "type": "integer"
+          },
+          "fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fingerprint"
+          },
+          "fleet_name": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fleet Name"
+          },
+          "hourly_cost_usd": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hourly Cost Usd"
+          },
+          "pods": {
+            "default": 1,
+            "maximum": 256.0,
+            "minimum": 1.0,
+            "title": "Pods",
+            "type": "integer"
+          },
+          "pool_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pool Id"
+          },
+          "python": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9]{1,2}\\.[0-9]{1,2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Python"
+          },
+          "supply_guaranteed": {
+            "const": false,
+            "default": false,
+            "title": "Supply Guaranteed",
+            "type": "boolean"
+          },
+          "zone": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Zone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "accelerator_type",
+          "zone",
+          "capacity_class",
+          "decision"
+        ],
+        "title": "CapacityDecision",
+        "type": "object"
+      },
+      "CapacityIntent": {
+        "additionalProperties": false,
+        "description": "An exact request, never a provider configuration or permission to manage a fleet.",
+        "properties": {
+          "accelerator_type": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Accelerator Type",
+            "type": "string"
+          },
+          "capacity_class": {
+            "$ref": "#/components/schemas/CapacityClass"
+          },
+          "estimated_duration_seconds": {
+            "default": 3600,
+            "maximum": 9.223372036854776e+18,
+            "minimum": 0.0,
+            "title": "Estimated Duration Seconds",
+            "type": "integer"
+          },
+          "fleet_name": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fleet Name"
+          },
+          "pods": {
+            "default": 1,
+            "maximum": 256.0,
+            "minimum": 1.0,
+            "title": "Pods",
+            "type": "integer"
+          },
+          "python": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9]{1,2}\\.[0-9]{1,2}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Python"
+          },
+          "zone": {
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "title": "Zone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "accelerator_type",
+          "zone",
+          "capacity_class"
+        ],
+        "title": "CapacityIntent",
+        "type": "object"
+      },
       "CapacityPoolRecord": {
         "additionalProperties": false,
         "properties": {
@@ -1465,6 +1763,32 @@
           },
           "allocatable": {
             "$ref": "#/components/schemas/ResourceLimits"
+          },
+          "automatic_policy_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic Policy Id"
+          },
+          "automatic_project_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic Project Id"
           },
           "availability_policy": {
             "$ref": "#/components/schemas/AvailabilityPolicy"
@@ -2184,6 +2508,33 @@
         "title": "CapacityProviderFailureCode",
         "type": "string"
       },
+      "CapacityResolveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "capacity": {
+            "$ref": "#/components/schemas/CapacityIntent"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "capacity"
+        ],
+        "title": "CapacityResolveRequest",
+        "type": "object"
+      },
       "CapacityResponse": {
         "additionalProperties": false,
         "properties": {
@@ -2407,6 +2758,45 @@
                 "type": "null"
               }
             ]
+          },
+          "automatic_org_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic Org Id"
+          },
+          "automatic_policy_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic Policy Id"
+          },
+          "automatic_project_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic Project Id"
           },
           "autoscale_request_workload_id": {
             "anyOf": [
@@ -3125,6 +3515,122 @@
         "title": "CoordinationKind",
         "type": "string"
       },
+      "CreateReservationBody": {
+        "additionalProperties": false,
+        "properties": {
+          "best_effort": {
+            "default": false,
+            "title": "Best Effort",
+            "type": "boolean"
+          },
+          "cell_ids": {
+            "items": {
+              "maxLength": 96,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Cell Ids",
+            "type": "array"
+          },
+          "cold_start_seconds": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Cold Start Seconds",
+            "type": "integer"
+          },
+          "confirm": {
+            "const": true,
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "deadline": {
+            "format": "date-time",
+            "title": "Deadline",
+            "type": "string"
+          },
+          "ends_at": {
+            "format": "date-time",
+            "title": "Ends At",
+            "type": "string"
+          },
+          "expected_generation": {
+            "minimum": 1.0,
+            "title": "Expected Generation",
+            "type": "integer"
+          },
+          "expected_subject": {
+            "maxLength": 256,
+            "pattern": "\\S",
+            "title": "Expected Subject",
+            "type": "string"
+          },
+          "expected_template_fingerprint": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Expected Template Fingerprint",
+            "type": "string"
+          },
+          "grace_seconds": {
+            "minimum": 1.0,
+            "title": "Grace Seconds",
+            "type": "integer"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Org Id",
+            "type": "string"
+          },
+          "pool_id": {
+            "maxLength": 192,
+            "pattern": "\\S",
+            "title": "Pool Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 512,
+            "pattern": "\\S",
+            "title": "Reason",
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "workload_id": {
+            "maxLength": 96,
+            "pattern": "\\S",
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_subject",
+          "confirm",
+          "workload_id",
+          "expected_generation",
+          "pool_id",
+          "cell_ids",
+          "starts_at",
+          "ends_at",
+          "deadline",
+          "grace_seconds",
+          "reason",
+          "org_id",
+          "project_id",
+          "expected_template_fingerprint"
+        ],
+        "title": "CreateReservationBody",
+        "type": "object"
+      },
       "CredentialRotationRecord": {
         "additionalProperties": false,
         "properties": {
@@ -3315,6 +3821,112 @@
           "nodes"
         ],
         "title": "DagSubmitResponse",
+        "type": "object"
+      },
+      "DeliveryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "mute",
+              "unmute",
+              "retry"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "action"
+        ],
+        "title": "DeliveryRequest",
+        "type": "object"
+      },
+      "DeploymentApprovalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "autoscale_policy": {
+            "$ref": "#/components/schemas/ReplicaBounds"
+          },
+          "capacity_policy": {
+            "$ref": "#/components/schemas/SpotPlacement"
+          },
+          "engine_spec": {
+            "$ref": "#/components/schemas/WorkflowPin"
+          },
+          "evaluation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvaluationPin"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected_subject": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Expected Subject",
+            "type": "string"
+          },
+          "max_hourly_cost": {
+            "exclusiveMinimum": 0.0,
+            "title": "Max Hourly Cost",
+            "type": "number"
+          },
+          "name": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "slug": {
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "slug",
+          "name",
+          "engine_spec",
+          "capacity_policy",
+          "autoscale_policy",
+          "max_hourly_cost",
+          "expected_subject"
+        ],
+        "title": "DeploymentApprovalRequest",
         "type": "object"
       },
       "DiscoverBody": {
@@ -4267,6 +4879,16 @@
               }
             ]
           },
+          "training_output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrainingOutputApproval"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "visibility": {
             "$ref": "#/components/schemas/WorkflowVisibility",
             "default": "private"
@@ -4503,6 +5125,28 @@
           }
         },
         "title": "EvalOptionsRequest",
+        "type": "object"
+      },
+      "EvaluationPin": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "maximum": 9007199254740991.0,
+            "minimum": 1.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "workload_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$",
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_id",
+          "generation"
+        ],
+        "title": "EvaluationPin",
         "type": "object"
       },
       "ExperimentCreateRequest": {
@@ -5771,7 +6415,7 @@
             "title": "Api Key"
           },
           "deployment": {
-            "$ref": "#/components/schemas/InferenceDeploymentRecord"
+            "$ref": "#/components/schemas/InferenceDeploymentResponse"
           },
           "deployment_endpoint_path": {
             "title": "Deployment Endpoint Path",
@@ -5811,7 +6455,7 @@
             "type": "array"
           },
           "deployment": {
-            "$ref": "#/components/schemas/InferenceDeploymentRecord"
+            "$ref": "#/components/schemas/InferenceDeploymentResponse"
           },
           "deployment_endpoint_path": {
             "title": "Deployment Endpoint Path",
@@ -5860,7 +6504,7 @@
             "type": "boolean"
           },
           "deployment": {
-            "$ref": "#/components/schemas/InferenceDeploymentRecord"
+            "$ref": "#/components/schemas/InferenceDeploymentResponse"
           },
           "deployment_endpoint_path": {
             "title": "Deployment Endpoint Path",
@@ -5883,31 +6527,17 @@
         "title": "InferenceDeploymentListItem",
         "type": "object"
       },
-      "InferenceDeploymentRecord": {
+      "InferenceDeploymentResponse": {
         "additionalProperties": false,
+        "description": "Dashboard fields only; stored key material never belongs in the HTTP response.",
         "properties": {
           "api_key_prefix": {
-            "maxLength": 32,
-            "minLength": 3,
             "title": "Api Key Prefix",
             "type": "string"
           },
           "api_key_rotated_at": {
             "format": "date-time",
             "title": "Api Key Rotated At",
-            "type": "string"
-          },
-          "api_key_sealed": {
-            "maxLength": 8192,
-            "minLength": 4,
-            "title": "Api Key Sealed",
-            "type": "string"
-          },
-          "api_key_sha256": {
-            "maxLength": 64,
-            "minLength": 64,
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Api Key Sha256",
             "type": "string"
           },
           "autoscale_policy": {
@@ -5917,8 +6547,6 @@
             "$ref": "#/components/schemas/InferenceCapacityPolicy"
           },
           "coordinator_workload_id": {
-            "maxLength": 96,
-            "minLength": 1,
             "title": "Coordinator Workload Id",
             "type": "string"
           },
@@ -5928,15 +6556,10 @@
             "type": "string"
           },
           "description": {
-            "default": "",
-            "maxLength": 4000,
             "title": "Description",
             "type": "string"
           },
           "desired_replicas": {
-            "default": 1,
-            "maximum": 256.0,
-            "minimum": 0.0,
             "title": "Desired Replicas",
             "type": "integer"
           },
@@ -5947,8 +6570,6 @@
             "$ref": "#/components/schemas/InferenceEngineSpec-Output"
           },
           "id": {
-            "maxLength": 64,
-            "minLength": 1,
             "title": "Id",
             "type": "string"
           },
@@ -5965,32 +6586,33 @@
             "title": "Last Request At"
           },
           "name": {
-            "maxLength": 160,
-            "minLength": 1,
             "title": "Name",
             "type": "string"
           },
           "org_id": {
-            "maxLength": 128,
-            "minLength": 1,
             "title": "Org Id",
             "type": "string"
           },
           "owner": {
-            "maxLength": 256,
-            "minLength": 1,
             "title": "Owner",
             "type": "string"
           },
           "project_id": {
-            "maxLength": 128,
-            "minLength": 1,
             "title": "Project Id",
             "type": "string"
           },
+          "reviewed_hourly_limit": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed Hourly Limit"
+          },
           "revision": {
-            "default": 1,
-            "minimum": 1.0,
             "title": "Revision",
             "type": "integer"
           },
@@ -5998,14 +6620,11 @@
             "$ref": "#/components/schemas/InferenceRouterPolicy"
           },
           "slug": {
-            "maxLength": 64,
-            "minLength": 1,
             "title": "Slug",
             "type": "string"
           },
           "state": {
-            "$ref": "#/components/schemas/InferenceDeploymentState",
-            "default": "active"
+            "$ref": "#/components/schemas/InferenceDeploymentState"
           },
           "updated_at": {
             "format": "date-time",
@@ -6014,20 +6633,29 @@
           }
         },
         "required": [
+          "id",
           "org_id",
           "project_id",
-          "id",
           "name",
+          "description",
           "owner",
           "slug",
           "coordinator_workload_id",
+          "state",
+          "desired_replicas",
+          "revision",
           "engine_spec",
           "capacity_policy",
-          "api_key_sealed",
-          "api_key_sha256",
-          "api_key_prefix"
+          "drain_policy",
+          "autoscale_policy",
+          "router_policy",
+          "api_key_prefix",
+          "api_key_rotated_at",
+          "last_request_at",
+          "created_at",
+          "updated_at"
         ],
-        "title": "InferenceDeploymentRecord",
+        "title": "InferenceDeploymentResponse",
         "type": "object"
       },
       "InferenceDeploymentScaleRequest": {
@@ -7171,6 +7799,14 @@
             ],
             "title": "Observed At"
           },
+          "observed_metrics": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Observed Metrics",
+            "type": "array"
+          },
           "running_requests": {
             "default": 0,
             "minimum": 0.0,
@@ -7494,6 +8130,26 @@
         "title": "InviteTokenBody",
         "type": "object"
       },
+      "IssueLocalGrantBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_subject": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Expected Subject",
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/LocalGrantSpec"
+          }
+        },
+        "required": [
+          "spec",
+          "expected_subject"
+        ],
+        "title": "IssueLocalGrantBody",
+        "type": "object"
+      },
       "JsonValue": {},
       "LaunchLatencyReport": {
         "additionalProperties": false,
@@ -7737,6 +8393,318 @@
         ],
         "title": "LeaseState",
         "type": "string"
+      },
+      "LifecycleApprovalRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "scale",
+              "pause",
+              "resume",
+              "drain",
+              "retire"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "deployment_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Deployment Id",
+            "type": "string"
+          },
+          "desired_replicas": {
+            "anyOf": [
+              {
+                "maximum": 256.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Desired Replicas"
+          },
+          "expected_subject": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Expected Subject",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "replica_id": {
+            "anyOf": [
+              {
+                "maxLength": 96,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replica Id"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "updated_at": {
+            "maxLength": 48,
+            "minLength": 1,
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "deployment_id",
+          "revision",
+          "updated_at",
+          "action",
+          "expected_subject"
+        ],
+        "title": "LifecycleApprovalRequest",
+        "type": "object"
+      },
+      "LocalGrantReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "grant": {
+            "$ref": "#/components/schemas/LocalGrantRecord"
+          },
+          "replayed": {
+            "title": "Replayed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "grant",
+          "replayed"
+        ],
+        "title": "LocalGrantReceipt",
+        "type": "object"
+      },
+      "LocalGrantRecord": {
+        "additionalProperties": false,
+        "description": "Time-limited quota or priority exception for one team member and fleet shape.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "fleet": {
+            "title": "Fleet",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^local_[0-9a-f]{16}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "priority_ceiling": {
+            "anyOf": [
+              {
+                "maximum": 1000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority Ceiling"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 256,
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "revoked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked By"
+          },
+          "shape": {
+            "title": "Shape",
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "subject": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "title": "Subject",
+            "type": "string"
+          },
+          "tpu_quota_delta": {
+            "default": 0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "title": "Tpu Quota Delta",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "id",
+          "subject",
+          "issuer",
+          "fleet",
+          "shape",
+          "reason",
+          "starts_at",
+          "expires_at"
+        ],
+        "title": "LocalGrantRecord",
+        "type": "object"
+      },
+      "LocalGrantSpec": {
+        "additionalProperties": false,
+        "description": "One exact beneficiary and target; the plane supplies issuer, ID and revision.",
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "fleet": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Fleet",
+            "type": "string"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "priority_ceiling": {
+            "anyOf": [
+              {
+                "maximum": 1000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority Ceiling"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "shape": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Shape",
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "subject": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "title": "Subject",
+            "type": "string"
+          },
+          "tpu_quota_delta": {
+            "default": 0,
+            "maximum": 1000000.0,
+            "minimum": 0.0,
+            "title": "Tpu Quota Delta",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "subject",
+          "org_id",
+          "project_id",
+          "fleet",
+          "shape",
+          "reason",
+          "starts_at",
+          "expires_at"
+        ],
+        "title": "LocalGrantSpec",
+        "type": "object"
       },
       "LoginBody": {
         "additionalProperties": false,
@@ -8740,9 +9708,32 @@
             "title": "Can Submit Children",
             "type": "boolean"
           },
+          "capacity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapacityIntent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "capacity_class": {
             "$ref": "#/components/schemas/CapacityClass",
             "default": "spot"
+          },
+          "capacity_fingerprint": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capacity Fingerprint"
           },
           "checkpoint_grace_seconds": {
             "default": 0,
@@ -9135,6 +10126,29 @@
             "title": "Can Submit Children",
             "type": "boolean"
           },
+          "capacity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapacityIntent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capacity_fingerprint": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capacity Fingerprint"
+          },
           "checkpoint_grace_seconds": {
             "default": 0,
             "minimum": 0.0,
@@ -9373,6 +10387,122 @@
         "title": "PriorityBand",
         "type": "string"
       },
+      "PriorityChange": {
+        "additionalProperties": false,
+        "properties": {
+          "band": {
+            "enum": [
+              "batch",
+              "interactive",
+              "production",
+              "debug",
+              "short"
+            ],
+            "title": "Band",
+            "type": "string"
+          },
+          "confirm": {
+            "const": true,
+            "title": "Confirm",
+            "type": "boolean"
+          },
+          "expected_generation": {
+            "minimum": 1.0,
+            "title": "Expected Generation",
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Future ISO 8601 timestamp with timezone. Required except for batch. Expiry and submitted runtime estimate must each fit the band limit: debug 15 minutes, short 30 minutes, interactive 1 hour. Production and batch expiry: at most 7 days. Production also requires fleet management permission.",
+            "title": "Expires At"
+          },
+          "intra_band_priority": {
+            "maximum": 1000.0,
+            "minimum": 0.0,
+            "title": "Intra Band Priority",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "band",
+          "intra_band_priority",
+          "reason",
+          "expected_generation",
+          "expected_revision",
+          "confirm"
+        ],
+        "title": "PriorityChange",
+        "type": "object"
+      },
+      "PriorityProposal": {
+        "additionalProperties": false,
+        "properties": {
+          "band": {
+            "enum": [
+              "batch",
+              "interactive",
+              "production",
+              "debug",
+              "short"
+            ],
+            "title": "Band",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Future ISO 8601 timestamp with timezone. Required except for batch. Expiry and submitted runtime estimate must each fit the band limit: debug 15 minutes, short 30 minutes, interactive 1 hour. Production and batch expiry: at most 7 days. Production also requires fleet management permission.",
+            "title": "Expires At"
+          },
+          "intra_band_priority": {
+            "maximum": 1000.0,
+            "minimum": 0.0,
+            "title": "Intra Band Priority",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "band",
+          "intra_band_priority",
+          "reason"
+        ],
+        "title": "PriorityProposal",
+        "type": "object"
+      },
       "ProjectRecord": {
         "additionalProperties": false,
         "properties": {
@@ -9557,6 +10687,16 @@
               }
             ],
             "title": "Model"
+          },
+          "objective": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResearchObjective"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "org_id": {
             "default": "default",
@@ -9796,6 +10936,77 @@
           }
         },
         "title": "ProviderUpdateBody",
+        "type": "object"
+      },
+      "QueuePriorityChange": {
+        "additionalProperties": false,
+        "description": "One generation's queue-only override. The submitted spec remains the source of execution rights.",
+        "properties": {
+          "actor": {
+            "maxLength": 256,
+            "title": "Actor",
+            "type": "string"
+          },
+          "band": {
+            "enum": [
+              "batch",
+              "interactive",
+              "production",
+              "debug",
+              "short"
+            ],
+            "title": "Band",
+            "type": "string"
+          },
+          "changed_at": {
+            "format": "date-time",
+            "title": "Changed At",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "generation": {
+            "minimum": 1.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "intra_band_priority": {
+            "maximum": 1000.0,
+            "minimum": 0.0,
+            "title": "Intra Band Priority",
+            "type": "integer"
+          },
+          "reason": {
+            "maxLength": 512,
+            "title": "Reason",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "generation",
+          "actor",
+          "reason",
+          "band",
+          "intra_band_priority",
+          "changed_at"
+        ],
+        "title": "QueuePriorityChange",
         "type": "object"
       },
       "QueueTrend": {
@@ -10160,11 +11371,52 @@
       "ReclaimBody": {
         "additionalProperties": false,
         "properties": {
+          "compatible_pool_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compatible Pool Ids"
+          },
+          "preview_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview Id"
+          },
           "reason": {
             "default": "",
             "maxLength": 400,
             "title": "Reason",
             "type": "string"
+          },
+          "required_accelerator_type": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Required Accelerator Type"
           },
           "tpu_units": {
             "maximum": 1000000.0,
@@ -10259,6 +11511,36 @@
         "title": "RenameConversationBody",
         "type": "object"
       },
+      "ReplicaBounds": {
+        "additionalProperties": false,
+        "properties": {
+          "max_replicas": {
+            "maximum": 256.0,
+            "minimum": 1.0,
+            "title": "Max Replicas",
+            "type": "integer"
+          },
+          "min_replicas": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Min Replicas",
+            "type": "integer"
+          },
+          "target_replicas": {
+            "maximum": 256.0,
+            "minimum": 0.0,
+            "title": "Target Replicas",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "min_replicas",
+          "target_replicas",
+          "max_replicas"
+        ],
+        "title": "ReplicaBounds",
+        "type": "object"
+      },
       "RequestBody": {
         "additionalProperties": false,
         "properties": {
@@ -10322,6 +11604,18 @@
             "title": "Max Chip Hours",
             "type": "number"
           },
+          "max_cost_usd": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cost Usd"
+          },
           "max_jobs": {
             "maximum": 64.0,
             "minimum": 1.0,
@@ -10354,6 +11648,161 @@
           "max_wall_seconds"
         ],
         "title": "ResearchBudget",
+        "type": "object"
+      },
+      "ResearchObjective": {
+        "additionalProperties": false,
+        "properties": {
+          "direction": {
+            "enum": [
+              "min",
+              "max"
+            ],
+            "title": "Direction",
+            "type": "string"
+          },
+          "metric": {
+            "enum": [
+              "loss",
+              "accuracy",
+              "eval_loss",
+              "eval_accuracy"
+            ],
+            "title": "Metric",
+            "type": "string"
+          },
+          "min_delta": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Min Delta",
+            "type": "number"
+          },
+          "plateau_rounds": {
+            "anyOf": [
+              {
+                "maximum": 20.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plateau Rounds"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "required": [
+          "metric",
+          "direction"
+        ],
+        "title": "ResearchObjective",
+        "type": "object"
+      },
+      "ReservationPreviewBody": {
+        "additionalProperties": false,
+        "properties": {
+          "best_effort": {
+            "default": false,
+            "title": "Best Effort",
+            "type": "boolean"
+          },
+          "cell_ids": {
+            "items": {
+              "maxLength": 96,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Cell Ids",
+            "type": "array"
+          },
+          "cold_start_seconds": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Cold Start Seconds",
+            "type": "integer"
+          },
+          "deadline": {
+            "format": "date-time",
+            "title": "Deadline",
+            "type": "string"
+          },
+          "ends_at": {
+            "format": "date-time",
+            "title": "Ends At",
+            "type": "string"
+          },
+          "expected_generation": {
+            "minimum": 1.0,
+            "title": "Expected Generation",
+            "type": "integer"
+          },
+          "grace_seconds": {
+            "minimum": 1.0,
+            "title": "Grace Seconds",
+            "type": "integer"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Org Id",
+            "type": "string"
+          },
+          "pool_id": {
+            "maxLength": 192,
+            "pattern": "\\S",
+            "title": "Pool Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "pattern": "\\S",
+            "title": "Project Id",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 512,
+            "pattern": "\\S",
+            "title": "Reason",
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "title": "Starts At",
+            "type": "string"
+          },
+          "workload_id": {
+            "maxLength": 96,
+            "pattern": "\\S",
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_id",
+          "expected_generation",
+          "pool_id",
+          "cell_ids",
+          "starts_at",
+          "ends_at",
+          "deadline",
+          "grace_seconds",
+          "reason",
+          "org_id",
+          "project_id"
+        ],
+        "title": "ReservationPreviewBody",
         "type": "object"
       },
       "ResolveBody": {
@@ -10516,6 +11965,28 @@
           }
         },
         "title": "ResourceVector",
+        "type": "object"
+      },
+      "RevokeLocalGrantBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "expected_subject": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Expected Subject",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "expected_subject"
+        ],
+        "title": "RevokeLocalGrantBody",
         "type": "object"
       },
       "Role": {
@@ -11561,6 +13032,36 @@
         "title": "SizeBody",
         "type": "object"
       },
+      "SpotPlacement": {
+        "additionalProperties": false,
+        "properties": {
+          "fleet": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Fleet",
+            "type": "string"
+          },
+          "pods": {
+            "maximum": 256.0,
+            "minimum": 1.0,
+            "title": "Pods",
+            "type": "integer"
+          },
+          "shape": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Shape",
+            "type": "string"
+          }
+        },
+        "required": [
+          "fleet",
+          "shape",
+          "pods"
+        ],
+        "title": "SpotPlacement",
+        "type": "object"
+      },
       "StopResearchBody": {
         "additionalProperties": false,
         "properties": {
@@ -12371,13 +13872,91 @@
         "title": "TpuQuotaStatus",
         "type": "string"
       },
+      "TrainingOutputApproval": {
+        "additionalProperties": false,
+        "description": "An exact output and aggregate Spot allowance. Set on records by admission, never via workload specs.",
+        "properties": {
+          "generation": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "manifest_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "max_estimated_cost_usd": {
+            "exclusiveMinimum": 0.0,
+            "title": "Max Estimated Cost Usd",
+            "type": "number"
+          },
+          "max_retries": {
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "workload_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$",
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_id",
+          "generation",
+          "manifest_sha256",
+          "max_estimated_cost_usd",
+          "max_retries"
+        ],
+        "title": "TrainingOutputApproval",
+        "type": "object"
+      },
       "UserProgressReport": {
         "additionalProperties": false,
         "properties": {
+          "advanced_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advanced At"
+          },
           "attempt": {
             "minimum": 1.0,
             "title": "Attempt",
             "type": "integer"
+          },
+          "high_water_step": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "High Water Step"
+          },
+          "high_water_total": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "High Water Total"
           },
           "message": {
             "default": "",
@@ -12401,6 +13980,28 @@
             "format": "date-time",
             "title": "Reported At",
             "type": "string"
+          },
+          "restore": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApplicationRestoreReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stall_notified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stall Notified At"
           },
           "step": {
             "anyOf": [
@@ -12474,6 +14075,55 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VerifiedTrainingOutput": {
+        "additionalProperties": false,
+        "description": "The publisher, not the submitting client, sets the last permitted start time.",
+        "properties": {
+          "expires_at_epoch_s": {
+            "default": 0,
+            "maximum": 253402300799.0,
+            "minimum": 0.0,
+            "title": "Expires At Epoch S",
+            "type": "integer"
+          },
+          "generation": {
+            "maximum": 9.223372036854776e+18,
+            "minimum": 1.0,
+            "title": "Generation",
+            "type": "integer"
+          },
+          "manifest_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "max_estimated_cost_usd": {
+            "exclusiveMinimum": 0.0,
+            "title": "Max Estimated Cost Usd",
+            "type": "number"
+          },
+          "max_retries": {
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Max Retries",
+            "type": "integer"
+          },
+          "workload_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$",
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workload_id",
+          "generation",
+          "manifest_sha256",
+          "max_estimated_cost_usd",
+          "max_retries"
+        ],
+        "title": "VerifiedTrainingOutput",
+        "type": "object"
+      },
       "WarmWindow": {
         "additionalProperties": false,
         "properties": {
@@ -12539,6 +14189,58 @@
         "title": "WarmthReport",
         "type": "object"
       },
+      "WatchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "destination_id": {
+            "default": "inbox",
+            "pattern": "^(inbox|wh_[0-9a-f]{32})$",
+            "title": "Destination Id",
+            "type": "string"
+          },
+          "event_types": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "title": "Event Types",
+            "type": "array"
+          },
+          "org_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Org Id",
+            "type": "string"
+          },
+          "project_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Project Id",
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "default": 604800,
+            "maximum": 2592000.0,
+            "minimum": 1.0,
+            "title": "Ttl Seconds",
+            "type": "integer"
+          },
+          "workload_id": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Workload Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "org_id",
+          "project_id",
+          "workload_id"
+        ],
+        "title": "WatchRequest",
+        "type": "object"
+      },
       "WebhookCreateRequest": {
         "additionalProperties": false,
         "properties": {
@@ -12581,6 +14283,18 @@
             "minLength": 1,
             "title": "Url",
             "type": "string"
+          },
+          "watch_subject": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch Subject"
           }
         },
         "required": [
@@ -12681,6 +14395,18 @@
             "minLength": 1,
             "title": "Url",
             "type": "string"
+          },
+          "watch_subject": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch Subject"
           }
         },
         "required": [
@@ -13496,6 +15222,28 @@
           "id"
         ],
         "title": "WorkflowPackageSpec",
+        "type": "object"
+      },
+      "WorkflowPin": {
+        "additionalProperties": false,
+        "properties": {
+          "workflow_id": {
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Workflow Id",
+            "type": "string"
+          },
+          "workflow_version": {
+            "minimum": 1.0,
+            "title": "Workflow Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "workflow_id",
+          "workflow_version"
+        ],
+        "title": "WorkflowPin",
         "type": "object"
       },
       "WorkflowUpdateRequest": {
@@ -15168,6 +16916,18 @@
             "title": "Capacity Loss Count",
             "type": "integer"
           },
+          "checkpoint_layout_digest": {
+            "anyOf": [
+              {
+                "pattern": "^sha256:[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint Layout Digest"
+          },
           "checkpoint_uri": {
             "anyOf": [
               {
@@ -15298,6 +17058,16 @@
             ],
             "title": "Preemption Id"
           },
+          "priority_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueuePriorityChange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "project_id": {
             "maxLength": 128,
             "title": "Project Id",
@@ -15348,6 +17118,19 @@
             ],
             "title": "Remote Id"
           },
+          "resolved_pool_id": {
+            "anyOf": [
+              {
+                "maxLength": 192,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Pool Id"
+          },
           "schedulable": {
             "default": true,
             "title": "Schedulable",
@@ -15382,6 +17165,16 @@
           "state": {
             "$ref": "#/components/schemas/WorkloadState",
             "default": "pending"
+          },
+          "training_output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerifiedTrainingOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "updated_at": {
             "format": "date-time",
@@ -15556,6 +17349,29 @@
       "WorkloadSubmitRequest": {
         "additionalProperties": false,
         "properties": {
+          "capacity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CapacityIntent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capacity_fingerprint": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Capacity Fingerprint"
+          },
           "org_id": {
             "maxLength": 128,
             "minLength": 1,
@@ -15633,6 +17449,174 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/alerts": {
+      "get": {
+        "operationId": "list_alerts_api_v1_alerts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "watch_id",
+            "required": true,
+            "schema": {
+              "maxLength": 96,
+              "minLength": 1,
+              "title": "Watch Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 96,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 20,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Alerts Api V1 Alerts Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Alerts",
+        "tags": [
+          "watches"
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/ack": {
+      "post": {
+        "operationId": "acknowledge_alert_api_v1_alerts__alert_id__ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "alert_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Alert Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Acknowledge Alert Api V1 Alerts  Alert Id  Ack Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Acknowledge Alert",
+        "tags": [
+          "watches"
+        ]
+      }
+    },
     "/api/v1/artifacts": {
       "get": {
         "operationId": "list_managed_artifacts_api_v1_artifacts_get",
@@ -17591,6 +19575,18 @@
               ],
               "title": "Capacity Class"
             }
+          },
+          {
+            "description": "Exclude pools requiring a reviewed capacity intent.",
+            "in": "query",
+            "name": "legacy_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Exclude pools requiring a reviewed capacity intent.",
+              "title": "Legacy Only",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -18100,6 +20096,48 @@
           }
         },
         "summary": "Tpu Quota Snapshot",
+        "tags": [
+          "capacity"
+        ]
+      }
+    },
+    "/api/v1/capacity/resolve": {
+      "post": {
+        "description": "Preview one exact TPU request without declaring a pool, submitting work or acquiring hardware.",
+        "operationId": "resolve_capacity_api_v1_capacity_resolve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CapacityResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityDecision"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Resolve Capacity",
         "tags": [
           "capacity"
         ]
@@ -19427,6 +21465,87 @@
           }
         },
         "summary": "List Evaluations",
+        "tags": [
+          "evaluations"
+        ]
+      }
+    },
+    "/api/v1/evaluations/{workload_id}": {
+      "get": {
+        "operationId": "get_evaluation_api_v1_evaluations__workload_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workload_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Workload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Org Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Evaluation Api V1 Evaluations  Workload Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Evaluation",
         "tags": [
           "evaluations"
         ]
@@ -20896,6 +23015,49 @@
         ]
       }
     },
+    "/api/v1/inference/deployment-approvals": {
+      "post": {
+        "operationId": "approve_inference_deployment_api_v1_inference_deployment_approvals_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeploymentApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Approve Inference Deployment Api V1 Inference Deployment Approvals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Inference Deployment",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
     "/api/v1/inference/deployments": {
       "get": {
         "operationId": "list_inference_deployments_api_v1_inference_deployments_get",
@@ -21134,7 +23296,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InferenceDeploymentRecord"
+                  "$ref": "#/components/schemas/InferenceDeploymentResponse"
                 }
               }
             },
@@ -21328,7 +23490,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InferenceDeploymentRecord"
+                  "$ref": "#/components/schemas/InferenceDeploymentResponse"
                 }
               }
             },
@@ -21431,7 +23593,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InferenceDeploymentRecord"
+                  "$ref": "#/components/schemas/InferenceDeploymentResponse"
                 }
               }
             },
@@ -21483,7 +23645,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/InferenceDeploymentRecord"
+                  "$ref": "#/components/schemas/InferenceDeploymentResponse"
                 }
               }
             },
@@ -21501,6 +23663,49 @@
           }
         },
         "summary": "Scale Inference Deployment",
+        "tags": [
+          "inference"
+        ]
+      }
+    },
+    "/api/v1/inference/lifecycle-approvals": {
+      "post": {
+        "operationId": "approve_deployment_change_api_v1_inference_lifecycle_approvals_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LifecycleApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Approve Deployment Change Api V1 Inference Lifecycle Approvals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Deployment Change",
         "tags": [
           "inference"
         ]
@@ -22631,7 +24836,7 @@
     },
     "/api/v1/research/plans/{plan_id}/approve": {
       "post": {
-        "description": "Approve a proposed plan (owner only).",
+        "description": "Approve a proposed plan (owner only; interactive session on team and OIDC planes).",
         "operationId": "approve_research_plan_api_v1_research_plans__plan_id__approve_post",
         "parameters": [
           {
@@ -23218,6 +25423,224 @@
         ]
       }
     },
+    "/api/v1/team/local-grants": {
+      "get": {
+        "description": "List your own grants, or a specific team member's grants as a fleet admin.",
+        "operationId": "list_local_grants_api_v1_team_local_grants_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "subject",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "$ref": "#/components/schemas/LocalGrantRecord"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response List Local Grants Api V1 Team Local Grants Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Local Grants",
+        "tags": [
+          "team"
+        ]
+      },
+      "post": {
+        "operationId": "issue_local_grant_api_v1_team_local_grants_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueLocalGrantBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalGrantReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Issue Local Grant",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/local-grants/preview": {
+      "post": {
+        "description": "Show the temporary change to admission limits without issuing a grant.",
+        "operationId": "preview_local_grant_api_v1_team_local_grants_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocalGrantSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Local Grant Api V1 Team Local Grants Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Local Grant",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/local-grants/{grant_id}/revoke": {
+      "post": {
+        "operationId": "revoke_local_grant_api_v1_team_local_grants__grant_id__revoke_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeLocalGrantBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalGrantReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Local Grant",
+        "tags": [
+          "team"
+        ]
+      }
+    },
     "/api/v1/team/login": {
       "post": {
         "description": "Sign in with user name (or email) and password; sets an HttpOnly session cookie.",
@@ -23310,6 +25733,30 @@
         ]
       }
     },
+    "/api/v1/team/me/capacity": {
+      "get": {
+        "description": "Account totals only, never other users' jobs or private resource names.",
+        "operationId": "team_capacity_api_v1_team_me_capacity_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Team Capacity Api V1 Team Me Capacity Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Team Capacity",
+        "tags": [
+          "team"
+        ]
+      }
+    },
     "/api/v1/team/reclaim": {
       "post": {
         "description": "Take back borrowed capacity for the caller, checkpointing each victim first.",
@@ -23381,6 +25828,42 @@
               "minimum": 1,
               "title": "Tpu Units",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "compatible_pool_ids",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Compatible Pool Ids"
+            }
+          },
+          {
+            "in": "query",
+            "name": "required_accelerator_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Required Accelerator Type"
             }
           }
         ],
@@ -23555,6 +26038,252 @@
           }
         },
         "summary": "Resolve Team Request",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/reservations": {
+      "get": {
+        "operationId": "queue_calendar_api_v1_team_reservations_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 1000000,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Queue Calendar Api V1 Team Reservations Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Queue Calendar",
+        "tags": [
+          "team"
+        ]
+      },
+      "post": {
+        "operationId": "create_reservation_api_v1_team_reservations_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateReservationBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Reservation Api V1 Team Reservations Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Reservation",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/reservations/preview": {
+      "post": {
+        "operationId": "preview_reservation_api_v1_team_reservations_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReservationPreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Reservation Api V1 Team Reservations Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Reservation",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/team/reservations/{reservation_id}/cancel": {
+      "post": {
+        "operationId": "cancel_reservation_api_v1_team_reservations__reservation_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reservation_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Reservation Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelReservationBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Cancel Reservation Api V1 Team Reservations  Reservation Id  Cancel Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Reservation",
         "tags": [
           "team"
         ]
@@ -24149,6 +26878,23 @@
                 }
               ],
               "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workload_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Id"
             }
           },
           {
@@ -25006,6 +27752,71 @@
         ]
       }
     },
+    "/api/v1/tracking/runs/{run_id}/samples": {
+      "get": {
+        "operationId": "tracking_samples_api_v1_tracking_runs__run_id__samples_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Tracking Samples",
+        "tags": [
+          "tracking"
+        ]
+      }
+    },
     "/api/v1/tracking/runs/{run_id}/series": {
       "get": {
         "operationId": "tracking_series_api_v1_tracking_runs__run_id__series_get",
@@ -25201,6 +28012,290 @@
         "summary": "Project Usage",
         "tags": [
           "capacity"
+        ]
+      }
+    },
+    "/api/v1/watches": {
+      "get": {
+        "operationId": "list_watches_api_v1_watches_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workload_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 96,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Workload Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 96,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 20,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Watches Api V1 Watches Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Watches",
+        "tags": [
+          "watches"
+        ]
+      },
+      "post": {
+        "operationId": "watch_workload_api_v1_watches_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Watch Workload Api V1 Watches Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Watch Workload",
+        "tags": [
+          "watches"
+        ]
+      }
+    },
+    "/api/v1/watches/{watch_id}": {
+      "delete": {
+        "operationId": "unwatch_workload_api_v1_watches__watch_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "watch_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Watch Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "\\S",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Unwatch Workload Api V1 Watches  Watch Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Unwatch Workload",
+        "tags": [
+          "watches"
+        ]
+      }
+    },
+    "/api/v1/watches/{watch_id}/delivery": {
+      "post": {
+        "operationId": "set_watch_delivery_api_v1_watches__watch_id__delivery_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "watch_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Watch Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Watch Delivery Api V1 Watches  Watch Id  Delivery Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Watch Delivery",
+        "tags": [
+          "watches"
         ]
       }
     },
@@ -25672,6 +28767,70 @@
           }
         },
         "summary": "Kickoff Evaluation",
+        "tags": [
+          "evaluations",
+          "workflows"
+        ]
+      }
+    },
+    "/api/v1/workflows/eval-kickoff/preview": {
+      "post": {
+        "description": "Screen one scoped REST kickoff; never echo endpoint, credentials, config or command.",
+        "operationId": "preview_evaluation_api_v1_workflows_eval_kickoff_preview_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Eyvan-Review-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[a-f0-9]{32}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Eyvan-Review-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvalKickoffRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Evaluation Api V1 Workflows Eval Kickoff Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Evaluation",
         "tags": [
           "evaluations",
           "workflows"
@@ -26863,6 +30022,115 @@
         ]
       }
     },
+    "/api/v1/workloads/{workload_id}/device-metrics": {
+      "get": {
+        "operationId": "workload_device_metrics_api_v1_workloads__workload_id__device_metrics_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workload_id",
+            "required": true,
+            "schema": {
+              "title": "Workload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "attempt",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Attempt"
+            }
+          },
+          {
+            "in": "query",
+            "name": "window_s",
+            "required": false,
+            "schema": {
+              "default": 300,
+              "maximum": 600,
+              "minimum": 60,
+              "title": "Window S",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "points",
+            "required": false,
+            "schema": {
+              "default": 6,
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Points",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 64,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end_at",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End At"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Workload Device Metrics",
+        "tags": [
+          "workloads"
+        ]
+      }
+    },
     "/api/v1/workloads/{workload_id}/endpoints": {
       "get": {
         "description": "List the replicas of a service that are currently able to serve.",
@@ -27300,6 +30568,127 @@
           }
         },
         "summary": "Stream Workload Logs",
+        "tags": [
+          "workloads"
+        ]
+      }
+    },
+    "/api/v1/workloads/{workload_id}/priority": {
+      "post": {
+        "operationId": "reprioritize_workload_api_v1_workloads__workload_id__priority_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workload_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Workload Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Idempotency-Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PriorityChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Reprioritize Workload Api V1 Workloads  Workload Id  Priority Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reprioritize Workload",
+        "tags": [
+          "workloads"
+        ]
+      }
+    },
+    "/api/v1/workloads/{workload_id}/priority/preview": {
+      "post": {
+        "operationId": "preview_priority_change_api_v1_workloads__workload_id__priority_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workload_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "title": "Workload Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PriorityProposal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Priority Change Api V1 Workloads  Workload Id  Priority Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Priority Change",
         "tags": [
           "workloads"
         ]
