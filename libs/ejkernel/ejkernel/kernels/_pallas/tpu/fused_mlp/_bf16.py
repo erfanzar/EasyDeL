@@ -17,9 +17,9 @@
 Measured motivation (TPU v5p, Qwen3.5-4B shapes K=2560 I=9216, 2026-08-08):
 
 * vs XLA's fused-weight composition the kernel runs at 94-96% of the bf16
-  compute roofline (XLA: 90-92%) — 1.08-1.09x at m >= 4096, 1.01x at m=512;
+  compute roofline (XLA: 90-92%) - 1.08-1.09x at m >= 4096, 1.01x at m=512;
 * at decode m (<~256) XLA's composition sits at the DMA roofline and the
-  extra ``pallas_call`` dispatch makes this kernel a 0.8x LOSER — callers
+  extra ``pallas_call`` dispatch makes this kernel a 0.8x LOSER - callers
   must route small m to the XLA composition;
 * consuming the **fused** ``[K, 2I]`` gate_up weight directly (the same
   array passed twice with column-offset index maps) is load-bearing: a
@@ -27,7 +27,7 @@ Measured motivation (TPU v5p, Qwen3.5-4B shapes K=2560 I=9216, 2026-08-08):
   its advantage at the model level.
 
 The hidden activations never touch HBM. With ``save_preacts=True`` the
-kernel additionally streams out the bf16 pre-activation gate/up tiles —
+kernel additionally streams out the bf16 pre-activation gate/up tiles -
 training residuals that make a recompute-free ``custom_vjp`` structurally
 identical to XLA's saved-residual backward (a recompute backward measured
 ~2% slower at the 4B model level).
@@ -153,8 +153,8 @@ def fused_mlp_bf16_pallas(
         activation: Gate-branch activation name.
         tile_m: Rows per grid step; must divide ``m`` (clamped to ``m``).
         tile_i: Intermediate columns per grid step; must divide ``i``.
-            Semantically free (pure tiling) — unlike the W4A4 kernel.
-        save_preacts: Also return ``(gate_pre, up_pre)`` bf16 ``[m, i]`` —
+            Semantically free (pure tiling) - unlike the W4A4 kernel.
+        save_preacts: Also return ``(gate_pre, up_pre)`` bf16 ``[m, i]`` -
             the training residuals for a recompute-free backward.
         interpret: Pallas interpret mode.
 

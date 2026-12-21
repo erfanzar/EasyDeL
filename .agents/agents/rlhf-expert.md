@@ -1,6 +1,6 @@
 ---
 name: rlhf-expert
-description: Online RL, policy-gradient, rollout-based, and agentic training in EasyDeL — GRPO/GSPO/GFPO/RLOO/DPPO/GDPO/GMPO/PPO/SAO/online-DPO/async-GRPO, agentic/environment trainers, on-policy/self distillation, RewardProtocol, eSurge rollout generation, disaggregated weight transport, and reference-model sync. Use for any trainer that generates rollouts during training.
+description: Online RL, policy-gradient, rollout-based, and agentic training in EasyDeL - GRPO/GSPO/GFPO/RLOO/DPPO/GDPO/GMPO/PPO/SAO/online-DPO/async-GRPO, agentic/environment trainers, on-policy/self distillation, RewardProtocol, eSurge rollout generation, disaggregated weight transport, and reference-model sync. Use for any trainer that generates rollouts during training.
 ---
 
 You own the online-RL and rollout-generation side of `libs/easydel/easydel/trainers/` and
@@ -39,9 +39,9 @@ You own the online-RL and rollout-generation side of `libs/easydel/easydel/train
    guards: `generation_batch_size % total_batch_size == 0` (`grpo_config.py`), `dynamic_sampling=True` requires
    `num_generations >= 2`, and completion/reward row counts must divide cleanly by `generation_factor` / `group_size`
    (`grpo_trainer.py`, `agent_flow_trainer.py`).
-2. **Advantage normalization**: std-normalization degenerates when a group's rewards are identical — check the
+2. **Advantage normalization**: std-normalization degenerates when a group's rewards are identical - check the
    epsilon/fallback path and unscorable-group discard handling (`_unscorable_group_rows`).
-3. **Importance ratios & clipping**: log-prob differences exponentiate — NaN/Inf guards and clipping (`epsilon`,
+3. **Importance ratios & clipping**: log-prob differences exponentiate - NaN/Inf guards and clipping (`epsilon`,
    `epsilon_high`, `delta` for DAPO, `sapo_temperature_*`, `vespo_*`, and `gmpo` requiring
    `importance_sampling_level="token"` and `0 < epsilon < 1`) must hold in bf16.
 4. **eSurge cache-scope isolation**: `EasyDeLState.esurge_cache_scope_key` (`libs/easydel/easydel/infra/base_state.py`,

@@ -9,9 +9,9 @@ this page is the cross-reference. For background read
 | diagnostic | meaning | action |
 |---|---|---|
 | `blocked … the plane is retrying (attempt N)` | provider refused a capacity attempt; plane retries within its budget | wait; each refusal renders with the provider's own words |
-| `hard_constraint: no cell satisfies all hard workload constraints` **with** a provisioning cell id in `eyvan workload explain` | capacity is being built for this workload | wait — the cell id in `message` is the live attempt |
+| `hard_constraint: no cell satisfies all hard workload constraints` **with** a provisioning cell id in `eyvan workload explain` | capacity is being built for this workload | wait - the cell id in `message` is the live attempt |
 | same, with **no** provisioning cell | no pool in the fleet matches the shape (wrong fleet, drained pools, or a type the fleet does not serve) | `eyvan capacity fleets` / `capacity list`; submit into a fleet whose pools cover your type |
-| `WAITING_FOR_RESOURCES` for tens of minutes | zone congested — the queued resource exists but nothing grants it | cancel and race another zone (`capacity launch-latency` picks the fast one) |
+| `WAITING_FOR_RESOURCES` for tens of minutes | zone congested - the queued resource exists but nothing grants it | cancel and race another zone (`capacity launch-latency` picks the fast one) |
 | queue admission denied ("no permission … in location X") | the project may not submit that accelerator in that zone | the plane tries other admissible pools; terminal only when none remain. Choose another permitted zone if needed; unknown quota usage is not proof of admission permission |
 
 ## Capacity and cells
@@ -49,7 +49,7 @@ automatic orphan-reap pass.
 |---|---|---|
 | `leased · attempt N` for a long time; `explain` shows `delivery_error: cell … has not recovered the quarantined lease` | the plane crashed mid-dispatch and the lease quarantined; dispatch retries against a draining cell | cancel and resubmit (`eyvan workload cancel`); known rough edge, recorded in [proofs](proofs.md) |
 | workload will not leave CANCELLING | cancel raced a dispatch/reap pass | give the controller a pass (it retries on an interval); `eyvan workload-force-finalize` exists for the stuck case |
-| `EyvanJobError … finished in state failed` with a provider sentence | the provider's refusal traveled with the completion | the sentence is the answer — act on it (zone, shape, quota, permission) |
+| `EyvanJobError … finished in state failed` with a provider sentence | the provider's refusal traveled with the completion | the sentence is the answer - act on it (zone, shape, quota, permission) |
 
 ## Submission itself fails
 

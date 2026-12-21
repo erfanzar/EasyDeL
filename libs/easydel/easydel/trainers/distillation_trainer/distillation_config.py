@@ -284,7 +284,7 @@ class DistillationConfig(TrainingArguments):
                 "When > 0, compute the KL-divergence distillation loss in chunks of this many "
                 "tokens instead of materialising the full [B, L, V] logits tensor. This trades "
                 "a small amount of extra compute (lm_head is recomputed per chunk during "
-                "backward) for a massive memory saving — peak logit memory drops from "
+                "backward) for a massive memory saving - peak logit memory drops from "
                 "O(B*L*V) to O(B*chunk_size*V). Recommended values: 128-512 for large vocabs. "
                 "Set to `None` to disable chunking; `0` is accepted for backward compatibility."
             )
@@ -299,7 +299,7 @@ class DistillationConfig(TrainingArguments):
                 "backward pass instead of being kept live. `True` (default) keeps peak memory "
                 "≈ O(B*chunk_size*V) regardless of sequence length. Set `False` to skip the "
                 "recompute (faster backward) at the cost of holding every chunk's logits in "
-                "memory simultaneously — only viable for small effective batch / chunk_size."
+                "memory simultaneously - only viable for small effective batch / chunk_size."
             )
         },
     )
@@ -310,7 +310,7 @@ class DistillationConfig(TrainingArguments):
                 "Enable Multi-Token-Prediction (MTP) knowledge distillation. When the student has "
                 "an MTP head (e.g. Qwen3.5 with `mtp_num_hidden_layers > 0` and `mtp_loss_coef > 0`), "
                 "adds a soft-KD term that supervises the student's MTP head (predicting token t+2) "
-                "with the teacher's own next-token distribution at position t+1 — the same conditional "
+                "with the teacher's own next-token distribution at position t+1 - the same conditional "
                 "P(x_{t+2} | x_<=t+1). The teacher needs NO MTP head; its ordinary logits are reused. "
                 "The student's self-supervised MTP CE (folded into `aux_loss` via `mtp_loss_coef`) is "
                 "always included on top. Incompatible with `logits_chunk_size`."
@@ -334,7 +334,7 @@ class DistillationConfig(TrainingArguments):
                 "`mtp_distillation=True`). With 1 (default) the depth-1 head is distilled on its single "
                 "t+2 prediction. With K>1 the head is recursively applied K times (teacher-forced, "
                 "FastMTP-style) and each step k is distilled against the teacher's next-token "
-                "distribution at offset k — training the head to draft K tokens ahead, matching how the "
+                "distribution at offset k - training the head to draft K tokens ahead, matching how the "
                 "inference drafter (`num_draft_tokens=K`) recursively re-applies it. Costs K large-vocab "
                 "projections per step, so keep it modest (e.g. 4-8)."
             )

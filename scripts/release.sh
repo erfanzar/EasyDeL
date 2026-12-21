@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bump one workspace package's version and COMMIT — nothing leaves the machine.
+# Bump one workspace package's version and COMMIT - nothing leaves the machine.
 # Keeps easydel's pins on the sibling libraries in sync and refreshes the lock.
 # Publishing to GitHub/PyPI is a separate, explicit step: scripts/publish.sh.
 #
@@ -58,7 +58,7 @@ if [ "$dry" = "--dry-run" ]; then
     exit 0
 fi
 
-[ -z "$(git status --porcelain)" ] || { echo "working tree not clean — commit or stash first" >&2; exit 1; }
+[ -z "$(git status --porcelain)" ] || { echo "working tree not clean - commit or stash first" >&2; exit 1; }
 
 # 1. bump the package version
 sed -i "0,/^version = \"$current\"/s//version = \"$version\"/" "$pp"
@@ -128,7 +128,7 @@ if [ "$lib" != "easydel" ]; then
         echo "no pins for $dist in libs/easydel/pyproject.toml (skipping)"
     fi
 else
-    # the packaged README is a copy of the root README — refresh it at release
+    # the packaged README is a copy of the root README - refresh it at release
     cp README.md libs/easydel/README.md
 fi
 
@@ -141,4 +141,4 @@ done
 git commit -m "release: $dist v$version"
 
 echo
-echo "committed $dist v$version — publish later with:  scripts/publish.sh $lib"
+echo "committed $dist v$version - publish later with:  scripts/publish.sh $lib"

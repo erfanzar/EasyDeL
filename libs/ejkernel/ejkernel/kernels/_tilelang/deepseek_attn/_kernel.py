@@ -17,17 +17,17 @@
 Native ``@T.prim_func`` kernels carry every DSA matmul; nothing is done with
 ``jnp.einsum`` / ``jax.vmap``:
 
-* :func:`make_dsa_indexer_prim_func` — the Lightning Indexer. Per query/key
+* :func:`make_dsa_indexer_prim_func` - the Lightning Indexer. Per query/key
   tile it runs one ``GEMM`` per indexer head, applies the ReLU and the
   per-head learned weight, accumulates the head scores, and writes the
   ``(B, S, S)`` relevance matrix with the causal frontier baked in.
-* :func:`make_matmul_prim_func` — a tiled ``(M, K) @ (K, N)`` GEMM. The KV
+* :func:`make_matmul_prim_func` - a tiled ``(M, K) @ (K, N)`` GEMM. The KV
   up-projection (``KV @ W_kc`` / ``KV @ W_vc``) and its gradient
   contractions (``dK_r @ W_kc^T`` and ``KV^T @ dK_r``) all run through it,
   so the DSA forward *and* backward are fully differentiable through native
-  kernels — the attention proper is handed to the verified FlashAttention
+  kernels - the attention proper is handed to the verified FlashAttention
   kernels with the indexer mask folded into the logits as a bias.
-* :func:`make_topk_bias_prim_func` — a native top-k row-rank kernel that
+* :func:`make_topk_bias_prim_func` - a native top-k row-rank kernel that
   constructs the additive attention bias on GPU.
 """
 
@@ -133,7 +133,7 @@ def make_matmul_prim_func(
 
     Used for the KV up-projection and both of its gradient contractions, so
     the DSA forward and backward stay native (the JAX glue only reshapes /
-    transposes the operands around this kernel). The output is float32 — the
+    transposes the operands around this kernel). The output is float32 - the
     glue casts as needed.
 
     Returns:

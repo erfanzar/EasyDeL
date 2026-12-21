@@ -62,15 +62,15 @@ python scripts/update_hf_model_readmes.py \
 
 | Flag               | Default | Description                                  |
 | ------------------ | ------- | -------------------------------------------- |
-| `--repo-id`        | —       | Model repo id (repeatable)                   |
-| `--repos-file`     | —       | File with one repo id per line               |
-| `--author`         | —       | Update all repos owned by this HF user/org   |
-| `--match`          | —       | Only process repos containing this substring |
+| `--repo-id`        | -       | Model repo id (repeatable)                   |
+| `--repos-file`     | -       | File with one repo id per line               |
+| `--author`         | -       | Update all repos owned by this HF user/org   |
+| `--match`          | -       | Only process repos containing this substring |
 | `--dry-run`        | off     | Generate but don't push                      |
-| `--output-dir`     | —       | Write generated READMEs here for review      |
+| `--output-dir`     | -       | Write generated READMEs here for review      |
 | `--commit-message` | auto    | Custom commit message                        |
-| `--template-dir`   | —       | Custom Jinja template directory              |
-| `--template-name`  | —       | Custom template filename                     |
+| `--template-dir`   | -       | Custom Jinja template directory              |
+| `--template-name`  | -       | Custom template filename                     |
 
 ## Template Override
 
@@ -100,10 +100,10 @@ EasyDeL/Mistral-7B
 
 The script reports:
 
-- `[ok]` — README updated and pushed
-- `[skip]` — No changes needed
-- `[dry-run]` — Would update (dry-run mode)
-- `[error]` — Failed to process
+- `[ok]` - README updated and pushed
+- `[skip]` - No changes needed
+- `[dry-run]` - Would update (dry-run mode)
+- `[error]` - Failed to process
 
 ```md
 [1/3] [ok] EasyDeL/Llama-3.1-8B

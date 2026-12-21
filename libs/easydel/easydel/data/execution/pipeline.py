@@ -153,7 +153,7 @@ class Pipeline:
         stage_config = config or self._config.pack
         if stage_config is not None and not stage_config.enabled:
             logger.warning(
-                "Pipeline.pack() invoked but PackStageConfig.enabled is False — the stage is a "
+                "Pipeline.pack() invoked but PackStageConfig.enabled is False - the stage is a "
                 "no-op. Pass PackStageConfig(enabled=True, ...) if you meant to pack."
             )
         self._data = self._run_stage(PackStage(stage_config), data, stage_config)
@@ -167,7 +167,7 @@ class Pipeline:
         stage_config = config or self._config.save
         if stage_config is not None and not stage_config.enabled:
             logger.warning(
-                "Pipeline.save() invoked but SaveStageConfig.enabled is False — the stage is a "
+                "Pipeline.save() invoked but SaveStageConfig.enabled is False - the stage is a "
                 "no-op and nothing will be written. Pass SaveStageConfig(enabled=True, ...) if you "
                 "meant to save."
             )

@@ -2,12 +2,12 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Module-aware ``spx.vmap`` — vectorize a Module over a batch axis.
+"""Module-aware ``spx.vmap`` - vectorize a Module over a batch axis.
 
 spectrax's ``vmap`` always broadcasts :class:`~spectrax.Module`
 arguments with ``in_axes=None`` (parameters are shared across the
 batch). User-provided ``in_axes`` / ``out_axes`` therefore apply only
-to the *non-module* positional / keyword arguments — typically the
+to the *non-module* positional / keyword arguments - typically the
 data tensors themselves.
 
 Key concepts demonstrated:

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for Gemma4 model — text, vision-language, and generation."""
+"""Tests for Gemma4 model - text, vision-language, and generation."""
 
 import easydel as ed
 import numpy as np

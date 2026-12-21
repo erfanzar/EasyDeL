@@ -20,7 +20,7 @@ classes whose schema is expressed once as a ``TypedDict`` (so that
 runtime conveniences such as defaults, validation, ``from_dict`` /
 ``to_dict`` round-tripping, and immutable updates via ``replace``.
 
-Use :func:`typed_config` — decorate a ``TypedDict`` and the same class gains
+Use :func:`typed_config` - decorate a ``TypedDict`` and the same class gains
 ``from_dict``, ``coerce_config``, ``to_dict``, ``replace`` helpers that return
 a per-spec :class:`ConfigDict` (a ``dict`` subclass with attribute access).
 The class itself remains a ``TypedDict`` to type checkers, so
@@ -185,7 +185,7 @@ def typed_config(
 ) -> type[S] | tp.Callable[[type[S]], type[S]]:
     """Augment a ``TypedDict`` spec with ``from_dict`` / ``to_dict`` / ``replace``.
 
-    The decorated class is **returned unchanged for the type system** — it remains
+    The decorated class is **returned unchanged for the type system** - it remains
     a ``TypedDict``, so ``Unpack[Spec]`` keeps working in ``**kwargs`` annotations.
     At runtime, ``Spec.from_dict(**kwargs)`` returns a per-spec :class:`ConfigDict`
     instance (a ``dict`` subclass with attribute access).

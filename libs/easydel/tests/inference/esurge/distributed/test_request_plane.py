@@ -417,7 +417,7 @@ def test_subscriber_abort_detaches_until_last_one_aborts_rows():
         scheduled_id = plane.owner_engine.submitted[0][0].request_id
         plane.owner.admit_local([FakeEngineRequest(AUTO_1)])
 
-        # Remote subscriber aborts: detach only — the local one still streams.
+        # Remote subscriber aborts: detach only - the local one still streams.
         assert plane.origin.notify_abort(AUTO_1)
         time.sleep(0.2)
         assert plane.owner_engine.aborted == [], "detach must not abort while subscribers remain"
@@ -435,7 +435,7 @@ def test_coalesce_parent_abort_retires_whole_group():
 
     Subscriber children are keyed ``parent + suffix`` (``AUTO-0``, ``AUTO-1``),
     so a bare parent id (``AUTO``) used to miss the lookup and silently drop
-    the abort — the scheduled rows kept generating while the origin had
+    the abort - the scheduled rows kept generating while the origin had
     already forgotten the ids. The owner must abort the whole scheduled group.
     """
     with _PlaneHarness() as plane:
@@ -460,7 +460,7 @@ def test_coalesce_child_abort_spares_surviving_sample():
     """A child id aborts ONE sample; the survivors stream to completion.
 
     ``_detach`` used to remove all of the subscriber's sample keys and the
-    subscriber, so the last-subscriber rule aborted the WHOLE group — the
+    subscriber, so the last-subscriber rule aborted the WHOLE group - the
     surviving samples' deltas never reached the origin and its ``generate()``
     hung forever. A child abort must pop only that suffix and take down only
     that scheduled row.

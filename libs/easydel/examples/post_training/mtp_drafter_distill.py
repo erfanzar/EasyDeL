@@ -19,12 +19,12 @@ in eSurge) by distilling the model's own next-token distributions into its
 Multi-Token-Prediction head, recursively applied ``mtp_draft_tokens`` steps
 ahead (FastMTP-style teacher-forced chain). This is *self*-distillation:
 
-    * teacher  = the same frozen checkpoint (no MTP head needed — its ordinary
+    * teacher  = the same frozen checkpoint (no MTP head needed - its ordinary
       next-token logits shifted by ``k`` are exactly the step-``k`` target);
     * student  = the same checkpoint with ONLY the ``mtp.*`` parameters
       trainable (``trainable_selector`` selects parameters whose path contains
       ``"mtp"``); the trunk, embeddings, and LM head stay bitwise frozen, so
-      the main model's outputs are untouched — only draft quality changes.
+      the main model's outputs are untouched - only draft quality changes.
 
 The loss seen by the MTP head is
 ``mtp_kd_weight * mean_k KL(teacher_{t+k} || draft_k) + mtp_loss_coef * MTP-CE``
@@ -180,7 +180,7 @@ def main():
                 "mtp_distillation": True,
                 "mtp_kd_weight": args.mtp_kd_weight,
                 "mtp_draft_tokens": args.mtp_draft_tokens,
-                # Save policy: the full model is ~41 GB on /dev/shm — exactly one
+                # Save policy: the full model is ~41 GB on /dev/shm - exactly one
                 # save, done manually after training so the artifact's config is
                 # restored to the base checkpoint's serving values first
                 # (do_last_save would snapshot the training-runtime config).
@@ -219,13 +219,13 @@ def main():
     trainer = elm.build_trainer(train_dataset=train_dataset)
 
     # Hard guard: the frozen-base contract. If the selector regresses, the run
-    # would silently train 27B params (and OOM the optimizer) — fail fast instead.
+    # would silently train 27B params (and OOM the optimizer) - fail fast instead.
     trainable_paths = list(trainer.model_state.graphstate.flatten().keys())
     non_mtp = [p for p in trainable_paths if "mtp" not in p]
     if not trainable_paths or non_mtp:
         raise RuntimeError(
             f"trainable_selector mismatch: {len(trainable_paths)} trainable leaves, "
-            f"non-mtp={non_mtp[:5]} — expected only mtp.* parameters."
+            f"non-mtp={non_mtp[:5]} - expected only mtp.* parameters."
         )
     print(f"[mtp-drafter-distill] trainable leaves: {len(trainable_paths)} (all mtp.*)", flush=True)
 
@@ -234,7 +234,7 @@ def main():
     # Restore the training-runtime attention overrides to the BASE checkpoint's
     # serving values before the one final save. The saved config.json must be a
     # drop-in for eSurge: `attn_mechanism=auto` and a remat policy would change
-    # (or break — see gradient_checkpointing note above) the serving runtime.
+    # (or break - see gradient_checkpointing note above) the serving runtime.
     import json
 
     base_cfg = json.loads((__import__("pathlib").Path(args.model) / "config.json").read_text())

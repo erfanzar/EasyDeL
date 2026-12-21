@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":class:`StagesArray` — a logical array that lives on a subset of MPMD groups.
+""":class:`StagesArray` - a logical array that lives on a subset of MPMD groups.
 
 Pipeline-parallel models produce values that exist on *some* but not
 necessarily *all* pipeline stages. A stage-2 activation only exists on
@@ -14,8 +14,8 @@ jax.Array]`` blobs.
 In single-process runs (the default for local training / tests)
 :class:`StagesArray` is a thin wrapper: each constituent :class:`jax.Array`
 is fully addressable from the caller's process. In multi-process setups
-some sub-arrays live in other processes and are *not* addressable here
-— ``partially_addressable`` reports that.
+some sub-arrays live in other processes and are *not* addressable here -
+``partially_addressable`` reports that.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ class StagesArray:
         When shards are plain :class:`jax.Array` s, validates that all
         have the same shape and dtype. When shards are pytrees (e.g.
         :class:`~spectrax.core.state.State` grad dicts), validation is
-        skipped — the caller is responsible for structural consistency.
+        skipped - the caller is responsible for structural consistency.
         """
         if not self.shards:
             raise ValueError("StagesArray must have at least one shard.")
@@ -119,7 +119,7 @@ class StagesArray:
         """The calling process's index as reported by :func:`jax.process_index`.
 
         ``0`` in single-process runs. In multi-process runs it identifies
-        which host is asking — useful when building cross-process
+        which host is asking - useful when building cross-process
         placement decisions around this array's shards.
 
         Returns:
@@ -269,7 +269,7 @@ class StagesArray:
     def to_local_array(self) -> jax.Array:
         """Return the first shard as a plain :class:`jax.Array`.
 
-        Convenient for single-shard :class:`StagesArray` s — raises if
+        Convenient for single-shard :class:`StagesArray` s - raises if
         the array lives on more than one stage.
 
         Returns:
@@ -286,7 +286,7 @@ class StagesArray:
 
         Pulls every shard to host, sums, and returns a host-resident
         :class:`jax.Array`. Because shards typically live on different
-        devices, a direct device-side add would fail — this routes
+        devices, a direct device-side add would fail - this routes
         through numpy on purpose.
 
         Returns:
@@ -352,7 +352,7 @@ def _stages_array_no_ndarray_conversion(self):
     explicitly.
     """
     raise TypeError(
-        "StagesArray cannot be converted to a single ndarray — use "
+        "StagesArray cannot be converted to a single ndarray - use "
         "``arr[mpmd_idx]`` to pick a shard or ``arr.reduce_sum()`` "
         "to combine shards."
     )
@@ -377,7 +377,7 @@ def abstract_stages_array(
     Multi-process callers can then :meth:`gather_to_process` / relocate
     individual shards as needed.
 
-    This is a convenience constructor — it doesn't allocate on remote
+    This is a convenience constructor - it doesn't allocate on remote
     processes, so every shard comes back addressable in single-process
     mode. In multi-process mode, the caller is responsible for placing
     each shard on an appropriate device with :func:`jax.device_put`.

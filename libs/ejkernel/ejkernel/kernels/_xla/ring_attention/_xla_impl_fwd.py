@@ -169,7 +169,7 @@ def _blockwise_attention_fwd(
         policy: JAX checkpoint policy passed to ``jax.checkpoint``.
         precision: JAX matmul precision.
         prevent_cse: Passed to ``jax.checkpoint`` to control CSE suppression.
-        sliding_window: Local attention window — int for symmetric or
+        sliding_window: Local attention window - int for symmetric or
             (left, right) tuple for asymmetric.  None = full attention.
         logits_soft_cap: If set, applies ``cap * tanh(logits / cap)`` before
             softmax.

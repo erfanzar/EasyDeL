@@ -221,12 +221,12 @@ the configured repository and metrics/soak observer, which is not verified here.
 
 ## Source map
 
-- `eyvan/server/controller/loops.py` — phase declaration and loop semantics
-- `eyvan/server/controller/__init__.py` — controller composition
-- `eyvan/server/controller/_support.py` — `LeaderPhase`, gates, and shared fences
-- `eyvan/server/service/control_plane.py` — application facade
-- `eyvan/server/service/state.py` — workload and lease transitions
-- `eyvan/server/persistence/base.py` — repository transaction contract
-- `eyvan/server/persistence/leader.py` — PostgreSQL leader ownership
-- `eyvan/server/persistence/local.py` — local durable document store
-- `eyvan/server/invariants.py` — named fleet invariants and checks
+- `eyvan/server/controller/loops.py` - phase declaration and loop semantics
+- `eyvan/server/controller/__init__.py` - controller composition
+- `eyvan/server/controller/_support.py` - `LeaderPhase`, gates, and shared fences
+- `eyvan/server/service/control_plane.py` - application facade
+- `eyvan/server/service/state.py` - workload and lease transitions
+- `eyvan/server/persistence/base.py` - repository transaction contract
+- `eyvan/server/persistence/leader.py` - PostgreSQL leader ownership
+- `eyvan/server/persistence/local.py` - local durable document store
+- `eyvan/server/invariants.py` - named fleet invariants and checks

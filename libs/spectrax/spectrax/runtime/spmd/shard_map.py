@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":func:`make_scheduled_body` — shard_map body for arbitrary pipeline schedules.
+""":func:`make_scheduled_body` - shard_map body for arbitrary pipeline schedules.
 
 Turns any :class:`~spectrax.runtime.schedules.Schedule`'s action grid
 into a :func:`jax.shard_map` body with the ``pp`` axis **manual** and
@@ -485,7 +485,7 @@ def _make_scan_body(
             routing fires :func:`jax.lax.ppermute` for every possible
             ``(src, dst)`` pair (collectives must run on every device
             every scan step) and uses the ``mb`` tag to select which
-            transfer actually carries data — the rest are masked out
+            transfer actually carries data - the rest are masked out
             by the ``has_value`` predicate.
 
             Args:
@@ -532,7 +532,7 @@ def _make_scan_body(
                 t_idx: Scan time-step index.
 
             Returns:
-                ``(new_carry, None)`` — scan emits no per-step output.
+                ``(new_carry, None)`` - scan emits no per-step output.
             """
             si, so, ifwd, ibwd, gp, la = carry
             phase = my_phases[t_idx]
@@ -572,7 +572,7 @@ def _make_scan_body(
                     args: ``(saved_inputs, saved_outputs, g_params, loss_acc)``.
 
                 Returns:
-                    Updated ``(si, so, gp, la)`` plus ``(0, g_x)`` —
+                    Updated ``(si, so, gp, la)`` plus ``(0, g_x)`` -
                     nothing flows downstream, ``g_x`` flows
                     upstream.
                 """
@@ -606,7 +606,7 @@ def _make_scan_body(
                     args: ``(saved_inputs, saved_outputs, g_params, loss_acc)``.
 
                 Returns:
-                    Updated carry plus ``(0, g_x)`` — only upstream
+                    Updated carry plus ``(0, g_x)`` - only upstream
                     transport.
                 """
                 si_, so_, gp_, la_ = args
@@ -634,7 +634,7 @@ def _make_scan_body(
                     args: ``(saved_inputs, saved_outputs, g_params, loss_acc)``.
 
                 Returns:
-                    Updated carry plus ``(0, 0)`` — nothing
+                    Updated carry plus ``(0, 0)`` - nothing
                     transports out of a weight-grad action.
                 """
                 si_, so_, gp_, la_ = args
@@ -715,7 +715,7 @@ def _make_unrolled_body(
     :func:`jax.lax.ppermute` for cross-rank transport. Compiles fast
     at small scale and is straightforward to debug, but the HLO
     graph grows as ``T * n_actions`` so OOMs on 8B+ pipelines with
-    virtual stages — use ``use_scan=True`` for those.
+    virtual stages - use ``use_scan=True`` for those.
 
     Args:
         schedule: A :class:`Schedule`.

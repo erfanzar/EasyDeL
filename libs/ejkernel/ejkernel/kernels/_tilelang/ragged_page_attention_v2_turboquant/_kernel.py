@@ -35,7 +35,7 @@ scaled by the value L2-norm.
 
 Grid
 ----
-``T.Kernel(num_q_heads, total_query_tokens)`` — one CTA per (query head, query
+``T.Kernel(num_q_heads, total_query_tokens)`` - one CTA per (query head, query
 token) pair.
 
 Shared-memory-like fragment usage
@@ -117,8 +117,8 @@ def make_rpa_v2_turboquant_prim_func(
         pages_per_seq: Maximum pages per sequence ``PPS``.
         num_seqs: Number of active sequences ``NS``.
         head_dim: Head dimension ``D``.
-        packed_idx_dim: ``ceil(D/2)`` — bytes per token/head in index tensors.
-        packed_sign_dim: ``ceil(qjl_dim/8)`` — bytes per token/head for signs.
+        packed_idx_dim: ``ceil(D/2)`` - bytes per token/head in index tensors.
+        packed_sign_dim: ``ceil(qjl_dim/8)`` - bytes per token/head for signs.
         qjl_dim: QJL projection dimension ``QJL``.
         key_levels: Codebook size for keys ``KL``.
         value_levels: Codebook size for values ``VL``.

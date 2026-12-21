@@ -165,7 +165,7 @@ class Grok1BLockSparseMLP(spx.Module):
     - ``linear_1``: RowParallel "down" projection ``intermediate -> hidden``.
 
     GeLU (the tanh approximation, as in xAI's original JAX model) is applied to the gate stream
-    only. There is **no shared expert** in Grok-1 — every layer's
+    only. There is **no shared expert** in Grok-1 - every layer's
     feedforward branch is a pure top-k mixture, so each instance of this
     class is invoked solely on the tokens routed to it by
     :class:`Grok1SparseMoeBlock`.
@@ -248,7 +248,7 @@ class Grok1SparseMoeBlock(BaseMoeModule):
     *over each other* to produce normalised mixing weights. The two routed
     experts run in parallel and their outputs are linearly combined; all
     other experts contribute zero to this token. There is no shared
-    expert and no auxiliary load-balancing loss baked into the module —
+    expert and no auxiliary load-balancing loss baked into the module -
     Grok-1 instead emits ``router_logits`` so the trainer can apply its
     own balancing penalty.
 

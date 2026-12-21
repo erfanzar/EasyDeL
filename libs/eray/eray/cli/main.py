@@ -137,7 +137,7 @@ def _resolve_tpu(
         return TpuInfo.from_ips(ip_list, tpu_type), user, ssh_key
 
     # No flags: when running on a TPU VM, the instance metadata identifies
-    # the TPU (name, type, every worker's IP) — nothing else to ask for.
+    # the TPU (name, type, every worker's IP) - nothing else to ask for.
     detected = detect_local_tpu()
     if detected is not None:
         info(
@@ -161,7 +161,7 @@ except importlib.metadata.PackageNotFoundError:  # running from source, not inst
 @click.option("--verbose", "-v", is_flag=True, default=False, help="Enable debug logging.")
 @click.version_option(version=_VERSION, prog_name="eray")
 def cli(verbose: bool) -> None:
-    """eray — Ray-based TPU cluster management CLI.
+    """eray - Ray-based TPU cluster management CLI.
 
     Connect TPU hosts into a Ray cluster, check status, run health checks.
 
@@ -273,7 +273,7 @@ def bounce(tpu_name, project, zone, ips, tpu_type, user, ssh_key, ray_bin, ray_t
 
     The permanent fix for a raylet stuck spamming its component log (Ray does
     not rotate raylet/GCS logs): a fresh raylet has no dead-driver retry
-    state. Kills all running jobs — hence the explicit confirmation flag.
+    state. Kills all running jobs - hence the explicit confirmation flag.
     """
     if not yes_kill_jobs:
         raise click.UsageError("eray tpu bounce restarts the cluster and kills every running job; pass --yes-kill-jobs.")
@@ -318,15 +318,15 @@ def connect(tpu_name, project, zone, ips, tpu_type, user, ssh_key, ray_bin, ray_
     """Connect TPU hosts into a Ray cluster.
 
     \b
-    Mode 0 — on the TPU VM itself (auto-detected from instance metadata):
+    Mode 0 - on the TPU VM itself (auto-detected from instance metadata):
         eray tpu connect
 
     \b
-    Mode 1 — by TPU name (gcloud discovers IPs automatically):
+    Mode 1 - by TPU name (gcloud discovers IPs automatically):
         eray tpu connect -n my-tpu -p my-project -z us-central2-b
 
     \b
-    Mode 2 — by IPs directly (no gcloud required):
+    Mode 2 - by IPs directly (no gcloud required):
         eray tpu connect --ips 10.0.0.1,10.0.0.2,10.0.0.3,10.0.0.4 --tpu-type v4-32
 
     \b
@@ -461,7 +461,7 @@ def _resolve_address(address: str | None) -> str:
       1. an explicit ``--address``;
       2. this machine's own TPU head, when running on a TPU VM (metadata);
       3. an open eray GCS tunnel (``eray dashboard open`` / ``eray fleet
-         tunnel`` forward the GCS port by default) — its local port,
+         tunnel`` forward the GCS port by default) - its local port,
          whatever it landed on, so a laptop needs no ``-a``.
 
     Args:
@@ -472,7 +472,7 @@ def _resolve_address(address: str | None) -> str:
 
     Raises:
         click.ClickException: Nothing resolved, or more than one GCS tunnel
-            is open (ambiguous — name one with ``--address``).
+            is open (ambiguous - name one with ``--address``).
     """
     if address:
         return address
@@ -745,7 +745,7 @@ def list_tpus(project, zone, as_json):
             raise click.ClickException("Project not set")
         info(f"Auto-detected project: {project}")
 
-    # Fetch TPUs — default: all zones; --zone narrows
+    # Fetch TPUs - default: all zones; --zone narrows
     try:
         if zone:
             info(f"Listing TPUs in {project}/{zone}...")

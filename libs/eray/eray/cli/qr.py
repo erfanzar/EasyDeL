@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`eray qr` — stateless TPU Queued Resource commands.
+"""`eray qr` - stateless TPU Queued Resource commands.
 
 Thin click layer over :mod:`eray.provision.qr`. Spot capacity is the default
 tier: a spot QR waits in ``WAITING_FOR_RESOURCES`` until chips free up instead

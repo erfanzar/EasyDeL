@@ -146,7 +146,7 @@ class TestPlanTruthTable:
         assert delete.args["force"] is False
 
     def test_deleting_node_waits_for_terminal_state(self):
-        # A delete operation is in flight — acting now races it (observed
+        # A delete operation is in flight - acting now races it (observed
         # live: QR delete --force during node deletion fails, code 10
         # ABORTED). The plan must wait, not recover.
         actions = plan(make_record(state="HEALTHY"), obs(node_state="DELETING", qr_state="ACTIVE"), WatchPolicy())

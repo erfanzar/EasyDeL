@@ -8,8 +8,8 @@ This module implements the seam between live (mutable, reference-shaped)
 modules and pure (hashable, pytree-shaped) JAX values:
 
 * :class:`GraphDef` is an immutable, structurally-hashable DAG description
-  of a module tree. Shared substructure — tied weights, shared
-  submodules — is represented by multiple DAG positions pointing at the
+  of a module tree. Shared substructure - tied weights, shared
+  submodules - is represented by multiple DAG positions pointing at the
   same node index.
 * :func:`export` walks a live module and returns the pair
   ``(GraphDef, State)``. Array storage in the returned state is keyed by
@@ -87,7 +87,7 @@ class ModuleNode:
         children: Tuple of ``(key, child_node_index)`` pairs in
             declaration order.
         container_kind: One of ``"module"``, ``"list"``, ``"dict"``,
-            ``"sequential"`` — instructs :func:`bind` how to reconstruct
+            ``"sequential"`` - instructs :func:`bind` how to reconstruct
             children.
         opaque: Tuple of ``(name, Opaque)`` pairs for attributes that
             were auto-wrapped in :class:`Opaque` (e.g. config dataclasses).
@@ -360,7 +360,7 @@ def export(module: Module) -> tuple[GraphDef, State]:
     Shared modules and shared :class:`Variable` s are detected by object
     identity; the first-reached path becomes canonical, and subsequent
     occurrences are recorded as aliases in
-    :attr:`GraphDef.shared_paths`. No array data is copied — the
+    :attr:`GraphDef.shared_paths`. No array data is copied - the
     returned :class:`State` shares storage with the live module.
 
     A structural cache keyed by the global graph epoch
@@ -542,7 +542,7 @@ def bind(graphdef: GraphDef, state: State) -> Module:
     """Reconstruct a live module from ``(graphdef, state)``.
 
     Classes are resolved by qualified name and instantiated via
-    ``cls.__new__`` — the user's ``__init__`` is *not* re-run — with the
+    ``cls.__new__`` - the user's ``__init__`` is *not* re-run - with the
     private :class:`Module` state initialized manually. Static fields
     and children are wired in the order recorded in the graph-def so
     re-exporting the result produces an equal :class:`GraphDef`.
@@ -672,9 +672,9 @@ def clone(module: Module) -> Module:
     """Deep-copy ``module`` with fresh :class:`Variable` instances.
 
     Round-trips through :func:`export` followed by :func:`bind`. Sharing
-    within the graph is preserved — two attribute paths that resolved to
+    within the graph is preserved - two attribute paths that resolved to
     the same variable in the source still resolve to a single (new)
-    variable in the copy — but no :class:`Variable` identity is shared
+    variable in the copy - but no :class:`Variable` identity is shared
     with the source. Array storage is shared because :func:`export`
     does not copy leaves.
 
@@ -830,9 +830,9 @@ def iter_variables(
         module: Root of the live module tree to traverse.
         select: Optional filter to narrow the iteration.
 
-            * ``None`` (default) — every variable is yielded; equivalent
+            * ``None`` (default) - every variable is yielded; equivalent
               to iterating over :func:`live_variables`.
-            * object :data:`~spectrax.core.selector.SelectorSugar` — a
+            * object :data:`~spectrax.core.selector.SelectorSugar` - a
               collection-name string (e.g. ``"parameters"``), a
               :class:`~spectrax.Variable` subclass (e.g.
               :class:`~spectrax.nn.LoraParameter`), a
@@ -875,14 +875,14 @@ def find(
         module: Root of the live module tree.
         select: Filter identifying the target.
 
-            * :class:`Module` subclass — first module that is an
+            * :class:`Module` subclass - first module that is an
               instance of the class (or any subclass).
-            * :class:`~spectrax.Variable` subclass — first matching
+            * :class:`~spectrax.Variable` subclass - first matching
               variable.
-            * Collection-name string — first variable whose
+            * Collection-name string - first variable whose
               :attr:`~spectrax.Variable.kind` matches.
             * :class:`~spectrax.Selector` or other
-              :data:`SelectorSugar` — first variable the selector picks.
+              :data:`SelectorSugar` - first variable the selector picks.
 
     Returns:
         The first matching ``(path, target)`` tuple, or ``None`` when
@@ -936,15 +936,15 @@ def iter_modules(
             ``""``. Useful when you only want descendants.
         select: Optional module-level filter.
 
-            * ``None`` (default) — yield every module.
-            * :class:`Module` subclass — keep instances of the class
+            * ``None`` (default) - yield every module.
+            * :class:`Module` subclass - keep instances of the class
               (or any subclass).
-            * Tuple of Module subclasses — union; keep instances of
+            * Tuple of Module subclasses - union; keep instances of
               any listed type.
-            * Callable ``(module, path) -> bool`` — arbitrary predicate.
+            * Callable ``(module, path) -> bool`` - arbitrary predicate.
 
             Variable-level selectors (collection-name strings or
-            :class:`~spectrax.Variable` subclasses) are not accepted —
+            :class:`~spectrax.Variable` subclasses) are not accepted -
             those only make sense for :func:`iter_variables`.
 
     Yields:

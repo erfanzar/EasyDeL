@@ -15,7 +15,7 @@
 
 Fused projections (qkv_proj / gate_up_proj) are TP-interleaved in memory.
 A checkpoint saved under one tensor-parallel size and loaded under another
-must still produce identical logits — historically it did NOT (the on-disk
+must still produce identical logits - historically it did NOT (the on-disk
 layout silently depended on the save mesh), which scrambled Q/K/V and
 gate/up for every fused layer while names and shapes still matched. This is
 the regression test for that bug (the qwen3.6-27b tp=4 -> tp∈{1,2} incident).
@@ -48,7 +48,7 @@ from jax import numpy as jnp
 
 if jax.device_count() < 4:
     pytest.skip(
-        "needs >=4 devices for the tp=4 cases — set "
+        "needs >=4 devices for the tp=4 cases - set "
         "XLA_FLAGS=--xla_force_host_platform_device_count=8 (with JAX_PLATFORMS=cpu) "
         "in the shell before pytest starts",
         allow_module_level=True,
@@ -401,7 +401,7 @@ def _qwen3_moe(tp, *, precision=None):
         decoder_sparse_step=1,
         attn_mechanism=ed.AttentionMechanisms.VANILLA,
         # fused_moe's expert all-to-all (ragged-all-to-all) is unimplemented on
-        # XLA:CPU; the dispatch engine is irrelevant here — the fused
+        # XLA:CPU; the dispatch engine is irrelevant here - the fused
         # gate_up_proj weights under test are identical either way.
         moe_method="standard_moe",
     )
@@ -700,7 +700,7 @@ def test_to_torch_refuses_mismatched_fused_tp():
 def test_to_torch_after_cross_tp_load_matches(tmp_path):
     """The full user workflow, export leg: save at tp=2, re-load at tp=4
     (retp re-interleaves), then to_torch from the tp=4 mesh. The HF tensors
-    must be bit-identical to exporting the original tp=2 model — i.e. the
+    must be bit-identical to exporting the original tp=2 model - i.e. the
     exporter de-interleaves with the LOADED tp, not some stale one."""
     pytest.importorskip("torch")
     import torch

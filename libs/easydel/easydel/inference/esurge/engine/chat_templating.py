@@ -67,7 +67,7 @@ def normalize_chat_template_messages(messages: list[dict[str, Any]]) -> list[dic
     three regularly: ``content=None`` for assistant tool-call messages,
     ``arguments`` as a JSON string, and multi-turn system messages.
     This pass deep-copies and rewrites the input so the template can
-    iterate without throwing — defaulting ``content`` to ``""``,
+    iterate without throwing - defaulting ``content`` to ``""``,
     json-decoding ``arguments`` into dicts (with a ``{"value": ...}``
     wrapper when decode produces a non-dict), and finally folding all
     system messages into a single leading turn via
@@ -174,7 +174,7 @@ def merge_system_content(existing: Any, new_content: Any) -> Any:
             folded in.
 
     Returns:
-        Merged content compatible with the input shape — list of
+        Merged content compatible with the input shape - list of
         parts, joined string, or ``None`` when both inputs were empty.
     """
 
@@ -445,7 +445,7 @@ def normalize_stop_sequences(stop: typing.Any) -> list[str]:
     sampling params and to normalize user-supplied ``stop`` arguments.
 
     Args:
-        stop: Raw stop-sequence input — string, iterable of strings,
+        stop: Raw stop-sequence input - string, iterable of strings,
             or ``None``.
 
     Returns:

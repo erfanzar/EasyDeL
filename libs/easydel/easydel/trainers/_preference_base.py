@@ -132,7 +132,7 @@ def strip_encoder_decoder_prefix_labels(row: dict[str, tp.Any], label_pad_token_
 
 
 # ---------------------------------------------------------------------------
-# 2. PreferenceForward — Unified Forward & Logprob Scoring Helpers
+# 2. PreferenceForward - Unified Forward & Logprob Scoring Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -967,7 +967,7 @@ def sum_masked_logps(token_logps: jax.Array, completion_mask: jax.Array) -> jax.
 
 
 # ---------------------------------------------------------------------------
-# 3. PreferenceObjective — Registry & Canonical Loss Formulations
+# 3. PreferenceObjective - Registry & Canonical Loss Formulations
 # ---------------------------------------------------------------------------
 
 PREFERENCE_OBJECTIVES: dict[str, tp.Callable[..., tp.Any]] = {}

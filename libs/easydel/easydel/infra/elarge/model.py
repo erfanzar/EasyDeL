@@ -1144,7 +1144,7 @@ class eLargeModel:
             if mixture_cfg.get("pack_tokens") or mixture_cfg.get("pack_on_the_fly"):
                 raise ValueError(
                     "mixture sets pack_tokens/pack_on_the_fly but use_sharded_source=True (the default) routes "
-                    "through build_sharded_source(), which ignores all packing settings — the trainer would "
+                    "through build_sharded_source(), which ignores all packing settings - the trainer would "
                     "silently receive raw, unpacked rows. Set use_sharded_source=False in the mixture config "
                     "to build a packed dataset, or remove the pack keys."
                 )
@@ -1609,7 +1609,7 @@ class eLargeModel:
                 ef = kwargs.get("env_factory")
                 if ef is None:
                     raise ValueError(
-                        f"{trainer_type} training requires `env_factory` kwarg — "
+                        f"{trainer_type} training requires `env_factory` kwarg - "
                         "a callable that returns an AgenticEnvironment instance."
                     )
                 trainer_kwargs["env_factory"] = ef

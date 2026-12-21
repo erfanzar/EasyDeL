@@ -253,7 +253,7 @@ async def test_one_unreadable_row_does_not_hide_every_other_workload(repository,
     """A corrupt or forward-versioned row used to halt scheduling for the whole fleet.
 
     Every ``list_*`` decoded inside a comprehension, so one bad row raised out of the
-    entire call — and ``list_workloads()`` is what the leader's reconcile loop calls,
+    entire call - and ``list_workloads()`` is what the leader's reconcile loop calls,
     unfiltered, on its hot path. Rolling back to a build that predates a newly added
     field is enough to produce such a row, which is exactly why this matters more with
     each new persisted field.

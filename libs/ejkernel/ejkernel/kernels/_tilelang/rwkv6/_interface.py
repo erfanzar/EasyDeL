@@ -65,7 +65,7 @@ def rwkv6(
             ``initial_state`` (if provided) must have ``num_seqs`` entries.
 
     Returns:
-        ``(O, Hf)`` — ``O`` is ``(batch, seq_len, num_heads, v_head_dim)`` in
+        ``(O, Hf)`` - ``O`` is ``(batch, seq_len, num_heads, v_head_dim)`` in
         the input dtype; ``Hf`` is fp32 ``(batch_or_seqs, num_heads,
         qk_head_dim, v_head_dim)``.
 

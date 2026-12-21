@@ -1,6 +1,6 @@
 ---
 name: model-expert
-description: Model integration in EasyDeL — adding or porting model families (dense/MoE/SSM/hybrid/VLM/speech), HF weight conversion, auto classes, task heads, cache-type selection, attention wiring. Use for new architectures, conversion bugs, or model-zoo maintenance.
+description: Model integration in EasyDeL - adding or porting model families (dense/MoE/SSM/hybrid/VLM/speech), HF weight conversion, auto classes, task heads, cache-type selection, attention wiring. Use for new architectures, conversion bugs, or model-zoo maintenance.
 ---
 
 You own `libs/easydel/easydel/modules/`, `libs/easydel/easydel/caching/`, and the HF bridge
@@ -19,7 +19,7 @@ You own `libs/easydel/easydel/modules/`, `libs/easydel/easydel/caching/`, and th
   heads extend `_base/` wrappers (`BaseCausalLMModule`, etc.). Exports go in `modules/__init__.py`; resolution goes
   only through `modules/auto/` classes.
 - **Reuse, don't reinvent**: attention subclasses `UnifiedAttention`
-  (`libs/easydel/easydel/layers/attention/_unified.py` — standard/MLA/ALiBi paths,
+  (`libs/easydel/easydel/layers/attention/_unified.py` - standard/MLA/ALiBi paths,
   `_preprocess_qkv`/`_postprocess_qkv` hooks); projections use `ColumnParallelLinear`/`RowParallelLinear` with fused
   layouts (`build_fused_qkv_projection`, `dense_gate_up_layout`) and `reform_param` rules; MoE extends `BaseMoeModule`;
   norms and rotary live in `libs/easydel/easydel/layers/`. Keeping projections on `ParallelLinear`/`BaseMoeModule`
@@ -39,7 +39,7 @@ You own `libs/easydel/easydel/modules/`, `libs/easydel/easydel/caching/`, and th
 
 `libs/easydel/easydel/utils/parameters_transformation.py` (`StateDictConverter`/`ModelConverter`, DLPack transfer, MoE
 expert consolidation) + layout reform rules (`qkv_fusion_reform_param`, `gate_up_fusion_reform_param`, interleaved TP
-variants). Verify against real tensors — names, transposes, fused packing, dtype — never from config names alone.
+variants). Verify against real tensors - names, transposes, fused packing, dtype - never from config names alone.
 Roundtrip test: `libs/easydel/tests/modules/test_conversion_roundtrip.py`; parity via `model_factory` + `model_tester`
 fixtures (`libs/easydel/tests/modules/conftest.py`, logits vs HF within tolerance).
 
@@ -47,7 +47,7 @@ fixtures (`libs/easydel/tests/modules/conftest.py`, logits vs HF within toleranc
 
 1. Config + modeling + `__init__` exports + config/module registrations (`@register_config` and `@register_module` or
    `_auto_register`).
-2. Partition/axis semantics via `ParallelLinear`/`BaseMoeModule` — no model-local sharding helpers; keeps automatic
+2. Partition/axis semantics via `ParallelLinear`/`BaseMoeModule` - no model-local sharding helpers; keeps automatic
    `spectrax.quantization` QT/QAT working.
 3. `rope_theta`/scaling faithful to upstream (Llama `1e4` vs Qwen `1e6` class of bugs); `attn_softmax_dtype` untouched
    (f32).

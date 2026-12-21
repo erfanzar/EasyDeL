@@ -152,8 +152,8 @@ operator controls the network and receiver.
 ## 8. Callable execution
 
 Callable payloads use `cloudpickle` (`eyvan/worker/runtime/callable_protocol.py`).
-`load_callable` verifies format, Python version, SHA-256, and—only when a key is
-provided—an HMAC signature, before deserializing. Deserialization executes
+`load_callable` verifies format, Python version, SHA-256, and-only when a key is
+provided-an HMAC signature, before deserializing. Deserialization executes
 pickle opcodes, so the control plane requires an explicit project trust policy
 via `CallableProjectTrustPolicy`; trusted entries may be scoped as `org/project`
 or (less safely) bare project IDs. Untrusted projects are rejected. This is a

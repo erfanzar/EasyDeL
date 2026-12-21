@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemma4 Assistant (MTP drafter) — speculative-decoding draft model."""
+"""Gemma4 Assistant (MTP drafter) - speculative-decoding draft model."""
 
 from .configuration_gemma4_assistant import (
     Gemma4AssistantConfig,

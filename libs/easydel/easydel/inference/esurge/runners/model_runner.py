@@ -202,11 +202,11 @@ def derive_spec_token_buckets(
     extra token buckets to add:
 
     - Static K (``draft_schedule is None``): one ``reqs * (K + 1)`` bucket per
-      request bucket — the pre-schedule behavior, unchanged.
+      request bucket - the pre-schedule behavior, unchanged.
     - Dynamic schedule: for each request bucket, only the ``k`` values the
       schedule can actually resolve within that bucket's live-concurrency
       range ``(prev_bucket, bucket]`` contribute a ``reqs * (k + 1)`` bucket
-      (``k == 0`` ranges contribute nothing — plain decode buckets already
+      (``k == 0`` ranges contribute nothing - plain decode buckets already
       exist). This is strictly FEWER buckets than the static grid whenever
       the schedule throttles speculation off at high concurrency.
 
@@ -856,7 +856,7 @@ class eSurgeRunner:
         #   exact replay (EASYDEL_SPEC_RECURRENT_REPLAY=1): advance the live state
         #     via a sequential-GDN replay of the accepted prefix. Bit-identical to
         #     plain greedy, but the extra per-window replay forward costs ~2.5x
-        #     (measured 0.39x vs 0.95x on Qwen3.6-27B, tp=4, K=2) — so it is opt-in.
+        #     (measured 0.39x vs 0.95x on Qwen3.6-27B, tp=4, K=2) - so it is opt-in.
         # Default fast so speculative decoding serves its purpose (a speedup);
         # set the env to 1 when bit-exact greedy is required over throughput.
         self.spec_decode_recurrent_replay = flags.get_bool(flags.EASYDEL_SPEC_RECURRENT_REPLAY)
@@ -1701,7 +1701,7 @@ class eSurgeRunner:
         and side-effect-free.
 
         Returns:
-            ``NamedSharding(self.mesh, PartitionSpec())`` — replicated on
+            ``NamedSharding(self.mesh, PartitionSpec())`` - replicated on
             every device in the mesh.
         """
         return replicated_named_sharding(self.mesh)
@@ -2011,7 +2011,7 @@ class eSurgeRunner:
 
         No-op for drafters without ``draft_batched`` (their per-request
         ``draft`` path is not keyed on ``k``). Failures are logged and
-        skipped — the runtime path can still JIT lazily.
+        skipped - the runtime path can still JIT lazily.
         """
         if self.drafter is None or int(self.num_draft_tokens) <= 0:
             return
@@ -2053,8 +2053,8 @@ class eSurgeRunner:
         """Warm the fused draft-in-verify program for every (request bucket, k).
 
         The fused program (``Qwen3_5MTPDrafter.verify_draft_batched``) compile-
-        keys on the gathered verify-stripe shape — ``padded_num_reqs * (k + 1)``
-        rows — and on the draft count ``k`` (unrolled recurrence), so its
+        keys on the gathered verify-stripe shape - ``padded_num_reqs * (k + 1)``
+        rows - and on the draft count ``k`` (unrolled recurrence), so its
         executable count is exactly one per (request bucket, schedule-``k``)
         pair. Warm each pair here with an all-idle (``collected_mask``
         all-``False``) call: every pool row's write index is restored by the
@@ -2063,7 +2063,7 @@ class eSurgeRunner:
 
         No-op when the strategy cannot use the fused path (no capable drafter,
         or ``EASYDEL_DISABLE_DRAFT_IN_VERIFY`` / ``EASYDEL_DISABLE_BATCHED_DRAFT``
-        set at compile time). Failures are logged and skipped — the runtime
+        set at compile time). Failures are logged and skipped - the runtime
         path can still JIT lazily.
         """
         if self.drafter is None or int(self.num_draft_tokens) <= 0:
@@ -2477,7 +2477,7 @@ class eSurgeRunner:
         """Drop the executor-manager's KV-pages reference to free HBM.
 
         Called from :meth:`eSurge.pause` when ``destroy_pages_on_pause``
-        is enabled. Does not zero the underlying device buffers — Python
+        is enabled. Does not zero the underlying device buffers - Python
         garbage collection of the cache object releases the HBM as soon
         as no other reference remains. Counterpart of
         :meth:`initialize_kv_cache`, which reallocates a fresh cache on
@@ -4410,9 +4410,9 @@ class eSurgeRunner:
                 # window, or (b) a spec request schedules more than one real
                 # token (the in-model spec lane is skipped, so the candidate
                 # commit cannot cover the accepted prefix). In the steady
-                # decode state — every spec request schedules exactly
+                # decode state - every spec request schedules exactly
                 # 1 real + k draft tokens and the window bucket returns full
-                # hidden — the commit always succeeds and the snapshot is a
+                # hidden - the commit always succeeds and the snapshot is a
                 # dead full-pool copy of every recurrent layer, every step.
                 # Skip it; any window violating the conditions keeps it.
                 _full_hidden_ok = int(num_tokens_static) <= int(
@@ -4902,7 +4902,7 @@ class eSurgeRunner:
                     # recursive MTP draft forwards into ONE compiled program:
                     # the separate drafter dispatch (and the host round-trip
                     # between the argmax readback and that dispatch)
-                    # disappears — the step's only host sync returns argmaxes
+                    # disappears - the step's only host sync returns argmaxes
                     # AND next-window drafts together. Gated to the exact cases
                     # whose host semantics the in-program acceptance reproduces:
                     # greedy batched rows (>= 2, or >= 1 when overlapped), no
@@ -4999,8 +4999,8 @@ class eSurgeRunner:
                                 )
             # Every input the batched drafter needs (per-request accepted count,
             # corrected token, seed position, seed hidden row) is derivable from
-            # the pre-pass argmaxes, so ENQUEUE the drafter's device work here —
-            # before the host emission loop — and read it back after the loop
+            # the pre-pass argmaxes, so ENQUEUE the drafter's device work here -
+            # before the host emission loop - and read it back after the loop
             # (finish_batched_draft). The drafter's device time then overlaps
             # the emission python instead of serializing after it, and the seed
             # hidden rows are fetched with ONE fused gather instead of one
@@ -5145,7 +5145,7 @@ class eSurgeRunner:
                         if str(rid) in early_draft_by_rid:
                             # This request's next drafts were already dispatched by
                             # the early batched-draft pre-pass, which also fetched
-                            # its seed hidden row in the fused gather — skip the
+                            # its seed hidden row in the fused gather - skip the
                             # per-request device slice on the hot loop.
                             seed_hidden = None
                         else:
@@ -5332,7 +5332,7 @@ class eSurgeRunner:
                                 # SP1: the drafter distributions are missing/short, so
                                 # every draft must be rejected (accepted stays 0).
                                 # Resample the target at the FIRST draft position, whose
-                                # context is the real tokens only — mirroring the
+                                # context is the real tokens only - mirroring the
                                 # full-hidden branch (target_fulls[:1]). The pre-set
                                 # fallback `corrected_token = sampled_token_at(row_pos)` is the
                                 # bonus-position sample taken with the drafts as context
@@ -6232,11 +6232,11 @@ class eSurgeRunner:
 
         Wipes the runner's three state containers:
 
-        * ``self.requests`` — the dict of :class:`CachedRequestState` that
+        * ``self.requests`` - the dict of :class:`CachedRequestState` that
           tracks per-request prompt tokens, vision data, and sample state.
-        * ``self.sequence_buffer`` — the per-row scheduler view (token ids,
+        * ``self.sequence_buffer`` - the per-row scheduler view (token ids,
           positions, sampling params) backing the model step.
-        * ``self._pre_async_results`` — any deferred sampled-token payload
+        * ``self._pre_async_results`` - any deferred sampled-token payload
           from the previous overlap window.
 
         Required precondition (callers should enforce): no requests are

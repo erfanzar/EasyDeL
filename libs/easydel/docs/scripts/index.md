@@ -6,8 +6,8 @@ EasyDeL includes command-line scripts for model conversion, data downloading, mo
 
 Most scripts have two locations:
 
-- **`scripts/`** (recommended) — wrapper scripts at the repo root
-- **`easydel/scripts/`** — package-internal implementations
+- **`scripts/`** (recommended) - wrapper scripts at the repo root
+- **`easydel/scripts/`** - package-internal implementations
 
 Notable exceptions:
 

@@ -96,9 +96,9 @@ def assign_stage(*, total: int, current: int) -> Iterator[None]:
     inside the ``with`` block (for which the subclass opts in via
     :attr:`~spectrax.Variable.inherit_stage_assignment`) records the tuple
     under :data:`PIPELINE_STAGE_METADATA_KEY` in
-    :attr:`~spectrax.Variable.metadata`. The hint is purely *logical* — it
+    :attr:`~spectrax.Variable.metadata`. The hint is purely *logical* - it
     describes a slot index inside an abstract pipeline, not a concrete
-    device — so the same construction code targets meshes of varying
+    device - so the same construction code targets meshes of varying
     pipeline width without modification.
 
     Args:

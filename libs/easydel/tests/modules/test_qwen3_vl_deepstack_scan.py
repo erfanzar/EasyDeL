@@ -17,7 +17,7 @@
 The tower collects deepstack features into a Python list keyed by the
 traced layer index, which is incompatible with a compiled ``lax.scan``
 layer loop. The forward must therefore fall back to the unrolled path
-whenever ``deepstack_visual_indexes`` is non-empty — previously a
+whenever ``deepstack_visual_indexes`` is non-empty - previously a
 ``TracerBoolConversionError`` crashed any ``scan_layers=True`` tower
 with deepstack configured (the standard Qwen3-VL setup).
 """

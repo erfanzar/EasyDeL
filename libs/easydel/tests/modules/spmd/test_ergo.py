@@ -694,7 +694,7 @@ class TestErgoConfig:
         )
         from easydel.modules.nemotron_h.modeling_nemotron_h import NemotronHMLP
 
-        # No custom _get_reform_param mixin override on Ergo models — standard submodule reform_param only.
+        # No custom _get_reform_param mixin override on Ergo models - standard submodule reform_param only.
         assert ErgoModel._get_reform_param is EasyDeLBaseModule._get_reform_param
         assert ErgoForCausalLM._get_reform_param is EasyDeLBaseModule._get_reform_param
 
@@ -740,8 +740,8 @@ class TestErgoConfig:
                 [np.ones((4,), dtype=np.float32)],
             )
 
-        # 1. Amazon-FMR Hub import: pre-transposed (in, out) weights — including square 8x8 shared
-        #    expert weights mirroring Ergo-1.1T's 8192x8192 — transpose into PyTorch (out, in) layout.
+        # 1. Amazon-FMR Hub import: pre-transposed (in, out) weights - including square 8x8 shared
+        #    expert weights mirroring Ergo-1.1T's 8192x8192 - transpose into PyTorch (out, in) layout.
         rng = np.random.default_rng(7)
         hub_gate = rng.standard_normal((8, 4)).astype(np.float32)  # (hidden, experts)
         hub_sh_up = rng.standard_normal((8, 8)).astype(np.float32)  # square asymmetric!

@@ -6,14 +6,14 @@
 
 A rule naming an op that nothing looks up is worse than a rejected one.
 It is accepted, stamped onto matching modules, counted in the "N modules
-matched" log line, and changes nothing — the user reads a confirmation
+matched" log line, and changes nothing - the user reads a confirmation
 that their model is quantized while it trains at full precision for that
 op.
 
 The vocabulary is split by who implements the layer. spectrax ships the
 dense layers, so it must consult ``dot_general`` and ``einsum`` itself.
 It ships no grouped-matmul layer, so ``ragged_dot`` is declared here for
-consumers to consult — easydel's mixture-of-experts path does, and its
+consumers to consult - easydel's mixture-of-experts path does, and its
 own test suite asserts that. Pinning the split means adding a name
 forces a deliberate choice about which side owns it, instead of the name
 quietly doing nothing.

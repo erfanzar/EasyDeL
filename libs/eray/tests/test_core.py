@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.core — job status, exceptions, sentinels, cluster info."""
+"""Tests for eray.core - job status, exceptions, sentinels, cluster info."""
 
 import dataclasses
 

@@ -19,7 +19,7 @@ block-table), causal masking, optional sliding-window attention, optional ALiBi
 positional biases, optional query-query (QQ) bias, optional softmax auxiliary
 input, and optional logit soft-capping (tanh).
 
-Grid: ``(num_q_heads, total_tokens)`` — one CTA per ``(query_token, head)``.
+Grid: ``(num_q_heads, total_tokens)`` - one CTA per ``(query_token, head)``.
 Each CTA scans through all KV blocks for its sequence.
 
 Shared memory: two tiles ``K_shared (BK, D, dtype)`` and
@@ -87,7 +87,7 @@ def make_unified_attention_prim_func(
     This is a decode + prefill kernel supporting both single-token and
     multi-token queries per sequence.
 
-    Grid: ``(num_q_heads, total_tokens)`` — each CTA handles one
+    Grid: ``(num_q_heads, total_tokens)`` - each CTA handles one
     ``(query_token, q_head)`` pair and scans all KV blocks for its sequence
     via the block table.
 

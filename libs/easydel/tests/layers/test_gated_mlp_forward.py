@@ -262,7 +262,7 @@ class TestRealChannelwiseQuantization:
         The pair gate needs gate_up + down packed bytes >=
         ``W4A4_FUSED_PAIR_MIN_PACKED_BYTES``; the smallest possible member of
         a qualifying pair (the down projection) packs one third of that, so
-        anything smaller — every 7B attention projection — must not
+        anything smaller - every 7B attention projection - must not
         materialize a companion.
         """
         from easydel.layers.linears import W4A4_FUSED_PAIR_MIN_PACKED_BYTES
@@ -399,8 +399,8 @@ class TestDeclaredCombineMatchesConfiguredActivation:
     """A declared combine hard-codes its elementwise activation, so a family
     may only declare one when ``config.hidden_act`` actually agrees with it.
 
-    Both families below run the *same* gate/up math in two places — the dense
-    MLP and the routed experts — so a declaration that ignores ``hidden_act``
+    Both families below run the *same* gate/up math in two places - the dense
+    MLP and the routed experts - so a declaration that ignores ``hidden_act``
     silently desynchronizes them mid-model.
     """
 

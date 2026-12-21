@@ -356,7 +356,7 @@ def test_non_affine_traced_uses_fused_pallas_not_xla(mode: str, bits: int):
         use_best_config=False,
     )
 
-    # Under jax.jit with use_best_config=True — should route through
+    # Under jax.jit with use_best_config=True - should route through
     # fused Pallas packed, not unfused XLA.
     @jax.jit
     def fn(xi, wi, si):
@@ -384,7 +384,7 @@ def test_non_affine_traced_uses_fused_pallas_not_xla(mode: str, bits: int):
 )
 def test_packed_legality_auto_recovery_does_not_crash(mode: str, bits: int):
     """Calling Pallas QMM with an intentionally illegal block_n must not crash
-    when allow_dense_fallback=True — the auto-recovery or XLA fallback must
+    when allow_dense_fallback=True - the auto-recovery or XLA fallback must
     handle it gracefully."""
     key = jax.random.PRNGKey(77)
     kx, kw = jax.random.split(key, 2)

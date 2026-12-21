@@ -21,7 +21,7 @@ def fuse_1f1b_steady_state(
     no other action on ``rank`` sits between them, the FWD cell is
     replaced with :class:`FusedTask(fwd, bwd)` and the BWD cell is
     cleared to ``None``. Grid size and action ordering are otherwise
-    preserved — the runtime still iterates the same time steps, but
+    preserved - the runtime still iterates the same time steps, but
     fused slots dispatch once instead of twice.
 
     The transformation is safe for 1F1B-family schedules because:
@@ -86,7 +86,7 @@ def fuse_zerobubble_bwd_pair(
 
     Returns:
         A new grid with fusable ``(BWD_I, BWD_W)`` pairs replaced by
-        :class:`FusedTask(fwd=bwd_i, bwd=bwd_w)` — we reuse
+        :class:`FusedTask(fwd=bwd_i, bwd=bwd_w)` - we reuse
         :class:`FusedTask`'s slots: the ``fwd`` slot holds the
         :attr:`BWD_I` action and the ``bwd`` slot holds the
         :attr:`BWD_W` action. Runtime inspects phases to decide

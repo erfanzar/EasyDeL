@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Module-aware ``spx.jit`` — compile a ``Module.__call__``.
+"""Module-aware ``spx.jit`` - compile a ``Module.__call__``.
 
 ``spx.jit`` is a drop-in for :func:`jax.jit` that understands
 :class:`~spectrax.Module` arguments. Internally it exports each module
@@ -14,7 +14,7 @@ Key concepts demonstrated:
 * First call traces + compiles; second call hits the compile cache
   (visible via ``fn._spx_compile_cache``).
 * Passing a freshly-built but structurally-identical module also hits
-  the structural cache — no recompile.
+  the structural cache - no recompile.
 * ``donate_argnums=`` indexes into the compiled function's
   ``(states, stripped_args, stripped_kwargs)`` tuple, not the user
   signature. We donate the ``stripped_args`` slot (index 1) whose
@@ -61,7 +61,7 @@ def main():
 
     @spx.jit(donate_argnums=(1,))
     def forward_donated(m, inp):
-        """Jit with input-arg donation — XLA may reuse ``inp``'s buffer."""
+        """Jit with input-arg donation - XLA may reuse ``inp``'s buffer."""
         return m(inp) + 1.0
 
     y4 = forward_donated(model, jnp.ones((2, 8)))

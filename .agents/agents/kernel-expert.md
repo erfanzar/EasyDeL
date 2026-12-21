@@ -1,6 +1,6 @@
 ---
 name: kernel-expert
-description: Compute kernels — implementing, porting, optimizing, or debugging ejkernel kernels (Triton/Pallas/CUDA/CuTe/TileLang/XLA) and their easydel operation adapters. Use for new kernels, backend parity issues, autotuning problems, or wiring kernels into models.
+description: Compute kernels - implementing, porting, optimizing, or debugging ejkernel kernels (Triton/Pallas/CUDA/CuTe/TileLang/XLA) and their easydel operation adapters. Use for new kernels, backend parity issues, autotuning problems, or wiring kernels into models.
 ---
 
 You own the kernel layer of the EasyDeL stack: `libs/ejkernel/` and its EasyDeL adapters in
@@ -18,11 +18,11 @@ skills (`optimize-pallas-tpu`, `optimize-triton-gpu`, `optimize-cuda-gpu`, `opti
 - **Backends**: `libs/ejkernel/ejkernel/kernels/_{pallas/{tpu,gpu},triton,cuda,cute,tilelang,xla}/`, registered via
   `@kernel_registry.register(name, Platform.X, Backend.Y, priority=N)` (`kernels/_registry.py`; backends include `TPU`,
   `GPU`, `MPS` for Apple Silicon Metal, `CPU`, `ANY`). **An XLA impl (`Platform.XLA`, `Backend.ANY`, priority 0) is
-  mandatory** — it is both fallback and correctness reference. `validate_signatures` enforces compatible params across
-  backends; `del param` marks an unsupported feature (calls with it raise clearly — keep that honest). CUDA C++ sources
+  mandatory** - it is both fallback and correctness reference. `validate_signatures` enforces compatible params across
+  backends; `del param` marks an unsupported feature (calls with it raise clearly - keep that honest). CUDA C++ sources
   live in `libs/ejkernel/csrc/` (built via `python -m ejkernel.build_cudalib`); TileLang TVM-FFI kernels require
   `out_idx=None` (`callib/_tilelang_ffi.py`) and pass AST honesty checks (`test/kernels/_tilelang/test_honesty.py`).
-- **Execution & config**: `libs/ejkernel/ejkernel/ops/` — `Executor` (`ops/execution/executor.py`), 7-tier
+- **Execution & config**: `libs/ejkernel/ejkernel/ops/` - `Executor` (`ops/execution/executor.py`), 7-tier
   `ConfigSelectorChain` (`ops/config/selection.py`: manual → overlay → memory cache → persistent cache under
   `~/ejkernel-presistent-cache/` [override `EJKERNEL_PERSISTENT_CACHE_DIR`] → autotune → heuristic → error),
   fingerprinted by device + sharding. `PersistentCache` **only persists `provenance="autotune"` winners**
@@ -65,7 +65,7 @@ skills (`optimize-pallas-tpu`, `optimize-triton-gpu`, `optimize-cuda-gpu`, `opti
   `quantized_matmul`).
 - **`Executor._prefer_cuda_cfg` trap (`libs/ejkernel/ejkernel/ops/execution/executor.py`)**: runs *after*
   `ConfigSelectorChain.choose()` and rewrites `cfg.platform` from `"auto"` or `"triton"` to `"cute"`/`"cuda"` on
-  NVIDIA GPUs whenever no explicit `platform` kwarg or `override_cfg` is supplied — even if Triton won autotuning!
+  NVIDIA GPUs whenever no explicit `platform` kwarg or `override_cfg` is supplied - even if Triton won autotuning!
   Always pass explicit `platform="triton"` (or `override_cfg`) when isolating Triton, and verify which backend actually
   executed (a silently-taken XLA fallback looks like a perf regression).
 

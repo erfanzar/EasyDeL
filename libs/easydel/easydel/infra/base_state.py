@@ -1316,7 +1316,7 @@ class EasyDeLState(_PyTreeNode):
         model = spx.bind(self.graphdef, full_state)
         # `Module.__setattr__` bumps the graph-structure epoch even on
         # underscore-prefixed attrs, which fails inside any spx.jit trace
-        # (IllegalMutationError). The scope key is metadata only — bypass
+        # (IllegalMutationError). The scope key is metadata only - bypass
         # the spectrax setattr path so accessing `state.model` is pure.
         object.__setattr__(model, "_esurge_cache_scope_key", self.esurge_cache_scope_key)
         return tp.cast("EasyDeLBaseModule", model)

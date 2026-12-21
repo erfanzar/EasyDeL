@@ -4,7 +4,7 @@ Exact commands, env vars, IR-dump recipes, and profiler invocations for `.agents
 Lock GPU clocks before timing and use `.agents/skills/optimize-cuda-gpu/docs/reference/profiling.md` for the shared
 `nvidia-smi -lgc`, `ncu`, `nsys`, and `compute-sanitizer` reference.
 
-## 1. Timing & Benchmarking — `benchmark_suite.py` and `ejkernel.benchmarks.Benchmark`
+## 1. Timing & Benchmarking - `benchmark_suite.py` and `ejkernel.benchmarks.Benchmark`
 
 Always benchmark through ejKernel's JAX harnesses against `Platform.XLA` (and sibling GPU platforms when registered).
 Force `platform="triton"` or `EJKERNEL_BENCH_PLATFORMS=xla,triton` so `Executor._prefer_cuda_cfg` does not silently
@@ -68,21 +68,21 @@ EJKERNEL_PERSISTENT_CACHE_DIR=/tmp/ejk_triton_autotune_cache \
 
 Key env vars verified in `libs/ejkernel/ejkernel/`:
 
-- `EJKERNEL_AUTOTUNE_POLICY=heuristics|autotune` — controls `cache_miss_fallback` on operation executors.
-- `EJKERNEL_LOG_AUTOTUNE=1` — logs every candidate config + measured time and the winning `best_config` in `Tuner.autotune`
+- `EJKERNEL_AUTOTUNE_POLICY=heuristics|autotune` - controls `cache_miss_fallback` on operation executors.
+- `EJKERNEL_LOG_AUTOTUNE=1` - logs every candidate config + measured time and the winning `best_config` in `Tuner.autotune`
   (`libs/ejkernel/ejkernel/ops/config/selection.py`).
-- `EJKERNEL_AUTOTUNE_PROGRESS=1` — live tqdm bar (or `log_autotune_progress()` / `set_autotune_progress(True)`).
-- `EJKERNEL_PERSISTENT_CACHE_DIR` — overrides `~/ejkernel-presistent-cache/<op>.json`. Clear or isolate it when a code
+- `EJKERNEL_AUTOTUNE_PROGRESS=1` - live tqdm bar (or `log_autotune_progress()` / `set_autotune_progress(True)`).
+- `EJKERNEL_PERSISTENT_CACHE_DIR` - overrides `~/ejkernel-presistent-cache/<op>.json`. Clear or isolate it when a code
   change alters candidate timing so stale winners do not mask regressions.
-- `EJKERNEL_TRITON_SMEM_LIMIT` — shared-memory byte budget (default `99 * 1024`) used to prune Triton candidates in
+- `EJKERNEL_TRITON_SMEM_LIMIT` - shared-memory byte budget (default `99 * 1024`) used to prune Triton candidates in
   `libs/ejkernel/ejkernel/modules/operations/{flash_attention,blocksparse_attention}.py`.
-- `EJKERNEL_OPS_STAMP=hash|json` — stamps `Executor` scopes (`jax.named_call` / `jax.named_scope`) in JAX profiles and
+- `EJKERNEL_OPS_STAMP=hash|json` - stamps `Executor` scopes (`jax.named_call` / `jax.named_scope`) in JAX profiles and
   HLO.
 
 To verify which platform/config `Executor` actually chose without running the kernel, call
 `executor.choose_config(op, *args, platform="triton", **kwargs)`.
 
-## 3. What Triton Actually Emitted — `triton_call(..., debug=True)` & Disk Cache
+## 3. What Triton Actually Emitted - `triton_call(..., debug=True)` & Disk Cache
 
 `libs/ejkernel/ejkernel/callib/_triton_call.py` compiles directly via `code_gen.ast_to_ttir` ->
 `compile_ttir_inplace`, bypassing `triton.compile`, `~/.triton/cache`, `TRITON_KERNEL_DUMP=1`, and `TRITON_INTERPRET=1`.
@@ -100,7 +100,7 @@ What to verify in the dumped IR:
 
 - **TTGIR (`#ttg` / `#mma`):** confirm `tl.dot` lowered to tensor-core MMA layout (`#ttg.nvidia_mma` / `#mma`), not
   scalar FMA; confirm software pipelining (`num_stages`) emitted `async_copy_global_to_local` / `cp.async`.
-- **PTX:** check `.local` loads/stores (register spills — `.local` traffic inside the inner loop usually wipes out
+- **PTX:** check `.local` loads/stores (register spills - `.local` traffic inside the inner loop usually wipes out
   tiling gains) and verify `shared_mem_bytes` fits comfortably on the target SM.
 
 ejKernel Triton compilation disk-cache env vars (`libs/ejkernel/ejkernel/callib/_triton_call.py`):
@@ -113,7 +113,7 @@ ejKernel Triton compilation disk-cache env vars (`libs/ejkernel/ejkernel/callib/
 Warning: `_triton_kernel_source_hash` hashes only `fn.fn`, not nested `@triton.jit` helper functions. Keep
 `EJKERNEL_TRITON_CACHE_COMPILES=0` (or clear the cache dir) while iterating on kernel helpers.
 
-## 4. Hardware Counters — `ncu` (NVIDIA) and `rocprof` (AMD ROCm)
+## 4. Hardware Counters - `ncu` (NVIDIA) and `rocprof` (AMD ROCm)
 
 Always disable XLA GPU command buffers and preallocation when profiling JAX under `ncu` so individual Triton kernels
 appear cleanly and `ncu` does not OOM:

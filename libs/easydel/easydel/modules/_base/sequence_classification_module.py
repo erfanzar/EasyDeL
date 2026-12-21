@@ -219,7 +219,7 @@ class BaseSequenceClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         return getattr(self, self._score_head_name)
 
     def get_lm_head(self):
-        """Raise NotImplementedError — sequence classification models have no LM head."""
+        """Raise NotImplementedError - sequence classification models have no LM head."""
         raise NotImplementedError(
             f"SequenceClassification models use a classification head ({self._score_head_name}), not an lm_head."
         )

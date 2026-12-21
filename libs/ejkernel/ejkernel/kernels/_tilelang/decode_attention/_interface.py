@@ -136,7 +136,7 @@ def decode_attention(
         query: ``(batch, num_q_heads, head_dim)``.
         key_buffer: flat KV store ``(total_tokens, num_kv_heads, head_dim)``.
         value_buffer: flat KV store, same shape as ``key_buffer``.
-        req_to_tokens: page-table ``(batch, max_pages)`` — each entry is the
+        req_to_tokens: page-table ``(batch, max_pages)`` - each entry is the
             physical page index (int32 or int64).
         seq_lens: current sequence length per request ``(batch,)``.
         softmax_scale: ``QK^T`` multiplier; defaults to ``1/sqrt(head_dim)``.

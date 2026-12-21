@@ -139,7 +139,7 @@ class GdnSpecWindowStates(Kernel[GdnSpecWindowStatesConfig, Array]):
         call_args = (mixed_qkv, b, a, A_log, dt_bias, step_valid, recurrent_state)
         assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
 
-        # Head axis size — every sharded head count divides by it (validated by
+        # Head axis size - every sharded head count divides by it (validated by
         # the caller's head-sharding gate).
         head_axis = in_specs[-1][1] if in_specs[-1] is not None else None
         tp_size = int(mesh_axis_size(mesh, head_axis)) if head_axis is not None else 1

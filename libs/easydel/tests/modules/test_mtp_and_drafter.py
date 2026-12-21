@@ -13,7 +13,7 @@
 
 """Correctness tests for Qwen3.5 MTP + Gemma4 Assistant + speculative primitives.
 
-Standalone runner — not wired into pytest harness because the existing
+Standalone runner - not wired into pytest harness because the existing
 EasyDeL tester compares against torch HF impls that don't yet ship
 Gemma4Assistant. These tests focus on:
 
@@ -208,7 +208,7 @@ def test_mtp_forward_populates_aux_loss():
     model_on = Qwen3_5ForCausalLM(config=cfg_on, rngs=spx.Rngs(0), dtype=jnp.float32, param_dtype=jnp.float32)
     out_on = model_on(input_ids=ids)
     assert getattr(out_on, "aux_loss", None) is not None, (
-        "aux_loss is None with mtp_loss_coef>0 — MTP loss not folded into the trainer channel"
+        "aux_loss is None with mtp_loss_coef>0 - MTP loss not folded into the trainer channel"
     )
     assert float(out_on.aux_loss) > 0.0, f"MTP aux_loss should be positive, got {float(out_on.aux_loss)}"
     print(f"       mtp_loss_coef=0.3 -> outputs.aux_loss = {float(out_on.aux_loss):.4f}")
@@ -268,14 +268,14 @@ def test_mtp_head_receives_gradients():
     loss_on, mtp_norm_on, main_norm_on = measure(0.3)
     print(f"       coef=0.3:  loss={loss_on:.4f}  |grad(mtp.*)|={mtp_norm_on:.5f}  |grad(main)|={main_norm_on:.5f}")
     assert mtp_norm_on > 1e-6, (
-        f"MTP params got ZERO gradient with mtp_loss_coef=0.3 — the head would NOT train. |grad(mtp)|={mtp_norm_on}"
+        f"MTP params got ZERO gradient with mtp_loss_coef=0.3 - the head would NOT train. |grad(mtp)|={mtp_norm_on}"
     )
-    assert main_norm_on > 1e-6, "main model got zero gradient — something is wrong with the loss"
+    assert main_norm_on > 1e-6, "main model got zero gradient - something is wrong with the loss"
 
     loss_off, mtp_norm_off, main_norm_off = measure(0.0)
     print(f"       coef=0.0:  loss={loss_off:.4f}  |grad(mtp.*)|={mtp_norm_off:.5f}  |grad(main)|={main_norm_off:.5f}")
     assert mtp_norm_off < 1e-9, (
-        f"MTP params got NON-zero gradient with mtp_loss_coef=0 — opt-out is broken. |grad(mtp)|={mtp_norm_off}"
+        f"MTP params got NON-zero gradient with mtp_loss_coef=0 - opt-out is broken. |grad(mtp)|={mtp_norm_off}"
     )
     print("       => MTP head trains when coef>0, is frozen when coef=0 (real value_and_grad proof)")
 

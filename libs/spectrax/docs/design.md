@@ -36,9 +36,9 @@ preserve more than just weights.
 ### 3. State lives in `Variable` cells
 
 `Variable` is a reference cell holding an array. Subclasses tag their
-`default_kind` (the "collection name") — `Parameter` -> `"parameters"`,
+`default_kind` (the "collection name") - `Parameter` -> `"parameters"`,
 `Buffer` -> `"buffers"`, `LoraParameter` -> `"lora"`, `Fp8Meta` ->
-`"fp8_meta"`, etc. `State` is `{collection: {path: leaf}}` — flat,
+`"fp8_meta"`, etc. `State` is `{collection: {path: leaf}}` - flat,
 keyed, transparent.
 
 User-defined collections are a one-line subclass:
@@ -81,7 +81,7 @@ for the shared implementation.
 ### vs. Equinox
 
 Equinox makes modules **immutable frozen dataclasses** and treats them
-purely functionally — every update returns a new module. spectrax
+purely functionally - every update returns a new module. spectrax
 keeps the PyTorch-shaped mutating eager surface (you write
 `var.value = new_val`), and only crosses into functional territory when
 a transform activates. The trade-off: Equinox gets purity by fiat;

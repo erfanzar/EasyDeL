@@ -16,7 +16,7 @@
 
 These paths (vocab/token/block chunking and the LM-head-chunked FLCE) were
 migrated into ejkernel from EasyDeL so the chunked CE math lives in one place.
-The tests check loss / accuracy / weight-sum and — crucially — gradients
+The tests check loss / accuracy / weight-sum and - crucially - gradients
 (wrt logits, and wrt hidden + lm_head_weight for FLCE) against a plain dense
 reference, plus the public ``fused_cross_entropy`` dispatch.
 """
@@ -272,7 +272,7 @@ def test_flce_checkpoint_flag_toggles_remat_without_changing_numerics():
     assert _has_remat(jp_on), "checkpoint=True should rematerialize the chunk body"
     assert not _has_remat(jp_off), "checkpoint=False should NOT rematerialize"
 
-    # Checkpointing is a memory/compute tradeoff — values must be identical.
+    # Checkpointing is a memory/compute tradeoff - values must be identical.
     l_on, l_off = loss(hidden, W, True), loss(hidden, W, False)
     assert jnp.allclose(l_on, l_off, atol=1e-6)
     g_on = jax.grad(lambda h: loss(h, W, True))(hidden)

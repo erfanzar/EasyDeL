@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Data-parallel eSurge serving — N independent replicas behind one router.
+"""Data-parallel eSurge serving - N independent replicas behind one router.
 
 When a model fits comfortably on a chip subset, running several independent
 replicas and load-balancing across them beats sharding one copy over the
@@ -23,7 +23,7 @@ join-shortest-queue routing, and one OpenAI API server serves the group.
 Two ways to run it:
 
 1. ONE COMMAND (recommended). Let eLarge launch the replicas and the router
-   for you — see ``dp_replica_serve.yaml`` next to this file:
+   for you - see ``dp_replica_serve.yaml`` next to this file:
 
        python -m easydel.scripts.elarge --config dp_replica_serve.yaml
 

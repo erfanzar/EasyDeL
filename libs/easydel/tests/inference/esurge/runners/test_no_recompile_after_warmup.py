@@ -17,8 +17,8 @@
 The eSurge execution stack precompiles (num_tokens, padded_num_reqs) bucket
 variants and disables runtime compilation for them, but several auxiliary jits
 (greedy argmax fast path, sampler-output scatter, penalty-count rebuild) are
-plain ``jax.jit`` calls that would recompile *silently* — no error, only
-latency — if a refactor perturbed their static arguments or input shapes.
+plain ``jax.jit`` calls that would recompile *silently* - no error, only
+latency - if a refactor perturbed their static arguments or input shapes.
 
 This test drives a full greedy generation twice through the real runner +
 scheduler on the calling thread (JAX's lowering counters are thread-local, so

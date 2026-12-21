@@ -19,8 +19,8 @@ On SPMD meshes (pp=1, fsdp not ep-bound) ``_sparse_moe_call`` runs its
 The in/out specs historically listed only ``dp`` on the batch dimension, so on
 dp=1 / fsdp-dominant training meshes (e.g. v5p-2048 ``(1, 1, 64, 4, 4, 1)``)
 the entire global batch was replicated into every shard. The permuted dispatch
-buffer then materializes ``[B*S*k, H]`` per core — 137 GB at B=512, S=8192,
-k=8, H=2048 — and TPU compilation fails the int32 allocation bound
+buffer then materializes ``[B*S*k, H]`` per core - 137 GB at B=512, S=8192,
+k=8, H=2048 - and TPU compilation fails the int32 allocation bound
 (``jellyfish/bounds_check.cc: allocation_size_words <= int32_max``).
 
 The folded 3-D expert mesh (taken when pp>1 or fsdp/sp are ep-bound with
@@ -309,7 +309,7 @@ def test_indivisible_batch_drop_is_inference_gated():
     """The batch-spec drop for indivisible batches must only apply to inference traces.
 
     eSurge packs EVERY window (decode and prefill) as ``[1, N]`` tokens,
-    which cannot divide a ``(dp, fsdp)`` batch group — inside a
+    which cannot divide a ``(dp, fsdp)`` batch group - inside a
     ``set_inference_mode()`` or ``decode_mode_specs()`` scope the batch
     placement is dropped (batch-replicated execution, numerically
     identical). OUTSIDE inference the historical loud shard_map error must
@@ -337,7 +337,7 @@ def test_indivisible_batch_drop_is_inference_gated():
     assert bool(jnp.all(jnp.isfinite(out)))
 
     # eSurge prefill compiles trace inside set_inference_mode() WITHOUT the
-    # decode scope — the drop must engage there too.
+    # decode scope - the drop must engage there too.
     with block.config.mesh, set_inference_mode():
         out_prefill, _ = block(x)
     assert out_prefill.shape == x.shape

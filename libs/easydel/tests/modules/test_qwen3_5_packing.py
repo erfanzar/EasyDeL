@@ -17,7 +17,7 @@
 Qwen3.5 is a hybrid model: gated-delta-rule (GDR) linear-attention layers + full
 self-attention layers. When several documents are packed into one sequence (with a
 per-token ``segment_ids`` array), packed inference must be identical to running each
-document on its own — i.e. documents must NOT attend to, nor carry recurrent state
+document on its own - i.e. documents must NOT attend to, nor carry recurrent state
 from, one another:
 
 * full attention -> block-diagonal mask per document;
@@ -157,7 +157,7 @@ def test_gdr_packed_gradients_match_unpacked():
 
 def test_compute_loss_converts_segment_ids():
     """``compute_loss`` (the trainer entry) folds ``segment_ids`` into ``mask_info`` and
-    isolates packed documents — the path SFT/Distillation actually use."""
+    isolates packed documents - the path SFT/Distillation actually use."""
     model = _build(["linear_attention", "full_attention"])
     packed = np.array([[5, 9, 2, 7, 1, 3, 8, 4]], dtype="int32")
     seg = np.array([[0, 0, 0, 0, 0, 1, 1, 1]], dtype="int32")

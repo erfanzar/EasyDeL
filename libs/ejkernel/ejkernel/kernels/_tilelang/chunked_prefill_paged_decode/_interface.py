@@ -24,7 +24,7 @@ thread-safely in ``_CHUNKED_FFI_CACHE``.  The kernel requires:
   float32).
 * All metadata tensors (``kv_lens``, ``block_tables``, ``query_start_loc``)
   to be int32.
-* ``causal=True`` — the kernel is hardcoded for causal attention.
+* ``causal=True`` - the kernel is hardcoded for causal attention.
 * ``num_q_heads`` divisible by ``num_kv_heads`` (GQA).
 """
 
@@ -194,7 +194,7 @@ def chunked_prefill_paged_decode(
         softmax_aux: optional per-query-head attention-sink pre-softmax
             logit, ``(num_q_heads,)``.  ``None`` disables sinks.
         softmax_scale: ``QK^T`` multiplier; defaults to ``1/sqrt(head_dim)``.
-        causal: must be ``True`` — the kernel only implements causal attention.
+        causal: must be ``True`` - the kernel only implements causal attention.
         sliding_window: optional left-context window size.  ``None`` means no
             window (full causal).
         logits_soft_cap: optional ``cap * tanh(logits / cap)`` soft cap.

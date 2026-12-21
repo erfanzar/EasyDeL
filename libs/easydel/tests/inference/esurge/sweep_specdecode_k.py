@@ -58,7 +58,7 @@ def step_break(runner, ntrials, verify_steps, k):
 
 def main():
     print("=" * 90)
-    print("MTP num_draft_tokens SWEEP — Qwen3.6-27B tp=4 bf16 fast-path (default)")
+    print("MTP num_draft_tokens SWEEP - Qwen3.6-27B tp=4 bf16 fast-path (default)")
     print(f"KS={KS} max_new={B.MAX_NEW} max_model_len={B.MAX_MODEL_LEN} trials={TRIALS}")
     print("=" * 90)
     model, ckpt = B.load_model()
@@ -115,7 +115,7 @@ def main():
         gc.collect()
 
     print("\n\n" + "=" * 118)
-    print("SWEEP RESULTS — Qwen3.6-27B tp=4 bf16 fast-path")
+    print("SWEEP RESULTS - Qwen3.6-27B tp=4 bf16 fast-path")
     print("=" * 118)
     print(
         f"baseline greedy  : {bg_tps:7.2f} tok/s   per-step total={bg_break['total']:.2f}ms fwd={bg_break['fwd']:.2f}ms"

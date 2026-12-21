@@ -35,7 +35,7 @@ def _split_params_rest(state: State) -> tuple[State, State]:
         state: The full module state.
 
     Returns:
-        ``(params_state, rest_state)`` — each a :class:`State` with
+        ``(params_state, rest_state)`` - each a :class:`State` with
         the corresponding subset of collections.
     """
     raw = state.raw()
@@ -65,7 +65,7 @@ def _get_fused_fwd_bwd_jit(
 
         ``x_bwd`` is the saved activation for mb ``B`` (captured during
         its earlier forward); the runtime still manages saved_inputs /
-        recv_cots / grad_accum the same way — only the dispatch count
+        recv_cots / grad_accum the same way - only the dispatch count
         changes.
 
     Args:
@@ -223,7 +223,7 @@ def _accumulate_state(acc, add):
 
     Defined at module scope so JAX's trace cache hits across every
     ``sxcall`` call and across every stage with matching pytree
-    shape — eliminates the per-call re-trace cost that previously
+    shape - eliminates the per-call re-trace cost that previously
     dominated step time at small batch sizes.
 
     Args:
@@ -304,7 +304,7 @@ def _zeros_like_state(state):
     """Module-level cached ``zeros_like`` over a State pytree.
 
     Replaces the per-call ``jax.tree.map(jnp.zeros_like, sp)`` which
-    issued one eager dispatch per parameter leaf — ~0.3 ms each on
+    issued one eager dispatch per parameter leaf - ~0.3 ms each on
     TPU, easily 60+ ms per step on medium models.
 
     Args:

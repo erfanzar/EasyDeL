@@ -241,7 +241,7 @@ def _check_invariant_equal(a: State, b: State) -> None:
     user's body added or removed entries from the supposedly-invariant
     portion of the module state across iterations / branches. Only the
     key set is compared because value equality on tracers is undefined
-    during JAX tracing — per-leaf identity is checked separately by
+    during JAX tracing - per-leaf identity is checked separately by
     :func:`~spectrax.transforms.split_merge.assert_state_unchanged`.
 
     Args:

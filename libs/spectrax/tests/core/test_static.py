@@ -29,7 +29,7 @@ def test_static_equality_structural():
 
 
 def test_static_not_equal_to_bare_value():
-    """``Static(x) != x`` — the wrapper is a distinct type."""
+    """``Static(x) != x`` - the wrapper is a distinct type."""
     assert Static(1) != 1
     assert Static("a") != "a"
 

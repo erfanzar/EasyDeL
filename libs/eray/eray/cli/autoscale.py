@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`eray autoscale` — Ray cluster-launcher configs for elastic TPU clusters.
+"""`eray autoscale` - Ray cluster-launcher configs for elastic TPU clusters.
 
 Generates per-zone launcher YAMLs (all-spot by default; every TPU node type
 carries the eray-canonical resource labels so the pool scheduler works) and
@@ -50,22 +50,22 @@ def _pick_profile(profiles: list, *, verb: str):
 
     Raises:
         click.ClickException: No profiles exist, or no selection was made
-            (e.g. stdin has nothing left to read — a non-interactive call).
+            (e.g. stdin has nothing left to read - a non-interactive call).
     """
     if not profiles:
-        raise click.ClickException("no generated profiles found — run `eray autoscale generate` first.")
+        raise click.ClickException("no generated profiles found - run `eray autoscale generate` first.")
     if len(profiles) == 1:
         profile = profiles[0]
-        info(f"one profile found: {profile.name} — using it.")
+        info(f"one profile found: {profile.name} - using it.")
         return profile
-    click.echo(f"Multiple profiles found — choose one to {verb}:")
+    click.echo(f"Multiple profiles found - choose one to {verb}:")
     for idx, profile in enumerate(profiles, start=1):
         click.echo(f"  {idx}) {profile.name}  ({profile.zone or '?'}, {profile.project or '?'})")
     try:
         choice = click.prompt("select", type=click.IntRange(1, len(profiles)))
     except click.Abort:
         raise click.ClickException(
-            "no profile selected — pass a profile name explicitly (non-interactive session?)."
+            "no profile selected - pass a profile name explicitly (non-interactive session?)."
         ) from None
     return profiles[choice - 1]
 
@@ -76,7 +76,7 @@ def _upsert_launcher_record(profile, *, state: str, stamp: str, head_ip: str | N
     Args:
         profile: The `AutoscaleProfile` that was acted on.
         state: New `ClusterRecord.state` (``"HEALTHY"`` or ``"DOWN"``).
-        stamp: Which timestamp field to stamp with now — ``"last_up_ts"`` or
+        stamp: Which timestamp field to stamp with now - ``"last_up_ts"`` or
             ``"last_down_ts"``.
         head_ip: Best-effort head IP (`up` only; `down` leaves it as-is).
     """
@@ -105,7 +105,7 @@ def _upsert_launcher_record(profile, *, state: str, stamp: str, head_ip: str | N
         if head_ip is not None:
             r.head_ip = head_ip
         if stamp == "last_up_ts":
-            # A fresh bring-up invalidates any earlier "died at T" history —
+            # A fresh bring-up invalidates any earlier "died at T" history -
             # otherwise a live cluster can flash DOWN/"died ... ago" if the
             # GCE probe runs before the new head instance is discoverable.
             r.last_down_ts = None
@@ -133,7 +133,7 @@ def launcher_row_status(
             None.
 
     Returns:
-        ``(status, since)`` display strings — status is either a live GCE
+        ``(status, since)`` display strings - status is either a live GCE
         instance status (``RUNNING``, ``STAGING``, ...), ``"DOWN"``, or the
         fallback `state`; since is "up <duration>", "died <duration> ago",
         "?" (status known, age unknown), or "-".
@@ -305,7 +305,7 @@ def _autoscale_up(config, profiles_dir, yes):
     path = _resolve_or_pick_profile(config, profiles_dir, verb="bring up")
 
     if not yes:
-        click.confirm(f"ray up {path} — create/update this cluster?", abort=True)
+        click.confirm(f"ray up {path} - create/update this cluster?", abort=True)
     try:
         ray_up(path, yes=True)
     except Exception as exc:
@@ -321,7 +321,7 @@ def _autoscale_up(config, profiles_dir, yes):
     try:
         head_ip = launcher_head_ip(path)
     except Exception as exc:
-        warning(f"could not resolve head IP ({exc}); registering without it — `eray dashboard ls` will show '-'.")
+        warning(f"could not resolve head IP ({exc}); registering without it - `eray dashboard ls` will show '-'.")
     _upsert_launcher_record(profile, state="HEALTHY", stamp="last_up_ts", head_ip=head_ip)
 
 
@@ -341,7 +341,7 @@ def _autoscale_down(config, profiles_dir, yes):
     path = _resolve_or_pick_profile(config, profiles_dir, verb="tear down")
 
     if not yes:
-        click.confirm(f"ray down {path} — terminate this cluster's nodes?", abort=True)
+        click.confirm(f"ray down {path} - terminate this cluster's nodes?", abort=True)
     try:
         ray_down(path, yes=True)
     except Exception as exc:
@@ -364,7 +364,7 @@ def _autoscale_status(config, profiles_dir, as_json):
     """Show launcher clusters: every known profile, or one cluster's detail.
 
     \b
-    With no CONFIG: a table of every generated/registered profile —
+    With no CONFIG: a table of every generated/registered profile -
     zone, live status (a GCE instance-label probe), head, and how long
     it's been up (or when it went down). With CONFIG: one cluster's
     head + resource-usage detail (today's behavior, unchanged).
@@ -395,7 +395,7 @@ def _autoscale_status(config, profiles_dir, as_json):
         click.echo(json_lib.dumps(rows, indent=2))
         return
     if not rows:
-        info("no profiles found — run `eray autoscale generate` first.")
+        info("no profiles found - run `eray autoscale generate` first.")
         return
     print_table(rows)
 

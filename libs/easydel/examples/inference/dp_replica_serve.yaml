@@ -5,7 +5,7 @@
 # eLarge carves this host's TPU chips into one replica per mesh `dp` unit
 # (each its own JAX world on a contiguous chip subset), then starts a
 # routed OpenAI API server in front of them. The replica count comes from
-# `sharding.axis_dims` dp — here dp=2, so two replicas — and each replica's
+# `sharding.axis_dims` dp - here dp=2, so two replicas - and each replica's
 # own mesh collapses dp to 1 (tp fills its chip subset). Validated on a
 # v5p-8: two replicas x two chips, coherent chat + concurrent load spread
 # across both replicas.
@@ -29,7 +29,7 @@ config:
   sharding:
     # Canonical 6-axis mesh. `dp` = replica count (peeled into independent
     # processes); the remaining axes shard WITHIN each replica's carved chip
-    # subset — `tp=-1` fills it, and `pp>1` would pipeline-shard a large
+    # subset - `tp=-1` fills it, and `pp>1` would pipeline-shard a large
     # model across the subset. Here: 2 replicas, tp filling each.
     axis_dims: [1, 2, 1, 1, -1, 1]
     axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"]

@@ -281,7 +281,7 @@ def _ring_flash_attention_bwd(
         do: Output gradient tensor, same shape as queries.
 
     Returns:
-        Tuple ``(dq, dk, dv, None, None)`` — gradients for query, key, value;
+        Tuple ``(dq, dk, dv, None, None)`` - gradients for query, key, value;
         ``None`` for attention_mask and bias which are non-differentiable.
     """
     q, k, v, bias, attention_mask, o, lse, dropout_seed_res = res

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Bare-bones SPMD pipeline-parallel reference.
 
-Pure JAX — no spectrax abstractions. Serves as the floor for what
+Pure JAX - no spectrax abstractions. Serves as the floor for what
 our :func:`spectrax.pipeline.spmd_run` should achieve: stack per-stage
 params, shard them along the pipeline axis of a mesh, write a plain
 ``jax.jit`` over an unrolled microbatch loop, and let XLA schedule the
@@ -106,9 +106,9 @@ def build_step(n_stages, n_blocks_per_stage, n_heads, microbatches):
     """Return a jitted ``(stacked_params, x_mb, y_mb) -> (loss, grads)`` step.
 
     ``stacked_params``: pytree where every leaf has a leading axis of
-    size ``n_stages`` — must be sharded along that axis on the
+    size ``n_stages`` - must be sharded along that axis on the
     pipeline mesh axis. Each microbatch threads through every stage
-    by indexing ``stacked_params[s]`` at static offset ``s`` — XLA
+    by indexing ``stacked_params[s]`` at static offset ``s`` - XLA
     places each indexed slice on the device that holds it and inserts
     the cross-stage transfer automatically.
 
@@ -202,7 +202,7 @@ def init_stacked_params(cfg, key):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, run the benchmark, print the summary."""
+    """CLI entry point - parse args, run the benchmark, print the summary."""
     parser = argparse.ArgumentParser(description="Bare-bones SPMD pipeline benchmark")
     parser.add_argument("--model-size", choices=["300m", "1b", "5b", "7b"], default="300m")
     parser.add_argument("--n-stages", type=int, default=4)

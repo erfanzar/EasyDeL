@@ -371,7 +371,7 @@ def repeat_sort_activations(
     repeat is a ``[tokens * top_k, H]`` buffer that XLA keeps (and that a remat recomputes) before the sorting gather.
     Here the forward gathers each sorted row straight from its token (``inputs[sort_indices // repeats]``); the tangent
     is the literal repeat followed by :func:`sort_activations_custom`, so reverse mode is an inverse-permutation gather
-    of the cotangent followed by a sum over each token's ``repeats`` copies — the same backward as the literal form,
+    of the cotangent followed by a sum over each token's ``repeats`` copies - the same backward as the literal form,
     with no scatter. Forward and reverse mode, higher derivatives and ``vmap`` all work. Values are bit-identical to
     the literal form (rows are moved, not computed).
 
@@ -971,8 +971,8 @@ def get_all_to_all_params(
             shard to the shard owning their expert); ``False`` computes the
             combine direction (expert outputs travel back to the tokens' home
             shards). The combine is the same exchange with the traffic matrix
-            transposed: ``matrix[i, j]`` — rows batch shard *i* sends expert
-            shard *j* at dispatch — becomes the rows *j* returns to *i*.
+            transposed: ``matrix[i, j]`` - rows batch shard *i* sends expert
+            shard *j* at dispatch - becomes the rows *j* returns to *i*.
             Transposition is a no-op for the 1-D replicated-batch layout, so
             this flag only matters when ``is_batch_sharded=True``.
 
@@ -1186,7 +1186,7 @@ def ep_batch_receive_buffer_rows(
     one destination). A token's ``k`` chosen experts are distinct, so a
     single token can contribute at most ``min(k, local_expert_size)`` rows
     to any one shard, which tightens the bound to
-    ``ep_size * local_tokens * min(k, local_expert_size)`` — MaxText's
+    ``ep_size * local_tokens * min(k, local_expert_size)`` - MaxText's
     ``min(ep, num_experts / k)`` worst-case factor expressed in integer
     arithmetic. Balanced routing fills only ``local_tokens * k`` of these
     rows; the slack tail is zero-filled and masked out of every grouped
@@ -1218,7 +1218,7 @@ def chunk_group_sizes(
     ``[group_starts[e], group_ends[e])``, returns how many of each expert's
     rows fall inside the chunk ``[chunk_offset, chunk_offset + chunk_rows)``.
     Rows past ``group_ends[-1]`` (buffer padding/slack) fall outside every
-    group and are counted by none — exactly what grouped matmul needs so it
+    group and are counted by none - exactly what grouped matmul needs so it
     never writes the tail. Used by the ep-carries-batch chunked FFN scan,
     where chunk boundaries cut through the ragged expert groups.
 
@@ -1856,8 +1856,8 @@ def get_moe_partition_spec(
     axis, tensor dim along TP) and "expert tensor" mode (experts spread
     across TP). Two weight orientations are supported:
 
-    * Column-wise (wi/wu kernels) — partitions the intermediate (output) dim.
-    * Row-wise (wd kernel) — partitions the intermediate (input) dim.
+    * Column-wise (wi/wu kernels) - partitions the intermediate (output) dim.
+    * Row-wise (wd kernel) - partitions the intermediate (input) dim.
 
     Args:
         runtime_sharding_resolver: Runtime sharding resolver providing semantic

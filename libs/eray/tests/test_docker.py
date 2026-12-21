@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.docker — DockerConfig and command generation."""
+"""Tests for eray.docker - DockerConfig and command generation."""
 
 from eray.docker.config import DockerConfig, make_docker_run_command
 

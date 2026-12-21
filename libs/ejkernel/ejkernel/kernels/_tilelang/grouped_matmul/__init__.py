@@ -19,7 +19,7 @@ the same underlying kernel via :mod:`._interface`.
 
 Exports:
     grouped_matmul: Grouped matmul (v1).
-    grouped_matmulv2: Grouped matmul (v2 — identical kernel to v1).
+    grouped_matmulv2: Grouped matmul (v2 - identical kernel to v1).
 """
 
 from ._interface import grouped_matmul

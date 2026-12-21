@@ -8,7 +8,7 @@ description: Prepare (and optionally publish) a release of an EasyDeL workspace 
 Prepare (and, only after explicit user confirmation, publish) a release for one of the 7 uv-workspace packages:
 `easydel`, `spectrax`, `ejkernel`, `eformer`, `eray`, `surgecore`, or `eyvan`.
 
-Follow `.agents/skills/release-workspace/SKILL.md` as the governing skill. The flow has two explicit stages — nothing
+Follow `.agents/skills/release-workspace/SKILL.md` as the governing skill. The flow has two explicit stages - nothing
 leaves the machine in Stage 1.
 
 ## Stage 0: Pre-Flight Checks
@@ -49,7 +49,7 @@ leaves the machine in Stage 1.
    `libs/surgecore/Cargo.lock` for `surgecore`), syncs exact `==` sibling pins in `libs/easydel/pyproject.toml` (or
    refreshes `libs/easydel/README.md` for `easydel`), runs `uv lock`, and creates the local release commit.
 
-## Stage 2: Publish (Outward-Facing — Confirm With User First)
+## Stage 2: Publish (Outward-Facing - Confirm With User First)
 
 - **Sibling-before-`easydel` ordering rule (`WORKSPACE.md`)**: `libs/easydel/pyproject.toml` pins exact sibling
   versions (`==`), so any bumped companion library (`spectrax`, `ejkernel`, `eformer`, `eray`, `surgecore`, or `eyvan`)

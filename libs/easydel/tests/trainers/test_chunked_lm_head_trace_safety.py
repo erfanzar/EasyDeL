@@ -182,7 +182,7 @@ def test_chunked_lm_head_no_trace_error(tie, gc, path_name, factory):
 
     grad_norm = jnp.sqrt(sum(jnp.sum(g**2) for g in jax.tree_util.tree_leaves(grads)))
     assert jnp.isfinite(grad_norm), f"Non-finite grad norm: {float(grad_norm)}"
-    assert float(grad_norm) > 0.0, "Zero gradients — projection is likely broken"
+    assert float(grad_norm) > 0.0, "Zero gradients - projection is likely broken"
 
 
 def test_make_lm_head_fn_matches_compute_lm_logits():

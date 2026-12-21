@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.cli — CLI entry point, click commands, and TPU logic."""
+"""Tests for eray.cli - CLI entry point, click commands, and TPU logic."""
 
 import json
 import subprocess
@@ -521,7 +521,7 @@ class TestResolveAddress:
     def test_auto_detects_a_lone_gcs_tunnel(self):
         import eray.provision.tunnel as tunnel_module
 
-        # local port isn't 6379 (6379 was busy) — must use the actual port
+        # local port isn't 6379 (6379 was busy) - must use the actual port
         tunnel_module.open_tunnel(
             "c1-gcs",
             [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -538,7 +538,7 @@ class TestResolveAddress:
     def test_a_dashboard_tunnel_is_not_a_gcs_tunnel(self):
         import eray.provision.tunnel as tunnel_module
 
-        # only a dashboard tunnel (8265) open — no GCS address to resolve
+        # only a dashboard tunnel (8265) open - no GCS address to resolve
         tunnel_module.open_tunnel(
             "c1", [sys.executable, "-c", "import time; time.sleep(30)"], kind="qr", local_port=55084, remote_port=8265
         )
@@ -712,7 +712,7 @@ def _cluster_status(cluster_usage, *, active=None, idle=None, pending=None):
 
 class TestResourceUsage:
     """`resource_usage` reads the autoscaler status (used/total per resource)
-    over GCS — no `ray.init` driver handshake (which can't complete over a
+    over GCS - no `ray.init` driver handshake (which can't complete over a
     single tunneled port). Falls back to the dashboard state API (totals
     only) on non-autoscaler clusters."""
 
@@ -988,7 +988,7 @@ class TestConnectResult:
 
 
 class TestWaitForCluster:
-    """_wait_for_cluster polls the dashboard HTTP state API — never ray.init().
+    """_wait_for_cluster polls the dashboard HTTP state API - never ray.init().
 
     A driver handshake would require the operator's Python/Ray versions to
     match the cluster's, which fails whenever the watcher box connects a
@@ -1051,7 +1051,7 @@ class TestWaitForCluster:
         from eray.cli.tpu import _wait_for_cluster
 
         monkeypatch.setattr(tpu_module, "RAY_READINESS_POLL_S", 0.05)
-        # Port from a server we immediately shut down — nothing listens.
+        # Port from a server we immediately shut down - nothing listens.
         ports = []
         server = self._serve([], ports)
         server.shutdown()

@@ -26,7 +26,7 @@ def summary(module: Module, *example_inputs: object, **example_kwargs: object) -
     """Return a deterministic multi-line text summary of ``module``.
 
     The report lists every live :class:`~spectrax.Variable` (after
-    deduplication by ``ref_id`` — shared variables are reported once
+    deduplication by ``ref_id`` - shared variables are reported once
     under their canonical path) with five columns: ``path``, ``class``,
     ``kind`` (collection), ``shape``, and ``dtype``. The footer prints
     aggregate scalar counts split as ``parameters`` (from the
@@ -67,7 +67,7 @@ def summary(module: Module, *example_inputs: object, **example_kwargs: object) -
         else:
             total_buffers += n
 
-    lines = [f"{type(module).__name__} — {len(rows)} variables"]
+    lines = [f"{type(module).__name__} - {len(rows)} variables"]
     if example_inputs or example_kwargs:
         try:
             prev = _inside_transform()

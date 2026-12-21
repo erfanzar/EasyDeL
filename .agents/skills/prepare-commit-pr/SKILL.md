@@ -26,7 +26,7 @@ Use this for commit and PR hygiene. For code review, load `.agents/skills/review
 ## Checks
 
 Run focused tests selected via `.agents/skills/test-workspace/SKILL.md` for the touched packages. Never report a CPU run
-of a computation test as validation — if no accelerator is available, state **unverified on hardware**.
+of a computation test as validation - if no accelerator is available, state **unverified on hardware**.
 
 Run workspace gates:
 
@@ -38,7 +38,7 @@ uv run pre-commit run --all-files
 
 Pre-commit caveats from `.pre-commit-config.yaml`:
 
-- Auto-fixing hooks return `Failed` when they rewrite files — inspect the diff, restage intended edits, and rerun. Do
+- Auto-fixing hooks return `Failed` when they rewrite files - inspect the diff, restage intended edits, and rerun. Do
   not add `uv run` inside hook entries.
 - `check-easydel-imports` runs `jax.devices()` with `JAX_PLATFORMS=''` and can fail or block if another process holds
   the `libtpu` lock.
@@ -63,7 +63,7 @@ Version bumps for all 7 workspace packages go through:
 scripts/release.sh <easydel|spectrax|ejkernel|eformer|eray|surgecore|eyvan> <new-version> [--dry-run]
 ```
 
-Never hand-edit versions or sibling dependency pins — see `.agents/skills/release-workspace/SKILL.md` (including the
+Never hand-edit versions or sibling dependency pins - see `.agents/skills/release-workspace/SKILL.md` (including the
 mandatory sibling-before-`easydel` PyPI publish order).
 
 The 6 standalone mirrors (`spectrax` -> `erfanzar/Spectrax`, `ejkernel` -> `erfanzar/ejkernel`, `eformer` ->
@@ -83,5 +83,5 @@ scripts/subtree-sync.sh auto             # push out-of-date mirrors
   release notes.
 - PR summaries should cover: changed package surfaces, behavioral changes, exact tests run, skipped hardware or
   end-to-end checks, and release/migration notes when relevant.
-- Keep claims aligned with actual verification — never claim TPU/GPU, eSurge, checkpoint, or benchmark validation unless
+- Keep claims aligned with actual verification - never claim TPU/GPU, eSurge, checkpoint, or benchmark validation unless
   that path actually ran on target hardware.

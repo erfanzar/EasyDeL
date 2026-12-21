@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek Sparse Attention (DSA) — Pallas TPU interface.
+"""DeepSeek Sparse Attention (DSA) - Pallas TPU interface.
 
 Two-phase implementation:
   Phase 1 (XLA): Lightning Indexer selects top-k tokens.

@@ -8,7 +8,7 @@ This module provides functional :func:`layer_norm` (Ba et al., 2016) and
 :func:`rms_norm` (Zhang & Sennrich, 2019). Both reduce over a single
 *feature* axis (``axis=-1`` by default) and return an array of the same
 shape and dtype as the input. Affine parameters are passed in by the
-caller — the SpectraX modules in :mod:`spectrax.nn.norm` wrap these
+caller - the SpectraX modules in :mod:`spectrax.nn.norm` wrap these
 functions and supply learnable parameters.
 """
 

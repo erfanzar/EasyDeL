@@ -3,7 +3,7 @@
 Regression test for a compile/cache poisoning bug: ``VlmPrefillHelper``'s
 image/video feature closures were jitted over ``model`` directly, baking the
 whole vision tower into the compiled program as captured constants. On real
-VLMs that made every vision-bucket executable gigabytes large — slow to
+VLMs that made every vision-bucket executable gigabytes large - slow to
 compile, and its persistent compilation-cache entries exceeded protobuf's 2 GB
 parse limit, crashing (SIGILL) any later process that read the cache.
 

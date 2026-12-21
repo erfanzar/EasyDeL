@@ -591,23 +591,23 @@ def format_reclaim_status(workload: object, *, now: datetime | None = None) -> s
     if state is ws.CHECKPOINTING or (requested_by and state in {ws.RUNNING, ws.DISPATCHING, ws.LEASED}):
         by_part = f" (requested by {requested_by})" if isinstance(requested_by, str) and requested_by.strip() else ""
         policy_part = {
-            "requeue": " — will requeue automatically",
-            "stop": " — will stop after checkpoint",
+            "requeue": " - will requeue automatically",
+            "stop": " - will stop after checkpoint",
         }.get(policy, "")
         if remaining is not None:
-            return f"Reclaiming borrowed capacity{by_part} — checkpoint deadline in {remaining}{policy_part}"
+            return f"Reclaiming borrowed capacity{by_part} - checkpoint deadline in {remaining}{policy_part}"
         if by_part or "reclaim" in reason_text.lower():
-            return f"Reclaiming borrowed capacity{by_part} — checkpointing before releasing capacity{policy_part}"
+            return f"Reclaiming borrowed capacity{by_part} - checkpointing before releasing capacity{policy_part}"
         return None
 
     if state in {ws.PENDING, ws.ADMITTED} and (deadline is not None or "reclaim" in reason_text.lower()):
         from_match = _RECLAIM_FROM.search(reason_text)
         from_part = f" from {from_match.group(1)}" if from_match else ""
         if remaining is not None:
-            return f"Reclaiming borrowed capacity{from_part} — checkpoint deadline in {remaining}"
+            return f"Reclaiming borrowed capacity{from_part} - checkpoint deadline in {remaining}"
         if reason_text.lower().startswith("reclaiming"):
             return reason_text
-        return f"Reclaiming borrowed capacity — {reason_text}" if reason_text else "Reclaiming borrowed capacity"
+        return f"Reclaiming borrowed capacity - {reason_text}" if reason_text else "Reclaiming borrowed capacity"
     return None
 
 

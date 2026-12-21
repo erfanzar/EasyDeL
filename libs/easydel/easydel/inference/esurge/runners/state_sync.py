@@ -219,7 +219,7 @@ class SequenceStateSync:
         # 3) Remove preempted requests from buffer.
         # Only remove requests the scheduler explicitly preempted (evicted from
         # running to waiting). Running requests that were merely skipped due to
-        # token budget exhaustion still hold valid rows and pages — removing them
+        # token budget exhaustion still hold valid rows and pages - removing them
         # would force re-insertion next cycle and trigger "No free sequence row
         # in target DP shard" errors when shard rows are full.
         for req_id in sorted(scheduler_output.preempted_req_ids):

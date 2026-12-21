@@ -293,7 +293,7 @@ class Attention(Kernel[AttentionConfig, tuple[Array, Array]]):
 
     @staticmethod
     def _heuristic_weights_block(seq_len: int) -> int:
-        """Operation-side dense-weights tile heuristic — single source of truth.
+        """Operation-side dense-weights tile heuristic - single source of truth.
 
         Mirrors the historical kernel-side ladder verbatim.
         """
@@ -340,7 +340,7 @@ class Attention(Kernel[AttentionConfig, tuple[Array, Array]]):
         The sweep crosses both spaces, with shape-aware pruning:
 
         * FA tiles ∈ {64, 128, 256} pruned by seq_len and head_dim.
-        * Weights tiles ∈ {32, 64} — smaller than FA because the dense
+        * Weights tiles ∈ {32, 64} - smaller than FA because the dense
           ``(Sq, Sk)`` matrix is the bottleneck.
         * ``num_warps`` ∈ {4, 8}, ``num_stages`` ∈ {2, 3}.
 

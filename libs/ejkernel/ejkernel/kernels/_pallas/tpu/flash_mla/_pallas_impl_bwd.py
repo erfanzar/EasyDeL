@@ -83,7 +83,7 @@ def _flash_mla_dkv_kernel(
     """Pallas kernel for computing ``dk_nope``, ``dv``, and optionally ``db_k``.
 
     Grid: ``(batch, q_heads, kv_len // block_k, seq_q // block_q)``.
-    Axis 3 (q_blocks) is "arbitrary" — iterates over query blocks in order,
+    Axis 3 (q_blocks) is "arbitrary" - iterates over query blocks in order,
     accumulating ``dk_nope`` and ``dv`` in VMEM scratch per KV block, then
     stores when ``q_seq_index == q_seq_len // block_q - 1``.
 
@@ -100,11 +100,11 @@ def _flash_mla_dkv_kernel(
         bq_tile_ref: Optional [1, block_q, rope_dim].
         bk_tile_ref: Optional [1, block_k, rope_dim].
         bias_tile_ref: Optional [1, 1, block_q, block_k].
-        l_tile_ref, m_tile_ref: [1, 1, block_q, MIN_BLOCK_SIZE] — residuals.
+        l_tile_ref, m_tile_ref: [1, 1, block_q, MIN_BLOCK_SIZE] - residuals.
         do_tile_ref: [1, 1, block_q, v_head_dim].
         di_tile_ref: [1, 1, block_q, MIN_BLOCK_SIZE].
-        dk_tile_ref: [1, 1, block_k, d_nope] — output.
-        dv_tile_ref: [1, 1, block_k, v_head_dim] — output.
+        dk_tile_ref: [1, 1, block_k, d_nope] - output.
+        dv_tile_ref: [1, 1, block_k, v_head_dim] - output.
         db_k_tile_ref: [1, 1, block_k, rope_dim] output (or None).
         dk_scratch_ref, dv_scratch_ref, db_k_scratch_ref: VMEM accumulators.
         rope_mode: ROPE_NONE / ROPE_FUSED / ROPE_DECOUPLED.
@@ -493,7 +493,7 @@ def _flash_mla_dq_kernel(
     """Pallas kernel for computing ``dq`` and optionally ``dbias`` / ``db_q``.
 
     Grid: ``(batch, q_heads, seq_q // block_q, kv_len // block_k)``.
-    Axis 3 (kv_blocks) is "arbitrary" — iterates over KV blocks accumulating
+    Axis 3 (kv_blocks) is "arbitrary" - iterates over KV blocks accumulating
     ``dq`` in VMEM scratch, then stores when
     ``kv_seq_index == kv_seq_len // block_k - 1``.
 
@@ -511,7 +511,7 @@ def _flash_mla_dq_kernel(
         l_tile_ref, m_tile_ref: [1, 1, block_q, MIN_BLOCK_SIZE] residuals.
         do_tile_ref: [1, 1, block_q, v_head_dim].
         di_tile_ref: [1, 1, block_q, MIN_BLOCK_SIZE].
-        dq_tile_ref: [1, 1, block_q, q_head_dim] — output.
+        dq_tile_ref: [1, 1, block_q, q_head_dim] - output.
         dbias_tile_ref: Optional [1, 1, block_q, block_k] bias grad output.
         db_q_tile_ref: Optional [1, 1, block_q, rope_dim] grad output.
         dq_scratch_ref, db_q_scratch_ref: VMEM accumulators.

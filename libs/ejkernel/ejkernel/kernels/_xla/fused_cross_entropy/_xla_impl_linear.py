@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused linear cross-entropy (FLCE) — the LM-head-chunked CE path.
+"""Fused linear cross-entropy (FLCE) - the LM-head-chunked CE path.
 
 Projects hidden states through the LM head in token-dimension chunks and computes
 cross-entropy per chunk, so the full ``[..., V]`` logit tensor is **never**
-materialised — only ``[..., chunk, V]`` lives at a time. Each chunk body is
+materialised - only ``[..., chunk, V]`` lives at a time. Each chunk body is
 wrapped with :func:`jax.checkpoint`, so the backward recomputes its logits
 instead of storing them; gradients flow to the hidden states and (through the
 matmul / the ``lm_head_fn`` closure) to the LM-head weights.
@@ -86,7 +86,7 @@ def fused_linear_cross_entropy(
     """Token-chunked fused linear cross-entropy.
 
     Args:
-        hidden: Hidden states ``[..., T, H]`` — chunked along the token axis
+        hidden: Hidden states ``[..., T, H]`` - chunked along the token axis
             (``axis=-2``). Any number of earlier leading (e.g. batch) dims.
         targets: Token ids ``[..., T]`` (``hidden.shape[:-1]``).
         weights: Optional per-token weights ``[..., T]``.
@@ -111,7 +111,7 @@ def fused_linear_cross_entropy(
             ``32768``).
         checkpoint: When ``True`` (default) each chunk body is wrapped in
             :func:`jax.checkpoint` so the backward recomputes that chunk's
-            logits instead of storing them — the memory-bounded behaviour that
+            logits instead of storing them - the memory-bounded behaviour that
             makes FLCE worthwhile. Set ``False`` to keep the per-chunk logits
             live for the backward (faster, no recompute) when the ``[chunk, V]``
             residuals comfortably fit in memory.

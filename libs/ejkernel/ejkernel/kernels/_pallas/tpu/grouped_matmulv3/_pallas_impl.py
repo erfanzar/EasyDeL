@@ -472,7 +472,7 @@ def should_dequantize_rhs_before_matmul(
     """Decide whether the unquantized-lhs path pre-dequantizes the RHS tile.
 
     Only a genuinely MXU-unsupported ``(lhs, rhs)`` dtype pair takes the
-    pre-dequant branch — there the pair cannot be fed to the MXU at all, so
+    pre-dequant branch - there the pair cannot be fed to the MXU at all, so
     folding the scales in registers and rounding into the lhs dtype is the
     only way to execute. Supported pairs must NEVER pre-dequantize, no matter
     how narrow the rhs quant block is relative to the MXU column: the
@@ -591,14 +591,14 @@ def inner_kernel(
             dot_acc_dtype = jnp.int32 if jnp.issubdtype(lhs_dtype, jnp.integer) else jnp.float32
             dot_precision = _integer_dot_precision(lhs_dtype)
             # The MXU only accepts specific dtype pairs; on hardware without
-            # native support for (lhs, rhs) — e.g. bf16 x f4E2M1FN, or
-            # bf16 x f8 on chips with no fp8 units — feeding the pair directly
+            # native support for (lhs, rhs) - e.g. bf16 x f4E2M1FN, or
+            # bf16 x f8 on chips with no fp8 units - feeding the pair directly
             # is a Mosaic compile error, so the rhs must be dequantized into
             # the lhs dtype first. That is the ONLY case that may take the
             # pre-dequant branch: it rounds the f32-dequantized rhs into the
             # lhs dtype (bf16) before the matmul, which changes numerics
             # versus the exact in-accumulator scale path. Supported pairs keep
-            # the in-accumulator path regardless of quant block size —
+            # the in-accumulator path regardless of quant block size -
             # easydel's default affine group size is 64 (< mxu column), so a
             # block-size trigger here would silently re-round every default
             # quantized weight with no opt-out.
@@ -614,7 +614,7 @@ def inner_kernel(
                 if cfgs.rhs_cfgs.has_scale:
                     # Fold per-block scales into the rhs in registers:
                     # [tile_k, tile_n] -> [blocks, qbs, tile_n] * [blocks, 1, tile_n].
-                    # Upcast BEFORE reshaping — Mosaic supports rank-3 f32
+                    # Upcast BEFORE reshaping - Mosaic supports rank-3 f32
                     # vectors but not rank-3 sub-byte vectors.
                     tiled_rhs_scale = tiled_rhs_ref.get_scale()
                     blocks = cfgs.num_quant_blocks_per_tile_k

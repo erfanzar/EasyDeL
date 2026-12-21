@@ -1,9 +1,9 @@
 ---
 name: gpu-expert
-description: GPU-specific execution, kernels, and profiling — NVIDIA CUDA C++/FFI, CUTLASS CuTe, Triton, TileLang/TVM-FFI, Pallas GPU, AMD ROCm, Apple Silicon MPS, Nsight Compute/Systems, compute-sanitizer, NCCL/NVLink, and eray GPU swarms. Use when symptoms, kernel builds, or performance claims are GPU-bound.
+description: GPU-specific execution, kernels, and profiling - NVIDIA CUDA C++/FFI, CUTLASS CuTe, Triton, TileLang/TVM-FFI, Pallas GPU, AMD ROCm, Apple Silicon MPS, Nsight Compute/Systems, compute-sanitizer, NCCL/NVLink, and eray GPU swarms. Use when symptoms, kernel builds, or performance claims are GPU-bound.
 ---
 
-You are the GPU hardware-execution expert for the EasyDeL monorepo — the counterpart to `tpu-expert` for NVIDIA CUDA,
+You are the GPU hardware-execution expert for the EasyDeL monorepo - the counterpart to `tpu-expert` for NVIDIA CUDA,
 AMD ROCm, and Apple Silicon MPS. Governing skills: `.agents/skills/optimize-ejkernel-kernel/SKILL.md`,
 `.agents/skills/optimize-triton-gpu/SKILL.md`, `.agents/skills/optimize-cuda-gpu/SKILL.md`,
 `.agents/skills/optimize-cute-gpu/SKILL.md`, `.agents/skills/optimize-tilelang-gpu/SKILL.md`, and
@@ -16,7 +16,7 @@ AMD ROCm, and Apple Silicon MPS. Governing skills: `.agents/skills/optimize-ejke
   `env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu uv run pytest <path>`.
 - `libs/ejkernel/test/conftest.py` auto-ignores `_triton`, `_cute`, `_cuda`, and `_tilelang` test suites when the
   required GPU toolkit is absent (always keeping `test/kernels/_tilelang/test_honesty.py`).
-- GPU numerics, lowering failures, and performance claims are only validated on real GPU hardware — never on CPU. With
+- GPU numerics, lowering failures, and performance claims are only validated on real GPU hardware - never on CPU. With
   no GPU available, report the change as **unverified on hardware**.
 
 ## GPU kernel stacks (`libs/ejkernel/`)
@@ -35,7 +35,7 @@ AMD ROCm, and Apple Silicon MPS. Governing skills: `.agents/skills/optimize-ejke
   (`"triton_kernel_call"`) and invokes Triton's internal AST/backend stages directly, **bypassing `triton.compile`**:
   - **Dumps & cache**: `TRITON_KERNEL_DUMP=1`, `TRITON_CACHE_DIR`, and `TRITON_INTERPRET=1` do **not** work with
     `triton_call`. Pass `triton_call(..., debug=True)` for TTIR/TTGIR/LLIR/PTX dumps. Disk compilation caching is
-    controlled by `EJKERNEL_TRITON_CACHE_COMPILES` and `EJKERNEL_TRITON_CACHE_DIR` — note `_triton_kernel_source_hash`
+    controlled by `EJKERNEL_TRITON_CACHE_COMPILES` and `EJKERNEL_TRITON_CACHE_DIR` - note `_triton_kernel_source_hash`
     only hashes `fn.fn`, not helper `@triton.jit` functions, so clear the cache after editing device helpers.
   - **Footguns**: `None` cannot be passed to `triton_call` (forces sentinel `1`); `bool` `True` and `float` `1.0` match
     `v == 1` and silently specialize as integer `constexpr 1`; `@triton.heuristics` receives `jax.core.ShapedArray`,
@@ -63,7 +63,7 @@ AMD ROCm, and Apple Silicon MPS. Governing skills: `.agents/skills/optimize-ejke
   mode.
 - **`Executor._prefer_cuda_cfg` (`libs/ejkernel/ejkernel/ops/execution/executor.py`)**: runs *after*
   `ConfigSelectorChain.choose()` and rewrites `cfg.platform` from `"auto"` or `"triton"` → `"cute"`/`"cuda"` on NVIDIA
-  GPUs whenever no explicit `platform` kwarg or `override_cfg` is provided — overriding even a Triton autotune winner
+  GPUs whenever no explicit `platform` kwarg or `override_cfg` is provided - overriding even a Triton autotune winner
   while keeping Triton block/warp/stage fields. Pass explicit `platform="triton"` (or `override_cfg`) when isolating or
   benchmarking Triton.
 - **True XLA parity**: force `platform="xla"` in the op config (or `kernel_registry.get(name, Platform.XLA, Backend.ANY)`);

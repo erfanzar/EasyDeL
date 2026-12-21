@@ -38,7 +38,7 @@ Parity strategy (mirrors ``test_mtp_batched_draft.py`` /
   executable count at one per (request bucket, K variant).
 * **Donation** is asserted at the op level: the compiled fused program aliases
   the MTP pool buffers input->output (``input_output_alias``) and contains ZERO
-  pool-shaped copy ops — a defensive per-step copy of the pool would eat the
+  pool-shaped copy ops - a defensive per-step copy of the pool would eat the
   fusion win.
 """
 
@@ -239,7 +239,7 @@ def test_fused_multi_window_persistence_and_rollback(monkeypatch):
 
 def test_fused_mixed_fresh_and_persisted_rows(monkeypatch):
     """A request joining mid-serving (fresh row) alongside persisted rows keeps
-    parity — the fresh row rolls to 0, the persisted rows to committed+accepted."""
+    parity - the fresh row rolls to 0, the persisted rows to committed+accepted."""
     monkeypatch.setenv("EASYDEL_MTP_PERSIST_KV", "1")
     model = make_tiny_model()
     n, k = 4, 2
@@ -309,7 +309,7 @@ def test_fused_request_relocation_keeps_stable_rows(monkeypatch):
 
 def test_fused_gates_k_transitions_and_k0_to_fallback(monkeypatch):
     """begin_draft_in_verify declines a window whose width differs from the live
-    budget (dynamic-K transition) and a K=0 budget — those fall back untouched."""
+    budget (dynamic-K transition) and a K=0 budget - those fall back untouched."""
     monkeypatch.setenv("EASYDEL_MTP_PERSIST_KV", "1")
     model = make_tiny_model()
     n, k = 4, 3
@@ -512,7 +512,7 @@ def test_runner_fused_engages_by_default_and_flag_falls_back(monkeypatch):
 
 def test_runner_fused_executable_count_one_per_bucket_k(monkeypatch):
     """Compile-bucket discipline: after compile() + serving, the fused program
-    holds exactly one executable per (request bucket, schedule-K) pair —
+    holds exactly one executable per (request bucket, schedule-K) pair -
     serving must not mint new variants."""
     monkeypatch.setenv("EASYDEL_MTP_PERSIST_KV", "1")
     monkeypatch.delenv("EASYDEL_DISABLE_DRAFT_IN_VERIFY", raising=False)
@@ -589,7 +589,7 @@ def _det_hidden(shape, dtype, step):
 def _run_deterministic(model, *, n, k, fused: bool, prompts):
     """Fully-deterministic generation through the REAL runner: the model forward
     output is replaced by a fixed function of (flat index, step) and the verify
-    projection by the batch-invariant ``_traceable_project`` — injected into
+    projection by the batch-invariant ``_traceable_project`` - injected into
     BOTH the host pre-pass (``project_hidden_rows``) and the fused program
     (``draft_in_verify_project_fn``), so the only difference between the two
     arms is fused vs two-dispatch. Drafts come from the REAL MTP recurrence in

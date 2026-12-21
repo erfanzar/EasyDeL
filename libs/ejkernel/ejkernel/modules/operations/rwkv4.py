@@ -214,7 +214,7 @@ class RWKV4(Kernel[RWKV4Config, Array]):
 
     @staticmethod
     def _heuristic_block_c(channels: int) -> int:
-        """Operation-side tile heuristic — single source of truth.
+        """Operation-side tile heuristic - single source of truth.
 
         Mirrors the historical kernel-side ladder.
         """
@@ -251,13 +251,13 @@ class RWKV4(Kernel[RWKV4Config, Array]):
         The RWKV-4 fused-recurrence kernel parallelises over the channel
         axis ``C``. Each CTA processes a ``block_c``-wide slab. On H100:
 
-        * ``block_c=32`` only useful for tiny ``C`` (<=64) — high CTA count.
+        * ``block_c=32`` only useful for tiny ``C`` (<=64) - high CTA count.
         * ``block_c=64`` good for moderate ``C`` (128–256); balances
           occupancy with register pressure.
         * ``block_c=128`` best for wide-channel models (>=512); amortises
           the per-CTA fixed cost.
         * ``block_c=256`` only when ``C`` is large *and* the
-          per-channel state fits in registers — register-pressure
+          per-channel state fits in registers - register-pressure
           guard is applied below.
         """
         requested = inv.kwargs.get("platform", None)

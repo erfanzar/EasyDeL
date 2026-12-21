@@ -260,7 +260,7 @@ class PiecewiseBucketRule(BucketRule):
 
 @dataclass
 class PatternBucketRule(BucketRule):
-    """Repeating explicit bucket pattern — arbitrary N-way ratios.
+    """Repeating explicit bucket pattern - arbitrary N-way ratios.
 
     ``select(step) == pattern[(step - offset) % len(pattern)]``. This is the
     general repeating-ratio rule: :class:`ModBucketRule` covers only two
@@ -306,7 +306,7 @@ class CallableBucketRule(BucketRule):
 
     Not serializable for eLarge configs; :meth:`to_dict` raises ``TypeError``.
     Because ``TrainingArguments.to_dict`` is called on every checkpoint save,
-    a callable rule also breaks saving mid-run — prefer
+    a callable rule also breaks saving mid-run - prefer
     :class:`PatternBucketRule` for any fixed repeating cadence.
     """
 
@@ -346,7 +346,7 @@ class TrainingBucket:
             data_collator: Per-bucket batch collator. ``None`` uses the
                     trainer-built default (stack + bucket max_length checks).
                     When set, it REPLACES the default and receives the raw list
-                    of rows the bucket dataloader produced — the same contract
+                    of rows the bucket dataloader produced - the same contract
                     as the trainer-level ``data_collator`` (e.g. a packed-embeds
                     VLM collator for one bucket while another bucket streams
                     plain packed text).

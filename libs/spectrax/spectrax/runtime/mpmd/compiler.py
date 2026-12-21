@@ -14,7 +14,7 @@ rank's full schedule.
 Takes marker-clustered sub-jaxprs and compiles per-rank executables.
 The transport layer uses
 :func:`jax.device_put` between per-rank jit calls (portable across
-backends). Cross-rank overlap is NOT achieved here — each rank's
+backends). Cross-rank overlap is NOT achieved here - each rank's
 program runs in full before transporting activations/cotangents to the
 next. The win is purely dispatch-count reduction (one jit per rank per
 step vs one jit per action).
@@ -25,10 +25,10 @@ For cross-rank compute overlap, use
 
 **Entry points**:
 
-* :func:`get_num_stages` — infer stage count from a flat task list.
-* :func:`compile_ranked_executables` — marker clusters + schedule →
+* :func:`get_num_stages` - infer stage count from a flat task list.
+* :func:`compile_ranked_executables` - marker clusters + schedule →
   per-rank jitted programs.
-* :func:`run_ranked_pipeline` — end-to-end: compile + dispatch +
+* :func:`run_ranked_pipeline` - end-to-end: compile + dispatch +
   transport + loss.
 """
 
@@ -81,7 +81,7 @@ def get_num_stages(tasks: list[Action | FusedTask]) -> int:
       fuses FWD + BWD_I, and the first stage fuses BWD_I + BWD_W).
 
     This function counts distinct ``stage_id``s inferred from the
-    task microbatch pattern rather than assuming a fixed formula —
+    task microbatch pattern rather than assuming a fixed formula -
     robust across schedule families.
 
     Args:

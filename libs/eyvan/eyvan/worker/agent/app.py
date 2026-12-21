@@ -55,7 +55,7 @@ def create_agent_app(
         logger.warning(
             "EYVAN_AGENT_SHARED_SECRET is not set and unauthenticated access was explicitly allowed: "
             "every cell-agent endpoint (capacity apply, workload submit, release) is reachable "
-            "WITHOUT credentials — do not use this outside local development"
+            "WITHOUT credentials - do not use this outside local development"
         )
     service = service or CellAgentService(settings=settings)
 

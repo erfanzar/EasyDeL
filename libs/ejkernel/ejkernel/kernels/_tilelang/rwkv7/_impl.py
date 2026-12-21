@@ -507,7 +507,7 @@ def rwkv7_tilelang(
             packed-sequence mode.
 
     Returns:
-        ``(O, Hf)`` — ``O`` matches the shape of ``v``; ``Hf`` is fp32
+        ``(O, Hf)`` - ``O`` matches the shape of ``v``; ``Hf`` is fp32
         ``(B, H, K, V)`` (batched) or ``(N, H, K, V)`` (packed).
 
     Raises:

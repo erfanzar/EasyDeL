@@ -44,7 +44,7 @@ Read these authoritative code surfaces before editing:
 - `libs/easydel/docs/infra/elarge_model.md` (when wiring into eLarge)
 
 Note: `libs/easydel/docs/infra/adding_models.md` still shows older 5D sharding and manual `get_partition_rules()`
-examples — treat `infra/base_config.py`, `infra/base_module.py`, and modern model modules below as authoritative.
+examples - treat `infra/base_config.py`, `infra/base_module.py`, and modern model modules below as authoritative.
 
 Open an adjacent exemplar matching the architecture:
 
@@ -57,7 +57,7 @@ Open an adjacent exemplar matching the architecture:
   `libs/easydel/easydel/modules/glm5_next/{glm5_next_configuration.py,modeling_glm5_next.py}` (uses
   `DeepSeekSparseAttention` and `dsa_segment_pool_scope`)
 
-## Reuse & Extend `easydel/layers/` — Never Fork Core Primitives
+## Reuse & Extend `easydel/layers/` - Never Fork Core Primitives
 
 Non-negotiable contract for every model addition or update:
 
@@ -79,9 +79,9 @@ Non-negotiable contract for every model addition or update:
 - **Extend shared layers instead of duplicating them.** When a new architecture genuinely needs a new option (e.g.,
   on-the-fly or interleaved RoPE, `output_dtype` / FP32-accumulating `ParallelLinear`, a `post_expert_norm` hook in
   `BaseMoeModule`, or a new residual gate or norm variant), load `.agents/skills/add-easydel-layer/SKILL.md` and
-  **extend the shared layer in `libs/easydel/easydel/layers/`** cleanly — backward-compatible and default-off,
+  **extend the shared layer in `libs/easydel/easydel/layers/`** cleanly - backward-compatible and default-off,
   preserving quantization, LoRA (`eLoRA`), fused layouts, logical sharding, gradient checkpointing / remat, and
-  cold-import safety — then consume it from `modeling_<family>.py`.
+  cold-import safety - then consume it from `modeling_<family>.py`.
 - **Keep `modeling_<family>.py` thin and declarative.** Model files must focus strictly on architecture wiring,
   decoder/block composition, config-to-layer plumbing, and HF `reform_param` / key-rule glue.
 
@@ -92,7 +92,7 @@ A new model family needs:
 - `libs/easydel/easydel/modules/<family>/<family>_configuration.py` with `@register_config("<model_type>")`
 - `libs/easydel/easydel/modules/<family>/modeling_<family>.py` with `@register_module(TaskType.<task>, ...)`
 - `libs/easydel/easydel/modules/<family>/__init__.py`
-- **Registration in `libs/easydel/easydel/modules/__init__.py`** (import and add to `__all__` — without this,
+- **Registration in `libs/easydel/easydel/modules/__init__.py`** (import and add to `__all__` - without this,
   `@register_config` and `@register_module` never execute when `AutoEasyDeLModel*` resolves model types)
 - Task heads subclassing the matching base under `libs/easydel/easydel/modules/_base/` (e.g., `BaseCausalLMModule`,
   `BaseSequenceClassificationModule`, `BaseEmbeddingModule`) and declaring `_config_class`, `_model_type`, and
@@ -150,7 +150,7 @@ formats, also load `.agents/skills/quantization-layout/SKILL.md`.
     `layer_indices`, `num_hidden_layers_override`) in any `create_ragged_page_cache_config` or
     `create_unified_attention_cache_config` override.
   - **NEVER write Python `for ... in range(width)` + `jnp.stack` conv unrolls** in `modules/` (O(`width`) compile/HBM
-    OOM cliff on serving buckets) — use `OperationRegistry.create("ragged_causal_conv1d", ...)` and
+    OOM cliff on serving buckets) - use `OperationRegistry.create("ragged_causal_conv1d", ...)` and
     `recurrent_state_indices` slot indexing.
 - **NEVER hard-code `AttentionMechanisms.VANILLA` / `"vanilla"` or clear `impl_decode = None` in decoder/text
   attention:** always respect `config.attn_mechanism` and decode dispatch via `FlexibleAttentionModule` /
@@ -173,7 +173,7 @@ formats, also load `.agents/skills/quantization-layout/SKILL.md`.
 ## Verification
 
 Model tests execute JAX numerics and must run on an accelerator (TPU shown; GPU:
-`JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`). A CPU run is not validation — without an accelerator, report the
+`JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`). A CPU run is not validation - without an accelerator, report the
 change as unverified on hardware:
 
 ```bash

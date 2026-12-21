@@ -50,7 +50,7 @@ def test_optimizer_create_constructs_with_adamw():
 
 
 def test_optimizer_opt_state_sized_to_selection():
-    """``tx.init`` sees only the trainable slice — smaller for narrower selectors.
+    """``tx.init`` sees only the trainable slice - smaller for narrower selectors.
 
     Using ``wrt="parameters"`` allocates Adam moments for every weight /
     bias tensor; using ``wrt="lora"`` on a module with no LoRA
@@ -67,7 +67,7 @@ def test_optimizer_opt_state_sized_to_selection():
 
 
 def test_optimizer_update_is_functional():
-    """``update(parameters, grads)`` returns new ``(parameters, optimizer)`` — no mutation."""
+    """``update(parameters, grads)`` returns new ``(parameters, optimizer)`` - no mutation."""
     m = Linear(2, 2, rngs=Rngs(0))
     opt = Optimizer.create(m, optax.sgd(0.1))
     _gdef, state = export(m)

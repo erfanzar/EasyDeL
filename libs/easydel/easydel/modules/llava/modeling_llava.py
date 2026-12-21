@@ -116,13 +116,13 @@ class LlavaMultiModalProjector(spx.Module):
     where ``act`` is ``config.projector_hidden_act`` (GELU by default in
     LLaVA-1.5; SiLU in some derivative checkpoints) and ``K`` is the number
     of vision feature layers concatenated along the channel dim
-    (``config.vision_feature_layer`` may be a single int — most checkpoints
-    pick the second-to-last CLIP-ViT layer — or a list, in which case the
+    (``config.vision_feature_layer`` may be a single int - most checkpoints
+    pick the second-to-last CLIP-ViT layer - or a list, in which case the
     layers are concatenated). Both linears default to bias-free; whether
     biases are kept is controlled by ``multimodal_projector_bias``.
 
     The output of this module is *patch-aligned* with the vision encoder
-    input — for a 336×336 image with 14×14 patches that is 576 tokens —
+    input - for a 336×336 image with 14×14 patches that is 576 tokens -
     and gets spliced into the LM token sequence at the positions of the
     image-token placeholder by the parent :class:`LlavaForConditionalGeneration`.
 
@@ -208,7 +208,7 @@ class LlavaModel(EasyDeLBaseModule):
     projector, then jointly fine-tune". This class wires up the three
     components in a single graph so that on a forward pass:
 
-    1. ``vision_tower`` (an :class:`AutoEasyDeLVisionModel` — typically
+    1. ``vision_tower`` (an :class:`AutoEasyDeLVisionModel` - typically
        CLIP ViT-L/14 at the 336/224 resolution declared in
        ``config.vision_config``) embeds the input image. The hidden state
        at ``config.vision_feature_layer`` is selected (the second-to-last
@@ -216,7 +216,7 @@ class LlavaModel(EasyDeLBaseModule):
        ``vision_feature_select_strategy = "default"``).
     2. ``multi_modal_projector`` (:class:`LlavaMultiModalProjector`) maps
        those vision tokens to the language model's hidden dim.
-    3. ``language_model`` (an :class:`AutoEasyDeLModel`, no LM head — that
+    3. ``language_model`` (an :class:`AutoEasyDeLModel`, no LM head - that
        lives on :class:`LlavaForConditionalGeneration`) consumes the merged
        embedding sequence formed by replacing every ``image_token_id``
        position in the text input with the corresponding projected vision

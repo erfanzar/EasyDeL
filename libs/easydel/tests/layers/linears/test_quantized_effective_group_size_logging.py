@@ -44,7 +44,7 @@ def test_logs_warning_on_fallback(monkeypatch):
 
 def test_no_warning_when_exact_match(monkeypatch):
     messages = _capture_warnings(monkeypatch)
-    # group_size=64 divides group_dim=128 exactly — no fallback
+    # group_size=64 divides group_dim=128 exactly - no fallback
     result = _effective_ejkernel_group_size("affine", 64, (256, 128))
 
     assert result == 64

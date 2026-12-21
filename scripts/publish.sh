@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Publish one workspace package to GitHub + PyPI. This is the ONLY place a
-# release leaves the machine — scripts/release.sh just bumps and commits.
+# release leaves the machine - scripts/release.sh just bumps and commits.
 #
 #   scripts/publish.sh <easydel|spectrax|ejkernel|eformer|eray|surgecore|eyvan> [--dry-run]
 #
@@ -36,4 +36,4 @@ else
 fi
 
 git push origin "refs/tags/$tag"
-echo "pushed $tag — CI is publishing $dist $version to PyPI"
+echo "pushed $tag - CI is publishing $dist $version to PyPI"

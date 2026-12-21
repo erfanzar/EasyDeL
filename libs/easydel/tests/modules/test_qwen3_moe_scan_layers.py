@@ -16,7 +16,7 @@
 
 Regression: the stack used to hard-code ``trace=True`` into
 ``self.layers.scan`` (spectrax semantics: ``trace=True`` = python unroll),
-so ``config.scan_layers`` was a silent no-op — flipping it produced
+so ``config.scan_layers`` was a silent no-op - flipping it produced
 byte-identical compiled programs.
 """
 

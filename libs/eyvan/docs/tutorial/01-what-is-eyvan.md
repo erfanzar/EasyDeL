@@ -1,4 +1,4 @@
-# Part 1 — What Eyvan is
+# Part 1 - What Eyvan is
 
 ## The one-paragraph version
 
@@ -21,10 +21,10 @@ its own restart.
 2. **Receipts or it did not happen.** "Spot v6e-16 gets reclaimed before boot" is a
    claim with a recorded run behind it or it is nothing. `eyvan proof` makes pass
    criteria executable (exit 0 pass, 1 fail, 2 *did not exercise the behaviour*,
-   3 refusal) — see `docs/proofs.md` and Part 14.
+   3 refusal) - see `docs/proofs.md` and Part 14.
 3. **Failure narrates itself.** A refused capacity attempt renders as
    `blocked | … | the plane is retrying (attempt N)` with the provider's own
-   sentence attached — never a bare `FAILED`.
+   sentence attached - never a bare `FAILED`.
 4. **Nothing that decides names a provider.** The scheduler, the planner, and the
    durable model may not special-case any cloud. Backends declare capabilities; the
    core reads them. `tests/test_provider_boundary.py` enforces this.
@@ -80,11 +80,11 @@ eyvan/
 
 | term | meaning |
 |---|---|
-| **plane** | the control plane (`eyvan-server`) — scheduler, planner, state |
+| **plane** | the control plane (`eyvan-server`) - scheduler, planner, state |
 | **agent** | a cell agent (`eyvan-agent`) serving one backend family |
 | **fleet** | a named set of capacity pools you can submit into |
 | **pool** | one (backend, accelerator, capacity class, zone) combination |
-| **cell** | one acquired allocation (e.g. one spot queued resource) — the unit that costs money |
+| **cell** | one acquired allocation (e.g. one spot queued resource) - the unit that costs money |
 | **workload** | your callable + its requested shape, moving through durable states |
 | **lease** | binds a ready cell to a workload for dispatch |
 | **shape** | what you asked for: type, worker count, capacity class (`TpuConfig`/`GpuConfig`/`CpuConfig`) |
@@ -109,7 +109,7 @@ build you intend to deploy.
    execution requires an explicitly trusted project; a digest checks integrity,
    not submitter identity or pickle safety.
 3. The workload record lands `pending`; the scheduler looks for a ready cell.
-4. With none, the capacity planner asks the provider — one queued resource per
+4. With none, the capacity planner asks the provider - one queued resource per
    worker, atomically. Refusals render as `blocked … retrying (attempt N)` and the
    plane retries within the attempt budget; queue-admission denials (no permission
    for that accelerator in that location) fail the workload with the provider's
@@ -120,5 +120,5 @@ build you intend to deploy.
 6. Idle cells drain after the fleet's timeout and delete their provider resources;
    `eyvan cells` shows every stage.
 
-Continue to [Part 2 — Getting started](02-getting-started.md) to run all of this
+Continue to [Part 2 - Getting started](02-getting-started.md) to run all of this
 on your laptop.

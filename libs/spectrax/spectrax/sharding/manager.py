@@ -13,7 +13,7 @@ physical mesh layout.
 The flow is:
 
 1. A user instantiates :class:`PartitionAxis` to describe their
-   physical mesh — which mesh-axis name corresponds to "data parallel",
+   physical mesh - which mesh-axis name corresponds to "data parallel",
    which to "tensor parallel", and so on. They can override per-tensor
    defaults (``batch_axis``, ``hidden_state_axis``, …) for non-standard
    layouts.
@@ -138,11 +138,11 @@ def get_safe_hash_int(text: object, algorithm: str = "md5") -> int:
     is grounded in :mod:`hashlib`.
 
     Args:
-        text: Any object — it is stringified via :func:`str` before
+        text: Any object - it is stringified via :func:`str` before
             hashing, so callers can pass dicts, tuples, paths, etc.
         algorithm: The :mod:`hashlib` algorithm name (e.g. ``"md5"``,
             ``"sha1"``, ``"sha256"``). Defaults to ``"md5"`` because
-            this is *not* a cryptographic primitive — speed and
+            this is *not* a cryptographic primitive - speed and
             stability are what matter.
 
     Returns:
@@ -171,12 +171,12 @@ class PartitionAxis:
 
     The dataclass has two layers of fields:
 
-    * **Role fields** — ``data_parallel_axis``, ``fully_sharded_data_parallel_axis``,
+    * **Role fields** - ``data_parallel_axis``, ``fully_sharded_data_parallel_axis``,
       ``tensor_parallel_axis``, ``sequence_parallel_axis``,
       ``expert_parallel_axis``. These name the physical mesh axes
       that play each parallelism role on the active mesh. Defaults
       match SpectraX's standard ``("dp", "fsdp", "tp", "sp", "ep")``.
-    * **Per-tensor-axis fields** — ``batch_axis``, ``sequence_axis``,
+    * **Per-tensor-axis fields** - ``batch_axis``, ``sequence_axis``,
       ``query_sequence_axis``, ``key_sequence_axis``, ``head_axis``,
       ``kv_head_axis``, ``hidden_state_axis``, ``mlp_intermediate_axis``,
       ``vocab_axis``, ``expert_axis``, … and a parallel set of
@@ -189,11 +189,11 @@ class PartitionAxis:
     ``__post_init__`` resolves to a sensible mapping derived from the
     role fields (e.g. ``hidden_state_axis`` defaults to
     ``tensor_parallel_axis``). A few fields that have no useful
-    role-based default — ``expert_gate_axis``, ``attention_dim_axis``,
+    role-based default - ``expert_gate_axis``, ``attention_dim_axis``,
     ``attention_kv_dim_axis``, ``bias_head_sequence_axis``,
     ``bias_key_sequence_axis`` and the corresponding ``decode_*``
-    overrides — default to ``None`` (replicated) instead. After
-    resolution, every field has a concrete value —
+    overrides - default to ``None`` (replicated) instead. After
+    resolution, every field has a concrete value -
     :meth:`_safety_check` will raise if any remain ``NOT_GIVEN``.
 
     The class is the SpectraX-owned equivalent of the EasyDeL/eFormer
@@ -371,7 +371,7 @@ class PartitionAxis:
     def clear_registered_axes(cls) -> None:
         """Drop *all* runtime-registered symbolic axes.
 
-        Restores the registry to its initial state — only the
+        Restores the registry to its initial state - only the
         built-in axes from ``_SEMANTIC_MAP`` remain available. Useful
         in tests that need to isolate state between cases.
         """
@@ -387,8 +387,8 @@ class PartitionAxis:
             A new ``dict`` mapping each registered semantic-axis name
             to a sub-dict with two keys:
 
-            * ``"axis_rule"`` — the rule passed to :meth:`register`.
-            * ``"generation_axis_rule"`` — either the rule passed
+            * ``"axis_rule"`` - the rule passed to :meth:`register`.
+            * ``"generation_axis_rule"`` - either the rule passed
               under that argument or
               :data:`~spectrax.common_types.NOT_GIVEN` if the caller
               did not provide one.
@@ -445,14 +445,14 @@ class PartitionAxis:
 
         Handles the four shapes a rule can take:
 
-        * **list / tuple** — element-wise resolution; the result keeps
+        * **list / tuple** - element-wise resolution; the result keeps
           the same container type (list stays list, tuple stays tuple)
           which lets callers express *fused* mesh axes.
-        * **string that names a field** — replace with the value of
+        * **string that names a field** - replace with the value of
           that field (e.g. ``"data_parallel_axis"`` becomes ``"dp"``).
-        * **string that names another semantic axis** — recurse, with
+        * **string that names another semantic axis** - recurse, with
           a ``_visited`` guard against cycles in the registry.
-        * **anything else** — return verbatim.
+        * **anything else** - return verbatim.
 
         Args:
             axis_rule: The rule to resolve.
@@ -598,7 +598,7 @@ class PartitionAxis:
         When ``mode`` is in
         :data:`~spectrax.common_types.GENERATION_MODES`, the resolver
         consults the ``decode_*`` overrides and any
-        ``generation_axis_rule`` registered on the class — letting
+        ``generation_axis_rule`` registered on the class - letting
         callers specialize sharding for autoregressive paths.
 
         After symbolic-to-field resolution, :meth:`_resolve_axis_rule`
@@ -661,7 +661,7 @@ class PartitionAxis:
                                     # `__post_init__` already collapsed every
                                     # NOT_GIVEN decode field onto its standard
                                     # counterpart, so in decode mode the
-                                    # decode attribute is authoritative — a
+                                    # decode attribute is authoritative - a
                                     # `None` there is a real "replicated in
                                     # decode" override, not an absent value.
                                     # Testing for None instead would make the
@@ -684,10 +684,10 @@ class PartitionAxis:
                                 # `__post_init__` the decode attribute is
                                 # always authoritative in decode mode, and a
                                 # `None` there means replicated. Three fields
-                                # ship `None` by declaration —
+                                # ship `None` by declaration -
                                 # decode_query_sequence_axis,
                                 # decode_attention_dim_axis and
-                                # decode_attention_kv_dim_axis — so decode
+                                # decode_attention_kv_dim_axis - so decode
                                 # windows keep those axes replicated rather
                                 # than inheriting sp/tp from the standard rule.
                                 target_rule = gen_attr_name
@@ -725,7 +725,7 @@ class PartitionAxis:
 
         Useful for serialization (config dump, JSON export) and for
         comparing two ``PartitionAxis`` instances by value. Includes
-        every field — both role and per-tensor-axis — but not the
+        every field - both role and per-tensor-axis - but not the
         class-level registry.
 
         Returns:
@@ -824,7 +824,7 @@ class PartitionManager:
         This is the most flexible entry point on the manager. It
         accepts three calling conventions:
 
-        1. Explicit ``axes`` + ``mode`` — direct delegation to
+        1. Explicit ``axes`` + ``mode`` - direct delegation to
            :meth:`PartitionAxis.resolve_spec`.
         2. A :class:`~spectrax.common_types.DynamicShardingAxes`
            subclass or instance passed via ``dynamic_axes`` (or as
@@ -832,7 +832,7 @@ class PartitionManager:
            ``axes`` and ``mode`` are read off it.
         3. As above, but ``mode`` is an *integer* axis index. The
            manager dispatches to ``MODE_DECODE`` if
-           ``shape[mode] == 1`` and ``MODE_TRAIN`` otherwise — useful
+           ``shape[mode] == 1`` and ``MODE_TRAIN`` otherwise - useful
            for code that should auto-pick its sharding based on the
            tensor's batch shape.
 
@@ -844,7 +844,7 @@ class PartitionManager:
             mode: Runtime mode token, an integer (see above), or
                 ``NOT_GIVEN`` to fall back to ``dynamic_axes.mode``.
             dynamic_axes: Optional pre-built ``DynamicShardingAxes``.
-            shape: The tensor's shape — required only when ``mode``
+            shape: The tensor's shape - required only when ``mode``
                 is an integer index.
 
         Returns:
@@ -926,7 +926,7 @@ class PartitionManager:
         return "PartitionManager(...)"
 
     def __repr__(self) -> str:
-        """Identical to :meth:`__str__` — the manager is intentionally opaque.
+        """Identical to :meth:`__str__` - the manager is intentionally opaque.
 
         Returns:
             Result described by this helper.

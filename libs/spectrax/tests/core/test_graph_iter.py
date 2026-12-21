@@ -17,7 +17,7 @@ import spectrax.nn as spx_nn
 
 
 class _Block(spx.Module):
-    """Linear -> LayerNorm -> Linear — used in multiple tests below."""
+    """Linear -> LayerNorm -> Linear - used in multiple tests below."""
 
     def __init__(self, seed: int = 0):
         """Build a three-submodule block seeded deterministically."""
@@ -73,7 +73,7 @@ def test_iter_modules_select_class_filters_by_isinstance():
 
 
 def test_iter_modules_select_tuple_of_classes():
-    """A tuple of classes acts as a union — keep any listed type."""
+    """A tuple of classes acts as a union - keep any listed type."""
     m = _Net()
     hits = list(spx.iter_modules(m, select=(spx_nn.Linear, spx_nn.LayerNorm)))
     assert len(hits) == 6

@@ -16,7 +16,7 @@
 
 Trains a language model using Odds Ratio Preference Optimization (ORPO) on
 a preference dataset. Unlike DPO, ORPO does not require a frozen reference
-model — it combines supervised fine-tuning with preference optimization in
+model - it combines supervised fine-tuning with preference optimization in
 a single training phase by using odds ratios to weight the preference loss.
 
 How it works:

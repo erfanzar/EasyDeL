@@ -9,8 +9,8 @@ declares a pipeline stage split at that point: every op before the
 first boundary belongs to stage 0, between the first and second
 boundary to stage 1, and so on.
 
-Outside a pipeline context, :func:`boundary` is the identity function
-— modules that use it still run correctly on a single device, which
+Outside a pipeline context, :func:`boundary` is the identity function -
+modules that use it still run correctly on a single device, which
 makes it safe to litter your model with boundary hints before you've
 decided how to parallelize.
 
@@ -36,7 +36,7 @@ def _boundary(x: object) -> object:
     """Identity primitive that survives jaxpr lowering as a named op.
 
     Decorating with :func:`jax.custom_jvp` keeps the call from being
-    constant-folded or otherwise erased during tracing — the jaxpr
+    constant-folded or otherwise erased during tracing - the jaxpr
     retains a distinct ``custom_jvp_call`` site that downstream
     pipeline passes can recognise and use as a stage-split anchor.
 
@@ -51,7 +51,7 @@ def _boundary(x: object) -> object:
 
 @_boundary.defjvp
 def _boundary_jvp(primals: tuple[object, ...], tangents: tuple[object, ...]) -> tuple[object, object]:
-    """JVP rule for :func:`_boundary` — pass primal and tangent through.
+    """JVP rule for :func:`_boundary` - pass primal and tangent through.
 
     Because :func:`_boundary` is mathematically the identity, the
     correct tangent rule is also identity. Defining it explicitly
@@ -63,7 +63,7 @@ def _boundary_jvp(primals: tuple[object, ...], tangents: tuple[object, ...]) -> 
         tangents: One-element tuple ``(t,)``.
 
     Returns:
-        ``(x, t)`` — primal and tangent forwarded unchanged.
+        ``(x, t)`` - primal and tangent forwarded unchanged.
     """
     (x,) = primals
     (t,) = tangents

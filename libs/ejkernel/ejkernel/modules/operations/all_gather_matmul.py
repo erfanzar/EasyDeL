@@ -27,10 +27,10 @@ Operation:
     ``x`` has shape ``(m, k)`` with ``m = m_local * tp_size``.
 
 Memory layout:
-    - ``x``:  ``(m_local, k)``   — LHS shard on the current device.
-    - ``y``:  ``(k, n_local)``   — RHS shard; or ``(n_local, k)`` when
+    - ``x``:  ``(m_local, k)``   - LHS shard on the current device.
+    - ``y``:  ``(k, n_local)``   - RHS shard; or ``(n_local, k)`` when
       ``rhs_transpose=True``.
-    - result: ``(m, n_local)``   — output shard, no further collective needed.
+    - result: ``(m, n_local)``   - output shard, no further collective needed.
 
 Block-size clamping:
     ``block_n`` and ``block_k`` from the config are silently clamped to the
@@ -331,8 +331,8 @@ class AllGatherMatmul(Kernel[AllGatherMatmulConfig, Array]):
 
         Two main knobs:
 
-        * ``block_n`` ∈ {64, 128, 256, 512} — output column tile.
-        * ``block_k`` ∈ {64, 128, 256} — contraction tile (deeper = more
+        * ``block_n`` ∈ {64, 128, 256, 512} - output column tile.
+        * ``block_k`` ∈ {64, 128, 256} - contraction tile (deeper = more
           pipelining, more SMEM).
 
         Block sizes are silently clamped to the largest divisor of the

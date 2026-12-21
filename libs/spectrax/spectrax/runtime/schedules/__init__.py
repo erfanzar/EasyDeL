@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Pipeline schedules — when each stage runs which microbatch.
+"""Pipeline schedules - when each stage runs which microbatch.
 
 A pipeline schedule is a small, pure-Python object that describes
 **which microbatch each stage works on at each time step**. The

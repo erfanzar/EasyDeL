@@ -97,7 +97,7 @@ def plan_targets(
         )
         return PlaneTarget(
             "head",
-            f"{h.fleet} — {h.instance}",
+            f"{h.fleet} - {h.instance}",
             detail,
             h.url if running else None,
             h.fleet,

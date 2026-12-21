@@ -346,7 +346,7 @@ class AgenticMoshPitTrainer(GRPOTrainer):
 
     @staticmethod
     def _env_reward_placeholder(prompts, completions, **kwargs) -> list[float]:
-        """Placeholder reward function — actual rewards come from environments.
+        """Placeholder reward function - actual rewards come from environments.
 
         Used as a sentinel reward callable so the underlying GRPO trainer
         sees a non-empty ``reward_funcs`` list even when all real rewards
@@ -1641,7 +1641,7 @@ class AgenticMoshPitTrainer(GRPOTrainer):
         """Create a data collator for agentic training.
 
         Since agentic training generates data through rollouts rather
-        than from a dataset, the collator is minimal — it just passes
+        than from a dataset, the collator is minimal - it just passes
         through seed/index information if present.
 
         Args:

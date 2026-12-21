@@ -479,7 +479,7 @@ class Logger:
                 _logger.warning_once(f"Logger backend {type(backend).__name__}.close failed: {e}")
 
     def __enter__(self) -> Logger:
-        """Context-manager entry — returns ``self``.
+        """Context-manager entry - returns ``self``.
 
         Returns:
             Result described by this helper.
@@ -487,7 +487,7 @@ class Logger:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        """Context-manager exit — closes all backends.
+        """Context-manager exit - closes all backends.
 
         Args:
             *exc: Additional positional arguments forwarded to the wrapped callable or backend.

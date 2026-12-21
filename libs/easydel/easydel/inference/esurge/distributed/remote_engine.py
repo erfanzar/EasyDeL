@@ -15,10 +15,10 @@
 """A client-side engine handle over the unified request plane.
 
 :class:`RemoteEngineHandle` speaks to a remote eSurge engine's request
-plane exactly like an in-group origin rank does — admissions forward as
+plane exactly like an in-group origin rank does - admissions forward as
 ``Admit`` messages, raw token deltas come back, and a private local
 rendering stack (request registry, tokenizer worker, native detokenizer and
-output pipeline) turns them into ``RequestOutput`` objects — except it lives in a
+output pipeline) turns them into ``RequestOutput`` objects - except it lives in a
 process that is *not* part of the engine's JAX world. It authenticates
 with the client role from the P0 handshake, bootstraps its admission
 limits from the ``HelloOk`` engine spec, and exposes the engine-adapter
@@ -29,14 +29,14 @@ The transport is a single DEALER socket owned by one IO thread
 (:class:`_ClientChannel`); caller threads enqueue sends through an outbox
 with an inproc wakeup, mirroring the worker coordinator. All plane
 semantics (blocking admits, delta application, abort/stop forwarding, id
-retirement) are reused verbatim from :class:`OriginRequestPlane` — the
+retirement) are reused verbatim from :class:`OriginRequestPlane` - the
 channel just presents the ``send_to_leader`` / ``set_plane_handler``
 surface it expects.
 
 Failure model is fail-fast per group: heartbeat loss or a ``Shutdown``
 from the owner marks the handle dead, NACKs pending admissions, finishes
 every in-flight request as aborted, and makes subsequent calls raise
-:class:`RequestPlaneError`. There is no reconnect or request migration —
+:class:`RequestPlaneError`. There is no reconnect or request migration -
 a router in front (``RoutedEngine``) simply stops picking this handle.
 """
 
@@ -660,7 +660,7 @@ class RemoteEngineHandle:
 
     @property
     def pending_prefill_tokens(self) -> int:
-        """Owner-reported uncomputed prompt tokens — the JSQ cost signal."""
+        """Owner-reported uncomputed prompt tokens - the JSQ cost signal."""
         return int(self._channel.queue_stats.pending_prefill_tokens)
 
     def generate(

@@ -13,7 +13,7 @@ dependencies = ["easydel", "eray", "eyvan"]
 # one selector, e.g. `uv sync --extra tpu --extra dev` (workspace-aware: the
 # workspace packages come editable from libs/). Note: the pip-style
 # `uv pip install -e .[tpu]` also works but resolves easydel & friends from
-# PyPI, NOT from libs/ — use `uv sync` for development environments.
+# PyPI, NOT from libs/ - use `uv sync` for development environments.
 [project.optional-dependencies]
 torch = ["easydel[torch]"]
 cuda = ["easydel[cuda]"]
@@ -39,7 +39,7 @@ prerelease = "if-necessary-or-explicit"
 # Linux is the deployment target; macOS (Apple Silicon) is supported for local
 # development. The CUDA/TPU extras pull hardware packages (libtpu, nvidia-*,
 # triton, ...) that only publish Linux wheels, so each of those requirements
-# carries a `; sys_platform == 'linux'` marker in its member pyproject — on
+# carries a `; sys_platform == 'linux'` marker in its member pyproject - on
 # macOS the tpu/cuda/triton/tilelang extras resolve to nothing (you can't run
 # TPU/CUDA on a Mac anyway) while the portable base still locks and syncs.
 environments = [

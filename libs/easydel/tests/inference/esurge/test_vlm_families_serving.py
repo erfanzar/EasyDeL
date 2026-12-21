@@ -33,7 +33,7 @@ Notes:
       bf16 default.
     * PaliGemma's prefix-bidirectional attention (image + text prefix attend
       bidirectionally) is driven by ``token_type_ids``, which the eSurge
-      compiled step never passes — the paged prefill is causal-only, matching
+      compiled step never passes - the paged prefill is causal-only, matching
       how gemma3's bidirectional image blocks serve today. The multimodal
       reference below therefore runs the dense forward without
       ``token_type_ids``; bidirectional-prefix serving is deferred (engine
@@ -304,7 +304,7 @@ def _assert_family_serves(
         harness.close()
 
 
-# paligemma — SigLIP tower + Gemma text; causal serving (see module docstring)
+# paligemma - SigLIP tower + Gemma text; causal serving (see module docstring)
 
 
 def _make_paligemma():
@@ -358,7 +358,7 @@ def test_paligemma_esurge_greedy_parity():
     )
 
 
-# internvl — InternVL ViT tower + Qwen2 text
+# internvl - InternVL ViT tower + Qwen2 text
 
 
 def _make_internvl():
@@ -404,7 +404,7 @@ def test_internvl_esurge_greedy_parity():
     )
 
 
-# hunyuan_vl — own GQA text + ViT, 3-axis mRoPE (position-consistent decode)
+# hunyuan_vl - own GQA text + ViT, 3-axis mRoPE (position-consistent decode)
 
 
 def _make_hunyuan_vl():
@@ -486,7 +486,7 @@ def test_hunyuan_vl_esurge_greedy_parity():
     )
 
 
-# minimax_m3_vl — MoE text + vision tower (full-attention config only)
+# minimax_m3_vl - MoE text + vision tower (full-attention config only)
 
 
 def _minimax_text_config():

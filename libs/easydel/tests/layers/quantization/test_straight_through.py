@@ -28,7 +28,7 @@ silently produced a wrong result rather than an error at the point of use:
 4. ``CHANNELWISE`` had no dispatch entry, and it is the only scheme the
    stacked mixture-of-experts linears accept.
 
-Every test therefore asserts shape, value and gradient together — checking
+Every test therefore asserts shape, value and gradient together - checking
 only one of the three would have passed against at least one of the bugs.
 """
 

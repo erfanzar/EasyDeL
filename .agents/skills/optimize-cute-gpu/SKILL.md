@@ -1,6 +1,6 @@
 ---
 name: optimize-cute-gpu
-description: Optimize, profile, tune, or diagnose a CUTLASS CuTe DSL GPU kernel in ejKernel (JAX TVM-FFI). Use for libs/ejkernel/ejkernel/kernels/_cute/ and ejkernel.callib.{_cute_call,_cute_ffi} performance work — CUTE_DSL_ENABLE_TVM_FFI=1, build_cute_ffi_call/cute_call, assumed_align=16 128-bit cp.async CopyG2SOp, SmemAllocator and swizzled staged SMEM layouts, MmaF16BF16Op/wgmma tensor-core atoms, LdMatrix s2r copies, QMM tier flags (EJKERNEL_CUTE_QMM_USE_NAIVE/TILED/MMA_SINGLE), and profiling Platform.CUTE against Platform.XLA / CUDA / Triton / TileLang.
+description: Optimize, profile, tune, or diagnose a CUTLASS CuTe DSL GPU kernel in ejKernel (JAX TVM-FFI). Use for libs/ejkernel/ejkernel/kernels/_cute/ and ejkernel.callib.{_cute_call,_cute_ffi} performance work - CUTE_DSL_ENABLE_TVM_FFI=1, build_cute_ffi_call/cute_call, assumed_align=16 128-bit cp.async CopyG2SOp, SmemAllocator and swizzled staged SMEM layouts, MmaF16BF16Op/wgmma tensor-core atoms, LdMatrix s2r copies, QMM tier flags (EJKERNEL_CUTE_QMM_USE_NAIVE/TILED/MMA_SINGLE), and profiling Platform.CUTE against Platform.XLA / CUDA / Triton / TileLang.
 ---
 
 # Skill: Optimize A CUTLASS CuTe DSL GPU Kernel (ejKernel / JAX TVM-FFI)
@@ -50,10 +50,10 @@ CUDA shared libraries under `libs/ejkernel/csrc/`, see `.agents/skills/optimize-
 
 ## Current `_cute/` Kernel Landscape (Verified In-Repo)
 
-Inspect `libs/ejkernel/ejkernel/kernels/_cute/` before assuming a kernel's structure — the 5 directories have very
+Inspect `libs/ejkernel/ejkernel/kernels/_cute/` before assuming a kernel's structure - the 5 directories have very
 different maturity levels:
 
-1. **`quantized_matmul`** (registered; native CuTe DSL fwd + `jax.custom_vjp` bwd + `custom_vmap`) — primary CuTe
+1. **`quantized_matmul`** (registered; native CuTe DSL fwd + `jax.custom_vjp` bwd + `custom_vmap`) - primary CuTe
    optimization exemplar (`_cute_impl.py`). Implements a 4-tier kernel ladder in `_build_fused_qmm_host_fns`:
    - Default (when `_validate_mma_tile`: `tile_m % 32 == 0`, `tile_n % 32 == 0`, `tile_k % 16 == 0`): 3-stage
      pipelined Tensor Core MMA (`_build_mma_pipelined_qmm_host_fns`, `_MMA_PIPELINE_STAGES=3`, `MmaF16BF16Op`, 128-bit
@@ -62,16 +62,16 @@ different maturity levels:
    - Tiled SMEM + 4x4 register scalar kernel (`_build_tiled_qmm_host_fns`, forced with `EJKERNEL_CUTE_QMM_USE_TILED=1`).
    - Naive scalar fallback (`_build_naive_qmm_host_fns`, forced with `EJKERNEL_CUTE_QMM_USE_NAIVE=1`).
    - Supports `affine`, `nf4` (SMEM LUT), `mxfp4`, `mxfp8`, `nvfp4`, `nvfp8`.
-2. **`flash_attention`** (registered; native CuTe DSL fwd + `jax.custom_vjp` bwd) — currently scalar thread-per-query
+2. **`flash_attention`** (registered; native CuTe DSL fwd + `jax.custom_vjp` bwd) - currently scalar thread-per-query
    online softmax (`_build_flash_host_fns`, `q_block` up to 256) and 3 recomputing backward kernels
    (`_flash_dq_kernel`, `_flash_dk_kernel`, `_flash_dv_kernel`, no saved LSE). High optimization headroom (SMEM tiling,
    `MmaF16BF16Op`/`wgmma`, `CopyG2SOp`/TMA, saved LSE).
-3. **`chunked_prefill_paged_decode`** (registered; hybrid) — native CuTe DSL KV-cache scatter kernel
+3. **`chunked_prefill_paged_decode`** (registered; hybrid) - native CuTe DSL KV-cache scatter kernel
    (`_kv_update_kernel` using `input_output_aliases` and `EJKERNEL_CUTE_CPPD_THREADS`, default `256`) + delegates
    attention to Triton `unified_attention`.
-4. **`unified_attention`** (registered; delegating wrapper) — currently delegates to Triton `unified_attention`
+4. **`unified_attention`** (registered; delegating wrapper) - currently delegates to Triton `unified_attention`
    (disableable via `EJKERNEL_CUTE_UNIFIED_ATTENTION_DISABLE_TRITON=1`); no native CuTe DSL attention body yet.
-5. **`ragged_page_attention_v3`** (unregistered stub) — docstring-only placeholders in `_interface.py` /
+5. **`ragged_page_attention_v3`** (unregistered stub) - docstring-only placeholders in `_interface.py` /
    `_cute_impl_fwd.py`.
 
 ## Critical ejKernel Contracts & Footguns
@@ -136,16 +136,16 @@ buffer allocations or dtype casts wrapping `cute_call`. Freeze one representativ
 
 ## Measure, Don't Guess
 
-- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** — headline steady-state forward/backward timings vs `xla`,
+- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** - headline steady-state forward/backward timings vs `xla`,
   `cuda`, `triton`, and `tilelang`.
-- **QMM tier A/B ablation** — compare `EJKERNEL_CUTE_QMM_USE_NAIVE=1`, `EJKERNEL_CUTE_QMM_USE_TILED=1`,
+- **QMM tier A/B ablation** - compare `EJKERNEL_CUTE_QMM_USE_NAIVE=1`, `EJKERNEL_CUTE_QMM_USE_TILED=1`,
   `EJKERNEL_CUTE_QMM_USE_MMA_SINGLE=1`, and default 3-stage pipelined MMA under identical locked clocks to isolate
   exact gains per structural tier.
-- **Nsight Compute (`ncu`)** on the JAX GPU process — read Speed Of Light (verify Tensor Core pipe utilization, not just
+- **Nsight Compute (`ncu`)** on the JAX GPU process - read Speed Of Light (verify Tensor Core pipe utilization, not just
   FP32 FMA), `MemoryWorkloadAnalysis` (coalescing sectors/request, L2 hit rate, SMEM bank conflicts), `Occupancy`, and
   `WarpStateStats` / `SourceCounters` (register spills). Always pass `XLA_PYTHON_CLIENT_PREALLOCATE=false` and
   `XLA_FLAGS='--xla_gpu_enable_command_buffer='`.
-- **Nsight Systems (`nsys`) / JAX `Profiler`** — check whether `cute_call` cache misses, TVM-FFI dispatch, or surrounding
+- **Nsight Systems (`nsys`) / JAX `Profiler`** - check whether `cute_call` cache misses, TVM-FFI dispatch, or surrounding
   XLA casts/dummy buffers add overhead.
 
 See `.agents/skills/optimize-cute-gpu/docs/reference/profiling.md` for exact CuTe TVM-FFI inspection and tier-ablation
@@ -170,15 +170,15 @@ reference.
 
 ## Optimization Levers, Roughly By Impact
 
-1. **Tensor-Core MMA atoms (`MmaF16BF16Op` / `wgmma`)** — move scalar thread loops (`_flash_kernel`, naive/tiled QMM)
+1. **Tensor-Core MMA atoms (`MmaF16BF16Op` / `wgmma`)** - move scalar thread loops (`_flash_kernel`, naive/tiled QMM)
    to warp/warpgroup MMA accumulating in `cutlass.Float32`.
-2. **128-bit async `CopyG2SOp` + multi-stage SMEM pipeline** — overlap global loads with compute using 3-D staged
+2. **128-bit async `CopyG2SOp` + multi-stage SMEM pipeline** - overlap global loads with compute using 3-D staged
    swizzled SMEM layouts (`SmemAllocator`, `cute.tile_to_shape`).
-3. **Swizzled SMEM + `LdMatrix` + SMEM-reusing epilogue** — eliminate shared-memory bank conflicts on both MMA operand
+3. **Swizzled SMEM + `LdMatrix` + SMEM-reusing epilogue** - eliminate shared-memory bank conflicts on both MMA operand
    loads and coalesced `cute.autovec_copy` output writeback.
-4. **Tile shapes & operation-level tuning (`candidate_cfgs_gpu`)** — ensure every candidate satisfies MMA divisibility
+4. **Tile shapes & operation-level tuning (`candidate_cfgs_gpu`)** - ensure every candidate satisfies MMA divisibility
    constraints and fits SMEM; expose tuned tiles via `libs/ejkernel/ejkernel/modules/operations/<op>.py`.
-5. **Symbolic shape reuse & aliasing** — keep shapes symbolic via `cute.sym_int()` / `mark_layout_dynamic` so
+5. **Symbolic shape reuse & aliasing** - keep shapes symbolic via `cute.sym_int()` / `mark_layout_dynamic` so
    `_COMPILE_CACHE` hits across sequence lengths/batches; use `input_output_aliases` for in-place KV/state updates.
 
 ## The Optimization Loop

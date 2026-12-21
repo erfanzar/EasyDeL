@@ -122,7 +122,7 @@ class BaseImageClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         return self.classifier
 
     def get_lm_head(self):
-        """Raise NotImplementedError — image classification models have no LM head."""
+        """Raise NotImplementedError - image classification models have no LM head."""
         raise NotImplementedError("Image classification models don't have an lm_head.")
 
     def get_encoder(self):
@@ -130,5 +130,5 @@ class BaseImageClassificationModule(BaseTaskModule[ModelT, ConfigT]):
         return self.base_model
 
     def get_decoder(self):
-        """Raise NotImplementedError — image classification models have no decoder."""
+        """Raise NotImplementedError - image classification models have no decoder."""
         raise NotImplementedError("Image classification models don't have a decoder.")

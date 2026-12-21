@@ -9,8 +9,8 @@ Mirror of :mod:`examples.02_implementation_guide.01_llama3` for the
 a single forward pass on random token ids, and print the output
 logit shape and total parameter count.
 
-This example highlights where Qwen differs from Llama — notably
-the QKV bias and the larger RoPE base — while sharing the same
+This example highlights where Qwen differs from Llama - notably
+the QKV bias and the larger RoPE base - while sharing the same
 single-argument ``forward(x)`` composition used throughout the
 :mod:`examples` suite.
 

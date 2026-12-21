@@ -1,6 +1,6 @@
 ---
 name: optimize-cuda-gpu
-description: Optimize, profile, or diagnose a native CUDA C++ GPU kernel in ejKernel (JAX FFI). Use for libs/ejkernel/csrc/ and libs/ejkernel/ejkernel/kernels/_cuda/ performance work — CMake/code_gen.py/build_cudalib builds, JAX FFI bindings (xla/ffi/api/ffi.h), memory coalescing, occupancy and register/shared-memory budgets, bank conflicts, warp divergence, CUTLASS C++ tensor cores (mma/wmma), cp.async/TMA pipelining, cuobjdump/ncu/nsys/compute-sanitizer profiling on JAX GPU processes, or comparing Platform.CUDA against Platform.XLA / CuTe / Triton / TileLang.
+description: Optimize, profile, or diagnose a native CUDA C++ GPU kernel in ejKernel (JAX FFI). Use for libs/ejkernel/csrc/ and libs/ejkernel/ejkernel/kernels/_cuda/ performance work - CMake/code_gen.py/build_cudalib builds, JAX FFI bindings (xla/ffi/api/ffi.h), memory coalescing, occupancy and register/shared-memory budgets, bank conflicts, warp divergence, CUTLASS C++ tensor cores (mma/wmma), cp.async/TMA pipelining, cuobjdump/ncu/nsys/compute-sanitizer profiling on JAX GPU processes, or comparing Platform.CUDA against Platform.XLA / CuTe / Triton / TileLang.
 ---
 
 # Skill: Optimize A CUDA C++ GPU Kernel (ejKernel / JAX FFI)
@@ -52,7 +52,7 @@ Choose the right backend skill:
   - **Build flags already set:** all 5 `CMakeLists.txt` pass `-lineinfo` and `--use_fast_math` (plus
     `--expt-relaxed-constexpr` in `flash_attention`). Note two implications: (1) `--use_fast_math` lowers accuracy of
     transcendentals (`exp`, `tanh`, `rsqrt`) vs `Platform.XLA`, so check numerical tolerances carefully; (2) `_build.py`
-    runs CMake with `capture_output=True`, hiding compiler output — use `cuobjdump --dump-resource-usage` on the built
+    runs CMake with `capture_output=True`, hiding compiler output - use `cuobjdump --dump-resource-usage` on the built
     `.so` or run `cmake --build <build_dir> --verbose` manually to inspect register/SMEM/spill counts.
 - **JAX FFI contract:**
   - C++ entry points include `"xla/ffi/api/ffi.h"` and bind `AnyBuffer`, `Result`/`Ret<AnyBuffer>`, `.Attr<...>(...)`,
@@ -61,7 +61,7 @@ Choose the right backend skill:
     `jax.ffi.register_ffi_target(name, jax.ffi.pycapsule(sym), platform="gpu", api_version=1)`, and call them with
     `jax.ffi.ffi_call` (inside `@ejit` / `jax.custom_vjp`).
   - **Hot-path FFI pitfall:** watch for `cudaMalloc`, `cudaFree`, `cudaMemcpyAsync(..., D2H)`, or
-    `cudaStreamSynchronize` inside FFI handlers (e.g. scratch allocations or RNG state syncing) — these break CUDA-graph
+    `cudaStreamSynchronize` inside FFI handlers (e.g. scratch allocations or RNG state syncing) - these break CUDA-graph
     capture and stall the GPU pipeline.
 
 ## Critical ejKernel Contracts & Traps
@@ -116,15 +116,15 @@ the FFI handler for any hidden `cudaMalloc` or `cudaStreamSynchronize` calls. Fr
 
 ## Measure, Don't Guess
 
-- **`cuobjdump --dump-resource-usage <lib.so>`** — immediate per-kernel register count, static SMEM, and local spill
+- **`cuobjdump --dump-resource-usage <lib.so>`** - immediate per-kernel register count, static SMEM, and local spill
   bytes on the compiled shared library without changing CMake.
-- **Nsight Compute (`ncu`)** — per-kernel attribution on a JAX GPU process (with `XLA_PYTHON_CLIENT_PREALLOCATE=false`
+- **Nsight Compute (`ncu`)** - per-kernel attribution on a JAX GPU process (with `XLA_PYTHON_CLIENT_PREALLOCATE=false`
   and `XLA_FLAGS='--xla_gpu_enable_command_buffer='`). Read **Speed Of Light** first, then **Memory Workload Analysis**
   (sectors/request, L1/L2 hit rate, bank conflicts), **Occupancy**, **Scheduler/Warp State Stats**, and **Source
   Counters** (`-lineinfo` is already enabled in every `CMakeLists.txt`).
-- **Nsight Systems (`nsys`)** — timeline across JAX FFI calls, stream launches, `cudaMalloc`/D2H sync stalls, and
+- **Nsight Systems (`nsys`)** - timeline across JAX FFI calls, stream launches, `cudaMalloc`/D2H sync stalls, and
   multi-kernel launch overhead.
-- **`compute-sanitizer`** (`memcheck`, `racecheck`, `synccheck`, `initcheck`) — correctness gate on the JAX GPU test
+- **`compute-sanitizer`** (`memcheck`, `racecheck`, `synccheck`, `initcheck`) - correctness gate on the JAX GPU test
   before trusting any speedup.
 
 `ncu` replays kernels; its absolute times are for **attribution**, never your benchmark numbers. Use `benchmark_suite.py`
@@ -147,17 +147,17 @@ exact commands.
 
 ## Optimization Levers, Roughly By Impact
 
-1. **Remove FFI host syncs & per-call `cudaMalloc`** — pass temporary buffers as JAX FFI outputs/scratch instead of
+1. **Remove FFI host syncs & per-call `cudaMalloc`** - pass temporary buffers as JAX FFI outputs/scratch instead of
    allocating/freeing per call.
-2. **Fix global access coalescing & vectorization** — target 4 sectors/request (32-bit) / 2 (16-bit) / 16 (`float4`
+2. **Fix global access coalescing & vectorization** - target 4 sectors/request (32-bit) / 2 (16-bit) / 16 (`float4`
    128-bit) with aligned vectorized loads (`__restrict__`, `__ldg`).
-3. **Tile through swizzled shared memory** — stage reused data once, eliminate 32-bank conflicts.
-4. **Engage CUTLASS / tensor cores (`mma` / `wgmma`)** — avoid scalar inner loops on matmul-shaped work.
-5. **Overlap with `cp.async` / TMA multi-stage pipelines** — 2-4 stages hiding HBM latency behind MMA, verified with
+3. **Tile through swizzled shared memory** - stage reused data once, eliminate 32-bank conflicts.
+4. **Engage CUTLASS / tensor cores (`mma` / `wgmma`)** - avoid scalar inner loops on matmul-shaped work.
+5. **Overlap with `cp.async` / TMA multi-stage pipelines** - 2-4 stages hiding HBM latency behind MMA, verified with
    `ncu` stall reduction.
-6. **Tune register/occupancy balance** — `__launch_bounds__` / tile sizes verified via `cuobjdump` (zero new spills)
+6. **Tune register/occupancy balance** - `__launch_bounds__` / tile sizes verified via `cuobjdump` (zero new spills)
    and `ncu` SOL.
-7. **Eliminate warp divergence & instruction overhead** — hoist uniform branches, `#pragma unroll` bounded loops,
+7. **Eliminate warp divergence & instruction overhead** - hoist uniform branches, `#pragma unroll` bounded loops,
    warp-level shuffles (`__shfl_xor_sync`).
 
 ## The Optimization Loop

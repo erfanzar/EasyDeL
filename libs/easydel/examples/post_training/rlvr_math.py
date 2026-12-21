@@ -26,8 +26,8 @@ specifications in the config:
 - ``LengthPenaltyVerifier``: Penalizes completions that exceed a target
   length to encourage concise reasoning.
 
-The entire pipeline — model loading, sharding, eSurge inference, RLVR
-training loop, and lm-eval benchmarking — is driven through a single
+The entire pipeline - model loading, sharding, eSurge inference, RLVR
+training loop, and lm-eval benchmarking - is driven through a single
 ``eLargeModel`` configuration dict.
 
 RLVR is ideal when ground-truth answers are available and you want

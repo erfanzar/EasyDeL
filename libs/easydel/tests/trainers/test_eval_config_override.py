@@ -16,7 +16,7 @@
 
 The production shape being covered: train a distillation run on one attention
 mechanism (e.g. SPLASH at 131k) while the periodic in-training evaluation
-(``do_eval`` + ``evaluation_steps``) runs the forward — student AND teacher —
+(``do_eval`` + ``evaluation_steps``) runs the forward - student AND teacher -
 on a different, reference mechanism (vanilla) at a shorter fixed sequence
 length, without touching the training state.
 
@@ -69,7 +69,7 @@ def _tiny_student_state():
 
     ``eval_config_overrides`` (like training buckets) builds its variant
     graphdef via ``lazy_init``, so the base state must carry lazy-style graph
-    bookkeeping — exactly what ``from_pretrained``/``load_state`` produce.
+    bookkeeping - exactly what ``from_pretrained``/``load_state`` produce.
     ``materialize_meta_state`` zero-fills the lazy parameters; they are then
     replaced with deterministic random values.
     """
@@ -246,7 +246,7 @@ class TestEvalConfigOverrideEndToEnd:
         """Same weights + same eval set: override changes the graphdef, not results.
 
         vanilla and sdpa compute the same math in f32 on CPU, so the eval loss
-        must agree to numerical tolerance — catching overrides that silently
+        must agree to numerical tolerance - catching overrides that silently
         rebuild parameters instead of swapping the graphdef.
         """
         trainer_plain = _make_trainer(tmp_path / "plain", eval_config_overrides=None)
@@ -272,7 +272,7 @@ class TestEvalConfigOverrideGuards:
 
 class TestDataloaderFastForwardOnResume:
     """`dataloader_fast_forward_on_resume=False` resumes without seeking the
-    train stream — the escape hatch for pack-on-the-fly sources where a
+    train stream - the escape hatch for pack-on-the-fly sources where a
     sequential skip re-renders the whole consumed prefix."""
 
     @pytest.mark.parametrize("fast_forward", [True, False])
@@ -314,7 +314,7 @@ def _make_bucketed_trainer_with_eval(tmp_path, *, max_training_steps: int = 6):
     bucket 0 = "long" (base attn = sdpa, LONG_LEN), bucket 1 = "short"
     (per-bucket attn override = vanilla, SHORT_LEN). ModBucketRule mod=3 fires
     the short bucket once per three steps (2:1). Eval (evaluation_steps) runs a
-    separate held-out set through the vanilla eval-config override — a distinct
+    separate held-out set through the vanilla eval-config override - a distinct
     path from the vanilla TRAINING bucket.
     """
     from easydel.trainers.buckets import ModBucketRule, TrainingBucket
@@ -401,7 +401,7 @@ class TestTrainingBucketsCoexistWithEvalOverride:
         trainer = _make_bucketed_trainer_with_eval(tmp_path)
 
         # Per-bucket compiled step fns are built once at init (before train()),
-        # one per bucket — this is the cache the runtime loop indexes into.
+        # one per bucket - this is the cache the runtime loop indexes into.
         assert set(trainer._bucket_step_fns) == {0, 1}
 
         # Wrap the cached fns with per-bucket counters. The training loop only

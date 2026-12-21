@@ -75,7 +75,7 @@ def test_pool_config_requires_select_tail():
 def test_minus_one_slots_select_nothing():
     """``-1`` padding lanes must not map to position 0.
 
-    Probe: indices ``[[3, -1, -1]]`` over kv=6 select position 3 only —
+    Probe: indices ``[[3, -1, -1]]`` over kv=6 select position 3 only -
     position 0 stays unselected even though a naive clip would map ``-1``
     there. This is the padding lane of every indexer's top-k output.
     Shape note: the reduction collapses the *selection* axis (axis -2), so a

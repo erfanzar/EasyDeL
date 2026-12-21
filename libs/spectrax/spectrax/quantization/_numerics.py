@@ -7,12 +7,12 @@
 This module answers three questions about a *quantized type* (``qtype``)
 and nothing else:
 
-* **Should this array be quantized at all?** — :func:`should_quantize`.
+* **Should this array be quantized at all?** - :func:`should_quantize`.
   Only ``bfloat16``/``float32``/``float64`` inputs are candidates; an
   array already stored in a narrow type is left alone.
-* **What is the representable range?** — :func:`symmetric_bound` and
+* **What is the representable range?** - :func:`symmetric_bound` and
   :func:`asymmetric_bound`, which drive scale computation.
-* **How do values move in and out of the type?** — :func:`convert_to`
+* **How do values move in and out of the type?** - :func:`convert_to`
   (round + clip + cast, optionally with stochastic rounding) and
   :func:`convert_from`.
 
@@ -30,9 +30,9 @@ element, which is what keeps this module small and lets XLA fuse the
 dequantize into the surrounding matmul.
 
 The algorithms follow Google's Qwix (``qwix._src.core.numerics``,
-Apache-2.0), reimplemented here so that spectrax — a foundation library
+Apache-2.0), reimplemented here so that spectrax - a foundation library
 whose dependencies are limited to JAX, NumPy and a handful of I/O
-packages — does not take on a Flax dependency to reach them.
+packages - does not take on a Flax dependency to reach them.
 """
 
 from __future__ import annotations
@@ -186,8 +186,8 @@ def can_dequantize_on_output(qtype: QType) -> bool:
 
     Affine types satisfy ``x ~= q * scale``, so the scale factors out of
     a contraction and can be applied to the result. ``"nf4"`` is a
-    non-uniform code book — its integer values are indices with no
-    arithmetic meaning — so it must be dequantized *before* the matmul.
+    non-uniform code book - its integer values are indices with no
+    arithmetic meaning - so it must be dequantized *before* the matmul.
 
     Args:
         qtype: A real JAX dtype or one of the pseudo-types.
@@ -294,8 +294,8 @@ def convert_to(x: ArrayLike, qtype: QType, noise_fn: NoiseFn | None = None) -> A
 
     Integer targets round to nearest (or stochastically, when
     ``noise_fn`` is given) and rely on the cast to clip. Floating-point
-    targets do not round — the cast already selects the nearest
-    representable value — but *do* clip, because casting an out-of-range
+    targets do not round - the cast already selects the nearest
+    representable value - but *do* clip, because casting an out-of-range
     value to a saturating type such as ``float8_e4m3fn`` yields ``inf``
     or ``nan``. ``"nf4"`` bucketizes against its code book.
 
@@ -338,7 +338,7 @@ def convert_to(x: ArrayLike, qtype: QType, noise_fn: NoiseFn | None = None) -> A
 def convert_from(x: Array, qtype: QType) -> Array:
     """Undo :func:`convert_to`'s type mapping, leaving the scale applied.
 
-    Affine types need no work — the stored integer *is* the quantized
+    Affine types need no work - the stored integer *is* the quantized
     value, and the caller multiplies by the scale. ``"nf4"`` needs a
     code-book lookup because its stored values are indices.
 

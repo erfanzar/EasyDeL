@@ -260,7 +260,7 @@ class SiglipVisionEmbeddings(EasyDeLLayerStackMixin, spx.Module):
         sqrt_num_positions = int(num_positions**0.5)
 
         patch_pos_embed = jnp.reshape(patch_pos_embed, (sqrt_num_positions, sqrt_num_positions, dim))
-        # HF: F.interpolate(mode="bicubic", align_corners=False) — torch's cubic
+        # HF: F.interpolate(mode="bicubic", align_corners=False) - torch's cubic
         # kernel (A=-0.75, no antialias), not jax.image.resize's.
         patch_pos_embed = torch_bicubic_resize(patch_pos_embed, new_height, new_width)
 

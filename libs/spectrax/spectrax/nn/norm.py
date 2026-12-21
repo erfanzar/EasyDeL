@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Normalization layers.
 
-Exports the standard suite — :class:`LayerNorm`, :class:`RMSNorm`,
+Exports the standard suite - :class:`LayerNorm`, :class:`RMSNorm`,
 :class:`BatchNorm1d`, :class:`BatchNorm2d`, :class:`GroupNorm`,
 :class:`InstanceNorm`. All layers attach the logical axis name
 ``("features",)`` (or ``("channels",)`` for the convolutional /
@@ -143,8 +143,8 @@ class RMSNorm(Module):
                 bounded below by zero, not by the magnitude of the
                 mean).
             elementwise_affine: When ``True`` (default), allocate a
-                learned per-feature scale. There is no bias by design
-                — RMSNorm is centring-free.
+                learned per-feature scale. There is no bias by design -
+                RMSNorm is centring-free.
             dtype: Storage dtype for the scale; defaults to
                 ``float32``.
             sharding: Optional sharding for the scale (axis names
@@ -181,7 +181,7 @@ class _BatchNormND(Module):
 
     Reduction axes are everything except the trailing channel axis,
     so the same code services 1-D / 2-D / 3-D inputs (the
-    ``_SPATIAL`` class attribute is documentation only — actual
+    ``_SPATIAL`` class attribute is documentation only - actual
     rank inference is dynamic).
 
     Running statistics live in :class:`~spectrax.Buffer` cells with
@@ -431,7 +431,7 @@ class InstanceNorm(Module):
     """Instance normalization (Ulyanov, Vedaldi & Lempitsky, 2016).
 
     Computes per-sample, per-channel mean and variance over the
-    spatial axes only — i.e. each ``(sample, channel)`` slice is
+    spatial axes only - i.e. each ``(sample, channel)`` slice is
     normalized independently. Inputs are channels-last
     ``(N, *spatial, C)``; reductions are over ``range(1, ndim - 1)``,
     so the leading batch axis is *not* reduced. Optional learned

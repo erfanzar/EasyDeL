@@ -16,12 +16,12 @@
 
 Two execution modes:
 
-* ``vocab_parallel_axis is None`` — single-device / DP / SP / FSDP.
+* ``vocab_parallel_axis is None`` - single-device / DP / SP / FSDP.
   Computes ``KL(softmax(teacher) || softmax(student))`` row-wise; the
   analytic backward (in :mod:`_xla_impl_bwd`) returns
   ``softmax(student) - softmax(teacher)`` for the student and zero for
   the teacher (which is treated as detached for distillation).
-* ``vocab_parallel_axis="<name>"`` — vocab-parallel. Must be called
+* ``vocab_parallel_axis="<name>"`` - vocab-parallel. Must be called
   inside ``shard_map`` with ``V`` sharded on that mesh axis. The forward
   online-merges per-shard ``(max, sum_exp)`` for both teacher and student
   across the TP axis via ``pmax`` / ``psum`` and then ``psum``s the local
@@ -93,11 +93,11 @@ _fused_kl_core_tp.defvjp(_kl_tp_fwd, _kl_tp_bwd)
 
 
 def _kl_per_row(student_logits, teacher_logits, weights, direction, temperature, beta):
-    """Pure-JAX per-row KL — supports forward / reverse / JSD + temperature.
+    """Pure-JAX per-row KL - supports forward / reverse / JSD + temperature.
 
     Used as the XLA fallback for the operation. JAX autodiff handles
     the gradient through this directly (we don't define a custom_vjp
-    for the temperature/JSD paths — the closed-form gradient is the
+    for the temperature/JSD paths - the closed-form gradient is the
     same as autodiff would produce).
     """
     inv_T = 1.0 / float(temperature)

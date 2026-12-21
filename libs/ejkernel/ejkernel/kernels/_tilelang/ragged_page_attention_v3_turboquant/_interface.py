@@ -175,22 +175,22 @@ def ragged_page_attention_v3_turboquant(
 
     Args:
         queries: ``[total_tokens, num_q_heads, head_dim]`` float.
-        keys: ``[total_tokens, num_kv_heads, head_dim]`` float — new tokens to compress.
-        values: ``[total_tokens, num_kv_heads, head_dim]`` float — new tokens to compress.
-        key_indices_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_idx_dim]``
-            — existing key codebook indices.
-        key_signs_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_sign_dim]``
-            — existing key QJL sign bits.
-        key_norms_pages: float ``[num_pages, page_size, num_kv_heads, 2]``
-            — existing key norms (original + residual).
-        value_indices_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_idx_dim]``
-            — existing value codebook indices.
-        value_norms_pages: float ``[num_pages, page_size, num_kv_heads]``
-            — existing value norms.
-        kv_lens: int32 ``[max_num_seqs]`` — KV length per sequence after update.
+        keys: ``[total_tokens, num_kv_heads, head_dim]`` float - new tokens to compress.
+        values: ``[total_tokens, num_kv_heads, head_dim]`` float - new tokens to compress.
+        key_indices_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_idx_dim]`` -
+            existing key codebook indices.
+        key_signs_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_sign_dim]`` -
+            existing key QJL sign bits.
+        key_norms_pages: float ``[num_pages, page_size, num_kv_heads, 2]`` -
+            existing key norms (original + residual).
+        value_indices_pages: uint8 ``[num_pages, page_size, num_kv_heads, packed_idx_dim]`` -
+            existing value codebook indices.
+        value_norms_pages: float ``[num_pages, page_size, num_kv_heads]`` -
+            existing value norms.
+        kv_lens: int32 ``[max_num_seqs]`` - KV length per sequence after update.
         block_tables: int32 ``[max_num_seqs * pages_per_seq]`` flat page table.
         query_start_loc: int32 ``[max_num_seqs + 1]`` CSR pointer.
-        distribution: int32 ``[3]`` — ``[num_decode, num_prefill, num_seqs]``.
+        distribution: int32 ``[3]`` - ``[num_decode, num_prefill, num_seqs]``.
         rotation_matrix: float ``[head_dim, head_dim]`` random rotation.
         qjl_projection: float ``[qjl_dim, head_dim]`` QJL projection.
         key_codebook: float ``[key_levels]`` key codebook.

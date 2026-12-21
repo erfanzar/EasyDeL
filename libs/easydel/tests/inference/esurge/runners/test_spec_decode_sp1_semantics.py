@@ -18,7 +18,7 @@ SP1 fixes the sampled, non-full-hidden ("replay") verify branch in
 ``eSurgeRunner._execute_model_impl``: when the drafter distributions are
 missing/short every draft must be rejected, and the corrected token must be a
 resample of the *target* distribution at the FIRST draft position (real-token
-context) — mirroring the full-hidden branch
+context) - mirroring the full-hidden branch
 ``corrected = sample_distribution(filtered_log_probs(logits_rows)[:1])``. The
 pre-set fallback ``corrected_token = tokens_np[row_pos]`` is the *bonus*-position
 sample taken with the (rejected) drafts as context and must not be emitted.

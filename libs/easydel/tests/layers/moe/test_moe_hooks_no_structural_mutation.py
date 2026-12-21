@@ -121,10 +121,10 @@ def test_fused_path_applies_topk_renorm_like_standard():
     ``_sparse_moe_call`` (the recommended/default fused engine) previously read the
     raw ``self.moe_hooks`` and skipped ``_configure_hooks_for_routing_strategy``, so a
     TOP_K model relying on the framework default (``norm_topk_prob``, no explicit
-    hooks — Mixtral/Arctic, norm_topk_prob Qwen) did NOT renormalize its top-k
+    hooks - Mixtral/Arctic, norm_topk_prob Qwen) did NOT renormalize its top-k
     weights on the fused path, diverging from HF and from the dense/standard paths.
     The other tests only assert the default hook is *returned*, never that the fused
-    path *applies* it — this pins the applied behavior by requiring the fused and
+    path *applies* it - this pins the applied behavior by requiring the fused and
     standard paths to agree. On the buggy code they differ by the renorm factor.
     """
     # Same fused engine, same init weights; only the routing strategy differs:
@@ -144,7 +144,7 @@ def test_fused_path_applies_topk_renorm_like_standard():
     max_diff = float(jnp.max(jnp.abs(out_norm - out_raw)))
     assert max_diff > 1e-6, (
         "TOP_K (norm_topk_prob=True) and TOP_K_NDIV fused outputs are identical "
-        f"(max diff {max_diff:.2e}) — the fused path is not applying the TOP_K weight "
+        f"(max diff {max_diff:.2e}) - the fused path is not applying the TOP_K weight "
         "renormalization (it silently read raw self.moe_hooks instead of the "
         "routing-strategy-configured hooks)"
     )

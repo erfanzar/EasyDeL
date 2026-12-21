@@ -227,7 +227,7 @@ class FusedKLDivergence(Kernel[FusedKLDivergenceConfig, Array]):
 
         * The last axis of ``in_specs[0]`` (the student spec) is treated as
           the vocab-parallel mesh axis. ``in_specs[1]`` (teacher) must
-          match — both shards' softmaxes are merged via ``pmax`` / ``psum``
+          match - both shards' softmaxes are merged via ``pmax`` / ``psum``
           inside the kernel.
         * For ``reduction in ("sum", "mean")`` the leading-axis mesh names
           (``in_specs[0][:-1]``) form the reduction axes for the per-row
@@ -376,7 +376,7 @@ class FusedKLDivergence(Kernel[FusedKLDivergenceConfig, Array]):
         so the practical ``block_v`` envelope is tighter than CE's. Sweep:
 
         * ``block_v`` ∈ {256, 512, 1024, 2048, 4096, 8192}, pruned by vocab.
-        * ``block_m`` ∈ {1, 2, 4, 8} — bigger for small-V / large-N.
+        * ``block_m`` ∈ {1, 2, 4, 8} - bigger for small-V / large-N.
         * ``num_warps`` ∈ {4, 8}; 8 helps when ``V >= 32K`` (memory-bound).
         * ``num_stages`` ∈ {2, 3}; 3 helps memory-bound large-V.
         * SMEM filter: ``3 * BV * BM * 4B`` <= 192 KB (H100 envelope).
@@ -514,7 +514,7 @@ def fused_kl_divergence(
         weights: Optional ``(..., )`` per-token weights. Use
             ``weights=completion_mask`` for **assistant-only loss** in
             chat distillation (1.0 on assistant tokens, 0.0 on prompt /
-            padding — the kernel correctly excludes those rows from
+            padding - the kernel correctly excludes those rows from
             the loss and gradient).
         reduction: ``"none"`` / ``"sum"`` / ``"mean"``.
         direction: ``"forward"`` / ``"reverse"`` / ``"jsd"``.
@@ -538,7 +538,7 @@ def fused_kl_divergence(
     Returns:
         :class:`KLDivergenceOutput` NamedTuple ``(loss, weight_sum)``.
 
-    Example (basic forward KL — EasyDeL distillation gradient):
+    Example (basic forward KL - EasyDeL distillation gradient):
         >>> out = fused_kl_divergence(student, teacher, temperature=4.0)
         >>> grads = jax.grad(
         ...     lambda s: fused_kl_divergence(s, teacher, temperature=4.0).loss
@@ -561,14 +561,14 @@ def fused_kl_divergence(
         ...     student, teacher, direction="jsd", beta=0.5, temperature=2.0
         ... )
 
-    Example (3D mesh, ``dp × sp × tp`` — forward KL, ``T=1``):
+    Example (3D mesh, ``dp × sp × tp`` - forward KL, ``T=1``):
         >>> from jax.experimental.mesh_utils import create_device_mesh
         >>> from jax.sharding import Mesh, PartitionSpec as P
         >>>
         >>> mesh = Mesh(create_device_mesh((2, 2, 2)), ("dp", "sp", "tp"))
         >>> in_specs = (
-        ...     P("dp", "sp", "tp"),  # student — vocab on tp
-        ...     P("dp", "sp", "tp"),  # teacher — same sharding
+        ...     P("dp", "sp", "tp"),  # student - vocab on tp
+        ...     P("dp", "sp", "tp"),  # teacher - same sharding
         ... )
         >>> out = fused_kl_divergence(
         ...     student, teacher,
@@ -583,7 +583,7 @@ def fused_kl_divergence(
         >>> in_specs = (
         ...     P("dp", "sp", "tp"),
         ...     P("dp", "sp", "tp"),
-        ...     P("dp", "sp"),       # completion_mask — no vocab dim
+        ...     P("dp", "sp"),       # completion_mask - no vocab dim
         ... )
         >>> out = fused_kl_divergence(
         ...     student, teacher, completion_mask,

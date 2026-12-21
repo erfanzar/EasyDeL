@@ -589,7 +589,7 @@ def _recurrent_sidecar_pools(views) -> dict[tuple[int, tuple[int, ...]], list[tu
     excluded: their leading dimension indexes physical pages, not recurrent
     request slots. Segment padding uses -1 rather than zero, matching the PLE
     cache initialization contract. KDA views contribute only their
-    ``positions`` sidecar here — their state leaves ride the fused zero/permute
+    ``positions`` sidecar here - their state leaves ride the fused zero/permute
     dispatches instead.
     """
     by_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, str, typing.Any, int]]] = {}
@@ -1072,7 +1072,7 @@ class ExecutionManager:
             Whatever the underlying allocation raises on the final attempt
             (or immediately for non-OOM / non-PP failures).
             RuntimeError: If the retry loop terminates without success or
-                a raise (defensive — should never happen).
+                a raise (defensive - should never happen).
         """
 
         def _allocate() -> tp.Any:
@@ -2328,7 +2328,7 @@ class ExecutionManager:
                 and sampling_constraints is None
                 # Under an MPMD/PP mesh the logits live on the final stage's
                 # submesh, but the fastpath's helper tensors (valid mask, RNG
-                # fold scalar) are replicated over the full mesh — a device-set
+                # fold scalar) are replicated over the full mesh - a device-set
                 # mismatch inside the jitted argmax. The standard sampler path
                 # places its inputs on the stage submesh, so fall back to it for
                 # pipeline meshes (greedy decode stays correct, just not fused).
@@ -2790,7 +2790,7 @@ class ExecutionManager:
         Recurrent layers (Mamba/SSM, RWKV, parallel hybrids) keep
         ``conv_state`` and ``recurrent_state`` per request slot. When a
         request finishes and its row is later reassigned to a new request,
-        the new request must start from clean state — otherwise the new
+        the new request must start from clean state - otherwise the new
         request inherits stale activations from the previous occupant.
         This method writes zeros into those tensors at the indicated
         rows for every recurrent, hybrid, or KDA layer present, leaving
@@ -3199,7 +3199,7 @@ class ExecutionManager:
 
         On the plain-recurrent path (no per-request slot pool) the conv/GDR/SSM
         cache is indexed by the physical ``SequenceBuffer`` row a request
-        occupies in the packed batch — the ragged conv/GDN kernels read and
+        occupies in the packed batch - the ragged conv/GDN kernels read and
         write ``state_indices = arange(num_slots)``. When ``condense`` or
         ``reorder_decode_first`` relocates a surviving request to a different
         row (e.g. after a mid-stream request finishes), its device-side
@@ -3210,7 +3210,7 @@ class ExecutionManager:
         ``positions`` sidecar follows through the shared sidecar transform).
 
         No-op unless the cache is a :class:`HybridCache`. Rank-major SPMD DP and
-        slot-indexed compressed-window families never use this path — they pin
+        slot-indexed compressed-window families never use this path - they pin
         each request to a stable pooled slot and thread ``recurrent_state_indices``
         to the kernel instead (see :meth:`clear_recurrent_slots`).
 

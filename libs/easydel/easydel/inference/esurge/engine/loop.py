@@ -17,8 +17,8 @@
 :class:`EngineLoop` owns the background thread that drives inference
 iterations: drain parser-stop signals, ``schedule()``, execute the model via
 the step coordinator, and ``commit()`` the runner output to the engine core. Two loop shapes are
-implemented — :meth:`_run_sync` and :meth:`_run_overlap` (async dispatch with
-deferred drain) — selected by ``overlap_execution`` and the runner's async
+implemented - :meth:`_run_sync` and :meth:`_run_overlap` (async dispatch with
+deferred drain) - selected by ``overlap_execution`` and the runner's async
 capability. All engine coupling is constructor-injected callables; the
 scheduler lock is the engine's own RLock, shared so the lock order contract
 (``scheduler_lock -> request_lock -> output_lock``) is unchanged.
@@ -89,7 +89,7 @@ class EngineLoop:
         runner: The engine's :class:`eSurgeRunner`.
         coordinator: Step coordinator; ``None`` falls back to a
             :class:`LocalCoordinator` over ``runner`` at loop start.
-        scheduler_lock: The engine's scheduler RLock — SHARED with the
+        scheduler_lock: The engine's scheduler RLock - SHARED with the
             engine, never a new lock.
         emit_outputs: Engine callback queuing engine outputs for the
             output pipeline (``eSurge._enqueue_engine_outputs``).
@@ -380,13 +380,13 @@ class EngineLoop:
 
         Two implementations, selected by :meth:`_overlap_loop_enabled`:
 
-        * **Synchronous loop** (:meth:`_run_sync`) — calls ``schedule()``,
+        * **Synchronous loop** (:meth:`_run_sync`) - calls ``schedule()``,
           executes the model, ``commit()``s the output, and
           forwards engine outputs to the parser worker. Errors are
           absorbed up to ``MAX_CONSECUTIVE_SCHEDULER_ERRORS`` retries;
           some invariant violations (per the injected
           ``is_nonrecoverable`` classifier) abort immediately.
-        * **Async-overlap loop** (:meth:`_run_overlap`) — uses async
+        * **Async-overlap loop** (:meth:`_run_overlap`) - uses async
           runner handles to prefetch the next ``schedule()`` while the
           previous step's device tokens are still in flight, with the
           runner's async-drain capability gate and

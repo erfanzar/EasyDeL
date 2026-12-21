@@ -25,7 +25,7 @@ Each KV token is compressed into:
   * ``key_signs_pages``: 1-bit signs packed eight-per-byte for a QJL residual
     projection, uint8 ``[num_pages, page_size, num_kv_heads, packed_sign_dim]``
     where ``packed_sign_dim = ceil(qjl_dim / 8)``.
-  * ``key_norms_pages``: two float norms ``[..., 2]`` — index 0 is the original
+  * ``key_norms_pages``: two float norms ``[..., 2]`` - index 0 is the original
     L2-norm, index 1 is the residual norm.
 
 **Values**
@@ -214,14 +214,14 @@ def ragged_page_attention_v2_turboquant(
     Args:
         queries: ``[total_tokens, num_q_heads, head_dim]`` float.
         key_indices_pages: ``[num_pages, page_size, num_kv_heads, packed_idx_dim]``
-            uint8 — 4-bit codebook indices, two per byte.
+            uint8 - 4-bit codebook indices, two per byte.
         key_signs_pages: ``[num_pages, page_size, num_kv_heads, packed_sign_dim]``
-            uint8 — 1-bit QJL residual signs, eight per byte.
-        key_norms_pages: ``[num_pages, page_size, num_kv_heads, 2]`` float —
+            uint8 - 1-bit QJL residual signs, eight per byte.
+        key_norms_pages: ``[num_pages, page_size, num_kv_heads, 2]`` float -
             ``[:,0]`` is the key L2-norm, ``[:,1]`` is the residual L2-norm.
         value_indices_pages: ``[num_pages, page_size, num_kv_heads, packed_idx_dim]``
-            uint8 — 4-bit value codebook indices.
-        value_norms_pages: ``[num_pages, page_size, num_kv_heads]`` float —
+            uint8 - 4-bit value codebook indices.
+        value_norms_pages: ``[num_pages, page_size, num_kv_heads]`` float -
             value L2-norm per token/head.
         context_lens: Per-sequence context length ``[num_seqs]``, int32.
         block_tables: Per-sequence page table ``[num_seqs, pages_per_seq]``, int32.

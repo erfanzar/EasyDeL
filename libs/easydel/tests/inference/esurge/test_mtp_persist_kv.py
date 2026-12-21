@@ -266,7 +266,7 @@ def test_runner_greedy_output_unchanged_with_persist():
     """Persist-with-rollback: a single request drafts in-loop, so batched ON == OFF.
 
     The batched pool draft would run the greedy MTP forward as ONE program moved
-    past the window loop — a different XLA program from the per-request row-targeted
+    past the window loop - a different XLA program from the per-request row-targeted
     forward, so on this tiny recurrent model's spec-verify near-tie (a ~1 ULP flip,
     the same floating-point sensitivity that makes greedy output change under any
     batched-decode engine) it can land on the other side. The runner therefore only
@@ -330,8 +330,8 @@ def _make_strategy(drafter: Qwen3_5MTPDrafter, n_rows: int, k: int) -> DrafterSp
     """A DrafterSpeculation over a stub runner exposing only the pool size.
 
     ``draft_next`` (with an inline-MTP drafter and persist-with-rollback) reads
-    only ``max_num_reqs`` off the runner — the target K/V payload path short-
-    circuits for inline MTP — so a namespace stub is sufficient to exercise the
+    only ``max_num_reqs`` off the runner - the target K/V payload path short-
+    circuits for inline MTP - so a namespace stub is sufficient to exercise the
     per-request row bookkeeping without standing up a full runner.
     """
     runner = types.SimpleNamespace(max_num_reqs=n_rows, max_num_seqs=n_rows)
@@ -363,7 +363,7 @@ def test_batched_persist_keeps_a_row_per_request():
 
     (a) each request's row rolls back to ITS committed length independently;
     (b) interleaving ``draft_next(A), draft_next(B), draft_next(A)`` does NOT
-        clear A's context — A's row keeps its accumulated K/V and A's second
+        clear A's context - A's row keeps its accumulated K/V and A's second
         window is byte-identical with or without B's interleaved call; and
     (c) a slot reused by a NEW request re-bases (drops the stale K/V) so its
         drafts match a truly-fresh request's.
@@ -395,7 +395,7 @@ def test_batched_persist_keeps_a_row_per_request():
     assert _row_index(d1, 0) == k, "(b) row 0 retained its K/V across B's interleaved call (no thrash)"
 
     # A window 2 (SAME request on row 0): rolls back to ITS committed length (2),
-    # not a full clear — base is unchanged, so B's interleaved call did not re-base A.
+    # not a full clear - base is unchanged, so B's interleaved call did not re-base A.
     a_w2_inter = _draft(s1, "A", 0, a_w2_seed, 6, a_w2_hidden)
     assert s1._mtp_persist_base_pos_by_row[0] == 4, "(b) same request must not re-base (that would clear its row)"
     assert _row_index(d1, 0) == 2 + k, "(a) row 0 rolled back to committed=2 then advanced by k"
@@ -471,7 +471,7 @@ def test_rollback_bookkeeping_survives_fully_accepted_windows(monkeypatch):
 
     A window seeded at ``s`` writes ``k`` slots (positions ``s .. s+k-1``); full
     acceptance advances the next seed to ``s + k + 1``, so one position never
-    enters the MTP cache. The committed length must count only written slots —
+    enters the MTP cache. The committed length must count only written slots -
     before the fix it was ``seed - base`` forever after, keeping one rejected
     draft slot per earlier full-accept window.
     """

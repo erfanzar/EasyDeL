@@ -6,13 +6,13 @@
 
 Provides four entry points:
 
-* :func:`count_parameters` and :func:`count_bytes` — totals over a
+* :func:`count_parameters` and :func:`count_bytes` - totals over a
   named collection (default ``"parameters"``).
-* :func:`tabulate` — PyTorch-style ``(path, class, parameters, bytes)``
+* :func:`tabulate` - PyTorch-style ``(path, class, parameters, bytes)``
   table walked via :func:`spectrax.iter_modules` (canonical path
   order). Optional example inputs append the output spec via
   :func:`jax.eval_shape` with hooks suppressed.
-* :func:`hlo_cost` — XLA cost-model dict (``flops`` and
+* :func:`hlo_cost` - XLA cost-model dict (``flops`` and
   ``bytes_accessed``) extracted from
   ``jax.jit(...).lower(...).compile().cost_analysis()``; returns an
   empty dict on failure.

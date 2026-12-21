@@ -1,4 +1,4 @@
-# Eyvan SDK & CLI Reference — Partial Working Draft
+# Eyvan SDK & CLI Reference - Partial Working Draft
 
 > **Status: partial working draft.** This page is intentionally incomplete and
 > does not claim exhaustive symbol, option, default, or behavior coverage. Use

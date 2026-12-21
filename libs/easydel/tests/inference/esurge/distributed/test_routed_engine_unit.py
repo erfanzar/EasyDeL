@@ -492,7 +492,7 @@ def test_replica_attacher_out_of_order_attach_under_load_preserves_shared_counts
 
 def test_dead_front_pid_row_is_ignored_and_cleared_for_surviving_fronts(tmp_path):
     # Regression for #9 item 7: a crashed front (SIGKILL / os._exit without close())
-    # must not poison surviving fronts — neither while unreaped (zombie) nor after reaping.
+    # must not poison surviving fronts - neither while unreaped (zombie) nor after reaping.
     child_code = (
         "import os, sys\n"
         "from types import SimpleNamespace\n"

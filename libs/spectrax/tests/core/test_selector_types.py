@@ -26,7 +26,7 @@ class MyAdapterParam(spx.Variable):
 
 class _GradModel(spx.Module):
     """Top-level Module with a stock :class:`~spectrax.Parameter` and a
-    :class:`MyAdapterParam` — defined at module scope so spectrax's
+    :class:`MyAdapterParam` - defined at module scope so spectrax's
     registry can resolve it during ``bind``.
     """
 
@@ -46,7 +46,7 @@ def _model():
 
     Used by most tests below. Re-initializing the private slots after
     ``Module()`` is necessary because the base class's ``__init__`` is
-    what wires up ``_spx_attr_order``, ``_spx_static`` etc. — calling
+    what wires up ``_spx_attr_order``, ``_spx_static`` etc. - calling
     it explicitly keeps the test model construction to three lines.
     """
     m = spx.Module()

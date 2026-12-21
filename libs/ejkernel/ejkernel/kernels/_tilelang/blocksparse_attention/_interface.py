@@ -17,7 +17,7 @@
 Block-sparse attention is dense attention with a structured mask. The mask
 implied by segment ids, ``attention_mask``, ``sliding_window`` and ``causal``
 is applied natively by the feature-complete tile-lang FlashAttention
-kernels — ``bias``, ``softmax_aux`` and ``logits_soft_cap`` likewise. The
+kernels - ``bias``, ``softmax_aux`` and ``logits_soft_cap`` likewise. The
 opaque ``mask_builder`` / ``qkv_layouts`` sparse-layout callbacks and the
 sequence-parallel mesh axis are gated with explicit errors.
 """

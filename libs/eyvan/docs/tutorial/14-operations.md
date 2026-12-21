@@ -1,4 +1,4 @@
-# Part 14 — Operations
+# Part 14 - Operations
 
 The runbook: `docs/operate.md`, `docs/troubleshoot.md`, `docs/proofs.md`. This
 part compresses them into the working loop.
@@ -55,9 +55,9 @@ all three before relying on a zone.
 ## Running a job on accelerators
 
 - `blocked … the plane is retrying (attempt N)` = the provider refused an attempt
-  and the plane is retrying within its budget — **watch, don't intervene**, until
+  and the plane is retrying within its budget - **watch, don't intervene**, until
   the attempt budget is spent.
-- A queue-admission denial ("no permission … in location X") is **terminal** —
+- A queue-admission denial ("no permission … in location X") is **terminal** -
   pick another zone.
 - Follow detached: `eyvan workload status|logs|cancel <id>`, and
   `eyvan workload explain <id>` for placement truth.
@@ -79,7 +79,7 @@ times do not guarantee current Spot availability.
 
 ## When something is queued and not running
 
-1. `eyvan workload explain <id>` — placeable? provisioning? delivery state?
+1. `eyvan workload explain <id>` - placeable? provisioning? delivery state?
 2. `hard_constraint: no cell satisfies all hard workload constraints` **with** a
    provisioning cell id → capacity is being built; wait.
 3. With **no** provisioning cell, check matching pools, pool bounds, shared quota,
@@ -103,11 +103,11 @@ times do not guarantee current Spot availability.
 
 ## Proof runs
 
-Hardware claims go through `eyvan proof` — executable pass criteria with four exit
+Hardware claims go through `eyvan proof` - executable pass criteria with four exit
 codes: **0** pass, **1** fail, **2** did not exercise the behaviour, **3**
 refusal (the run never happened and must not wear a verdict). Verdict 2 is the one
 that matters: a spot slice never reclaimed, a pool that never got a cell, an
-observation outside the warm window — each produces a clean-looking run that
+observation outside the warm window - each produces a clean-looking run that
 establishes nothing. Subcommands: `catalog`, `children`, `logs`, `preemption`,
 `warm-window`, `secret`, `kubernetes`, `verify`.
 

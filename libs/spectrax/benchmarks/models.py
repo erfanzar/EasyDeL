@@ -6,7 +6,7 @@
 
 Each builder returns a tuple ``(module, example_input)``. The two
 libraries build comparable architectures using their native layer
-APIs — the goal is equivalent shapes, not byte-identical HLO.
+APIs - the goal is equivalent shapes, not byte-identical HLO.
 Top-level class definitions are required so spectrax's registry can
 resolve them by qualified name during ``bind``.
 """
@@ -21,7 +21,7 @@ from flax import nnx
 
 
 class SpxMLP(spx.Module):
-    """Flat MLP — children stored on ``self`` under ``l0..lN-1``."""
+    """Flat MLP - children stored on ``self`` under ``l0..lN-1``."""
 
     def __init__(self, depth: int = 12, hidden: int = 1024, in_dim: int = 1024, seed: int = 0):
         """Create ``depth`` GELU-activated Linear layers.

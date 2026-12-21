@@ -8,14 +8,14 @@ benchmark result needs attribution.
 
 Start with verified in-repo tools before writing throwaway harnesses:
 
-- `libs/ejkernel/benchmarks/benchmark_suite.py` — registry-driven multi-op, multi-platform matrix writing JSON and
+- `libs/ejkernel/benchmarks/benchmark_suite.py` - registry-driven multi-op, multi-platform matrix writing JSON and
   Markdown reports.
-- `libs/ejkernel/benchmarks/_op_benchmark_registry.py` — `SPECS`, `run_benchmark`, platform dispatch, and
+- `libs/ejkernel/benchmarks/_op_benchmark_registry.py` - `SPECS`, `run_benchmark`, platform dispatch, and
   `EJKERNEL_BENCH_CONFIG_LIMIT` / `EJKERNEL_BENCH_IGNORE_PLATFORMS`.
-- `libs/ejkernel/ejkernel/benchmarks.py` — `Benchmark` class (warmup, steady-state timing, JSON save, plots).
-- `libs/ejkernel/ejkernel/ops/execution/profiler.py` — `Profiler` for JAX trace parsing and function/event timing.
-- `libs/ejkernel/ejkernel/loggings.py` — `ignite_profiler`, `extinguish_profiler`, and `create_step_profiler`.
-- `libs/ejkernel/ejkernel/ops/tuned/` — shipped `tuned_kernels.db` table and `python -m ejkernel.ops.tuned` CLI
+- `libs/ejkernel/ejkernel/benchmarks.py` - `Benchmark` class (warmup, steady-state timing, JSON save, plots).
+- `libs/ejkernel/ejkernel/ops/execution/profiler.py` - `Profiler` for JAX trace parsing and function/event timing.
+- `libs/ejkernel/ejkernel/loggings.py` - `ignite_profiler`, `extinguish_profiler`, and `create_step_profiler`.
+- `libs/ejkernel/ejkernel/ops/tuned/` - shipped `tuned_kernels.db` table and `python -m ejkernel.ops.tuned` CLI
   (`stats`, `dump`, `sweep`, `merge`).
 
 EasyDeL end-to-end profiling surfaces:
@@ -71,16 +71,16 @@ Verified suite & registry env vars:
 
 Ops instrumentation env vars:
 
-- `EJKERNEL_OPS_STAMP=hash|json` — injects `ejkernel_ops#...` scopes into HLO/xprof traces.
-- `EJKERNEL_OPS_RECORD=1` — records invocations for offline autotuning (`autotune_recorded` / `autotune_lowered`).
-- `EJKERNEL_TUNED_DB=/path/to/custom.db` — validates a `python -m ejkernel.ops.tuned sweep` table before merging.
+- `EJKERNEL_OPS_STAMP=hash|json` - injects `ejkernel_ops#...` scopes into HLO/xprof traces.
+- `EJKERNEL_OPS_RECORD=1` - records invocations for offline autotuning (`autotune_recorded` / `autotune_lowered`).
+- `EJKERNEL_TUNED_DB=/path/to/custom.db` - validates a `python -m ejkernel.ops.tuned sweep` table before merging.
 
 Single-op shims (`libs/ejkernel/benchmarks/benchmark_<op>.py`) call `run_benchmark("<op>")` with fixed `warmup=5` and
 `iterations=30`; prefer `benchmark_suite.py` for env-controlled runs and JSON/Markdown artifacts. Note that checked-in
 files in `libs/ejkernel/benchmarks/baselines/` are historical artifacts (`baselines/README.md`) with no active perf-gate
 script.
 
-Non-compute host preflight (validates registration/spec wiring only — executes zero JAX numerics):
+Non-compute host preflight (validates registration/spec wiring only - executes zero JAX numerics):
 
 ```bash
 uv run python -c "import ejkernel.kernels; from benchmarks._op_benchmark_registry import SPECS; print('<kernel>' in SPECS)"
@@ -91,7 +91,7 @@ uv run python -c "import ejkernel.kernels; from benchmarks._op_benchmark_registr
 - **Stepped loops:** `ejkernel.loggings.create_step_profiler(...)` starts at `start_step - 1`, stops at the window end,
   and calls `barrier_sync()`.
 - **Manual regions:** `ignite_profiler(profile_path, enable_perfetto=False)` and
-  `extinguish_profiler(enable_perfetto)` — note `enable_perfetto` is a **required** boolean argument on
+  `extinguish_profiler(enable_perfetto)` - note `enable_perfetto` is a **required** boolean argument on
   `extinguish_profiler`. Warm up (compile) at least one step before calling `ignite_profiler` and call
   `block_until_ready()` before `extinguish_profiler`.
 - **Trainers:** configure `TrainingArguments(profiler_path=..., profiler_stop_step=...)` (set `profiler_duration_ms` or

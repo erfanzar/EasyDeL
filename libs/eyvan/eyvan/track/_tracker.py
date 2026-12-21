@@ -5,7 +5,7 @@
 
 """Framework-agnostic unified :class:`EyvanTracker` for training, RL, and evaluation loops.
 
-Standard library only — transparently accepts Python primitives/lists, NumPy
+Standard library only - transparently accepts Python primitives/lists, NumPy
 arrays, PyTorch tensors, and JAX arrays via duck-typing or a custom ``read_array``.
 """
 

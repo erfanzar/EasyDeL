@@ -1,4 +1,4 @@
-# Eyvan dashboard — release reference
+# Eyvan dashboard - release reference
 
 This reference describes the dashboard as implemented in `dashboard/`. The
 source files named below are the source of truth; this document intentionally

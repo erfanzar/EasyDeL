@@ -61,7 +61,7 @@ packages:
         owns: [ agentic RL sandboxes, harnesses, async_collector, code_judge, python_tir, swe_repo, terminal, rewards ]
       inference:
         path: libs/easydel/easydel/inference
-        owns: [ "esurge/ (esurge_engine.py, engine/, runners/, core/ cache+sampler, server/, serving/, distributed/, multimodal/; scheduler/ holds output.py structs only — live scheduling is in surgecore EngineCore)",
+        owns: [ "esurge/ (esurge_engine.py, engine/, runners/, core/ cache+sampler, server/, serving/, distributed/, multimodal/; scheduler/ holds output.py structs only - live scheduling is in surgecore EngineCore)",
                 "tools/parsers/ (34 files, 37 registered names)",
                 "reasoning/parsers/ (16 files, 25 registered names)",
                 parsing/ (DelegatingParser), evaluations/, vwhisper/, speculative.py, sampling ]
@@ -96,7 +96,7 @@ packages:
     owns:
       modules_operations: "Kernel[Config,Out] subclasses + configs (modules/operations/)"
       backends: [ kernels/_triton, "kernels/_pallas/{tpu,gpu}", kernels/_cuda, kernels/_cute, kernels/_tilelang, kernels/_xla, csrc/ ]
-      registry: "kernels/_registry.py — @kernel_registry.register(name, Platform, Backend, priority); XLA fallback priority 0 (Backend.ANY)"
+      registry: "kernels/_registry.py - @kernel_registry.register(name, Platform, Backend, priority); XLA fallback priority 0 (Backend.ANY)"
       ops: [ Executor, autotune, 7-tier config selection, ops/tuned/tuned_kernels.db, persistent cache ~/ejkernel-presistent-cache/, fingerprinting ]
       quantization: [ weight compression (affine/NF4/MXFP/NVFP/bitpack), turboquant/ KV compression ]
       callib: [ triton_call, buffered_pallas_call, cute_call, build_tilelang_call, tilelang_call, ejit ]

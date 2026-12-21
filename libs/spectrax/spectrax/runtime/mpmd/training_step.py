@@ -185,7 +185,7 @@ def sxvalue_and_grad_and_apply(
         plan["apply_jits"] = {(rank, 0): True for rank in range(n_rank)}
         plan["apply_context"] = apply_context
         plan["apply_requires_all_grads"] = bool(apply_context_extras.get("apply_requires_all_grads", False))
-        # Same ContextVar carrier as sxvalue_and_grad — the shared cached
+        # Same ContextVar carrier as sxvalue_and_grad - the shared cached
         # plan dict must not be mutated (concurrent-dispatch race), and the
         # scale resolver reads ONLY the ContextVar.
         _wf_token = _MICROBATCH_WEIGHT_FN_VAR.set(microbatch_weight_fn)

@@ -7,7 +7,7 @@ description: High-signal correctness review of a working-tree diff, branch, or P
 
 Perform a high-signal correctness review of the requested PR, branch, or uncommitted working-tree diff (when no target
 is specified, review the uncommitted diff against `HEAD`; for a branch/PR, diff against the merge-base with its PR
-target branch — **`main` or `vnext`**, which have unrelated histories per `.github/workflows/workspace-ci.yaml`, so
+target branch - **`main` or `vnext`**, which have unrelated histories per `.github/workflows/workspace-ci.yaml`, so
 never blindly diff a `vnext` branch against `main`).
 
 ## Governing Skills and Checklists
@@ -22,7 +22,7 @@ never blindly diff a `vnext` branch against `main`).
 
 ## Ground Rules
 
-- Report real bugs, broken contracts, layering/package-boundary violations, or testing-policy violations only — cite
+- Report real bugs, broken contracts, layering/package-boundary violations, or testing-policy violations only - cite
   `file:line` and the exact rule or failure path.
 - Validate every candidate finding against the live source code before reporting it.
 - Run the cheapest relevant verification for the touched surfaces:

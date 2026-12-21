@@ -842,7 +842,7 @@ def _flash_attention_bwd(
     (for dQ/dAB).  Returns gradients w.r.t. (q, k, v, ab, segment_ids).
 
     Args:
-        save_residuals: Must be False — higher-order AD is not supported.
+        save_residuals: Must be False - higher-order AD is not supported.
         causal: Whether causal masking was applied in the forward pass.
         softmax_scale: Scaling factor used in the forward pass.
         block_sizes: BlockSizes with backward-pass tile fields populated.

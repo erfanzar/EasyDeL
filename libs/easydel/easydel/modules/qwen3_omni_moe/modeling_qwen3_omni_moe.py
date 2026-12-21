@@ -686,7 +686,7 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
         """Encoder-only audio model has no decoder.
 
         Raises:
-            NotImplementedError: Always — the audio encoder produces
+            NotImplementedError: Always - the audio encoder produces
                 continuous features that are merged into the text
                 trunk; there is no separate decoder stage.
         """
@@ -696,7 +696,7 @@ class Qwen3OmniMoeAudioEncoder(EasyDeLBaseModule):
         """Audio encoder does not project to a vocabulary.
 
         Raises:
-            NotImplementedError: Always — audio features are consumed by
+            NotImplementedError: Always - audio features are consumed by
                 the text decoder via projection layers, not by an LM head
                 on the encoder itself.
         """
@@ -1277,7 +1277,7 @@ class Qwen3OmniMoeVisionEncoder(EasyDeLBaseModule):
         """Return the vision encoder itself.
 
         Returns:
-            spx.Module: ``self`` — Qwen3-Omni's vision tower is
+            spx.Module: ``self`` - Qwen3-Omni's vision tower is
             encoder-only.
         """
         return self
@@ -1286,7 +1286,7 @@ class Qwen3OmniMoeVisionEncoder(EasyDeLBaseModule):
         """Encoder-only vision model has no decoder.
 
         Raises:
-            NotImplementedError: Always — visual features are merged into
+            NotImplementedError: Always - visual features are merged into
                 the text decoder via the patch merger and projector;
                 there is no separate vision decoder.
         """
@@ -1296,7 +1296,7 @@ class Qwen3OmniMoeVisionEncoder(EasyDeLBaseModule):
         """Vision encoder does not project to a vocabulary.
 
         Raises:
-            NotImplementedError: Always — the LM head lives on the text
+            NotImplementedError: Always - the LM head lives on the text
                 generation wrapper, not the vision tower.
         """
         raise NotImplementedError("Vision model does not have a language model head.")
@@ -2537,7 +2537,7 @@ class Qwen3OmniMoeTalkerCodePredictorModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Code predictor is decoder-only — no separate encoder.
+        """Code predictor is decoder-only - no separate encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -2589,8 +2589,8 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
     """Talker code-predictor wrapper with per-quantizer LM heads.
 
     Wraps :class:`Qwen3OmniMoeTalkerCodePredictorModel` and attaches
-    ``num_code_groups - 1`` independent linear heads — one per residual
-    quantizer level — so the model emits a separate logits tensor per
+    ``num_code_groups - 1`` independent linear heads - one per residual
+    quantizer level - so the model emits a separate logits tensor per
     codec group at every position. This enables Talker to predict the
     full residual codec token stack autoregressively while sharing a
     single transformer backbone.
@@ -2699,7 +2699,7 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Code-predictor wrapper is decoder-only — no encoder.
+        """Code-predictor wrapper is decoder-only - no encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -2710,7 +2710,7 @@ class Qwen3OmniMoeTalkerCodePredictorForConditionalGeneration(
         """Return the wrapped code-predictor decoder.
 
         Returns:
-            spx.Module: ``self.model`` — the decoder owns the
+            spx.Module: ``self.model`` - the decoder owns the
             transformer stack and codec embeddings.
         """
         return self.model.get_decoder()
@@ -2890,7 +2890,7 @@ class Qwen3OmniMoeTalkerModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -2995,7 +2995,7 @@ class Qwen3OmniMoeTalkerModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Talker is decoder-only — no separate encoder.
+        """Talker is decoder-only - no separate encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -3015,7 +3015,7 @@ class Qwen3OmniMoeTalkerModel(EasyDeLBaseModule):
         """Base Talker text model has no LM head.
 
         Raises:
-            NotImplementedError: Always — use
+            NotImplementedError: Always - use
                 :class:`Qwen3OmniMoeTalkerForConditionalGeneration` to
                 attach the codec head.
         """
@@ -3198,7 +3198,7 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
         )
 
     def get_encoder(self):
-        """Talker generator is decoder-only — no encoder.
+        """Talker generator is decoder-only - no encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -3209,7 +3209,7 @@ class Qwen3OmniMoeTalkerForConditionalGeneration(
         """Return the wrapped Talker text decoder.
 
         Returns:
-            spx.Module: ``self.model.get_decoder()`` — the underlying
+            spx.Module: ``self.model.get_decoder()`` - the underlying
             :class:`Qwen3OmniMoeTalkerModel`.
         """
         return self.model.get_decoder()
@@ -3798,7 +3798,7 @@ class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
         return outputs
 
     def get_encoder(self):
-        """Code2Wav is decoder-only — no encoder.
+        """Code2Wav is decoder-only - no encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -3806,7 +3806,7 @@ class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
         raise NotImplementedError("Code2Wav is a decoder-only model.")
 
     def get_decoder(self):
-        """Return ``self`` — Code2Wav owns its own pre-transformer body.
+        """Return ``self`` - Code2Wav owns its own pre-transformer body.
 
         Returns:
             spx.Module: ``self``.
@@ -3817,7 +3817,7 @@ class Qwen3OmniMoeCode2Wav(EasyDeLBaseModule):
         """Code2Wav synthesises waveforms via upsampling, not via an LM head.
 
         Raises:
-            NotImplementedError: Always — there is no token vocabulary at
+            NotImplementedError: Always - there is no token vocabulary at
                 the output; the post-transformer upsampling blocks emit
                 continuous audio samples directly.
         """
@@ -4060,7 +4060,7 @@ class Qwen3OmniMoeThinkerTextModel(EasyDeLBaseModule):
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         has_deepstack = bool(deepstack_visual_embeds)
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -4206,7 +4206,7 @@ class Qwen3OmniMoeThinkerTextModel(EasyDeLBaseModule):
         """Replace the text token embedding in-place.
 
         Args:
-            value: Replacement embedding module — must accept
+            value: Replacement embedding module - must accept
                 integer ``input_ids`` of shape ``(batch, seq_len)`` and
                 produce hidden states of shape
                 ``(batch, seq_len, hidden_size)``.
@@ -4588,7 +4588,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         has_deepstack = bool(deepstack_visual_embeds)
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,
@@ -4723,7 +4723,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         )
 
     def get_encoder(self):
-        """Base Qwen3-Omni model is decoder-only — no encoder.
+        """Base Qwen3-Omni model is decoder-only - no encoder.
 
         Raises:
             NotImplementedError: Always.
@@ -4731,7 +4731,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         raise NotImplementedError("This is a decoder-only model.")
 
     def get_decoder(self):
-        """Return ``self`` — the model is its own decoder.
+        """Return ``self`` - the model is its own decoder.
 
         Returns:
             spx.Module: ``self``.
@@ -4742,7 +4742,7 @@ class Qwen3OmniMoeModel(EasyDeLBaseModule):
         """Base text model has no LM head.
 
         Raises:
-            NotImplementedError: Always — the LM head lives on
+            NotImplementedError: Always - the LM head lives on
                 :class:`Qwen3OmniMoeThinkerForConditionalGeneration`.
         """
         raise NotImplementedError("Base model does not have a language model head.")
@@ -5681,7 +5681,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         """Return the Thinker's text decoder.
 
         Returns:
-            spx.Module: ``self.thinker.get_decoder()`` — the underlying
+            spx.Module: ``self.thinker.get_decoder()`` - the underlying
             :class:`Qwen3OmniMoeThinkerTextModel` that processes the
             merged multimodal sequence.
         """

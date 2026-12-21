@@ -26,19 +26,19 @@ Supports:
   ``backbone.*`` and ``model.*`` checkpoint prefixes.
 
 Building blocks:
-- :class:`NemotronHMamba2Mixer` — Mamba-2 selective state-space mixer using
+- :class:`NemotronHMamba2Mixer` - Mamba-2 selective state-space mixer using
   shared :class:`ChannelMajorConv1D` and :class:`RMSNormGated`, backed by
   :class:`OperationRegistry` (``"ssm2"``) with packed eSurge decode/prefill support.
-- :class:`NemotronHAttention` — :class:`UnifiedAttention` subclass using NoPE GQA.
-- :class:`NemotronHMLP` — ungated two-layer MLP (squared ReLU by default).
-- :class:`NemotronHTopkRouter` — fp32 sigmoid grouped top-k router with
+- :class:`NemotronHAttention` - :class:`UnifiedAttention` subclass using NoPE GQA.
+- :class:`NemotronHMLP` - ungated two-layer MLP (squared ReLU by default).
+- :class:`NemotronHTopkRouter` - fp32 sigmoid grouped top-k router with
   ``e_score_correction_bias``.
-- :class:`NemotronHExperts` — ungated stacked MoE expert bank.
-- :class:`NemotronHMoE` — :class:`BaseMoeModule` supporting standard MoE and LatentMoE
+- :class:`NemotronHExperts` - ungated stacked MoE expert bank.
+- :class:`NemotronHMoE` - :class:`BaseMoeModule` supporting standard MoE and LatentMoE
   with shared experts.
-- :class:`NemotronHBlock` — pre-norm residual wrapper around one of the four mixers.
-- :class:`NemotronHModel` — base decoder trunk (``TaskType.BASE_MODULE``).
-- :class:`NemotronHForCausalLM` — causal LM head (``TaskType.CAUSAL_LM``).
+- :class:`NemotronHBlock` - pre-norm residual wrapper around one of the four mixers.
+- :class:`NemotronHModel` - base decoder trunk (``TaskType.BASE_MODULE``).
+- :class:`NemotronHForCausalLM` - causal LM head (``TaskType.CAUSAL_LM``).
 """
 
 from __future__ import annotations

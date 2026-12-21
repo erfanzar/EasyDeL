@@ -15,10 +15,10 @@
 
 """Tracked background port-forwards, the primitive under `eray dashboard`.
 
-Local-machine-only bookkeeping — this never syncs across machines (that's
+Local-machine-only bookkeeping - this never syncs across machines (that's
 what the fleet registry's GCS backend is for). A single small JSON file
 records what eray itself has forwarded, so asking to open a dashboard twice
-detects and reuses the existing forward instead of colliding on the port —
+detects and reuses the existing forward instead of colliding on the port -
 `ray dashboard` itself has no memory of what it already has listening, which
 is the failure mode this module exists to fix.
 """
@@ -41,7 +41,7 @@ LOG_DIR = Path("~/.eray/tunnel-logs").expanduser()
 
 #: A live PID whose real start time differs from the one we recorded at spawn
 #: by more than this (seconds) is a *different* process that inherited the id
-#: (PID reuse — most likely across a reboot, since the store persists). The
+#: (PID reuse - most likely across a reboot, since the store persists). The
 #: window only has to absorb the gap between Popen and our `started_ts` stamp.
 _PID_START_SLACK_S = 30.0
 
@@ -130,7 +130,7 @@ def _pid_alive(pid: int, *, started_ts: float | None = None) -> bool:
         started_ts: When we recorded spawning this forwarder. When given, a
             live PID whose real start time is more than `_PID_START_SLACK_S`
             away is rejected as a *different* process that inherited the id
-            (PID reuse, e.g. across a reboot — the store persists), so we
+            (PID reuse, e.g. across a reboot - the store persists), so we
             never mistake it for our tunnel and, crucially, never signal it.
 
     Returns:
@@ -141,7 +141,7 @@ def _pid_alive(pid: int, *, started_ts: float | None = None) -> bool:
     # A terminated-but-unreaped direct child is a zombie: it still answers
     # the signal-0 probe below even though it's dead (matters when `pid` was
     # opened by *this* process, e.g. tests). Reap it first. When `pid` isn't
-    # our child at all (the common case — a separate `eray` invocation
+    # our child at all (the common case - a separate `eray` invocation
     # checking a tunnel opened by an earlier one), waitpid raises
     # ChildProcessError and we fall through to the signal probe.
     try:
@@ -167,7 +167,7 @@ def _store() -> LocalBackend:
     Built fresh per call (not cached at import time) so tests that
     monkeypatch the `STORE_PATH` module attribute take effect immediately.
     The flat ``{name: session-dict}`` shape (`empty_doc=dict`) is distinct
-    from the fleet registry's own document shape — this reuses only the
+    from the fleet registry's own document shape - this reuses only the
     flock + atomic-rename read/write primitive, not registry semantics.
     """
     return LocalBackend(STORE_PATH, empty_doc=dict)
@@ -178,7 +178,7 @@ def find_free_port(preferred: int = 8265, *, exclude: tuple[int, ...] = ()) -> i
 
     Args:
         preferred: Tried first (the Ray dashboard default, 8265).
-        exclude: Ports to refuse even if free — pass the port(s) already
+        exclude: Ports to refuse even if free - pass the port(s) already
             chosen for the same forwarder so the dashboard and GCS forwards
             (bind-then-close probes moments apart) can't be handed the same
             just-released ephemeral port and then collide on one ``-L``.
@@ -215,14 +215,14 @@ def open_tunnel(name: str, argv: list[str], *, kind: str, local_port: int, remot
     Args:
         name: Cluster/profile name (the tunnels-store key).
         argv: Full command to run (a gcloud SSH forward, or `ray dashboard`).
-        kind: ``"qr"`` or ``"launcher"`` — informational, shown by `eray
+        kind: ``"qr"`` or ``"launcher"`` - informational, shown by `eray
             dashboard ls`.
         local_port: Local port the forward binds.
         remote_port: Remote port being forwarded.
 
     Returns:
         The tracked session. This does not check for an existing live
-        tunnel under `name` first — callers (`eray dashboard open`) decide
+        tunnel under `name` first - callers (`eray dashboard open`) decide
         whether to reuse one via `get_tunnel` before calling this.
     """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -263,11 +263,11 @@ def register_alias(name: str, *, pid: int, kind: str, local_port: int, remote_po
     """Track an extra port forwarded by an already-running tunnel process.
 
     A single SSH process can forward several ports (e.g. the Ray dashboard
-    *and* GCS ports over one connection — one SSH avoids the ControlMaster
+    *and* GCS ports over one connection - one SSH avoids the ControlMaster
     collision two concurrent ``ray dashboard`` processes hit on a
     cluster-launcher cluster). Each forwarded port gets its own store entry
     for lookup (`tunnels_for_remote_port`) and display, all sharing the
-    forwarder's pid — so liveness and `stop_tunnel` track them together
+    forwarder's pid - so liveness and `stop_tunnel` track them together
     (killing the pid drops every forward, and the stale sibling entries
     self-heal on the next `list_tunnels`).
 
@@ -327,7 +327,7 @@ def list_tunnels() -> dict[str, TunnelSession]:
     Self-heals: entries whose PID is no longer running are dropped from the
     store as a side effect of listing, so a tunnel killed from outside eray
     doesn't linger as a phantom "already open". The common case (every
-    tracked tunnel still alive) is a plain unlocked read — the atomic
+    tracked tunnel still alive) is a plain unlocked read - the atomic
     tmp+rename write in `LocalBackend` guarantees a reader never sees a
     torn file, so no lock is needed just to check liveness; the flock +
     write path only runs when there's actually something to prune, so a

@@ -18,7 +18,7 @@ The scripts under test live in the repo-root ``scripts/`` directory, which is
 a namespace package outside the ``easydel`` distribution. pytest's rootdir is
 ``libs/easydel`` (that is where the ini section lives), so ``import
 scripts.convert_hf_to_easydel`` is unimportable by default and the whole
-module errors at collection — which aborts the entire suite run, not just
+module errors at collection - which aborts the entire suite run, not just
 this file.
 """
 

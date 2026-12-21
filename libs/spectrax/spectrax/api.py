@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":func:`spectrax.run` — one entry point for SPMD or MPMD execution.
+""":func:`spectrax.run` - one entry point for SPMD or MPMD execution.
 
 Write the model once as a normal :class:`spectrax.Module`. Pass it
 to ``spx.run(model, inputs=..., mesh=mesh, mode=...)`` along with a
@@ -13,11 +13,11 @@ stages dispatched via :func:`spectrax.runtime.sxcall`).
 
 Examples::
 
-    # SPMD only — pjit, no pipeline parallelism
+    # SPMD only - pjit, no pipeline parallelism
     mesh = spx.create_mesh(axis_dims=(1, 1, -1, 1, 1, 1))
     out  = spx.run(model, inputs=ids, mesh=mesh, mode='forward')
 
-    # Add pipeline parallelism — same call site, mesh changes
+    # Add pipeline parallelism - same call site, mesh changes
     mesh = spx.create_mesh(axis_dims=(2, 1, -1, 1, 1, 1), mpmd_axis='pp')
     loss, grads = spx.run(model, inputs=ids, targets=labels,
                           mesh=mesh, mode='train', loss_fn=ce,
@@ -154,7 +154,7 @@ def _run_spmd(
     loss_kwargs: dict[str, object],
     loss_fn: Callable[..., object] | None,
 ):
-    """Run ``model`` under pure SPMD (``pjit``) — forward-only or train.
+    """Run ``model`` under pure SPMD (``pjit``) - forward-only or train.
 
     Exports the model, places the resulting :class:`State` onto the
     mesh, and dispatches either a jitted forward or a jitted
@@ -407,21 +407,21 @@ def run(
     fuse_zb: bool | None = None,
     has_aux: bool = False,
 ) -> object:
-    """Run a model under SPMD or MPMD — the mesh decides which.
+    """Run a model under SPMD or MPMD - the mesh decides which.
 
     Two modes, because that's all there is:
 
-    * ``"forward"`` — run the model, no autograd. This is both
+    * ``"forward"`` - run the model, no autograd. This is both
       inference and the decode primitive: to generate, call
       ``"forward"`` in a loop and feed the returned per-stage state
       back in next step (KV cache, beam records, whatever lives in
       stage state).
-    * ``"train"`` — forward + ``loss_fn`` + backward. Returns
+    * ``"train"`` - forward + ``loss_fn`` + backward. Returns
       ``(loss, grads)``.
 
     Args:
         model: An :class:`spectrax.Module`. For MPMD, the model is
-            auto-split into per-rank stages — either via
+            auto-split into per-rank stages - either via
             ``model.pipeline_split(n_pp)`` if defined or by detecting
             a ``blocks: ModuleList`` attribute.
         inputs: Forward arguments for ``model.forward``. Accepts:
@@ -468,7 +468,7 @@ def run(
 
     Note:
         For MPMD decode that needs the per-rank stage state out (KV cache
-        threading), drop to :func:`sxcall` directly — its
+        threading), drop to :func:`sxcall` directly - its
         ``mode='forward'`` returns ``(output, tuple[per_rank_state])``.
         ``spx.run`` hides that to keep its return shape uniform across
         SPMD and MPMD.
@@ -491,7 +491,7 @@ def run(
                 f"{len(args)} positional and {len(kwargs)} keyword inputs. "
                 "Pass `inputs=<single_array>` (a bare array or a 1-tuple). "
                 "Multi-input / dict-shaped inputs are not supported under "
-                "MPMD yet — use an SPMD mesh or fold the inputs into one "
+                "MPMD yet - use an SPMD mesh or fold the inputs into one "
                 "batched array."
             )
         return _run_mpmd(
@@ -513,7 +513,7 @@ def run(
         raise ValueError(
             "schedule= is only meaningful with an MPMD mesh "
             "(create_mesh(mpmd_axis=...)); got a pure SPMD mesh. "
-            "SPMD has no pipeline schedule — drop schedule= or use "
+            "SPMD has no pipeline schedule - drop schedule= or use "
             "an MPMD mesh."
         )
     return _run_spmd(

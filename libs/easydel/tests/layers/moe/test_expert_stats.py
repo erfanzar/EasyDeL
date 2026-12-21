@@ -18,7 +18,7 @@
 deepseek-v2/v3/v4, qwen3-moe, mixtral, gpt-oss, glm4-moe and every other
 registered family without per-model code. The properties worth pinning:
 
-* it is **inert unless a scope is open** — the hook must not perturb outputs or
+* it is **inert unless a scope is open** - the hook must not perturb outputs or
   leave anything in the graph, or it could not be shipped enabled-by-default in
   the hot path;
 * the histogram must equal the routing that actually happened, in GLOBAL expert
@@ -30,7 +30,7 @@ The placement statistics also encode a measured fact: grouped-matmul cost tracks
 NON-EMPTY EXPERTS, not tokens (v5p, int4 expert path: a shard's time is flat
 within 0.1% from 0.85x to 2.0x token load at fixed buffer height, but scales
 near-linearly with experts touched). So both reductions are reported, and a test
-pins that they can disagree — that difference is the whole reason token-balancing
+pins that they can disagree - that difference is the whole reason token-balancing
 placement was not worth building.
 """
 

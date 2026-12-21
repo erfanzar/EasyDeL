@@ -1,4 +1,4 @@
-# EasyDeL Stack — workspace guide
+# EasyDeL Stack - workspace guide
 
 This repository is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
 monorepo containing seven packages that are developed together and released
@@ -16,7 +16,7 @@ which is not published to PyPI):
 | Eyvan     | `libs/eyvan`     | `eyvan`     | `eyvan`        | `erfanzar/eyvan`      |
 
 **This monorepo is the source of truth.** The standalone repositories are
-read-only mirrors kept in sync automatically — do not merge changes there
+read-only mirrors kept in sync automatically - do not merge changes there
 directly (a direct push makes the sync fail until reconciled with
 `scripts/subtree-sync.sh pull <lib>`).
 
@@ -25,18 +25,18 @@ directly (a direct push makes the sync fail until reconciled with
 The stack splits along one line: the six companion libraries (five Python
 libraries plus the Rust `surgecore` crate) know nothing about language models;
 `easydel` knows nothing about how to write a kernel, shard an array, split a
-pipeline, manage Ray pods, or run a fleet capacity plane — it composes the
+pipeline, manage Ray pods, or run a fleet capacity plane - it composes the
 companion packages.
 
-### spectrax — the module system *and* the pipeline runtime
+### spectrax - the module system *and* the pipeline runtime
 
-Two things in one package. First, a JAX-native module API — PyTorch-shaped
+Two things in one package. First, a JAX-native module API - PyTorch-shaped
 `spx.Module`/`spx.Parameter` over an explicit graph/state split (filling
 the role flax nnx plays elsewhere) plus EasyDeL's primary live sharding,
 TensorStore/OCDBT checkpointing, and path-rule QT/QAT quantization stack.
 Second, and what sets it apart: an **execution runtime** that compiles a model
-into true MPMD pipeline parallelism — per-rank executables (`sxjit`/`sxcall`),
-automatic stage splitting, and 9+ schedules — a capability JAX's single-program
+into true MPMD pipeline parallelism - per-rank executables (`sxjit`/`sxcall`),
+automatic stage splitting, and 9+ schedules - a capability JAX's single-program
 SPMD model does not natively provide (an SPMD pipeline path exists alongside
 it). Every EasyDeL model is an `spx.Module` executed through this runtime.
 
@@ -50,14 +50,14 @@ it). Every EasyDeL model is an `spx.Module` executed through this runtime.
 | `quantization`                                 | module-path QT/QAT (`QuantProvider`, `QuantRule`, `quantize_model`, `qdot_general`, `qeinsum`, `qragged_dot`, `QArray`)                   |
 | `serialization`, `hooks`, `inspect`, `loggers` | TensorStore/OCDBT checkpointing (`Checkpointer`, `AsyncCheckpointManager`), hooks, `hlo_cost`/summaries, TB/W&B logging                   |
 
-### ejkernel — the kernel library
+### ejkernel - the kernel library
 
 Hardware-optimized implementations of every expensive op, behind a
 priority-based registry that dispatches per platform (Triton / Pallas-TPU /
 Pallas-GPU / CUDA-FFI / CUTLASS CuTe / TileLang) with a mandatory XLA fallback
 for everything, plus config autotuning, a shipped SQLite tuned DB
 (`ops/tuned/tuned_kernels.db`), and persistent config caching. `easydel` never
-writes hardware kernels — it calls these through registered `OperationImpl`
+writes hardware kernels - it calls these through registered `OperationImpl`
 adapters.
 
 | family                       | examples                                                                                                                 |
@@ -68,7 +68,7 @@ adapters.
 | state space                  | Mamba-1 (`state_space_v1`), Mamba-2 SSD (`state_space_v2`)                                                               |
 | losses, matmul & quant       | fused/chunked cross-entropy and KL, quantized + grouped matmul, `quantization/` (affine/NF4/MXFP/NVFP, TurboQuant)       |
 
-### eformer — the infrastructure library
+### eformer - the infrastructure library
 
 Scale infrastructure that is neither a model nor a kernel:
 
@@ -82,7 +82,7 @@ Scale infrastructure that is neither a model nor a kernel:
 | `jaximus`, `ops`                                | implicit/lazy arrays for quantization (NF4/INT8/binary) via JAX primitive registration       |
 | `aparser`, `pytree`, `loggings`, `common_types` | dataclass CLI/YAML parsing, pytree utilities, logging/profiling, semantic axis constants     |
 
-### eray — Ray orchestration and remote execution
+### eray - Ray orchestration and remote execution
 
 Ray-based distributed execution, resource pools, TPU/GPU pod orchestration,
 GCP queued-resource/fleet provisioning, chip-split swarms, Docker helpers, and
@@ -97,7 +97,7 @@ CLI workflows.
 | `resources`, `swarm.py` | CPU/GPU/TPU accelerator configs, `SwarmConfig`, `GpuSwarmConfig`, host splitting |
 | `docker`, `core`        | container execution, cluster models, exception helpers, sentinels                |
 
-### surgecore — native Rust host core for eSurge
+### surgecore - native Rust host core for eSurge
 
 EasyDeL's native host library for the eSurge inference engine (`libs/surgecore`,
 Rust crate compiled as PyO3 `abi3-py311` extension `surgecore._native` via
@@ -111,7 +111,7 @@ maturin). Only eSurge imports it; `import easydel` and training do not need it.
 | `HostPayloadBuilder` | GIL-released filling of preallocated step-input staging arrays (token/position packing, DP packing, page-table rows, sampling vectors) |
 | `Detokenizer`        | in-process batched incremental detokenization with incomplete UTF-8 buffering and suffix reconciliation                            |
 
-### esurge-dashboard — standalone monitoring binary
+### esurge-dashboard - standalone monitoring binary
 
 `libs/esurge-dashboard` is a standalone Rust/Axum server-rendered monitoring
 dashboard (`publish = false`, not a uv workspace member) that polls an eSurge
@@ -120,7 +120,7 @@ charts (throughput, load, latency, prefix cache, requests, per-key access) with
 no Grafana/Prometheus dependency. Build and check in `libs/esurge-dashboard`:
 `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
 
-### eyvan — capacity plane for research compute
+### eyvan - capacity plane for research compute
 
 Policy-aware global fleet control plane (`libs/eyvan`, `AGPL-3.0-or-later`) for
 scheduling, provisioning, and executing digest-verified Python callables across
@@ -138,7 +138,7 @@ TPU, GPU, and CPU pools. Pinned by `easydel` (so installing `easydel` installs
 | `track/`, `artifacts/`  | zero-dependency experiment tracking client + `eyvan-tracker` service; content-addressed artifacts and scoped capability tokens     |
 | `sdk/`, `dashboard/`    | `@execute` decorator, `TpuConfig`/`GpuConfig`/`CpuConfig`, `EasyDeLSetup`, `eyvan` CLI (`proof`, `race`, `soak`, `head`, `team`), React SPA |
 
-### easydel — the LLM framework
+### easydel - the LLM framework
 
 The only package allowed to import the six companion packages. By subsystem:
 
@@ -234,12 +234,12 @@ enforce this in `conftest.py` via an array-library import regex
 (`_ARRAY_LIBRARY_IMPORT`), runtime XLA compile trapping (`_cpu_compile_guard`),
 and `@pytest.mark.cpu_ok` (`eray`, `surgecore`, and `eyvan` do no JAX
 computation and run on CPU). A CPU run of a computation test is never
-validation — with no accelerator available, report the change as unverified on
+validation - with no accelerator available, report the change as unverified on
 hardware.
 
 ## Releasing
 
-Releasing is split into two explicit steps — nothing leaves the machine
+Releasing is split into two explicit steps - nothing leaves the machine
 until you run the second one:
 
 ```bash
@@ -249,7 +249,7 @@ scripts/publish.sh ejkernel          # tag ejkernel-v0.0.82 + push the tag -> CI
 
 `.github/workflows/publish.yaml` builds and publishes exactly the tagged
 package (PyPI trusted publishing, or the `PYPI_API_TOKEN` secret).
-`publish.sh` pushes the tag only — push the branch yourself with `git push`.
+`publish.sh` pushes the tag only - push the branch yourself with `git push`.
 
 `surgecore` releases with the same two scripts. Because `libs/surgecore` has a `Cargo.toml`, `release.sh`
 also bumps the crate's `[package] version` and its own entry in `libs/surgecore/Cargo.lock` (no cargo needed),

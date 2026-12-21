@@ -16,7 +16,7 @@
 
 transformers 5.5.0 does not ship ``HYV3ForCausalLM`` (hy_v3 lives on
 transformers main), so HF parity is gated on
-``hasattr(transformers, "HYV3ForCausalLM")`` — the tests run EasyDeL-only
+``hasattr(transformers, "HYV3ForCausalLM")`` - the tests run EasyDeL-only
 (``hf_class=None``) today and automatically upgrade to full logits parity
 once transformers ships the class.
 """
@@ -78,7 +78,7 @@ class TestHyV3:
             moe_intermediate_size=64,
             router_scaling_factor=2.826,
             enable_moe_fp32_combine=True,
-            # First layer dense, rest sparse — the HF default schedule.
+            # First layer dense, rest sparse - the HF default schedule.
             mlp_layer_types=["dense"] + ["sparse"] * (num_hidden_layers - 1),
         )
 

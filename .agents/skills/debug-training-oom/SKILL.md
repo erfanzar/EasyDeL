@@ -39,7 +39,7 @@ Capture the first real error before touching any knob:
 - `total_batch_size`, `gradient_accumulation_steps`, `gradient_accumulation_mode`, sequence length, and loss chunking
 - whether the failure is a **compile-time XLA allocator OOM** (buffer assignment fails before step 0) or a **runtime
   PJRT enqueue run-ahead OOM** (compiles cleanly, then hits `RESOURCE_EXHAUSTED` during execution as host async dispatch
-  queues multiple weight-shaped grad trees ahead of device donate-merge — see `.agents/projects/mpmd-training-memory.md`)
+  queues multiple weight-shaped grad trees ahead of device donate-merge - see `.agents/projects/mpmd-training-memory.md`)
 
 ## HLO And Allocator Attribution
 

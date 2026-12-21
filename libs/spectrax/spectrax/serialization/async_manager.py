@@ -983,7 +983,7 @@ class AsyncCheckpointManager:
             # ``write_index=False``: the index was intentionally skipped, so any
             # index already on disk (another prefix, or an older save) is not
             # authoritative for this save. Derive the TensorStore relative paths
-            # in memory — they are a deterministic function of the leaf keys
+            # in memory - they are a deterministic function of the leaf keys
             # (dots become path separators, mirroring ``_fs_paths_from_key_paths``).
             array_relpaths = [key.replace(".", "/") for key in array_keys]
         elif _fs.exists(index_path):

@@ -7,7 +7,7 @@ name: Workspace CI
 # build and the CPU tests of libs/surgecore when it changed, (d) cargo fmt/clippy/test
 # for standalone libs/esurge-dashboard when it changed, and (e) cargo fmt/clippy/test plus
 # differential parity tests for libs/eyvan/rust when it changed. The deep per-package test suites are too large/hardware-
-# bound for per-PR CI and run locally / on dedicated runners — see WORKSPACE.md.
+# bound for per-PR CI and run locally / on dedicated runners - see WORKSPACE.md.
 
 on:
   push:

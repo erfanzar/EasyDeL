@@ -1065,7 +1065,7 @@ def test_grpo_tool_call_loop_uses_base_trainer_continuous_batching_without_turn_
             with lock:
                 turn_counts[key] += 1
                 step = turn_counts[key]
-            # Fast sequence takes 2 tool follow-ups, slow takes 1 — fast finishes BEFORE slow's tool completes!
+            # Fast sequence takes 2 tool follow-ups, slow takes 1 - fast finishes BEFORE slow's tool completes!
             more_calls = [{"name": f"{key}_tool", "arguments": {}}] if (key == "fast" and step == 1) else None
             comp = CompletionOutput(
                 index=0,

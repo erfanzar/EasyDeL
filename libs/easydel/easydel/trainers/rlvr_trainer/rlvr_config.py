@@ -46,7 +46,7 @@ class RLVRConfig(GRPOConfig):
 
     RLVR generates multiple completions per prompt, scores them with
     verifiable reward functions, computes group-relative advantages,
-    and updates the policy — all without a critic network.
+    and updates the policy - all without a critic network.
 
     Attributes:
         trainer_prefix (str | None): Default prefix name for the trainer.

@@ -98,7 +98,7 @@
   const finite = (v) => typeof v === "number" && Number.isFinite(v);
 
   function num(v) {
-    if (!finite(v)) return "—";
+    if (!finite(v)) return "-";
     const a = Math.abs(v);
     if (a >= 1e9) return `${(v / 1e9).toFixed(2)}G`;
     if (a >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
@@ -109,12 +109,12 @@
     return v.toFixed(2);
   }
 
-  const int = (v) => (finite(v) ? Math.round(v).toLocaleString("en-US") : "—");
+  const int = (v) => (finite(v) ? Math.round(v).toLocaleString("en-US") : "-");
   const tokens = (v) => (finite(v) && Math.abs(v) >= 1e5 ? num(v) : int(v));
-  const pct = (v) => (finite(v) ? `${(v * 100).toFixed(1)}%` : "—");
+  const pct = (v) => (finite(v) ? `${(v * 100).toFixed(1)}%` : "-");
 
   function secs(v) {
-    if (!finite(v)) return "—";
+    if (!finite(v)) return "-";
     if (v >= 3600) return `${(v / 3600).toFixed(1)}h`;
     if (v >= 60) return `${(v / 60).toFixed(1)}m`;
     if (v >= 10) return `${v.toFixed(1)}s`;
@@ -132,7 +132,7 @@
   }
 
   function uptime(seconds) {
-    if (!finite(seconds) || seconds < 0) return "—";
+    if (!finite(seconds) || seconds < 0) return "-";
     const total = Math.floor(seconds);
     const days = Math.floor(total / 86400);
     const hours = Math.floor((total % 86400) / 3600);
@@ -142,7 +142,7 @@
 
   function shortId(id) {
     const text = String(id || "");
-    return text.length > 14 ? `…${text.slice(-12)}` : text || "—";
+    return text.length > 14 ? `…${text.slice(-12)}` : text || "-";
   }
 
   /* ---------- numeric helpers ---------- */
@@ -707,7 +707,7 @@
       ...rows.map((r) => {
         const finish = r.error
           ? h("span", { class: "mark mark--danger", title: r.error, text: "error" })
-          : h("span", { class: r.finish_reason === "length" ? "mark mark--write" : "mark mark--read", text: r.finish_reason || "—" });
+          : h("span", { class: r.finish_reason === "length" ? "mark mark--write" : "mark mark--read", text: r.finish_reason || "-" });
         return h(
           "tr",
           null,
@@ -847,8 +847,8 @@
     bind("status", metrics.status || "unknown");
     bind("uptime", uptime(metrics.uptime_seconds));
     bind("models", String(state.models.length));
-    bind("window", finite(engine.window_seconds) ? `${Math.round(engine.window_seconds)}s` : "—");
-    bind("updated", state.lastOk ? clock(state.lastOk) : "—");
+    bind("window", finite(engine.window_seconds) ? `${Math.round(engine.window_seconds)}s` : "-");
+    bind("updated", state.lastOk ? clock(state.lastOk) : "-");
     if (model) bind("model", model);
 
     const genNow = lastValue(generated);
@@ -1171,7 +1171,7 @@
             ["key tokens", tokens(auth.total_tokens_all_keys), "prompt + completion"],
             ["audit entries", int(auth.audit_log_entries), "retained audit log"],
           ]
-        : [["auth stats", "—", "not reported by this server"]],
+        : [["auth stats", "-", "not reported by this server"]],
     );
   }
 

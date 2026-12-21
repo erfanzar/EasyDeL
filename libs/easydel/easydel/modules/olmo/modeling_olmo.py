@@ -14,7 +14,7 @@
 
 """OLMo (Open Language Model) implementation.
 
-Implements AI2's OLMo decoder family — a LLaMA-like architecture with
+Implements AI2's OLMo decoder family - a LLaMA-like architecture with
 non-parametric LayerNorm (no learnable affine), SwiGLU MLPs, RoPE, optional
 grouped-query attention, and optional QKV clipping (``clip_qkv``).
 

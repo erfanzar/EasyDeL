@@ -33,7 +33,7 @@ def qualified_name(cls: type) -> str:
     """Return the fully-qualified ``module.Qualname`` string for ``cls``.
 
     This is the canonical string form used to persist class identity
-    across the :func:`~spectrax.export` / :func:`~spectrax.bind` seam —
+    across the :func:`~spectrax.export` / :func:`~spectrax.bind` seam -
     :func:`resolve_class` maps the same string back to the class object
     via :func:`importlib.import_module`.
 

@@ -8,11 +8,11 @@ A :class:`Selector` is a composable predicate over a module graph. Every
 public API in spectrax that takes a "subset of the model" accepts a
 :class:`Selector` or one of its sugar forms:
 
-* a string or tuple of strings — shorthand for a collection-name filter,
+* a string or tuple of strings - shorthand for a collection-name filter,
   so ``"parameters"`` is equivalent to ``select().variables("parameters")``;
-* a callable ``(Variable, path) -> bool`` — applied per variable;
+* a callable ``(Variable, path) -> bool`` - applied per variable;
 * a :class:`Selector` instance;
-* ``None`` — a "match nothing" selector.
+* ``None`` - a "match nothing" selector.
 
 Selectors do not hold references to modules; they are pure
 specifications that match pairs when applied via
@@ -69,7 +69,7 @@ Accepts:
   ``spx.nn.LoraParameter``),
 * an iterable mixing strings and Variable subclasses,
 * a callable ``(variable, path) -> bool`` predicate,
-* ``None`` — "match nothing".
+* ``None`` - "match nothing".
 """
 
 
@@ -561,13 +561,13 @@ def as_selector(x: SelectorSugar) -> Selector:
 
     Accepted inputs:
 
-    * ``Selector`` — returned unchanged.
-    * ``str`` — treated as a collection name (e.g. ``"parameters"``).
-    * :class:`~spectrax.Variable` subclass — instance-of filter
+    * ``Selector`` - returned unchanged.
+    * ``str`` - treated as a collection name (e.g. ``"parameters"``).
+    * :class:`~spectrax.Variable` subclass - instance-of filter
       (e.g. ``spx.nn.LoraParameter``). A variable-subclass filter.
-    * ``Iterable`` of strings and/or Variable subclasses — union filter.
-    * Callable ``(v, path) -> bool`` — treated as a variable predicate.
-    * ``None`` — returns a selector that matches nothing.
+    * ``Iterable`` of strings and/or Variable subclasses - union filter.
+    * Callable ``(v, path) -> bool`` - treated as a variable predicate.
+    * ``None`` - returns a selector that matches nothing.
 
     Args:
         x: object :data:`SelectorSugar` value.
@@ -607,7 +607,7 @@ def as_selector(x: SelectorSugar) -> Selector:
 
 
 def _never(_v: Variable, _p: str) -> bool:
-    """Predicate that always returns ``False`` — used by ``as_selector(None)``.
+    """Predicate that always returns ``False`` - used by ``as_selector(None)``.
 
     Args:
         _v:  v value consumed by this operation.

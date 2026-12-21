@@ -34,10 +34,10 @@ Grid layout (``PrefetchScalarGridSpec``):
     Axis 2: ``k // bk`` blocks in the K dimension (1 when ``bk = k``).
 
 VMEM scratch buffers:
-    x_vmem_scratch: ``[2, m_per_device, k]`` — double-buffered x tiles.
+    x_vmem_scratch: ``[2, m_per_device, k]`` - double-buffered x tiles.
     y_vmem_scratch: ``[k, n_per_device]`` or ``[n_per_device, k]`` (full RHS).
-    o_vmem_scratch: ``[2, m_per_device, bn]`` — double-buffered output tile.
-    acc_vmem_scratch: ``[m_per_device, bn]`` float32 — accumulator for k>bk.
+    o_vmem_scratch: ``[2, m_per_device, bn]`` - double-buffered output tile.
+    acc_vmem_scratch: ``[m_per_device, bn]`` float32 - accumulator for k>bk.
 
 Constraints:
     - ``k`` divisible by 128; ``n = n_per_device * tp_size`` divisible by 128.

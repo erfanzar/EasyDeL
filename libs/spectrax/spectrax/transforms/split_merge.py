@@ -161,11 +161,11 @@ def locate_and_strip(
     Returns:
         A triple ``(refs, stripped_args, stripped_kwargs)``:
 
-        * ``refs`` — one :class:`_ModuleRef` per located module, in the
+        * ``refs`` - one :class:`_ModuleRef` per located module, in the
           order ``args`` first then ``kwargs``.
-        * ``stripped_args`` — ``args`` with every module replaced by
+        * ``stripped_args`` - ``args`` with every module replaced by
           ``None`` so the rest passes cleanly through :func:`jax.jit`.
-        * ``stripped_kwargs`` — same substitution applied to ``kwargs``.
+        * ``stripped_kwargs`` - same substitution applied to ``kwargs``.
     """
     refs: list[_ModuleRef] = []
     new_args_list: list[object] = [None] * len(args)
@@ -340,7 +340,7 @@ def make_direct_readonly(
     """Wrap ``fn`` so any direct module write raises :class:`IllegalMutationError`.
 
     Used by transforms that bypass the ``(GraphDef, State)`` round-trip
-    on the immutable fast path — :func:`~spectrax.jit` (when
+    on the immutable fast path - :func:`~spectrax.jit` (when
     ``mutable=()`` and modules go straight to :func:`jax.jit`),
     :func:`~spectrax.scan` / :func:`~spectrax.cond` /
     :func:`~spectrax.switch` / :func:`~spectrax.while_loop` /
@@ -363,7 +363,7 @@ def make_direct_readonly(
        identity-equal to its original.
 
     ``structural_error_message`` overrides the default
-    "module structure changed" wording — used by the control-flow
+    "module structure changed" wording - used by the control-flow
     wrappers to direct users at ``mutable=...`` instead.
 
     Args:
@@ -415,7 +415,7 @@ def make_direct_readonly(
         prev_active = _inside_transform()
 
         def readonly_hook(var: object, _new: object) -> bool:
-            """Write hook installed during a readonly transform — every write is an error.
+            """Write hook installed during a readonly transform - every write is an error.
 
             Looks up the variable in the pre-recorded snapshots so the
             error message includes the variable's path; falls back to
@@ -541,7 +541,7 @@ def _run_single_positional_body(
 ) -> object:
     """Specialized trace body for one positional Module and no kwargs.
 
-    Roughly 2x faster than the general path on the dispatch hot path —
+    Roughly 2x faster than the general path on the dispatch hot path -
     a single :func:`bind` instead of a tuple, no kwargs handling, no
     splicing of module-shaped placeholders. Used by
     :func:`make_pure_single_positional` and
@@ -665,7 +665,7 @@ def make_pure_readonly(fn: Callable[..., object], refs: list[_ModuleRef]) -> Cal
     instead of :func:`_run_pure_body`, so any variable write or
     structural mutation triggers
     :class:`~spectrax.IllegalMutationError` at trace time. Returns
-    only the user output — there is no second tuple element for
+    only the user output - there is no second tuple element for
     captured states because none are allowed to change.
 
     Args:
@@ -900,7 +900,7 @@ def assert_state_unchanged(module: Module, before: State, after: State) -> None:
     Used by the scan / cond / switch / while_loop / fori_loop wrappers
     after each iteration / branch to verify the supposedly-invariant
     portion of the module state really did not move. Only same-keyed
-    states are compared per-leaf — a key-set mismatch is intentionally
+    states are compared per-leaf - a key-set mismatch is intentionally
     silently ignored here because :func:`~spectrax.transforms.scan._check_invariant_equal`
     handles that case with its own dedicated error message.
 
@@ -935,14 +935,14 @@ def apply_mutations(
     every variable whose leaf differs from the pre-transform snapshot,
     the new value is copied into the live :class:`~spectrax.Variable`'s
     underlying storage. Leaves that are identity-equal to
-    :attr:`_ModuleRef.state` are treated as unchanged — either
+    :attr:`_ModuleRef.state` are treated as unchanged - either
     :func:`make_pure` elided them at trace time, or a control-flow path
     (:func:`~spectrax.cond`, :func:`~spectrax.scan`, …) merged the
     untouched invariant portion of the state back in. Mutations outside
     the ``mutable`` selector raise :class:`~spectrax.IllegalMutationError`.
 
     The ``vars_by_path`` dict is built once per call by reusing the live
-    module's :func:`~spectrax.export` cache — no extra tree walk. The
+    module's :func:`~spectrax.export` cache - no extra tree walk. The
     ``allowed`` set is constructed lazily only when a real mutation is
     detected, so a pure forward pass (no mutations) pays only an
     ``if not new_raw: continue`` check per module.

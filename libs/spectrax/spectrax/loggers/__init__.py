@@ -8,9 +8,9 @@ This subpackage provides a single :class:`~spectrax.loggers.Logger` that can
 multiplex scalar, histogram, image, text, and hyper-parameter writes to any
 combination of backends:
 
-* **TensorBoard** — via SpectraX's native event-file backend.
-* **Weights & Biases** — via ``wandb`` (if installed).
-* **Console** — plain ``stdout`` for quick debugging.
+* **TensorBoard** - via SpectraX's native event-file backend.
+* **Weights & Biases** - via ``wandb`` (if installed).
+* **Console** - plain ``stdout`` for quick debugging.
 
 All backends are **optional**; missing packages are silently skipped.
 In multi-process JAX training, only process ``0`` performs actual I/O.

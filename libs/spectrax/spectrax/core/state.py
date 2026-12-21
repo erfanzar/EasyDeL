@@ -455,7 +455,7 @@ class _StateDictProxy(MutableMapping[object, object]):
         return len(self._target())
 
     def __repr__(self) -> str:
-        """Render as the underlying detached dict — easier to read than internal pointers.
+        """Render as the underlying detached dict - easier to read than internal pointers.
 
         Returns:
             Result described by this helper.
@@ -642,7 +642,7 @@ class State:
         """Fast-path constructor that adopts ``data`` without copying.
 
         Used by the pytree unflattener and other internal hot paths where
-        ``data`` is already a freshly allocated nested dict — skipping
+        ``data`` is already a freshly allocated nested dict - skipping
         the defensive dict copy that ``__init__`` otherwise performs.
 
         Args:

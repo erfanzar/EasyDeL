@@ -14,13 +14,13 @@
 
 """GQA head-grouping parity for RingAttn under shard_map.
 
-Sibling of ``test_blocksparse_gqa_sharding.py`` — same defect class:
+Sibling of ``test_blocksparse_gqa_sharding.py`` - same defect class:
 a mesh whose query-head shard factor does not divide the KV head count
 (16 q heads / 2 KV heads with tp=4) silently replicated the KV-head axis
 while query heads stayed sharded, so the ring kernels' in-shard blocked GQA
 regrouping attended query heads to the wrong KV head (silent corruption on
 the Pallas TPU path). Additionally, the XLA ring reference did not support
-GQA at all — it rebinds ``num_heads`` per operand and crashed with a reshape
+GQA at all - it rebinds ``num_heads`` per operand and crashed with a reshape
 TypeError for any ``num_kv_heads != num_q_heads``.
 
 Pre-fix behavior on CPU: every GQA case below raises TypeError; post-fix all
@@ -100,8 +100,8 @@ def test_ring_gqa_grouping_parity(q_heads, kv_heads, axis_dims, tag):
     max_abs, mean_abs = _run_adapter(q_heads, kv_heads, axis_dims)
     # bf16 kernel vs f32 reference: healthy error is ~0.007 max / ~1.5e-4 mean;
     # wrong GQA grouping produces O(1) max errors.
-    assert max_abs < 0.1, f"[{tag}] max abs error {max_abs} — wrong GQA head grouping under shard_map?"
-    assert mean_abs < 5e-3, f"[{tag}] mean abs error {mean_abs} — wrong GQA head grouping under shard_map?"
+    assert max_abs < 0.1, f"[{tag}] max abs error {max_abs} - wrong GQA head grouping under shard_map?"
+    assert mean_abs < 5e-3, f"[{tag}] mean abs error {mean_abs} - wrong GQA head grouping under shard_map?"
 
 
 if __name__ == "__main__":

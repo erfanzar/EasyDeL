@@ -131,11 +131,11 @@ class BaseEmbeddingModule(BaseTaskModule[ModelT, ConfigT]):
         )
 
     def get_task_head(self):
-        """Return ``None`` — embedding models have no learned task head."""
+        """Return ``None`` - embedding models have no learned task head."""
         return None
 
     def get_lm_head(self):
-        """Raise NotImplementedError — embedding models have no LM head."""
+        """Raise NotImplementedError - embedding models have no LM head."""
         raise NotImplementedError("Embedding models do not have a language modeling head.")
 
     def encode(

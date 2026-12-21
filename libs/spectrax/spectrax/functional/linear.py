@@ -33,7 +33,7 @@ def linear(
     """Dense multiply with optional bias: ``y = x @ w + b``.
 
     Contracts the trailing axis of ``x`` with the leading axis of ``w``
-    via :func:`jax.lax.dot_general` directly — cheaper than
+    via :func:`jax.lax.dot_general` directly - cheaper than
     :func:`jax.numpy.matmul` for this fixed ``(batch..., in) @ (in, out)``
     shape because it avoids the dispatch overhead of the general
     matmul entry point.
@@ -46,7 +46,7 @@ def linear(
     (bf16 or fp16 matmul with an fp32 accumulator) and avoids
     materializing an upcast of the (usually much larger) activation
     tensor. If the input is the higher-precision operand it gets
-    downcast to the weight's dtype instead — symmetrical. Non-floating
+    downcast to the weight's dtype instead - symmetrical. Non-floating
     dtypes or matching dtypes skip the conversion entirely.
 
     The bias (if supplied) is cast to the matmul output's dtype before

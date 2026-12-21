@@ -72,7 +72,7 @@ def make_chunked_prefill_paged_decode_prim_func(
 ):
     """Build the fused cache-write + paged-decode-attention ``@T.prim_func``.
 
-    Grid: ``(num_q_heads, total_tokens)`` — one CTA per ``(head, query token)``.
+    Grid: ``(num_q_heads, total_tokens)`` - one CTA per ``(head, query token)``.
 
     The kernel first locates which sequence a query token belongs to by
     scanning ``QueryStartLoc``, then:

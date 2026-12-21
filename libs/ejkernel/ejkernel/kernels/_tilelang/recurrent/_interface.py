@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang linear-attention recurrence — public interface.
+"""TileLang linear-attention recurrence - public interface.
 
 Registers :func:`recurrent` with the ejkernel kernel registry under
 ``("recurrent", Platform.TILELANG, Backend.GPU)`` and delegates to

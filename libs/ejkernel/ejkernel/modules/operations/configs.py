@@ -352,7 +352,7 @@ class AttentionConfig(BaseOperationConfig):
         block_k: Key block size for the FlashAttention path (default: 128).
         weights_block_q: Q-tile size for the dense ``(B, H, Sq, Sk)``
             attention-weights kernel (default: 64). The operation picks
-            this from seq_len via ``heuristic_cfg`` — the kernel does not.
+            this from seq_len via ``heuristic_cfg`` - the kernel does not.
         weights_block_k: K-tile size for the dense attention-weights kernel
             (default: 64). Same heuristic policy as ``weights_block_q``.
         num_warps: Number of warps for Triton kernels (default: 4)
@@ -536,7 +536,7 @@ class AllToAllConfig(BaseOperationConfig):
     """Configuration for the dense all-to-all collective.
 
     Args:
-        platform: Target platform (xla/auto; no TPU-specific engine —
+        platform: Target platform (xla/auto; no TPU-specific engine -
             XLA's lowering is the measured-best on current hardware).
         backend: Backend specification (default: "any").
     """
@@ -993,7 +993,7 @@ class MultiLatentRaggedPageAttentionV2Config(BaseOperationConfig):
             """Convert JSON-deserialized lists back to tuples and validate length.
 
             Args:
-                value: Block-size value — may be a tuple, list, int, or None.
+                value: Block-size value - may be a tuple, list, int, or None.
                 field_name: Config field name (for error messages).
 
             Returns:
@@ -1235,13 +1235,13 @@ class GatedDeltaRuleConfig(BaseOperationConfig):
         use_input_dtype_phase1_outputs: Whether the TPU/Pallas forward-only
             chunked path should write large phase-1 outputs in the input dtype
             (default ``False``). Ignored by XLA and by the Pallas custom-VJP
-            training residual path — see the divergence note above before
+            training residual path - see the divergence note above before
             enabling.
         use_input_dtype_state: Whether the TPU/Pallas forward-only chunked path
             should carry recurrent state in the input dtype (default ``False``).
             Keep ``False`` for stateful prefill/decode callers that need the
-            internal carry kept in fp32 — the easydel adapter forces this
-            whenever a cache state is passed in — and see the divergence note
+            internal carry kept in fp32 - the easydel adapter forces this
+            whenever a cache state is passed in - and see the divergence note
             above before enabling.
         sequence_parallel_truncate_state_gradient: Whether sequence-parallel
             GDR should stop gradients through the affine summary/cross-shard
@@ -1589,7 +1589,7 @@ class StateSpaceV1Config(BaseOperationConfig):
     Args:
         block_d: ``D``-axis tile size for the tile-lang SSM-1 scan kernel
             (default ``64``). Ignored by XLA. The operation picks this from
-            shape via ``heuristic_cfg`` — the kernel does not.
+            shape via ``heuristic_cfg`` - the kernel does not.
         block_e: Width-axis tile size for the gating helper (``silu_gate``)
             applied after the scan (default ``128``).
         platform: Target platform (triton/pallas/cuda/cute/xla/auto)
@@ -1666,7 +1666,7 @@ class FusedKLDivergenceConfig(BaseOperationConfig):
             smaller eases register / SMEM pressure for huge ``V``.
         block_m: Rows per CTA (``M`` = flattened ``batch · seq``).
             Default ``0`` = auto: ``1`` when ``N < 1024`` else ``4``.
-            ``block_m=1`` is preferred for wide vocabularies — keeps
+            ``block_m=1`` is preferred for wide vocabularies - keeps
             occupancy high; larger ``block_m`` amortises fixed cost
             on small-V/big-N shapes.
         num_warps: Number of warps (kernel-only hint).

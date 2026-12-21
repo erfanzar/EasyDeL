@@ -13,7 +13,7 @@ contract or correctness violations, not preferences.
 - `WORKSPACE.md` (layering + ownership of each sharding layer)
 - The diff, then the sharding surface it touches:
   - eFormer escale: `libs/eformer/eformer/escale/` (`create_mesh`, `PartitionAxis`, `PartitionManager`,
-    `auto_partition_spec`) — eFormer's standalone surface; `easydel/infra/` gets `PartitionAxis` and meshes from
+    `auto_partition_spec`) - eFormer's standalone surface; `easydel/infra/` gets `PartitionAxis` and meshes from
     `spectrax`, though `libs/easydel/easydel/trainers/dp_sharding.py` still hooks both `spectrax.sharding.manager` and
     `eformer.escale.partition.manager`
   - SpectraX: `libs/spectrax/spectrax/sharding/` (`get_named_sharding`, `SpxMesh`, `PartitionAxis`), `runtime/`
@@ -31,7 +31,7 @@ contract or correctness violations, not preferences.
    (`libs/easydel/tests/infra/`).
 2. **Divisibility & multi-slice**: sharded dims divide mesh axis sizes for realistic topologies; `-1` auto-fill
    assumptions and multi-slice `sharding_dcn_axis_dims` interactions are stated and sound.
-3. **Axis-name & config hygiene**: no hardcoded mesh axis strings in model code — resolve via
+3. **Axis-name & config hygiene**: no hardcoded mesh axis strings in model code - resolve via
    `PartitionAxis`/`AxisPolicy`; decode overrides respected; **no new `os.environ` sharding/layout knobs** (see
    `test_pipeline_stage_layout_is_explicit_not_env` in `libs/easydel/tests/infra/test_base_config_scan_stage_config.py`).
 4. **Fused layouts under TP**: only TP-aware splitters and `reform_param` rules touch fused axes
@@ -44,7 +44,7 @@ contract or correctness violations, not preferences.
    constraint on `data_lane_local_batch=True` (`trainers/data_lanes.py`), and `dp_spmd_vmap_scope` /
    `DP_REDUCE_COMPILE_OPTIONS` (`trainers/dp_sharding.py`, patching both `spectrax` and `eformer` `PartitionAxis`).
 7. **Communication & `shard_map`**: account for every added/moved collective (RowParallel all-reduce, EP all-to-all, PP
-   transport — an unexplained all-gather is a finding); `in_specs`/`out_specs` match the surrounding mesh; sequence axis
+   transport - an unexplained all-gather is a finding); `in_specs`/`out_specs` match the surrounding mesh; sequence axis
    comes from metadata (default `"sp"`), not a literal.
 8. **PP/MPMD**: stage assignments cover all layers (terminal reserve respected); `sxstage_iter` markers only under MPMD
    trace; `scan_layers` disabled when `PP > 1`; single positional microbatch input constraint holds.
@@ -65,4 +65,4 @@ env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NA
 ```
 
 If `libs/surgecore` was touched, also run its Rust and CPU tests (see `.agents/skills/test-workspace/SKILL.md`).
-Efficiency on real topologies is a hardware claim — report it as unverified unless measured.
+Efficiency on real topologies is a hardware claim - report it as unverified unless measured.

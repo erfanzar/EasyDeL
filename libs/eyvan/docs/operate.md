@@ -124,7 +124,7 @@ eyvan capacity launch-latency    # per-pool handover seconds, plane-recorded
 ```
 
 `quota --fits` prints free slices per zone and flags zones whose usage is
-*unknown* — treat those as unproven, not free. Quota, queue-admission permission,
+*unknown* - treat those as unproven, not free. Quota, queue-admission permission,
 and current supply are separate checks.
 
 ## Running a job on accelerators
@@ -142,7 +142,7 @@ def run():
 
 - The blocking call narrates state. `blocked | … | the plane is retrying
   (attempt N)` means the provider refused an attempt and the plane is
-  retrying — watch, don't intervene, until the attempt budget is spent.
+  retrying - watch, don't intervene, until the attempt budget is spent.
 - A queue-admission denial ("User does not have permission to submit requests
   … in location X") removes that zone from the workload's candidates. A
   workload with cross-zone alternates keeps going in the zones that have not
@@ -157,7 +157,7 @@ def run():
   already denied it. Candidates come from same-shape pools declared in one
   fleet (`zones: [...]`, or one node type per zone).
 - Follow up detached: `eyvan workload status|logs|cancel <id>`, and
-  `eyvan workload explain <id>` for placement truth — candidate cells,
+  `eyvan workload explain <id>` for placement truth - candidate cells,
   provisioning cell ids, delivery state and error.
 
 ## Choosing a zone: race it, don't guess
@@ -169,9 +169,9 @@ predict current Spot supply. See [proofs](proofs.md) for proof criteria.
 
 ## When something is queued and not running
 
-1. `eyvan workload explain <id>` — is it placeable? provisioning? delivery?
+1. `eyvan workload explain <id>` - is it placeable? provisioning? delivery?
 2. If `hard_constraint: no cell satisfies all hard workload constraints`
-   with a provisioning cell id, capacity is being built — wait.
+   with a provisioning cell id, capacity is being built - wait.
 3. If the provider queue is `WAITING_FOR_RESOURCES` for tens of minutes, the
    zone is congested. Cancel and race another zone rather than waiting
    blind.

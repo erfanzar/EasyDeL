@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang ``rwkv7_mul`` — same DPLR scan as ``rwkv7``.
+"""Tile-lang ``rwkv7_mul`` - same DPLR scan as ``rwkv7``.
 
 The actual registration lives in ``ejkernel/kernels/_tilelang/rwkv7/_interface.py``
 (both rwkv7 and rwkv7_mul are registered there, both pointing at the same

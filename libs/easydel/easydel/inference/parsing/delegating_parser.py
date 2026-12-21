@@ -173,7 +173,7 @@ class DelegatingParser:
 
         # Parser-owned tool-start markers used to prescreen text before the
         # expensive streaming tool machinery runs (which re-tokenizes the full
-        # accumulated text every delta — O(n^2) per request). Keep machinery
+        # accumulated text every delta - O(n^2) per request). Keep machinery
         # engagement hints (which may include bare "{" / "[" for markerless JSON
         # or pythonic parsers) strictly separate from explicit protocol markers
         # used to lock visible content in _process_tool_final, so ordinary prose
@@ -405,7 +405,7 @@ class DelegatingParser:
         open), when any full hint substring is present in the cumulative
         visible text, or when the tail of the text is a proper prefix of a
         hint (a marker split across streaming deltas). Otherwise the caller
-        takes the cheap pass-through path — the dominant case for outputs
+        takes the cheap pass-through path - the dominant case for outputs
         that never emit tool syntax.
 
         Args:

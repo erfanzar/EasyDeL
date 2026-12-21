@@ -22,13 +22,13 @@ in a single forward pass.
 
 Two drafter shapes are supported:
 
-1. **Inline MTP drafter** — the drafter shares params with the
+1. **Inline MTP drafter** - the drafter shares params with the
    target (DeepSeek-V3-style MTP head). Example: Qwen3.5's
    ``Qwen3_5ForCausalLM.compute_mtp_outputs(...)``. Each call returns
    a one-step look-ahead; multi-step drafts come from repeated calls
    with the drafter's own KV cache.
 
-2. **Standalone drafter** — the drafter is a separate small model
+2. **Standalone drafter** - the drafter is a separate small model
    (Gemma4 Assistant). Speculative decoding requires the target's
    per-layer K/V tensors to be fed into the drafter's Q-only
    attention (cross-model KV sharing). The drafter outputs sparse
@@ -78,7 +78,7 @@ class DraftStep:
             on the external-resample path (``return_full_log_probs=True`` with
             ``sample=False``) a drafter may instead hand back the RAW
             (unnormalized) last-position logits, which the caller filters and
-            ``log_softmax``-normalizes itself — numerically equivalent and
+            ``log_softmax``-normalizes itself - numerically equivalent and
             cheaper on the hot draft loop.
         hidden_states: Optional drafter hidden rows for this step. Inline MTP
             drafters reuse this as the next step's ``hidden_states``, matching
@@ -843,11 +843,11 @@ def resample_rejected(
 class Qwen3_5MTPDrafter:
     """Wrap a Qwen3.5 MTP head as a :class:`DrafterProtocol`.
 
-    This drafter is *inline* — it shares parameters with the target
+    This drafter is *inline* - it shares parameters with the target
     Qwen3.5 model. Calling ``draft()`` runs the model's
     ``compute_mtp_outputs`` and projects through the shared LM head,
     then argmaxes to produce a draft token. The drafter is greedy
-    (no full distribution returned) — rejection sampling falls back
+    (no full distribution returned) - rejection sampling falls back
     to ``argmax(target) == draft`` verification.
 
     Multi-step drafts come from chaining: feed the verified token
@@ -917,12 +917,12 @@ class Qwen3_5MTPDrafter:
         # Models whose forward writes the draft layer's KV into the target's paged pool expose that view.
         self.writes_draft_kv = callable(getattr(self.model, "_nextn_cache_view", None))
         # Cached static GraphDefs for the batched-draft submodule bundle
-        # (mtp block, input embeddings, LM head) — see
+        # (mtp block, input embeddings, LM head) - see
         # ``_batched_bundle_graph_and_states``.
         self._bundle_graphdefs: tuple | None = None
         # Cached static GraphDef for ``self.model`` (structurally invariant for a
         # fixed model). The model State (the actual weight arrays) is threaded
-        # through the drafter jits as a runtime INPUT, never closed over — see
+        # through the drafter jits as a runtime INPUT, never closed over - see
         # ``_model_graph_and_state``.
         self._graphdef: spx.GraphDef | None = None
 
@@ -993,7 +993,7 @@ class Qwen3_5MTPDrafter:
         The batched drafter runs once per decode step, and threading the FULL
         27B model State through its ``jax.jit`` costs ~14 ms of host dispatch
         (1100+ leaves flattened/matched per call) plus ~9 ms re-exporting the
-        whole module tree — 4-6x the actual device time of the k MTP forwards.
+        whole module tree - 4-6x the actual device time of the k MTP forwards.
         The forward only reads the inline MTP block, the input embeddings, the
         LM head, and the rotary frequency table, so export just those: a few
         dozen leaves, microsecond-scale export and dispatch.
@@ -1059,7 +1059,7 @@ class Qwen3_5MTPDrafter:
 
         Same numerics as ``_mtp_forward_compute``, but the target model's
         pieces are passed in explicitly so the drafter jits can thread ONLY
-        their (small) States as inputs instead of the full model State — see
+        their (small) States as inputs instead of the full model State - see
         ``_batched_bundle_graph_and_states``.
 
         Args:
@@ -1098,7 +1098,7 @@ class Qwen3_5MTPDrafter:
         The MTP-head forward reaches the target's weights (``model.mtp``, the
         input embeddings, and ``model.apply_lm_head``). If those weights are
         reached through the ``self.model`` *closure* of a plain ``jax.jit`` they
-        are baked into the compiled program as captured CONSTANTS — for the 27B
+        are baked into the compiled program as captured CONSTANTS - for the 27B
         that is ~6 GB copied into every drafter executable, which makes the
         program too large to serialize (never caches, re-lowers each process) and
         stacks a second full weight copy on top of the KV pool at warmup (batched
@@ -1108,7 +1108,7 @@ class Qwen3_5MTPDrafter:
         reference the already-resident weight buffers. ``spx.export`` only
         traverses the module pytree; it references the existing device arrays and
         does not copy them, so this adds no HBM (the drafter shares ``self.model``
-        with the main runner — same device buffers). The GraphDef is cached once;
+        with the main runner - same device buffers). The GraphDef is cached once;
         the State is re-exported each call so live/updated weights are picked up
         and the arrays are never part of the compile key.
         """
@@ -1146,7 +1146,7 @@ class Qwen3_5MTPDrafter:
         """Clear the MTP-local KV cache at a request / verify-window boundary.
 
         The MTP cache is a single rolling KV buffer keyed only on batch size, so
-        without an explicit boundary it is reused across requests and windows —
+        without an explicit boundary it is reused across requests and windows -
         the previous request's/window's K/V then pollutes the next drafter call
         and acceptance collapses. Clearing it here forces ``_ensure_mtp_cache``
         to reallocate a fresh cache on the next ``draft`` so each verify window
@@ -1185,7 +1185,7 @@ class Qwen3_5MTPDrafter:
 
         With ``row_pos`` the rollback is **per row**: only that batch row's write
         index is truncated, leaving every other concurrent request's row
-        untouched. This is what batched serving needs — the MTP cache is sized to
+        untouched. This is what batched serving needs - the MTP cache is sized to
         the request pool (:meth:`ensure_batch_size`) and each request keeps its
         own row across verify windows, so a window boundary for one request must
         not disturb another's accumulated context. Without ``row_pos`` (the
@@ -1193,7 +1193,7 @@ class Qwen3_5MTPDrafter:
         batch-1 cache wants.
 
         Args:
-            committed_len: Number of leading cache slots to retain — the accepted
+            committed_len: Number of leading cache slots to retain - the accepted
                 MTP context length, in the cache's compacted slot space. Clamped
                 up to zero.
             row_pos: Optional batch row (the request's stable KV-pool slot) to
@@ -1401,7 +1401,7 @@ class Qwen3_5MTPDrafter:
                 head this forward reads. Passed in explicitly (rather than read
                 off ``self.model``) so callers can hand in a model reconstructed
                 from a State that was threaded through their ``jax.jit`` as an
-                input — keeping the weights out of the compiled program's
+                input - keeping the weights out of the compiled program's
                 captured constants (see ``_model_graph_and_state``).
             ids: ``(batch, seq)`` already-sampled next-token ids fed to the MTP
                 fusion (embeddings + shifted hidden), not training labels.
@@ -1415,7 +1415,7 @@ class Qwen3_5MTPDrafter:
                 legacy path where the cache batch equals the input batch.
 
         Returns:
-            ``(hidden_out, logits, new_cache)`` — the MTP hidden rows, the vocab
+            ``(hidden_out, logits, new_cache)`` - the MTP hidden rows, the vocab
             logits ``(batch, seq, vocab)``, and the advanced cache (or ``None``
             when ``cache`` was ``None``).
         """
@@ -1457,8 +1457,8 @@ class Qwen3_5MTPDrafter:
         single request: each layer's cache view is sliced down to that request's
         row, advanced by the batch-1 attention, and the batch-1 result scattered
         back into the pool row. So one concurrent request never reads or writes
-        another's row, the per-token MTP compute stays batch-1, and — because the
-        row is a *traced* index rather than a Python constant — every row shares a
+        another's row, the per-token MTP compute stays batch-1, and - because the
+        row is a *traced* index rather than a Python constant - every row shares a
         single compiled program (no per-row recompile).
         """
         use_row = row_pos is not None and mtp_cache is not None
@@ -1605,7 +1605,7 @@ class Qwen3_5MTPDrafter:
             self._mtp_cache = new_cache
             if row_pos is None:
                 self._mtp_cache_batch_size = int(input_ids.shape[0])
-            # else: keep the pool batch size — the batch-1 input is not the cache batch.
+            # else: keep the pool batch size - the batch-1 input is not the cache batch.
         last = logits[:, -1, :].astype(jnp.float32)
         if sample:
             # Drafter-internal sampling path (used by callers that consume the
@@ -1637,7 +1637,7 @@ class Qwen3_5MTPDrafter:
             # probability either way). This removes redundant full-vocab passes
             # from the hot per-draft loop; the on-device rejection math is
             # unchanged. ``token_ids`` is the greedy pick, kept only for the
-            # DraftStep contract — the strategy re-samples and ignores it.
+            # DraftStep contract - the strategy re-samples and ignores it.
             return DraftStep(
                 token_ids=token_ids.astype(jnp.int32),
                 log_probs=None,
@@ -1668,7 +1668,7 @@ class Qwen3_5MTPDrafter:
         The returned callable runs the whole ``k_max``-step MTP recursion as a
         single ``jax.lax.while_loop`` whose ``cond`` early-exits once the top-1
         confidence drops below the (traced) threshold, so it executes FEWER MTP
-        forwards on device when the drafter is unsure — without any per-step host
+        forwards on device when the drafter is unsure - without any per-step host
         sync. The compiled program is fixed (its trip count is data-dependent),
         so it compiles once per shape signature: ``conf_threshold`` and the target
         ``row`` are traced arguments, never part of the key, so varying the
@@ -1819,7 +1819,7 @@ class Qwen3_5MTPDrafter:
         ``jax.lax.while_loop`` (via :meth:`_get_adaptive_fn`) that stops once the
         MTP's top-1 confidence for the token it just produced falls below
         ``conf_threshold``. Because the exit test lives in the loop ``cond``, low
-        confidence draws FEWER MTP forwards on device — the point of adaptive
+        confidence draws FEWER MTP forwards on device - the point of adaptive
         drafting is to spend deep drafts only while the MTP is confident. All draft
         tokens are still target-verified downstream, so this only changes HOW MANY
         tokens are proposed, never correctness; greedy spec output is unchanged.
@@ -1893,7 +1893,7 @@ class Qwen3_5MTPDrafter:
             self._mtp_cache = new_cache
             if row_pos is None:
                 self._mtp_cache_batch_size = int(cur_token.shape[0])
-            # else: keep the pool batch size — the batch-1 input is not the cache batch.
+            # else: keep the pool batch size - the batch-1 input is not the cache batch.
         return drafts, valid_count
 
     def _get_batched_draft_fn(
@@ -1930,7 +1930,7 @@ class Qwen3_5MTPDrafter:
           (and ``starts``) is RESTORED to its pre-forward value. A non-collected
           row's forward only writes at ``[index, index + k)`` (never inside its
           read window ``[0, index)``), so restoring the index leaves its trusted
-          K/V untouched — the batched pass cannot corrupt a row a concurrent
+          K/V untouched - the batched pass cannot corrupt a row a concurrent
           per-request draft (or an idle slot) owns.
 
         Because ``N`` is fixed for a runner, this compiles ONCE regardless of how
@@ -2653,19 +2653,19 @@ class Qwen3_5MTPDrafter:
         needs no host round-trip between "read the verify argmaxes back" and
         "dispatch the drafter":
 
-        1. **Verify projection + argmax** — the gathered ``[R, H]`` verify-row
+        1. **Verify projection + argmax** - the gathered ``[R, H]`` verify-row
            hidden states are projected through the (shared) LM head and greedily
            argmax'd, exactly like the runner's batched-emission pre-pass.
-        2. **In-program acceptance** — per pool row, the number of leading
+        2. **In-program acceptance** - per pool row, the number of leading
            draft tokens whose argmax matches (the host emission loop's greedy
            semantics: reject at the first mismatch, the corrected/bonus token is
            ``argmaxes[accepted]``). Positions at or beyond the row's
            ``draft_counts`` are masked out, so ragged windows are safe even
            though every row gathers a fixed ``k_pad + 1`` argmax stripe.
-        3. **Seed derivation** — seed token = the corrected token, seed hidden =
+        3. **Seed derivation** - seed token = the corrected token, seed hidden =
            the gathered hidden at the accepted position, seed position =
            ``seed_pos_base + accepted`` (all per row, all in-program).
-        4. **Per-row EAGLE rollback + K MTP forwards** — byte-for-byte the
+        4. **Per-row EAGLE rollback + K MTP forwards** - byte-for-byte the
            ``_get_batched_draft_fn`` body, with the committed length computed
            in-program as ``committed_base + accepted`` (``0`` for fresh rows).
            Non-collected rows ride the batched forward but have their cache
@@ -2679,7 +2679,7 @@ class Qwen3_5MTPDrafter:
 
         Args:
             k_pad: Verify-window width (drafts per row the window was scheduled
-                with; static — sizes the argmax stripe and ``draft_tokens``).
+                with; static - sizes the argmax stripe and ``draft_tokens``).
             k_live: Draft tokens to produce for the NEXT window (static;
                 unrolls the MTP recurrence). The runner only engages the fused
                 path when ``k_pad == k_live`` (steady state); transitions fall
@@ -2691,7 +2691,7 @@ class Qwen3_5MTPDrafter:
             project_fn: Optional traceable override for the verify projection
                 (hidden ``[R, H]`` -> logits ``[R, V]``). ``None`` uses the
                 shared LM head from the drafter bundle (same math as
-                ``apply_lm_head``). Must be a STABLE callable — its ``id`` is
+                ``apply_lm_head``). Must be a STABLE callable - its ``id`` is
                 part of the compile key.
             width: Leading slots per row the MTP forwards read and write (one of
                 :func:`_draft_window_widths`; see :func:`_window_cache`), or ``None``
@@ -2855,9 +2855,9 @@ class Qwen3_5MTPDrafter:
 
         Draft-in-verify: instead of the two-dispatch flow (project+argmax
         program, blocking host readback, host acceptance, separate drafter
-        dispatch), the whole greedy window — verify argmax, acceptance,
+        dispatch), the whole greedy window - verify argmax, acceptance,
         corrected-token/seed selection, per-row EAGLE rollback, and the ``k``
-        recursive MTP forwards — runs as one compiled program (see
+        recursive MTP forwards - runs as one compiled program (see
         :meth:`_get_verify_draft_fn`). The caller does a single host readback of
         the returned arrays after this call.
 
@@ -2944,7 +2944,7 @@ class Qwen3_5MTPDrafter:
 class Gemma4AssistantDrafter:
     """Wrap a Gemma4 Assistant model as a :class:`DrafterProtocol`.
 
-    This drafter is *standalone* — it owns its own params separate
+    This drafter is *standalone* - it owns its own params separate
     from the target model. ``draft()`` requires the target's last
     hidden state and the target's per-drafter-layer K/V tensors.
 
@@ -2987,15 +2987,15 @@ class Gemma4AssistantDrafter:
         self.requires_target_kv_cache = True
         # HF ``SinglePositionMultiTokenCandidateGenerator`` drafts every token of a
         # window from ONE constant query position: the last seen token's position
-        # ``L - 1`` — one past the seed hidden's position (the runner's
-        # ``seed_position`` is ``L - 2``) — and never advances it between steps.
+        # ``L - 1`` - one past the seed hidden's position (the runner's
+        # ``seed_position`` is ``L - 2``) - and never advances it between steps.
         self.draft_position_offset = 1
         self.advance_draft_position = False
         backbone_h = int(assistant_model.config.backbone_hidden_size)
         self._embed_scale = jnp.sqrt(jnp.array(backbone_h, dtype=jnp.float32))
         # Thread the assistant AND the target embedding through the jit as
         # spx.State inputs (export outside, bind inside) so neither is baked
-        # into the compiled program as captured constants — see
+        # into the compiled program as captured constants - see
         # easydel.utils.graph_jit.module_jit. jax.jit's own cache handles the
         # per-shape / per-kv-structure variants; `return_dense_logits` is the
         # only compile-time-static argument.
@@ -3406,7 +3406,7 @@ def _build_model_native_drafter(
 
     Raises:
         ValueError: If no drafter instance is supplied, it is a multi-layer
-            standalone drafter (which the single-hidden runner seed cannot feed —
+            standalone drafter (which the single-hidden runner seed cannot feed -
             this includes every EAGLE3 drafter), or its single target layer is
             not the target's last decoder layer (the runner seeds the FINAL
             hidden state).

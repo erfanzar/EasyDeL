@@ -19,7 +19,7 @@ Layout (matches the simplest mode of
 
 * ``x``: ``(M, K)`` fp16/bf16 activations.
 * ``w``: ``(N, K)`` int8 quantized weights.
-* ``scales``: ``(N,)`` fp16/bf16 — per-output-channel symmetric scale; no
+* ``scales``: ``(N,)`` fp16/bf16 - per-output-channel symmetric scale; no
   zero point (zero point support can be layered on later by adding
   ``zeros: (N,) int32`` and shifting the dequant).
 * Forward output: ``y = (x @ w.T) * scales``, shape ``(M, N)`` in the
@@ -207,7 +207,7 @@ def _decode_quant_value(mode: str, code, scale_code, zero_code, accum):
         mode: Quantisation mode string (one of the six listed above).
         code: Raw quantised code (TileLang scalar expression).
         scale_code: Per-group scale or E8M0 exponent (TileLang expression).
-        zero_code: Per-group zero point — only used for ``"affine"`` mode;
+        zero_code: Per-group zero point - only used for ``"affine"`` mode;
             ignored (pass ``0.0``) for all other modes.
         accum: TileLang accumulator dtype string (e.g. ``"float32"``).
 
@@ -1898,7 +1898,7 @@ def make_packed_bwd_meta_prim_func(
 
     Returns:
         ``@T.prim_func`` with signature
-        ``(X, dY, Wq, S, Z, dS, dZ)`` — inputs in their respective dtypes;
+        ``(X, dY, Wq, S, Z, dS, dZ)`` - inputs in their respective dtypes;
         outputs ``dS`` and ``dZ`` in *scale_dtype*.
     """
     xts = _act_dtype_str(x_dtype)
@@ -2013,14 +2013,14 @@ def make_packed_bwd_scale_prim_func(
         transpose: Column-major (``True``) or row-major (``False``) layout.
         group_size: Elements per quantisation group.
         bits: Bits per quantised value (must be 4 for NF4).
-        mode: Quantisation mode — currently only ``"nf4"`` is supported.
+        mode: Quantisation mode - currently only ``"nf4"`` is supported.
         x_dtype: Activation dtype (for loading ``X``).
         scale_dtype: Scale metadata dtype.
         threads: CUDA threads per CTA (default 128).
 
     Returns:
         ``@T.prim_func`` with signature
-        ``(X, dY, Wq, S, dS)`` — output ``dS`` in *scale_dtype*.
+        ``(X, dY, Wq, S, dS)`` - output ``dS`` in *scale_dtype*.
 
     Raises:
         ValueError: If *mode* is not ``"nf4"``.

@@ -20,7 +20,7 @@ optimizes the policy to prefer chosen over rejected completions,
 making it more memory-efficient than DPO.
 
 How it works:
-    1. ``eLargeModel`` loads and shards a single model — no reference
+    1. ``eLargeModel`` loads and shards a single model - no reference
        model is needed, saving ~50%% GPU memory compared to DPO.
     2. The dataset contains ``(prompt, chosen, rejected)`` triples.
     3. CPO computes a contrastive loss that maximizes the likelihood

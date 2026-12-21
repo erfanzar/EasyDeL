@@ -61,9 +61,9 @@ def deepseek_attn_backward(
         key_value: Compressed KV latent [batch, seq_len, kv_lora_rank].
         w_kc: Key projection weights.
         w_vc: Value projection weights.
-        query_index: Indexer queries (stopped — receives zero gradients).
-        key_index: Indexer keys (stopped — receives zero gradients).
-        index_weights: Indexer weights (stopped — receives zero gradients).
+        query_index: Indexer queries (stopped - receives zero gradients).
+        key_index: Indexer keys (stopped - receives zero gradients).
+        index_weights: Indexer weights (stopped - receives zero gradients).
         index_topk: Number of tokens selected.
         softmax_scale: Attention scaling factor.
         index_softmax_scale: Indexer scaling factor.

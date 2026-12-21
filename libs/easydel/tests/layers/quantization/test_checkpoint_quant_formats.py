@@ -14,8 +14,8 @@
 
 """Numerical parity for every supported quantized checkpoint format.
 
-Each format is encoded here with an independent NumPy reference — packing the
-bits by hand rather than calling the production packer — then decoded through
+Each format is encoded here with an independent NumPy reference - packing the
+bits by hand rather than calling the production packer - then decoded through
 the adapter and compared against the reference dequantization. That is the
 only way these tests can fail for the right reason: comparing the adapter with
 the code it wraps would pass no matter how wrong both were.
@@ -24,7 +24,7 @@ Tolerances are per-format because they are dominated by *requantization*, not
 by decoding. Decoding is exact for every format; the error is introduced when
 the dense weight is repacked into EasyDeL's runtime grouping, which runs along
 a different axis than any checkpoint's. See
-``TestGroupingAxisLimitation`` — that gap is the single largest accuracy item
+``TestGroupingAxisLimitation`` - that gap is the single largest accuracy item
 in this subsystem and these tolerances pin its current cost.
 """
 
@@ -120,7 +120,7 @@ def _pack_u4_sequential(values: np.ndarray, axis: int) -> np.ndarray:
     """Pack uint4 values sequentially into uint32 lanes along ``axis``.
 
     This is GPTQ's and compressed-tensors' packing, which differs from AWQ's
-    only in lane order — a difference that silently scrambles weights if
+    only in lane order - a difference that silently scrambles weights if
     confused, so both are exercised.
 
     Args:
@@ -463,7 +463,7 @@ class TestCompressedTensors:
 
     def test_int4_pack_quantized_round_trips(self):
         """CT ``pack-quantized``: ``weight_packed`` is ``[out, in // 8]``,
-        packed sequentially along the INPUT axis with a +8 storage offset —
+        packed sequentially along the INPUT axis with a +8 storage offset -
         the transpose of GPTQ's ``[in // 8, out]`` packing. Decoding with the
         GPTQ codec produces a wrong-shaped, wrong-valued weight."""
         from easydel.layers.quantization.checkpoint._codecs import decode_compressed_int4
@@ -511,7 +511,7 @@ class TestCompressedTensors:
 
         Recording the catch-all and skipping the rest of the group drops the
         module targets, so those layers silently fall back to whichever
-        catch-all was registered last — a different bit width here.
+        catch-all was registered last - a different bit width here.
         """
         config = {
             "quant_method": "compressed-tensors",
@@ -581,9 +581,9 @@ class TestCompressedTensors:
 class TestPerChannelScaleAxis:
     """A 1-D scale must land on the axis its own codec's layout uses.
 
-    The codecs hand :func:`expand_scale` two orientations — fp8/MXFP4/NVFP4
+    The codecs hand :func:`expand_scale` two orientations - fp8/MXFP4/NVFP4
     and compressed-tensors decode in HF ``[out, in]``, AWQ and GPTQ decode in
-    ``[in, out]`` — so no fixed tie-break can be right for both. On a square
+    ``[in, out]`` - so no fixed tie-break can be right for both. On a square
     weight both axes match a per-channel scale's length, and guessing
     transposes the scales: the load succeeds and the logits are garbage.
     """
@@ -633,7 +633,7 @@ class TestGroupingAxisLimitation:
     Every checkpoint format groups scales along **input** features. EasyDeL's
     quantized linear packs ``[in, out]`` with ``transpose=False``, which groups
     along **output** features, so a checkpoint's calibration cannot be
-    preserved by repacking — the groups do not correspond.
+    preserved by repacking - the groups do not correspond.
 
     For 8-bit targets the cost is negligible (256 levels absorb it). For 4-bit
     it is the dominant error term. These tests measure the gap directly so

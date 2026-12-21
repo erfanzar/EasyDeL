@@ -591,11 +591,11 @@ def _normalize_sharding(
             Non-array values receive ``None`` (they are not sharded).
         sharding_or_spec: How to shard ``arg``:
 
-            - :class:`~jax.sharding.Sharding` instance — returned as-is.
-            - :class:`~jax.sharding.PartitionSpec` — converted to a
+            - :class:`~jax.sharding.Sharding` instance - returned as-is.
+            - :class:`~jax.sharding.PartitionSpec` - converted to a
               :class:`~jax.sharding.NamedSharding` using the current global
               mesh.  Raises ``ValueError`` if no global mesh is active.
-            - ``None`` — resolved to :class:`~jax.sharding.SingleDeviceSharding`
+            - ``None`` - resolved to :class:`~jax.sharding.SingleDeviceSharding`
               on ``default_device``.
 
         default_device: Fallback device when no explicit sharding is given.

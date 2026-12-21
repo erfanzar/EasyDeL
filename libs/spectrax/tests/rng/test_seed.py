@@ -33,7 +33,7 @@ def test_seed_context_pops_on_exit():
 
 
 def test_nested_seed_stacks_correctly():
-    """Nested seeds form a stack — inner wins while active."""
+    """Nested seeds form a stack - inner wins while active."""
     with seed(1) as outer, seed(2) as inner:
         assert default_rngs() is inner
     with seed(1) as outer:

@@ -16,18 +16,18 @@
 
 Regression: ~40 modeling files hard-coded ``trace=True`` into
 ``self.layers.scan`` (spectrax semantics: ``trace=True`` = python unroll), so
-``config.scan_layers`` was a silent no-op for those families — flipping it
+``config.scan_layers`` was a silent no-op for those families - flipping it
 produced byte-identical compiled programs. The fix ports the
 ``_layer_scan_trace`` gating pattern (see ``modeling_llama.py`` /
 ``modeling_qwen3_moe.py``) across the zoo.
 
 This file covers representative fixed families, one per structural class:
 
-* GPT-2 — dense decoder with KV-cache plumbing (``self.h`` stack).
-* DBRX — MoE decoder with per-layer router-logit aggregation
+* GPT-2 - dense decoder with KV-cache plumbing (``self.h`` stack).
+* DBRX - MoE decoder with per-layer router-logit aggregation
   (``self.blocks`` stack).
-* RoBERTa — bidirectional encoder with optional cross-attention.
-* Whisper — speech seq2seq (encoder and decoder stacks in one forward).
+* RoBERTa - bidirectional encoder with optional cross-attention.
+* Whisper - speech seq2seq (encoder and decoder stacks in one forward).
 
 Each family asserts numerical parity between the unrolled and scanned builds
 plus a lowering check on the jaxpr: the scanned program must carry more

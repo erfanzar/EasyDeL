@@ -1,7 +1,7 @@
 # DR-0001: Scoped managed-artifact identity and fenced lifecycle
 
 **Status:** Implemented at the host/PostgreSQL boundary. Live migration,
-object-store, and destructive-collection evidence still required — this
+object-store, and destructive-collection evidence still required - this
 record is not authorization for a live cutover.
 
 ## Context
@@ -14,7 +14,7 @@ the dispatch path itself: a workload runs what an artifact row says.
 
 ## Decision
 
-1. **Durable identity is the full scope** — `(org_id, project_id, uri)`.
+1. **Durable identity is the full scope** - `(org_id, project_id, uri)`.
    Every read, hold, reference, and authorization check uses the complete
    triple; no API answers in a single namespace.
 2. **Generation-fenced lifecycle.** Rows move
@@ -35,7 +35,7 @@ the dispatch path itself: a workload runs what an artifact row says.
 ## Invariants
 
 - Only `ACTIVE` rows may be read, held, or referenced.
-- Provider/filesystem ambiguity raises unavailable (503) — it is never
+- Provider/filesystem ambiguity raises unavailable (503) - it is never
   converted into not-found, conflict, or success by parsing diagnostics.
 - The local backend deletes through a per-object, descriptor-bound
   generation transaction; it never pathname-unlinks a generation while
@@ -54,8 +54,8 @@ to reject an identical submission.
 
 ## Maintenance, rollout, and rollback
 
-Migrations 0012–0014 are a maintenance-only cutover — schema first, verified
-inventory second, destructive collection last — each behind a rehearsed
+Migrations 0012–0014 are a maintenance-only cutover - schema first, verified
+inventory second, destructive collection last - each behind a rehearsed
 window with database and object-store backups. Rollback restores from
 matching snapshots; recovery is exact lifecycle replay or additive repair,
 never mutation by inference. Compatibility, rollout, and rollback details

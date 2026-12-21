@@ -422,7 +422,7 @@ class TestInkling2EsurgeRaggedPagedParity:
                     np.testing.assert_array_equal(conv_np[1], 0.0)
                     np.testing.assert_array_equal(conv_np[3], 0.0)
 
-            # Step 2: Mixed batch — 1-token decode for req B (pos 4) + 2-token chunked prefill for req A (pos 5..6).
+            # Step 2: Mixed batch - 1-token decode for req B (pos 4) + 2-token chunked prefill for req A (pos 5..6).
             # Decode rows come first per RPAv3 request_distribution convention.
             packed_ids_2 = np.zeros((1, 8), dtype=np.int32)
             packed_ids_2[0, 0:1] = seq_b[0, 4:5]

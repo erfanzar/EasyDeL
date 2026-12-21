@@ -9,7 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Identity reasoning parser — pass-through that treats all output as content."""
+"""Identity reasoning parser - pass-through that treats all output as content."""
 
 from __future__ import annotations
 

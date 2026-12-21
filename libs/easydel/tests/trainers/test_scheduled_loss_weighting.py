@@ -16,8 +16,8 @@
 
 The scheduled (pipeline-parallel) trainer path reduces per-microbatch losses
 into the step loss. For the token-mean causal-LM loss this must be the
-valid-token-weighted mean — ``sum_mb(w_mb * loss_mb) / sum(w)`` with
-``w_mb`` equal to the microbatch's loss denominator — otherwise pipeline
+valid-token-weighted mean - ``sum_mb(w_mb * loss_mb) / sum(w)`` with
+``w_mb`` equal to the microbatch's loss denominator - otherwise pipeline
 training silently optimizes a different objective than the SPMD trainer.
 
 These tests pin the base adapter's weight callable against the production
@@ -106,7 +106,7 @@ def test_weight_fn_matches_loss_weight_sum_with_attention_mask():
     assert weight_fn is not None
     logits, labels, attention_mask = _make_batch(seed=1)
     # attention_mask is 1 over -100 prompt positions (completion-only SFT);
-    # the loss ANDs it with validity — the weight must match.
+    # the loss ANDs it with validity - the weight must match.
     metrics = ForCausalLMLoss(logits, labels, attention_mask=attention_mask, config=loss_config)
     got = weight_fn(None, {"labels": labels, "attention_mask": attention_mask})
     assert jnp.allclose(got, metrics.weight_sum), (got, metrics.weight_sum)

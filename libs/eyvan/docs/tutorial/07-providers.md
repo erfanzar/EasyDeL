@@ -1,6 +1,6 @@
-# Part 7 — Providers: writing a capacity backend
+# Part 7 - Providers: writing a capacity backend
 
-A provider is **one driver, one capability entry, and a transport** — with no edit
+A provider is **one driver, one capability entry, and a transport** - with no edit
 to the scheduler, the planner, or the durable model. `aws-ec2` is a built-in
 example of that contract. Contract doc: `docs/providers.md`; implementation
 reference: `docs/reference/capacity-and-providers.md`.
@@ -15,7 +15,7 @@ eyvan_acme_provider/
 
 The driver implements the `CapacityDriver` protocol (`eyvan/capacity/drivers/base.py`):
 `capabilities()`, `observe()`, `reconcile()`, `apply_capacity()`, `drain()`,
-`release()` — every mutation takes a `MutationContext(idempotency_key, generation,
+`release()` - every mutation takes a `MutationContext(idempotency_key, generation,
 fencing_token)`. Execution (submit/status/stop/checkpoint/logs) is the separate
 `ExecutionDriver` axis.
 
@@ -26,7 +26,7 @@ conflicts are reported rather than swallowed.
 
 ## Built-in drivers
 
-From `drivers/registry.py` (lazy imports — selecting one backend never imports
+From `drivers/registry.py` (lazy imports - selecting one backend never imports
 another's dependencies):
 
 | Registered names | Driver | Cells are … |
@@ -64,7 +64,7 @@ build a **multi-worker cell** and its maximum width. Current multi-worker backen
 GCP TPU queued resources (256), Kubernetes indexed Jobs (512), manual hosts (512),
 on-prem SSH (512). Declaring the capability is what makes multi-worker atomic
 shapes schedulable on your cloud; not declaring it means every cell you build is
-one machine — the safe reading of a silent driver. These limits are provider
+one machine - the safe reading of a silent driver. These limits are provider
 ceilings, not hardware qualification.
 
 ## The durability rules every driver must keep
@@ -76,7 +76,7 @@ cell and mutation context:
 - Replayed creates are idempotent (the same client token / idempotency key).
 - Provider state belonging to another incarnation is a **leak**: recreate it, never
   adopt it.
-- An unreachable provider is **unknown/inconclusive**, never "absent" — ambiguity
+- An unreachable provider is **unknown/inconclusive**, never "absent" - ambiguity
   is surfaced, never converted into a prettier verdict.
 - Deletion is best-effort-and-reported: an uncertain delete result is retryable
   state, not success.
@@ -111,7 +111,7 @@ without adoption; and the difference between inconclusive and conclusive provide
 failures. Implement `ProviderConformanceHarness` and run
 `CapacityProviderConformanceTests` / `run_conformance`.
 
-Passing conformance proves the contract against the harness — it does **not**
+Passing conformance proves the contract against the harness - it does **not**
 prove a real cloud account, network, image, quota, or accelerator works.
 Qualification = conformance green **plus** a recorded spend on real infrastructure
 (an immutable exact-candidate receipt; see `docs/proofs.md`).
@@ -121,7 +121,7 @@ Qualification = conformance green **plus** a recorded spend on real infrastructu
 Eyvan guarantees you:
 
 - Nothing that decides (scheduler, planner, durable model) names or special-cases
-  your provider — enforced by `tests/test_provider_boundary.py`.
+  your provider - enforced by `tests/test_provider_boundary.py`.
 - Your driver decides machine-level truth and the core trusts your answers,
   including "unavailable/inconclusive".
 
@@ -130,7 +130,7 @@ You guarantee back:
 - Every machine you create is trackable to a cell: if you created it, the plane
   can name and reap it. Ownership bugs are the worst kind; the conformance suite
   exists to catch them.
-- Refusals carry their reason — your diagnostic renders verbatim under
+- Refusals carry their reason - your diagnostic renders verbatim under
   `blocked … the plane is retrying`.
 - Deletion uncertainty is retryable state, never success.
 

@@ -66,7 +66,7 @@ def test_suggested_loss_scale_stays_within_the_dtype(dtype):
     """The scale must not itself push typical gradients past the dtype's maximum.
 
     Sizing the scale off the underflow floor alone overshoots badly on the
-    narrow-exponent types — for ``float8_e4m3b11fnuz``, whose largest finite
+    narrow-exponent types - for ``float8_e4m3b11fnuz``, whose largest finite
     value is 30, it suggested 8192.
     """
     scale = suggested_loss_scale(dtype)

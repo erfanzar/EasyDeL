@@ -175,7 +175,7 @@ class TestPreDequantDecision:
     (bf16) BEFORE the matmul, changing numerics versus the in-accumulator
     scale path. It therefore exists only for MXU-unsupported dtype pairs,
     where it is the sole way to execute at all. Supported pairs must keep the
-    exact path no matter how narrow the rhs quant block is — easydel's
+    exact path no matter how narrow the rhs quant block is - easydel's
     default affine group size is 64, below the 128-wide MXU column, so a
     block-size trigger silently re-rounds every default quantized weight
     with no opt-out (the regression this class pins). Structural test only:

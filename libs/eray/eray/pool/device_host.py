@@ -60,7 +60,7 @@ def _assert_supported_tpu_subset(assigned) -> None:
     if ids[0] % 2 != 0 or ids[1] != ids[0] + 1:
         raise RuntimeError(
             f"TPU chips {ids} cannot form a 2-chip sub-slice: libtpu only accepts aligned pairs "
-            f"({{0,1}}, {{2,3}}, ...) — misaligned pairs crash the TPU runtime with a firmware core "
+            f"({{0,1}}, {{2,3}}, ...) - misaligned pairs crash the TPU runtime with a firmware core "
             f"dump. Ray assigned a misaligned pair; relaunch the swarm/split, or use 1-chip runs "
             f"for guaranteed placement."
         )
@@ -153,7 +153,7 @@ class DeviceHostActor:
         slice_name: Name of the TPU slice this host belongs to.
         num_devices: Number of TPU devices on this host.
         _failed: Whether this host has encountered a failure.
-        _awaitables: ObjectRefs of the currently running task(s) — a single
+        _awaitables: ObjectRefs of the currently running task(s) - a single
             whole-host task or one task per split.
         _node_id: Ray node ID where this actor is running.
 
@@ -552,7 +552,7 @@ class DeviceHostActor:
         """Run a swarm of heterogeneous workloads on this host, split by chips.
 
         Unlike run_split_remote_fn (one function, uniform splits), each run in
-        the swarm has its own function and chip count — e.g. ``(2, 1, 1)`` on
+        the swarm has its own function and chip count - e.g. ``(2, 1, 1)`` on
         a 4-chip host. All runs are isolated runtimes whose chips are assigned
         disjointly by Ray's fractional ``TPU`` scheduling. Chip validity is
         checked by :func:`eray.resources.topology.plan_host_partition`.
@@ -566,7 +566,7 @@ class DeviceHostActor:
         Args:
             run_payloads: One dict per run with keys:
                 ``fn`` (callable or class, required), ``is_class`` (bool,
-                optional — inferred when absent), ``chips`` (int or None —
+                optional - inferred when absent), ``chips`` (int or None -
                 None on every run means an even split of this host's chips),
                 ``name`` (str or None, surfaced as ``ERAY_RUN_NAME``;
                 required for class runs), ``f_args`` (tuple), ``f_kwargs``
@@ -617,7 +617,7 @@ class DeviceHostActor:
         elif any(c is None for c in explicit):
             raise ValueError("either every run or no run may specify 'chips'")
         else:
-            # Do not int() here — plan_host_partition validates wholeness and
+            # Do not int() here - plan_host_partition validates wholeness and
             # converts; pre-truncating would silently grant different hardware
             # than requested (e.g. chips=1.5 becoming 1).
             counts = list(explicit)

@@ -15,7 +15,7 @@
 """ejkernel benchmark suite.
 
 A regular package (not a namespace portion) so that ``import benchmarks``
-resolves here when running from the ejkernel root — editable sibling
+resolves here when running from the ejkernel root - editable sibling
 workspace members also expose a top-level ``benchmarks`` package, and a
 regular package is required to win path resolution.
 """

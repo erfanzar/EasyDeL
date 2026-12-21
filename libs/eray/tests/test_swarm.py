@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.swarm — config resolution, run normalization, and host fan-out.
+"""Tests for eray.swarm - config resolution, run normalization, and host fan-out.
 
 The DeviceHostActor tests run against a CPU-only local Ray with a fake
 ``TPU: 4`` resource: they exercise real task fan-out, heterogeneous chip

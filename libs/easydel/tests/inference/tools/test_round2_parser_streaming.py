@@ -15,7 +15,7 @@
 """Streaming regression tests for tool parsers fixed in the round-2 review.
 
 Each test drives a parser's ``extract_tool_calls_streaming`` the way a
-consumer does — one delta per token or per character — and asserts that the
+consumer does - one delta per token or per character - and asserts that the
 concatenated argument deltas equal the final batch-extracted arguments JSON,
 that every tool's name is emitted exactly once, and that no protocol markup
 leaks as visible content.

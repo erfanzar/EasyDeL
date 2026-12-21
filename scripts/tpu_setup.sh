@@ -29,7 +29,7 @@ Usage: $(basename "$0") [--branch <branch-or-tag-or-sha>]
 
 Options:
   --branch <ref>   Git branch / tag / commit of EasyDeL to clone onto the TPU
-                   hosts and install (default: main). Setup is standalone — it
+                   hosts and install (default: main). Setup is standalone - it
                    fetches the repo from git on each host, so no local checkout
                    is required. Override the source with EASYDEL_REPO_URL.
   -h, --help       Show this help message.
@@ -65,7 +65,7 @@ while (( "$#" )); do
 done
 
 # Default branch when --branch is not given. The workspace is fetched from git on each TPU
-# host (see clone_workspace_on_tpu), so setup is fully standalone — no local checkout needed.
+# host (see clone_workspace_on_tpu), so setup is fully standalone - no local checkout needed.
 EASYDEL_BRANCH="${EASYDEL_BRANCH:-main}"
 
 metadata_value() {

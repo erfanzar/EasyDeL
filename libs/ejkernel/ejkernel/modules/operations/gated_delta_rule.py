@@ -876,7 +876,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
 
         Produces the cross product of chunk sizes ``{128, 256}`` with the two TPU
         execution paths: ``(platform="pallas", backend="tpu")`` and
-        ``(platform="xla", backend="any")`` — four candidates total.
+        ``(platform="xla", backend="any")`` - four candidates total.
 
         Candidates deliberately leave ``use_input_dtype_phase1_outputs`` /
         ``use_input_dtype_state`` at their ``False`` defaults: the custom-VJP

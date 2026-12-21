@@ -34,7 +34,7 @@ from ._helpers import (
 
 @pytest.mark.parametrize("index_topk", [64, 16])
 def test_deepseek_attn_parity(index_topk):
-    """DeepSeek Sparse Attention — native indexer + GEMM + FlashAttention kernels."""
+    """DeepSeek Sparse Attention - native indexer + GEMM + FlashAttention kernels."""
     q, kv, w_kc, w_vc, qi, ki, iw = _deepseek_inputs()
     tl, xla = _tl("deepseek_attn"), _xla("deepseek_attn")
     o_tl = tl(q, kv, w_kc, w_vc, qi, ki, iw, index_topk=index_topk, causal=True)
@@ -43,7 +43,7 @@ def test_deepseek_attn_parity(index_topk):
 
 
 def test_deepseek_attn_bwd():
-    """DSA backward — dquery / dkey_value / dw_kc / dw_vc match XLA."""
+    """DSA backward - dquery / dkey_value / dw_kc / dw_vc match XLA."""
     q, kv, w_kc, w_vc, qi, ki, iw = _deepseek_inputs()
     tl, xla = _tl("deepseek_attn"), _xla("deepseek_attn")
 

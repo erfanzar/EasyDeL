@@ -40,8 +40,8 @@ class SDPOConfig(GRPOConfig):
     the student policy.
 
     This approach removes the information bottleneck of scalar outcome rewards
-    (as in GRPO) by leveraging rich textual feedback — runtime errors, failing
-    tests, or LLM judge evaluations — to provide token-level credit assignment.
+    (as in GRPO) by leveraging rich textual feedback - runtime errors, failing
+    tests, or LLM judge evaluations - to provide token-level credit assignment.
 
     When no rich feedback function is supplied the trainer falls back to the
     paper's "learning without rich feedback" mode (Section 3): successful

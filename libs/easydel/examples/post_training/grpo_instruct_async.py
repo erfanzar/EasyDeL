@@ -19,12 +19,12 @@ Reinforcement-learns instruction following on a prompt-only dataset using the
 in a background eSurge worker one step ahead of the optimizer, so the
 accelerators never idle waiting on sampling.
 
-Reward signal — fully self-contained, no second model:
+Reward signal - fully self-contained, no second model:
     Two ``RewardProtocol`` verifiers score each completion per example.
       - ``InstructionConstraintReward``: parses *verifiable* constraints stated
         in the prompt (word/sentence/paragraph counts, JSON, casing, bullet
         lists, ending phrase, keyword inclusion, placeholders, highlights, ...)
-        and returns the fraction satisfied — IFEval-style, but read straight
+        and returns the fraction satisfied - IFEval-style, but read straight
         from the instruction text so it needs no dataset constraint metadata.
         Returns ``None`` (neutral) when a prompt has no checkable constraint.
       - ``ResponseQualityReward``: a light regularizer that penalizes empty or
@@ -35,7 +35,7 @@ Model:
     Loaded directly from the GCS checkpoint ``gs://your-bucket/models/
     qwen3-27b-bf16`` via tensorstore (no gcsfuse needed). EasyDeL reads the
     checkpoint's ``config.json`` ``model_type`` and binds the matching
-    registered architecture — the checkpoint must declare a model_type EasyDeL
+    registered architecture - the checkpoint must declare a model_type EasyDeL
     knows (e.g. ``qwen3_5`` / ``qwen3_moe``); there is no ``qwen3_6`` module.
 
     Tokenizer: weights and tokenizer load separately.  HF ``AutoTokenizer``
@@ -282,7 +282,7 @@ class ResponseQualityReward(RewardProtocol):
     Combines three per-completion signals surfaced by generation:
       - ``0`` for an empty response;
       - ``0`` when ``truncated`` is True (generation hit the length cap, i.e.
-        ``finish_reason == "length"``) — an unfinished answer shouldn't be
+        ``finish_reason == "length"``) - an unfinished answer shouldn't be
         rewarded;
       - otherwise ``1 - repeated_4gram_fraction`` (clamped to ``[0, 1]``) to
         discourage filler/looping text.
@@ -312,7 +312,7 @@ def prepare_dataset(dataset_name: str, split: str):
 
     Defensively handles the common schemas: a ``messages`` chat list, a
     ``prompt`` field (string or chat list), or an ``instruction`` / ``question``
-    string. Only the prompt is needed — the constraint reward reads the
+    string. Only the prompt is needed - the constraint reward reads the
     instruction text directly from it.
     """
     ds = load_dataset(dataset_name, split=split)

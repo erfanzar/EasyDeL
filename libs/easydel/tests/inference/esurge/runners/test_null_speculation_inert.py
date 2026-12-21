@@ -17,7 +17,7 @@
 A runner constructed without a drafter must carry the inert strategy
 (``runner.spec`` is :class:`NullSpeculation`), report zero speculative
 tokens/counters, and produce deterministic greedy generations across two
-back-to-back runs on the same runner — the same determinism property
+back-to-back runs on the same runner - the same determinism property
 ``test_no_recompile_after_warmup.py::test_second_generation_is_greedy_deterministic``
 locks for the plain decode path.
 

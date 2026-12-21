@@ -12,25 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PoSE (Positional Skip-wisE) training — a pure ``position_ids`` augmentation.
+"""PoSE (Positional Skip-wisE) training - a pure ``position_ids`` augmentation.
 
 PoSE (Zhu et al. 2023, arXiv:2309.10400) extends a model's usable context without
 paying long-sequence compute: it keeps a short physical training window but manipulates
 the position indices so RoPE sees relative distances up to a long-context target. Each
 document is split into two chunks and a large positional *skip* (gap) is inserted between
 them; the largest emitted position stays ``< target_max_pos``. It touches ONLY
-``position_ids`` — tokens, labels, loss, and the attention mask are unchanged (the skip
+``position_ids`` - tokens, labels, loss, and the attention mask are unchanged (the skip
 changes RoPE rotation angles, not attention connectivity).
 
 This is the data-side core: a host-side, per-microbatch transform applied to a rank-2
 ``[B, S]`` (1-D positions) array right before the forward pass. It is deliberately NOT a
-jit'd op — the per-document segmentation, Bernoulli gate, split, and gap are data-dependent
+jit'd op - the per-document segmentation, Bernoulli gate, split, and gap are data-dependent
 control flow. RoPE in EasyDeL gathers cos/sin at the passed ``position_ids``
 (``frequencies[positions]``), so this transform takes effect; the model's RoPE frequency
 table must cover ``target_max_pos`` (see :func:`validate_pose_target_max_pos`).
 
-RNG: a threaded :class:`numpy.random.Generator` consumed in a fixed per-document order —
-(1) Bernoulli gate, (2) split point, (3) gap — so a given ``(seed, step)`` is reproducible.
+RNG: a threaded :class:`numpy.random.Generator` consumed in a fixed per-document order -
+(1) Bernoulli gate, (2) split point, (3) gap - so a given ``(seed, step)`` is reproducible.
 The caller creates one generator per microbatch (e.g. ``np.random.default_rng(seed + step)``).
 
 The document-segmentation helpers (:func:`valid_sequence_end`, :func:`document_segment_ranges`,
@@ -150,8 +150,8 @@ class PoSEConfig:
         """Whether PoSE should run on a step routed to ``bucket_index``.
 
         ``None`` ``only_buckets`` matches every step. When restricted, a step matches
-        only if the trainer reports a bucket index in the list (``bucket_index=None``
-        — no buckets configured — never matches a restricted config).
+        only if the trainer reports a bucket index in the list (``bucket_index=None`` -
+        no buckets configured - never matches a restricted config).
         """
         if self.only_buckets is None:
             return True
@@ -495,7 +495,7 @@ def apply_pose_to_positions(
     multi-axis (mRoPE) layout upstream.
 
     When ``image_token_id`` is given, any document whose tokens contain it is left untouched
-    (text-only PoSE) — its multimodal positions are not 1-D contiguous and must not be split.
+    (text-only PoSE) - its multimodal positions are not 1-D contiguous and must not be split.
     """
     if not config.enabled:
         return
@@ -541,7 +541,7 @@ def apply_pose_to_positions(
             if segment_len < 2:
                 continue
             # text-only PoSE: skip documents that contain image placeholder tokens (their
-            # positions are multimodal/non-contiguous) — before drawing, so RNG stays aligned.
+            # positions are multimodal/non-contiguous) - before drawing, so RNG stays aligned.
             if (
                 image_token_id is not None
                 and tokens is not None
@@ -592,7 +592,7 @@ def apply_pose_to_batch(
 
     ``seed`` + ``step`` deterministically seed a fresh ``numpy`` generator per microbatch.
     No-op when disabled or ``p <= 0``. Raises if enabled but the batch has no precomputed
-    ``position_ids`` (a real misconfiguration — the packed collator always emits them; we do not
+    ``position_ids`` (a real misconfiguration - the packed collator always emits them; we do not
     fabricate positions, which would break mRoPE).
     """
     if not config.enabled or current_pose_probability(config, step) <= 0.0:

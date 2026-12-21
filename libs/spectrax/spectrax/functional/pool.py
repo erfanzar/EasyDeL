@@ -7,7 +7,7 @@
 All public functions here operate on inputs with shape ``(N, *spatial, C)``
 and apply a window only over the spatial axes (the batch and channel
 axes get implicit length-1 windows). Strides default to the window
-shape — i.e. non-overlapping pooling, the standard pre-ResNet behavior.
+shape - i.e. non-overlapping pooling, the standard pre-ResNet behavior.
 
 The general entry point :func:`pool` accepts an arbitrary
 :func:`jax.lax.reduce_window` reducer; :func:`max_pool` and

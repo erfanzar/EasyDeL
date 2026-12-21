@@ -19,7 +19,7 @@ factor does not divide the KV head count (e.g. 16 query heads / 2 KV heads
 with tp=4) silently replicated the KV-head axis while the query heads stayed
 sharded. The kernel's in-shard blocked GQA regrouping
 (``local_h // (local_q_heads / local_kv_heads)``) then attends half of the
-query heads to the wrong KV head — garbage output at every sequence length.
+query heads to the wrong KV head - garbage output at every sequence length.
 This corrupted the Qwen3.6-35B-A3B (16q/2kv, head_dim 256) teacher/student
 forward on every SPLASH step of the 131k distillation runs.
 
@@ -100,8 +100,8 @@ def test_blocksparse_gqa_grouping_parity(q_heads, kv_heads, axis_dims, tag):
     max_abs, mean_abs = _run_adapter(q_heads, kv_heads, axis_dims)
     # bf16 kernel vs f32 reference: worst observed healthy error is ~0.02 max /
     # ~4e-4 mean; the grouping bug produces ~3.4 max / ~0.08 mean.
-    assert max_abs < 0.1, f"[{tag}] max abs error {max_abs} — wrong GQA head grouping under shard_map?"
-    assert mean_abs < 5e-3, f"[{tag}] mean abs error {mean_abs} — wrong GQA head grouping under shard_map?"
+    assert max_abs < 0.1, f"[{tag}] max abs error {max_abs} - wrong GQA head grouping under shard_map?"
+    assert mean_abs < 5e-3, f"[{tag}] mean abs error {mean_abs} - wrong GQA head grouping under shard_map?"
 
 
 if __name__ == "__main__":

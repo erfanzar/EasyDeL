@@ -19,7 +19,7 @@ matches = sel.apply(model)                              # result: [(path, var), 
 ```
 
 Selectors compose with `|` (union), `&` (intersection), `-` (set
-difference), `~` (invert) — they form a small algebra over
+difference), `~` (invert) - they form a small algebra over
 `(Variable, path) -> bool`.
 
 ## Sugar forms
@@ -30,16 +30,16 @@ Anywhere a selector is accepted, these are auto-coerced via
 ```python
 "parameters"                          # collection-name filter
 spx.nn.LoraParameter              # Variable subclass -> instance-of filter
-spx.Parameter                     # likewise — any Variable subclass
+spx.Parameter                     # likewise - any Variable subclass
 ("parameters", "adapter")             # union of collection names
 (spx.Parameter, spx.Buffer)       # union of types
 (spx.nn.LoraParameter, "buffers") # mixed iterable
 lambda v, path: v.size > 1000     # arbitrary (variable, path) predicate
-None                              # match nothing — safe default
+None                              # match nothing - safe default
 ```
 
 This means you rarely need to write `spx.select().variables("parameters")`
-explicitly — just pass `"parameters"` and spectrax does the conversion.
+explicitly - just pass `"parameters"` and spectrax does the conversion.
 
 ## Builder chain
 
@@ -59,7 +59,7 @@ sel = (
 )
 ```
 
-Every method returns a **new** selector — selectors are frozen
+Every method returns a **new** selector - selectors are frozen
 dataclasses.
 
 | Method                      | Filters by                         |
@@ -78,10 +78,10 @@ dataclasses.
 ## Operators
 
 ```python
-a | b              # union — match if either matches
-a & b              # intersection — match only if both match
-a - b              # set difference — equivalent to a & ~b
-~a                 # invert — match if a does NOT match (variables only)
+a | b              # union - match if either matches
+a & b              # intersection - match only if both match
+a - b              # set difference - equivalent to a & ~b
+~a                 # invert - match if a does NOT match (variables only)
 spx.all_of(*sels)  # intersection of many
 spx.any_of(*sels)  # union of many
 spx.not_(sel)      # equivalent to ~sel
@@ -89,7 +89,7 @@ spx.not_(sel)      # equivalent to ~sel
 
 The intersection of two selectors with **module filters** matches a
 variable only if some ancestor satisfies BOTH module filters
-simultaneously — useful when, e.g., you want "Linear weights inside
+simultaneously - useful when, e.g., you want "Linear weights inside
 the encoder":
 
 ```python
@@ -233,7 +233,7 @@ def decode_step(model, kv_cache, x):
     return model(x, cache=kv_cache)
 
 
-@spx.jit                                        # no mutable= — pure forward only
+@spx.jit                                        # no mutable= - pure forward only
 def encode(model, x):
     return model(x)
 ```
@@ -291,7 +291,7 @@ opt = spx.contrib.Optimizer.create(model, tx, wrt=sel)
 
 ### 14. Path glob with int positions
 
-`nn.ModuleList` / `nn.Sequential` use integer indices — paths
+`nn.ModuleList` / `nn.Sequential` use integer indices - paths
 contain bare digits:
 
 ```python
@@ -328,7 +328,7 @@ When you call `sel.apply(module)`, spectrax:
 
 For the dispatch hot path (`spx.jit`, `apply_mutations`) spectrax has
 a fast path that uses the module's cached `(collection, path,
-Variable)` triples instead of re-walking the tree on every call —
+Variable)` triples instead of re-walking the tree on every call -
 selectors with no module filter benefit from this automatically.
 
 See [Performance](../performance.md) for the optimization details.
@@ -344,12 +344,12 @@ Other frameworks all have multiple ad-hoc APIs for this:
 - `params_filter=callable`
 
 Each has its own conventions, edge cases, and bugs. spectrax has
-**one** DSL — `Selector` — and every API that takes a subset takes
+**one** DSL - `Selector` - and every API that takes a subset takes
 one. You learn it once.
 
 ## API reference
 
-- [`spectrax.core.selector`](../api_docs/core/selector.rst) —
+- [`spectrax.core.selector`](../api_docs/core/selector.rst) -
   `Selector`, `select`, `as_selector`, `all_of`, `any_of`, `not_`,
   `of_type`, `path_contains`, `path_startswith`, `path_endswith`,
   `Everything`, `Nothing`, `SelectorSugar`.

@@ -5,7 +5,7 @@
 """The :class:`Module` base class.
 
 :class:`Module` is the PyTorch-shaped base class every user module
-subclasses. It is deliberately *not* registered as a JAX pytree — state
+subclasses. It is deliberately *not* registered as a JAX pytree - state
 lives externally in :class:`~spectrax.State` and modules own
 :class:`~spectrax.Variable` cells that are the sole mutable leaves.
 
@@ -86,8 +86,8 @@ calls on the dispatch hot path: a Module caches its last
 ``(epoch, gdef, var_paths)`` snapshot, and when the global epoch is
 unchanged the cache is still valid (the graph shape has not been
 touched). Value mutations on :class:`~spectrax.Variable` (``.value = …``
-or ``_raw_set``) do **not** bump the epoch — they change leaf contents,
-not shape — so normal training loops keep the cache hot.
+or ``_raw_set``) do **not** bump the epoch - they change leaf contents,
+not shape - so normal training loops keep the cache hot.
 """
 
 
@@ -285,9 +285,9 @@ class Opaque:
 
     Wrap any Python object in ``Opaque`` to assign it as a module
     attribute without triggering :meth:`Module.__setattr__`'s strictness
-    check. Opaque values are invisible to graph traversal — they do not
+    check. Opaque values are invisible to graph traversal - they do not
     show up in :func:`~spectrax.iter_variables` or
-    :func:`~spectrax.iter_modules` and are not pytree leaves — but they
+    :func:`~spectrax.iter_modules` and are not pytree leaves - but they
     *do* round-trip through :func:`~spectrax.export` /
     :func:`~spectrax.bind` because :class:`Module` records them
     separately in :attr:`Module._spx_opaque`.
@@ -428,7 +428,7 @@ class Module:
 
     **Mutation gotcha.** Inside a *plain* :func:`jax.jit`, mutations
     via ``var.value = new`` happen on a freshly-unflattened module
-    inside the trace and are **silently dropped** — the outer live
+    inside the trace and are **silently dropped** - the outer live
     module sees no change. Use :func:`~spectrax.jit` with the
     ``mutable=`` selector (or the other spectrax transforms) when you
     want mutations to survive the transform boundary: those wrappers
@@ -522,7 +522,7 @@ class Module:
         return instance
 
     def __init__(self) -> None:
-        """No-op — all state is initialised in :meth:`__new__`.
+        """No-op - all state is initialised in :meth:`__new__`.
 
         Subclasses may assign attributes before or after calling
         ``super().__init__()``.
@@ -537,7 +537,7 @@ class Module:
         ``class MyModel(spx.Module)`` Just Works with
         :func:`jax.jit` / :func:`jax.tree.map` / …), we auto-register
         each subclass at class-definition time. Safe to call
-        repeatedly — JAX raises if a class is re-registered, so we
+        repeatedly - JAX raises if a class is re-registered, so we
         guard with a sentinel attribute.
 
         Args:
@@ -983,9 +983,9 @@ class Module:
             value: Captured value to record or combine.
             reduce: Combination strategy for repeated calls. One of:
 
-                * ``"last"`` — replace the stored value with ``value``.
-                * ``"sum"`` — add ``value`` to the running accumulator.
-                * ``"stack"`` — concatenate ``value`` along a freshly
+                * ``"last"`` - replace the stored value with ``value``.
+                * ``"sum"`` - add ``value`` to the running accumulator.
+                * ``"stack"`` - concatenate ``value`` along a freshly
                   added leading axis.
 
         Returns:
@@ -1118,7 +1118,7 @@ class Module:
         and :class:`~spectrax.DeferredBuffer` in this subtree.
 
         Typically called automatically during the first eager forward
-        pass (or via :meth:`sequential_init`).  Safe to call repeatedly —
+        pass (or via :meth:`sequential_init`).  Safe to call repeatedly -
         already-materialized variables are skipped.
 
         Returns:
@@ -1209,7 +1209,7 @@ class Module:
         return self
 
     def unfreeze(self, selector: object = "buffers") -> Module:
-        """Reverse :meth:`freeze` — move matched variables back to their pre-freeze kind.
+        """Reverse :meth:`freeze` - move matched variables back to their pre-freeze kind.
 
         For every matched variable that carries a ``"frozen_from"``
         metadata entry, the entry is popped and the variable's
@@ -1246,7 +1246,7 @@ class Module:
         On the first call a zero-valued :class:`~spectrax.Variable` is
         created on ``self`` under the attribute ``perturb_{name}`` with
         :attr:`~spectrax.Variable.kind` set to ``"perturbations"``. The
-        returned value is ``x + perturbation.value`` — algebraically
+        returned value is ``x + perturbation.value`` - algebraically
         identity, but differentiating with respect to the perturbation
         variable yields ``dL/dx`` at the call site, which is the
         canonical trick for capturing intermediate-activation gradients
@@ -1368,7 +1368,7 @@ class _ModuleAux:
     """Aux data for the :class:`Module` pytree registration.
 
     Carries everything JAX needs to reconstruct a module that ``bind``
-    alone can't recover — the structural :class:`~spectrax.GraphDef`,
+    alone can't recover - the structural :class:`~spectrax.GraphDef`,
     the ordered ``(collection, path)`` leaf specification, the
     training flag, forward/pre hooks, call contexts, the dtype policy,
     and the ``Opaque`` attribute map.
@@ -1378,7 +1378,7 @@ class _ModuleAux:
     training bool are already hashable. Hooks/contexts (lists of closures),
     policy (unspecified), and the opaque dict are not generally
     hashable, so :meth:`__hash__` and :meth:`__eq__` fall back to
-    ``id(...)``-based comparison for those three — producing
+    ``id(...)``-based comparison for those three - producing
     conservative jit cache misses when hook/policy/opaque identity
     differs, while deduplicating on the hot path where a user re-uses
     the same model instance across steps.
@@ -1502,7 +1502,7 @@ def _module_flatten_with_keys(m: Module) -> tuple[tuple[tuple[object, object], .
 
 
 def _module_flatten(m: Module) -> tuple[tuple[object, ...], _ModuleAux]:
-    """Pytree flatten (no keys) — complement of :func:`_module_flatten_with_keys`.
+    """Pytree flatten (no keys) - complement of :func:`_module_flatten_with_keys`.
 
     Needed by :func:`jax.tree_util.register_pytree_with_keys` so
     ``tree_flatten`` / ``tree_leaves`` can skip the key computation
@@ -1588,7 +1588,7 @@ def _register_module_pytree(cls: type) -> None:
 
     The three callbacks all delegate to the class-agnostic helpers
     above, so every Module subclass shares a single flatten/unflatten
-    implementation — no per-class code generation.
+    implementation - no per-class code generation.
     """
     if cls in _PYTREE_REGISTERED:
         return

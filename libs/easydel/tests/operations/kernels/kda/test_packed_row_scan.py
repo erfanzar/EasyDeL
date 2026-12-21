@@ -18,7 +18,7 @@
 KDA layers (eSurge serving goes through the flat ``ragged_kda`` path):
 it processes a packed multi-row batch chunk-by-chunk under
 ``lax.scan`` with per-row validity masks. These tests pin it against the
-sequential recurrent reference (the ground truth) for ragged rows — including
+sequential recurrent reference (the ground truth) for ragged rows - including
 the zero-pad tail branch the training-path tests never hit.
 """
 

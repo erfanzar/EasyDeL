@@ -3103,10 +3103,10 @@ class MaskInfo:
         Returns:
             Tuple of (children, aux_data) where:
             - children: 7-tuple ``(attention_mask, q_segment_ids, kv_segment_ids, cu_seqlens_q,
-              cu_seqlens_kv, q_positions, kv_positions)`` — the array leaves.
+              cu_seqlens_kv, q_positions, kv_positions)`` - the array leaves.
             - aux_data: 9-tuple ``(batch_axis_name, qheads_axis_name, kvheads_axis_name,
               sequence_axis_name, causal_mask_baked_in, sliding_window_baked_in,
-              chunked_mask_baked_in, token_type_ids_baked_in, padding_only)`` — static metadata.
+              chunked_mask_baked_in, token_type_ids_baked_in, padding_only)`` - static metadata.
 
         Notes:
             - This method is automatically called by JAX during pytree operations

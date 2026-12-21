@@ -1,7 +1,7 @@
 """Plug-and-play drafter auto-discovery for eSurge.
 
 Contract under test: a user should get working MTP speculative decoding from
-eSurge without constructing a drafter by hand —
+eSurge without constructing a drafter by hand -
 
 * ``model.drafter("auto")`` resolves the model's own inline MTP head with the
   tuned defaults (4 draft tokens, persistent MTP KV);

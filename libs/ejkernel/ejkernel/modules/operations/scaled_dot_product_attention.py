@@ -107,7 +107,7 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
     variable-length sequences, but does **not** support dropout.
 
     Note:
-        Block sizes are not tunable for this operation — the XLA backend
+        Block sizes are not tunable for this operation - the XLA backend
         optimises tiling internally.  For block-size autotuning or fused
         dropout, use :class:`FlashAttention` instead.
 
@@ -421,7 +421,7 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
           when ``q_len >= 512`` (otherwise wasted CTAs).
         * ``block_k`` ∈ {32, 64, 128, 256}, capped at 128 when
           ``head_dim >= 128`` to keep SMEM in budget on H100.
-        * ``num_stages`` ∈ {2, 3} — 3 helps memory-bound large-``S`` runs.
+        * ``num_stages`` ∈ {2, 3} - 3 helps memory-bound large-``S`` runs.
 
         Pallas/Triton route to the cuDNN-backed SDPA wrapper, which has
         its own internal autotuning; a single platform candidate suffices.

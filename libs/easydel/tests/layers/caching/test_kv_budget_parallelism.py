@@ -150,7 +150,7 @@ def test_ragged_v3_storage_keeps_combined_kv_heads_for_small_head_dim(monkeypatc
     ejkernel dispatches ``ragged_page_attention_v3`` on the query head dim, and
     64 routes to ``_pallas_impl_fwd_h64``, whose page layout concatenates keys
     and values into a 128-wide last axis. The head axis therefore carries
-    ``num_kv_heads`` and must NOT also be doubled — applying the factor of two
+    ``num_kv_heads`` and must NOT also be doubled - applying the factor of two
     on both axes allocates twice the KV bytes and the kernel rejects the shape
     (see :func:`kv_pair_shares_head_dim_axis`). Every other head dim keeps the
     ``num_kv_heads * 2`` head axis asserted by

@@ -114,7 +114,7 @@ def _env_fingerprint() -> str:
     machine class that produced them: a blob compiled against a different
     jax/jaxlib/libtpu, or on a CPU with target features this host lacks
     (e.g. ``+prefer-no-gather``), deserializes into garbage that aborts the
-    process with SIGILL-class native crashes — long after any Python
+    process with SIGILL-class native crashes - long after any Python
     ``except`` block. Namespacing the on-disk cache by this fingerprint makes
     foreign entries invisible instead of fatal.
 
@@ -159,7 +159,7 @@ COMPILED_CACHE: dict[str, Compiled] = {}
 # Serialized XLA executables are protobuf-framed; entries at/over the 2 GiB
 # protobuf limit fail metadata parsing on read and can abort the reader
 # natively. An executable this large almost always means model weights were
-# captured as jit constants — a bug to fix at the call site, never to cache.
+# captured as jit constants - a bug to fix at the call site, never to cache.
 MAX_CACHE_ENTRY_BYTES = int(os.getenv("EJIT_MAX_CACHE_ENTRY_BYTES", str(1_900_000_000)))
 
 _JAX_PERSISTENT_CACHE_CONFIGURED = False
@@ -214,7 +214,7 @@ def _entry_too_large(num_bytes: int, what: str, *, verbose: bool = True) -> bool
             f"Skipping compile-cache {what}: {num_bytes / 1e9:.2f} GB exceeds the "
             f"{MAX_CACHE_ENTRY_BYTES / 1e9:.2f} GB safe limit (protobuf parse ceiling). "
             "An executable this large usually means model weights were captured as jit "
-            "constants — thread them as inputs (spx.export/spx.bind) instead.",
+            "constants - thread them as inputs (spx.export/spx.bind) instead.",
             stacklevel=3,
         )
     return True
@@ -692,7 +692,7 @@ def ejit(
 
         Args:
             static_key: Stable string incorporating function source, hardware
-                signature, and JIT options — used as the non-argument portion
+                signature, and JIT options - used as the non-argument portion
                 of the cache key.
             args_sig: String signature of the dynamic arguments (shapes, dtypes,
                 shardings). Combined with ``static_key`` to form the MD5 hash.

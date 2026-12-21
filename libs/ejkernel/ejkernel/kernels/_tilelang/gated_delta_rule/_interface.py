@@ -74,7 +74,7 @@ def gated_delta_rule(
             ``exp(decay[t])`` before the update.  Pass ``None`` to disable
             decay (equivalent to ``decay = 0``).
         chunk_size: Accepted for API compatibility with the XLA backend; has
-            no effect on the TileLang kernel — the recurrent scan always
+            no effect on the TileLang kernel - the recurrent scan always
             processes one timestep at a time.
         initial_state: Optional initial hidden state of shape
             ``[batch, num_heads, qk_head_dim, v_head_dim]`` in float32.

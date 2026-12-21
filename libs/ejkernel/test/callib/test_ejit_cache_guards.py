@@ -3,7 +3,7 @@
 Regression tests for the compile-cache poisoning failure mode: serialized XLA
 executables are only valid for the exact toolchain/machine that produced them,
 and entries at/over protobuf's 2 GiB limit fail metadata parsing on read and
-can abort the reader natively (SIGILL) — long after any Python ``except``.
+can abort the reader natively (SIGILL) - long after any Python ``except``.
 
 The hardened path must therefore:
 * namespace the on-disk cache by an environment fingerprint (foreign entries

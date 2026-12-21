@@ -110,9 +110,9 @@ def normalize_sharding(s: Sharding | AxisNames | None) -> Sharding | None:
 
     Accepted inputs:
 
-    * ``None`` — returns ``None``.
-    * a :class:`Sharding` — returned unchanged.
-    * an :data:`AxisNames` tuple — wrapped as
+    * ``None`` - returns ``None``.
+    * a :class:`Sharding` - returned unchanged.
+    * an :data:`AxisNames` tuple - wrapped as
       ``Sharding(axis_names=s)``.
 
     Args:

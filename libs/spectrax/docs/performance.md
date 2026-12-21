@@ -22,7 +22,7 @@ def step(m, o, x, y):
 Each call to `step(model, opt, x, y)` goes through **`wrapped`** in
 [`spectrax/transforms/jit.py`](https://github.com/erfanzar/spectrax/blob/main/spectrax/transforms/jit.py):
 
-1. `locate_and_strip` — single pass over `args` / `kwargs`,
+1. `locate_and_strip` - single pass over `args` / `kwargs`,
    detects `Module` instances, builds `_ModuleRef` records (with
    cached `export()` data), produces a "stripped" args tuple with
    `None` placeholders.
@@ -31,7 +31,7 @@ Each call to `step(model, opt, x, y)` goes through **`wrapped`** in
 3. Call the jitted function with `(states_in, stripped_args,
    stripped_kwargs)`. JAX runs its own pytree flatten / compile-cache
    hit / kernel launch.
-4. `apply_mutations` — writes detected leaf changes back to the live
+4. `apply_mutations` - writes detected leaf changes back to the live
    `Variable` cells via the module's cached `vars_by_collection` dict.
 
 ## Optimization summary
@@ -56,7 +56,7 @@ Each of these was a separate experiment; the combined effect is
 | **Inline `Variable._value` access**                  | Skips `_raw_get` / `_raw_set` method dispatch.                         |
 | **Hoisted imports in `wrapped` closure**             | Local-var dereference instead of module-attribute walk.                |
 | **`skip make_pure` on compile-cache hit**            | Avoids rebuilding the closure when the jitted function is cached.      |
-| **Scope-aware slow path**                            | No-scope case unaffected — single `ContextVar.get()` (~50 ns) check.   |
+| **Scope-aware slow path**                            | No-scope case unaffected - single `ContextVar.get()` (~50 ns) check.   |
 
 Each of these individually moves the needle by a fraction of a percent
 to a few percent; cumulatively, they add up to ~15% shaved off the
@@ -85,10 +85,10 @@ python -m benchmarks.train_llm --device cpu \
 
 Below d≈48, Python dispatch dominates and spectrax wins handily. Above
 d≈80, compute dominates and the ratio narrows; at d=128 the two are
-basically indistinguishable — the XLA kernels are the same in both
+basically indistinguishable - the XLA kernels are the same in both
 cases.
 
-### TPU — 1.21B transformer
+### TPU - 1.21B transformer
 
 | Metric       | spectrax | flax.nnx | Speedup   |
 | ------------ | -------- | -------- | --------- |
@@ -98,14 +98,14 @@ cases.
 Compute is a bigger share of total time on TPU, but the lower Python
 dispatch overhead still shows up end-to-end.
 
-### TPU — 8B transformer
+### TPU - 8B transformer
 
 | Metric                 | spectrax | flax.nnx | Speedup   |
 | ---------------------- | -------- | -------- | --------- |
 | Train step (median)    | 96.5 ms  | 163.3 ms | **1.69x** |
-| Tail latency (p95-p05) | 0.4 %    | 66 %     | —         |
+| Tail latency (p95-p05) | 0.4 %    | 66 %     | -         |
 
-SpecTrax also has much tighter tail latency — the dispatch path
+SpecTrax also has much tighter tail latency - the dispatch path
 spends much less time in unpredictable Python operations.
 
 ## When spectrax is the same speed or slower
@@ -148,11 +148,11 @@ The key rows to watch:
 | `export`            | Our cached `export()` hot path           |
 
 If `wrapped` own-time is high in your workload, check if you have a
-large Module with many parameters — `apply_mutations` scales with the
+large Module with many parameters - `apply_mutations` scales with the
 number of leaves in the `mutable=` collection.
 
 ## Related
 
-- [Design](design.md) — why spectrax is shaped the way it is.
-- [Transforms guide](guides/transforms.md) — how transforms work
+- [Design](design.md) - why spectrax is shaped the way it is.
+- [Transforms guide](guides/transforms.md) - how transforms work
   internally.

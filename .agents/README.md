@@ -5,17 +5,17 @@ the EasyDeL monorepo's harness-agnostic instructions, playbooks, runbooks, and p
 
 ## Directory Layout and Composition
 
-- `.agents/repo-map.yaml` — machine-readable map of workspace packages, subsystems, CI jobs, and ownership routing.
-- `.agents/ops/OPS.md` — infrastructure and operational runbooks (TPU setup/bad-node recovery, `eray` CLI, GPU triage,
+- `.agents/repo-map.yaml` - machine-readable map of workspace packages, subsystems, CI jobs, and ownership routing.
+- `.agents/ops/OPS.md` - infrastructure and operational runbooks (TPU setup/bad-node recovery, `eray` CLI, GPU triage,
   stale ejkernel caches, eSurge triage, disk pressure). Check this before treating infra symptoms as code bugs.
-- `.agents/agents/` — specialist role instructions (17 agents: architecture, review, debugging, testing, performance,
+- `.agents/agents/` - specialist role instructions (17 agents: architecture, review, debugging, testing, performance,
   sharding, quantization, inference, kernels, models, trainers, RLHF, data, JAX, TPU, GPU, docs).
-- `.agents/skills/` — reusable domain and workflow playbooks (44 skills; index in
+- `.agents/skills/` - reusable domain and workflow playbooks (44 skills; index in
   [.agents/skills/README.md](skills/README.md)). Start non-trivial work from `.agents/skills/run-research/SKILL.md` and
   layer the matching domain skill.
-- `.agents/commands/` — end-to-end task playbooks (planning, implementation, debugging, review, subsystem explanation,
+- `.agents/commands/` - end-to-end task playbooks (planning, implementation, debugging, review, subsystem explanation,
   architecture summary, releases) that compose `.agents/agents/` and `.agents/skills/`.
-- `.agents/projects/` — stateful multi-session research and debugging logs (index and lifecycle rules in
+- `.agents/projects/` - stateful multi-session research and debugging logs (index and lifecycle rules in
   [.agents/projects/README.md](projects/README.md)).
 
 ## Harness-Agnostic Usage

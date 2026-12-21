@@ -15,7 +15,7 @@
 """Regression test for /v1/completions n>1 per-sample text (bug E3).
 
 The completion response builder used ``output.accumulated_text`` for every
-choice, but ``accumulated_text`` mirrors only sample index 0 — so a request
+choice, but ``accumulated_text`` mirrors only sample index 0 - so a request
 with ``n>1`` returned the same text for every choice. Each choice must carry
 its own sample's ``completion.text``.
 """

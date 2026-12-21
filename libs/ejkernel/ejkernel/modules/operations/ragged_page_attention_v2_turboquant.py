@@ -428,10 +428,10 @@ class RaggedPageAttentionv2TurboQuant(Kernel[RaggedPageAttentionv2TurboQuantConf
 
         TurboQuant RPA v2 tiles along KV-pages and queries. Pairs sweep:
 
-        * ``(None, None)`` — kernel-default baseline.
-        * Small KV-per-block (1, 2) with various queries-per-block — best
+        * ``(None, None)`` - kernel-default baseline.
+        * Small KV-per-block (1, 2) with various queries-per-block - best
           for short contexts.
-        * Larger KV-per-block (4, 8) — amortise per-block fixed cost on
+        * Larger KV-per-block (4, 8) - amortise per-block fixed cost on
           long contexts.
         """
         requested = inv.kwargs.get("platform", None)

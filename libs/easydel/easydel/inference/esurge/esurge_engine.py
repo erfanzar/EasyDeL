@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""eSurge Engine — high-performance continuous-batching inference engine for EasyDeL."""
+"""eSurge Engine - high-performance continuous-batching inference engine for EasyDeL."""
 
 from __future__ import annotations
 
@@ -1598,7 +1598,7 @@ class eSurge:
                     hb = getattr(engine, "_scheduler_heartbeat", None)
                     hb_age = f"{time.monotonic() - hb:.1f}s ago" if hb else "never"
                     msg = (
-                        f"CRITICAL: eSurge received signal {sig_name} — dumping state before exit: "
+                        f"CRITICAL: eSurge received signal {sig_name} - dumping state before exit: "
                         f"scheduler_running={getattr(engine, '_scheduler_running', '?')} "
                         f"running_reqs={running} pending_reqs={pending} last_heartbeat={hb_age}\n"
                     )

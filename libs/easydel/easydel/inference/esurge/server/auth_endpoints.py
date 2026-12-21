@@ -189,7 +189,7 @@ class AuthEndpointsMixin:
         return admin_meta.name if admin_meta else "unknown"
 
     async def create_api_key_endpoint(self, request: CreateApiKeyRequest, raw_request: Request) -> JSONResponse:
-        """``POST /v1/admin/keys`` — create a new API key and return its raw secret once."""
+        """``POST /v1/admin/keys`` - create a new API key and return its raw secret once."""
         self._require_admin_role(raw_request)
         try:
             rate_limits = RateLimitConfig(**{f: getattr(request, f) for f in _RATE_LIMIT_FIELDS})
@@ -229,7 +229,7 @@ class AuthEndpointsMixin:
     async def list_api_keys_endpoint(
         self, raw_request: Request, role: str | None = None, status: str | None = None
     ) -> JSONResponse:
-        """``GET /v1/admin/keys`` — list API key metadata with optional role/status filters."""
+        """``GET /v1/admin/keys`` - list API key metadata with optional role/status filters."""
         self._require_admin_role(raw_request)
         keys = self.auth_manager.list_keys(
             role=_parse_enum_filter(role, ApiKeyRole, "role"),
@@ -238,7 +238,7 @@ class AuthEndpointsMixin:
         return JSONResponse({"keys": [k.as_dict(include_sensitive=False) for k in keys], "total": len(keys)})
 
     async def get_api_key_endpoint(self, key_id: str, raw_request: Request) -> JSONResponse:
-        """``GET /v1/admin/keys/{key_id}`` — return metadata for one API key."""
+        """``GET /v1/admin/keys/{key_id}`` - return metadata for one API key."""
         self._require_admin_role(raw_request)
         metadata = self.auth_manager.get_key_by_id(key_id)
         if not metadata:
@@ -248,7 +248,7 @@ class AuthEndpointsMixin:
     async def update_api_key_endpoint(
         self, key_id: str, request: UpdateApiKeyRequest, raw_request: Request
     ) -> JSONResponse:
-        """``PATCH /v1/admin/keys/{key_id}`` — partially update key fields, limits, quotas, or permissions."""
+        """``PATCH /v1/admin/keys/{key_id}`` - partially update key fields, limits, quotas, or permissions."""
         self._require_admin_role(raw_request)
         existing = self.auth_manager.get_key_by_id(key_id)
         if not existing:
@@ -301,7 +301,7 @@ class AuthEndpointsMixin:
     )
 
     async def rotate_api_key_endpoint(self, key_id: str, raw_request: Request) -> JSONResponse:
-        """``POST /v1/admin/keys/{key_id}/rotate`` — issue a fresh secret for an existing key."""
+        """``POST /v1/admin/keys/{key_id}/rotate`` - issue a fresh secret for an existing key."""
         self._require_admin_role(raw_request)
         result = self.auth_manager.rotate_key(key_id, rotated_by=self._admin_actor(raw_request))
         if not result:
@@ -319,14 +319,14 @@ class AuthEndpointsMixin:
         )
 
     async def get_api_key_stats_endpoint(self, raw_request: Request) -> JSONResponse:
-        """``GET /v1/admin/keys/stats`` — return aggregate API key statistics."""
+        """``GET /v1/admin/keys/stats`` - return aggregate API key statistics."""
         self._require_admin_role(raw_request)
         return JSONResponse(self.auth_manager.get_statistics())
 
     async def get_audit_logs_endpoint(
         self, raw_request: Request, limit: int = 100, key_id: str | None = None, action: str | None = None
     ) -> JSONResponse:
-        """``GET /v1/admin/audit-logs`` — return chronological audit log entries."""
+        """``GET /v1/admin/audit-logs`` - return chronological audit log entries."""
         self._require_admin_role(raw_request)
         logs = self.auth_manager.get_audit_logs(limit=limit, key_id=key_id, action=action)
         return JSONResponse({"logs": [log.as_dict() for log in logs], "total": len(logs)})

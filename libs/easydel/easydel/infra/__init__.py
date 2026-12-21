@@ -101,7 +101,7 @@ def init_cluster():
 
     Bootstraps the JAX distributed runtime by enabling the preemption service
     and delegating coordinator discovery to :class:`eformer.executor.DistributedConfig`.
-    Safe to call multiple times — re-initialization is detected and skipped
+    Safe to call multiple times - re-initialization is detected and skipped
     rather than raised.
 
     This should be called exactly once at program start, before any operation

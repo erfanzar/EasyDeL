@@ -61,7 +61,7 @@ database/object-store backups.
 ## The client-side store: digest addressing and the no-clobber race
 
 The SDK's `GCSArtifactStore` writes callable/workspace payloads to
-**digest-named** objects — `gs://…/callables/<sha256>.pkl` — describe-checks
+**digest-named** objects - `gs://…/callables/<sha256>.pkl` - describe-checks
 first, then uploads with `--no-clobber`. Two consequences:
 
 - A pre-existing object under a digest name is **fetched and re-hashed**; a
@@ -75,7 +75,7 @@ first, then uploads with `--no-clobber`. Two consequences:
   `tests/test_callable_execution.py`.
 
 CLI failures still travel with the CLI's own words (`GcsCommandError`
-carries the failing command and its stderr) — a swallowed diagnostic turns
+carries the failing command and its stderr) - a swallowed diagnostic turns
 every upload failure into a mystery.
 
 ## Qualification boundary
@@ -92,7 +92,7 @@ Do not describe `collectable` or inventory output as a deletion claim.
 Missing bytes, physical-only objects, and size discrepancies remain evidence
 to reconcile, not permission to delete. Recovery is exact lifecycle replay,
 additive metadata repair, a forward code/database repair, or restoration
-from matching snapshots — not mutation based on inference.
+from matching snapshots - not mutation based on inference.
 
 ## Local lock-layout maintenance boundary
 
@@ -115,7 +115,7 @@ fresh disposable roots exercise the new protocol without migrating data.
 
 ## Migrations and API transitions
 
-Old clients receive **426** on the scoped API surface — the transition is
+Old clients receive **426** on the scoped API surface - the transition is
 forced, not silently widened. The 0012–0014 migration sequence is
 maintenance-only cutover: schema first, verified inventory second, destructive
 collection last, each behind its own rehearsal and backup gate. See

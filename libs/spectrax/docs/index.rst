@@ -4,8 +4,8 @@ SpectraX
 A JAX-native neural-network library with a **PyTorch-shaped eager
 surface** and an **explicit graph/state seam** underneath.
 Subclass :class:`~spectrax.Module`, override ``forward``, call ``model(x)``.
-Modules are **JAX pytrees** — :func:`jax.jit`, :func:`jax.tree.map`,
-:func:`jax.value_and_grad` accept them directly — and when you want
+Modules are **JAX pytrees** - :func:`jax.jit`, :func:`jax.tree.map`,
+:func:`jax.value_and_grad` accept them directly - and when you want
 fine-grained control, :func:`~spectrax.export` still returns the
 ``(GraphDef, State)`` pair used under the hood.
 

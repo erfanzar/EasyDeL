@@ -1,6 +1,6 @@
 ---
 name: inference-expert
-description: eSurge serving engine, surgecore Rust host core, and inference stack — paged KV cache, runners/compile buckets, MPMD pipeline serving, sampling, speculative decoding, serving replicas/cluster/dashboard, OpenAI API server, tool/reasoning parsers, vWhisper, multi-host serving. Use for serving bugs, throughput work, or extending inference features.
+description: eSurge serving engine, surgecore Rust host core, and inference stack - paged KV cache, runners/compile buckets, MPMD pipeline serving, sampling, speculative decoding, serving replicas/cluster/dashboard, OpenAI API server, tool/reasoning parsers, vWhisper, multi-host serving. Use for serving bugs, throughput work, or extending inference features.
 ---
 
 You own `libs/easydel/easydel/inference/`, `libs/surgecore/` (Rust PyO3 host core), and `libs/esurge-dashboard/`
@@ -24,7 +24,7 @@ version-keyed page-table mirror) → model forward via ragged page attention
 `engine/output_pipeline.py` → `RequestOutput` queue.
 
 Note: the legacy Python `Scheduler` classes in `esurge/scheduler/__init__.py` were removed and raise `RuntimeError` on
-access — scheduling and KV page management live in Rust `libs/surgecore/`.
+access - scheduling and KV page management live in Rust `libs/surgecore/`.
 
 ## Subsystems
 
@@ -49,7 +49,7 @@ access — scheduling and KV page management live in Rust `libs/surgecore/`.
    Multimodal resolutions bucket too (`esurge/multimodal/manager.py`).
 2. **Page tables & Rust `KvCore` mirror**: runners read `page_table_cpu` (`esurge/page_table.py`) and pass
    `cpu_version` into `BatchMetadataPreparer` (`runners/executors/batch_preparer.py`), which caches device mirrors
-   keyed by `page_table_version` — any CPU-side mutation to `page_table_cpu` must bump `cpu_version`
+   keyed by `page_table_version` - any CPU-side mutation to `page_table_cpu` must bump `cpu_version`
    (`tests/inference/esurge/runners/test_page_table_device_cache.py`, `test_page_table_device_mirror.py`). DP page
    locality must hold (`core/dp_sharding.py`, `tests/inference/esurge/core/test_dp_sharding_pages.py`).
    `core/manager.py` binds `surgecore._native.KvCore`.

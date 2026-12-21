@@ -16,7 +16,7 @@
 
 This is the direct regression test for the multi-host serving deadlock:
 requests are admitted on rank 0 only (single ingress, like the HTTP
-server), while rank 1 never sees them — under a 2-process
+server), while rank 1 never sees them - under a 2-process
 ``jax.distributed`` runtime the jitted step is a global collective, so
 without the coordinator rank 0 would block forever. With
 ``coordination="zmq"`` rank 0 mirrors its runner-call stream to rank 1 and
@@ -212,7 +212,7 @@ def _run_world(num_processes: int, tmp: Path, label: str) -> list[int]:
                 for p in procs:
                     p.kill()
                 log = log_paths[pid].read_text()[-4000:]
-                raise AssertionError(f"{label}: rank {pid} timed out — the coordination plane hung\n{log}") from exc
+                raise AssertionError(f"{label}: rank {pid} timed out - the coordination plane hung\n{log}") from exc
             assert proc.returncode == 0, (
                 f"{label}: rank {pid} exited {proc.returncode}\n{log_paths[pid].read_text()[-4000:]}"
             )
@@ -229,7 +229,7 @@ def test_two_process_generation_completes_and_is_deterministic():
     Completion alone is the deadlock proof: requests enter at rank 0 only,
     and without step replication rank 0 would block forever in the first
     global collective. Leader/worker agreement is enforced *inside* each run
-    by the coordinator's sampled-token digest check at interval=1 — any
+    by the coordinator's sampled-token digest check at interval=1 - any
     divergence aborts the run with a nonzero exit.
 
     Token equality is asserted between two runs of the same 2-process

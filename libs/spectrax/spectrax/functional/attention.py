@@ -6,7 +6,7 @@
 
 Implements the standard ``softmax(QK^T / sqrt(d)) V`` flavor used by
 multi-head attention. Inputs are expected in the
-``(..., seq, head_dim)`` layout that SpectraX uses everywhere — the
+``(..., seq, head_dim)`` layout that SpectraX uses everywhere - the
 trailing two axes are the per-token feature axis and the per-head
 features; all leading axes (batch, head, etc.) broadcast and are
 preserved in the output. Optional masks, causality, custom scale, and

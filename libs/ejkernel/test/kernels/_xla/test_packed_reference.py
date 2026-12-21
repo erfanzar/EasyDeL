@@ -17,7 +17,7 @@
 The references must invert the exact packing layouts the Pallas kernels
 consume (``pack_int4_split_k`` / ``pack_int4_adjacent``, pure jnp, importable
 anywhere), so parity here is against an independent numpy dequantization of
-the *original* codes — not against the unpack helpers, which would be
+the *original* codes - not against the unpack helpers, which would be
 circular.
 """
 

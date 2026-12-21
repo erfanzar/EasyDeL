@@ -159,12 +159,12 @@ def make_ce_fwd_only_prim_func(
     """Build the lean cross-entropy forward (loss + lse residual) ``@T.prim_func``.
 
     Supports:
-      * **Label smoothing** (``label_smoothing``) — uses the EasyDeL
+      * **Label smoothing** (``label_smoothing``) - uses the EasyDeL
         smoothed-target encoding: ``p[target] = 1 - α``,
         ``p[v ≠ target] = α / (V - 1)``. The loss becomes
         ``lse - (1-α-α/(V-1)) · target_logit - α/(V-1) · sum_v logits[v]
         - normalising_constant``.
-      * **z-loss regularisation** (``z_loss``) — adds ``z_loss · lse²``
+      * **z-loss regularisation** (``z_loss``) - adds ``z_loss · lse²``
         to the loss (matches ``cross_entropy_with_logits`` z-loss).
 
     Restructured per TileLang's ``online_softmax`` example:
@@ -174,9 +174,9 @@ def make_ce_fwd_only_prim_func(
       * SMEM tile + ``T.copy`` for vectorised HBM→SMEM transfer
         (cp.async, ~2x effective bandwidth vs scalar loads).
       * Inline online softmax:
-        ``lse[i] = max_x[i]*log2e + log2(exp2(lse[i] - max_x[i]*log2e) + sum_exp[i])``
-        — works in log2 space for fast exp2/log2 SFU instructions.
-      * ``T.Serial`` (not ``T.Pipelined``) for the chunk loop — TileLang
+        ``lse[i] = max_x[i]*log2e + log2(exp2(lse[i] - max_x[i]*log2e) + sum_exp[i])`` -
+        works in log2 space for fast exp2/log2 SFU instructions.
+      * ``T.Serial`` (not ``T.Pipelined``) for the chunk loop - TileLang
         pipelines vectorised ``T.copy`` automatically via cp.async without
         IR-level unrolling, so compile-time RAM stays bounded.
 
@@ -422,7 +422,7 @@ def make_ce_bwd_prim_func(
     the classic ``factor · (softmax - onehot)`` writer; the extra terms
     add 2 fma's per element with no extra HBM.
 
-    Grid: ``(ceildiv(V, BV), ceildiv(N, BM))`` — each CTA writes one
+    Grid: ``(ceildiv(V, BV), ceildiv(N, BM))`` - each CTA writes one
     ``(BM rows, BV cols)`` slab of ``DLogits``.  Vectorised HBM I/O via
     ``T.alloc_shared`` + ``T.copy`` (cp.async on Hopper).
     """
@@ -529,7 +529,7 @@ def make_ce_fwd_dense_prim_func(
     Same chunked online-softmax structure as the sparse forward but
     one extra chunk reduction per pass (``Σ p · x``), which adds one
     full ``N·V`` read to HBM versus the sparse path. Use the sparse
-    fwd + ``label_smoothing`` for cases reducible to label smoothing —
+    fwd + ``label_smoothing`` for cases reducible to label smoothing -
     this kernel is for genuinely soft distributions.
     """
     ts = _dtype_str(dtype)
@@ -622,7 +622,7 @@ def make_ce_bwd_dense_prim_func(
     ``softmax[v] = exp(logits[v] - lse)``. Reads ``Logits`` and
     ``SoftTargets`` (2 N·V reads + 1 N·V write).
 
-    Row-per-CTA design (1D grid, inner ``T.serial`` over V chunks) —
+    Row-per-CTA design (1D grid, inner ``T.serial`` over V chunks) -
     the CE-style 2D grid trips TileLang's ThreadSync planner when the
     compute pass mixes ``ts`` and ``accum`` dtype SMEM tiles. Same fix
     we applied for the KL dstudent kernel.

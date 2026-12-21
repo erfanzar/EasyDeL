@@ -13,25 +13,25 @@
 # limitations under the License.
 
 
-"""Swarm execution — pack multiple runtimes onto TPU hosts with a chip-split plan.
+"""Swarm execution - pack multiple runtimes onto TPU hosts with a chip-split plan.
 
 A swarm runs several independent workloads ("runs") on the same TPU hosts by
 carving each host's chips between them: e.g. three runs on a 4-chip v5p host
 with the plan ``(2, 1, 1)``. :class:`SwarmConfig` mirrors
-:class:`~eray.resources.configs.TpuAcceleratorConfig` — it takes the chip
-type — plus the number of runs and an optional per-run chip plan. Runs are
+:class:`~eray.resources.configs.TpuAcceleratorConfig` - it takes the chip
+type - plus the number of runs and an optional per-run chip plan. Runs are
 isolated runtimes with chips assigned disjointly by Ray (see
 :mod:`eray.resources.topology`).
 
 Example:
-    Even split — four copies of one function, one chip each on a v5p host::
+    Even split - four copies of one function, one chip each on a v5p host::
 
         import eray
 
         config = eray.SwarmConfig(tpu_version="v5p-8", num_runs=4)
         status = eray.swarm_execute(serve_replica, config)
 
-    A plan — three different workloads, chips split ``(2, 1, 1)``::
+    A plan - three different workloads, chips split ``(2, 1, 1)``::
 
         config = eray.SwarmConfig(tpu_version="v5p-8", chip_split=(2, 1, 1))
         status = eray.swarm_execute(
@@ -116,19 +116,19 @@ class SwarmRun:
     ``name`` and a :attr:`SwarmConfig.namespace`; once the swarm launches,
     the live runtime is addressable from any driver via
     ``ray.get_actor(name, namespace=...)`` and its constructor receives
-    ``f_args`` / ``f_kwargs``. Pass the plain class — eray applies
+    ``f_args`` / ``f_kwargs``. Pass the plain class - eray applies
     ``ray.remote`` itself.
 
     Attributes:
         fn: Function to execute, or class to instantiate, once per host. May
             be omitted only under the :func:`swarmed` decorator, which binds
             the decorated function to every bare run.
-        chips: Devices this run owns — TPU chips under :class:`SwarmConfig`,
+        chips: Devices this run owns - TPU chips under :class:`SwarmConfig`,
             GPUs under :class:`GpuSwarmConfig` (fractions below one GPU are
             allowed there). None takes the share from the config's split plan
             (or an even split / per-run default when no plan is given).
         name: Human-readable name, surfaced to the run as ``ERAY_RUN_NAME``.
-            Required for class runs — it becomes the actor name.
+            Required for class runs - it becomes the actor name.
         num_cores: CPU cores reserved for this run, or None for the config's
             default (``cpu_count`` on GPU swarms; the launcher default on TPU
             swarms).
@@ -161,7 +161,7 @@ class SwarmConfig(TpuAcceleratorConfig):
             is given (the plan's length defines it) or when the runs are
             passed as an explicit list to :func:`swarm_execute`.
         chip_split: Optional plan for how to split each host's chips between
-            runs, index-aligned with run id — e.g. ``(2, 1, 1)`` gives run 0
+            runs, index-aligned with run id - e.g. ``(2, 1, 1)`` gives run 0
             two chips and runs 1 and 2 one chip each. Omitted: chips are
             split evenly. Each entry must be 1, 2, or the whole host (a Ray
             fractional-TPU scheduling constraint), and the plan must not
@@ -250,7 +250,7 @@ class GpuSwarmConfig(GpuAcceleratorConfig):
     Attributes:
         num_runs: Number of runs in the swarm. May be omitted when
             ``gpu_split`` is given or the runs are passed as an explicit list.
-        gpu_split: Optional plan for GPUs per run, index-aligned with run id —
+        gpu_split: Optional plan for GPUs per run, index-aligned with run id -
             e.g. ``(2, 1, 1)``. Omitted: each run gets ``device_count`` GPUs
             (the inherited per-task default, 1) unless its
             :attr:`SwarmRun.chips` says otherwise. Entries above one GPU must
@@ -259,7 +259,7 @@ class GpuSwarmConfig(GpuAcceleratorConfig):
         namespace: Ray namespace for class runs' named actors (see
             :class:`SwarmConfig`).
         colocate: If True, pack all runs onto one node via a STRICT_PACK
-            placement group — the GPU analogue of splitting a single host.
+            placement group - the GPU analogue of splitting a single host.
             Not supported together with class runs (a detached actor would
             die with the placement group).
 
@@ -328,7 +328,7 @@ def _normalize_runs(
     Returns:
         List of payload dicts, index-aligned with run id. Device precedence
         per run: the config's split-plan entry if given, else the run's own
-        ``chips``, else None (resolved by the launcher — even split on TPU
+        ``chips``, else None (resolved by the launcher - even split on TPU
         hosts, ``device_count`` GPUs per run on GPU swarms).
 
     Raises:
@@ -356,10 +356,10 @@ def _normalize_runs(
     for i, run in enumerate(run_list):
         spec = run if isinstance(run, SwarmRun) else SwarmRun(fn=run)
         if spec.fn is None:
-            raise ValueError(f"run {i} has no fn — bare SwarmRun(...) specs are only valid under the @swarmed decorator")
+            raise ValueError(f"run {i} has no fn - bare SwarmRun(...) specs are only valid under the @swarmed decorator")
         if isinstance(spec.fn, ray.actor.ActorClass):
             raise ValueError(
-                f"run {i} is already a Ray actor class (@ray.remote); pass the plain class — "
+                f"run {i} is already a Ray actor class (@ray.remote); pass the plain class - "
                 f"eray applies ray.remote itself"
             )
         if not callable(spec.fn):
@@ -405,7 +405,7 @@ def _gpu_colocate_bundles(payloads: list[dict], gpu_counts: list[int | float], c
     Returns:
         One bundle per run with its GPU/CPU reservation. When
         ``config.gpu_model`` is set, each bundle also carries Ray's implicit
-        ``accelerator_type:<model>`` resource (weight 0.001) — the
+        ``accelerator_type:<model>`` resource (weight 0.001) - the
         ``accelerator_type`` task option is implemented as exactly that
         implicit demand, and a bundle without it can never admit the task.
     """
@@ -718,7 +718,7 @@ def swarmed(
 
     Decorates a function as a swarm workload; calling the decorated function
     launches the swarm and returns the :class:`~eray.core.status.JobStatus`.
-    Bare run specs — ``SwarmRun(...)`` without ``fn`` — are bound to the
+    Bare run specs - ``SwarmRun(...)`` without ``fn`` - are bound to the
     decorated function; runs that carry their own ``fn`` (or class) keep it.
 
     Call-time arguments broadcast to every run: positional arguments are used
@@ -808,7 +808,7 @@ def shutdown_swarm(namespace: str, names: Sequence[str] | None = None) -> int:
     """Kill a swarm's named actors.
 
     Class runs launch detached actors, which outlive both the swarm's pool
-    and the driver that created them — they hold their chips until killed.
+    and the driver that created them - they hold their chips until killed.
     This tears down a swarm's runtimes in one call.
 
     Warning:

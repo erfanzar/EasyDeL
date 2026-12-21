@@ -17,7 +17,7 @@
 ``out[i] = x[indices[i]]`` with negative indices producing zero rows.
 
 Engine status: XLA only.  A from-scratch SparseCore engine was built and
-measured on v5p (2026-08-10): correct, but 7-23x slower than the TC gather —
+measured on v5p (2026-08-10): correct, but 7-23x slower than the TC gather -
 the SC scalar sequencer's per-DMA-descriptor cost (~7.6us/row) cannot
 compete with XLA's vectorized gather on gen-5 SparseCores.  This op id is
 the registry landing pad for SC engines on newer TPU generations.

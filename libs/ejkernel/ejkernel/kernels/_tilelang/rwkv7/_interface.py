@@ -77,7 +77,7 @@ def rwkv7(
         num_stages: Accepted for API compatibility with Triton; ignored by TileLang.
 
     Returns:
-        ``(O, Hf)`` — ``O`` is ``(batch, seq_len, num_heads, v_head_dim)``
+        ``(O, Hf)`` - ``O`` is ``(batch, seq_len, num_heads, v_head_dim)``
         in the input dtype; ``Hf`` is fp32.
 
     Raises:
@@ -158,7 +158,7 @@ def rwkv7_mul(
         num_stages: Accepted for API compatibility with Triton; ignored by TileLang.
 
     Returns:
-        ``(O, Hf)`` — same shapes as :func:`rwkv7`.
+        ``(O, Hf)`` - same shapes as :func:`rwkv7`.
 
     Raises:
         EjkernelRuntimeError: for shape / dtype violations.

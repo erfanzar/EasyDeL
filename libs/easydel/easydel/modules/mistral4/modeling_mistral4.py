@@ -19,7 +19,7 @@ a DeepseekV3-style MoE block (stacked routed experts and one shared expert).
 Deltas versus DeepSeek-V3, all faithful to
 ``transformers.models.mistral4.modeling_mistral4``:
 
-- **Router**: routing scores are a plain softmax over the router logits —
+- **Router**: routing scores are a plain softmax over the router logits -
   no sigmoid scoring and no ``e_score_correction_bias``. Group selection
   still keeps the ``topk_group`` groups with the largest top-2 mass out of
   ``n_group`` groups.
@@ -34,19 +34,19 @@ Deltas versus DeepSeek-V3, all faithful to
 
 Building blocks:
 
-- :class:`Mistral4MLP` — dense SwiGLU FFN (dense layers + shared expert).
-- :class:`Mistral4TopkRouter` — softmax router emitting full per-expert
+- :class:`Mistral4MLP` - dense SwiGLU FFN (dense layers + shared expert).
+- :class:`Mistral4TopkRouter` - softmax router emitting full per-expert
   scores.
-- :class:`Mistral4MLPMoE` — expert-parallel SwiGLU FFN (stacked experts).
-- :class:`Mistral4MoE` — router + routed/shared experts wired together.
-- :class:`Mistral4Attention` — MLA module with the Mistral4 deltas.
-- :class:`Mistral4DecoderLayer` — single decoder layer (dense or MoE).
+- :class:`Mistral4MLPMoE` - expert-parallel SwiGLU FFN (stacked experts).
+- :class:`Mistral4MoE` - router + routed/shared experts wired together.
+- :class:`Mistral4Attention` - MLA module with the Mistral4 deltas.
+- :class:`Mistral4DecoderLayer` - single decoder layer (dense or MoE).
 
 Public model classes (registered with the factory):
 
-- :class:`Mistral4Model` — base decoder.
-- :class:`Mistral4ForCausalLM` — causal LM head.
-- :class:`Mistral4ForSequenceClassification` — sequence classification head.
+- :class:`Mistral4Model` - base decoder.
+- :class:`Mistral4ForCausalLM` - causal LM head.
+- :class:`Mistral4ForSequenceClassification` - sequence classification head.
 """
 
 import functools
@@ -402,7 +402,7 @@ class Mistral4Attention(UnifiedAttention):
       The scale is position-dependent and therefore consistent across
       prefill and decode as long as ``position_ids`` carry the cache
       offset.
-    * **Plain softmax scale** ``qk_head_dim ** -0.5`` — Mistral4 does *not*
+    * **Plain softmax scale** ``qk_head_dim ** -0.5`` - Mistral4 does *not*
       apply DeepSeek-V3's YaRN ``mscale**2`` correction.
     """
 
@@ -508,7 +508,7 @@ class Mistral4Attention(UnifiedAttention):
     def _llama_4_attn_scale(self, position_ids: Array) -> Array | None:
         """Compute the Llama-4 attention temperature per query position.
 
-        ``scale = 1 + beta * log(1 + floor(position / original_max))`` —
+        ``scale = 1 + beta * log(1 + floor(position / original_max))`` -
         equal to 1 within the original context window and growing
         logarithmically beyond it. Returns ``None`` when the config's rope
         parameters do not define ``llama_4_scaling_beta`` /
@@ -931,7 +931,7 @@ class Mistral4Model(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

@@ -75,7 +75,7 @@ def test_flash_attention_feature_fwd(feat):
 
 @pytest.mark.parametrize("feat", [f for f in _FA_FEATURES if f != "normalize_off"])
 def test_flash_attention_feature_bwd(feat):
-    """Backward also honours every feature — dq/dk/dv match XLA."""
+    """Backward also honours every feature - dq/dk/dv match XLA."""
     q, k, v, kw = _fa_feature_inputs(feat)
     tl, xla = _tl("flash_attention"), _xla("flash_attention")
     g_tl = jax.grad(lambda *a: jnp.sum(tl(*a, **kw).astype(jnp.float32)), argnums=(0, 1, 2))(q, k, v)
@@ -108,7 +108,7 @@ def test_flash_attention_normalize_off_bwd():
 
 
 def test_flash_attention_gates_unsupported():
-    """``cum_seqlens`` / ``block_tables`` raise — never silently ignored."""
+    """``cum_seqlens`` / ``block_tables`` raise - never silently ignored."""
     from ejkernel.errors import EjkernelRuntimeError
 
     B, N, H, D = 1, 16, 2, 32

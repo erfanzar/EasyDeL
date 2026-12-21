@@ -8,7 +8,7 @@ assignees: ""
 
 ## What happened
 
-<!-- Describe the observed behavior. If the value was unknown/unreadable, say so — never paste a guess as if it were measured. -->
+<!-- Describe the observed behavior. If the value was unknown/unreadable, say so - never paste a guess as if it were measured. -->
 
 ## What you expected
 

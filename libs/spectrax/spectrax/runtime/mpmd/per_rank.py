@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Per-rank compiled pipeline programs — fewer jits per training step.
+"""Per-rank compiled pipeline programs - fewer jits per training step.
 
 Fold Python-orchestrated pipeline dispatch into a small number of
 compiled programs per rank, shrinking the per-step jit dispatch count
@@ -21,8 +21,8 @@ for the rank's ``BWD`` actions plus the terminal-rank loss/g_y seed.
   **interleave forwards and backwards** across ranks per time step,
   so a single-rank one-shot program would deadlock on cotangents
   from ranks that haven't run yet. That case fundamentally requires
-  explicit send/recv (e.g. NCCL P2P) inside the compiled program —
-  which requires NCCL P2P or shard_map + ppermute — and is not
+  explicit send/recv (e.g. NCCL P2P) inside the compiled program -
+  which requires NCCL P2P or shard_map + ppermute - and is not
 available here.
 
 * Supports **flat** schedules only (``virtual_stages_per_rank == 1``).
@@ -37,12 +37,12 @@ available here.
 
 **Entry points**:
 
-* :func:`compile_per_rank_fwd` — per-rank forward-sweep jit.
-* :func:`compile_per_rank_bwd` — per-rank backward-sweep jit
+* :func:`compile_per_rank_fwd` - per-rank forward-sweep jit.
+* :func:`compile_per_rank_bwd` - per-rank backward-sweep jit
   (terminal rank also computes loss + g_y seed).
-* :func:`run_gpipe_per_rank` — driver that stitches the two sweeps
+* :func:`run_gpipe_per_rank` - driver that stitches the two sweeps
   together with :func:`jax.device_put` transports between ranks.
-* :func:`extract_rank_actions` — introspection helper.
+* :func:`extract_rank_actions` - introspection helper.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def extract_rank_actions(schedule: Schedule, rank: int, n_stages: int) -> list[A
 
     Walks the schedule grid row-by-row and collects every action at
     column ``rank``. :class:`FusedTask` cells are expanded into their
-    component actions — per-rank compilation is orthogonal to
+    component actions - per-rank compilation is orthogonal to
     :class:`FusedTask` fusion (fusion happens inside
     :func:`~spectrax.runtime.mpmd.sxcall` instead).
 
@@ -110,15 +110,15 @@ def compile_per_rank_fwd(
     every :class:`Phase.FWD` action assigned to ``rank`` in schedule
     order. For :class:`GPipe` this is exactly ``M`` forwards, each
     consuming the corresponding incoming microbatch and producing a
-    single outgoing activation — stacked into a ``(M, ...)`` output.
+    single outgoing activation - stacked into a ``(M, ...)`` output.
 
     Args:
         rank: Physical pipeline rank.
         schedule: Must be a :class:`GPipe` schedule; a
             :class:`NotImplementedError` is raised for other types.
         n_stages: Number of physical pipeline stages.
-        microbatches: ``M`` — microbatches per step.
-        fwd_fn: ``(params, rest, x) -> y`` — one microbatch forward on
+        microbatches: ``M`` - microbatches per step.
+        fwd_fn: ``(params, rest, x) -> y`` - one microbatch forward on
             this rank's stage.
 
     Returns:
@@ -200,10 +200,10 @@ def compile_per_rank_bwd(
         schedule: Must be a :class:`GPipe` schedule; raises
             :class:`NotImplementedError` for other types.
         n_stages: Number of physical pipeline stages.
-        microbatches: ``M`` — microbatches per step.
-        bwd_fn: ``(params, rest, x, g_y) -> (g_params, g_x)`` — one
+        microbatches: ``M`` - microbatches per step.
+        bwd_fn: ``(params, rest, x, g_y) -> (g_params, g_x)`` - one
             microbatch's VJP on this rank.
-        loss_and_g_y: ``(y, *targets) -> (loss_scalar, g_y)`` — only
+        loss_and_g_y: ``(y, *targets) -> (loss_scalar, g_y)`` - only
             consulted on the terminal rank.
         is_terminal: ``True`` iff ``rank`` is the terminal stage and
             should compute the loss / g_y seed.
@@ -284,7 +284,7 @@ def run_gpipe_per_rank(
     Cross-rank transports happen via :func:`jax.device_put` between
     programs. Correctness matches
     :func:`~spectrax.runtime.mpmd.sxcall`; performance win is bounded
-    by the fraction of step time spent in Python dispatch — small at
+    by the fraction of step time spent in Python dispatch - small at
     realistic training scales.
 
     Args:
@@ -303,7 +303,7 @@ def run_gpipe_per_rank(
         target_args: Microbatched targets.
 
     Returns:
-        ``(mean_loss, per_rank_grads)`` — same return shape as
+        ``(mean_loss, per_rank_grads)`` - same return shape as
         :func:`~spectrax.runtime.mpmd.sxcall`.
     """
     fwd_programs = [

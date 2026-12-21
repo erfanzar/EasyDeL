@@ -14,18 +14,18 @@ shapes.
 
 Subpackages
 -----------
-* :mod:`spectrax.runtime.mpmd` — True MPMD runtime (per-rank separate
+* :mod:`spectrax.runtime.mpmd` - True MPMD runtime (per-rank separate
   HLOs). Use for heterogeneous pipelines or when you need explicit
   per-rank dispatch control.
-* :mod:`spectrax.runtime.spmd` — SPMD runtime (single HLO via
+* :mod:`spectrax.runtime.spmd` - SPMD runtime (single HLO via
   :func:`jax.shard_map`). Requires homogeneous stages and rejects
   MPMD-tagged meshes at the public API boundary.
-* :mod:`spectrax.runtime.schedules` — Pipeline schedules
+* :mod:`spectrax.runtime.schedules` - Pipeline schedules
   (:class:`GPipe`, :class:`Std1F1B`, :class:`ZeroBubbleH1`,
   :class:`InterleavedH1`, :class:`KimiK2`, :class:`DualPipeV`, ...).
-* :mod:`spectrax.runtime.types` — Shared types: :class:`MpMdMesh`,
+* :mod:`spectrax.runtime.types` - Shared types: :class:`MpMdMesh`,
   :class:`PipelineStage`, :class:`StagesArray`.
-* :mod:`spectrax.runtime.primitives` — Shared primitives:
+* :mod:`spectrax.runtime.primitives` - Shared primitives:
   :func:`boundary` (inline split marker), :func:`auto_split`
   (per-block stage assignment helper).
 

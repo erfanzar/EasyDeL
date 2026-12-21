@@ -17,20 +17,20 @@ kubernetes` fetches observations and evaluates criteria in
 inconclusive/not exercised, and 3 for pre-run refusal. No reclamation, no cell,
 or an observation outside the required window is not a pass.
 
-## P0 — a callable runs on a multislice allocation
+## P0 - a callable runs on a multislice allocation
 
 Establishes the decorator path end to end: submission, atomic capacity,
 dispatch and a real multi-host device result.
 
 **Passes when** the callable returns the whole allocation's device count and
 the workload completes without manual intervention. For the shape below,
-expect 16 devices across four hosts, four chips per host—not 16 per host.
+expect 16 devices across four hosts, four chips per host-not 16 per host.
 
 **Shape** v5p-16 × 2, Spot, one multislice queued resource. The catalog defines
 each v5p-16 slice as eight chips on two hosts. Budget for provisioning plus a
 short device-query workload; acquisition latency is not guaranteed.
 
-## P1 — the hardware catalog is authoritative for hosts per slice
+## P1 - the hardware catalog is authoritative for hosts per slice
 
 Establishes that generated pools use the sourced catalog rather than guessed
 host counts or admission resources.
@@ -41,7 +41,7 @@ compare hosts per slice rather than the cell's total with a single-slice row.
 
 **Shape** v5p-16, first one slice, then a multislice allocation.
 
-## P2 — multi-host structured logs, with a rank lost mid-stream
+## P2 - multi-host structured logs, with a rank lost mid-stream
 
 Establishes flattened global-rank logging and pagination under a real missing
 writer, not only a simulated transport.
@@ -54,7 +54,7 @@ ordering between hosts.
 **Shape** v5p-16 multi-host. Any deliberate failure injection requires its own
 authorization and an owned-resource cleanup plan.
 
-## P3 — in-job submission and exec
+## P3 - in-job submission and exec
 
 Establishes child-submission authority and exec under the owner's identity.
 
@@ -64,7 +64,7 @@ RUNNING.
 
 **Shape** CPU fleet first, then v5p-16. CPU results do not qualify accelerators.
 
-## P4 — secret delivery, per attempt
+## P4 - secret delivery, per attempt
 
 Establishes that declared `secret_mounts` resolve at dispatch for every attempt.
 
@@ -76,7 +76,7 @@ records or audit payloads. A multi-attempt run also checks redelivery.
 **Shape** Any cell; CPU is sufficient. Use a disposable secret and never put
 its value in the evidence.
 
-## P5 — Spot reclamation is charged to the preemption budget
+## P5 - Spot reclamation is charged to the preemption budget
 
 Establishes restart under `max_preemption_retries`, without charging the job's
 ordinary failure budget.
@@ -89,7 +89,7 @@ and `--max-retries 0` does not fail it.
 reclaimed. Same-host priority preemption and injected capacity loss do not
 establish natural provider reclamation.
 
-## P6 — a warm window holds and releases across its boundary
+## P6 - a warm window holds and releases across its boundary
 
 Establishes that the declared floor follows the warm-window policy without
 operator intervention.
@@ -99,7 +99,7 @@ one controller pass of its end, with events recording both boundaries.
 
 **Shape** CPU fleet; observe the entire window and a reconciliation margin.
 
-## P7 — Kubernetes against a real API server
+## P7 - Kubernetes against a real API server
 
 Establishes the capacity adapter against a real API server, not injected clients.
 

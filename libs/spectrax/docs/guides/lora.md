@@ -10,13 +10,13 @@ y  =  W₀·x  +  (α/r) · B·A·x
    frozen base     trainable adapter (B is rxout, A is inxr)
 ```
 
-The adapter has `r·(in + out)` parameters instead of `in·out` — for
+The adapter has `r·(in + out)` parameters instead of `in·out` - for
 typical r=8 and d=768, that's ~12 600 vs ~590 000, a ~50x reduction.
 Combined with the fact that you only allocate optimizer state for
 the adapter, you can fine-tune a multi-billion-parameter model on a
 consumer GPU.
 
-spectrax implements LoRA as a **first-class collection** — not as
+spectrax implements LoRA as a **first-class collection** - not as
 a tree-walker that rewrites your model at import time, not as a
 metaclass hack, not as a special `OVERWRITE_WITH_GRADIENT`
 mechanism. It's just a `Variable` subclass + a small
@@ -39,7 +39,7 @@ print(type(model.lora))      # spectrax.nn.LoRA
 ```
 
 `wrap_lora(base, ...)` returns a `LoRALinear` whose forward computes
-`base(x) + (α/r)·B·A·x`. The base weights stay where they were —
+`base(x) + (α/r)·B·A·x`. The base weights stay where they were -
 `model.base` is the same `Linear` you passed in.
 
 ### 2. Build `LoRALinear` from scratch
@@ -129,7 +129,7 @@ opt = Optimizer.create(model, optax.adamw(1e-3), wrt="lora")
 #   ~10 M trainable parameters x 8 bytes = 80 MB optimizer state.
 ```
 
-For mixed schedules — e.g. base at low LR, adapter at high LR — use
+For mixed schedules - e.g. base at low LR, adapter at high LR - use
 `MultiOptimizer`:
 
 ```python
@@ -176,7 +176,7 @@ def strip_lora(model):
 
 ## Save / load just the adapter weights
 
-Adapters are tiny — save and ship them on their own:
+Adapters are tiny - save and ship them on their own:
 
 ```python
 import pickle
@@ -364,12 +364,12 @@ class LoRALinear(spx.Module):
         return self.base(x) + self.lora(x)
 ```
 
-That's it — the entire LoRA mechanism is selector + Variable subclass +
+That's it - the entire LoRA mechanism is selector + Variable subclass +
 reference-holding module. No magic, fully introspectable.
 
 ## API reference
 
-- [`spectrax.nn.lora`](../api_docs/nn/lora.rst) — `LoRA`,
+- [`spectrax.nn.lora`](../api_docs/nn/lora.rst) - `LoRA`,
   `LoRALinear`, `LoraParameter`, `wrap_lora`.
-- [`spectrax.contrib.optimizer`](../api_docs/contrib/optimizer.rst) —
+- [`spectrax.contrib.optimizer`](../api_docs/contrib/optimizer.rst) -
   `Optimizer`, `MultiOptimizer`.

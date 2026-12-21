@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Spectrax implementation of FalconH1 — hybrid attention + SSM decoder.
+"""Spectrax implementation of FalconH1 - hybrid attention + SSM decoder.
 
 Each FalconH1 decoder layer runs two mixers in parallel: a Mamba2-style
 selective state-space mixer (with causal convolution and structured
@@ -23,25 +23,25 @@ SSM state.
 
 Helpers:
 
-- :func:`compute_mup_vector` — broadcastable MuP scaling vector for the SSM
+- :func:`compute_mup_vector` - broadcastable MuP scaling vector for the SSM
   projection.
-- :func:`apply_mask_to_padding_states` — zero out padding rows so SSM scans
+- :func:`apply_mask_to_padding_states` - zero out padding rows so SSM scans
   see the same view as attention.
 
 Building blocks:
 
-- :class:`FalconH1Attention` — :class:`UnifiedAttention` subclass with the
+- :class:`FalconH1Attention` - :class:`UnifiedAttention` subclass with the
   HF-compatible MuP knobs.
-- :class:`FalconH1Mixer` — full Mamba2 mixer (in-proj, shared
+- :class:`FalconH1Mixer` - full Mamba2 mixer (in-proj, shared
   :class:`ChannelMajorConv1D`, dt/B/C splits, SSM scan, shared
   :class:`RMSNormGated`, out-proj).
-- :class:`FalconH1MLP` — SwiGLU FFN.
-- :class:`FalconH1DecoderLayer` — single hybrid decoder layer.
+- :class:`FalconH1MLP` - SwiGLU FFN.
+- :class:`FalconH1DecoderLayer` - single hybrid decoder layer.
 
 Public model classes (registered with the factory):
 
-- :class:`FalconH1Model` — base decoder.
-- :class:`FalconH1ForCausalLM` — causal LM head.
+- :class:`FalconH1Model` - base decoder.
+- :class:`FalconH1ForCausalLM` - causal LM head.
 """
 
 from __future__ import annotations
@@ -771,7 +771,7 @@ class FalconH1Model(EasyDeLBaseModule):
         all_attentions = () if output_attentions else None
 
         # The HybridCache is threaded through the python carry via
-        # ``get_view``/``update_view`` — a live cache forces the trace path.
+        # ``get_view``/``update_view`` - a live cache forces the trace path.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

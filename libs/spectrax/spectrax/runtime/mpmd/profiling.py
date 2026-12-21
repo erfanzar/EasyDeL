@@ -20,7 +20,7 @@ def _active_profiler() -> "_Profiler | None":
     """Return the innermost active profiler on this thread, or ``None``.
 
     Uses thread-local storage so concurrent ``sxcall`` calls from
-    different threads stay independent — useful for nested tests and
+    different threads stay independent - useful for nested tests and
     any future multi-run orchestration.
 
     Returns:
@@ -74,7 +74,7 @@ def collect_task_times_ms() -> Iterator[dict[str, list[float]]]:
     action). :func:`jax.block_until_ready` is called before recording,
     so timings include actual device-side work, not just dispatch.
 
-    Only one profiler may be active per thread at a time — nested
+    Only one profiler may be active per thread at a time - nested
     calls share the outer profiler's dict.
 
     Example::

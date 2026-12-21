@@ -16,10 +16,10 @@
 
 Computes exact fp32-accumulated LSE-merged attention over two key/value streams:
 
-1. **Global stream** ``(k_global, v_global)`` — causal (``overlap=True``) or
+1. **Global stream** ``(k_global, v_global)`` - causal (``overlap=True``) or
    disjoint shifted-causal ``k <= q - sliding_window`` (``overlap=False``), or
    controlled by an explicit boolean ``global_mask``.
-2. **Local stream** ``(k_local, v_local)`` — causal sliding window
+2. **Local stream** ``(k_local, v_local)`` - causal sliding window
    ``q - sliding_window < k <= q``, or controlled by an explicit boolean
    ``local_mask``.
 

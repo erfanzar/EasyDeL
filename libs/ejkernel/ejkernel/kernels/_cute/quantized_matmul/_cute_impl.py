@@ -2894,9 +2894,9 @@ def _qmm_primitive_cache_key(
 ) -> tuple[Any, ...]:
     """Build a hashable cache key for a compiled CuTe fused-QMM primitive.
 
-    Encodes every axis of specialisation — quantization parameters, tile
+    Encodes every axis of specialisation - quantization parameters, tile
     configuration, dtypes, tensor shapes, kernel family, and device
-    placement — so that cached primitives are never reused for a different
+    placement - so that cached primitives are never reused for a different
     kernel variant or input configuration.
 
     Returns:

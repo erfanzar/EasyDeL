@@ -97,10 +97,10 @@ def ragged_gated_delta_rule(
     Returns:
         A tuple ``(output, updated_recurrent_state)`` where:
 
-        - ``output`` has shape ``(num_tokens, num_heads, v_head_dim)`` —
+        - ``output`` has shape ``(num_tokens, num_heads, v_head_dim)`` -
           the attention output for every token in the packed stream.
         - ``updated_recurrent_state`` has shape
-          ``(num_slots, num_heads, qk_head_dim, v_head_dim)`` — the
+          ``(num_slots, num_heads, qk_head_dim, v_head_dim)`` - the
           state pool with updated entries for all active requests.
     """
     return ragged_gated_delta_rule_dispatch(

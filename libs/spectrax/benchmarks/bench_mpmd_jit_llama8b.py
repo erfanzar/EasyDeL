@@ -650,7 +650,7 @@ def bench_jit_tp(cfg: Llama3Config, iters: int):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, dispatch benchmarks, print table."""
+    """CLI entry point - parse args, dispatch benchmarks, print table."""
     parser = argparse.ArgumentParser(description="Llama 3 8B: sxjit vs SPMD vs JIT")
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--seq-len", type=int, default=128)

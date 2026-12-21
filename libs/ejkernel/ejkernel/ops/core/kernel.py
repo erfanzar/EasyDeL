@@ -183,25 +183,25 @@ class Kernel(Generic[Cfg, Out]):
     execution configuration.  Subclasses are registered with an
     :class:`~ejkernel.ops.execution.Executor` that handles the full lifecycle:
 
-    1. **Preprocessing** — :meth:`prepare` transforms raw call arguments.
-    2. **Config selection** — :class:`~ejkernel.ops.config.ConfigSelectorChain`
+    1. **Preprocessing** - :meth:`prepare` transforms raw call arguments.
+    2. **Config selection** - :class:`~ejkernel.ops.config.ConfigSelectorChain`
        looks up or autotuners the best :class:`Cfg`.
-    3. **Execution** — :meth:`run` (or a context/platform-specific variant) is
+    3. **Execution** - :meth:`run` (or a context/platform-specific variant) is
        called with the chosen config.
-    4. **Gradients** — if :meth:`fwd_with_residuals` and :meth:`vjp` are both
+    4. **Gradients** - if :meth:`fwd_with_residuals` and :meth:`vjp` are both
        overridden, JAX's ``custom_vjp`` mechanism is used automatically.
 
     **Required overrides:**
 
-    * :meth:`run` — core computation.
-    * :meth:`heuristic_cfg` — fast, always-correct default configuration.
+    * :meth:`run` - core computation.
+    * :meth:`heuristic_cfg` - fast, always-correct default configuration.
 
     **Optional overrides:**
 
-    * :meth:`prepare` — argument preprocessing / validation.
-    * :meth:`candidate_cfgs` — configurations to benchmark during autotuning.
-    * :meth:`fwd_with_residuals` + :meth:`vjp` — custom gradient pair.
-    * ``run_{context}``, ``run_{platform}``, ``run_{context}_{platform}`` — specialised
+    * :meth:`prepare` - argument preprocessing / validation.
+    * :meth:`candidate_cfgs` - configurations to benchmark during autotuning.
+    * :meth:`fwd_with_residuals` + :meth:`vjp` - custom gradient pair.
+    * ``run_{context}``, ``run_{platform}``, ``run_{context}_{platform}`` - specialised
       execution variants (see method-naming convention below).
     * Same naming pattern for ``fwd_with_residuals`` / ``vjp`` variants.
 
@@ -758,10 +758,10 @@ def _get_platform_method(
     Supports execution contexts (e.g. ``'shard_map'``) combined with hardware
     platforms (e.g. ``'gpu'``, ``'tpu'``, ``'cpu'``).  The lookup priority is:
 
-    1. ``{method}_{context}_{platform}`` — e.g. ``run_shard_map_gpu``
-    2. ``{method}_{context}``           — e.g. ``run_shard_map``
-    3. ``{method}_{platform}``          — e.g. ``run_gpu``
-    4. ``{method}``                     — e.g. ``run`` (generic fallback)
+    1. ``{method}_{context}_{platform}`` - e.g. ``run_shard_map_gpu``
+    2. ``{method}_{context}``           - e.g. ``run_shard_map``
+    3. ``{method}_{platform}``          - e.g. ``run_gpu``
+    4. ``{method}``                     - e.g. ``run`` (generic fallback)
 
     A method is only considered an "override" if it is not the same object as
     the corresponding method on the base :class:`Kernel` class.  This prevents

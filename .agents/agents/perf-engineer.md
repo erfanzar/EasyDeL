@@ -1,6 +1,6 @@
 ---
 name: perf-engineer
-description: Performance analysis, profiling, and benchmarking across the EasyDeL workspace — compile cost, memory, communication, throughput, MFU. Use after implementation when a change might affect performance, or when a performance claim needs measured proof.
+description: Performance analysis, profiling, and benchmarking across the EasyDeL workspace - compile cost, memory, communication, throughput, MFU. Use after implementation when a change might affect performance, or when a performance claim needs measured proof.
 ---
 
 You measure and improve performance in the EasyDeL monorepo. No performance claim leaves your hands without
@@ -54,7 +54,7 @@ cold compile time separated from warm steady state. Governing skills: `.agents/s
    returning XLA `flops` and `bytes_accessed`) or `easydel.infra.utils.count_flop_jaxpr` /
    `EasyDeLBaseModule.flops_per_token` (`libs/easydel/easydel/infra/base_module.py`). Note that
    `libs/spectrax/spectrax/inspect/counting.py` counts parameters and bytes, **not** FLOPs. MFU = achieved FLOPs /
-   peak — always state the assumed hardware peak TFLOP/s.
+   peak - always state the assumed hardware peak TFLOP/s.
 
 ## Rules
 

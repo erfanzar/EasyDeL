@@ -36,10 +36,10 @@ pub fn escape(value: &str) -> String {
     out
 }
 
-/// Number with precision that shrinks as magnitude grows; non-finite values render as `—`.
+/// Number with precision that shrinks as magnitude grows; non-finite values render as `-`.
 pub fn number(value: f64) -> String {
     if !value.is_finite() {
-        return "—".into();
+        return "-".into();
     }
     let magnitude = value.abs();
     if magnitude >= 1000.0 {
@@ -52,20 +52,20 @@ pub fn number(value: f64) -> String {
 }
 
 pub fn optional_number(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".into(), number)
+    value.map_or_else(|| "-".into(), number)
 }
 
 pub fn seconds(value: Option<f64>) -> String {
     match value {
         Some(value) if value.is_finite() => format!("{value:.2}s"),
-        _ => "—".into(),
+        _ => "-".into(),
     }
 }
 
 pub fn percent(value: Option<f64>) -> String {
     match value {
         Some(value) if value.is_finite() => format!("{:.1}%", value * 100.0),
-        _ => "—".into(),
+        _ => "-".into(),
     }
 }
 
@@ -114,7 +114,7 @@ fn chart(html: &mut String, id: &str, title: &str, wide: bool, note: &str) {
     let class = if wide { "pnl ticks wide" } else { "pnl" };
     let _ = write!(
         html,
-        "<div class=\"{class}\"><div class=\"pnl-h\"><span>{title}</span><b data-k=\"{id}-v\">—</b></div>\
+        "<div class=\"{class}\"><div class=\"pnl-h\"><span>{title}</span><b data-k=\"{id}-v\">-</b></div>\
          <div class=\"pnl-b\"><div data-chart=\"{id}\"></div>"
     );
     if !note.is_empty() {
@@ -160,7 +160,7 @@ pub fn dashboard(metrics: &ServerMetrics, refresh_seconds: u64) -> String {
     };
     let dot = if status == "ready" { "ok" } else { "warn" };
     let first = metrics.engine_metrics.iter().next();
-    let model = first.map_or("—", |(name, _)| name.as_str());
+    let model = first.map_or("-", |(name, _)| name.as_str());
     let engine = first.map(|(_, engine)| engine);
     let aggregate = engine.map(|engine| &engine.aggregate);
     let uptime = duration(metrics.uptime_seconds);
@@ -183,7 +183,7 @@ pub fn dashboard(metrics: &ServerMetrics, refresh_seconds: u64) -> String {
         "<main id=\"app\" data-refresh=\"{refresh_seconds}\"><div class=\"wrap hero\"><div class=\"hero-meta\">\
          <span>model <b data-k=\"model\">{model}</b></span><span>status <b data-k=\"status\">{status}</b></span>\
          <span>uptime <b data-k=\"uptime\">{uptime}</b></span><span>window <b data-k=\"window\">{window}</b></span>\
-         <span>models <b data-k=\"models\">{models}</b></span><span>updated <b data-k=\"updated\">—</b></span></div>\
+         <span>models <b data-k=\"models\">{models}</b></span><span>updated <b data-k=\"updated\">-</b></span></div>\
          <div class=\"hero-grid\"><div class=\"hero-copy\"><div class=\"kicker\"><span>$</span> esurge serve · \
          openai-compatible</div><h1>Inference <span class=\"hl\">cockpit</span><span class=\"cur\"></span></h1>\
          <p class=\"hero-sub\">Live throughput, load, latency and prefix-cache telemetry for <code>{model}</code>, \
@@ -192,7 +192,7 @@ pub fn dashboard(metrics: &ServerMetrics, refresh_seconds: u64) -> String {
         model = escape(model),
         status = escape(status),
         window = engine.map_or_else(
-            || "—".to_string(),
+            || "-".to_string(),
             |engine| format!("{}s", number(engine.window_seconds))
         ),
         models = metrics.engine_metrics.len(),
@@ -237,13 +237,13 @@ pub fn dashboard(metrics: &ServerMetrics, refresh_seconds: u64) -> String {
         false,
     );
     html.push_str("</div></div><div class=\"stats\">");
-    stat(&mut html, "pre", "prefill", "—", true);
-    stat(&mut html, "dec", "decode", "—", true);
-    stat(&mut html, "out", "output", "—", false);
-    stat(&mut html, "run", "running", "—", false);
-    stat(&mut html, "wait", "waiting", "—", false);
-    stat(&mut html, "ttft", "ttft p50", "—", false);
-    stat(&mut html, "hit", "cache hit", "—", false);
+    stat(&mut html, "pre", "prefill", "-", true);
+    stat(&mut html, "dec", "decode", "-", true);
+    stat(&mut html, "out", "output", "-", false);
+    stat(&mut html, "run", "running", "-", false);
+    stat(&mut html, "wait", "waiting", "-", false);
+    stat(&mut html, "ttft", "ttft p50", "-", false);
+    stat(&mut html, "hit", "cache hit", "-", false);
     stat(&mut html, "req", "requests", &metrics.total_requests.to_string(), false);
     html.push_str("</div></div>");
 
@@ -345,7 +345,7 @@ pub fn dashboard(metrics: &ServerMetrics, refresh_seconds: u64) -> String {
     meters(&mut html, "finish", "finish reasons");
     meters(&mut html, "outcomes", "http outcomes since start");
     html.push_str(
-        "<div class=\"pnl wide\"><div class=\"pnl-h\"><span>request log</span><b data-k=\"log-v\">—</b></div>\
+        "<div class=\"pnl wide\"><div class=\"pnl-h\"><span>request log</span><b data-k=\"log-v\">-</b></div>\
          <div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>seen</th><th>request</th><th>finish</th>\
          <th class=\"num\">prompt</th><th class=\"num\">cached</th><th class=\"num\">prefilled</th>\
          <th class=\"num\">output</th><th class=\"num\">ttft</th><th class=\"num\">latency</th>\
@@ -407,7 +407,7 @@ fn request_row(html: &mut String, request: &RecentRequest) {
         (None, Some("length")) => "<span class=\"mark mark--write\">length</span>".to_string(),
         (None, reason) => format!(
             "<span class=\"mark mark--read\">{}</span>",
-            escape(reason.unwrap_or("—"))
+            escape(reason.unwrap_or("-"))
         ),
     };
     let (cache_class, cache_label) = if request.cache_hit {
@@ -417,7 +417,7 @@ fn request_row(html: &mut String, request: &RecentRequest) {
     };
     let _ = write!(
         html,
-        "<tr><td>—</td><td class=\"id\" title=\"{}\">{}</td><td>{finish}</td><td class=\"num\">{}</td>\
+        "<tr><td>-</td><td class=\"id\" title=\"{}\">{}</td><td>{finish}</td><td class=\"num\">{}</td>\
          <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
          <td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"{cache_class}\">{cache_label}</td></tr>",
         escape(id),
@@ -548,10 +548,10 @@ mod tests {
     #[test]
     fn null_values_render_as_dash() {
         let html = dashboard(&sample(), 5);
-        assert!(html.contains("data-k=\"ttft-big\">—</span>"));
-        assert_eq!(optional_number(None), "—");
-        assert_eq!(seconds(Some(f64::NAN)), "—");
-        assert_eq!(percent(None), "—");
+        assert!(html.contains("data-k=\"ttft-big\">-</span>"));
+        assert_eq!(optional_number(None), "-");
+        assert_eq!(seconds(Some(f64::NAN)), "-");
+        assert_eq!(percent(None), "-");
     }
 
     #[test]
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(number(47.12), "47.1");
         assert_eq!(number(1.234), "1.23");
         assert_eq!(number(-12.34), "-12.3");
-        assert_eq!(number(f64::INFINITY), "—");
+        assert_eq!(number(f64::INFINITY), "-");
         assert_eq!(duration(-1.0), "00h 00m 00s");
     }
 

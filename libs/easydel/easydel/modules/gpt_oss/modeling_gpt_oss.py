@@ -96,7 +96,7 @@ class GptOssExperts(spx.Module):
        (``limit = config.mlp_activations_limit``, 7.0 by default.)
     3. ``glu = w0 * sigmoid(alpha * w0)`` with ``alpha=1.702`` (the
        Swish-style approximation to GeLU used by xAI / OpenAI).
-    4. ``intermediate = (w1 + 1.0) * glu`` — note the **+1 shift on the up
+    4. ``intermediate = (w1 + 1.0) * glu`` - note the **+1 shift on the up
        branch**: this keeps the multiplicative path well-defined even when
        ``up_proj`` is exactly zero, and is what lets the experts initialise
        to "approximately identity" before training.
@@ -269,8 +269,8 @@ class GptOssMLP(BaseMoeModule):
     3. **Softmax-on-selected** (the ``after_gate=_scatter_topk_probs``
        hook) computes a softmax *over the four selected scores only* and
        scatters the resulting probabilities back into a zero-initialised
-       full-width vector, so the unrouted experts contribute exactly zero
-       — equivalent to the standard top-k softmax but written so the
+       full-width vector, so the unrouted experts contribute exactly zero -
+       equivalent to the standard top-k softmax but written so the
        fused-MoE dispatch never has to look at unselected experts.
     4. **Refinement** (``refine_weights_hook=_softmax_topk_weights``) is a
        no-op renormalisation safety net used by the parent
@@ -282,7 +282,7 @@ class GptOssMLP(BaseMoeModule):
        order and convex-combined by the top-k weights.
 
     The activation inside each expert is a *clipped GLU with bias-shifted
-    up branch* — see :class:`GptOssExperts` for the math. There is no
+    up branch* - see :class:`GptOssExperts` for the math. There is no
     shared expert; every token's contribution is purely the weighted sum
     of its four routed experts.
     """
@@ -386,8 +386,8 @@ class GptOssMLP(BaseMoeModule):
             """GPT-OSS expert non-linearity with clipped GLU and shifted up-proj.
 
             Combines a Swish/SiLU-style gated activation with the
-            ``experts.alpha`` learnable scalar — ``glu = w0 * sigmoid(w0 * alpha)``
-            — multiplied by ``(w1 + 1.0)``. Inputs are clipped to
+            ``experts.alpha`` learnable scalar - ``glu = w0 * sigmoid(w0 * alpha)`` -
+            multiplied by ``(w1 + 1.0)``. Inputs are clipped to
             ``mlp_activations_limit`` (default 7.0) on each side to keep
             the gate values in a stable range.
             """
@@ -510,7 +510,7 @@ class GptOssDecoderLayer(spx.Module):
     - The attention sub-block is :class:`GptOssAttention`, which (1) reads
       ``config.layer_types[layer_idx]`` to pick between sliding-window and
       full causal attention, and (2) maintains per-head learnable
-      *attention sinks* — extra logits that absorb softmax mass without
+      *attention sinks* - extra logits that absorb softmax mass without
       contributing values, stabilising long-context decoding.
     - The MLP is :class:`GptOssMLP`, a sparse Mixture-of-Experts block
       with 128 experts and top-4 routing per token in the released
@@ -869,7 +869,7 @@ class GptOssModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

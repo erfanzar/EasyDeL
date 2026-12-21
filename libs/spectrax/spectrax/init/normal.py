@@ -7,7 +7,7 @@
 Both :func:`normal` and :func:`truncated_normal` are factories: they
 return an :class:`~spectrax.typing.Initializer` capturing the standard
 deviation (and bounds, for the truncated variant). The variance scaling
-is independent of ``shape`` — for fan-in / fan-out aware scaling use
+is independent of ``shape`` - for fan-in / fan-out aware scaling use
 :func:`spectrax.init.xavier_normal` or :func:`spectrax.init.kaiming_normal`.
 """
 

@@ -31,7 +31,7 @@ Calling conventions:
       manual-axes context where ``axis_name`` is active.
 
 The op is self-dual under differentiation: the backward pass all-reduces the
-output cotangent over the same axis (the transpose of a psum is a psum —
+output cotangent over the same axis (the transpose of a psum is a psum -
 JAX's own rule for ``lax.psum``, mirrored by the Pallas kernel's custom vjp).
 """
 

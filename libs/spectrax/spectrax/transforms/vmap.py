@@ -9,7 +9,7 @@ The wrapped call walks ``args`` / ``kwargs``, exports each
 constructs a pure ``(states, args, kwargs) -> (out, new_states)`` body
 that the underlying :func:`jax.vmap` consumes. Because the module
 states are passed *outside* the user signature, the user's ``in_axes``
-spec only refers to the non-module pytree arguments — the module is
+spec only refers to the non-module pytree arguments - the module is
 always lifted with ``in_axes=None`` so its parameters and buffers are
 broadcast across the mapped axis (use :func:`split_rngs` /
 :class:`StateAxes` to override that for rng-bearing collections).

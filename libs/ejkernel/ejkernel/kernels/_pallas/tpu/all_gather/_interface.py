@@ -137,7 +137,7 @@ def all_gather(
         tiled: Tiled gather semantics (concatenate along ``gather_axis``).
         mode: ``"one_shot"`` (force the kernel; raises when unsupported),
             ``"ring"`` (delegate to ``lax.all_gather``), or ``"auto"``
-            (resolves to the ``lax.all_gather`` path — measured faster on v5p-8).
+            (resolves to the ``lax.all_gather`` path - measured faster on v5p-8).
         tp_size: Collective world size; inferred when ``None``.
         collective_id: Integer ID for TPU barrier-semaphore allocation.
 

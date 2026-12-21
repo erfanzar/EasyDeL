@@ -17,7 +17,7 @@
 On a multi-host pod the jitted decode step is a global-mesh collective: it
 only runs when *every* process enters it together. But an HTTP request
 lands on one host. Without coordination, rank 0 would enter the step and
-block forever waiting for the other hosts — a silent deadlock.
+block forever waiting for the other hosts - a silent deadlock.
 
 The eSurge request plane fixes this. Set ``coordination="zmq"`` and rank 0
 becomes the leader: it owns the scheduler and mirrors its runner-call
@@ -26,7 +26,7 @@ even though requests only ever arrive at the leader's API server. Worker
 ranks simply replay the leader's step stream.
 
 Launch this same script on every host of the pod (one process per host)
-with ``jax.distributed`` initialized — e.g. via eray, or the standard
+with ``jax.distributed`` initialized - e.g. via eray, or the standard
 ``tpu_setup.sh`` multi-host bootstrap. Rank 0 serves the OpenAI API;
 every other rank replays. The shared auth token must be identical on all
 hosts (here it is derived from a literal; use a secret in production).
@@ -95,7 +95,7 @@ def main():
         # Leader host: own the scheduler and expose the OpenAI-compatible API.
         ed.eSurgeApiServer(surge).fire()
     else:
-        # Worker hosts: no server — replay the leader's step stream until the
+        # Worker hosts: no server - replay the leader's step stream until the
         # engine is torn down. build_esurge already started the replay thread.
         surge._worker_replay_thread.join()
 

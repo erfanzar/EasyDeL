@@ -32,7 +32,7 @@ from pathlib import Path
 def _set_device(device: str) -> None:
     """Pin the JAX backend before any jax import.
 
-    Must run before any downstream import pulls jax in — the constant
+    Must run before any downstream import pulls jax in - the constant
     is only read once at jax initialization time.
     """
     os.environ["JAX_PLATFORMS"] = device
@@ -45,7 +45,7 @@ def _median_p05_p95(xs: list[float]) -> tuple[float, float, float]:
     n = len(s)
 
     def pct(p: float) -> float:
-        """Interpolate-free percentile — nearest-index of the sorted list."""
+        """Interpolate-free percentile - nearest-index of the sorted list."""
         return s[min(n - 1, max(0, int(p * (n - 1))))]
 
     return s[n // 2], pct(0.05), pct(0.95)
@@ -71,7 +71,7 @@ def build_spx_train_step(
 ):
     """Build a jit-compiled spectrax training step.
 
-    Uses the native spectrax stack end-to-end — no fallback to raw
+    Uses the native spectrax stack end-to-end - no fallback to raw
     :func:`jax.jit` / :func:`jax.value_and_grad` / hand-rolled optax
     plumbing. This is the symmetric counterpart of the
     :func:`build_nnx_train_step` flax-side builder: both live modules
@@ -93,13 +93,13 @@ def build_spx_train_step(
     Returns:
         A 4-tuple ``(step_fn, model, opt, dummy_batch_fn)``:
 
-        * ``step_fn(model, opt, x, y) -> (loss, new_opt)`` — fully
+        * ``step_fn(model, opt, x, y) -> (loss, new_opt)`` - fully
           jittable; the model is mutated in place by the transform,
           and the optimizer is threaded functionally.
-        * ``model`` — the spectrax transformer (live reference).
-        * ``opt`` — the initial :class:`~spectrax.contrib.Optimizer`,
+        * ``model`` - the spectrax transformer (live reference).
+        * ``opt`` - the initial :class:`~spectrax.contrib.Optimizer`,
           sized to ``wrt="params"``.
-        * ``dummy_batch_fn(step) -> (x, y)`` — deterministic data.
+        * ``dummy_batch_fn(step) -> (x, y)`` - deterministic data.
     """
     import jax
     import jax.numpy as jnp
@@ -291,7 +291,7 @@ def _run_nnx(
     n_heads: int = 16,
     ffn: int = 8192,
 ) -> dict:
-    """Execute the flax.nnx training loop — mirror of :func:`_run_spx`.
+    """Execute the flax.nnx training loop - mirror of :func:`_run_spx`.
 
     :class:`nnx.Optimizer` is a pytree-registered object, so the
     module and optimizer flow through :func:`nnx.jit` directly and
@@ -351,7 +351,7 @@ def _run_nnx(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, run both libraries, emit a summary.
+    """CLI entry point - parse args, run both libraries, emit a summary.
 
     The two libraries run sequentially (not in parallel) so they do not
     contend for accelerator memory. The returned exit code is always
@@ -398,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import jax
 
-    print("spectrax vs flax.nnx — transformer training run")
+    print("spectrax vs flax.nnx - transformer training run")
     print(f"  device        : {args.device} ({jax.devices()})")
     print(f"  model size    : {args.model_size}  (~{args.total_params / 1e9:.2f}B params)")
     print(f"  n_layers      : {args.n_layers}")

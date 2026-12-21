@@ -18,7 +18,7 @@ by string concatenation. The template ships inside the eray package
 (`eray/provision/templates/cluster-template.yaml`).
 
 For reliable large slices prefer the queued-resource fleet path
-(`eray qr` / `eray fleet` / `eray fleet watch`) — Ray's GCP provider notes
+(`eray qr` / `eray fleet` / `eray fleet watch`) - Ray's GCP provider notes
 that multi-host TPU autoscaling through the launcher is best-effort.
 
 `generate-cluster-configs.sh` in this directory delegates to the eray CLI

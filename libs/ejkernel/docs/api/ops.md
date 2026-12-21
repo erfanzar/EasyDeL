@@ -55,21 +55,21 @@ The `ejkernel.ops` package provides the core execution framework for implementin
 
 **Class attributes and constructor:**
 
-- `op_id: str` — unique operation identifier used in cache keys and profiling labels. Set as a class attribute, passed to `super().__init__(op_id="...")`, or auto-generated from `"{module}.{ClassName}"`.
-- `version: str = "0"` — version tag appended to cache keys as `f"{op_id}@v{version}"`. Bump this to invalidate stale cached configurations when implementation semantics change.
-- `key_builder: Callable[[Invocation[Cfg, Out]], str] | None = None` — optional custom cache-key function (e.g., `default_key_builder_with_sharding`).
+- `op_id: str` - unique operation identifier used in cache keys and profiling labels. Set as a class attribute, passed to `super().__init__(op_id="...")`, or auto-generated from `"{module}.{ClassName}"`.
+- `version: str = "0"` - version tag appended to cache keys as `f"{op_id}@v{version}"`. Bump this to invalidate stale cached configurations when implementation semantics change.
+- `key_builder: Callable[[Invocation[Cfg, Out]], str] | None = None` - optional custom cache-key function (e.g., `default_key_builder_with_sharding`).
 
 **Required overrides:**
 
-1. `run(self, *args, cfg: Cfg, **kwargs) -> Out` — executes the operation using `cfg`.
-2. `heuristic_cfg(self, inv: Invocation[Cfg, Out]) -> Cfg` — returns a safe, always-valid default configuration for `inv`.
+1. `run(self, *args, cfg: Cfg, **kwargs) -> Out` - executes the operation using `cfg`.
+2. `heuristic_cfg(self, inv: Invocation[Cfg, Out]) -> Cfg` - returns a safe, always-valid default configuration for `inv`.
 
 **Optional overrides:**
 
-- `prepare(self, *args, **kwargs) -> tuple[tuple[Any, ...], dict[str, Any]]` — preprocesses/validates arguments before creating `Invocation`.
-- `candidate_cfgs(self, inv: Invocation[Cfg, Out]) -> Iterable[Cfg]` — yields candidate configs for autotuning (defaults to `[self.heuristic_cfg(inv)]`).
-- `fwd_with_residuals(self, *args, cfg: Cfg, **kwargs) -> tuple[Out, Any]` and `vjp(self, residuals: Any, y: Out, dy: Out, *args, cfg: Cfg, **kwargs)` — custom backward pass pair.
-- `create_shard_map_wrapper(...)` — wraps execution in `jax.shard_map` when called with `method="shard_map"`.
+- `prepare(self, *args, **kwargs) -> tuple[tuple[Any, ...], dict[str, Any]]` - preprocesses/validates arguments before creating `Invocation`.
+- `candidate_cfgs(self, inv: Invocation[Cfg, Out]) -> Iterable[Cfg]` - yields candidate configs for autotuning (defaults to `[self.heuristic_cfg(inv)]`).
+- `fwd_with_residuals(self, *args, cfg: Cfg, **kwargs) -> tuple[Out, Any]` and `vjp(self, residuals: Any, y: Out, dy: Out, *args, cfg: Cfg, **kwargs)` - custom backward pass pair.
+- `create_shard_map_wrapper(...)` - wraps execution in `jax.shard_map` when called with `method="shard_map"`.
 
 ### Basic Kernel Implementation
 
@@ -308,13 +308,13 @@ result = compiled_fn(a_real, b_real)
 
 `ConfigSelectorChain.choose(inv, kernel)` resolves a configuration in strict priority order:
 
-1. **Override** — `inv.override_cfg` (passed via `cfg=` / `_cfg=`). Cached in memory only (never persisted to disk).
-2. **Overlay** — active `overlay_cache(...)` stack, checked in reverse order (most-recently-pushed wins).
-3. **In-Memory Cache** — `ConfigCache.get(dev, op_id_v, call_key)`.
-4. **Persistent Cache** — `PersistentCache.get(dev, op_id_v, call_key)` (trusted provenance only); on hit, promotes into `ConfigCache`.
-5. **Autotune** — if `policy.cache_miss_fallback == "autotune"` and `policy.allow_autotune` is `True`, resolves `candidate_cfgs*()` via `_get_platform_method`, benchmarks them with `Tuner`, caches the winner in memory, and writes it to `PersistentCache` with `provenance=PROVENANCE_AUTOTUNE` (when `persist_autotune=True`). Respects `forbid_reautotune=True` to prevent repeated autotuning of the same key.
-6. **Heuristics** — if `policy.allow_heuristics` is `True` (or all autotune candidates failed), resolves `heuristic_cfg*()` via `_get_platform_method` and stores it in memory cache only.
-7. **Error** — raises `RuntimeError` if every tier is unavailable or disabled.
+1. **Override** - `inv.override_cfg` (passed via `cfg=` / `_cfg=`). Cached in memory only (never persisted to disk).
+2. **Overlay** - active `overlay_cache(...)` stack, checked in reverse order (most-recently-pushed wins).
+3. **In-Memory Cache** - `ConfigCache.get(dev, op_id_v, call_key)`.
+4. **Persistent Cache** - `PersistentCache.get(dev, op_id_v, call_key)` (trusted provenance only); on hit, promotes into `ConfigCache`.
+5. **Autotune** - if `policy.cache_miss_fallback == "autotune"` and `policy.allow_autotune` is `True`, resolves `candidate_cfgs*()` via `_get_platform_method`, benchmarks them with `Tuner`, caches the winner in memory, and writes it to `PersistentCache` with `provenance=PROVENANCE_AUTOTUNE` (when `persist_autotune=True`). Respects `forbid_reautotune=True` to prevent repeated autotuning of the same key.
+6. **Heuristics** - if `policy.allow_heuristics` is `True` (or all autotune candidates failed), resolves `heuristic_cfg*()` via `_get_platform_method` and stores it in memory cache only.
+7. **Error** - raises `RuntimeError` if every tier is unavailable or disabled.
 
 ```python
 import os
@@ -420,12 +420,12 @@ While `PersistentCache` caches per-machine autotuning results in `~/ejkernel-pre
 
 Each row maps `(kernel, device, dtypes, shape_key)` to:
 
-- `platform` — winning backend (`"pallas"`, `"xla"`, `"triton"`, etc.)
-- `config` — winning config dictionary
-- `ms` — measured latency in milliseconds
-- `runner_up` — next-best `{"platform", "config", "ms"}`
-- `baseline` — untuned default `{"config", "ms"}` (rows are only kept when tuning beats default by `--min-gain`, default `1.05x`)
-- `provenance` — sweep metadata (stored deduplicated in a `sources` table)
+- `platform` - winning backend (`"pallas"`, `"xla"`, `"triton"`, etc.)
+- `config` - winning config dictionary
+- `ms` - measured latency in milliseconds
+- `runner_up` - next-best `{"platform", "config", "ms"}`
+- `baseline` - untuned default `{"config", "ms"}` (rows are only kept when tuning beats default by `--min-gain`, default `1.05x`)
+- `provenance` - sweep metadata (stored deduplicated in a `sources` table)
 
 Dimensions in `shape_key` are bucketed down to powers of two via `bucket()` / `shape_signature()`, and `dtypes` are canonicalized via `dtype_signature()`. Lookups check for an exact key match first and, with `allow_nearest=True` (default), fall back to the nearest measured shape for the same `(kernel, device, dtypes)`.
 
@@ -479,7 +479,7 @@ python -m ejkernel.ops.tuned merge --into libs/ejkernel/ejkernel/ops/tuned/tuned
 
 ### Candidate Generation on `Kernel`
 
-Override `candidate_cfgs(self, inv)` — and optionally platform/context variants like `candidate_cfgs_gpu`, `candidate_cfgs_tpu`, or `candidate_cfgs_shard_map_gpu` — to define the tuning search space for `ConfigSelectorChain`:
+Override `candidate_cfgs(self, inv)` - and optionally platform/context variants like `candidate_cfgs_gpu`, `candidate_cfgs_tpu`, or `candidate_cfgs_shard_map_gpu` - to define the tuning search space for `ConfigSelectorChain`:
 
 ```python
 class MyKernel(Kernel[MyConfig, jax.Array]):

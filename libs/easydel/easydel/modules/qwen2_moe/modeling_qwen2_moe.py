@@ -223,7 +223,7 @@ class Qwen2MoeAttention(UnifiedAttention):
         """Build the output projection without bias.
 
         Qwen2-MoE keeps the output projection bias-free even when QKV
-        bias is enabled — the convention preserves the residual signal
+        bias is enabled - the convention preserves the residual signal
         magnitude. Maps ``num_attention_heads * head_dim`` back to
         ``hidden_size`` via a ``RowParallelLinear`` so the row-sharded
         output naturally combines along the sequence dimension.
@@ -735,7 +735,7 @@ class Qwen2MoeModel(EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.pool — actor pool management classes."""
+"""Tests for eray.pool - actor pool management classes."""
 
 from types import SimpleNamespace
 
@@ -40,7 +40,7 @@ class TestInsufficientSlicesError:
 
 
 class TestActorPoolMember:
-    pass  # frozen dataclass — construction needs an actor handle, tested in integration
+    pass  # frozen dataclass - construction needs an actor handle, tested in integration
 
 
 class TestIsNodePreempted:

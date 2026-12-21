@@ -101,7 +101,7 @@ class IdleMonitor:
         * no requests are running, pending, or active.
 
         Resets observed mid-poll re-arm the activity timestamp without
-        firing a reset. Idempotent — if the watchdog thread is already
+        firing a reset. Idempotent - if the watchdog thread is already
         alive, nothing is created.
         """
         with self._lifecycle_lock:
@@ -171,7 +171,7 @@ class IdleMonitor:
         next iteration exits. When called from the daemon itself
         (defensive re-entrant guard) the thread reference is cleared
         without a self-join. Otherwise joins for up to two seconds and
-        logs a DEBUG line if the thread refused to exit. Idempotent —
+        logs a DEBUG line if the thread refused to exit. Idempotent -
         invoked from :meth:`eSurge.terminate` even when no monitor was
         started.
         """

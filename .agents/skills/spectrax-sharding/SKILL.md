@@ -1,6 +1,6 @@
 ---
 name: spectrax-sharding
-description: Work on SpectraX sharding and mesh abstractions under libs/spectrax/spectrax/sharding — EasyDeL's primary live sharding stack. Use for SpxMesh, create_mesh, PartitionAxis, PartitionManager, logical_axis_rules, with_sharding_constraint, strict_sharding, audit_placement, setup placement helpers, or stage-local MPMD mesh resolution.
+description: Work on SpectraX sharding and mesh abstractions under libs/spectrax/spectrax/sharding - EasyDeL's primary live sharding stack. Use for SpxMesh, create_mesh, PartitionAxis, PartitionManager, logical_axis_rules, with_sharding_constraint, strict_sharding, audit_placement, setup placement helpers, or stage-local MPMD mesh resolution.
 ---
 
 # Skill: Work On SpectraX Sharding
@@ -18,7 +18,7 @@ only for standalone `libs/eformer` work or that single compat hook.
 
 `libs/spectrax` is an independent foundation package (`pyproject.toml` `[tool.importlinter]`). It MUST NOT import
 `easydel`, `ejkernel`, `eformer`, `eray`, or `surgecore`. Do not put EasyDeL-specific axis policies (like `ATTN_DP`)
-inside `libs/spectrax` — downstream packages extend via `PartitionAxis.register(...)`. Verify with `uv run lint-imports`.
+inside `libs/spectrax` - downstream packages extend via `PartitionAxis.register(...)`. Verify with `uv run lint-imports`.
 
 ## First Reads
 

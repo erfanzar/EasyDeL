@@ -22,7 +22,7 @@ crash-safe):
 - **observe → plan → execute.** ``observe()`` gathers one snapshot per
   cluster (queued-resource state, node state, head reachability, running
   jobs). ``plan()`` is a *pure function* from (record, observation, clock,
-  policy) to a list of :class:`Action` — the entire preemption truth table
+  policy) to a list of :class:`Action` - the entire preemption truth table
   lives there and is unit-tested exhaustively with zero I/O. ``execute()``
   performs the actions and persists progress.
 - **One recovery step per tick.** Recovery states are persisted in the
@@ -97,7 +97,7 @@ class Observed:
         num_hosts: Worker count when the node exists.
         qr_state: Queued-resource state string, or None when absent.
         qr_error: Failure detail from the QR (FAILED states), or "".
-        head_up: TCP reachability of the Ray head (None: not probed —
+        head_up: TCP reachability of the Ray head (None: not probed -
             no node).
         jobs: Running/pending jobs snapshot (only gathered while healthy).
         now: Observation wall-clock time (unix seconds).
@@ -118,7 +118,7 @@ class Action:
     """One planned effect.
 
     Attributes:
-        kind: Action discriminator — one of ``set_state``, ``event``,
+        kind: Action discriminator - one of ``set_state``, ``event``,
             ``snapshot_jobs``, ``clear_incident``, ``delete_qr``,
             ``create_qr``, ``connect``, ``bootstrap``, ``resubmit``,
             ``record_recreate``, ``halt``.
@@ -188,7 +188,7 @@ def plan(record: ClusterRecord, obs: Observed, policy: WatchPolicy) -> list[Acti
                 Action("bootstrap", {}),
                 Action("connect", {}),
             ]
-        # Repair already attempted — treat as sick slice: full recreate.
+        # Repair already attempted - treat as sick slice: full recreate.
         return _recovery_actions(record, obs, policy, reason="slice sick: head dark after repair attempt")
 
     # ── Definitive preemption / capacity loss ───────────────────
@@ -208,7 +208,7 @@ def plan(record: ClusterRecord, obs: Observed, policy: WatchPolicy) -> list[Acti
     if obs.qr_state == "PROVISIONING":
         return [Action("set_state", {"state": "PROVISIONING"})]
     if obs.qr_state == "ACTIVE" and not healthy_node:
-        # Node booting (CREATING/STARTING/RESTARTING) — wait for READY.
+        # Node booting (CREATING/STARTING/RESTARTING) - wait for READY.
         return [Action("set_state", {"state": "PROVISIONING"})]
 
     # Node exists in a non-READY, non-dead state (REPAIRING, ...): wait.
@@ -239,8 +239,8 @@ def _recovery_actions(record: ClusterRecord, obs: Observed, policy: WatchPolicy,
             Action("halt", {"state": "HALTED_BUDGET"}),
         ]
     # The incident counters (unreach_ticks / repair_attempted) belong to the
-    # slice being replaced: reset them, or generation N+1 — READY before its
-    # Ray head is up — would inherit "repair already attempted" and be
+    # slice being replaced: reset them, or generation N+1 - READY before its
+    # Ray head is up - would inherit "repair already attempted" and be
     # recreated on sight. The attempt is budgeted *before* any mutating call,
     # so a delete/create that fails immediately still counts toward the
     # budget and halts instead of looping.
@@ -250,7 +250,7 @@ def _recovery_actions(record: ClusterRecord, obs: Observed, policy: WatchPolicy,
         Action("record_recreate", {"ts": obs.now}),
     ]
     # Delete only a QR the record owns, and only when it is not serving live
-    # capacity (dead/suspended/failed — or lingering under a dead node, which
+    # capacity (dead/suspended/failed - or lingering under a dead node, which
     # requires --force).
     if obs.qr_state is not None:
         actions.append(Action("delete_qr", {"qr_id": record.qr_id or record.name, "force": obs.node_state is not None}))
@@ -346,7 +346,7 @@ def _list_jobs(head_ip: str) -> list[dict] | None:
 
     Returns:
         One dict per RUNNING/PENDING job: submission_id, entrypoint,
-        metadata, runtime_env, status. None on any API failure — "could not
+        metadata, runtime_env, status. None on any API failure - "could not
         ask" must not overwrite the last good snapshot with an empty one
         (and snapshotting must never break the health path).
     """
@@ -667,7 +667,7 @@ def execute_actions(
             event log.
         lease_ok: Optional ownership check consulted before every action;
             when it returns False the remaining actions are abandoned (a
-            watcher that lost the fleet lease must stop acting — the new
+            watcher that lost the fleet lease must stop acting - the new
             holder re-plans from the persisted state).
     """
     name = record.name

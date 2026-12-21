@@ -1016,7 +1016,7 @@ class RwkvModel(EasyDeLBaseModule):
         return self.embeddings
 
     def get_decoder(self):
-        """Return ``self`` — the RWKV trunk *is* the decoder.
+        """Return ``self`` - the RWKV trunk *is* the decoder.
 
         RWKV is a recurrent linear-time model with no separate
         encoder/decoder split; ``forward`` consumes the embedded
@@ -1272,7 +1272,7 @@ class RwkvForCausalLM(BaseCausalLMModule[RwkvModel, RwkvConfig]):  # type: ignor
         """Return the wrapped RWKV embedding table.
 
         Returns:
-            spx.Module: ``self.rwkv.get_embedding()`` — the same
+            spx.Module: ``self.rwkv.get_embedding()`` - the same
             :class:`Embed` exposed by :class:`RwkvModel`.
         """
         return self.rwkv.get_embedding()

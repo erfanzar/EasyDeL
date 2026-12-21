@@ -15,9 +15,9 @@
 """GRPO Math Training with EasyDeL eLarge.
 
 Trains a language model on GSM8K math word problems using Group Relative Policy
-Optimization (GRPO) with the DAPO loss variant. The entire pipeline — model
+Optimization (GRPO) with the DAPO loss variant. The entire pipeline - model
 loading, sharding, eSurge inference compilation, training loop, and lm-eval
-benchmarking — is driven through a single ``eLargeModel`` configuration dict.
+benchmarking - is driven through a single ``eLargeModel`` configuration dict.
 
 How it works:
     1. ``eLargeModel`` loads and shards the model across devices using the

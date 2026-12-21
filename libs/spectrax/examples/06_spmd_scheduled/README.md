@@ -1,4 +1,4 @@
-# 06 — Pipeline Parallelism with Schedules
+# 06 - Pipeline Parallelism with Schedules
 
 Pipeline-parallel training driven by `spectrax.pipeline.mpmd_call`
 with a `spectrax.pipeline.Schedule`. The MPMD runtime compiles one

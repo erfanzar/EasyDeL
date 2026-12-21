@@ -16,7 +16,7 @@ mechanism.
 gradients must equal :func:`jax.vjp` of the ordinary float dot taken on
 the quantized residuals. That is an independent derivation of the same
 quantity, and it is the test that catches an error in the transposed
-dimension numbers — which are the one genuinely subtle part of the op.
+dimension numbers - which are the one genuinely subtle part of the op.
 """
 
 from __future__ import annotations
@@ -328,7 +328,7 @@ def test_fake_quant_composes_with_an_ordinary_matmul():
 
     The output must be a plain array an arbitrary downstream op accepts,
     must differ from the unquantized result, and must stay within the
-    error budget int4 weight-only actually implies — a few percent of the
+    error budget int4 weight-only actually implies - a few percent of the
     result's norm, not an arbitrary per-element tolerance.
     """
     activation, weight = _pair((5, 64), (64, 32))

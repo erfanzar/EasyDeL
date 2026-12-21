@@ -19,7 +19,7 @@ permuted dispatch buffer of ``local_tokens * top_k`` rows by ``hidden_size``
 columns on every core. Its size is entirely determined by static shapes and
 the mesh layout, so a layout that can never compile (TPU single-allocation
 bound) or that will dominate HBM can be detected at trace time instead of
-after a 40-minute compile. This module is pure shape math — no device work —
+after a 40-minute compile. This module is pure shape math - no device work -
 so every estimate is unit-testable on any host.
 
 Calibration (v5p-2048, qwen3.6-35B-A3B, 2026-07-16, all measured):
@@ -87,7 +87,7 @@ MOE_WEIGHT_RESIDENCY_RECOMMEND_BYTES: int = 128 * 1024 * 1024
 """Per-device expert-weight residency (bytes) above which the planner
 recommends ``moe_fsdp_shard_expert_weights`` when fsdp could shard it.
 Calibrated per layer: the qwen3.6-35B-A3B probe measured ~403 MB/layer per
-device (268 MB gate_up + 134 MB down at tp=4, ep=1) — 15 GB/model at 40
+device (268 MB gate_up + 134 MB down at tp=4, ep=1) - 15 GB/model at 40
 layers, which starved optimizer-state init. 128 MiB/layer keeps small MoE
 test models quiet while flagging production-scale expert stacks."""
 
@@ -226,8 +226,8 @@ class MoeLayoutEstimate:
             (:data:`FWD_BWD_LIVE_BUFFER_MULTIPLIER`).
         live_dispatch_bytes: ``dispatch_buffer_bytes * live_multiplier``.
         expert_weights_bytes_per_device: Expert parameter bytes resident per
-            device at rest given the layout (sharded over ep-ways, tp, and —
-            with ``moe_fsdp_shard_expert_weights`` — fsdp).
+            device at rest given the layout (sharded over ep-ways, tp, and -
+            with ``moe_fsdp_shard_expert_weights`` - fsdp).
         weight_gather_bytes_per_layer: Bytes each device receives per layer
             to materialize its shard_map-local expert weights from the
             at-rest sharding (nonzero only when weights are fsdp-sharded at
@@ -242,7 +242,7 @@ class MoeLayoutEstimate:
             rows, i.e. ``1/tp`` of this).
         exceeds_int32_allocation_bound: ``True`` when the dispatch buffer
             exceeds the conservative hard bound
-            (:data:`INT32_ALLOCATION_HARD_BOUND_BYTES`) — such a config has
+            (:data:`INT32_ALLOCATION_HARD_BOUND_BYTES`) - such a config has
             never been observed to compile on TPU.
         near_int32_allocation_bound: ``True`` when the dispatch buffer
             exceeds the 4-byte-word interpretation of the bound
@@ -285,7 +285,7 @@ def estimate_moe_layout(
 ) -> MoeLayoutEstimate:
     """Estimate the fused-MoE per-core memory and communication footprint.
 
-    Pure shape math on the logical mesh layout — no device or JAX work. The
+    Pure shape math on the logical mesh layout - no device or JAX work. The
     model mirrors ``BaseMoeModule._sparse_moe_call``: tokens are sharded over
     ``dp`` (plus ``fsdp`` when not ep-bound, ``sp`` when not ep-bound, and
     ``ep`` in the ep-carries-batch regime) and replicated over the remaining
@@ -297,7 +297,7 @@ def estimate_moe_layout(
     Args:
         mesh_axis_sizes: Mapping of **logical** axis roles (``"dp"``,
             ``"fsdp"``, ``"ep"``, ``"tp"``, ``"sp"``) to their sizes. Missing
-            keys default to 1. Keys are roles, not physical mesh axis names —
+            keys default to 1. Keys are roles, not physical mesh axis names -
             callers with renamed meshes must resolve through their axis
             policy first.
         tokens_per_device: Global batch tokens (``B * S``) divided by the
@@ -314,7 +314,7 @@ def estimate_moe_layout(
             (2 for bf16, 4 for f32).
         fsdp_is_ep_bound: Whether fsdp folds into expert parallelism. When
             ``True`` the token batch is NOT sharded over fsdp (replicated
-            per core within each dp replica) — the inference regime.
+            per core within each dp replica) - the inference regime.
         use_ring_of_experts: Whether the ring dispatch (ep all-gather +
             psum-scatter combine) is used instead of ragged all-to-all.
         chunk_size: ``moe_chunk_size`` (tokens per chunk) or ``None``.
@@ -376,7 +376,7 @@ def estimate_moe_layout(
         # The binding allocation is the worst-case a2a receive buffer: every
         # source shard could route all its rows here, capped by the fact a
         # token's k experts are distinct so it contributes at most
-        # min(k, E/ep) rows to one shard. Chunking cannot cap this buffer —
+        # min(k, E/ep) rows to one shard. Chunking cannot cap this buffer -
         # the dispatch a2a happens before the chunk scan (the scan only
         # bounds grouped-matmul live buffers).
         local_expert_size = max(1, int(num_experts) // ep)
@@ -387,8 +387,8 @@ def estimate_moe_layout(
     live_dispatch_bytes = dispatch_buffer_bytes * FWD_BWD_LIVE_BUFFER_MULTIPLIER
 
     # Expert-weight residency at rest. The expert (leading) dim is sharded
-    # over effective_ep (ep plus any ep-bound fsdp/sp) — plus fsdp when
-    # explicitly fsdp-sharded — and the in/out dims over tp.
+    # over effective_ep (ep plus any ep-bound fsdp/sp) - plus fsdp when
+    # explicitly fsdp-sharded - and the in/out dims over tp.
     fsdp_shards_weights = fsdp_is_ep_bound or fsdp_shard_expert_weights
     weight_shards = effective_ep * tp * (fsdp if (fsdp_shard_expert_weights and not fsdp_is_ep_bound) else 1)
     expert_weights_bytes_per_device = math.ceil(int(expert_params_bytes) / weight_shards)
@@ -520,7 +520,7 @@ def _validate_moe_layout_cached(
     The cache is what makes the module-side hook "once per configuration"
     instead of once per traced layer or per step: 61 identical MoE layers
     hit the cache 60 times and log once. Exceptions are not cached by
-    ``lru_cache``, so a fatal layout raises on every call — which is fine,
+    ``lru_cache``, so a fatal layout raises on every call - which is fine,
     the first raise aborts the trace.
 
     Args:
@@ -544,7 +544,7 @@ def _validate_moe_layout_cached(
 
     Raises:
         ValueError: When the dispatch buffer exceeds the conservative TPU
-            int32 single-allocation bound — that layout has never been
+            int32 single-allocation bound - that layout has never been
             observed to compile, so failing at trace time saves the compile.
     """
     estimate = estimate_moe_layout(

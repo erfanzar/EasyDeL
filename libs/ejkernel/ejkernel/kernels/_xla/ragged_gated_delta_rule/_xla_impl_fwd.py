@@ -205,7 +205,7 @@ def pack_inputs_single_stream(query, key, value, g, beta, query_start_loc, chunk
         - ``packed_v``: Packed values ``(max_packed_tokens, H, d_v)``.
         - ``packed_g``: Packed decay ``(max_packed_tokens, H)``.
         - ``packed_beta``: Packed gating ``(max_packed_tokens, H)``.
-        - ``reset_mask``: Boolean mask ``(num_packed_chunks,)`` —
+        - ``reset_mask``: Boolean mask ``(num_packed_chunks,)`` -
           ``True`` at the first chunk of each sequence.
         - ``new_query_start_loc``: Offsets in the packed stream
           ``(num_seqs + 1,)``.
@@ -275,21 +275,21 @@ def _ragged_gdr_chunked_prefill(
 
     Processes all sequences in a packed flat stream using three stages:
 
-    **Stage 1 — Packing**: Calls ``pack_inputs_single_stream`` to pad
+    **Stage 1 - Packing**: Calls ``pack_inputs_single_stream`` to pad
     each sequence to a multiple of ``chunk_size`` and concatenate into a
     single stream with ``reset_mask`` for state resets.
 
-    **Stage 2 — Intra-chunk precomputation**: For each chunk, computes
+    **Stage 2 - Intra-chunk precomputation**: For each chunk, computes
     the delta-rule inverse ``A = (I + S)^{-1}`` via
     ``jax.scipy.linalg.solve_triangular`` (exact, no approximation),
     then derives per-chunk quantities:
 
-    - ``u_chunks = A @ v_beta`` — local value contribution.
-    - ``w_chunks = A @ (k_beta * exp(g_cumsum))`` — state read term.
-    - ``attn_i`` — intra-chunk attention scores with decay.
-    - ``q_g``, ``k_g_diff``, ``g_end_exp`` — scaled q/k and decay.
+    - ``u_chunks = A @ v_beta`` - local value contribution.
+    - ``w_chunks = A @ (k_beta * exp(g_cumsum))`` - state read term.
+    - ``attn_i`` - intra-chunk attention scores with decay.
+    - ``q_g``, ``k_g_diff``, ``g_end_exp`` - scaled q/k and decay.
 
-    **Stage 3 — Inter-chunk scan**: A lightweight ``lax.scan`` with
+    **Stage 3 - Inter-chunk scan**: A lightweight ``lax.scan`` with
     4 matmuls per step propagates state across chunks. At sequence
     boundaries (``reset_mask[i] == True``), the state is reset to the
     initial state from the global pool.

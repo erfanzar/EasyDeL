@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`eray tpu job` and `eray tpu sync` — one detached process per host of a TPU slice, without Ray.
+"""`eray tpu job` and `eray tpu sync` - one detached process per host of a TPU slice, without Ray.
 
 Multi-host JAX programs (a serving world, a training run) start the same command on every host at once. Each host
 keeps its job under ``<root>/<name>/``: ``cmd`` (the command line), ``log`` (stdout+stderr, previous run in

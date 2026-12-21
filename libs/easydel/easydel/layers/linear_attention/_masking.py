@@ -36,7 +36,7 @@ def apply_mask_to_padding_states(hidden_states: Array, attention_mask: Array | N
 
     - ``attention_mask`` is ``None``.
     - The batch or sequence dimensions do not match.
-    - The sequence length is 1 (single-token decode — padding is irrelevant).
+    - The sequence length is 1 (single-token decode - padding is irrelevant).
 
     Args:
         hidden_states: Input tensor of shape ``[batch, seq_len, dim]``.

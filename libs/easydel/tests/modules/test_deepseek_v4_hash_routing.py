@@ -15,14 +15,14 @@
 """DeepSeek-V4 hash-MoE routing: the frozen ``tid2eid`` lookup drives selection.
 
 On ``mlp_layer_types == "hash_moe"`` layers (the first ``num_hash_layers``, 3 by
-default — and the served V4-Flash checkpoint leaves ``mlp_layer_types`` unset, so
+default - and the served V4-Flash checkpoint leaves ``mlp_layer_types`` unset, so
 it takes that default) expert *indices* do not come from the learned gate at all.
 They come from a frozen ``tid2eid[input_ids]`` table; the gate only supplies the
 scores that weight the chosen experts.
 
 Existing coverage checks the HF key mapping for ``tid2eid`` and that hash layers
 declare no ``e_score_correction_bias``, but nothing asserted that the table
-actually decides which experts run. That is what these tests pin — including the
+actually decides which experts run. That is what these tests pin - including the
 detail that makes the mechanism work under sharding: the indices are smuggled
 through the fused-MoE ``shard_map`` as extra float columns appended to the gate
 output, because the select hook runs on token-sharded slices where a separate
@@ -120,7 +120,7 @@ def test_dense_layer_does_not_require_input_ids():
 
 
 def test_tid2eid_actually_selects_the_experts():
-    """The frozen table — not the learned gate — decides which experts run.
+    """The frozen table - not the learned gate - decides which experts run.
 
     Every token id is pointed at a distinct expert pair; the routed output must
     then equal the same block run with those experts selected explicitly, which

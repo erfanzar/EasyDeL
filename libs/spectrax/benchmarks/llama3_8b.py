@@ -2,17 +2,17 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Llama 3 8B benchmark — spectrax MPMD vs SPMD vs plain ``jax.jit``.
+"""Llama 3 8B benchmark - spectrax MPMD vs SPMD vs plain ``jax.jit``.
 
 Three runtimes against the **same** Llama 3 8B model architecture
-(transformer blocks only — embeddings + lm_head excluded so step time
+(transformer blocks only - embeddings + lm_head excluded so step time
 reflects the body):
 
-* **MPMD** — :func:`~spectrax.pipeline.sxcall` with the user's
+* **MPMD** - :func:`~spectrax.pipeline.sxcall` with the user's
   schedule choice. Python-driven schedule loop, per-stage subjits.
-* **SPMD** — :func:`~spectrax.pipeline.pipeline_step` (single-jit
+* **SPMD** - :func:`~spectrax.pipeline.pipeline_step` (single-jit
   step over the whole pipeline; XLA picks the execution order).
-* **JIT**  — plain ``jax.jit`` on the full model with FSDP-style
+* **JIT**  - plain ``jax.jit`` on the full model with FSDP-style
   parameter sharding across all 4 chips. No pipeline parallelism;
   data flows the natural single-program way.
 
@@ -154,7 +154,7 @@ class Llama3Block(spx.Module):
 class Llama3Stage(spx.Module):
     """A pipeline stage = ``n_blocks`` Llama 3 blocks in sequence.
 
-    Stages share the same RoPE cos/sin which we pass through ``forward`` —
+    Stages share the same RoPE cos/sin which we pass through ``forward`` -
     the table itself is non-trainable and lives outside the Module.
 
     TP-aware variants below use Megatron-style column/row parallelism.
@@ -174,7 +174,7 @@ class Llama3Stage(spx.Module):
     def forward(self, x):
         """Run every block with RoPE tables recomputed at stage entry.
 
-        Pipeline stages accept a single positional input — RoPE tables
+        Pipeline stages accept a single positional input - RoPE tables
         are recomputed inside on the first call; a small cached cost.
         """
         _b, t, _d = x.shape
@@ -402,7 +402,7 @@ def run_spmd(cfg: Llama3Config, schedule_name: str, iters: int):
 
 
 def run_spmd_scheduled(cfg: Llama3Config, schedule_name: str, iters: int):
-    """Alias for :func:`run_spmd` — schedule-driven pipeline via :func:`sxcall`."""
+    """Alias for :func:`run_spmd` - schedule-driven pipeline via :func:`sxcall`."""
     return run_spmd(cfg, schedule_name, iters)
 
 
@@ -545,7 +545,7 @@ def run_jit_tp(cfg: Llama3Config, _schedule_name: str, iters: int):
 
     Uses :class:`Llama3StageTP` whose Linears carry role-specific logical
     sharding. Resolved against a ``("tp",)`` mesh under
-    ``logical_axis_rules([("tp_head","tp"),("tp_ffn","tp")])`` — q/k/v +
+    ``logical_axis_rules([("tp_head","tp"),("tp_ffn","tp")])`` - q/k/v +
     gate/up become column-parallel, o + down become row-parallel.
     """
     devices = jax.devices()[: cfg.n_stages]
@@ -614,7 +614,7 @@ _RUNNERS = {
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entry point — parse args, dispatch, print a results table."""
+    """CLI entry point - parse args, dispatch, print a results table."""
     parser = argparse.ArgumentParser(description="Llama 3 8B pipeline benchmark")
     parser.add_argument("--n-stages", type=int, default=4)
     parser.add_argument("--batch", type=int, default=4)

@@ -81,7 +81,7 @@ class MambaCausalLMOutput(BaseModelOutput):
 
     Adds the LM-head logits ``(batch, seq_len, vocab_size)`` on top of
     :class:`MambaOutput`. The ``cache`` / ``past_key_values`` field must be
-    threaded back into the next call during streaming generation — without it
+    threaded back into the next call during streaming generation - without it
     the SSM recurrence restarts from zero state.
     """
 
@@ -97,7 +97,7 @@ MambaConv1D = ChannelMajorConv1D
 
 
 class MambaMixer(Mamba1Mixer):
-    """Selective state-space mixer ("S6") block — Mamba's attention replacement.
+    """Selective state-space mixer ("S6") block - Mamba's attention replacement.
 
     Thin :class:`~easydel.layers.linear_attention.Mamba1Mixer` specialization
     preserving Mamba's exact HF parameter layout (``conv1d``, ``in_proj``,
@@ -179,7 +179,7 @@ class MambaMixer(Mamba1Mixer):
 class MambaBlock(spx.Module):
     """Pre-norm wrapper around a :class:`MambaMixer`.
 
-    A Mamba layer is just ``residual + mixer(RMSNorm(x))`` — there is no
+    A Mamba layer is just ``residual + mixer(RMSNorm(x))`` - there is no
     second feed-forward, the mixer's gated MLP-on-channels already plays
     that role. When ``config.residual_in_fp32`` is set, the residual stream
     is upcast to fp32 to bound numerical drift across many recurrent steps
@@ -292,7 +292,7 @@ class MambaBlock(spx.Module):
 class MambaModel(EasyDeLBaseModule):
     """Mamba (S6) base trunk: token embedding + stack of :class:`MambaBlock` + final RMSNorm.
 
-    There is no positional embedding and no attention — sequence ordering is
+    There is no positional embedding and no attention - sequence ordering is
     encoded entirely by the causal SSM recurrence. Each block contributes a
     :class:`RecurrentCacheView` to the trunk's :class:`RecurrentCache` so that
     autoregressive decode runs in O(1) time per token by stepping the cached
@@ -452,7 +452,7 @@ class MambaModel(EasyDeLBaseModule):
         hidden_states = inputs_embeds
         all_hidden_states = () if output_hidden_states else None
 
-        # Live recurrent-cache views are read/written by python index — any
+        # Live recurrent-cache views are read/written by python index - any
         # allocated cache forces the trace path; the fresh ``init_empty``
         # placeholder (all-``None`` views) can ride the lax.scan path.
         views = cache.views if cache is not None else None
@@ -580,7 +580,7 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
     autoregressive sampling is O(1) per token in sequence length once the cache
     is primed (cf. transformers, which still need to attend to a growing KV
     cache). The :class:`RecurrentCache` returned alongside the logits MUST be
-    threaded into the next call — there is no recoverable state otherwise.
+    threaded into the next call - there is no recoverable state otherwise.
 
     Attributes:
         backbone (MambaModel): The SSM trunk; stored under the name
@@ -649,7 +649,7 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
                 from eSurge), used when ``cache`` is ``None``.
             position_ids: Accepted for signature parity; unused by the SSM.
             apply_lm_head: When ``False`` the LM projection is skipped and
-                ``logits`` is left ``None`` — useful for distillation, value
+                ``logits`` is left ``None`` - useful for distillation, value
                 heads, or trace-only calls.
             attention_mask: ``(batch, seq_len)`` padding mask forwarded to the
                 trunk.
@@ -697,7 +697,7 @@ class MambaForCausalLM(BaseCausalLMModule[MambaModel, MambaConfig]):  # type: ig
         """Forward the updated recurrent cache into the next generation step.
 
         Unlike transformers, Mamba's ``cache`` is the only carrier of
-        sequence context across decoding steps — token ids do *not* need to be
+        sequence context across decoding steps - token ids do *not* need to be
         re-prefilled. This hook simply lifts ``outputs.cache`` into
         ``model_kwargs`` so the generation loop's next ``forward`` keeps
         evolving the same SSM/conv state.

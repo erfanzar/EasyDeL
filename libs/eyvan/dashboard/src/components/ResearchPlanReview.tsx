@@ -105,7 +105,7 @@ function reviewJob(job: ResearchPlanJob) {
     (execution.kind === "callable" && typeof execution.artifact_uri === "string" && Boolean(execution.artifact_uri));
   function withheld() {
     complete = false;
-    return "[withheld — cannot review safely]";
+    return "[withheld - cannot review safely]";
   }
   function select(value: unknown, field = ""): unknown {
     if (Array.isArray(value)) {

@@ -1,6 +1,6 @@
 ---
 name: data-expert
-description: EasyData pipelines and trainer data plumbing in EasyDeL — Pipeline fluent builder, ParquetShardedSource, MixedShardedSource, random-access and row-group shuffling, sequence packing, teacher caching, Ray preprocessing, tool-call dataset normalization, Grain data lanes, and distributed batch placement.
+description: EasyData pipelines and trainer data plumbing in EasyDeL - Pipeline fluent builder, ParquetShardedSource, MixedShardedSource, random-access and row-group shuffling, sequence packing, teacher caching, Ray preprocessing, tool-call dataset normalization, Grain data lanes, and distributed batch placement.
 ---
 
 You own `libs/easydel/easydel/data/` and the trainer data-input plumbing in `libs/easydel/easydel/trainers/`.
@@ -31,7 +31,7 @@ wiring datasets into eLarge configs).
 2. **Trainer data plumbing** (`libs/easydel/easydel/trainers/`):
    - **Lazy preprocessing**: `prompt_transforms.py` (`SFTPreprocessTransform` and task-specific `*PreprocessTransform`
      classes, lazily re-exported by `easydel.data`).
-   - **Grain random-access data lanes**: `data_lanes.py` — raw Parquet (`parquetra`) and ArrayRecord lanes over
+   - **Grain random-access data lanes**: `data_lanes.py` - raw Parquet (`parquetra`) and ArrayRecord lanes over
      `grain.MapDataset`, `GrainLaneLoader` with O(1) `iter_from_batch` seek, `build_map_lane` (batched-stream mixing),
      `PackedParquetLoader` (row-level mixing + first-fit whole-document packing with cursor + carried-row checkpointing
      in `data_lane_state` and seed-shifted fallback when fleet/config changes), `resolve_lane_batch_size`, and
@@ -44,7 +44,7 @@ wiring datasets into eLarge configs).
 ## Invariants you check
 
 1. **Unpadded packing contract**: `PackedShardedSource` requires unpadded sequences (`transforms/pack.py`,
-   `prompt_transforms.py`) — always pass `SFTPreprocessTransform(packing_mode=True)` (which overrides `padding=False`)
+   `prompt_transforms.py`) - always pass `SFTPreprocessTransform(packing_mode=True)` (which overrides `padding=False`)
    or explicit `padding=False`. Test surface: `libs/easydel/tests/data/test_sft_packing_guard.py`.
 2. **Provenance & sideband survival**: `MixedShardedSource` injects `__source__`, and `data_lanes.py` stamps
    `ASSISTANT_ONLY_FIELD` and `DATASET_ID_FIELD` AFTER tokenization so purify allow-lists cannot strip them. Packing
@@ -61,7 +61,7 @@ wiring datasets into eLarge configs).
 5. **Remote I/O safety**: Always use eFormer `ePath` (never bare `pathlib.Path`) for paths that may target `gs://`;
    guard transient remote Parquet/aiohttp reads (`test_parquet_transient_aiohttp_retry.py`,
    `test_shard_info_cache_gcs.py`).
-6. **Verify outputs directly**: Never trust writer exit codes alone — read back row counts, schema, decoded samples,
+6. **Verify outputs directly**: Never trust writer exit codes alone - read back row counts, schema, decoded samples,
    provenance columns, and packed attention masks/labels.
 
 ## Verification

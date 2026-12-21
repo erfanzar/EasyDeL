@@ -2,7 +2,7 @@
 
 ## Overview
 
-This directory contains architectural documentation and API references for **ejKernel** — a multi-backend JAX kernel library for deep learning operations (attention, paged serving, sparse/linear/recurrent attention, state-space models, grouped/quantized matrix multiplication, fused losses, and collective matmuls).
+This directory contains architectural documentation and API references for **ejKernel** - a multi-backend JAX kernel library for deep learning operations (attention, paged serving, sparse/linear/recurrent attention, state-space models, grouped/quantized matrix multiplication, fused losses, and collective matmuls).
 
 ## Documentation Structure
 
@@ -41,10 +41,10 @@ This directory contains architectural documentation and API references for **ejK
 
 ### API Guides
 
-- **[api/ops.md](./api/ops.md)** — `ejkernel.ops` framework, 7-tier `ConfigSelectorChain`, `PersistentCache`, and `ejkernel.ops.tuned`
-- **[api/modules.md](./api/modules.md)** — high-level `ejkernel.modules` operation wrappers
-- **[api/types.md](./api/types.md)** — `MaskInfo` and shared type definitions
-- **[maskinfo_guide.md](./maskinfo_guide.md)** — attention mask / segment-ID representation guide
+- **[api/ops.md](./api/ops.md)** - `ejkernel.ops` framework, 7-tier `ConfigSelectorChain`, `PersistentCache`, and `ejkernel.ops.tuned`
+- **[api/modules.md](./api/modules.md)** - high-level `ejkernel.modules` operation wrappers
+- **[api/types.md](./api/types.md)** - `MaskInfo` and shared type definitions
+- **[maskinfo_guide.md](./maskinfo_guide.md)** - attention mask / segment-ID representation guide
 
 ## Key Capabilities
 
@@ -70,7 +70,7 @@ Verified against `libs/ejkernel/ejkernel/kernels/` and `libs/ejkernel/ejkernel/m
 
 - **Registered Algorithms**: **105** algorithms in `kernel_registry` (every algorithm has a mandatory `Platform.XLA` / `Backend.ANY` implementation)
 - **High-Level Operation Modules**: **79** operation modules under `ejkernel.modules.operations`
-- **Implementation Platforms (6)** — **253** total registered kernel implementations in source:
+- **Implementation Platforms (6)** - **253** total registered kernel implementations in source:
   - `Platform.XLA` (`"xla"`): 105 (`Backend.ANY`)
   - `Platform.PALLAS` (`"pallas"`): 71 (69 `Backend.TPU`, 2 `Backend.GPU`)
   - `Platform.TILELANG` (`"tilelang"`): 47 (`Backend.GPU`)

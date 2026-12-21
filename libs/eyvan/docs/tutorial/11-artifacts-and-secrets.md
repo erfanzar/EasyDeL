@@ -1,4 +1,4 @@
-# Part 11 — Artifacts and secrets
+# Part 11 - Artifacts and secrets
 
 Source: `eyvan/artifacts/` (`managed.py`, `_capability_tokens.py`,
 `secret_capability.py`, `workload_capability.py`, `transfers.py`),
@@ -7,8 +7,8 @@ Source: `eyvan/artifacts/` (`managed.py`, `_capability_tokens.py`,
 
 ## The client-side store: digest addressing
 
-The SDK stages callables and workspaces to **digest-named** objects — e.g.
-`gs://…/callables/<sha256>.pkl` — describe-checking first, then uploading with
+The SDK stages callables and workspaces to **digest-named** objects - e.g.
+`gs://…/callables/<sha256>.pkl` - describe-checking first, then uploading with
 `--no-clobber`. Two consequences:
 
 - A pre-existing object under a digest name is fetched and **re-hashed**; a
@@ -26,7 +26,7 @@ command and its stderr.
 `artifacts/managed.py` is the durable ledger. Key rules:
 
 1. **Identity is scoped**: `(org_id, project_id, uri)`. Rows, references, holds,
-   usage, and API authorization use the complete scope — a URI is not globally
+   usage, and API authorization use the complete scope - a URI is not globally
    unique.
 2. **States**: `PENDING_UPLOAD → ACTIVE → DELETING → DELETED`, with `QUARANTINED`
    for legacy/incomplete/contradicted evidence. Only `ACTIVE` rows may be read,
@@ -38,10 +38,10 @@ command and its stderr.
    physical deletion is conditional on the recorded provider version; an
    uncertain provider result is retryable, **never success**.
 5. **Inventory** is bounded, scope-explicit, current-object-only, and
-   report-only by default. A failed listing is `ManagedArtifactInventoryError` —
+   report-only by default. A failed listing is `ManagedArtifactInventoryError` -
    a failed listing is never an empty scope.
 6. **Ambiguity** raises an unavailable/inconclusive result (HTTP 503 at the
-   service boundary) — never converted into not-found, conflict, or success by
+   service boundary) - never converted into not-found, conflict, or success by
    parsing diagnostics.
 
 Kinds: `callables`, `results`, `workspaces`, `logs`. `callables` and `workspaces`
@@ -57,20 +57,20 @@ artifacts collectable` output is a report, not a deletion claim.
 
 Artifact and secret access is granted through HMAC capability tokens
 (`artifacts/_capability_tokens.py`), signed with `EYVAN_ARTIFACT_TOKEN_KEY`
-(≥32 bytes, identical on every replica — a per-process key yields intermittent 403s
+(≥32 bytes, identical on every replica - a per-process key yields intermittent 403s
 tracking replica count). Jobs receive capability **URLs** built from
 `EYVAN_PUBLIC_URL`, so a workload can fetch its callable/inputs and write its
 result without holding any plane credential.
 
 Specific capability surfaces:
 
-- `workload_capability.py` — what one workload may read/write (its callable,
+- `workload_capability.py` - what one workload may read/write (its callable,
   workspace, inputs, result manifest).
-- `secret_capability.py` — secret *references*: `secret_mounts` on a shape config
+- `secret_capability.py` - secret *references*: `secret_mounts` on a shape config
   are references resolved at dispatch into the attempt's environment
   (`secret_materialization.py` on the worker). The reference is persisted; the
   value never enters the record, the fleet config, or the repository.
-- `transfers.py` — the content-transfer paths between plane and workers.
+- `transfers.py` - the content-transfer paths between plane and workers.
 
 ## Secret rotation
 
@@ -91,5 +91,5 @@ rotation and mTLS helpers, not a working deployment-wide rotation procedure.
   it is not a workload runtime or cost deadline. Active lease expiry/quarantine
   and fenced retirement are separate lifecycle controls. Use explicit workload
   cancellation to request termination of a valid leased workload.
-- Old clients receive `426` on the scoped artifact API — the transition to scoped
+- Old clients receive `426` on the scoped artifact API - the transition to scoped
   identity was forced, not silently widened.

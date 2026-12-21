@@ -7,10 +7,10 @@
 The :class:`Embed` layer holds a single learnable ``(vocab, features)``
 matrix and exposes two operations on it:
 
-* :meth:`~Embed.lookup` (also the default :meth:`~Embed.forward`) —
+* :meth:`~Embed.lookup` (also the default :meth:`~Embed.forward`) -
   classic gather-by-id used at the input side of language / sequence
   models;
-* :meth:`~Embed.attend` — multiplies a query against the *transpose*
+* :meth:`~Embed.attend` - multiplies a query against the *transpose*
   of the table to produce vocabulary logits, which is exactly the
   pattern used to weight-tie input embeddings with the output
   classification head.
@@ -35,11 +35,11 @@ class Embed(Module):
     shape ``(num_embeddings, features)`` with logical axis names
     ``("vocab", "embed")`` for sharding resolution. Three call modes:
 
-    * :meth:`lookup` — index the table with integer ids, returning
+    * :meth:`lookup` - index the table with integer ids, returning
       ``ids.shape + (features,)``.
-    * :meth:`attend` — produce ``q @ W.T``, yielding vocabulary
+    * :meth:`attend` - produce ``q @ W.T``, yielding vocabulary
       logits suitable for a tied output head.
-    * :meth:`forward` — alias for :meth:`lookup` so the layer can be
+    * :meth:`forward` - alias for :meth:`lookup` so the layer can be
       used as a drop-in replacement inside any container that calls
       its children with a single tensor positional.
 
@@ -48,7 +48,7 @@ class Embed(Module):
     the table at ``int(ids.max()) + 1`` rows. This is convenient for
     quick prototyping but cannot be used inside a :func:`jax.jit` /
     :func:`spectrax.export` boundary because the resulting shape is
-    data-dependent — the implementation guards against that with
+    data-dependent - the implementation guards against that with
     :meth:`~spectrax.Module._spx_guard_not_in_transform`.
     """
 
@@ -83,7 +83,7 @@ class Embed(Module):
                 both are supplied. Provided for parity with frameworks
                 that name the storage dtype this way.
             w_init: Weight initializer. Defaults to
-                :func:`~spectrax.init.normal` with ``stddev=1`` —
+                :func:`~spectrax.init.normal` with ``stddev=1`` -
                 the standard "small isotropic" init for token
                 embeddings.
             sharding: Optional :class:`~spectrax.core.sharding.Sharding`
@@ -169,7 +169,7 @@ class Embed(Module):
         that calls every child as ``child(x)``.
 
         Args:
-            ids: Integer ids — see :meth:`lookup`.
+            ids: Integer ids - see :meth:`lookup`.
             **_: Ignored; accepted for container interoperability.
 
         Returns:

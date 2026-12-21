@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang ``all_gather_matmul`` — single-device subset (v0).
+"""Tile-lang ``all_gather_matmul`` - single-device subset (v0).
 
 When ``tp_size == 1`` (or ``None``) the collective is a no-op and the
 operation reduces to a single :func:`dense_matmul_tilelang` call.

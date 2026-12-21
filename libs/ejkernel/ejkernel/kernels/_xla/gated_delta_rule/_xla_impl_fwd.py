@@ -705,7 +705,7 @@ def _chunk_gdr_fwd_neumann(
     Note:
         This Neumann-series variant uses a hand-written, SEGMENT-BLIND backward
         (``_xla_impl_bwd._chunk_gdr_bwd``). It therefore does NOT support sequence
-        packing — there is intentionally no ``seg_ids`` parameter, and packed
+        packing - there is intentionally no ``seg_ids`` parameter, and packed
         training must route through ``_chunk_gdr_fwd`` -> ``_recurrent_gdr_fwd``
         (plain autodiff) so segment boundaries are honored in the backward pass.
     """
@@ -823,10 +823,10 @@ def _chunk_gdr_fwd(
             (autodiff) backward pass also respects segment boundaries.
 
     Returns:
-        Tuple of (outputs, final_state) — see ``_recurrent_gdr_fwd`` for details.
+        Tuple of (outputs, final_state) - see ``_recurrent_gdr_fwd`` for details.
     """
     # IMPORTANT (sequence packing): this delegates to ``_recurrent_gdr_fwd``, which has NO
-    # custom_vjp — JAX autodiff differentiates through its segmented cumsum + same-segment
+    # custom_vjp - JAX autodiff differentiates through its segmented cumsum + same-segment
     # masks, so ``seg_ids`` is honored in the BACKWARD pass for free. Do NOT reroute this to
     # the ``_chunk_gdr_fwd_neumann`` custom_vjp variant when ``seg_ids`` is set: that path's
     # hand-written backward (``_xla_impl_bwd._chunk_gdr_bwd``) is segment-blind and would

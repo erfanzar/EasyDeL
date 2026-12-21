@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Spectrax implementation of FalconMamba — pure-Mamba decoder-only LLM.
+"""Spectrax implementation of FalconMamba - pure-Mamba decoder-only LLM.
 
 FalconMamba replaces attention entirely with Mamba selective state-space
 mixers (SSMs). Each layer is a single SSM mixer + residual; there is no
@@ -23,11 +23,11 @@ The mixer's scale-free RMS norms on dt/B/C use the shared
 
 Building blocks:
 
-- :class:`Conv1D` — depthwise causal convolution used at the front of the
+- :class:`Conv1D` - depthwise causal convolution used at the front of the
   Mamba mixer.
-- :class:`FalconMambaMixer` — full Mamba mixer (in-proj, conv, dt/B/C
+- :class:`FalconMambaMixer` - full Mamba mixer (in-proj, conv, dt/B/C
   projections, SSM scan, gated norm, out-proj).
-- :class:`FalconMambaBlock` — single decoder layer (RMSNorm + mixer +
+- :class:`FalconMambaBlock` - single decoder layer (RMSNorm + mixer +
   residual).
 
 Output dataclasses :class:`FalconMambaOutput` and
@@ -36,8 +36,8 @@ recurrent cache through the call chain.
 
 Public model classes (registered with the factory):
 
-- :class:`FalconMambaModel` — base recurrent decoder.
-- :class:`FalconMambaForCausalLM` — causal LM head.
+- :class:`FalconMambaModel` - base recurrent decoder.
+- :class:`FalconMambaForCausalLM` - causal LM head.
 
 HuggingFace reference:
     https://github.com/huggingface/transformers/blob/main/src/transformers/models/falcon_mamba/modeling_falcon_mamba.py
@@ -491,7 +491,7 @@ class FalconMambaModel(EasyDeLBaseModule):
         segment_ids = packed_segment_ids_from_mask_info(mask_info, inputs_embeds.shape[1])
         hidden_states = inputs_embeds
 
-        # Live recurrent-cache views are read/written by python index — any
+        # Live recurrent-cache views are read/written by python index - any
         # allocated cache forces the trace path; the fresh ``init_empty``
         # placeholder (all-``None`` views) can ride the lax.scan path.
         views = cache_params.views if cache_params is not None else None

@@ -16,9 +16,9 @@
 Codex's earlier benchmark crashed: it issued 6 concurrent prompts and the
 eSurge engine was not precompiled for the resulting `model_step(128, 6)`
 bucket (runtime compilation disabled). This benchmark uses the SINGLE-
-REQUEST runner path (`max_num_seqs=1`, `max_num_seq_buckets=[1]`) — the
+REQUEST runner path (`max_num_seqs=1`, `max_num_seq_buckets=[1]`) - the
 bucket configuration that `tests/inference/esurge/test_spec_decode.py`
-already proves compiles and runs — so it avoids that failure entirely.
+already proves compiles and runs - so it avoids that failure entirely.
 
 It loads the real `Qwen/Qwen3.5-2B` checkpoint (which ships pretrained
 `mtp.*` weights), drives the real `eSurgeRunner` + `Scheduler` loop, and
@@ -198,7 +198,7 @@ def load_model():
 
     if _is_direct_ckpt_path(CKPT):
         # Direct EasyDeL-native checkpoint (gs:// TensorStore, absolute path, or local dir):
-        # load straight through from_pretrained — no HF snapshot_download.
+        # load straight through from_pretrained - no HF snapshot_download.
         path = CKPT
     else:
         local_snapshots = _local_snapshots()
@@ -236,7 +236,7 @@ def load_model():
         f"mesh={getattr(model.config, 'mesh', None)}"
     )
     if not has_mtp:
-        raise RuntimeError("loaded model has no MTP head — cannot benchmark spec-decode")
+        raise RuntimeError("loaded model has no MTP head - cannot benchmark spec-decode")
     return model, path
 
 
@@ -595,7 +595,7 @@ def report(
     speedup = (spec_tps / base_tps) if base_tps else 0.0
 
     print("\n" + "=" * 78)
-    print(f"RESULTS — Qwen3.5-2B, eSurge, single request, {mode}, {max_new_tokens} new tokens")
+    print(f"RESULTS - Qwen3.5-2B, eSurge, single request, {mode}, {max_new_tokens} new tokens")
     print("=" * 78)
     print(f"  baseline       : {base_tps:7.2f} tok/s")
     print(f"  spec-decode    : {spec_tps:7.2f} tok/s")
@@ -605,7 +605,7 @@ def report(
     if mode == "greedy":
         print(f"  correctness    : spec == baseline tokens -> {spec_toks == base_toks}")
         if spec_toks != base_toks:
-            print("  WARNING: greedy output differs — spec-decode must be exact. Investigate.")
+            print("  WARNING: greedy output differs - spec-decode must be exact. Investigate.")
         print(f"  base_toks[:40] : {list(base_toks)[:40]}")
         print(f"  spec_toks[:40] : {list(spec_toks)[:40]}")
         _tok = getattr(spec_runner, "tokenizer", None)
@@ -637,7 +637,7 @@ def report(
 
 def main():
     print("=" * 78)
-    print("eSurge speculative-decoding benchmark — Qwen3.5-2B, single request")
+    print("eSurge speculative-decoding benchmark - Qwen3.5-2B, single request")
     print("=" * 78)
     print(
         "config: "

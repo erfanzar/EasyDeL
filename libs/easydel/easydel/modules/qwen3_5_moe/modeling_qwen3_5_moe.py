@@ -21,10 +21,10 @@ multimodal inputs.
 
 This module exposes the task-specific wrappers for that stack:
 
-- :class:`Qwen3_5MoeForCausalLM` — text-only causal LM, registered under
+- :class:`Qwen3_5MoeForCausalLM` - text-only causal LM, registered under
   the ``qwen3_5_moe`` model type. Reuses :class:`Qwen3NextModel`
   with MoE FFN blocks and the Pallas-fused decode kernel.
-- :class:`Qwen3_5MoeVLForConditionalGeneration` — vision-language MoE
+- :class:`Qwen3_5MoeVLForConditionalGeneration` - vision-language MoE
   wrapper combining the Qwen3-VL-MoE vision tower with the Qwen3-Next
   MoE language backbone and merging visual embeddings at placeholder
   positions before invoking the LM head.

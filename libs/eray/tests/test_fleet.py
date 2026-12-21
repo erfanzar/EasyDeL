@@ -89,7 +89,7 @@ class TestLocalRegistry:
     def test_local_backend_custom_empty_doc_shape(self, tmp_path):
         # provision.tunnel reuses LocalBackend with empty_doc=dict for a
         # flat {name: session} store instead of the fleet's own
-        # {version, clusters, lease} document — verify the factory is
+        # {version, clusters, lease} document - verify the factory is
         # actually honored for both a missing file and an update.
         backend = LocalBackend(tmp_path / "flat.json", empty_doc=dict)
         doc, _ = backend.read()
@@ -498,7 +498,7 @@ class TestFleetCli:
 
     def test_tunnel_gcs_forwards_both_ports_over_one_connection(self, local_registry):
         # ray status / eray resources / any raw ray.init() needs the GCS
-        # port (6379), not the dashboard's — --gcs must add a second -L to
+        # port (6379), not the dashboard's - --gcs must add a second -L to
         # the SAME ssh invocation (fleet tunnel is a single foreground
         # process, it can't spawn a second one).
         local_registry.upsert(make_record())
@@ -523,7 +523,7 @@ class TestFleetCli:
 
 class TestQrTunnelArgv:
     """qr_tunnel_argv is the primitive both `eray fleet tunnel` and
-    `eray dashboard` build their SSH forward from — a regression guard that
+    `eray dashboard` build their SSH forward from - a regression guard that
     it still produces exactly what `fleet tunnel` built inline before the
     extraction (see test_tunnel_execs_gcloud_ssh_forward above)."""
 

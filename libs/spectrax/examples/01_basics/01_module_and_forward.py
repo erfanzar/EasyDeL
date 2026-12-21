@@ -12,7 +12,7 @@ This is the hello-world for spectrax. The key ideas:
 * Parameters live inside :class:`spx.nn.Linear` / :class:`spx.nn.LayerNorm`
   leaves as :class:`spx.Parameter` cells, initialized lazily from a
   :class:`spx.Rngs` stream.
-* Modules are JAX pytrees — you can pass them through ``jit``, ``vmap``,
+* Modules are JAX pytrees - you can pass them through ``jit``, ``vmap``,
   and ``grad`` without hand-threaded ``(parameters, apply)`` tuples.
 
 Run::

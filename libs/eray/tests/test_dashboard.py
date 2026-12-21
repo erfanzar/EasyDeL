@@ -190,7 +190,7 @@ class TestDashboardLs:
         # The registry key (record.name, a launcher profile's file stem) and
         # the YAML's own `cluster_name:` field can diverge (e.g. a renamed
         # profile); the live GCE probe must key on the latter, matching
-        # `eray autoscale status`'s own `profile.cluster_name` usage —
+        # `eray autoscale status`'s own `profile.cluster_name` usage -
         # otherwise the two views can disagree about whether a cluster is up.
         config_path = tmp_path / "l1.yaml"
         config_path.write_text("cluster_name: the-real-cluster-name\n")
@@ -456,7 +456,7 @@ class TestDashboardGcs:
     def test_reuses_an_already_open_gcs_tunnel(self, local_registry):
         local_registry.upsert(make_record(name="q1", kind="qr", project="proj", zone="z"))
         # Dashboard tunnel already open too, so only the reuse path for
-        # both should be exercised — open_tunnel must not be called at all.
+        # both should be exercised - open_tunnel must not be called at all.
         for name, port in (("q1", 8265), ("q1-gcs", 6379)):
             session = tunnel_module.TunnelSession(
                 name=name, kind="qr", pid=os.getpid(), local_port=port, remote_port=port, started_ts=_LIVE_TS

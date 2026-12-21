@@ -38,7 +38,7 @@ uv run pytest tests/test_repository_soak.py --soak-iterations=1000 -q
 ```
 
 The deployment-grade path installs hash-pinned exports generated directly from
-`uv.lock` — what CI, the Dockerfiles, and `eyvan head up` use:
+`uv.lock` - what CI, the Dockerfiles, and `eyvan head up` use:
 
 ```bash
 uv export --locked --no-emit-project --no-dev -o /tmp/requirements-runtime.txt

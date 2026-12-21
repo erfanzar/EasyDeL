@@ -45,7 +45,7 @@ def _is_leaf(x: object) -> bool:
 
     Used as the ``is_leaf`` argument throughout the MPMD runtime so
     that :class:`Variable` containers (which are themselves pytrees of
-    metadata + array) are kept whole — otherwise their internal
+    metadata + array) are kept whole - otherwise their internal
     metadata leaks out as separate flat-leaf entries and breaks the
     flat-arg <-> outer-jaxpr-invar correspondence.
 

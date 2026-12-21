@@ -434,7 +434,7 @@ def flash_attention(
             cross-segment attention when multiple sequences are packed into one batch entry.
         kv_segment_ids: Optional segment IDs for keys/values [batch, seq_len_k]
         block_tables: Optional paged-KV block table [batch, max_blocks].
-            **Not supported by the Triton backend** — raises ``EjkernelRuntimeError``.
+            **Not supported by the Triton backend** - raises ``EjkernelRuntimeError``.
         normalize_output: Must be True for the Triton backend; False raises an error.
         precision: Must be ``lax.Precision.DEFAULT`` for the Triton backend.
         logits_dtype: Must be ``jnp.float32`` for the Triton backend.

@@ -15,7 +15,7 @@
 """tile-lang prim_func factories for FlashAttention-2 forward and backward.
 
 The kernels accept Q / K / V laid out as ``(B, H, N, D)`` with row-major
-strides — this matches the canonical FA2 layout from Dao et al. and avoids
+strides - this matches the canonical FA2 layout from Dao et al. and avoids
 strided gather/scatter inside the tile. The JAX glue in :mod:`._impl`
 transposes the public ``(B, N, H, D)`` layout into ``(B, H, N, D)`` before
 launch.
@@ -104,7 +104,7 @@ def make_fwd_prim_func(
 
     Args:
         batch: Static batch size baked into the kernel.
-        num_heads: Number of (Q == KV) heads — MHA only in v0.
+        num_heads: Number of (Q == KV) heads - MHA only in v0.
         seq_len_q: Query sequence length.
         seq_len_k: Key/Value sequence length.
         head_dim: Per-head feature dimension.
@@ -840,14 +840,14 @@ def make_bwd_dkdv_prim_func_full(
 
     Parallelizes over ``(k_block, kv_head, batch)``. Each CTA loads its KV
     slab once and loops over the ``G = num_heads // num_kv_heads`` query
-    heads that share it, accumulating ``dK`` / ``dV`` exclusively — so GQA
+    heads that share it, accumulating ``dK`` / ``dV`` exclusively - so GQA
     needs no atomics. The recompute re-applies ``bias`` (pre-cap),
     ``logits_soft_cap``, ``mask`` (post-cap), and the post-softmax dropout
     mask generated from the seed so the gradient matches the modified forward
     exactly.
 
     With ``normalize_output=False`` the forward returns the un-normalised
-    ``sum_j exp(s_j - m) V_j`` — whose gradient carries the extra
+    ``sum_j exp(s_j - m) V_j`` - whose gradient carries the extra
     ``-[j == argmax]`` term from differentiating the stabilising max, so the
     recompute subtracts the running max ``M`` and the ``argmax`` row is
     detected via ``u >= 1``.

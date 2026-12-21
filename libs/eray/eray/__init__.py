@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""eray — Ray-based distributed execution and scaling framework.
+"""eray - Ray-based distributed execution and scaling framework.
 
 A standalone extraction of the Ray executor stack from eFormer/EasyDeL.
 Provides distributed execution of machine learning workloads using Ray,

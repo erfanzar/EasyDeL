@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``ssm2`` alias — registration lives in ``state_space_v2._interface``."""
+"""``ssm2`` alias - registration lives in ``state_space_v2._interface``."""
 
 from ..state_space_v2._interface import state_space_v2 as ssm2
 

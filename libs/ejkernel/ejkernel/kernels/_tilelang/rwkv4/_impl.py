@@ -25,7 +25,7 @@ This module owns the full forward + backward computation graph:
   per-batch ``W`` / ``U`` gradients.
 * The public entry-point is :func:`rwkv4_tilelang`.
 
-Block-size policy: this kernel is a pure executor — it does NOT pick
+Block-size policy: this kernel is a pure executor - it does NOT pick
 ``block_c`` from shape. The caller (operation layer or interface) must
 hand in a concrete ``block_c``. All shape-aware tile choices live in
 the operation's ``heuristic_cfg`` / ``candidate_cfgs_gpu``.
@@ -218,14 +218,14 @@ def _rwkv4_init_state(k, block_c):
 
 
 def _rwkv4_init_state_fwd(k, block_c):
-    """Forward rule — inlines the primal so it can return ``None`` residuals."""
+    """Forward rule - inlines the primal so it can return ``None`` residuals."""
     B, S, C = k.shape
     out = _get_init(B, S, C, block_c, k.dtype)(k)
     return out, None
 
 
 def _rwkv4_init_state_bwd(block_c, residual, g):
-    """Backward rule for ``_rwkv4_init_state`` — gradients are zero."""
+    """Backward rule for ``_rwkv4_init_state`` - gradients are zero."""
     del block_c, residual, g
     return (None,)
 
@@ -256,7 +256,7 @@ def _rwkv4_core(w, u, k, v, state0, block_c):
 
 
 def _rwkv4_fwd(w, u, k, v, state0, block_c):
-    """Custom VJP forward rule — also materialises ``Hscan`` for the backward.
+    """Custom VJP forward rule - also materialises ``Hscan`` for the backward.
 
     Returns:
         Primal outputs ``(wkv, sf)`` and residuals ``(w, u, k, v, hscan)``.
@@ -268,7 +268,7 @@ def _rwkv4_fwd(w, u, k, v, state0, block_c):
 
 
 def _rwkv4_bwd(block_c, residual, g):
-    """Custom VJP backward rule — reverse-time adjoint scan.
+    """Custom VJP backward rule - reverse-time adjoint scan.
 
     Runs the backward kernel then reduces per-batch ``dW_p`` / ``dU_p``
     over the batch dimension.
@@ -316,14 +316,14 @@ def rwkv4_tilelang(
 
     Args:
         w: ``(C,)`` time-decay (in log space, used as ``-exp(w)`` internally
-            by the canonical RWKV-4 formulation — the tile-lang kernel uses
+            by the canonical RWKV-4 formulation - the tile-lang kernel uses
             ``w`` directly because the XLA reference also feeds it in the
             additive log-space form).
         u: ``(C,)`` time-mix bonus.
         k, v: ``(B, S, C)`` keys / values.
         state: optional ``(B, 3, C)`` initial state ``(alpha, beta, eps)``;
             defaults to zeros with ``eps = -1e30``.
-        block_c: keyword-only tile size along ``C``. **Required** — chosen
+        block_c: keyword-only tile size along ``C``. **Required** - chosen
             by the operation layer (``RWKV4Config.block_c``); the kernel
             does not pick this.
 

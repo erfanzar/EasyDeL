@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`eray fleet` — stateful cluster registry and reconciliation.
+"""`eray fleet` - stateful cluster registry and reconciliation.
 
 The registry (local file or GCS object, see ``eray fleet init``) remembers
 every managed cluster: its stable node name, current queued resource,
@@ -324,10 +324,10 @@ def _fleet_tunnel(name, port, local_port, forward_gcs, gcs_port, gcs_local_port)
 
     record = ClusterRegistry.from_config().get(name)
     if record is None:
-        raise click.ClickException(f"unknown cluster {name!r} — `eray fleet add` it first.")
+        raise click.ClickException(f"unknown cluster {name!r} - `eray fleet add` it first.")
     if record.kind != "qr":
         raise click.ClickException(
-            f"{name!r} is a {record.kind}-kind cluster, not a QR-managed TPU pod — "
+            f"{name!r} is a {record.kind}-kind cluster, not a QR-managed TPU pod - "
             f"use `eray dashboard open {name}` instead."
         )
     if not (record.project and record.zone):
@@ -424,7 +424,7 @@ def _emit_result(result: dict, as_json: bool) -> None:
         click.echo(json_lib.dumps(result, indent=2))
         return
     state = result["state"]
-    line = f"{result['name']}: {state}" + (f" — {result['detail']}" if result.get("detail") else "")
+    line = f"{result['name']}: {state}" + (f" - {result['detail']}" if result.get("detail") else "")
     if state in ("HEALTHY", "CONNECTED"):
         success(line)
     else:

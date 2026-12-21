@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Qwen 2.5 — written **once**, runs under SPMD or MPMD via :func:`spectrax.run`.
+"""Qwen 2.5 - written **once**, runs under SPMD or MPMD via :func:`spectrax.run`.
 
 Mirrors :mod:`examples.models.llama` in layout: a single :class:`Qwen`
 top-level model assembled from :class:`QwenEmbed`, a list of
@@ -14,11 +14,11 @@ the chain composes cleanly with
 Qwen 2.5 differs from Llama 3 in three architectural details that
 are exercised here:
 
-* **QKV bias** — the q/k/v projections carry a learned bias while
+* **QKV bias** - the q/k/v projections carry a learned bias while
   the output projection and the FFN projections remain bias-free.
-* **RoPE theta** — Qwen 2.5 uses a larger rotary base
+* **RoPE theta** - Qwen 2.5 uses a larger rotary base
   (``theta=1_000_000``) than Llama 3's ``500_000``.
-* **Tied embeddings** — Qwen 2.5 ties input/output embeddings for
+* **Tied embeddings** - Qwen 2.5 ties input/output embeddings for
   the smaller sizes and leaves them untied for the larger ones; for
   simplicity (and to keep parity with
   :class:`examples.models.llama.Llama3`) this file keeps them
@@ -116,7 +116,7 @@ def _apply_rope(x, cos, sin):
 
 
 class QwenBlock(spx.Module):
-    """One Qwen 2.5 transformer block — RoPE + GQA attention (with QKV bias) + SwiGLU FFN.
+    """One Qwen 2.5 transformer block - RoPE + GQA attention (with QKV bias) + SwiGLU FFN.
 
     ``forward(x)`` is single-argument (RoPE tables are computed
     inside the block from ``x.shape``), so the block composes
@@ -129,7 +129,7 @@ class QwenBlock(spx.Module):
     supported natively (``n_kv_heads < n_heads``).
 
     Unlike :class:`examples.models.llama.Llama3Block`, the q/k/v
-    projections carry a learned bias — this is the defining knob of
+    projections carry a learned bias - this is the defining knob of
     Qwen 2's attention. The output projection and both FFN
     projections remain bias-free.
     """
@@ -225,10 +225,10 @@ class QwenLMHead(spx.Module):
 
 
 class Qwen(spx.Module):
-    """Qwen 2.5 transformer — ``embed -> blocks[*] -> head``.
+    """Qwen 2.5 transformer - ``embed -> blocks[*] -> head``.
 
     Top-level model written **once** and used everywhere. The same
-    class runs under SPMD or MPMD, for training or inference — no
+    class runs under SPMD or MPMD, for training or inference - no
     pipeline-aware code lives in this file.
 
     :func:`spectrax.run` auto-splits :attr:`blocks` across pipeline

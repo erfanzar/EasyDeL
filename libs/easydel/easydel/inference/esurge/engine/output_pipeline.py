@@ -26,7 +26,7 @@ interval-gated incremental detokenization, the per-request
 :class:`DelegatingParser` drive, stop-string trimming (raw or parsed
 domain), completion/metrics updates, and terminal finalization. Stop-string
 matches are forwarded to the scheduler through the injected
-``on_stop_strings`` callback — the worker never takes the scheduler lock.
+``on_stop_strings`` callback - the worker never takes the scheduler lock.
 """
 
 from __future__ import annotations
@@ -773,7 +773,7 @@ class OutputPipeline:
         text recorded in ``rd.decoder_visible_text`` so the streaming
         client never sees retracted (post-stop) tokens. ``fallback_delta``
         is used only when the visible text equals the accumulated text
-        (no trimming happened) — otherwise it would replay text that was
+        (no trimming happened) - otherwise it would replay text that was
         just cut off.
 
         Args:
@@ -859,7 +859,7 @@ class OutputPipeline:
         (b) a reasoning parser is wired up via the request's
         ``DelegatingParser``, stop strings should match only against the
         *visible content* the reasoning parser has emitted, not the raw
-        accumulated text — so a stop sequence that happens to occur inside
+        accumulated text - so a stop sequence that happens to occur inside
         an open chain-of-thought block does not prematurely terminate the
         request.
 
@@ -893,13 +893,13 @@ class OutputPipeline:
 
         Two operating regimes:
 
-        * **Stop in raw domain** (default) — apply :meth:`_apply_stop_string_policy`
+        * **Stop in raw domain** (default) - apply :meth:`_apply_stop_string_policy`
           to the accumulated text *before* feeding it to
           :meth:`_run_output_parsers`, so the reasoning/tool parsers only see
           text up to the stop boundary. Stop strings can match anywhere,
           including inside reasoning blocks.
         * **Stop in parsed domain** (when
-          :meth:`_stop_strings_ignore_reasoning` is True) — run the
+          :meth:`_stop_strings_ignore_reasoning` is True) - run the
           parsers first, then apply the stop policy to the parser's
           ``accumulated_content`` so reasoning blocks shield their text from
           stop-string matching.
@@ -917,8 +917,8 @@ class OutputPipeline:
                 EOS / length / abort). Forces the parser into final mode.
 
         Returns:
-            ``(parsed, visible_text, visible_delta, stop_hit, stop_reason)``
-            — the parser-output dict (with content/reasoning/tool fields),
+            ``(parsed, visible_text, visible_delta, stop_hit, stop_reason)`` -
+            the parser-output dict (with content/reasoning/tool fields),
             the post-policy visible text and delta, a stop-hit flag, and
             the matched stop string (or ``None``).
         """
@@ -969,8 +969,8 @@ class OutputPipeline:
 
         The :class:`DelegatingParser` instance held in ``rd`` chains a
         reasoning parser and a tool-call parser; this method picks the
-        right entry point — ``process_delta`` for streaming updates,
-        ``process_final`` for terminal ones — and threads the previous
+        right entry point - ``process_delta`` for streaming updates,
+        ``process_final`` for terminal ones - and threads the previous
         ``parser_previous_text`` / ``parser_previous_token_ids`` so the
         parser can compute cumulative state correctly. After invocation
         those previous-* slots are advanced in ``rd``.
@@ -1381,7 +1381,7 @@ class OutputPipeline:
         onto the parent :class:`RequestOutput` (``ro``) because that's the
         view streaming clients see. The first-sample branch also computes
         an ``effective_delta`` against ``ro.accumulated_text`` to guarantee
-        clients always observe a strictly-growing visible text — useful
+        clients always observe a strictly-growing visible text - useful
         when stop-string trimming or reasoning-block retraction would
         otherwise produce a non-monotonic delta.
 
@@ -1641,7 +1641,7 @@ class OutputPipeline:
         tokenizer overhead. Stop-string matches discovered during parsing
         are forwarded back to the scheduler via the injected
         ``on_stop_strings`` callback so the engine can mark the request
-        finished on the next iteration — this worker never takes the
+        finished on the next iteration - this worker never takes the
         scheduler lock. Scheduler-side finished requests that arrive
         without a terminal :class:`EngineCoreOutput` are closed out via
         :meth:`_finish_request_from_scheduler_signal`.

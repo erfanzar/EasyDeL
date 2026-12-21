@@ -17,14 +17,14 @@
 The overlap loop's throughput contract is that step ``N+1`` is *dispatched*
 (``execute_model_async``) before step ``N`` is *drained*
 (``wait_for_execution``) whenever the runner reports deferred dispatch is
-safe — otherwise every decode token is serialized on a host round trip. Its
+safe - otherwise every decode token is serialized on a host round trip. Its
 correctness contract is that a drain failure after the scheduler has already
 advanced (a next step was scheduled and possibly dispatched) must abort the
 loop, never retry: retrying with an unexecuted prefetched batch corrupts
 scheduler/runner state.
 
 These tests run the real :class:`EngineLoop` against a scripted engine core
-and runner recording call order — no model, no device work. They lock the
+and runner recording call order - no model, no device work. They lock the
 loop-shape invariants established by the EngineLoop extraction refactor.
 """
 

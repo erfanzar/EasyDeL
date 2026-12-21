@@ -12,22 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang prim_funcs for grouped matmul v3 — forward and four backward kernels.
+"""TileLang prim_funcs for grouped matmul v3 - forward and four backward kernels.
 
 The five factory functions correspond to distinct compilation units:
 
-* :func:`make_fwd_prim_func` — forward GEMM with optional scale, bias,
+* :func:`make_fwd_prim_func` - forward GEMM with optional scale, bias,
   and existing-output accumulation.
-* :func:`make_lhs_bwd_prim_func` — gradient w.r.t. ``lhs``
+* :func:`make_lhs_bwd_prim_func` - gradient w.r.t. ``lhs``
   (``dLhs = dY @ rhs^T * scale``).
-* :func:`make_rhs_bwd_prim_func` — gradient w.r.t. ``rhs``
+* :func:`make_rhs_bwd_prim_func` - gradient w.r.t. ``rhs``
   (``dRhs[g] = lhs[g_rows]^T @ dY[g_rows] * scale[g]``).
-* :func:`make_scale_bwd_prim_func` — gradient w.r.t. ``rhs_scale``.
-* :func:`make_bias_bwd_prim_func` — gradient w.r.t. ``rhs_bias``
+* :func:`make_scale_bwd_prim_func` - gradient w.r.t. ``rhs_scale``.
+* :func:`make_bias_bwd_prim_func` - gradient w.r.t. ``rhs_bias``
   (column-wise row-sum of ``dY`` per group).
 
 Grid layout (forward kernel):
-    ``Kernel(G, ceil(m/BM), ceil(n/BN))`` — one block per
+    ``Kernel(G, ceil(m/BM), ceil(n/BN))`` - one block per
     (group, m-tile, n-tile) triplet.  Pipelining: 2-stage software pipeline
     on the k-reduction loop.
 
@@ -107,8 +107,8 @@ def make_fwd_prim_func(
         with axis names ``(gx, by, bx)``.
 
     Shared memory per block:
-        ``Xs (BM, BK)`` — lhs tile in ``ts``
-        ``Ws (BK, BN)`` — rhs tile in ``ts``
+        ``Xs (BM, BK)`` - lhs tile in ``ts``
+        ``Ws (BK, BN)`` - rhs tile in ``ts``
 
     Fragment registers per block:
         ``C (BM, BN)`` float32 accumulator.

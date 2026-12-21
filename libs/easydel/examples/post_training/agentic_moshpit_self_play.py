@@ -17,17 +17,17 @@
 Trains a model through self-play: the model plays three roles simultaneously
 using different system prompts:
 
-1. **Questioner** — Generates challenging questions on a given topic.
+1. **Questioner** - Generates challenging questions on a given topic.
    Uses ``enable_thinking=False`` to produce clean question text without
    internal reasoning tokens.
-2. **Solver** — Reasons through the problem over multiple turns, optionally
+2. **Solver** - Reasons through the problem over multiple turns, optionally
    using tools (Python code execution). Thinking is preserved in the
    training signal so the model learns the full reasoning chain.
-3. **Verifier** — Grades the solver's answer on a 0-10 scale returned
+3. **Verifier** - Grades the solver's answer on a 0-10 scale returned
    inside ``<reward>N</reward>`` tags. Uses ``enable_thinking=False``
    to produce a clean structured score.
 
-No dataset is required — questions are generated on-the-fly from the
+No dataset is required - questions are generated on-the-fly from the
 topic string. This creates an infinite curriculum that naturally adapts
 as the model improves.
 

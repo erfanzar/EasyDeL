@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang reduce-scatter matmul — single-device fallback implementation.
+"""TileLang reduce-scatter matmul - single-device fallback implementation.
 
 This module provides a compatible API for the reduce-scatter-matmul collective
 but does **not** implement a real multi-device ring.  The current implementation
@@ -20,7 +20,7 @@ performs a single-device dense matmul (``x @ y.T``) and returns the full result
 without any scatter/reduce communication.
 
 Limitations:
-  * ``axis_name`` must be ``None`` or ``"__tp_dummy__"`` — real collective
+  * ``axis_name`` must be ``None`` or ``"__tp_dummy__"`` - real collective
     communication is not wired through TVM-FFI.
   * ``tp_size`` must be ``None`` or 1.
   * ``collective_id`` must be ``None`` or 0.
@@ -63,10 +63,10 @@ def reduce_scatter_matmul(
     (scatter/reduce) are **not** implemented.
 
     Args:
-        x: ``[m, k_shard]`` float — left operand.
-        y: ``[n, k_shard]`` float — right operand (transposed internally).
+        x: ``[m, k_shard]`` float - left operand.
+        y: ``[n, k_shard]`` float - right operand (transposed internally).
         axis_name: JAX parallel axis name for the collective.  Must be ``None``
-            or ``"__tp_dummy__"`` — any other value raises an error.
+            or ``"__tp_dummy__"`` - any other value raises an error.
         bm: Tile size in the ``m`` dimension (default 128); must be positive.
         bn: Tile size in the ``n`` dimension (default 128); must be positive.
         bk: Tile size in the ``k`` dimension (default 128); must be positive.
@@ -75,7 +75,7 @@ def reduce_scatter_matmul(
         precision: JAX precision.  Must be ``jax.lax.Precision.DEFAULT``.
 
     Returns:
-        ``[m, n]`` float — the full matmul result (no scatter applied).
+        ``[m, n]`` float - the full matmul result (no scatter applied).
 
     Raises:
         EjkernelRuntimeError: if any unsupported argument value is passed.

@@ -7,14 +7,14 @@
 Defines the four building blocks every spectrax pipeline schedule
 emits or inherits:
 
-* :class:`Phase` — enum of action kinds (``FWD``, ``BWD``, ``BWD_I``,
+* :class:`Phase` - enum of action kinds (``FWD``, ``BWD``, ``BWD_I``,
   ``BWD_W``).
-* :class:`Action` — one ``(phase, microbatch, virtual_stage)`` event
+* :class:`Action` - one ``(phase, microbatch, virtual_stage)`` event
   scheduled on one stage at one time step.
-* :class:`FusedTask` — a steady-state pair of actions a runtime can
+* :class:`FusedTask` - a steady-state pair of actions a runtime can
   dispatch as a single jitted call (1F1B's ``FWD/BWD`` pair, or
   zero-bubble's ``BWD_I/BWD_W`` pair).
-* :class:`Schedule` — the ABC that concrete schedules subclass; it
+* :class:`Schedule` - the ABC that concrete schedules subclass; it
   holds ``microbatches`` and the optional ``lazy_bwd_batching`` flag,
   plus default implementations of the virtual-stage hooks
   (:meth:`Schedule.virtual_stages_per_rank`,
@@ -34,11 +34,11 @@ from typing import Literal
 class Phase(Enum):
     """Action phase: what the stage is computing.
 
-    * :attr:`FWD` — forward pass on a microbatch's activations.
-    * :attr:`BWD` — full backward pass (both input-grad and
+    * :attr:`FWD` - forward pass on a microbatch's activations.
+    * :attr:`BWD` - full backward pass (both input-grad and
       weight-grad fused).
-    * :attr:`BWD_I` — input-grad only (zero-bubble split).
-    * :attr:`BWD_W` — weight-grad only (zero-bubble split).
+    * :attr:`BWD_I` - input-grad only (zero-bubble split).
+    * :attr:`BWD_W` - weight-grad only (zero-bubble split).
     """
 
     FWD = "fwd"
@@ -118,7 +118,7 @@ class FusedTask:
         :meth:`split` to recover the original pair.
 
         Returns:
-            ``(self.fwd, self.bwd)`` — the two halves of the fused
+            ``(self.fwd, self.bwd)`` - the two halves of the fused
             task in the order they would have run unfused.
         """
         return (self.fwd, self.bwd)
@@ -138,11 +138,11 @@ class Schedule(ABC):
     multiple *logical* stages to each physical rank. The runtime needs
     three schedule-specific pieces of information to execute them:
 
-    * :meth:`virtual_stages_per_rank` — how many logical stages each
+    * :meth:`virtual_stages_per_rank` - how many logical stages each
       rank hosts. Flat schedules return 1.
-    * :meth:`logical_at` — given ``(rank, virt)``, which logical
+    * :meth:`logical_at` - given ``(rank, virt)``, which logical
       stage's parameters live there.
-    * :meth:`next_logical_loc` — after this ``(rank, virt)`` produces
+    * :meth:`next_logical_loc` - after this ``(rank, virt)`` produces
       an activation, which ``(rank, virt)`` consumes it next (or
       ``None`` if this is the terminal stage).
 
@@ -261,7 +261,7 @@ class Schedule(ABC):
 
         Returns:
             The downstream ``(rank, virt)`` location, or ``None`` if
-            this position is terminal — its output feeds ``loss_fn``
+            this position is terminal - its output feeds ``loss_fn``
             directly.
         """
         if rank + 1 < n_stages:
@@ -319,7 +319,7 @@ class Schedule(ABC):
 
         ``0.0`` means perfectly packed; ``1.0`` means nothing runs.
         Useful for comparing schedules at the same
-        ``(n_stages, microbatches)`` — e.g. seeing that
+        ``(n_stages, microbatches)`` - e.g. seeing that
         :class:`ZeroBubbleH1` shrinks the bubble of :class:`Std1F1B`,
         or that :class:`InterleavedH1` shrinks both with virtual
         stages.

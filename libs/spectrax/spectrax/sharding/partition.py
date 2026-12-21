@@ -12,26 +12,26 @@ metadata (carried on :class:`~spectrax.core.variable.Variable` and
 
 It handles four distinct responsibilities:
 
-1. **Spec extraction** — :func:`get_partition_spec`,
+1. **Spec extraction** - :func:`get_partition_spec`,
    :func:`get_named_sharding`, :func:`extract_shardings`,
    :func:`extract_sharding_structure` walk a module's variables,
    read their ``axis_names``/``sharding`` metadata, and produce
    a tree of ``PartitionSpec`` or ``NamedSharding`` objects.
 
-2. **Constraint application** — :func:`with_sharding_constraint`
+2. **Constraint application** - :func:`with_sharding_constraint`
    and :func:`lax_reshard` wrap :func:`jax.lax.with_sharding_constraint`
    with MPMD awareness: on an :class:`~spectrax.runtime.types.mesh.MpMdMesh`
    the constraint is targeted at the *stage-local* sub-mesh, never
    the full pipeline mesh, so a constraint on rank-2 doesn't try to
    shard onto ranks 0/1's devices.
 
-3. **Spec sanitization** — :func:`sanitize_partition_spec_for_mesh_and_shape`
+3. **Spec sanitization** - :func:`sanitize_partition_spec_for_mesh_and_shape`
    and :func:`get_corrected_named_sharding` drop mesh axes that
    don't exist on the active mesh or that don't divide the tensor's
    shape evenly, so the same spec can be reused across meshes of
    different sizes without per-call validation.
 
-4. **Pattern matching / utility** — :func:`match_partition_rules`
+4. **Pattern matching / utility** - :func:`match_partition_rules`
    resolves regex-keyed partition rules against tree paths;
    :func:`make_shard_and_gather_fns` builds parallel shard/gather
    pytrees for use in checkpointing.
@@ -110,7 +110,7 @@ def with_partitioning(
     Returns a callable with the same ``(key, shape, dtype) -> Array``
     signature as the wrapped initializer. After invocation, the
     returned array also has an ``_spx_sharding`` attribute set to the
-    normalized :class:`Sharding` derived from ``axis_names`` — this is
+    normalized :class:`Sharding` derived from ``axis_names`` - this is
     the channel through which constructors that *don't* take a
     ``sharding=`` keyword still pick up sharding metadata. The same
     attribute is set on the wrapper itself so callers can introspect
@@ -1049,7 +1049,7 @@ def _resolve_constraint_target(
     miscompile.
 
     Args:
-        arr: The array being constrained — used for the existing-sharding
+        arr: The array being constrained - used for the existing-sharding
             and shape-based fallbacks.
         mesh: The mesh to resolve against (any SpectraX or JAX flavor).
         stage: Explicit stage selector.
@@ -1172,7 +1172,7 @@ def with_sharding_constraint(
     full pipeline mesh. Passing ``ignore_mpmd=True`` makes MPMD meshes
     an explicit no-op while still constraining normally on SPMD meshes.
 
-    The function also accepts pytrees of arrays — a single sharding is
+    The function also accepts pytrees of arrays - a single sharding is
     broadcast to every leaf via :func:`lax_reshard`. Specs are sanitized
     (mesh-axis-filtered, shape-divisibility-checked) before being
     passed to JAX so the same call can run on different mesh shapes
@@ -1185,7 +1185,7 @@ def with_sharding_constraint(
             anything iterable that can be wrapped as a ``PartitionSpec``.
         mesh: Optional explicit mesh; defaults to the active SpectraX /
             JAX mesh context.
-        stage: Optional MPMD stage selector — see
+        stage: Optional MPMD stage selector - see
             :func:`_resolve_constraint_target`.
         stage_mesh: Optional pre-built stage-local mesh.
         metadata: Optional variable metadata used for stage inference.
@@ -1346,10 +1346,10 @@ def lax_reshard(
 
     Two calling conventions:
 
-    * **Single spec, broadcast** — pass a :class:`PartitionSpec` /
+    * **Single spec, broadcast** - pass a :class:`PartitionSpec` /
       :class:`NamedSharding` / ``None`` / list-of-axis-names; it is
       applied to every array leaf in ``arr``.
-    * **Per-leaf pytree** — pass a pytree of specs whose structure
+    * **Per-leaf pytree** - pass a pytree of specs whose structure
       matches ``arr``; each leaf gets its own constraint.
 
     The is-leaf detection is :func:`_is_single_sharding_spec`. Non-array
@@ -1659,26 +1659,26 @@ def make_shard_and_gather_fns(
     Returns a pair of pytrees with the same structure as
     ``partition_specs``:
 
-    * **shard fns** — each leaf is a callable ``(x) -> x_sharded`` that
+    * **shard fns** - each leaf is a callable ``(x) -> x_sharded`` that
       :func:`jax.device_put`\\s its argument onto the resolved
       :class:`NamedSharding` (with per-call shape sanitization).
-    * **gather fns** — each leaf is a callable ``(x) -> x_replicated``
+    * **gather fns** - each leaf is a callable ``(x) -> x_replicated``
       that :func:`jax.device_put`\\s onto the same mesh but with a
       fully-replicated :class:`PartitionSpec`.
 
     Pair these with :func:`jax.tree.map` over a model state to push
     parameters into a sharded layout (or pull them back to a single
-    process) — typical use is checkpoint save / load.
+    process) - typical use is checkpoint save / load.
 
     Args:
         partition_specs: Pytree of :class:`PartitionSpec` (typically
             produced by :func:`get_partition_spec` or
             :func:`match_partition_rules`).
-        mesh: The target mesh. Required — raises :class:`ValueError`
+        mesh: The target mesh. Required - raises :class:`ValueError`
             if ``None`` because shard/gather both need a concrete mesh.
 
     Returns:
-        ``(shard_fns, gather_fns)`` — two pytrees of callables.
+        ``(shard_fns, gather_fns)`` - two pytrees of callables.
 
     Raises:
         ValueError: If ``mesh`` is ``None``.

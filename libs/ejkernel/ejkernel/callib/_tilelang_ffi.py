@@ -379,7 +379,7 @@ def build_tilelang_ffi_call(
     The wrapped callable accepts the runtime input arrays positionally and
     returns the output arrays whose shapes / dtypes match ``output_shape_dtype``.
     The underlying ``@T.prim_func`` must declare ALL buffers (inputs followed
-    by outputs) since ``out_idx=None`` is forced internally — JAX preallocates
+    by outputs) since ``out_idx=None`` is forced internally - JAX preallocates
     the output buffers and passes them by reference.
 
     Args:

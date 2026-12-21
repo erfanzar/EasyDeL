@@ -1448,12 +1448,12 @@ def build_bucket_loader(
         batch = inner_collator(rows)
         if isinstance(batch, (list, tuple)) and not batch:
             raise ValueError(
-                f"Bucket {bucket_name!r}: dataloader produced an empty batch — the bucket's data "
+                f"Bucket {bucket_name!r}: dataloader produced an empty batch - the bucket's data "
                 "source yielded no rows (exhausted, or its row iteration is failing upstream)."
             )
         if isinstance(batch, (list, tuple)) and batch and isinstance(batch[0], dict) and not batch[0]:
             raise ValueError(
-                f"Bucket {bucket_name!r}: dataloader rows are EMPTY dicts — the source's columns were "
+                f"Bucket {bucket_name!r}: dataloader rows are EMPTY dicts - the source's columns were "
                 f"stripped upstream. raw rows sample: {repr(rows[:2])[:500]!s}"
             )
         if isinstance(batch, (list, tuple)) and batch and isinstance(batch[0], dict):
@@ -1463,14 +1463,14 @@ def build_bucket_loader(
         ids = batch.get("input_ids") if isinstance(batch, dict) else None
         if isinstance(batch, dict) and ids is None:
             raise ValueError(
-                f"Bucket {bucket_name!r}: collated batch has no 'input_ids' (keys={sorted(batch.keys())[:8]}) — "
+                f"Bucket {bucket_name!r}: collated batch has no 'input_ids' (keys={sorted(batch.keys())[:8]}) - "
                 f"the bucket's dataset is not tokenized/packed. raw rows sample: {repr(rows[:1])[:600]!s}"
             )
         if ids is not None and hasattr(ids, "shape") and len(ids.shape) >= 2 and int(ids.shape[-1]) != expected_len:
             raise ValueError(
                 f"Bucket {bucket_name!r}: collated sequence length {int(ids.shape[-1])} != bucket "
                 f"max_length {expected_len}. This trainer flavor's collator does not repack to the "
-                "bucket length — provide a bucket dataset pre-packed/padded to the bucket's max_length."
+                "bucket length - provide a bucket dataset pre-packed/padded to the bucket's max_length."
             )
         return batch
 

@@ -618,7 +618,7 @@ def _maybe_tpu_predecode_once_matmul(
     ``dot_general`` matmul.  The dense weight is cached across calls so
     subsequent invocations only pay the cost of the matmul.
 
-    Returns ``None`` when the path is inapplicable — e.g. when any of
+    Returns ``None`` when the path is inapplicable - e.g. when any of
     ``w``/``scales``/``zeros`` are JAX tracers (indicating JIT-traced weights
     that cannot be pre-decoded), or when the import of the predecode helper
     fails. In all these cases the caller should fall back to the fused kernel
@@ -1776,7 +1776,7 @@ def _quantized_matmul_impl(
         mode: Quantization mode string.
         axis: Resolved quantization axis (must be ``"row"`` or ``"col"``; see
             ``resolve_runtime_axis_and_transpose``). Callers must pass this
-            explicitly — passing ``None`` raises ``ValueError``.
+            explicitly - passing ``None`` raises ``ValueError``.
         gemv_mode: GEMV kernel selection mode (``"auto"``, ``"on"``, ``"off"``).
         revsplit_k: Reverse split-K mode (``"auto"``, ``"on"``, ``"off"``).
         revsplit_k_parts: Number of parts for reverse split-K.

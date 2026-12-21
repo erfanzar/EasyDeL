@@ -155,7 +155,7 @@ npm --prefix dashboard test
 npm --prefix dashboard run build
 ```
 
-See [Contributing — Dashboard](../CONTRIBUTING.md#running-the-tests) for the
+See [Contributing - Dashboard](../CONTRIBUTING.md#running-the-tests) for the
 same checks and their purpose.
 
 ## Raw manifest order

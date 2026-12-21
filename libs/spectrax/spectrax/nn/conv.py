@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Convolution layers — direct and transposed, ranks 1/2/3.
+"""Convolution layers - direct and transposed, ranks 1/2/3.
 
 The dispatch matrix exposes one concrete class per spatial rank
 (:class:`Conv1d`, :class:`Conv2d`, :class:`Conv3d`,
@@ -11,7 +11,7 @@ The dispatch matrix exposes one concrete class per spatial rank
 infers the rank from its ``kernel_size`` argument (mirroring the
 ``flax.nnx.Conv`` API).
 
-All layers share a common implementation in two private bases —
+All layers share a common implementation in two private bases -
 :class:`_ConvND` for direct convolutions and :class:`_ConvTransposeND`
 for the transpose. Both store the kernel and bias as
 :class:`~spectrax.Parameter` s and delegate the actual computation to
@@ -60,7 +60,7 @@ def _tup(x: int | Sequence[int], n: int) -> tuple[int, ...]:
     Args:
         x: Either a single ``int`` (broadcast) or any sequence of
             ``n`` ints.
-        n: Required length of the resulting tuple — equal to the
+        n: Required length of the resulting tuple - equal to the
             spatial rank of the layer.
 
     Returns:
@@ -82,7 +82,7 @@ class _ConvND(Module):
 
     Concrete subclasses (:class:`Conv1d`, :class:`Conv2d`,
     :class:`Conv3d`) only need to set the class-level :attr:`_N` to
-    the spatial rank — everything else (parameter allocation,
+    the spatial rank - everything else (parameter allocation,
     deferred shape resolution, forward dispatch) lives here.
 
     The kernel has shape ``(*kernel_size, in_channels // groups,
@@ -333,7 +333,7 @@ class _ConvTransposeND(Module):
 
     Concrete subclasses set :attr:`_N` to the spatial rank. Unlike the
     direct convolution there is no ``groups`` parameter, and the
-    kernel layout is ``(*kernel_size, in_channels, out_channels)`` —
+    kernel layout is ``(*kernel_size, in_channels, out_channels)`` -
     no groups divisor on the input axis.
 
     Delegates to :func:`spectrax.functional.conv_transpose` for the

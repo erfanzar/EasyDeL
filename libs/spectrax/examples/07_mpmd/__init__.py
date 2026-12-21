@@ -1,1 +1,1 @@
-"""MPMD examples — training, inference, decode, schedulers, fused tasks, stage assignment."""
+"""MPMD examples - training, inference, decode, schedulers, fused tasks, stage assignment."""

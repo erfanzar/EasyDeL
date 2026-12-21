@@ -33,12 +33,12 @@ KV cache layout:
     format before inserting into the cache.
 
 Algorithm (per sequence):
-    **Phase 1 — KV cache update**:
+    **Phase 1 - KV cache update**:
         Iterate over ``num_q_blocks`` query blocks; for each block, compute
         the destination ``write_start + q_off`` in the flat cache view and
         copy the merged K/V slice there (masked to valid tokens).
 
-    **Phase 2 — Online-softmax attention**:
+    **Phase 2 - Online-softmax attention**:
         Iterate over ``num_kv_blocks`` KV blocks; for each block:
 
         1. Gather ``kvblocks`` pages from the updated cache.

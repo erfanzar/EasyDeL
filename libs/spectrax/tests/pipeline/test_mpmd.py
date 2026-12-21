@@ -415,8 +415,8 @@ def test_mpmd_jit_marker_fn_forward(mpmd_mesh):
     """``sxjit`` decorator on a pure-Python function with markers.
 
     Verifies the model-agnostic marker-function forward path. The
-    decorated function can be any callable — Module, raw pytree, or
-    pure JAX — as long as it inserts :func:`sxstage_iter`
+    decorated function can be any callable - Module, raw pytree, or
+    pure JAX - as long as it inserts :func:`sxstage_iter`
     markers between logical stages.
     """
     model = _Block(_D, rngs=spx.Rngs(0)), _Block(_D, rngs=spx.Rngs(1))

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek Attention (DSA) forward pass — XLA reference implementation.
+"""DeepSeek Attention (DSA) forward pass - XLA reference implementation.
 
 Implements DeepSeek Sparse Attention from DeepSeek-V3.2 on top of MLA.
 Follows the same tensor conventions as flash_mla:

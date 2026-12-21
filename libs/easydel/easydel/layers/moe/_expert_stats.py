@@ -18,7 +18,7 @@ Expert-parallel shards own a contiguous block of the expert axis
 (``roll_to_expert_id = experts_per_shard * expert_shard_id`` in
 ``_moe_module.py``), so a shard's grouped-matmul work is the token count of its
 block. Nothing in the runtime measured that, which made it impossible to say
-whether routing skew was costing anything — or what an expert-placement change
+whether routing skew was costing anything - or what an expert-placement change
 would be worth.
 
 This records the per-expert token histogram that the fused path *already*
@@ -275,7 +275,7 @@ class ExpertLoadRecorder:
 def shard_loads(counts: np.ndarray, ep_size: int) -> np.ndarray:
     """Token load per EP shard under the runtime's contiguous-block placement.
 
-    Shard ``d`` owns experts ``[d*E/ep, (d+1)*E/ep)`` — see
+    Shard ``d`` owns experts ``[d*E/ep, (d+1)*E/ep)`` - see
     ``build_ep_traffic_matrix`` and ``local_permute``, both of which derive
     ownership by integer division on the expert index.
     """
@@ -288,7 +288,7 @@ def shard_loads(counts: np.ndarray, ep_size: int) -> np.ndarray:
 
 
 def shard_active_experts(counts: np.ndarray, ep_size: int) -> np.ndarray:
-    """Non-empty experts per EP shard — the quantity that sets grouped-matmul cost.
+    """Non-empty experts per EP shard - the quantity that sets grouped-matmul cost.
 
     Measured on v5p (int4 expert path, DeepSeek-V4 shapes): grouped-matmul time
     is flat in a shard's TOKEN count (0.85x-2.0x load at fixed buffer height all
@@ -354,7 +354,7 @@ def active_expert_load_recorder() -> ExpertLoadRecorder | None:
 def record_expert_load(ep_size: int = 1, max_records: int = 200_000) -> tp.Iterator[ExpertLoadRecorder]:
     """Scope that captures every fused-MoE router histogram.
 
-    Calibration only — the histograms leave the device through
+    Calibration only - the histograms leave the device through
     ``jax.debug.callback``, which serializes the step. Do not wrap a
     throughput measurement in this.
 

@@ -61,7 +61,7 @@ def _dummy_batch(batch: int, d: int, step: int):
 
 
 def build_params(n_stages: int, d: int, key: jax.Array):
-    """Return a flat tuple of (W, b) pairs — one per stage.
+    """Return a flat tuple of (W, b) pairs - one per stage.
 
     Args:
         n_stages: Number of pipeline stages.
@@ -241,7 +241,7 @@ def bench_single_device(params, d: int, batch: int, iters: int):
 
 
 def main(argv: list[str] | None = None):
-    """CLI entry point — parse args, run benchmarks, print table."""
+    """CLI entry point - parse args, run benchmarks, print table."""
     parser = argparse.ArgumentParser(description="sxjit vs SPMD benchmark")
     parser.add_argument("--n-stages", type=int, default=4)
     parser.add_argument("--d-model", type=int, default=512)

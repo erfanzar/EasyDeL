@@ -21,7 +21,7 @@ rather than intuition (autoresearch on TPU v5, 2026-08-03):
   of XLA's plain BF16 matmul. This is not a hardware ceiling or a general
   limit on Pallas: newer kernels/tiles require fresh device-time comparisons.
 * XLA fuses ``w_q.astype(bf16)`` into the matmul's weight stream, so the
-  decode path stays bandwidth-bound on the *packed* bytes — but **any**
+  decode path stays bandwidth-bound on the *packed* bytes - but **any**
   arithmetic on the weight before the dot (scale folds, reshapes) breaks the
   fusion and materializes the dequantized weight.
 * XLA emits the native int8 MXU path (459 TOPS/core on v5, 2x bf16) for
@@ -38,12 +38,12 @@ path          decode (m<=32)      prefill (m=2048)
 ============  ==================  ====================
 int8          1.08-1.52x          1.30-1.76x
 int4          1.08-1.77x          (W4A8: same as int8)
-W4A4 opt-in   —                   up to 2.88x, relerr ~0.11
+W4A4 opt-in   -                   up to 2.88x, relerr ~0.11
 ============  ==================  ====================
 
 Accuracy note: per-channel int8 weights measure ~0.004 relative error against
 their own dequantization on gaussian data; dynamic per-token int8 activations
-add ~0.007. W4A4 (``activation_bits=4``) is fast but coarse (~0.11) — it is
+add ~0.007. W4A4 (``activation_bits=4``) is fast but coarse (~0.11) - it is
 opt-in and belongs behind calibration/smoothing.
 """
 
@@ -74,9 +74,9 @@ def channelwise_quantized_matmul(
 
     Two regimes, chosen by token count:
 
-    * ``m < prefill_threshold`` (decode): ``x @ w_q.astype(x.dtype)`` — XLA
+    * ``m < prefill_threshold`` (decode): ``x @ w_q.astype(x.dtype)`` - XLA
       fuses the upcast into the weight stream, keeping the op
-      bandwidth-bound on the packed bytes — then the per-channel scale is
+      bandwidth-bound on the packed bytes - then the per-channel scale is
       applied to the small ``[m, n]`` output.
     * ``m >= prefill_threshold`` (prefill), when ``quantize_activations``:
       activations are quantized per token to the integer width, the dot runs
@@ -100,7 +100,7 @@ def channelwise_quantized_matmul(
             ``False`` every token count uses the fused-upcast path (W-A16).
         activation_bits: 8 (default) or 4. Four-bit activations require
             ``int4`` weights and are markedly coarser (~0.11 relative error
-            unsmoothed) — opt-in only.
+            unsmoothed) - opt-in only.
         prefill_threshold: Token count at which the integer-dot path takes
             over from the fused-upcast path.
         platform: ``'xla'`` (default) or opt-in ``'pallas'``. Pallas requires

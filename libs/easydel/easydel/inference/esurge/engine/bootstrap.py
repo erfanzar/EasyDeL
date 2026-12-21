@@ -19,8 +19,8 @@ engine needs before any runtime component exists: processor/tokenizer
 resolution, model loading (with backend attention-mechanism preferences and
 the MLA compatibility graphdef swap), tool/reasoning parser auto-detection
 and construction probing, drafter construction, and EOS-token-id
-combination. It is a pure function of its inputs — no engine instance, no
-threads, no device state — which makes the whole bootstrap unit-testable in
+combination. It is a pure function of its inputs - no engine instance, no
+threads, no device state - which makes the whole bootstrap unit-testable in
 isolation.
 """
 
@@ -623,7 +623,7 @@ def _resolve_parsers(
     """Resolve (and probe) tool/reasoning parsers for this model + tokenizer.
 
     Auto-detects parser names when the parsing section leaves them ``None``,
-    then validates the tool parser can construct against this tokenizer —
+    then validates the tool parser can construct against this tokenizer -
     some parsers require special vocabulary tokens and raise in ``__init__``;
     those degrade gracefully to disabled function calling instead of
     crashing at request-add time.
@@ -707,14 +707,14 @@ def _build_drafter(
         Dynamic speculative-token scheduling: config-built drafters carry
         ``drafter_config.num_draft_tokens_per_batch_size`` verbatim (``None``
         = static K, today's behavior). The plug-and-play ``drafter=True``
-        auto path is different — unless the user provided a schedule it
+        auto path is different - unless the user provided a schedule it
         installs :func:`~easydel.inference.esurge.config.default_auto_draft_schedule`
         (``[(1, 4, K), (5, 2**30, 0)]``) so
         ``drafter=True`` is never a regression: a latency win at low
         concurrency and speculation auto-throttled OFF at saturation. Those
         thresholds are measured for the current inline-MTP head (see the
         default's docstring) and are overridable through the drafter config.
-        Explicit drafter *objects* are never touched — set
+        Explicit drafter *objects* are never touched - set
         ``num_draft_tokens_per_batch_size`` on the object to opt in.
     """
     from easydel.modules.auto import AutoEasyDeLModelForCausalLM

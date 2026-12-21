@@ -114,7 +114,7 @@ def _ray_bin_preamble(ray_bin: str, *, strict: bool) -> str:
         return (
             f'RAY_BIN="$({checks})" || '
             f'{{ echo "eray: ray executable not found on this host (tried: {tried}); '
-            f'non-interactive SSH shells do not see your venv PATH — pass --ray-bin /abs/path/to/ray" >&2; '
+            f'non-interactive SSH shells do not see your venv PATH - pass --ray-bin /abs/path/to/ray" >&2; '
             f"exit 127; }}"
         )
     return f'RAY_BIN="$({checks})" || RAY_BIN={shlex.quote(ray_bin)}'
@@ -125,7 +125,7 @@ def _require_reachable_head(ray_address: str, *, timeout: float = 2.0) -> None:
 
     ``ray.init(address=...)`` against a dead head spends ~107s in GCS
     connection retries (measured live) before erroring with unactionable
-    GCS warnings — and the read-only commands (status/resources/health) are
+    GCS warnings - and the read-only commands (status/resources/health) are
     exactly what an operator runs to check whether the cluster is up. A
     2-second TCP probe converts that into an immediate, actionable error.
 
@@ -456,7 +456,7 @@ def _dashboard_port_for(host: str) -> int:
         host: The host portion of a resolved cluster address.
 
     Returns:
-        The dashboard port to query on `host` — the tracked tunnel's local
+        The dashboard port to query on `host` - the tracked tunnel's local
         port when exactly one dashboard tunnel is open and `host` is
         loopback, else `RAY_DASHBOARD_PORT`.
     """
@@ -472,10 +472,10 @@ def _dashboard_port_for(host: str) -> int:
 def _dashboard_nodes(ray_address: str, *, dashboard_port: int | None = None, timeout: float = 10.0) -> list[dict]:
     """Node list from the Ray dashboard state API (``/api/v0/nodes``).
 
-    Plain HTTP against the dashboard — no ``ray.init`` driver handshake, so
+    Plain HTTP against the dashboard - no ``ray.init`` driver handshake, so
     it works from a laptop over the dashboard tunnel and needs no
     version-exact client. Each node carries ``resources_total`` and a
-    liveness ``state`` (but no availability — the state API doesn't expose
+    liveness ``state`` (but no availability - the state API doesn't expose
     it). The dashboard is assumed on the same host as ``ray_address``; its
     port is `dashboard_port` when given, else resolved by `_dashboard_port_for`
     (which finds the real local port of an open dashboard tunnel).
@@ -511,8 +511,8 @@ def _autoscaler_cluster_status(ray_address: str):
 
     This is exactly what ``ray status`` reads: a pure GCS read of the
     resource state, so it works from a laptop over the GCS tunnel (no
-    driver join, unlike ``ray.init``) and — unlike the dashboard state API
-    — includes per-resource *usage*, not just totals. Only populated on
+    driver join, unlike ``ray.init``) and - unlike the dashboard state API -
+    includes per-resource *usage*, not just totals. Only populated on
     autoscaler-managed clusters (``eray autoscale``); connect-mode/QR
     clusters have no autoscaler, so callers fall back to `_dashboard_nodes`.
 
@@ -607,7 +607,7 @@ def resource_usage(ray_address: str, *, per_node: bool = False) -> dict:
     """Collect cluster resource totals, availability, and usage.
 
     Reads the autoscaler status over GCS the way ``ray status`` does
-    (`_autoscaler_cluster_status`) — which works from a laptop over the GCS
+    (`_autoscaler_cluster_status`) - which works from a laptop over the GCS
     tunnel and carries per-resource *usage* (used/total). On a
     non-autoscaler cluster it falls back to the dashboard state API
     (`_dashboard_nodes`), which has totals + liveness only, so ``used`` and
@@ -696,7 +696,7 @@ def health_check(ray_address: str, tpu_type: str | None = None) -> list[dict]:
 
     Unlike ``eray tpu status`` / ``eray resources`` (which read cluster
     state over GCS/HTTP), this runs a JAX device probe *on every worker*,
-    so it needs a real ``ray.init`` driver join — which can't complete over
+    so it needs a real ``ray.init`` driver join - which can't complete over
     a single tunneled port. It therefore works only on the cluster itself,
     not from a laptop tunnel; that case raises with guidance rather than an
     opaque connection error.
@@ -724,7 +724,7 @@ def health_check(ray_address: str, tpu_type: str | None = None) -> list[dict]:
                 raise RuntimeError(
                     f"could not join the Ray cluster at {ray_address} ({_exc_str(exc)}); "
                     "`eray tpu health` runs a device probe on every worker and must run on the "
-                    "cluster itself — from a laptop use `eray tpu status` / `eray resources` instead"
+                    "cluster itself - from a laptop use `eray tpu status` / `eray resources` instead"
                 ) from None
 
     @ray.remote

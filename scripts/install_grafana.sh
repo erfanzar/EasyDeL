@@ -63,7 +63,7 @@ case "$ARCH" in
 esac
 
 # ────────────────────────────────────────────────────────────────
-#  Prometheus (standalone binary — works on any distro)
+#  Prometheus (standalone binary - works on any distro)
 # ────────────────────────────────────────────────────────────────
 install_prometheus() {
     if command -v prometheus &> /dev/null; then
@@ -166,6 +166,6 @@ if [ "$START_SERVICE" = true ]; then
     systemctl enable grafana-server
     echo "grafana-server is running and enabled on boot."
     echo ""
-    echo "  Prometheus does NOT need to be started manually — eSurge starts"
+    echo "  Prometheus does NOT need to be started manually - eSurge starts"
     echo "  it automatically with the correct scrape config."
 fi

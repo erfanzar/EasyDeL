@@ -42,7 +42,7 @@ def _ce_fwd(logits, targets, weights, ignore_index):
     live) rather than the full ``[..., V]`` ``exp_shifted``. The backward
     recomputes ``softmax = exp(logits - lse)``. On bandwidth-bound hardware this
     trades a ``[..., V]`` HBM round-trip (write in fwd + read in bwd) for a cheap
-    in-place ``exp`` recompute — ~25% less HBM traffic than caching the softmax.
+    in-place ``exp`` recompute - ~25% less HBM traffic than caching the softmax.
     """
     del ignore_index
     vocab = logits.shape[-1]

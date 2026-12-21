@@ -10,7 +10,7 @@ the runtime translate those names into concrete physical mesh axes
 (``"tp"``, ``"fsdp"``, ``"sp"``, …) at constraint time. The mapping is
 pushed onto a thread-local stack by :func:`logical_axis_rules` so the
 same model code can run with different physical mappings depending on
-the active mesh — and so multiple worker threads can carry independent
+the active mesh - and so multiple worker threads can carry independent
 mappings without interference.
 """
 
@@ -58,7 +58,7 @@ def logical_axis_rules(rules: Sequence[tuple[str, AxisRuleValue]]) -> Iterator[N
     :func:`get_partition_spec`, and friends) when translating logical
     axis names declared on variable metadata into physical mesh axes.
 
-    Inside the block the rules are *merged* with any outer frames —
+    Inside the block the rules are *merged* with any outer frames -
     inner rules override outer entries with the same key, and
     inheriting the rest. On exit the pushed frame is popped.
 

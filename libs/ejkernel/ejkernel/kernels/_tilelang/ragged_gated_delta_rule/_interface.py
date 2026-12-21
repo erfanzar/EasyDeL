@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang Ragged Gated Delta Rule — public interface.
+"""TileLang Ragged Gated Delta Rule - public interface.
 
 Registers :func:`ragged_gated_delta_rule` with the ejkernel kernel registry
 under ``("ragged_gated_delta_rule", Platform.TILELANG, Backend.GPU)`` and
@@ -90,7 +90,7 @@ def ragged_gated_delta_rule(
 
         * ``output``: ``[num_tokens, num_heads, v_head_dim]`` in the input dtype.
         * ``updated_state``: ``[num_slots, num_heads, qk_head_dim, v_head_dim]``
-          float32 — the state pool after applying all token updates.
+          float32 - the state pool after applying all token updates.
     """
     _ = chunk_size
     return ragged_gdr_tilelang(

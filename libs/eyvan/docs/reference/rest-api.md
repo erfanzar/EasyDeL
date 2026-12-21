@@ -1,4 +1,4 @@
-# Eyvan REST API Reference — Partial Working Draft
+# Eyvan REST API Reference - Partial Working Draft
 
 > **Status: partial working draft.** This page is intentionally incomplete and is
 > not a promise that every route, field, or response has been documented or

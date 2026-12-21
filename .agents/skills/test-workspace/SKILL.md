@@ -17,9 +17,9 @@ Load this when choosing or running verification checks. For multi-step debugging
 
 ## Accelerator Environment (Computation Tests)
 
-Every test executing JAX numerics — models, layers, attention, MoE, kernels, losses, optimizers, trainers, caches,
+Every test executing JAX numerics - models, layers, attention, MoE, kernels, losses, optimizers, trainers, caches,
 eSurge compute paths, spectrax modules/runtime/sharding/serialization, eformer escale/mpric/ops/optimizers, conversion
-parity — MUST run on an accelerator (TPU, or GPU when GPU is the target hardware):
+parity - MUST run on an accelerator (TPU, or GPU when GPU is the target hardware):
 
 ```bash
 env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NAME=tpu \
@@ -34,7 +34,7 @@ runtime; `env -u XLA_FLAGS` drops stray host-device flags from the shell.
 - **No CPU substitution**: a CPU run of a computation test is never validation. Without an accelerator, report the
   change as **unverified on hardware**.
 - **Inference conftest caveat**: `libs/easydel/tests/inference/conftest.py` sets `JAX_PLATFORMS=cpu` and
-  `JAX_PLATFORM_NAME=cpu` when unset, which triggers the root CPU guard on inference compute tests — always pass the
+  `JAX_PLATFORM_NAME=cpu` when unset, which triggers the root CPU guard on inference compute tests - always pass the
   accelerator env vars explicitly when running `libs/easydel/tests/inference/`.
 
 ## CPU Trio (Non-Computation Tests Only)
@@ -93,7 +93,7 @@ ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu \
 - `uv lock --check` (also enforced in pre-push hooks and `.github/workflows/uv-lock-checkup.yaml`) verifies `uv.lock`
   matches all `libs/*/pyproject.toml` files.
 - Pre-commit caveats:
-  - Auto-fixing hooks report `Failed` when they rewrite files — inspect the diff, restage intended edits, and rerun.
+  - Auto-fixing hooks report `Failed` when they rewrite files - inspect the diff, restage intended edits, and rerun.
     Never put `uv run` inside hook entries.
   - `check-easydel-imports` calls `jax.devices()` with `JAX_PLATFORMS=''` and can fail or block if another process
     holds the `libtpu` lock.
@@ -119,7 +119,7 @@ env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NA
 env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NAME=tpu \
   uv run pytest libs/ejkernel/test
 
-# eRay (orchestration, no array compute — CPU trio)
+# eRay (orchestration, no array compute - CPU trio)
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu \
 XLA_FLAGS=--xla_force_host_platform_device_count=8 \
   uv run pytest libs/eray/tests
@@ -132,7 +132,7 @@ XLA_FLAGS=--xla_force_host_platform_device_count=8 \
 uv build --package surgecore --wheel
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu uv run pytest libs/surgecore/tests
 
-# eyvan (control plane, no array compute — fast CPU smoke; full suite needs dashboard build + PostgreSQL)
+# eyvan (control plane, no array compute - fast CPU smoke; full suite needs dashboard build + PostgreSQL)
 (cd libs/eyvan && uv run --no-sync lint-imports)
 (cd libs/eyvan && uv run --package eyvan --extra dev pytest tests -m fast -q)
 ```

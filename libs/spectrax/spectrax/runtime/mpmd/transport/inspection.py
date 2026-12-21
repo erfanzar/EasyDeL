@@ -88,7 +88,7 @@ def _array_device_set(value: object) -> set[object] | None:
 def _device_id_tuple(devices: set[object] | None) -> tuple[int, ...] | None:
     """Return a sorted tuple of integer device IDs (or ``None``).
 
-    Used as a stable, hashable key for sharding-decision caches —
+    Used as a stable, hashable key for sharding-decision caches -
     ``set`` itself is not hashable, and device objects don't always
     sort by their natural ``__lt__``.
 

@@ -8,9 +8,9 @@ Hand-rolled SGD gets old fast. :class:`spectrax.contrib.Optimizer` is a
 pytree-registered, module-aware wrapper around an
 :class:`optax.GradientTransformation`. The two flavors shown here are:
 
-* :meth:`Optimizer.update` — functional: takes ``(parameters, grads)``,
+* :meth:`Optimizer.update` - functional: takes ``(parameters, grads)``,
   returns ``(new_parameters, new_optimizer)``. Safe inside :func:`spx.jit`.
-* :meth:`Optimizer.apply_eager` — sugar: writes the new parameters
+* :meth:`Optimizer.apply_eager` - sugar: writes the new parameters
   back into a live module via :func:`spx.update`. Convenient in
   hand-written Python loops.
 

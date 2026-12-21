@@ -18,14 +18,14 @@ These are pure-JAX, XLA-friendly variants of sparse cross-entropy that trade a
 small amount of recompute for a bounded peak working set. They never build the
 ``[..., V]`` softmax / one-hot tensor as a single live buffer:
 
-* :func:`chunked_vocab_cross_entropy` — streams the log-sum-exp over the vocab
+* :func:`chunked_vocab_cross_entropy` - streams the log-sum-exp over the vocab
   axis in ``vocab_chunk_size`` slices (two-pass max / sum-of-exp). Equivalent to
   a plain dense CE but caps the intermediate ``exp`` to ``[..., vocab_chunk]``.
-* :func:`blockwise_cross_entropy` — single-pass online log-sum-exp over vocab
+* :func:`blockwise_cross_entropy` - single-pass online log-sum-exp over vocab
   blocks with a per-block :func:`jax.checkpoint`, so the backward recomputes
   each ``[N, block]`` slab instead of storing it. Lowest peak memory for very
   large ``V`` on the logits path.
-* :func:`chunked_token_cross_entropy` — streams over the token/row axis in
+* :func:`chunked_token_cross_entropy` - streams over the token/row axis in
   ``token_chunk_size`` slices, capping the live softmax to ``[token_chunk, V]``.
 
 All three share the label-smoothing / z-loss / weighted-accuracy semantics of
@@ -201,7 +201,7 @@ def blockwise_cross_entropy(
     log-sum-exp, target logit, logit sum (for smoothing) and streamed argmax (for
     accuracy). When ``checkpoint`` is ``True`` (default) each block body is wrapped
     with :func:`jax.checkpoint` so the backward recomputes the ``[N, block]`` slab
-    rather than storing it — lowest peak memory of the logits-path variants; set
+    rather than storing it - lowest peak memory of the logits-path variants; set
     ``checkpoint=False`` to keep the block residuals live (faster, no recompute).
     Returns ``(total_loss, total_z_loss, weight_sum, accuracy)``.
     """

@@ -1859,7 +1859,7 @@ class ModuleList(_ListContainer):
             raise TypeError(f"ModuleList accepts Modules only, got {type(value).__name__}")
 
     def forward(self, *args: object, **kwargs: object) -> object:
-        """Always raises — :class:`ModuleList` is not a callable layer.
+        """Always raises - :class:`ModuleList` is not a callable layer.
 
         Returns:
             Never returns; always raises :class:`RuntimeError`.
@@ -1880,7 +1880,7 @@ class ModuleList(_ListContainer):
         Concrete integers and slices behave like a normal Python list.
         A non-concrete tracer index dispatches to :meth:`_get_traced`,
         which exports all child modules, stacks their states, and
-        slices into the stack — letting layer code write
+        slices into the stack - letting layer code write
         ``self.blocks[i]`` inside a :func:`spectrax.fori_loop`.
 
         Args:
@@ -2406,7 +2406,7 @@ class StackedModuleList(Module):
                 stacked_var.value = stacked_var.value.at[segment.start : segment.stop].set(stacked_value)
 
     def forward(self, *args: object, **kwargs: object) -> object:
-        """Always raises — :class:`StackedModuleList` is not callable.
+        """Always raises - :class:`StackedModuleList` is not callable.
 
         Returns:
                     Never returns; always raises :class:`RuntimeError`.
@@ -2620,7 +2620,7 @@ class ParameterList(_ListContainer):
             raise TypeError(f"ParameterList accepts Parameters only, got {type(value).__name__}")
 
     def forward(self, *args: object, **kwargs: object) -> object:
-        """Always raises — :class:`ParameterList` is not a callable layer.
+        """Always raises - :class:`ParameterList` is not a callable layer.
 
         Returns:
                     Never returns; always raises :class:`RuntimeError`.
@@ -2762,7 +2762,7 @@ class ModuleDict(Module):
         return {}
 
     def forward(self, *args: object, **kwargs: object) -> object:
-        """Always raises — :class:`ModuleDict` is not a callable layer.
+        """Always raises - :class:`ModuleDict` is not a callable layer.
 
         Returns:
                     Never returns; always raises :class:`RuntimeError`.

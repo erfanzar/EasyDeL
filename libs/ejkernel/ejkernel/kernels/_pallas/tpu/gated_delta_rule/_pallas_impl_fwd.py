@@ -1169,8 +1169,8 @@ def _chunk_gdr_fwd_core(
         query: [B, H, L, K] float.
         key: [B, H, L, K] float.
         value: [B, H, L, V] float.
-        beta: [B, H, L] float — per-token gate.
-        decay: [B, H, L] float or None — per-token log decay.
+        beta: [B, H, L] float - per-token gate.
+        decay: [B, H, L] float or None - per-token log decay.
         chunk_size: Number of tokens per chunk. Padded up to a multiple of
             ``chunk_size`` if ``L % chunk_size != 0``.
         initial_state: [B, H, K, V] float or None.
@@ -1968,7 +1968,7 @@ def _chunk_gdr_fwd_rule(
     use_input_dtype_phase1_outputs,
     use_input_dtype_state,
 ):
-    """Custom-VJP forward rule: training mode — runs Phase 1+2 and saves residuals.
+    """Custom-VJP forward rule: training mode - runs Phase 1+2 and saves residuals.
 
     Returns:
         Tuple ``((output, final_state), residual)`` as required by
@@ -2070,7 +2070,7 @@ def _gdr_single_step_fwd_kernel(q_ref, k_ref, v_ref, beta_ref, decay_ref, state_
 
     Reads the recurrent state directly from its input ref (no async copy). This
     is the simpler counterpart to ``_gdr_single_step_fwd_dma_kernel`` and is
-    currently unreferenced — ``_run_single_step_forward`` dispatches the DMA
+    currently unreferenced - ``_run_single_step_forward`` dispatches the DMA
     variant instead.
 
     Grid: ``(batch, num_heads)``; both axes are "parallel". Each ref carries one

@@ -103,7 +103,7 @@ def autotune_lowered(selector: ConfigSelectorChain, lowered) -> AutotuningResult
         selector: :class:`~ejkernel.ops.config.ConfigSelectorChain` that owns
             the ``tuner``, ``cache``, and (optionally) ``persistent`` attributes
             used during benchmarking and result storage.
-        lowered: A ``jax.stages.Lowered`` object — the result of
+        lowered: A ``jax.stages.Lowered`` object - the result of
             ``jax.jit(fn).lower(*example_args)``.
 
     Returns:

@@ -43,7 +43,7 @@ clean.
 
 Grid
 ----
-``T.Kernel(num_q_heads, total_query_tokens)`` — one CTA per (query head, query
+``T.Kernel(num_q_heads, total_query_tokens)`` - one CTA per (query head, query
 token) pair.
 
 Two prim_func variants are generated: one with ``SoftmaxAux`` (when
@@ -99,7 +99,7 @@ def make_rpa_v3_prim_func(
 
     Two variants are produced:
 
-    * ``use_aux=True``: includes ``SoftmaxAux`` buffer — ``m_run`` is primed from
+    * ``use_aux=True``: includes ``SoftmaxAux`` buffer - ``m_run`` is primed from
       it and ``l_run`` starts at 1.0.
     * ``use_aux=False``: cold-start online softmax (``m_run = -inf``,
       ``l_run = 0``).
@@ -117,7 +117,7 @@ def make_rpa_v3_prim_func(
         num_pages: Physical page pool size ``P``.
         page_size: Tokens per page ``PS``.
         pages_per_seq: Pages per sequence ``PPS``.
-        kv_groups: ``ceil(num_kv_heads * 2 / kv_packing)`` — outer cache axis.
+        kv_groups: ``ceil(num_kv_heads * 2 / kv_packing)`` - outer cache axis.
         kv_packing: Elements per word = ``32 // (dtype.itemsize * 8)``.
         head_dim_padded: Padded head dim in the cache (``DP >= D``).
         block_k: KV tile size ``BK``.

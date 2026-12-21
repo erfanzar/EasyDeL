@@ -1,12 +1,12 @@
 ---
 name: generate-tests
-description: Generate repository-consistent tests for EasyDeL workspace changes — models, trainers, operations/kernels, eSurge, surgecore, data pipelines, infra sharding. Use when new behavior needs coverage or when asked to write tests; for choosing/running existing tests use test-workspace instead.
+description: Generate repository-consistent tests for EasyDeL workspace changes - models, trainers, operations/kernels, eSurge, surgecore, data pipelines, infra sharding. Use when new behavior needs coverage or when asked to write tests; for choosing/running existing tests use test-workspace instead.
 ---
 
 # Skill: Generate Tests
 
 Specialization of `.agents/skills/run-research/SKILL.md`. Quality bar and run environments come from
-`.agents/skills/test-workspace/SKILL.md` — load it first.
+`.agents/skills/test-workspace/SKILL.md` - load it first.
 
 ## Placement Map
 
@@ -34,7 +34,7 @@ Specialization of `.agents/skills/run-research/SKILL.md`. Quality bar and run en
 2. **Keep shapes tiny.** ~2–4 layers, 4–8 heads, 2–4 KV heads, 128 hidden, seq 128, batch 2, seed 42. Mark multi-second
    tests `@pytest.mark.slow`.
 3. **Independent references.** Compare numerical outputs against an independent reference (HF model, `_xla` kernel,
-   `optax` reference, hand-computed constants) with explicit `atol`/`rtol` — never production code against itself.
+   `optax` reference, hand-computed constants) with explicit `atol`/`rtol` - never production code against itself.
 4. **Real sharding checks.** Run sharding-sensitive tests on the accelerator's multi-device mesh; assert resolved specs
    or output equivalence across mesh shapes, not private internals.
 5. **Reproduce the bug.** A bugfix test must fail on pre-fix code (verify mentally or via `git stash`).

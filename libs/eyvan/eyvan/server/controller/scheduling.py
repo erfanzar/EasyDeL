@@ -53,7 +53,7 @@ def _reservation_blocks_interruption(
 
 def _format_reclaim_reason(deadline_at: datetime, now: datetime) -> str:
     rem = max(1, round((deadline_at - now).total_seconds()))
-    return f"Reclaiming borrowed capacity — checkpoint deadline in {rem}s ({deadline_at.isoformat()})"
+    return f"Reclaiming borrowed capacity - checkpoint deadline in {rem}s ({deadline_at.isoformat()})"
 
 
 def _resolve_reclaim_scope(

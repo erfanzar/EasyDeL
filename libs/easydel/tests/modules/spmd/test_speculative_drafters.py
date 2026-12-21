@@ -478,7 +478,7 @@ def test_dspark_draft_matches_block_training_forward():
     The runner calls the drafter with the anchor (last verified token) followed
     by the tokens drafted so far and target context that precedes the anchor.
     Row ``j`` of that single-anchor block must equal row ``j`` of the training
-    block forward at the same anchor — including the recurrent Markov head,
+    block forward at the same anchor - including the recurrent Markov head,
     whose state is carried across the block's rows.
     """
     cfg = ed.DSparkConfig(

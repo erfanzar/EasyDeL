@@ -51,7 +51,7 @@ jobs:
           - lib: eyvan
             repo: erfanzar/eyvan
     steps:
-      - name: Checkout (full history — subtree split walks it)
+      - name: Checkout (full history - subtree split walks it)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0

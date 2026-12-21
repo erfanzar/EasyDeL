@@ -73,7 +73,7 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
 
     Unlike the standard ``GatedDeltaRule`` operation which expects
     ``[batch, seq_len, num_heads, dim]`` inputs, this operation accepts
-    flat ``[num_tokens, num_heads, dim]`` tensors — the natural format
+    flat ``[num_tokens, num_heads, dim]`` tensors - the natural format
     for continuous-batching engines.
 
     The operation automatically selects between:
@@ -516,7 +516,7 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
 
         Produces the cross product of chunk sizes ``{32, 64, 128}`` with the two
         TPU execution paths: ``(platform="pallas", backend="tpu")`` and
-        ``(platform="xla", backend="any")`` — six candidates total.
+        ``(platform="xla", backend="any")`` - six candidates total.
 
         Args:
             inv: Invocation metadata (unused, present for API compat).

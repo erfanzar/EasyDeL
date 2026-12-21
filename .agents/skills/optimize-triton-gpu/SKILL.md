@@ -1,6 +1,6 @@
 ---
 name: optimize-triton-gpu
-description: Optimize, profile, tune, or diagnose an OpenAI Triton GPU kernel in ejKernel (JAX). Use for ejkernel.callib.triton_call performance work — block sizes (BLOCK_M/N/K), num_warps and num_stages pipelining, Executor/ConfigSelectorChain candidate_cfgs_gpu tuning, tl.dot tensor-core use, L2 program swizzling, masking and contiguity hints, triton_call(debug=True) TTIR/TTGIR/LLIR/PTX inspection, NVIDIA CUDA and AMD ROCm profiling, or diagnosing Triton regressions vs Platform.XLA / CuTe / CUDA / TileLang.
+description: Optimize, profile, tune, or diagnose an OpenAI Triton GPU kernel in ejKernel (JAX). Use for ejkernel.callib.triton_call performance work - block sizes (BLOCK_M/N/K), num_warps and num_stages pipelining, Executor/ConfigSelectorChain candidate_cfgs_gpu tuning, tl.dot tensor-core use, L2 program swizzling, masking and contiguity hints, triton_call(debug=True) TTIR/TTGIR/LLIR/PTX inspection, NVIDIA CUDA and AMD ROCm profiling, or diagnosing Triton regressions vs Platform.XLA / CuTe / CUDA / TileLang.
 ---
 
 # Skill: Optimize A Triton GPU Kernel (ejKernel / JAX)
@@ -56,23 +56,23 @@ Check these before touching kernel or operation code:
    `make_ttir`/`make_ttgir`/`make_llir`/`make_ptx` directly, `TRITON_KERNEL_DUMP=1`, `TRITON_CACHE_DIR`, and
    `TRITON_INTERPRET=1` do not apply. Use `triton_call(..., debug=True)` to print TTIR/TTGIR/LLIR/PTX, and
    `EJKERNEL_TRITON_CACHE_{COMPILES,VERBOSE,DIR,MAX_ITEMS}` for ejKernel's disk cache (note: `_triton_kernel_source_hash`
-   hashes only `fn.fn`, not helper `@triton.jit` functions — disable or clear the cache when editing helpers).
+   hashes only `fn.fn`, not helper `@triton.jit` functions - disable or clear the cache when editing helpers).
 4. **`triton_call` scalar & heuristic traps (`_triton_call.py`):**
    - `None` is not accepted as a scalar arg (it falls into `array_args` and crashes lowering); use constexpr flags or
      explicit sentinel values.
    - `v == 1` specializes Python `True` AND float `1.0` (e.g. `softmax_scale=1.0`, `logits_soft_cap=1.0`) as integer
      constexpr `1`, and `get_triton_type` checks `int` before `bool`. Guard scalar parameters carefully.
-   - `@triton.heuristics` receives `jax.core.ShapedArray` (abstract values), **not** `jax.Array` — never check
+   - `@triton.heuristics` receives `jax.core.ShapedArray` (abstract values), **not** `jax.Array` - never check
      `isinstance(args[...], jax.Array)` inside a heuristic lambda.
-   - No `tl.tanh` in Triton — use overflow-safe `exp(-2|x|)` tanh math (portable across CUDA and ROCm).
+   - No `tl.tanh` in Triton - use overflow-safe `exp(-2|x|)` tanh math (portable across CUDA and ROCm).
    - Multi-GPU hosts require `jax.shard_map` (`_has_multi_accelerators()` asserts `_in_shard_map_context()`), and
      single-GPU non-zero device placement requires a matching `device=` argument.
-   - No native JVP or `vmap`: wrap with `jax.custom_vjp` (never place JAX arrays in `nondiff_argnums` — that breaks
+   - No native JVP or `vmap`: wrap with `jax.custom_vjp` (never place JAX arrays in `nondiff_argnums` - that breaks
      `jax.jit(jax.grad(...))`) or `jax.custom_batching.custom_vmap`.
    - Pass `zeroed_outputs` only for buffers that actually require zero-init (e.g. atomic-add or `SPLIT_K > 1`), never
      unconditionally (avoids a wasted memset kernel launch); use `input_output_aliases` for in-place state/KV updates.
 5. **Never sweep semantic or dead knobs in `candidate_cfgs_gpu`.** Only sweep performance-only knobs (`block_q`,
-   `block_k`, `num_warps`, `num_stages`, split-K) that the Triton kernel actually consumes — never parameters that alter
+   `block_k`, `num_warps`, `num_stages`, split-K) that the Triton kernel actually consumes - never parameters that alter
    mathematical semantics (e.g. sparse block index granularity or pooling chunk windows). Respect
    `EJKERNEL_TRITON_SMEM_LIMIT` (default `99 * 1024` in `flash_attention.py` / `blocksparse_attention.py`) when pruning
    high-SMEM candidates.
@@ -118,14 +118,14 @@ whether `heuristic_cfg_gpu` exists for the op. Freeze one representative shape a
 
 ## Measure, Don't Guess
 
-- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** — headline steady-state forward (and backward) timings in
+- **`benchmark_suite.py` / `ejkernel.benchmarks.Benchmark`** - headline steady-state forward (and backward) timings in
   JSON + Markdown against `Platform.XLA` and sibling GPU platforms.
-- **Autotune & config inspection** — set `EJKERNEL_AUTOTUNE_POLICY=autotune EJKERNEL_LOG_AUTOTUNE=1` (and
+- **Autotune & config inspection** - set `EJKERNEL_AUTOTUNE_POLICY=autotune EJKERNEL_LOG_AUTOTUNE=1` (and
   `EJKERNEL_AUTOTUNE_PROGRESS=1`) with a clean `EJKERNEL_PERSISTENT_CACHE_DIR` to verify which candidate won, or
   `EJKERNEL_OPS_STAMP=hash|json` to stamp XLA/profiler scopes.
-- **`triton_call(..., debug=True)`** — prints TTIR, TTGIR (check `#mma` tensor-core layouts and pipelined async
+- **`triton_call(..., debug=True)`** - prints TTIR, TTGIR (check `#mma` tensor-core layouts and pipelined async
   copies), LLIR, and PTX (check `.local` spill loads/stores).
-- **Nsight Compute (`ncu`) / `nsys` (NVIDIA) or `rocprof` (AMD)** — read Speed Of Light (compute % vs memory %),
+- **Nsight Compute (`ncu`) / `nsys` (NVIDIA) or `rocprof` (AMD)** - read Speed Of Light (compute % vs memory %),
   `MemoryWorkloadAnalysis` (coalescing sectors/request, L2 hit rate, shared-memory bank conflicts), `Occupancy`, and
   `SourceCounters` (register spills). Run JAX with `XLA_PYTHON_CLIENT_PREALLOCATE=false` and
   `XLA_FLAGS='--xla_gpu_enable_command_buffer='` so XLA command buffers do not obscure individual Triton launches.
@@ -152,16 +152,16 @@ guide.
 
 ## Optimization Levers, Roughly By Impact
 
-1. **Eliminate host/XLA wrapper overhead & algorithmic waste** — fuse per-token/per-head loops into the grid, skip
+1. **Eliminate host/XLA wrapper overhead & algorithmic waste** - fuse per-token/per-head loops into the grid, skip
    out-of-window/causal KV blocks, share KV tiles across GQA heads, reduce GQA gradients in-kernel instead of expanding
    to `num_q_heads` in fp32.
-2. **Engage FP16/BF16 Tensor Cores (`tl.dot`)** — keep `tl.dot` operands in fp16/bf16 with fp32 accumulation; verify
+2. **Engage FP16/BF16 Tensor Cores (`tl.dot`)** - keep `tl.dot` operands in fp16/bf16 with fp32 accumulation; verify
    `#mma` in TTGIR.
-3. **Block sizes (`BLOCK_M/N/K`), `num_stages`, and `num_warps`** — wire concrete, SMEM-checked candidates into
+3. **Block sizes (`BLOCK_M/N/K`), `num_stages`, and `num_warps`** - wire concrete, SMEM-checked candidates into
    `candidate_cfgs_gpu` and sane defaults into `heuristic_cfg_gpu` in `libs/ejkernel/ejkernel/modules/operations/<op>.py`.
-4. **L2 program swizzling (`GROUP_SIZE_M`) & memory hints** — reorder GEMM/QMM CTA grids for L2 operand reuse; add
+4. **L2 program swizzling (`GROUP_SIZE_M`) & memory hints** - reorder GEMM/QMM CTA grids for L2 operand reuse; add
    `tl.make_block_ptr`, `tl.max_contiguous`, `tl.multiple_of`, and `eviction_policy`.
-5. **Aliasing & zero-init hygiene** — use `input_output_aliases` for in-place KV/state updates and `zeroed_outputs` only
+5. **Aliasing & zero-init hygiene** - use `input_output_aliases` for in-place KV/state updates and `zeroed_outputs` only
    when actually needed.
 
 ## The Optimization Loop

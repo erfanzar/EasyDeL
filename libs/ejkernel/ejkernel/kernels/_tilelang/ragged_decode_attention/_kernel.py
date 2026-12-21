@@ -113,7 +113,7 @@ def make_ragged_decode_prim_func(
     All parameters are baked in as Python-level constants so TileLang can fold
     them at compile time.
 
-    Grid: ``T.Kernel(num_q_heads, batch)`` — one CTA per (head, batch) pair.
+    Grid: ``T.Kernel(num_q_heads, batch)`` - one CTA per (head, batch) pair.
 
     Shared memory per CTA:
         * ``K_shared``: ``(block_k, head_dim)`` in compute dtype.

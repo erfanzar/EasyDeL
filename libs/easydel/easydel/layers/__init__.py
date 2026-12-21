@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""EasyDeL Layers Module — pure NN building blocks.
+"""EasyDeL Layers Module - pure NN building blocks.
 
 Top-level aggregator for every reusable neural-network primitive that does
 not depend on a specific model architecture. The package is structured so

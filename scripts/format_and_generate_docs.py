@@ -17,13 +17,13 @@ One driver for every package in the workspace (``libs/easydel``,
 ``libs/spectrax``, ``libs/ejkernel``, ``libs/eformer``). For each selected
 library it runs up to three steps:
 
-1. ``format_code`` — ``ruff check --fix`` (when ``--fix``) and ``ruff format``
+1. ``format_code`` - ``ruff check --fix`` (when ``--fix``) and ``ruff format``
    over the library's package directory, using that library's own
    ``pyproject.toml`` ruff configuration.
-2. ``generate_api_docs`` — walks the package, emits one ``.rst`` page per
+2. ``generate_api_docs`` - walks the package, emits one ``.rst`` page per
    module mirroring the package layout under ``libs/<lib>/docs/api_docs/``,
    and writes per-package and root index pages with sorted toctree entries.
-3. ``run_tests`` — runs the library's pytest suite when ``--test`` is set.
+3. ``run_tests`` - runs the library's pytest suite when ``--test`` is set.
 
 By default (no flags), formatting and docs run for ``easydel`` only.
 

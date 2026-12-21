@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Tests for :mod:`spectrax.nn.fp8` — fp8 training primitives and layers."""
+"""Tests for :mod:`spectrax.nn.fp8` - fp8 training primitives and layers."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def test_in_qdq_vjp_passes_gradient_through():
     x = jnp.array([0.5, -0.25], dtype=jnp.float32)
 
     def fn(x):
-        """Scalar loss: sum of ``in_qdq(x)`` — identity on the forward pass."""
+        """Scalar loss: sum of ``in_qdq(x)`` - identity on the forward pass."""
         return in_qdq(jnp.float32, jnp.float8_e4m3fn, x, scale, history).sum()
 
     g = jax.grad(fn)(x)
@@ -136,7 +136,7 @@ def test_out_qdq_vjp_quantizes_cotangent():
     """Output-side qdq is identity forward but quantizes the cotangent backward.
 
     We multiply the output by a large cotangent (``1e3``) to force
-    quantization to hit E5M2's grid — 1000 falls between adjacent
+    quantization to hit E5M2's grid - 1000 falls between adjacent
     representable values at unit scale and rounds to roughly 1024,
     so the incoming gradient of magnitude 1e3 comes out at ~1024
     rather than passing through unchanged.

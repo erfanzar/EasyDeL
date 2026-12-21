@@ -1043,7 +1043,7 @@ class SparseIndexer(BaseIndexer):
             position_ids: Positions of the current tokens.
 
         Returns:
-            ``(query, key, gate_scores)`` — queries
+            ``(query, key, gate_scores)`` - queries
             ``[batch, seq, heads, head_dim]`` (roped), keys
             ``[batch, seq, head_dim]`` (normed, roped), and the gate scores
             ``[batch, seq, head_dim]`` float32 for ``key_gate_valid`` layouts
@@ -1575,8 +1575,8 @@ class SparseIndexer(BaseIndexer):
             key_segment_ids: Optional document identities for pool boundaries.
 
         Returns:
-            ``(topk_indices [batch, seq, width], topk_mask [batch, seq, kv])``
-            — ``width`` is ``index_topk`` plus ``kpool_size - 1`` when the
+            ``(topk_indices [batch, seq, width], topk_mask [batch, seq, kv])`` -
+            ``width`` is ``index_topk`` plus ``kpool_size - 1`` when the
             tail pool is selected; ``-1`` marks invalid entries. The mask
             holds the same selection in dense form.
         """

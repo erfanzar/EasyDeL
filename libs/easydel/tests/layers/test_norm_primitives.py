@@ -15,7 +15,7 @@
 """Shared normalisation primitives: ``rms_norm``, ``l2_norm``, and RMSNorm flags.
 
 Ten families wrote their own norm because the shared :class:`RMSNorm` hardcoded
-``weight * output`` — no ``(1 + weight)``, no scale-free mode — and the useful
+``weight * output`` - no ``(1 + weight)``, no scale-free mode - and the useful
 free functions in ``_norms.py`` were never exported.
 
 A caution encoded by these tests: the copies do **not** all agree. Two distinct

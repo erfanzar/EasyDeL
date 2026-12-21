@@ -73,7 +73,7 @@ class Mamba2CausalLMOutput(BaseModelOutput):
 
     Adds vocab logits ``(batch, seq_len, vocab_size)`` on top of
     :class:`Mamba2Output`. ``cache_params`` / ``past_key_values`` MUST be
-    threaded through the generation loop — without it the SSD recurrence
+    threaded through the generation loop - without it the SSD recurrence
     restarts from zero state on every step.
     """
 
@@ -125,7 +125,7 @@ class MambaRMSNormGated(RMSNormGated):
 
 
 class Mamba2Mixer(_SharedMamba2Mixer):
-    """State-space-dual ("SSD") mixer — Mamba-2's per-layer attention substitute.
+    """State-space-dual ("SSD") mixer - Mamba-2's per-layer attention substitute.
 
     Thin :class:`~easydel.layers.linear_attention.Mamba2Mixer` specialization
     preserving Mamba-2's ungrouped gate-then-RMSNorm checkpoint contract,
@@ -227,7 +227,7 @@ class Mamba2Block(spx.Module):
     """Pre-norm wrapper around a :class:`Mamba2Mixer`.
 
     A Mamba-2 layer is just ``residual + mixer(RMSNorm(x))``; there is no
-    separate FFN — the gated channel projection inside the mixer plays the
+    separate FFN - the gated channel projection inside the mixer plays the
     feed-forward role. With ``residual_in_fp32`` enabled the residual stream
     is upcast to fp32 to bound numerical drift across many recurrent steps,
     which matters more for SSMs than for transformers because each layer's
@@ -340,7 +340,7 @@ class Mamba2Block(spx.Module):
 class Mamba2Model(EasyDeLBaseModule):
     """Mamba-2 base trunk: embeddings + stack of :class:`Mamba2Block` + final RMSNorm.
 
-    No positional embedding and no attention — sequence ordering is encoded
+    No positional embedding and no attention - sequence ordering is encoded
     entirely by the SSD recurrence. Each block contributes a per-layer
     :class:`RecurrentCacheView` to the trunk's :class:`RecurrentCache` so
     that streaming decode runs in O(1) time per token by stepping the
@@ -487,7 +487,7 @@ class Mamba2Model(EasyDeLBaseModule):
         segment_ids = packed_segment_ids_from_mask_info(mask_info, inputs_embeds.shape[1])
         hidden_states = inputs_embeds
 
-        # Live recurrent-cache views are read/written by python index — any
+        # Live recurrent-cache views are read/written by python index - any
         # allocated cache forces the trace path; the fresh ``init_empty``
         # placeholder (all-``None`` views) can ride the lax.scan path.
         views = cache_params.views if cache_params is not None else None

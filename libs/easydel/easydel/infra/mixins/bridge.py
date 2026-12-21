@@ -19,23 +19,23 @@ weights into and out of EasyDeL. It handles five intertwined concerns that
 every model in the repo needs but no single model wants to re-implement:
 
 * **EasyDeL-native save / load** (:meth:`EasyBridgeMixin.save_pretrained`,
-  :meth:`EasyBridgeMixin.from_pretrained`) — writes/reads a SpectraX
+  :meth:`EasyBridgeMixin.from_pretrained`) - writes/reads a SpectraX
   graphstate alongside a transformers-compatible ``config.json``, lazy
   initialises the module under the configured mesh, then shards the
   weights using the resolver from :class:`EasyDeLBaseConfig`.
-* **PyTorch checkpoint ingestion** — both eager (load everything, convert
+* **PyTorch checkpoint ingestion** - both eager (load everything, convert
   once) and streaming (one safetensors shard at a time) via
   :class:`TorchLoadOptions` and :class:`StreamingCheckpointInfo`. The
   streaming path keeps host memory bounded so larger-than-RAM HF
   checkpoints can be converted in place.
-* **MoE expert grouping** — collects per-expert weight shards into the
+* **MoE expert grouping** - collects per-expert weight shards into the
   consolidated EasyDeL ``ParallelMoELinear`` layouts and validates that
   every group is complete before declaring success.
-* **LoRA-aware re-instantiation** — when a checkpoint contains LoRA
+* **LoRA-aware re-instantiation** - when a checkpoint contains LoRA
   adapter leaves but the live model is plain, the loader rebuilds the
   matching :class:`eLoRA` wrappers on the fly so the parameter merge
   lands on the correct paths.
-* **HuggingFace Hub publishing** — inherits ``transformers.PushToHubMixin``
+* **HuggingFace Hub publishing** - inherits ``transformers.PushToHubMixin``
   and adds concurrency controls, async uploads, ``ePath`` remote-write
   support, and an auto-generated model card via
   :class:`easydel.utils.readme_generator.ReadmeGenerator`.
@@ -1379,7 +1379,7 @@ class StreamingCheckpointInfo:
     object to consult instead of juggling several parallel mappings.
 
     Attributes:
-        ckpt_weight_format: Serialization format of the source shards —
+        ckpt_weight_format: Serialization format of the source shards -
             ``"safetensors"`` or PyTorch's ``"bin"`` (pickle).
         ckpt_key_to_filename: Mapping from each parameter key in the source
             checkpoint to the shard filename that holds its tensor data.
@@ -1808,9 +1808,9 @@ class EasyBridgeMixin(PushToHubMixin):
        local round-trip.
 
     The mixin only reads attributes (``config``, ``base_model_prefix``,
-    ``_model_task``, ``_model_type``, ``config_class``) from its host class —
+    ``_model_task``, ``_model_type``, ``config_class``) from its host class -
     those are populated by :class:`EasyDeLBaseModule` and the registry
-    decorators in :mod:`easydel.infra.factory` — so nothing in this mixin
+    decorators in :mod:`easydel.infra.factory` - so nothing in this mixin
     depends on a particular architecture.
 
     Attributes:
@@ -1894,7 +1894,7 @@ class EasyBridgeMixin(PushToHubMixin):
             config_to_save.__dict__.pop("attn_softmax_dtype", None)
             config_to_save.architectures = [self.__class__.__name__]
             # Weights are serialized verbatim in the live mesh's interleave;
-            # record that tp in config.json (recursively — sub-configs too) so
+            # record that tp in config.json (recursively - sub-configs too) so
             # any later mesh can re-interleave. config.json is required for any
             # load, so this field survives partial copies that drop the marker.
             from easydel.layers.layouts import stamp_fused_tp_config
@@ -2668,7 +2668,7 @@ class EasyBridgeMixin(PushToHubMixin):
                     and not any(isinstance(v, dict) for v in state.values())
                 ):
                     state = {tuple(k.split(".")): v for k, v in state.items()}
-                # Keep all collections (params, lora, buffers, rng, ...) —
+                # Keep all collections (params, lora, buffers, rng, ...) -
                 # downstream flatten/unflatten handles the nested structure.
                 if any(isinstance(v, dict) for v in state.values()):
                     state = flatten_dict(state)
@@ -2747,7 +2747,7 @@ class EasyBridgeMixin(PushToHubMixin):
                     # No recorded fused-param tp: assume the canonical (tp=1)
                     # layout. Conversions write canonical order and trainer
                     # saves stamp their tp, so canonical is the common case
-                    # for unstamped checkpoints — assuming the live tp instead
+                    # for unstamped checkpoints - assuming the live tp instead
                     # silently scrambles Q/K/V and gate/up (observed: a tp=1
                     # conversion loaded verbatim under tp=4 read KL ~ ln(vocab)).
                     _cf_saved_tp = 1
@@ -5974,7 +5974,7 @@ class EasyBridgeMixin(PushToHubMixin):
             # Fused projections are written in the conversion mesh's interleave
             # (tp=1 on a single-device conversion = canonical order). Record it
             # so loading under any tp re-interleaves instead of assuming the
-            # live layout — an unstamped checkpoint scrambles Q/K/V and
+            # live layout - an unstamped checkpoint scrambles Q/K/V and
             # gate/up when the load tp differs.
             from easydel.layers.layouts import stamp_fused_tp_config, write_fused_layout_marker
             from easydel.layers.layouts._runtime import tensor_parallel_size as _fused_tp_size

@@ -16,7 +16,7 @@
 
 Click-free and CLI-free so both `eray.cli` and `eray.provision` can build on
 it without import cycles. All GCP interaction in eray goes through the gcloud
-CLI (subprocess) — no google-api client dependencies.
+CLI (subprocess) - no google-api client dependencies.
 """
 
 from __future__ import annotations

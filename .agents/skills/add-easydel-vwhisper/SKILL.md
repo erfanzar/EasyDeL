@@ -29,7 +29,7 @@ Read these before editing:
 1. **OpenAI Whisper response formats & HTTP endpoints (`server.py`):** add or modify output formats
    (`ResponseFormat`: `json`, `text`, `srt`, `verbose_json`, `vtt`, `_format_whisper_response`, `_format_srt`,
    `_format_vtt`, `_normalize_segments`) and FastAPI routes (`create_whisper_app`). `vwhisper/server.py` is a
-   standalone FastAPI app — it shares **no** code with eSurge or `eSurgeApiServer`.
+   standalone FastAPI app - it shares **no** code with eSurge or `eSurgeApiServer`.
 2. **ASR decoding, batching & config (`core.py`, `config.py`):** `core.py` runs `tokenizer._decode_asr` returning
    `{"text": ..., **optional}` and manages `vWhisperInference`; `config.py` defines `vWhisperInferenceConfig`.
 3. **Audio preprocessing (`utils.py`):** input decoding, resampling, chunking, and feature extraction.
@@ -56,7 +56,7 @@ Read these before editing:
 
 - Underlying Whisper model/config changes: `.agents/skills/add-easydel-model/SKILL.md`.
 - SpectraX `spx.export` / `spx.bind` issues: `.agents/skills/spectrax-modules/SKILL.md`.
-- Do **not** route vWhisper HTTP/server issues to `debug-esurge` — they are independent servers.
+- Do **not** route vWhisper HTTP/server issues to `debug-esurge` - they are independent servers.
 
 ## Verification
 

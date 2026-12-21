@@ -16,7 +16,7 @@
 
 Shows how to enable the built-in monitoring stack so you can observe
 engine TPS, TTFT, active requests, cache page utilisation, batch size,
-and more — all in real time through a Grafana dashboard.
+and more - all in real time through a Grafana dashboard.
 
 Prerequisites
 -------------

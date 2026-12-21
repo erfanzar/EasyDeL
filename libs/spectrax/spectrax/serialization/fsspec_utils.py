@@ -5,7 +5,7 @@
 
 """Minimal fsspec helpers for TensorStore checkpoint I/O.
 
-Provides a single predicate — :func:`should_write_shared_checkpoint_files` —
+Provides a single predicate - :func:`should_write_shared_checkpoint_files` -
 that decides whether the current process should write shared checkpoint
 metadata. Remote (object-store) paths are restricted to process 0 to avoid
 cross-host contention.

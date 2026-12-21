@@ -43,7 +43,7 @@ class PLELayer(spx.Module):
     shared value; the normed stream activations gate those values through a
     clamped signed-square-root score; a dilated depthwise causal convolution
     over the normed gated values adds local lexical context. Output width is
-    ``hc_count * hidden_size`` — added to all flattened residual streams by the
+    ``hc_count * hidden_size`` - added to all flattened residual streams by the
     caller.
 
     Attributes:

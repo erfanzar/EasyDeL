@@ -102,7 +102,7 @@ def remat(
     * **Module class**: ``spx.remat(MyBlock)`` where ``MyBlock`` is a
       subclass of :class:`spectrax.Module` returns a new subclass whose
       ``forward`` is checkpointed once. Build instances normally and
-      use them in a loop — every block call recomputes during backward
+      use them in a loop - every block call recomputes during backward
       without per-iteration ``spx.remat(...)`` calls in the model body::
 
           RematBlock = spx.remat(MyBlock)
@@ -316,7 +316,7 @@ def _remat_module_class(
     :func:`~spectrax.export` and :func:`~spectrax.bind`.
 
     The cache key is the tuple ``(cls, hashable(mutable), prevent_cse,
-    policy, static_argnums)`` — calling :func:`remat` twice with the
+    policy, static_argnums)`` - calling :func:`remat` twice with the
     same settings on the same class returns the *same* subclass, which
     matters for pytree-registration identity and class-equality checks
     inside the graph layer.

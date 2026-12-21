@@ -18,13 +18,13 @@ Generates 4 high-resolution (300 DPI) plots per benchmarked model plus a cross-m
 summary figure from JSON artifacts produced by ``run_benchmark.py``:
 
 Per model:
-    1. ``<model>_01_throughput_scaling.png`` — Exact output tok/s vs. concurrency
-    2. ``<model>_02_pareto_frontier.png``    — Per-user tok/s vs. system tok/s Pareto frontier
-    3. ``<model>_03_latency_scenarios.png``  — Multi-scenario TTFT & exact TPOT comparison
-    4. ``<model>_04_prefix_cache_and_boot.png`` — Prefix-cache reuse & cold-start boot time
+    1. ``<model>_01_throughput_scaling.png`` - Exact output tok/s vs. concurrency
+    2. ``<model>_02_pareto_frontier.png``    - Per-user tok/s vs. system tok/s Pareto frontier
+    3. ``<model>_03_latency_scenarios.png``  - Multi-scenario TTFT & exact TPOT comparison
+    4. ``<model>_04_prefix_cache_and_boot.png`` - Prefix-cache reuse & cold-start boot time
 
 Cross-model summary:
-    5. ``summary_01_all_models_overview.png`` — 2x2 multi-model throughput overview
+    5. ``summary_01_all_models_overview.png`` - 2x2 multi-model throughput overview
 
 Example:
     uv run --no-project --with matplotlib python libs/easydel/benchmarks/tpu_serving/plot_results.py \\
@@ -266,7 +266,7 @@ def plot_throughput_scaling(model: str, runs: dict[str, dict[str, tp.Any]], out_
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=len(engines), fontsize=10)
     fig.suptitle(
-        f"{model} — Throughput Scaling ({_hw_label(runs)})",
+        f"{model} - Throughput Scaling ({_hw_label(runs)})",
         y=1.08,
         fontsize=14,
         fontweight="bold",
@@ -340,10 +340,10 @@ def plot_pareto_frontier(model: str, runs: dict[str, dict[str, tp.Any]], out_dir
         plt.close(fig)
         return None
 
-    ax.set_xlabel("Per-User Decode Speed (tok/s/request — interactive responsiveness, higher is better)")
-    ax.set_ylabel("Aggregate System Throughput (exact output tok/s — higher is better)")
+    ax.set_xlabel("Per-User Decode Speed (tok/s/request - interactive responsiveness, higher is better)")
+    ax.set_ylabel("Aggregate System Throughput (exact output tok/s - higher is better)")
     ax.set_title(
-        f"{model} — Serving Pareto Frontier ({_hw_label(runs)}; Upper-Right is Better)",
+        f"{model} - Serving Pareto Frontier ({_hw_label(runs)}; Upper-Right is Better)",
         pad=12,
         color="#0F172A",
     )
@@ -385,8 +385,8 @@ def plot_latency_scenarios(model: str, runs: dict[str, dict[str, tp.Any]], out_d
     width = 0.74 / max(n_eng, 1)
 
     for ax, metric_name, getter in [
-        (ax_ttft, "Mean Time-to-First-Token — TTFT (ms, lower is better)", lambda c: float(c.get("mean_ttft_ms", 0.0))),
-        (ax_tpot, "Exact Time-Per-Output-Token — TPOT (ms/tok, lower is better)", _exact_tpot_ms),
+        (ax_ttft, "Mean Time-to-First-Token - TTFT (ms, lower is better)", lambda c: float(c.get("mean_ttft_ms", 0.0))),
+        (ax_tpot, "Exact Time-Per-Output-Token - TPOT (ms/tok, lower is better)", _exact_tpot_ms),
     ]:
         _clean_spines(ax)
         ymax = 0.0
@@ -420,14 +420,14 @@ def plot_latency_scenarios(model: str, runs: dict[str, dict[str, tp.Any]], out_d
         ax.set_xticks(x_pos)
         ax.set_xticklabels([lbl for lbl, _ in active], fontsize=8.8)
         ax.set_ylabel(metric_name)
-        ax.set_title(metric_name.split(" — ")[0], pad=10, color="#0F172A")
+        ax.set_title(metric_name.split(" - ")[0], pad=10, color="#0F172A")
         if ymax > 0:
             ax.set_ylim(0, ymax * 1.18)
 
     handles, labels = ax_ttft.get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=len(engines), fontsize=10)
     fig.suptitle(
-        f"{model} — Latency Profile Across Scenarios ({_hw_label(runs)})",
+        f"{model} - Latency Profile Across Scenarios ({_hw_label(runs)})",
         y=1.08,
         fontsize=14,
         fontweight="bold",
@@ -512,7 +512,7 @@ def plot_prefix_cache_and_boot(model: str, runs: dict[str, dict[str, tp.Any]], o
     handles, labels = ax_left.get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.02), ncol=len(engines), fontsize=10)
     fig.suptitle(
-        f"{model} — Prefix Reuse & Operational Startup ({_hw_label(runs)})",
+        f"{model} - Prefix Reuse & Operational Startup ({_hw_label(runs)})",
         y=1.08,
         fontsize=14,
         fontweight="bold",
@@ -611,7 +611,7 @@ def plot_cross_model_summary(grouped: dict[str, dict[str, dict[str, tp.Any]]], o
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 1.01), ncol=n_eng, fontsize=11)
     fig.suptitle(
-        f"Multi-Model Serving Throughput Overview — {engine_titles} ({hw_desc})",
+        f"Multi-Model Serving Throughput Overview - {engine_titles} ({hw_desc})",
         y=1.05,
         fontsize=14.5,
         fontweight="bold",

@@ -6,7 +6,7 @@ Read this before treating infrastructure symptoms as code bugs.
 
 TPU hosts hold a single `libtpu` process lock: run one accelerator test process at a time. While a TPU job runs, only
 non-computation probes (pure-Python/Rust tests, config/parser checks, or the device-listing probe below) may run on CPU;
-computation tests wait for the accelerator. A CPU run of a JAX computation test is never validation — without
+computation tests wait for the accelerator. A CPU run of a JAX computation test is never validation - without
 accelerator hardware, report the result as **unverified on hardware**.
 
 ```bash
@@ -113,8 +113,8 @@ See also `.agents/skills/debug-ejkernel-ops/SKILL.md`.
 eJKernel persists autotuned kernel configs per device + sharding fingerprint under `~/ejkernel-presistent-cache/`
 (historical spelling in `libs/ejkernel/ejkernel/ops/config/persistent.py`; override with
 `EJKERNEL_PERSISTENT_CACHE_DIR`, fallback `./.ejkernel-presistent-cache/` or `$TMPDIR/ejkernel-presistent-cache/`). A
-stale cache can mask a regression or carry an outdated config across code or compiler changes. Clear it — or point
-`EJKERNEL_PERSISTENT_CACHE_DIR` at a fresh temp directory — before trusting a suspicious fix or benchmark result. Note
+stale cache can mask a regression or carry an outdated config across code or compiler changes. Clear it - or point
+`EJKERNEL_PERSISTENT_CACHE_DIR` at a fresh temp directory - before trusting a suspicious fix or benchmark result. Note
 that `EJKERNEL_PERSISTENT_CACHE_DIR` relocates autotuned configs only, not compiled-executable caches.
 
 ## eSurge Debugging

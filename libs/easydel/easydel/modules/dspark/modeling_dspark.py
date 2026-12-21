@@ -355,12 +355,12 @@ class DSparkModel(EasyDeLBaseModule, SpecDecodeBase):
         state across rows exactly as in training.
 
         Args:
-            input_ids: ``(batch, n)`` — the anchor (last verified token) followed
+            input_ids: ``(batch, n)`` - the anchor (last verified token) followed
                 by the ``n - 1`` tokens drafted so far in this window.
             target_hidden_states: Target context ``(batch, ctx, hidden)`` (single
                 layer or pre-concatenated target features); all rows precede the
                 anchor, the last one immediately.
-            position_ids: Ignored — DSpark attention is RoPE-relative, so the
+            position_ids: Ignored - DSpark attention is RoPE-relative, so the
                 block is laid out at relative positions ``ctx, ctx + 1, ...``
                 after context positions ``0 .. ctx - 1``.
             target_kv_cache: Ignored (DSpark does not cross-attend to target K/V).

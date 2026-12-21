@@ -4,9 +4,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Zero-Bubble H1 schedule demo.
 
-ZB-H1 splits the backward pass into ``BWD_I`` (input grads — on the
+ZB-H1 splits the backward pass into ``BWD_I`` (input grads - on the
 critical path, needed for the previous stage) and ``BWD_W``
-(weight grads — deferrable, used to fill bubbles). Compared to
+(weight grads - deferrable, used to fill bubbles). Compared to
 1F1B, ZB-H1 slots BWD_W into what would otherwise be idle time,
 shrinking the bubble without raising peak activations.
 

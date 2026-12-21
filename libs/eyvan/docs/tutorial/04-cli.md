@@ -1,9 +1,9 @@
-# Part 4 — The CLI
+# Part 4 - The CLI
 
 `eyvan` is a Click app composed in `eyvan/sdk/cli.py`. Global options: `--url`
 (`EYVAN_URL`), `--token` (`EYVAN_TOKEN`), `--user` (`EYVAN_DEV_USER`), `--org`,
 `--project`, `--role` (default `operator`). Against a loopback plane with no
-explicit identity it upgrades to `fleet_admin` and prints one dim line saying so —
+explicit identity it upgrades to `fleet_admin` and prints one dim line saying so -
 it is your own development plane, and it tells you who you are acting as.
 
 The endpoint resolution is: flag → saved context (`eyvan use`) → this node's own
@@ -24,7 +24,7 @@ territory.
 | command | what it does |
 |---|---|
 | `eyvan up [CONFIG]` | apply a fleet config (`examples/laptop.yaml`, a generated zone fleet, `--region/--zone --preemptible`); `--select <fleet>` re-enables one; on a loopback URL it also starts and supervises the plane |
-| `eyvan down <config-path> -y` | drain every cell the fleet manages — takes the **config path**, not a fleet name |
+| `eyvan down <config-path> -y` | drain every cell the fleet manages - takes the **config path**, not a fleet name |
 | `eyvan status` | fleet status |
 | `eyvan config validate <file>` | validate a config without applying it |
 | `eyvan capacity fleets` | what exists, what is drained |
@@ -128,7 +128,7 @@ eyvan up --select research-us-central1-a --preemptible
 
 Generation discovers GCP TPU quota, resolves typed profiles, filters documented
 exclusions and cached queue-admission denials, and compiles one validated fleet per
-eligible zone. Generated files are derived — never hand-edit them; regenerate after
+eligible zone. Generated files are derived - never hand-edit them; regenerate after
 changing defaults.
 
 ## Heads (a GCP control-plane VM)
@@ -173,41 +173,41 @@ candidate cells, provisioning cell ids, and delivery state/error.
 
 - `eyvan quota list/get/set/delete`, `eyvan budget list/get/status/set/roll`,
   `eyvan policy list/get/set`, `eyvan webhook list/add/remove`,
-  `eyvan system-reconcile` — policy surfaces
+  `eyvan system-reconcile` - policy surfaces
 - `eyvan org list/get/create`, `eyvan project list/create`,
-  `eyvan grant list/add/revoke` — tenancy and role grants
+  `eyvan grant list/add/revoke` - tenancy and role grants
 - `eyvan federation peer list/add`, `eyvan federation grant issue/revoke` (federation budget grants),
-  `eyvan federation quota-grant list/issue/revoke` — plane-to-plane federation
+  `eyvan federation quota-grant list/issue/revoke` - plane-to-plane federation
 
 ## Proof, soak, services, query, resources
 
 - `eyvan proof catalog | children | logs | preemption | warm-window | secret |
-  kubernetes | verify` — executable pass criteria; exit 0 pass, 1 fail,
+  kubernetes | verify` - executable pass criteria; exit 0 pass, 1 fail,
   2 did-not-exercise, 3 refusal (see Part 14)
-- `eyvan soak` / `eyvan soak-monitor` — longitudinal fleet checks
-- `eyvan service health` / `service decisions` — managed-service replica health
+- `eyvan soak` / `eyvan soak-monitor` - longitudinal fleet checks
+- `eyvan service health` / `service decisions` - managed-service replica health
   and explained decisions
-- `eyvan query` — read-only query console (SQL-backed repositories only);
-  `eyvan process stacks/allocations` — process diagnostics
-- `eyvan list <kind>` — list `workloads`, `cells`, `pools`, `leases`, `events`,
+- `eyvan query` - read-only query console (SQL-backed repositories only);
+  `eyvan process stacks/allocations` - process diagnostics
+- `eyvan list <kind>` - list `workloads`, `cells`, `pools`, `leases`, `events`,
   `fleets`, `quotas`, or `budgets`
-- `eyvan get <kind> <id>` — get a single `workloads`, `cells`, `pools`, `leases`,
+- `eyvan get <kind> <id>` - get a single `workloads`, `cells`, `pools`, `leases`,
   or `fleets` record; events, quotas, and budgets are list-only on this surface
 
 ## Artifacts
 
 `eyvan artifacts list | usage | inventory | collectable | references | collect |
-hold | release-hold` — the managed artifact ledger (Part 11). A listing failure is
+hold | release-hold` - the managed artifact ledger (Part 11). A listing failure is
 never rendered as an empty scope; `collectable` output is report-only and is not a
 deletion claim.
 
 ## Runtime and dashboard
 
-- `eyvan runtime init` — stage the local native runtime profile
+- `eyvan runtime init` - stage the local native runtime profile
   (`~/.eyvan/gcp-native-runtime.json`: agent shared secret, native worker root
   secret, artifact root, wheel URIs)
-- `eyvan runtime restart` / `runtime deploy` — rebuild and redeploy the local
+- `eyvan runtime restart` / `runtime deploy` - rebuild and redeploy the local
   plane and agent from current source
-- `eyvan dashboard` — open the console already hosted by the configured plane;
+- `eyvan dashboard` - open the console already hosted by the configured plane;
   it does not start a server. `eyvan dashboard-dev` starts the source-checkout
   Vite development server against the plane (Part 13).

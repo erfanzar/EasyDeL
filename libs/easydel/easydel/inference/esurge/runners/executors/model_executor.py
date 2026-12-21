@@ -618,7 +618,7 @@ class ModelStepExecutor:
         """Convert graph pytrees into the compiled-call argument form.
 
         On SPMD this is the flat leaf tuple, packed by the executor's
-        :class:`StatePacker` when one is active — so compile-time lowering
+        :class:`StatePacker` when one is active - so compile-time lowering
         sees the same avals the packed runtime arguments carry. When the
         pytrees are leaf-identical to the last :meth:`set_runtime_graph_args`
         state, the cached packed tuples are reused instead of re-stacking on
@@ -943,7 +943,7 @@ class ModelStepExecutor:
 
         Honors :attr:`_flat_state_args`: on SPMD the model state is passed as
         a flat tuple of leaves so the compiled jit's ``in_shardings`` must be
-        a matching flat tuple — mapped through ``packer`` onto the packed
+        a matching flat tuple - mapped through ``packer`` onto the packed
         argument order when leaf packing is active. On MPMD the original
         nested pytree shape is kept so SpectraX's stage-aware placement can
         match the leaves.
@@ -1000,7 +1000,7 @@ class ModelStepExecutor:
         """Drop every compiled backbone / LM-head / legacy variant.
 
         Called when the user explicitly asks for a recompile or during engine
-        teardown. Does *not* shut down PP workers — see
+        teardown. Does *not* shut down PP workers - see
         :meth:`shutdown` for that.
         """
         self._backbone_cache.clear()
@@ -1282,7 +1282,7 @@ class ModelStepExecutor:
 
         Used as the ``out_shardings`` of the LM-head jit so the resulting
         ``[padded_num_reqs, vocab]`` logits are replicated across every
-        device in the head stage — convenient because the sampler then
+        device in the head stage - convenient because the sampler then
         sees a tensor that doesn't need any cross-stage gather. Returns
         ``None`` on SPMD or when no LM-head stage exists.
         """
@@ -1555,7 +1555,7 @@ class ModelStepExecutor:
         the embedding-attend shortcut and scalar postprocessing are bypassed.
         This capability preserves composite heads without retaining the backbone.
 
-        No-op on SPMD meshes — there's no "final stage" to materialize
+        No-op on SPMD meshes - there's no "final stage" to materialize
         the head on.
         """
         if not self._uses_mpmd_mesh():
@@ -1661,11 +1661,11 @@ class ModelStepExecutor:
 
         Three values, mutually exclusive:
 
-        * ``"mpmd"`` — pipeline-parallel MPMD compile (forced when the
+        * ``"mpmd"`` - pipeline-parallel MPMD compile (forced when the
           executor's mesh is MPMD, regardless of ``use_aot_forward``).
-        * ``"aot"`` — non-PP ahead-of-time compile via
+        * ``"aot"`` - non-PP ahead-of-time compile via
           ``spx.jit(...).lower(...).compile()``.
-        * ``"jit"`` — non-PP warmed ``spx.jit`` callables.
+        * ``"jit"`` - non-PP warmed ``spx.jit`` callables.
 
         Embedded into every backbone / LM-head / sampler cache key so
         a single :class:`ModelStepExecutor` instance can hold compiled
@@ -1793,9 +1793,9 @@ class ModelStepExecutor:
         """Whether a backbone bucket traces under the decode-layout scope.
 
         Deliberately a function of the cache key alone. ``padded_num_reqs`` is
-        not part of :meth:`_backbone_cache_key` — keeping it out is what makes
+        not part of :meth:`_backbone_cache_key` - keeping it out is what makes
         the compile cache linear in the bucket count instead of the cartesian
-        product — so anything selecting the traced layout must be recoverable
+        product - so anything selecting the traced layout must be recoverable
         from the key. The two compile paths pass different request buckets for
         the same key: :meth:`CompileOrchestrator._compile_backbone_variant`
         sends ``num_tokens`` under the PP runtime and ``max_num_reqs``
@@ -1806,7 +1806,7 @@ class ModelStepExecutor:
 
         The PP-runtime variant is therefore unconditionally decode: its real
         request bucket IS the token bucket. That is an invariant, not an
-        assumption about this bucket —
+        assumption about this bucket -
         :meth:`ExecutionManager._is_decode_only_window` gates every runtime
         dispatch on ``use_pipeline_runtime`` behind a check that each active
         scheduled row contributes exactly one token, so a prefill window can
@@ -2094,7 +2094,7 @@ class ModelStepExecutor:
             """Trace-friendly wrapper that re-binds the live LM-head state.
 
             ``graphstate_`` / ``graphother_`` are captured here only for API
-            compatibility — the compiled inner closure (``_stage_lm_head_from_parts``)
+            compatibility - the compiled inner closure (``_stage_lm_head_from_parts``)
             instead reads ``self._lm_head_state`` directly so weight hot-swaps
             via :meth:`update_graphs` take effect without recompilation.
             """
@@ -2395,14 +2395,14 @@ class ModelStepExecutor:
         Selects between three implementations depending on the active
         compile mode (set by :meth:`_compile_mode`):
 
-        * **MPMD** — wraps the call in a closure that defers to
+        * **MPMD** - wraps the call in a closure that defers to
           :meth:`_dispatch_pipeline_backbone`, which routes through the
           resident :class:`PipelineStageRuntime` when available; eagerly
           warms once with the dummy inputs.
-        * **AOT** — lowers and compiles the backbone jit through
+        * **AOT** - lowers and compiles the backbone jit through
           ``spx.jit(...).lower(...).compile()`` with graphstate / graphother
           as normal dynamic inputs.
-        * **JIT** — stores a closure around the warmed ``spx.jit`` callable.
+        * **JIT** - stores a closure around the warmed ``spx.jit`` callable.
 
         Caches the resulting callable in ``self._backbone_cache`` keyed
         by ``(num_tokens, "backbone", mode)``.
@@ -2437,7 +2437,7 @@ class ModelStepExecutor:
         # See compile_model_step: pure-decode buckets trace under the decode-
         # layout scope. The condition is derived from the cache key rather
         # than from `padded_num_reqs`, so every caller compiling this bucket
-        # agrees on the layout — see _backbone_decode_only.
+        # agrees on the layout - see _backbone_decode_only.
         decode_only = self._backbone_decode_only(num_tokens, use_pipeline_runtime=effective_use_runtime)
         backbone_fn = self._backbone_fn_decode if decode_only else self._backbone_fn
 
@@ -2736,12 +2736,12 @@ class ModelStepExecutor:
         per-step metrics dict that :class:`eSurgeRunner` formats into the
         ``[perf]`` log line. Two reporting paths:
 
-        * **Resident runtime present** — pulls
+        * **Resident runtime present** - pulls
           :attr:`PipelineStageRuntime.last_stats` and reports
           ``pp_stage_launches``, ``pp_stage_dispatch_time``, and
           ``pp_queue_wait_time`` (the only counters worth tracking from
           the dispatcher side).
-        * **Fallback to SpectraX dispatcher** — peeks at the sxjit
+        * **Fallback to SpectraX dispatcher** - peeks at the sxjit
           function's private ``_mpmd_state`` and, if it has recorded a
           forward-only stage-launch count, returns just
           ``pp_stage_launches``; returns an empty dict when no PP work
@@ -2794,13 +2794,13 @@ class ModelStepExecutor:
         slice of work: a gather-then-matmul over the ``padded_num_reqs``
         sampled rows. Three branches are taken based on the compile mode:
 
-        * **MPMD** — exports only the LM-head module, projects its state to
+        * **MPMD** - exports only the LM-head module, projects its state to
           the head stage, and caches a tiny stage-local ``jax.jit`` wrapper.
           That keeps the split PP projection true-stage-local while avoiding
           a second SpectraX schedule for a one-stage matmul.
-        * **AOT** — lowers and compiles ``self._lm_head_fn`` with graphstate /
+        * **AOT** - lowers and compiles ``self._lm_head_fn`` with graphstate /
           graphother as normal dynamic inputs.
-        * **JIT** — caches a closure around the warmed ``spx.jit`` callable.
+        * **JIT** - caches a closure around the warmed ``spx.jit`` callable.
 
         Stores the resulting callable in ``self._lm_head_cache`` keyed by
         ``(padded_num_reqs, "lm_head", mode)``. Idempotent.
@@ -2920,7 +2920,7 @@ class ModelStepExecutor:
 
         The backbone is compiled once per ``num_tokens`` bucket because its
         input shapes depend only on the token-budget and fixed ``max_num_reqs``
-        arrays — *not* on ``padded_num_reqs``.
+        arrays - *not* on ``padded_num_reqs``.
 
         Returns:
             JIT-decorated backbone function with signature:
@@ -2991,7 +2991,7 @@ class ModelStepExecutor:
             packed batch metadata, dispatches optional VLM and DeepStack
             external inputs, and runs the transformer forward with
             ``apply_lm_head=False``. Returns the squeezed last-layer hidden
-            states paired with the updated KV pages — the LM head is compiled
+            states paired with the updated KV pages - the LM head is compiled
             and run separately so it can be keyed by ``padded_num_reqs``.
             """
             with self.model.mesh:
@@ -3476,9 +3476,9 @@ class ModelStepExecutor:
         """Build the JIT-compiled lm_head function.
 
         The lm_head gathers hidden states by ``logits_indices`` and projects
-        to vocab logits.  It is compiled per ``padded_num_reqs`` (cheap —
+        to vocab logits.  It is compiled per ``padded_num_reqs`` (cheap -
         just a gather + matmul) while the backbone is compiled per
-        ``num_tokens`` (expensive — full transformer).
+        ``num_tokens`` (expensive - full transformer).
 
         Returns:
             JIT-decorated lm_head function with signature:
@@ -3488,7 +3488,7 @@ class ModelStepExecutor:
         Note:
             The gather ``hidden_states[logits_indices]`` is done *outside*
             this function (in the ``_combined`` wrapper) so that the compiled
-            lm_head only sees ``[padded_num_reqs, hidden_dim]`` input —
+            lm_head only sees ``[padded_num_reqs, hidden_dim]`` input -
             independent of ``num_tokens``.
         """
 

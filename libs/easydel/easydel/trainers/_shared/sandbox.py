@@ -24,7 +24,7 @@ full builtins, environment, and filesystem.
 :class:`Sandbox` runs each snippet in a **child process** with:
 
 * a hard wall-clock timeout enforced by killing the child's *process group*
-  (so forked grandchildren die too) — works from any thread;
+  (so forked grandchildren die too) - works from any thread;
 * ``RLIMIT_CPU`` and ``RLIMIT_AS`` (CPU-seconds and address-space caps) via a
   ``preexec_fn``, so a busy-loop or allocation bomb is bounded;
 * a scrubbed environment (secrets / proxy vars dropped) and a fresh temporary
@@ -35,7 +35,7 @@ full builtins, environment, and filesystem.
 When ``bubblewrap`` (``bwrap``) or ``nsjail`` is available on ``PATH`` the
 command is additionally wrapped for filesystem / PID / **network** namespace
 isolation (network egress cannot be blocked without one of these on an
-unprivileged host — that is documented, not silently assumed).
+unprivileged host - that is documented, not silently assumed).
 
 This is a defense-in-depth improvement over in-process ``exec``; it is not a
 substitute for a VM/container boundary against a determined adversary.

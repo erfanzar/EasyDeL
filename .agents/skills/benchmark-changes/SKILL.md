@@ -1,6 +1,6 @@
 ---
 name: benchmark-changes
-description: Benchmark modified EasyDeL workspace components against a baseline — ejkernel microbenchmarks, eSurge serving and speculative decoding, SpectraX pipeline/sharded LLM training, and EasyDeL trainer step timing. Use when a change needs honest before/after accelerator numbers.
+description: Benchmark modified EasyDeL workspace components against a baseline - ejkernel microbenchmarks, eSurge serving and speculative decoding, SpectraX pipeline/sharded LLM training, and EasyDeL trainer step timing. Use when a change needs honest before/after accelerator numbers.
 ---
 
 # Skill: Benchmark Changes
@@ -11,7 +11,7 @@ audits load `.agents/skills/performance-audit/SKILL.md`.
 
 ## Verified In-Repo Harness Map
 
-Every path below exists in this repository (removed legacy root benchmark scripts are gone — write a small throwaway
+Every path below exists in this repository (removed legacy root benchmark scripts are gone - write a small throwaway
 harness using the shared helpers when a surface has no standing script):
 
 | Surface | Verified In-Repo Path & Usage |
@@ -28,11 +28,11 @@ harness using the shared helpers when a surface has no standing script):
 1. **Baseline first:** run on the pre-change commit (worktree or stash) with frozen shapes, dtypes, and sharding
    (`pp,dp,fsdp,ep,tp,sp` order); save raw JSON/Markdown output.
 2. **Hardware isolation:**
-   - **TPU:** `libtpu` holds a single-process lock — verify no concurrent TPU job (`.agents/ops/OPS.md`), and run with
+   - **TPU:** `libtpu` holds a single-process lock - verify no concurrent TPU job (`.agents/ops/OPS.md`), and run with
      `env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NAME=tpu`.
    - **GPU:** lock clocks where permitted (`nvidia-smi -lgc <min>,<max>`), and run with
      `env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cuda,cpu JAX_PLATFORM_NAME=gpu`.
-3. **Control all caches symmetrically** (either cleared on both sides or warmed identically on both sides — never mixed):
+3. **Control all caches symmetrically** (either cleared on both sides or warmed identically on both sides - never mixed):
    - **ejkernel selection & cache:** pin `EJKERNEL_AUTOTUNE_POLICY=heuristics` (or `autotune` explicitly), control
      `~/ejkernel-presistent-cache/` (`EJKERNEL_PERSISTENT_CACHE_DIR`), and keep `EJKERNEL_TUNED_DB` identical.
    - **ejit compiled executables (`libs/ejkernel/ejkernel/callib/_ejit.py`):** control `EASYDEL_CACHE_COMPILES`

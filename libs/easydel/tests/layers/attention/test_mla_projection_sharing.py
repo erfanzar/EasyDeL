@@ -21,7 +21,7 @@ differing only by its extra indexer construction). They now delegate to
 :meth:`UnifiedAttention._build_mla_projections`.
 
 The shared builder is driven entirely by each class's ``projection_mapping``,
-so the HF attribute names — and therefore checkpoint compatibility — are an
+so the HF attribute names - and therefore checkpoint compatibility - are an
 input rather than something the shared code decides.
 """
 

@@ -55,7 +55,7 @@ Key behaviors of `scripts/tpu_setup.sh`:
 
 ## libtpu Lock Rule
 
-TPU hosts hold a single `libtpu` process lock — never run TPU validation in parallel with an active TPU job. Host-side
+TPU hosts hold a single `libtpu` process lock - never run TPU validation in parallel with an active TPU job. Host-side
 probes (versions, import paths) may inspect Python without touching the accelerator, but they do not validate TPU
 runtime behavior.
 

@@ -1065,7 +1065,7 @@ class SamplerRuntime:
 
         Args:
             token_ids_cpu: ``(max_num_reqs, max_model_len)`` host array of
-                token ids per slot — the source of truth used during the
+                token ids per slot - the source of truth used during the
                 next rebuild. ``None`` keeps the previously-recorded view.
             seq_lens_cpu: ``(max_num_reqs,)`` host array of effective
                 sequence lengths. ``None`` keeps the previous view.
@@ -1089,7 +1089,7 @@ class SamplerRuntime:
 
         Raises:
             RuntimeError: If a rebuild is requested without a previously
-                recorded host source — indicates a missing
+                recorded host source - indicates a missing
                 :meth:`invalidate_sampler_penalty_state` call earlier in the
                 step.
         """

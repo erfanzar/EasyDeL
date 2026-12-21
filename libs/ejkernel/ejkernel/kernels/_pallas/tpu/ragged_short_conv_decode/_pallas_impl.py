@@ -18,7 +18,7 @@ Token-major grid ``(cores, steps)``: each grid step owns ``block_tokens``
 consecutive rows of the packed decode stream ``x[T, C]``.  ``conv_state``
 is aliased in place via ``input_output_aliases`` in its physical TPU layout
 ``[max_slots, d_conv, C]`` (zero-copy ``swapaxes(1, 2)`` when ``C % 128 == 0``),
-and only the ``num_tokens`` active slots are DMAed in and out — reducing
+and only the ``num_tokens`` active slots are DMAed in and out - reducing
 state HBM traffic from ``O(max_slots)`` to ``O(T_active)``.
 
 For each live token ``t`` (``0 <= token_slots[t] < max_slots`` and

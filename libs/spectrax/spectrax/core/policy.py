@@ -7,10 +7,10 @@
 A :class:`Policy` attached to a module via ``module.policy = Policy(...)``
 controls three orthogonal dtypes for that subtree:
 
-* ``param_dtype`` — the dtype parameters are stored as.
-* ``compute_dtype`` — the dtype reads are cast to before use (enabling
+* ``param_dtype`` - the dtype parameters are stored as.
+* ``compute_dtype`` - the dtype reads are cast to before use (enabling
   bfloat16 compute with fp32 storage, for example).
-* ``output_dtype`` — the dtype the module's output is cast to, applied
+* ``output_dtype`` - the dtype the module's output is cast to, applied
   automatically in :meth:`Module.__call__`.
 
 All three default to ``None`` (meaning "don't touch"); combine them to

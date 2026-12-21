@@ -21,7 +21,7 @@ Provides a thin wrapper around ``jax.nn.dot_product_attention`` with
 resolves to this cuDNN-backed implementation.
 
 Despite the module path placing it under ``_pallas``, the actual compute
-kernel is cuDNN — JAX's Pallas/Triton layer is only used for registration
+kernel is cuDNN - JAX's Pallas/Triton layer is only used for registration
 routing, not for lowering the attention computation itself.
 
 Public API:

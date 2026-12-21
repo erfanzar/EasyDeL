@@ -16,7 +16,7 @@
 
 The mandatory ``Platform.XLA`` fallbacks for ``packed_int4_gemv`` (W4A16,
 split-K packing) and ``w4a4_gemv`` (adjacent-rows packing, integer-exact
-math). Pure ``jnp`` — runnable on CPU/GPU/TPU, no Pallas imports — and
+math). Pure ``jnp`` - runnable on CPU/GPU/TPU, no Pallas imports - and
 signature-identical to the Pallas implementations so
 ``kernel_registry.validate_signatures`` holds. The tiling keyword arguments
 are accepted for signature parity and ignored: XLA schedules its own tiling.
@@ -96,7 +96,7 @@ def packed_int4_gemv_xla(
         interpret: Ignored (signature parity).
 
     Returns:
-        ``[m, n]`` bf16 — the Pallas kernel casts activations to bf16 and
+        ``[m, n]`` bf16 - the Pallas kernel casts activations to bf16 and
         emits bf16 regardless of input dtype, and the reference must match
         the op's output contract exactly.
     """
@@ -128,7 +128,7 @@ def w4a4_gemv_xla(
         interpret: Ignored (signature parity).
 
     Returns:
-        ``[m, n]`` bf16 — the caller applies its activation scale, matching
+        ``[m, n]`` bf16 - the caller applies its activation scale, matching
         the Pallas kernel's contract.
 
     Raises:

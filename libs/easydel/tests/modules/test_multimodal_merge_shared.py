@@ -118,7 +118,7 @@ def test_zero_image_batch_is_a_true_noop(batch):
     """An all-text batch hands in a literal ``(0, hidden)`` array, not ``None``.
 
     The bucket collator emits ``image_embeds=(0, hidden)`` for a text-only
-    batch, and the forward gate is ``if image_embeds is not None`` — so the
+    batch, and the forward gate is ``if image_embeds is not None`` - so the
     empty array *enters* the merge and must pass straight through.
 
     This is what forces the pad row to be built at an explicit ``(1, hidden)``

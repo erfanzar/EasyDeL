@@ -22,8 +22,8 @@ def check_unintentional_sharing(module: Module) -> list[tuple[str, str]]:
     """Flag variables shared across paths without an explicit ``tie_group``.
 
     Weight tying is legitimate when deliberate (input/output embedding
-    sharing, for instance). Accidental sharing — two parameters that
-    reference the same :class:`~spectrax.Variable` by mistake — shows
+    sharing, for instance). Accidental sharing - two parameters that
+    reference the same :class:`~spectrax.Variable` by mistake - shows
     up here as a list of ``(alias_path, canonical_path)`` pairs whose
     variable lacks a ``"tie_group"`` metadata entry.
 

@@ -21,10 +21,10 @@ import directly from here without traversing the internal package layout.
 
 All operations follow the same two-layer pattern:
 
-1. **Class interface** — a ``Kernel`` subclass (e.g. ``FlashAttention``) that
+1. **Class interface** - a ``Kernel`` subclass (e.g. ``FlashAttention``) that
    exposes ``run()``, ``heuristic_cfg()``, and ``candidate_cfgs()`` methods and
    is intended to be driven by an ``Executor``.
-2. **Functional interface** — a module-level function (e.g. ``flash_attention``)
+2. **Functional interface** - a module-level function (e.g. ``flash_attention``)
    that wraps a pre-configured ``Executor`` for one-line call-site usage.
 
 Kernel selection is automatic by default: ``detect_platform`` inspects the

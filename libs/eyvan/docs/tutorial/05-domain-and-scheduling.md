@@ -1,4 +1,4 @@
-# Part 5 — The domain layer and scheduling
+# Part 5 - The domain layer and scheduling
 
 `eyvan/domain/` holds provider-neutral policy. Scheduler decisions take immutable
 snapshots and return proposals without I/O, a clock, or randomness. Availability
@@ -37,11 +37,11 @@ class SchedulingResult:
 ```
 
 Every workload considered lands in exactly one of the three outcome tuples, and
-`considered_order` records the fairness queue's pop order — the audit trail for why
+`considered_order` records the fairness queue's pop order - the audit trail for why
 a workload was or was not reached.
 
 Why purity matters: the same function serves the live admission path, the
-"explain" path (what would happen to this workload? — without committing), and the
+"explain" path (what would happen to this workload? - without committing), and the
 fenced re-validation a preemption controller runs inside a transaction. Because it
 cannot write, re-running it is always safe, and a stale plan is detected by
 re-running and comparing.
@@ -49,7 +49,7 @@ re-running and comparing.
 ## Determinism is structural
 
 - **No clock, no RNG.** Lease ids are `sha256(workload_id \0 attempt \0 generation
-  \0 cell_id)` truncated to 32 hex chars — a deterministic function of the
+  \0 cell_id)` truncated to 32 hex chars - a deterministic function of the
   snapshot. Two passes propose identical lease ids; that is what makes replay and
   fenced validation possible.
 - **Decimal everywhere.** `ResourceVector` parses every quantity through `str`,
@@ -59,56 +59,56 @@ re-running and comparing.
   sorted; every tie ends in a string key.
 - **Validation before decision.** Duplicate workload/lease/cell ids, a pending
   workload already holding an active lease on the same attempt, leases
-  overcommitting a cell, a budget in the wrong currency — all rejected up front
+  overcommitting a cell, a budget in the wrong currency - all rejected up front
   with `ValueError`.
 
 ## `ResourceVector` semantics worth memorizing
 
-- `fits_within(capacity)` — a missing name in `capacity` reads as **zero** (hard
+- `fits_within(capacity)` - a missing name in `capacity` reads as **zero** (hard
   placement constraint).
-- `within_limits(limits)` — a missing limit means **unconstrained** (quota/budget
-  semantics — deliberately the opposite).
-- `dominant_share(denominator)` — max over dimensions of `quantity / capacity`;
+- `within_limits(limits)` - a missing limit means **unconstrained** (quota/budget
+  semantics - deliberately the opposite).
+- `dominant_share(denominator)` - max over dimensions of `quantity / capacity`;
   the DRF share function. Positive demand against zero capacity is `Infinity`.
-- `dot(prices)` — the basis of a cell's hourly cost.
+- `dot(prices)` - the basis of a cell's hourly cost.
 
 ## Identity, quota, budget
 
 `WorkloadIdentity` is the `(tenant_id, project_id, principal_id)` triple charged
-for a workload; `IdentityScope` is any prefix of it. Every accounting gate — quota,
-budget, fairness — walks `identity.scopes`, so a limit declared at any hierarchy
+for a workload; `IdentityScope` is any prefix of it. Every accounting gate - quota,
+budget, fairness - walks `identity.scopes`, so a limit declared at any hierarchy
 level binds every workload beneath it.
 
 `Budget` carries a monetary `limit`, durable `spent`, a currency (must match the
 scheduler's), optional accelerator-hour limits (keyed by resource names like `tpu`
 or `gpu_h100`), and `hard_limit` (default `True`).
 
-## `WorkloadSpec` — the policy input
+## `WorkloadSpec` - the policy input
 
 Key fields and their semantics:
 
-- `gangs` — all-or-nothing groups of identical replicas.
-- `priority` — strict bands `BATCH(0) < INTERACTIVE(1) < PRODUCTION(2)`. Bands
+- `gangs` - all-or-nothing groups of identical replicas.
+- `priority` - strict bands `BATCH(0) < INTERACTIVE(1) < PRODUCTION(2)`. Bands
   never interleave: PRODUCTION drains fully before INTERACTIVE before BATCH.
-- `queue_position` — the intra-identity heap key (the adapter maps it from
+- `queue_position` - the intra-identity heap key (the adapter maps it from
   `1000 - intra_band_priority`, so larger user-facing priority pops first).
-- `required_labels` / `allowed_label_values` / `denied_label_values` — hard
-  constraints; `preferred_labels` / `preferred_cells` — soft (scoring only).
-- `placement: ATOMIC | ELASTIC` — ATOMIC demands one exact-shape cell; ELASTIC
+- `required_labels` / `allowed_label_values` / `denied_label_values` - hard
+  constraints; `preferred_labels` / `preferred_cells` - soft (scoring only).
+- `placement: ATOMIC | ELASTIC` - ATOMIC demands one exact-shape cell; ELASTIC
   packs cells of any matching accelerator type up to the worker count (and
   requires per-worker scope).
-- `checkpoint_policy` — `NONE` / `ON_PREEMPTION` / `PERIODIC` with a grace period;
+- `checkpoint_policy` - `NONE` / `ON_PREEMPTION` / `PERIODIC` with a grace period;
   decides preemption eligibility and action.
-- `estimated_duration_seconds` — feeds the reservation-cost estimate.
+- `estimated_duration_seconds` - feeds the reservation-cost estimate.
 
 ## `CapacityCell` and pricing truth
 
 `CapacityCell.unit_prices` is the operator's **complete** price statement. Two
 predicates drive the cost gates:
 
-- `declares_prices` — any entries at all. An empty vector means "pricing unknown",
+- `declares_prices` - any entries at all. An empty vector means "pricing unknown",
   **not** "free"; declared zeros count as knowledge.
-- `prices_cover(resources)` — every requested dimension is named. A partial vector
+- `prices_cover(resources)` - every requested dimension is named. A partial vector
   is by contract complete about what the runtime charges, but it surfaces as
   `cost_unknown` in scoring so fully priced cells win cost tie-breaks.
 
@@ -140,13 +140,13 @@ stable `InfeasibilityCode` values, alongside `NO_CELLS`, `QUOTA_EXCEEDED`,
 - `costing.py` does exact `Decimal` arithmetic: `money()`, `cost_for_hours()`.
 - `spend.py` distinguishes **reserved** cost (a lease is holding capacity) from
   **settled** cost (the lease finished); `settled_at` is the boundary. An unpriced
-  pool settles to zero, which is explicitly *not the same as free* — the `priced`
+  pool settles to zero, which is explicitly *not the same as free* - the `priced`
   flag says so.
 
 ## Availability belief
 
 `availability.py` keeps per-pool success/failure evidence with time decay.
-`ProvisionOutcome` treats `HOST_FAULT` as its own outcome — "a bad host says
-something about the physical pool" — with the harshest backoff base (300 s vs 60 s
+`ProvisionOutcome` treats `HOST_FAULT` as its own outcome - "a bad host says
+something about the physical pool" - with the harshest backoff base (300 s vs 60 s
 for stockout). This belief is what `route_priority` in scoring consumes, and it is
 why a pool that just failed you is deprioritized without anyone editing config.

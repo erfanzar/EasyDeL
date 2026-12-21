@@ -5,7 +5,7 @@ description: Add, update, or wire EasyDeL operations under libs/easydel/easydel/
 
 # Skill: EasyDeL Operations & eJKernel-To-EasyDeL Adapters
 
-Specialization of `.agents/skills/run-research/SKILL.md` for `libs/easydel/easydel/operations/` — both **wiring
+Specialization of `.agents/skills/run-research/SKILL.md` for `libs/easydel/easydel/operations/` - both **wiring
 ejkernel public operations into EasyDeL `OperationImpl` adapters** and **maintaining EasyDeL's operation framework**
 (`OperationImpl`, `OperationRegistry`, `OperationMetadata`, `OperationExecutor`, `RequirementsBuilder`,
 `ModeSpecificBuilder`, `RequirementsValidator`).
@@ -37,16 +37,16 @@ Framework files:
 - `libs/easydel/easydel/operations/kernels/__init__.py`
 
 Diverse multi-backend adapter exemplars (pick the closest to your cache/output shape):
-- `libs/easydel/easydel/operations/kernels/fused_mlp.py` — cache-free (`requires_cache(False)`),
+- `libs/easydel/easydel/operations/kernels/fused_mlp.py` - cache-free (`requires_cache(False)`),
   `FORCE_NATIVE_RUNTIME=1 -> platform="xla"`, plain array output.
-- `libs/easydel/easydel/operations/kernels/gated_delta_rule.py` — multi-backend linear attention with `RecurrentCacheView`
+- `libs/easydel/easydel/operations/kernels/gated_delta_rule.py` - multi-backend linear attention with `RecurrentCacheView`
   and custom `AttentionOutput` subclass.
-- `libs/easydel/easydel/operations/kernels/inference_gdn.py` — continuous-batching ragged adapter with
+- `libs/easydel/easydel/operations/kernels/inference_gdn.py` - continuous-batching ragged adapter with
   `FORCE_NATIVE_RUNTIME=1` propagation and `get_shardings()`.
-- `libs/easydel/easydel/operations/kernels/ragged_page_attention.py` — multi-backend paged attention + specialized
+- `libs/easydel/easydel/operations/kernels/ragged_page_attention.py` - multi-backend paged attention + specialized
   config lookup (e.g. `"ragged_page_attention_v3_turboquant"`).
-- `libs/easydel/easydel/operations/kernels/flash_attention.py` / `ring_attention.py` — standard attention adapters
-  using `normalize_head_sinks()`. (Note: `paged_flash_attention.py` is GPU-only — do not copy its TPU `NotImplementedError`
+- `libs/easydel/easydel/operations/kernels/flash_attention.py` / `ring_attention.py` - standard attention adapters
+  using `normalize_head_sinks()`. (Note: `paged_flash_attention.py` is GPU-only - do not copy its TPU `NotImplementedError`
   for multi-backend ops.)
 
 ## Operation Framework & Adapter Contracts
@@ -63,7 +63,7 @@ Diverse multi-backend adapter exemplars (pick the closest to your cache/output s
    - Else matches `self.metadata.backend`: `TPU -> forward_tpu`, `GPU -> forward_gpu`, `TT -> forward_tt`,
      `CPU -> forward_native`.
    - Default `forward_tpu`, `forward_gpu`, and `forward_tt` already delegate to `forward_native`.
-   - **`forward_cuda`, `forward_rocm`, and `forward_cpu` are NEVER called by `BaseOperation.__call__`** — do not add
+   - **`forward_cuda`, `forward_rocm`, and `forward_cpu` are NEVER called by `BaseOperation.__call__`** - do not add
      dead stub overrides for them. Only override `forward_tpu`/`forward_gpu` when EasyDeL-side handling genuinely differs.
 4. **`FORCE_NATIVE_RUNTIME=1 -> platform="xla"` contract:** because ejkernel-backed adapters delegate to
    `ejkernel.modules` inside `forward_native`, `FORCE_NATIVE_RUNTIME=1` will silently keep dispatching to
@@ -80,7 +80,7 @@ Diverse multi-backend adapter exemplars (pick the closest to your cache/output s
    `normalize_head_sinks()` (`_operation_meta.py`), `expand_kv_heads_for_shard()`, `dp_page_axis()`, and
    `spectrax.with_sharding_constraint`.
 7. **`get_impl_name()` and operation configs:** `get_impl_name()` returns a `str` or a `tuple[str, ...]` of aliases
-   (e.g., `MultiLatentRaggedPageAttn`). Read configs via `self.metadata.get_operation_config("<key>")` — adapters may
+   (e.g., `MultiLatentRaggedPageAttn`). Read configs via `self.metadata.get_operation_config("<key>")` - adapters may
    look up specialized keys (e.g., `ragged_page_attention.py` looking up `"ragged_page_attention_v3_turboquant"`).
 
 ## What Is Forbidden (And The Helper Exception)
@@ -131,7 +131,7 @@ Also run `uv run lint-imports` to confirm package-layering compliance.
 Distinguish pure-Python contract tests (`@pytest.mark.cpu_ok`) from accelerator numeric tests:
 
 ```bash
-# Pure-Python contract tests only (registry, requirements, metadata — zero JAX numerics)
+# Pure-Python contract tests only (registry, requirements, metadata - zero JAX numerics)
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
   uv run pytest \
     libs/easydel/tests/operations/test_requirements.py \

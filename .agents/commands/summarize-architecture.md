@@ -7,7 +7,7 @@ description: Concise architecture summary of the EasyDeL monorepo for onboarding
 
 Produce a concise, under-one-page architecture summary of the EasyDeL monorepo for onboarding or context refresh.
 
-Source it from `WORKSPACE.md` (authoritative), `AGENTS.md`, and `.agents/repo-map.yaml` — spot-check counts, paths, and
+Source it from `WORKSPACE.md` (authoritative), `AGENTS.md`, and `.agents/repo-map.yaml` - spot-check counts, paths, and
 symbols against the live tree and flag any doc discrepancies you discover.
 
 ## Required Sections (in Order)
@@ -28,7 +28,7 @@ symbols against the live tree and flag any doc discrepancies you discover.
 3. **Pipeline parallelism**: how SpectraX true-MPMD per-rank executables and schedules (`SpxMesh`, `sxstage_iter`,
    `pipeline_step`) differ from the SPMD path and stock JAX.
 4. **Extension-point philosophy**: registries everywhere (models, trainers, operations, kernels, tool/reasoning
-   parsers, optimizers) — adding new implementations without modifying shared code.
+   parsers, optimizers) - adding new implementations without modifying shared code.
 5. **Development and release loop**: `uv sync` (requires a stable Rust/`cargo` toolchain to compile `libs/surgecore`),
    Rust crate checks (`cargo fmt`/`clippy`/`test` for `libs/surgecore` and `libs/esurge-dashboard`), the accelerator
    test env (TPU/GPU; CPU trio only for non-computation tests), `uv run lint-imports`, `uv run pre-commit`, and the

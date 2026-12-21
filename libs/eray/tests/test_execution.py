@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.execution — executor, decorators, remote."""
+"""Tests for eray.execution - executor, decorators, remote."""
 
 from eray.execution.decorators import (
     autoscale_execute,

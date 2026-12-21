@@ -23,8 +23,8 @@ pass rather than a flash-style online scan.
 This is the fused kernel for DeepSeek-V4's serving decode step: it replaces the
 per-token dense ``einsum -> sink softmax -> einsum`` math that previously ran
 once per scanned grid column. The caller (the model / eSurge runner) builds the
-KV axis and the additive bias — including the Lightning-Indexer top-k gating,
-which stays a pre-kernel gather producing ``bias`` — so the kernel itself is a
+KV axis and the additive bias - including the Lightning-Indexer top-k gating,
+which stays a pre-kernel gather producing ``bias`` - so the kernel itself is a
 pure attention primitive.
 """
 

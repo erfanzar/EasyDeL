@@ -2,7 +2,7 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Pooling modules — max / average / adaptive-average over 1/2/3-D inputs.
+"""Pooling modules - max / average / adaptive-average over 1/2/3-D inputs.
 
 All layers operate on channels-last inputs (``(N, *spatial, C)``) and
 delegate to the corresponding functional kernel in
@@ -85,7 +85,7 @@ class _PoolND(Module):
             kernel_size: Per-axis window size; ``int`` broadcasts to
                 length ``_N``.
             stride: Per-axis stride. ``None`` (default) means
-                "same as kernel size" — non-overlapping windows.
+                "same as kernel size" - non-overlapping windows.
             padding: ``"SAME"``, ``"VALID"``, ``"CIRCULAR"``,
                 ``"REFLECT"``, or a sequence of per-axis
                 ``(low, high)`` integer pairs.
@@ -200,7 +200,7 @@ class _AdaptiveAvgPoolND(Module):
     windows are derived from the input/output shape ratio. Window
     boundaries are ``(i*S/O, (i+1)*S/O)`` rounded so that each
     output position covers a contiguous, possibly ragged, slice of
-    the input — adjacent windows may overlap when ``S/O`` is not
+    the input - adjacent windows may overlap when ``S/O`` is not
     integer.
 
     Concrete subclasses set :attr:`_N` to the spatial rank.

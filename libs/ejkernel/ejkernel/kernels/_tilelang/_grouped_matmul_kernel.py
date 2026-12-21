@@ -23,7 +23,7 @@ index falls inside ``[group_start[g], group_end[g])``. Because distinct
 groups own disjoint row ranges, the writes never collide and the result
 is exact regardless of how group boundaries align with the tiles.
 
-Cost is ``num_groups ×`` a dense matmul — acceptable for the small group
+Cost is ``num_groups ×`` a dense matmul - acceptable for the small group
 counts (typically ≤ 16) seen in MoE / expert-routing workloads, and it
 keeps the whole computation on a single tile-lang kernel.
 """

@@ -13,12 +13,12 @@ pattern: stack the per-layer state along a new leading axis, then use
 a plain :func:`jax.lax.scan` whose body rebinds a fresh layer from its
 slice at every step. That compiles **one** layer and runs it N times.
 
-``spx.fori_loop`` is the simple fixed-trip counterpart — a
+``spx.fori_loop`` is the simple fixed-trip counterpart - a
 Python-style ``for i in range(lo, hi)`` compiled into one XLA loop.
 
 Key concepts demonstrated:
 
-* ``spx.scan`` iterating a single Linear over a sequence of inputs —
+* ``spx.scan`` iterating a single Linear over a sequence of inputs -
   the RNN-shaped primitive.
 * A stacked-layer variant using ``jax.lax.scan`` plus ``spx.bind``:
   N layers, one compile.

@@ -37,7 +37,7 @@ Read the relevant surfaces before editing:
 - **SpectraX module model:** subclass `spx.Module` and follow `.agents/skills/spectrax-modules/SKILL.md` for mutable
   state, buffers, and transform compatibility.
 - **Dtype triple & softmax precision:** honor `dtype` (activation compute), `param_dtype` (storage), and `precision`
-  (matmul). Keep attention softmax accumulation in `attn_softmax_dtype` (default `float32`) — never downcast to `bf16`.
+  (matmul). Keep attention softmax accumulation in `attn_softmax_dtype` (default `float32`) - never downcast to `bf16`.
 - **Logical sharding:** annotate parameters with `ColumnWise`, `RowWise`, `SRowWise`, or `Replicated` from
   `spectrax.common_types`, and reuse `resolve_safe_sharding` / `all_gather_then_dot` from
   `libs/easydel/easydel/layers/_sharding.py` (backed by `libs/easydel/easydel/infra/sharding.py`) and `PartitionAxis`.
@@ -57,7 +57,7 @@ Read the relevant surfaces before editing:
 `libs/easydel/easydel/layers/__init__.py` intentionally enforces cold-import order safety:
 
 - **Do NOT eagerly re-export `easydel.layers.attention`** (`UnifiedAttention`, `FlexibleAttentionModule`,
-  `DeepSeekSparseAttention`) from `layers/__init__.py` — attention primitives live under `easydel.layers.attention`.
+  `DeepSeekSparseAttention`) from `layers/__init__.py` - attention primitives live under `easydel.layers.attention`.
 - **Do NOT eagerly import `easydel.layers.indexer`** at top level of `layers/__init__.py`. Because `easydel.caching`
   imports `layers.quantization` during initialization while `layers.indexer` and `layers.attention` depend on
   `easydel.operations` -> `easydel.caching`, public indexer exports in `layers/__init__.py` must go through

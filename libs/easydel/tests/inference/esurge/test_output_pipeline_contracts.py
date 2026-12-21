@@ -276,7 +276,7 @@ def test_output_pipeline_adaptive_cadence_consistent_across_midbatch_finalizatio
         flush_first_token=True,
     )
 
-    # Step 1: emit first token — flush_first_token decodes immediately for all 80 requests.
+    # Step 1: emit first token - flush_first_token decodes immediately for all 80 requests.
     pipeline.submit(
         {
             0: EngineCoreOutputs(
@@ -287,7 +287,7 @@ def test_output_pipeline_adaptive_cadence_consistent_across_midbatch_finalizatio
     )
     assert all(outputs[f"req-{idx}"].outputs[0].text == expected_text[0] for idx in range(n_reqs))
 
-    # Step 2: emit middle tokens (14 tokens < 24 threshold for >64 active) — skipped cleanly.
+    # Step 2: emit middle tokens (14 tokens < 24 threshold for >64 active) - skipped cleanly.
     pipeline.submit(
         {
             0: EngineCoreOutputs(

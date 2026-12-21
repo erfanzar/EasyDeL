@@ -15,11 +15,11 @@
 """tile-lang prim_func factories for mean-pooling (forward + backward).
 
 Forward:
-    ``y[b, d] = mean_s(x[b, s, d])`` — one CTA per ``(b, d_block)``, looping
+    ``y[b, d] = mean_s(x[b, s, d])`` - one CTA per ``(b, d_block)``, looping
     over the sequence axis with software pipelining.
 
 Backward (broadcast scatter):
-    ``dx[b, s, d] = dy[b, d] / seq_len`` — one CTA per ``(b, s_block, d_block)``.
+    ``dx[b, s, d] = dy[b, d] / seq_len`` - one CTA per ``(b, s_block, d_block)``.
 
 The kernels are written for the padded layout ``(B, S, D)``. The ragged
 ``cu_seqlens`` mode uses separate packed-sequence kernels below.
@@ -35,7 +35,7 @@ def _dtype_str(dtype) -> str:
     """Map a NumPy/JAX dtype to the TileLang dtype string for mean_pooling.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — float16, bfloat16, float32.
+        dtype: Any dtype accepted by ``jnp.dtype()`` - float16, bfloat16, float32.
 
     Returns:
         One of ``"float16"``, ``"bfloat16"``, ``"float32"``.

@@ -2,12 +2,12 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Module-aware ``spx.remat`` — gradient checkpointing.
+"""Module-aware ``spx.remat`` - gradient checkpointing.
 
 ``spx.remat`` trades activation memory for recomputation: intermediate
 activations produced during the forward pass are discarded and
 recomputed during the backward pass. For an N-block stack this turns
-peak memory from ``O(N * activation)`` into ``O(activation)`` — the
+peak memory from ``O(N * activation)`` into ``O(activation)`` - the
 classic memory-vs-compute knob.
 
 Two usage modes are demonstrated:
@@ -19,7 +19,7 @@ Two usage modes are demonstrated:
   the backward pass recomputes every block's forward without any
   extra ``spx.remat(...)`` in the model body.
 
-Both modes are numerically equivalent to the un-rematted version —
+Both modes are numerically equivalent to the un-rematted version -
 gradients match within float noise. The saving only shows up under a
 memory profiler on a real GPU/TPU run, so this example asserts
 numerical equivalence instead.
@@ -52,7 +52,7 @@ def main():
     baseline_grads = spx.grad(loss_fn)(base, x)
 
     def rematted_forward(m, inp):
-        """Checkpointed forward — activations recomputed in backward."""
+        """Checkpointed forward - activations recomputed in backward."""
         return m(inp)
 
     def fn_loss(m, inp):

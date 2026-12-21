@@ -28,7 +28,7 @@ Key differences from v1:
       the registry resolves to the v2-specific Pallas/XLA implementations.
 
 The paged-KV cache layout, ragged batching contract, and MLA decomposition
-(nope + pe streams) are identical to v1 — see
+(nope + pe streams) are identical to v1 - see
 ``multi_latent_ragged_page_attention.py`` for the conceptual overview.
 
 Example:

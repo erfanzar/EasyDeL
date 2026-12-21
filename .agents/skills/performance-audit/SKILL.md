@@ -18,7 +18,7 @@ sharding/collective audits to `.agents/skills/distributed-review/SKILL.md`.
 
 ## Audit Dimensions
 
-Work through all five dimensions; never skip one silently — write `"not applicable because <reason>"` when a dimension
+Work through all five dimensions; never skip one silently - write `"not applicable because <reason>"` when a dimension
 is genuinely untouched.
 
 1. **Compile cost**
@@ -32,13 +32,13 @@ is genuinely untouched.
    - Confirm `auto_remat` save/exclude policies still match `checkpoint_name` tags (`libs/easydel/easydel/infra/utils.py`).
    - Confirm loss chunking (`LossConfig.chunk_vocab_size`, `chunk_token_size`) and blockwise FFN paths are unaffected.
    - Monitor **JAX device HBM** via `SMPMemoryMonitor` in `libs/easydel/easydel/utils/analyze_memory.py` (polls
-     `device.memory_stats()` — `bytes_limit`, `bytes_in_use`, `peak_bytes_in_use` on `jax.local_devices()`; this is a
+     `device.memory_stats()` - `bytes_limit`, `bytes_in_use`, `peak_bytes_in_use` on `jax.local_devices()`; this is a
      device HBM monitor, not a host RAM probe), paired with `compiled.memory_analysis()` and `jax.profiler`
      `memory_viewer`. For OOM diagnosis route to `.agents/skills/debug-training-oom/SKILL.md`.
 3. **Communication**
    - Check RowParallel all-reduces, MoE all-to-alls, and PP send/recv for unintended implicit all-gathers or reshardings
      introduced by sharding or layout changes (see `.agents/skills/distributed-review/SKILL.md`).
-   - A static sharding/jaxpr inspection on a fake 8-device CPU mesh is only a coarse structural sanity check — CPU XLA
+   - A static sharding/jaxpr inspection on a fake 8-device CPU mesh is only a coarse structural sanity check - CPU XLA
      lowering does **not** reflect TPU/GPU custom calls or backend collective fusions. Verify real collective volume in
      target-hardware HLO/xprof traces.
 4. **Kernel selection**
@@ -64,10 +64,10 @@ is genuinely untouched.
      - **Training / Pipeline:** `libs/spectrax/benchmarks/` (`bench_mpmd_jit_vs_spmd.py`, `train_llm.py`,
        `train_pipeline.py`, `llama3_8b.py`) or focused EasyDeL trainer runs with `TrainingArguments.profiler_path` +
        `profiler_stop_step`.
-   - **FLOPs & MFU (do NOT use `spectrax/inspect/counting.py` — it counts parameters/bytes only):**
+   - **FLOPs & MFU (do NOT use `spectrax/inspect/counting.py` - it counts parameters/bytes only):**
      - XLA cost-model FLOPs/bytes: `spectrax.inspect.tabulate.hlo_cost(module, *args)`
        (`libs/spectrax/spectrax/inspect/tabulate.py`). Note XLA `cost_analysis()` omits FLOPs inside opaque Pallas
-       custom calls — run it on the XLA path when needed.
+       custom calls - run it on the XLA path when needed.
      - Analytical model FLOPs/MFU: `EasyDeLBaseModule.flops_per_token()` (`libs/easydel/easydel/infra/base_module.py`)
        or `easydel.infra.utils.flops_per_token(FlopCalcConfig(...))` (`libs/easydel/easydel/infra/utils.py`). Always
        state the assumed hardware peak FLOP/s alongside MFU.

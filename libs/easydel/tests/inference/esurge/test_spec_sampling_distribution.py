@@ -26,7 +26,7 @@ These tests verify that guarantee empirically for the position-0 emission of a
 verify window: draw the draft tokens from the (filtered) drafter distribution
 exactly as the runner does, run the on-device rejection sampler many times, and
 assert the histogram of the first emitted token matches the filtered target
-distribution — both with no filtering and under nucleus (top-p) filtering.
+distribution - both with no filtering and under nucleus (top-p) filtering.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ class _StubRunner:
 
 
 class _StubReqState:
-    """Carries only ``sampling_params`` — all the strategy reads for sampling."""
+    """Carries only ``sampling_params`` - all the strategy reads for sampling."""
 
     def __init__(self, sampling_params):
         self.sampling_params = sampling_params

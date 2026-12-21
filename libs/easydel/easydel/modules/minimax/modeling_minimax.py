@@ -87,7 +87,7 @@ from .minimax_configuration import MiniMaxConfig
 
 
 class MiniMaxLightningAttention(spx.Module):
-    """Lightning Attention — MiniMax's linear-attention block.
+    """Lightning Attention - MiniMax's linear-attention block.
 
     Replaces softmax attention with a per-head **exponentially-decaying linear
     attention** maintaining a recurrent KV-outer-product memory
@@ -99,13 +99,13 @@ class MiniMaxLightningAttention(spx.Module):
 
     where :math:`\\lambda` is a *fixed*, non-learned per-head slope produced
     by :meth:`_get_slope_rate` (geometric series :math:`2^{-8 i / H}` scaled
-    by a layer-depth factor — earlier layers decay faster, later layers
+    by a layer-depth factor - earlier layers decay faster, later layers
     integrate longer histories). Q/K/V are silu-activated, the output is
     sigmoid-gated by ``output_gate``, and an RMSNorm sits between the
     aggregator and the output projection.
 
     Implementation: prefill is computed *block-wise* with two terms per
-    block — an intra-block ``Q K^T`` masked by an exponential causal kernel
+    block - an intra-block ``Q K^T`` masked by an exponential causal kernel
     (``diagonal_decay``) and an inter-block contribution from the rolling
     memory ``S`` (``query_decay``/``key_decay`` factors). Decode (mode ==
     ``MODE_DECODE``) collapses to the single-token recurrence above.
@@ -270,7 +270,7 @@ class MiniMaxLightningAttention(spx.Module):
         * ``key_decay[i] = exp(-λ * (block_size - i))`` weights how strongly
           each key contributes to the next block's rolling memory.
         * ``diagonal_decay[i, j] = exp(λ * (i - j))`` for ``i >= j`` and
-          ``0`` for ``i < j`` — the *exponential causal kernel* used inside
+          ``0`` for ``i < j`` - the *exponential causal kernel* used inside
           the intra-block ``Q K^T``, replacing softmax with a cheaply
           differentiable substitute.
 
@@ -1705,7 +1705,7 @@ class MiniMaxModel(_MiniMaxCacheMixin, EasyDeLBaseModule):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         trace_layers = self._layer_scan_trace(
             False,
             output_hidden_states=output_hidden_states,

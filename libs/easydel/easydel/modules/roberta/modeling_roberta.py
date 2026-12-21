@@ -1003,7 +1003,7 @@ class RobertaEncoder(EasyDeLLayerStackMixin, spx.Module):
         has_cache_views = views is not None and any(v is not None for v in views)
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         # Cross-attention aggregation grows a python tuple per layer and
-        # ``head_mask`` is indexed per layer at the python level — both force
+        # ``head_mask`` is indexed per layer at the python level - both force
         # the trace path.
         trace_layers = self._layer_scan_trace(
             False,
@@ -1725,7 +1725,7 @@ class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaM
         return self.roberta
 
     def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
+        """RoBERTa is encoder-only - no decoder is available.
 
         Raises:
             NotImplementedError: Always.
@@ -1733,7 +1733,7 @@ class RobertaForSequenceClassification(BaseSequenceClassificationModule[RobertaM
         raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
 
     def get_lm_head(self):
-        """No LM head — this wrapper provides a classification head.
+        """No LM head - this wrapper provides a classification head.
 
         Raises:
             NotImplementedError: Always. Use
@@ -1890,7 +1890,7 @@ class RobertaForMultipleChoice(EasyDeLBaseModule):
         return self.roberta
 
     def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
+        """RoBERTa is encoder-only - no decoder is available.
 
         Raises:
             NotImplementedError: Always.
@@ -1898,7 +1898,7 @@ class RobertaForMultipleChoice(EasyDeLBaseModule):
         raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
 
     def get_lm_head(self):
-        """No LM head — this wrapper produces a per-choice score.
+        """No LM head - this wrapper produces a per-choice score.
 
         Raises:
             NotImplementedError: Always.
@@ -2037,7 +2037,7 @@ class RobertaForTokenClassification(BaseTokenClassificationModule[RobertaModel, 
         return self.roberta
 
     def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
+        """RoBERTa is encoder-only - no decoder is available.
 
         Raises:
             NotImplementedError: Always.
@@ -2045,7 +2045,7 @@ class RobertaForTokenClassification(BaseTokenClassificationModule[RobertaModel, 
         raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
 
     def get_lm_head(self):
-        """No LM head — this wrapper provides a token-level classifier.
+        """No LM head - this wrapper provides a token-level classifier.
 
         Raises:
             NotImplementedError: Always.
@@ -2191,7 +2191,7 @@ class RobertaForQuestionAnswering(BaseQuestionAnsweringModule[RobertaModel, Robe
         return self.roberta
 
     def get_decoder(self):
-        """RoBERTa is encoder-only — no decoder is available.
+        """RoBERTa is encoder-only - no decoder is available.
 
         Raises:
             NotImplementedError: Always.
@@ -2199,7 +2199,7 @@ class RobertaForQuestionAnswering(BaseQuestionAnsweringModule[RobertaModel, Robe
         raise NotImplementedError("This is an encoder-only model and does not have a decoder.")
 
     def get_lm_head(self):
-        """No LM head — this wrapper produces span start/end logits.
+        """No LM head - this wrapper produces span start/end logits.
 
         Raises:
             NotImplementedError: Always.

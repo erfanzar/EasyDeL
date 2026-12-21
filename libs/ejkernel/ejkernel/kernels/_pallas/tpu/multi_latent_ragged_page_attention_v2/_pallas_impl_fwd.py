@@ -1144,8 +1144,8 @@ def _mla_ragged_paged_attention_v2_impl(
     """JIT-compiled orchestrator for MLA ragged paged attention v2 on TPU.
 
     Validates inputs, packs tensors into the sub-word layout, then dispatches
-    up to three separate ``pl.pallas_call`` invocations — one each for the
-    decode region, the prefill region, and the mixed region — as determined by
+    up to three separate ``pl.pallas_call`` invocations - one each for the
+    decode region, the prefill region, and the mixed region - as determined by
     ``distribution``.  Only the decode and mixed passes are actually invoked
     in the current implementation; the prefill region (indices
     ``[distribution[0], distribution[1])``) is not separately dispatched.

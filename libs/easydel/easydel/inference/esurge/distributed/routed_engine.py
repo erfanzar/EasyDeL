@@ -15,8 +15,8 @@
 """A data-parallel front over independent eSurge replicas.
 
 :class:`RoutedEngine` presents the engine-adapter surface while fanning
-requests across N members — local ``eSurge`` instances and/or
-:class:`RemoteEngineHandle` clients — with the routing policy lifted from
+requests across N members - local ``eSurge`` instances and/or
+:class:`RemoteEngineHandle` clients - with the routing policy lifted from
 the in-core DP routing: **prefix affinity first, then join-shortest-queue**.
 Affinity is tracked router-side in a :class:`PrefixAffinityMap` (LRU of
 block-aligned prompt-prefix hashes → member) instead of synchronously
@@ -333,7 +333,7 @@ class RoutedEngine:
     """Prefix-affinity + JSQ router over engine-shaped members.
 
     Args:
-        members: Engines to route across — any mix of local ``eSurge``
+        members: Engines to route across - any mix of local ``eSurge``
             instances and :class:`RemoteEngineHandle` clients (anything
             exposing the adapter surface).
         affinity_block_chars: Prefix block width for the affinity map;

@@ -30,7 +30,7 @@ def _isolate_tunnel_store(tmp_path, monkeypatch):
     The tunnel store (`~/.eray/tunnels.json`) is process-global mutable
     state, and address resolution (`eray resources`/`eray status`) now
     consults it to auto-detect an open tunnel's port. Without this, tests
-    would read (and mutate) the developer's real tunnels — non-hermetic,
+    would read (and mutate) the developer's real tunnels - non-hermetic,
     and flaky on a machine that actually has tunnels open. Autouse so no
     test can forget it.
     """

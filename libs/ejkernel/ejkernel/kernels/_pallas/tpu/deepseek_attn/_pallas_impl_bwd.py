@@ -25,7 +25,7 @@ from ..flash_mla._utils import DEFAULT_MASK_VALUE
 def _sparse_mask_to_bias(sparse_mask):
     """Convert a float keep-mask into an additive bias for Flash MLA backward.
 
-    Same logic as the forward ``_sparse_mask_to_bias`` — kept as a
+    Same logic as the forward ``_sparse_mask_to_bias`` - kept as a
     separate copy to avoid a circular import between fwd and bwd modules.
 
     Args:

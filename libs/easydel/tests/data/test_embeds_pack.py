@@ -40,8 +40,8 @@ that contract:
 
 Tests 6-8 exercise the real decoder, so they remap the pack's special/text token ids into a
 tiny vocab (see ``_remap_ids``): the real ids (~248k) are out of range for a small embedding
-table and would embed to NaN at text positions. The remap is structure-preserving — it keeps
-the vision_start -> placeholder-run -> grid alignment that ``get_rope_index`` relies on — and
+table and would embed to NaN at text positions. The remap is structure-preserving - it keeps
+the vision_start -> placeholder-run -> grid alignment that ``get_rope_index`` relies on - and
 the config's special-token ids are pointed at the remapped values.
 
 Data lives under ``local_testdata/`` (override with ``EMBEDS_PACK_GLOB``).
@@ -400,7 +400,7 @@ def test_embeds_pack_e2e_no_vision_tower(rows):
 
 def _build_tiny_vl_model(seq_cap: int):
     """A minimal CPU Qwen3.5 VL model: tiny 5120-hidden text backbone + a deliberately tiny vision
-    tower (never executed here — we pass precomputed ``image_embeds``, so the tower is bypassed).
+    tower (never executed here - we pass precomputed ``image_embeds``, so the tower is bypassed).
     """
     import jax.numpy as jnp
     import spectrax as spx
@@ -431,7 +431,7 @@ def _build_tiny_vl_model(seq_cap: int):
 @pytest.mark.slow
 def test_compute_embedding_scatters_precomputed_embeds(rows):
     """The model's own embedding entrypoint, given precomputed ``image_embeds``, splices them at the
-    ``image_token_id`` placeholders and leaves text positions untouched — no vision tower run, and
+    ``image_token_id`` placeholders and leaves text positions untouched - no vision tower run, and
     identical to the standalone ``merge_multimodal_embeddings`` helper.
 
     Note: the tiny test vocab (256) cannot embed the real token ids (~248k), so text positions come
@@ -577,8 +577,8 @@ def test_forward_inject_equivalence(vl_remapped):
 def test_forward_mrope_uses_image_grid(vl_remapped):
     """mRoPE correctness: ``image_grid_thw`` must drive a genuine 3-D position layout (distinct t/h/w
     axes over the image span), unlike the 1-D text fallback where all three axes coincide. And the
-    forward must actually route the grid for a precomputed-embed batch (no ``pixel_values``) — the
-    Phase-1 gating fix — verified by ``rope_deltas`` matching the grid path and differing from the
+    forward must actually route the grid for a precomputed-embed batch (no ``pixel_values``) - the
+    Phase-1 gating fix - verified by ``rope_deltas`` matching the grid path and differing from the
     grid-less path."""
     m = vl_remapped["model"]
     ids_j, real_j, grid_j, am_j = (
@@ -608,7 +608,7 @@ def test_forward_mrope_uses_image_grid(vl_remapped):
 @pytest.mark.slow
 def test_for_conditional_generation_standard_call(rows):
     """The LM-head wrapper (``Qwen3_5ForConditionalGeneration``) accepts the same precomputed-embed
-    standard call and returns finite vocab logits — confirming ``image_embeds`` propagates through
+    standard call and returns finite vocab logits - confirming ``image_embeds`` propagates through
     the wrapper's ``**kwargs`` into the base model and out through the head."""
     import jax.numpy as jnp
     import spectrax as spx
@@ -654,7 +654,7 @@ def _remapped_pack_batch(row: dict, pad_tail: int = 0) -> tuple[dict, int]:
 
     The decoder runs over token ids, so the 248k real ids are remapped (structure-preserving so the
     image span is still detected and the scatter still hits the placeholders). Labels keep their -100
-    mask and map every supervised position to one in-vocab filler — target identity is irrelevant to a
+    mask and map every supervised position to one in-vocab filler - target identity is irrelevant to a
     finiteness/grad proof, only that the loss is well-defined. ``pad_tail`` appends that many zero embed
     rows past the real count so the scatter/padding inertness can be exercised. Returns ``(batch, n_real)``.
     """
@@ -730,9 +730,9 @@ def test_compute_loss_and_grads_train_the_pack(rows):
         if any(p == "layers" for p in parts):
             layer_sq += gsq
     assert n_nonfinite == 0, f"{n_nonfinite} param-grad leaves were non-finite"
-    assert total_sq**0.5 > 1e-6, "model received zero gradient on the pack batch — it would not train"
-    assert head_sq**0.5 > 1e-6, "LM head received zero gradient — the embed-derived logits are not in the loss graph"
-    assert layer_sq**0.5 > 1e-6, "decoder layers received zero gradient — the embed-derived hidden states don't train"
+    assert total_sq**0.5 > 1e-6, "model received zero gradient on the pack batch - it would not train"
+    assert head_sq**0.5 > 1e-6, "LM head received zero gradient - the embed-derived logits are not in the loss graph"
+    assert layer_sq**0.5 > 1e-6, "decoder layers received zero gradient - the embed-derived hidden states don't train"
 
     # Decisive embed-injection proof: differentiate the loss w.r.t. the precomputed embeds INPUT.
     def loss_wrt_embeds(emb):
@@ -746,9 +746,9 @@ def test_compute_loss_and_grads_train_the_pack(rows):
     assert np.isfinite(g_emb).all(), "d(loss)/d(image_embeds) was non-finite"
     real_norm = float(np.linalg.norm(g_emb[:n_real]))
     tail_norm = float(np.linalg.norm(g_emb[n_real:]))
-    assert real_norm > 1e-6, "real image-embed rows got zero gradient — embeds are not in the differentiable loss graph"
+    assert real_norm > 1e-6, "real image-embed rows got zero gradient - embeds are not in the differentiable loss graph"
     assert tail_norm == 0.0, (
-        f"zero-padded embed rows got non-zero gradient {tail_norm} — padding leaked into the scatter"
+        f"zero-padded embed rows got non-zero gradient {tail_norm} - padding leaked into the scatter"
     )
 
 
@@ -847,7 +847,7 @@ def test_get_rope_index_is_eager_only_under_jit():
     The Qwen3-VL ``get_rope_index`` is pure Python/numpy (``.tolist()``, ``input_tokens.index(...)``,
     per-image Python loops, ``np.array(image_grid_thw)``). It works in the eager standard call
     ``model(input_ids, image_embeds, image_grid_thw)`` because the grid is concrete, but the moment it
-    runs under a JAX trace (``jax.jit``/``jax.checkpoint`` — e.g. the distillation step's remat'd
+    runs under a JAX trace (``jax.jit``/``jax.checkpoint`` - e.g. the distillation step's remat'd
     teacher forward) ``image_grid_thw`` is a tracer and the ``np.array(tracer)`` conversion raises.
     This test pins that contract so a future "make it jittable" change is a conscious decision: a
     jitted forward that must compute mRoPE from a traced ``image_grid_thw`` raises
@@ -884,7 +884,7 @@ def test_live_teacher_distillation_step_trains_student(rows):
     Builds a tiny student and a differently-initialized teacher VL model, wraps them in
     ``EasyDeLState`` (student with an optimizer), and calls the SAME ``distillation_step`` the
     ``DistillationTrainer`` compiles: ``gradient_accumulation_steps=1``, one optimizer step. The pack
-    carries no teacher logits, so the teacher MODEL is run live — exactly the path the embeds-only
+    carries no teacher logits, so the teacher MODEL is run live - exactly the path the embeds-only
     pack hits in training.
 
     Scaling contract (the Phase-2 finding): ``get_rope_index`` is host/eager-only (see the test
@@ -956,14 +956,14 @@ def test_live_teacher_distillation_step_trains_student(rows):
             strict=False,
         )
     )
-    assert moved, "no student parameter changed after the distillation step — training is a no-op"
+    assert moved, "no student parameter changed after the distillation step - training is a no-op"
 
 
 @pytest.mark.slow
 def test_bucketed_static_batch_jit_stable_no_rope_trace(rows):
     """BUCKETED static-shape scaling proof. With mRoPE ``position_ids`` precomputed on host (eager,
     concrete grid) and passed into the batch, a JITTED forward consumes a fixed-shape precomputed-embed
-    batch WITHOUT tracing the eager-only ``get_rope_index`` (which would raise — see
+    batch WITHOUT tracing the eager-only ``get_rope_index`` (which would raise - see
     ``test_get_rope_index_is_eager_only_under_jit``). Two batches of the SAME ``(B, S)`` window reuse the
     one compiled program (no retrace); a DIFFERENT ``S`` forces a recompile. This is the concrete
     rationale for bucketing: one compiled step per fixed bucket window instead of a recompile per
@@ -1085,8 +1085,8 @@ def test_two_image_row_both_images_inject_and_train(rows):
     n0 = ent[0]
     img0_norm = float(np.linalg.norm(g_emb[:n0]))
     img1_norm = float(np.linalg.norm(g_emb[n0 : n0 + ent[1]]))
-    assert img0_norm > 1e-6, "image-0 embeds got zero gradient — first image is not in the differentiable loss"
-    assert img1_norm > 1e-6, "image-1 embeds got zero gradient — second image is not in the differentiable loss"
+    assert img0_norm > 1e-6, "image-0 embeds got zero gradient - first image is not in the differentiable loss"
+    assert img1_norm > 1e-6, "image-1 embeds got zero gradient - second image is not in the differentiable loss"
 
 
 @pytest.mark.slow
@@ -1100,10 +1100,10 @@ def test_real_loader_carries_bucket_collator_into_jitted_step():
       1. The ``collate_fn`` hook is actually wired through ``LoadStageConfig`` -> ``AsyncDataLoader`` ->
          ``batch_iterator``: the loader emits the bucket collator's static ``(B,S)`` / ``(cap,H)`` layout
          and its ``n_real_embeds`` field, whereas the DEFAULT loader (``collate_fn=None``) emits neither
-         (ragged per-row stack, no ``n_real_embeds``) — so the batch shape is the hook's doing, not a
+         (ragged per-row stack, no ``n_real_embeds``) - so the batch shape is the hook's doing, not a
          pre-existing behaviour.
       2. That real-loader batch, with host-precomputed mRoPE ``position_ids``, runs through the jitted
-         decoder to finite logits — i.e. the producer parquet -> real loader -> bucket collator ->
+         decoder to finite logits - i.e. the producer parquet -> real loader -> bucket collator ->
          jitted step path is closed.
     """
     import functools
@@ -1142,7 +1142,7 @@ def test_real_loader_carries_bucket_collator_into_jitted_step():
     # (1) the hook ran: static padded shape + scatter layout + the collator-only metadata field.
     assert np.asarray(batch["input_ids"]).shape == (B, S), "loader did not apply the bucket collator's fixed window"
     assert np.asarray(batch["image_embeds"]).shape == (cap, HIDDEN), "loader did not apply the fixed embed-row cap"
-    assert "n_real_embeds" in batch, "bucket collator's n_real_embeds missing — collate_fn was not used"
+    assert "n_real_embeds" in batch, "bucket collator's n_real_embeds missing - collate_fn was not used"
     assert int((np.asarray(batch["input_ids"]) == IMAGE_PLACEHOLDER_ID).sum()) == batch["n_real_embeds"]
 
     # Contrast: the DEFAULT loader (collate_fn=None) produces neither the static layout nor n_real_embeds.

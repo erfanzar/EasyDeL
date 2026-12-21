@@ -798,7 +798,7 @@ def test_s1_c9_s1_m15_lone_overlapped_async_verify_uses_spec_step_and_emits_devi
     class _StubDrafter:
         def spec_step(self, **kwargs):
             spec_step_calls.append(kwargs)
-            # Pool size is 4 (max_num_reqs); r0 is assigned a pool row — populate all pool rows.
+            # Pool size is 4 (max_num_reqs); r0 is assigned a pool row - populate all pool rows.
             pool_size = int(kwargs["seed_pos_base"].shape[0])
             arg_mat = jnp.broadcast_to(jnp.asarray([[50, 51, 52]], dtype=jnp.int32), (pool_size, 3))
             accepted = jnp.full((pool_size,), 2, dtype=jnp.int32)
@@ -2925,7 +2925,7 @@ def test_leak_3_vlm_n_gt_1_sibling_finish_while_sibling_waiting_does_not_crash(m
             info=lambda *a, **kw: None,
         )
 
-        # Native non-cached model (cannot rebuild from VisionEncoderCache — must have raw pixels!)
+        # Native non-cached model (cannot rebuild from VisionEncoderCache - must have raw pixels!)
         model = _MropeDeepStackModel(support_image_embeds=False, support_video_embeds=False)
         helper = _vlm_helper(monkeypatch, model, cache=False)
         sync, _, requests, _, _, _, _ = _make_sync()

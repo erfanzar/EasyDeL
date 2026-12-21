@@ -1,4 +1,4 @@
-# TPU integer matmul optimization — round 4
+# TPU integer matmul optimization - round 4
 
 ## Large grouped-prefill finding
 

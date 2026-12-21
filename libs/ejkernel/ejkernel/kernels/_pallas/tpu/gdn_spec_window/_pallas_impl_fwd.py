@@ -16,7 +16,7 @@
 
 The XLA reference expresses the window as ``num_steps`` sequential
 einsum/elementwise groups, each of which round-trips the full recurrent state
-pool through HBM — the dominant cost of a speculative verify forward on GDN
+pool through HBM - the dominant cost of a speculative verify forward on GDN
 hybrids. This kernel keeps one ``(key_dim, value_dim)`` state tile resident in
 VMEM per flattened ``(batch, value_head)`` program, walks all window steps
 in-register, and streams out only the per-step state stack, so the pool is

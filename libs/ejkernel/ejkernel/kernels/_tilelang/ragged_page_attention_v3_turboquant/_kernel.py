@@ -37,7 +37,7 @@ For each new token at position ``(seq, logical_pos)`` mapped to physical page
 
 Grid
 ----
-``T.Kernel(num_kv_heads, page_size, num_pages)`` — one CTA per
+``T.Kernel(num_kv_heads, page_size, num_pages)`` - one CTA per
 ``(head, page_offset_within_page, physical_page)`` triple.
 
 Each CTA scans all sequences and all logical-page assignments to discover
@@ -101,8 +101,8 @@ def make_rpa_v3_turboquant_update_prim_func(
         page_size: Tokens per page ``PS``.
         pages_per_seq: Maximum pages per sequence ``PPS``.
         head_dim: Head dimension ``D``.
-        packed_idx_dim: ``ceil(D/2)`` — bytes per token/head for index arrays.
-        packed_sign_dim: ``ceil(qjl_dim/8)`` — bytes per token/head for sign arrays.
+        packed_idx_dim: ``ceil(D/2)`` - bytes per token/head for index arrays.
+        packed_sign_dim: ``ceil(qjl_dim/8)`` - bytes per token/head for sign arrays.
         qjl_dim: QJL projection dimension ``QJL``.
         key_levels: Codebook size for keys ``KL``.
         value_levels: Codebook size for values ``VL``.

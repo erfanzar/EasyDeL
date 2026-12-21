@@ -13,7 +13,7 @@ in the enclosed call stack returns the innermost value bound to
 Integration with :func:`spectrax.jit`:
 
 * **Static values** (Python scalars, strings, tuples of statics) are
-  folded into the jit compile cache key — different static snapshots
+  folded into the jit compile cache key - different static snapshots
   trigger distinct compiles, so conditional branches on a context flag
   specialize correctly.
 * **Array values** (``jax.Array``, NumPy arrays, anything with
@@ -82,7 +82,7 @@ def scope(**values: object) -> object:
     supported; inner values shadow outer bindings.
 
     The call returns a context manager. Calling :func:`scope` without
-    keyword arguments is a no-op (pushes an empty frame) — this is
+    keyword arguments is a no-op (pushes an empty frame) - this is
     occasionally useful when you want a cancellation boundary on the
     stack without actually binding anything.
 
@@ -151,7 +151,7 @@ def _is_array_like(v: object) -> bool:
     Traced values get lifted into :func:`spectrax.jit`'s pytree-input
     tuple and materialize inside the traced body as tracers; static
     values get folded into the compile cache key. The discriminator is
-    deliberately permissive — anything with a ``shape`` attribute is
+    deliberately permissive - anything with a ``shape`` attribute is
     array-like.
 
     Args:
@@ -172,9 +172,9 @@ def partition(snap: dict[str, object]) -> tuple[dict[str, object], tuple[tuple[s
     Returns:
         A pair ``(traced, static)``:
 
-        * ``traced`` — ``{name: array}`` dict of array-like values to
+        * ``traced`` - ``{name: array}`` dict of array-like values to
           flow as pytree inputs into :func:`spectrax.jit`.
-        * ``static`` — sorted tuple of ``(name, value)`` pairs of
+        * ``static`` - sorted tuple of ``(name, value)`` pairs of
           hashable-by-value scalars to fold into the compile cache key.
     """
     if not snap:

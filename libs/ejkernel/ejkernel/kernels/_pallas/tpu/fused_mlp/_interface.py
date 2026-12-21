@@ -20,19 +20,19 @@ projections, built on the two facts the packed-gemv investigation measured:
 * per-dispatch fixed cost (~57us in-graph) is a large fraction of a decode
   op, so three dispatches -> one is a direct win;
 * the only weight path faster than the element-conversion bound feeds the
-  int4 MXU via ``pltpu.bitcast`` — a free register reinterpret of packed
+  int4 MXU via ``pltpu.bitcast`` - a free register reinterpret of packed
   bytes (920 TOPS/core, 4x bf16).
 
 The hidden activations never touch HBM: each I-tile's ``act(gate)*up`` is
-computed in registers, re-quantized to int4 **per (token, tile)** — finer
+computed in registers, re-quantized to int4 **per (token, tile)** - finer
 scales than the per-token-global quantization that failed the accuracy gate
-for single matmuls — and immediately consumed by the down-projection partial
+for single matmuls - and immediately consumed by the down-projection partial
 accumulated in VMEM.
 
 Weights arrive as three separate packed arrays (gate, up, down) in
 :func:`~ejkernel.kernels._pallas.tpu.quantized_matmul._packed_gemv.pack_int4_adjacent`
 layout; fused/interleaved checkpoint layouts are normalized at pack time by
-``split_gate_up`` — kernels carry no layout branches.
+``split_gate_up`` - kernels carry no layout branches.
 """
 
 from __future__ import annotations
@@ -165,7 +165,7 @@ def fused_mlp_w4a4_pallas(
             dot_generals, so interpret mode only works on TPU hosts.
 
     Returns:
-        ``[m, k]`` bf16 — the finished MLP output in real units.
+        ``[m, k]`` bf16 - the finished MLP output in real units.
 
     Raises:
         ValueError: On dtype/shape mismatches.
@@ -215,7 +215,7 @@ def fused_mlp_w4a4_pallas(
             dimension_semantics=("arbitrary",),
             # The default scoped-VMEM limit (~16MB) caps tile_i at 512;
             # raising it allows 1024-2048. Measured effect is small (~2%)
-            # because the kernel is ingest-bound, not step-bound — but the
+            # because the kernel is ingest-bound, not step-bound - but the
             # cap should be a measured choice, not an inherited default.
             vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9),
         ),

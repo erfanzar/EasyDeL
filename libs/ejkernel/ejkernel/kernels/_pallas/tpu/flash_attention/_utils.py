@@ -140,7 +140,7 @@ class BlockSizes:
         """Return a default BlockSizes with all tiles set to 128.
 
         All arguments are accepted for API compatibility but are currently
-        ignored — the returned sizes are unconditionally 128 for every field.
+        ignored - the returned sizes are unconditionally 128 for every field.
 
         Args:
             batch_size: Batch size (unused).

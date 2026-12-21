@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""JAX glue for tile-lang SSM-2 (Mamba2) — forward + native backward.
+"""JAX glue for tile-lang SSM-2 (Mamba2) - forward + native backward.
 
 Module-level caches keyed on ``(B, S, H, G, P, N, dtype)`` hold compiled
 FFI callables, protected by a ``threading.Lock``.

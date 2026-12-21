@@ -20,11 +20,11 @@ straight-line reference implementations.
 
 The tests cover three layers of the Qwen3-Next linear-attention decode stack:
 
-* ``apply_grouped_single_step_gdr`` — the grouped single-token GDR step that shares
+* ``apply_grouped_single_step_gdr`` - the grouped single-token GDR step that shares
   one query/key head across ``expand_ratio`` value heads, checked against
   ``_legacy_single_step`` (which materialises the repeated heads and calls the XLA
   single-step kernel ``_single_step_gdr_fwd``).
-* ``_apply_qwen3_next_packed_updates`` / ``_apply_qwen3_next_packed_updates_unified`` —
+* ``_apply_qwen3_next_packed_updates`` / ``_apply_qwen3_next_packed_updates_unified`` -
   the packed multi-request conv1d + GDR state update that consumes a packed token
   buffer described by ``query_start_loc``, checked against ``_reference_packed_updates``
   (a Python for-loop over requests).

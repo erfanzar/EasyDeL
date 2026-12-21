@@ -16,7 +16,7 @@
 
 Topology: the leader (rank 0) binds one ROUTER socket; every worker
 connects a DEALER with identity ``rank-<i>``. Per-connection FIFO ordering
-is the correctness primitive — the leader's command stream *is* the
+is the correctness primitive - the leader's command stream *is* the
 replicated program, and each worker replays it verbatim: ``Step(ASYNC)``
 dispatches, ``Step(SYNC)`` executes-and-acks, ``Drain`` materializes, in
 exactly the order the leader's engine loop produced them.
@@ -301,7 +301,7 @@ class ZmqLeaderCoordinator:
         the handshake/ledger state and waits for a fresh worker handshake
         (needed by engine weight hot-swaps, which terminate and re-initiate).
 
-        A ``world_size == 1`` leader has no workers to wait for — it exists
+        A ``world_size == 1`` leader has no workers to wait for - it exists
         purely to serve request-plane clients (DP replica engines) and is
         ready as soon as its control socket is bound.
         """
@@ -732,7 +732,7 @@ class ZmqLeaderCoordinator:
                     if is_client:
                         client_last_seen[identity] = time.monotonic()
                     # Request-plane traffic (Admit/AbortReq/StopHit/...): hand
-                    # off untouched — engine work never runs on the IO thread.
+                    # off untouched - engine work never runs on the IO thread.
                     payload = frames[2] if len(frames) > 2 else None
                     try:
                         self._plane_handler(identity, message, payload)
@@ -832,7 +832,7 @@ class ZmqWorkerCoordinator:
 
         Restartable: the sole caller (engine ``initiate``) reaches here only
         after any prior replay loop has exited, so an existing socket is
-        stale — a weight hot-swap tears the worker down in lockstep with the
+        stale - a weight hot-swap tears the worker down in lockstep with the
         leader, and the restarted leader resets its authed set and ledger. A
         stale DEALER would auto-reconnect at the transport layer but never
         re-Hello, so the leader would drop its frames as unauthenticated.
@@ -905,7 +905,7 @@ class ZmqWorkerCoordinator:
 
         Every command executes on this thread so device dispatch order is
         exactly the leader's call order. On an execution failure the worker
-        NACKs with the traceback and raises — a worker that cannot follow
+        NACKs with the traceback and raises - a worker that cannot follow
         the stream must die loudly, not silently desync.
 
         Args:

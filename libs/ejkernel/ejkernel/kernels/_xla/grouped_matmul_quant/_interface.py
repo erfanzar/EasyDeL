@@ -16,7 +16,7 @@
 
 Dequantizes the int8 codes to the activation dtype and delegates to the XLA
 ``grouped_matmul`` (ragged_dot). Materializes the dequantized weights, so it
-carries no bandwidth win — it exists for correctness on every backend and as
+carries no bandwidth win - it exists for correctness on every backend and as
 the parity reference for the Pallas TPU kernel.
 """
 

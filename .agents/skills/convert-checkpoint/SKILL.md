@@ -92,7 +92,7 @@ Key mechanics grounded in `convert_hf_to_easydel.py` and `bridge.py`:
   `bridge.py` (`_copy_tokenizer_artifacts`) writes remote files via `ePath.write_bytes`.
 - **6-axis CPU-only layout:** `JAX_PLATFORMS=cpu` with no fake-device `XLA_FLAGS` and `--sharding-axis-dims 1,1,1,1,1,1`
   yields a single-device conversion without taking the libtpu lock. Match `--dtype`/`--param-dtype` to the source
-  weights unless casting intentionally. CPU-pinning is for conversion only — never report it as numerical validation.
+  weights unless casting intentionally. CPU-pinning is for conversion only - never report it as numerical validation.
 
 ## Download And Staging
 

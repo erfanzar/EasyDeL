@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek Attention (DSA) public interface — XLA backend.
+"""DeepSeek Attention (DSA) public interface - XLA backend.
 
 This module exposes the XLA reference implementation of DeepSeek Sparse
 Attention, combining MLA (compressed KV latent + on-the-fly projection)
@@ -173,7 +173,7 @@ def deepseek_attn(
     b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
     causal: bool = True,
 ) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
-    """DeepSeek Sparse Attention (DSA) with MLA + Lightning Indexer — XLA backend.
+    """DeepSeek Sparse Attention (DSA) with MLA + Lightning Indexer - XLA backend.
 
     Combines MLA attention (compressed KV latent with on-the-fly projection)
     with a lightweight learned indexer that dynamically selects the top-k most

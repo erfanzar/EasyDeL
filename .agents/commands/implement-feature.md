@@ -62,5 +62,5 @@ Implement the requested feature or approved plan in the EasyDeL monorepo followi
 5. **Review and report**:
    - Run a correctness pass using `.agents/commands/review-changes.md` (or the `reviewer` agent).
    - Report files changed, exact verification commands with outcomes, and remaining risk. Without an accelerator,
-     report computation tests as **unverified on hardware** — never as CPU-validated. Do not claim training or serving
+     report computation tests as **unverified on hardware** - never as CPU-validated. Do not claim training or serving
      readiness from constructor-only tests, and do not commit unless requested (and never with self-credit trailers).

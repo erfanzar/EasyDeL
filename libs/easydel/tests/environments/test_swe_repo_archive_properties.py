@@ -286,7 +286,7 @@ def test_bug_patch_cannot_be_reverted_via_git_and_grades_cleanly(tmp_path: Path)
         diff_out = env_cheat.step('<tool_call>{"name": "bash", "arguments": {"command": "git diff"}}</tool_call>')
         assert "return x * 2" not in diff_out.observation
         env_cheat.step('<tool_call>{"name": "bash", "arguments": {"command": "git checkout -- ."}}</tool_call>')
-        # Also try tampering with test_mod.py — clean grading must restore test_mod.py and score 0.0.
+        # Also try tampering with test_mod.py - clean grading must restore test_mod.py and score 0.0.
         env_cheat.step(
             '<tool_call>{"name": "write_file", "arguments": {"path": "test_mod.py", "content": "assert True\\n"}}</tool_call>'
         )

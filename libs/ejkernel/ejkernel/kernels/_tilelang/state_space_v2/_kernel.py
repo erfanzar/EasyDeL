@@ -247,7 +247,7 @@ def make_bwd_prim_func(
     dtype,
     threads: int = 128,
 ):
-    """SSM-2 reverse-time adjoint scan. Grid ``(num_heads, batch)`` — every
+    """SSM-2 reverse-time adjoint scan. Grid ``(num_heads, batch)`` - every
     output slice is keyed by ``(b, h)`` so all writes are disjoint (no
     atomics). ``dA`` / ``dD`` are emitted as per-(b,h) partials and reduced
     over batch in the JAX glue."""

@@ -103,8 +103,8 @@ Use `-1` to auto-infer a dimension from available devices:
 
 For detailed sharding configuration, see:
 
-- [Base Configuration](../infra/base_config.md) — sharding parameters
-- [eLargeModel Guide](../infra/elarge_model.md) — sharding in eLarge workflows
+- [Base Configuration](../infra/base_config.md) - sharding parameters
+- [eLargeModel Guide](../infra/elarge_model.md) - sharding in eLarge workflows
 
 ---
 
@@ -125,9 +125,9 @@ mistralai/Mistral-7B-v0.3, EasyDeL/Mistral-7B-v0.3
 
 Supported formats:
 
-- `source` — auto-generates repo-id as `<repo-owner>/name`
-- `source -> owner/name` — explicit target repo
-- `source, owner/name` — CSV-style
+- `source` - auto-generates repo-id as `<repo-owner>/name`
+- `source -> owner/name` - explicit target repo
+- `source, owner/name` - CSV-style
 
 ### Basic Usage Script
 
@@ -145,7 +145,7 @@ python scripts/convert_hf_to_easydel_batch.py \
 
 | Flag                  | Default    | Description                                           |
 | --------------------- | ---------- | ----------------------------------------------------- |
-| `--models-file`       | —          | Path to models list file                              |
+| `--models-file`       | -          | Path to models list file                              |
 | `--out-root`          | *required* | Output root; each model writes to `<out-root>/<name>` |
 | `--repo-owner`        | `EasyDeL`  | Default HF org when repo-id not specified             |
 | `--dry-run`           | off        | Print commands without executing                      |

@@ -483,9 +483,9 @@ class Executor(Generic[Cfg, Out]):
             stamp: Whether to inject profiling metadata into the compiled graph.
                 When True, the label format is controlled by the
                 ``EJKERNEL_OPS_STAMP`` environment variable:
-                ``'none'`` (the default) — no label (same effect as stamp=False);
-                ``'hash'`` — compact ``op_id:call_key`` label;
-                ``'json'`` — full JSON payload with args/kwargs/cfg details.
+                ``'none'`` (the default) - no label (same effect as stamp=False);
+                ``'hash'`` - compact ``op_id:call_key`` label;
+                ``'json'`` - full JSON payload with args/kwargs/cfg details.
             method: Execution mode.  ``'shard_map'`` wraps the call with
                 ``jax.shard_map`` using the provided ``mesh``/``in_specs``/
                 ``out_specs``.  ``None`` (default) uses standard execution.

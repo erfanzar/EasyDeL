@@ -794,7 +794,7 @@ class VlmPrefillHelper:
         The model's weights are threaded through the jit as a ``spx.State``
         INPUT via :func:`module_jit` (``spx.export`` outside, ``spx.bind``
         inside) instead of being reached through a closure. A closure would bake
-        the full vision tower into the compiled program as captured constants —
+        the full vision tower into the compiled program as captured constants -
         for real VLMs that is gigabytes per vision bucket, which slows
         compilation, pushes persistent compilation-cache entries past protobuf's
         2 GB parse limit (poisoning the cache for every later process), and
@@ -812,7 +812,7 @@ class VlmPrefillHelper:
         """Return (building if needed) the bucketed video-features JIT closure.
 
         Weights are threaded as a ``spx.State`` jit input via :func:`module_jit`
-        rather than captured via closure — see :meth:`get_image_features_jit`.
+        rather than captured via closure - see :meth:`get_image_features_jit`.
         """
         if self.video_features_jit is None:
             self.video_features_jit = module_jit(

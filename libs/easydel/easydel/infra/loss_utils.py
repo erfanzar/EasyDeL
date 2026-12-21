@@ -195,12 +195,12 @@ class BaseLossStrategy:
 
     Subclasses implement a two-phase protocol used by the training loop:
 
-    1. **plan_forward** — inspect the model, labels, and loss config *before*
+    1. **plan_forward** - inspect the model, labels, and loss config *before*
        the forward pass and return a ``LossForwardPlan`` whose
        ``forward_kwargs`` are merged into the model call. This lets the
        strategy disable expensive operations (e.g. the LM-head projection)
        when it will handle them more efficiently during loss computation.
-    2. **compute** — receive the model outputs (possibly modified by the plan)
+    2. **compute** - receive the model outputs (possibly modified by the plan)
        and produce a ``LossMetrics`` scalar.
 
     The base class returns a no-op plan and raises ``NotImplementedError``
@@ -587,7 +587,7 @@ def cross_entropy_blockwise_logits(
             (lowest peak memory); ``False`` keeps block residuals live (faster).
 
     Returns:
-        ``(total_loss, total_z_loss, weight_sum, accuracy)`` — loss is the
+        ``(total_loss, total_z_loss, weight_sum, accuracy)`` - loss is the
         weighted SUM (divide by ``weight_sum`` for the mean); ``accuracy`` is the
         weight-weighted fraction of correct argmax predictions.
     """
@@ -1084,7 +1084,7 @@ def _ejkernel_cross_entropy(
     the softmax over the vocabulary in tiles (no ``[..., V]`` one-hot / log-softmax
     materialization), exploits a per-block sparse early-exit for fully-masked (zero-weight)
     rows, and provides an analytic gradient matching the native ``softmax - target`` VJP. It
-    runs in ``compute_dtype`` (the input dtype by default — no forced fp32; only the per-row
+    runs in ``compute_dtype`` (the input dtype by default - no forced fp32; only the per-row
     log-sum-exp accumulates in fp32, which never materializes a ``[..., V]`` fp32 tensor). The
     per-token ``weights`` carry the loss/attention mask, so masked (padding / prompt) rows get
     zero loss and gradient and trigger the kernel's sparse skip.
@@ -1370,7 +1370,7 @@ def fixed_cross_entropy(
         # vocab softmax in tiles (no [..., V] one-hot / log-softmax materialization), exploits a
         # per-block sparse early-exit on masked (zero-weight) rows, and provides an analytic
         # gradient matching the native softmax-minus-target VJP. It runs in compute_dtype (the
-        # input dtype by default — no forced fp32). This subsumes the former dense and
+        # input dtype by default - no forced fp32). This subsumes the former dense and
         # vocab-/token-/block-chunked CE paths; ``chunk_block_size`` / ``chunk_vocab_size`` select the
         # kernel's streamed-vocab mode (see ``_ejkernel_cross_entropy``) and ``chunk_token_size`` still
         # sizes the distinct LM-head chunking. The kernel returns a SUM-reduced loss, so divide by the
@@ -1513,7 +1513,7 @@ def causal_lm_loss_chunked_lm_head(
     chunked projection + cross-entropy (and its memory-bounded, checkpointed
     backward) to ejkernel's fused linear cross-entropy (FLCE). The LM head is
     projected in ``chunk_size`` token chunks so the full ``[B, T, V]`` logits
-    are never materialized — only ``[B, chunk, V]`` at a time — and the backward
+    are never materialized - only ``[B, chunk, V]`` at a time - and the backward
     recomputes each chunk's logits instead of storing them. Any ``logit_cap_fn``
     is folded into the projection callable handed to ejkernel.
 
@@ -1537,7 +1537,7 @@ def causal_lm_loss_chunked_lm_head(
             automatically via ``resolve_causal_lm_chunk_token_size``.
         checkpoint: When ``True`` (default) each token chunk is rematerialized
             in the backward (the memory-bounded FLCE behaviour); ``False`` keeps
-            each chunk's ``[B, chunk, V]`` logits live for the backward — faster
+            each chunk's ``[B, chunk, V]`` logits live for the backward - faster
             but defeats the point of chunking unless the residuals fit in memory.
         **kwargs: Accepted for API compatibility; ignored.
 
@@ -1628,7 +1628,7 @@ def causal_lm_loss_chunked_lm_head(
         compute_dtype=jnp.float32,
     )
     # Clamp against the auto-resolver's budget even when the user provides
-    # an explicit chunk size — a manually-specified 4096 with a 248k vocab
+    # an explicit chunk size - a manually-specified 4096 with a 248k vocab
     # produces ~30 GB logit tensors that OOM during backward recomputation.
     safe_chunk = resolve_causal_lm_chunk_token_size(
         hidden_states=shift_hidden_states,
@@ -1640,13 +1640,13 @@ def causal_lm_loss_chunked_lm_head(
 
     # The chunked projection + per-chunk cross-entropy (and its memory-bounded,
     # checkpointed backward) now live in ejkernel's fused linear cross-entropy
-    # (FLCE). EasyDeL keeps the training-loop orchestration here — token
-    # shifting, loss weighting, and the global normalizing factor — and hands
+    # (FLCE). EasyDeL keeps the training-loop orchestration here - token
+    # shifting, loss weighting, and the global normalizing factor - and hands
     # the math to ejkernel: the LM head is projected in `chunk_size` token
     # chunks so the full [B, T, V] logits are never materialized, and the
     # backward recomputes each chunk's logits instead of storing them. Any
     # logit cap is folded into the projection callable. Inner vocab/block CE
-    # chunking is intentionally not applied — it cannot shrink the dominant
+    # chunking is intentionally not applied - it cannot shrink the dominant
     # [B, chunk, V] allocation and only adds a redundant loop.
     loss_weights = jnp.asarray(global_loss_batch["decoder_loss_weights"], jnp.float32)
 
@@ -1795,11 +1795,11 @@ class CausalLMLossStrategy(BaseLossStrategy):
     This strategy has two operating modes chosen automatically in
     ``plan_forward``:
 
-    **Dense mode** (default fallback) — the model runs its full forward
+    **Dense mode** (default fallback) - the model runs its full forward
     pass including the LM-head projection. Loss is computed by the
     existing ``ForCausalLMLoss`` function on the materialised logits.
 
-    **Chunked mode** — when the projected logit tensor would be very
+    **Chunked mode** - when the projected logit tensor would be very
     large (or the user explicitly sets ``chunk_token_size``), the plan
     tells the model to skip the LM-head (``apply_lm_head=False``).
     ``compute`` then calls ``causal_lm_loss_chunked_lm_head`` which
@@ -1902,7 +1902,7 @@ class CausalLMLossStrategy(BaseLossStrategy):
         )
 
         # Use the trace-safe projection bypass.  module.compute_lm_logits
-        # goes through lm_head.forward which carries nn.remat — calling it
+        # goes through lm_head.forward which carries nn.remat - calling it
         # from inside fori_loop / jax.checkpoint triggers TraceContextError.
         _lm_head_fn = module.make_lm_head_fn() if hasattr(module, "make_lm_head_fn") else module.compute_lm_logits
 

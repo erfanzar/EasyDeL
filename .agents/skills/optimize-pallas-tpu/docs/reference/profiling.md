@@ -2,7 +2,7 @@
 
 Exact commands, env vars, and ejkernel profiling hooks for `.agents/skills/optimize-pallas-tpu/SKILL.md`. Everything
 below assumes this process owns the TPU exclusively (see `.agents/ops/OPS.md` if `libtpu` is busy). CPU is strictly for
-non-computation host preflight (imports, syntax, static config inspection) — never for JAX reference math, parity, or
+non-computation host preflight (imports, syntax, static config inspection) - never for JAX reference math, parity, or
 timing (`libs/ejkernel/test/conftest.py` enforces this).
 
 ## 1. Roofline Before Timing: Static Cost Model
@@ -43,12 +43,12 @@ env -u XLA_FLAGS ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu,cpu JAX_PLATFORM_NA
 
 Key ejkernel profiling & benchmarking surfaces:
 
-- `libs/ejkernel/ejkernel/benchmarks.py` (`Benchmark`) — warmup + timed steady-state iterations, JSON export.
-- `libs/ejkernel/ejkernel/ops/execution/profiler.py` (`Profiler`) — JAX trace parsing and event timing.
-- `libs/ejkernel/ejkernel/loggings.py` — `ignite_profiler(profile_path, enable_perfetto=False)`,
+- `libs/ejkernel/ejkernel/benchmarks.py` (`Benchmark`) - warmup + timed steady-state iterations, JSON export.
+- `libs/ejkernel/ejkernel/ops/execution/profiler.py` (`Profiler`) - JAX trace parsing and event timing.
+- `libs/ejkernel/ejkernel/loggings.py` - `ignite_profiler(profile_path, enable_perfetto=False)`,
   `extinguish_profiler(enable_perfetto)` (note: `enable_perfetto` is a **required** boolean arg), and
   `create_step_profiler(...)` for stepped loops.
-- `EJKERNEL_OPS_STAMP=hash|json` — stamps ejkernel operation labels into HLO/xprof scopes for attribution.
+- `EJKERNEL_OPS_STAMP=hash|json` - stamps ejkernel operation labels into HLO/xprof scopes for attribution.
 
 See `.agents/skills/optimize-ejkernel-kernel/docs/reference/profiling.md` for full benchmark suite env vars and
 EasyDeL trainer profiling controls.
@@ -70,12 +70,12 @@ jax.profiler.stop_trace()
 
 Open in TensorBoard / xprof (`tensorboard --logdir /tmp/tpu_trace`) and inspect in order:
 
-1. **trace_viewer** — confirm time is inside the Pallas custom call (not surrounding transposes/copies) and check for
+1. **trace_viewer** - confirm time is inside the Pallas custom call (not surrounding transposes/copies) and check for
    DMA stall gaps.
-2. **op_profile** — per-op time ranking.
-3. **memory_viewer** — HBM high-water mark and buffer fragmentation.
+2. **op_profile** - per-op time ranking.
+3. **memory_viewer** - HBM high-water mark and buffer fragmentation.
 
-## 4. HLO Dump — Verify Dispatch Path
+## 4. HLO Dump - Verify Dispatch Path
 
 ```bash
 ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu JAX_PLATFORM_NAME=tpu \
@@ -87,7 +87,7 @@ ENABLE_DISTRIBUTED_INIT=0 JAX_PLATFORMS=tpu JAX_PLATFORM_NAME=tpu \
 Inspect `*after_optimizations.txt` to confirm the expected `tpu_custom_call`, input/output aliasing, and fusion
 boundaries. Add `--xla_dump_hlo_as_html` for an interactive fusion graph.
 
-## 5. TPU LLO / Mosaic Dump — Structural Diagnosis
+## 5. TPU LLO / Mosaic Dump - Structural Diagnosis
 
 When Pallas is unexpectedly slower than XLA on a fixed shape or block sweeps are noisy, capture HLO + LLO + Mosaic dumps
 and compare `*schedule-analysis_final_bundles.txt` and VPU pressure counters (`vrot`, `vsel`, `vpow2`, spills, gaps)
@@ -101,7 +101,7 @@ dump flags).
 ## 6. Correctness Debugging vs Profiling
 
 - `pl.pallas_call(..., interpret=True)` (or `interpret=pltpu.InterpretParams(...)`) executes the kernel body via pure
-  JAX for **correctness** debugging — never for performance.
+  JAX for **correctness** debugging - never for performance.
 - `pl.debug_print` / `jax.debug.print` inspect tile values inside the kernel.
 - Under pytest, `libs/ejkernel/test/conftest.py` blocks CPU execution for any test file importing JAX/ejkernel unless
   marked `@pytest.mark.cpu_ok`; run parity and `interpret=True` debugging on TPU.

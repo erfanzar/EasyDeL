@@ -333,7 +333,7 @@ def test_a_hard_money_budget_over_unpriced_capacity_is_a_failure() -> None:
     """An unpriced pool costs exactly zero, so a hard budget silently does not bind.
 
     ``ResourceVector.dot`` returns zero for a resource with no unit price, and
-    ``Scheduler._budget_allows`` is a hard admission gate — so this combination admits
+    ``Scheduler._budget_allows`` is a hard admission gate - so this combination admits
     unlimited work while reporting compliance and never moving ``spent``. A budget an
     operator believes protects them, and does not, is worse than no budget.
     """

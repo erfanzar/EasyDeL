@@ -31,7 +31,7 @@ operation on public :class:`~spectrax.Variable` state::
     lora.lora_b.value = jnp.zeros_like(lora.lora_b.value)
 
 After the fold, forward passes still call the adapter but the delta
-is exactly zero — no hidden mode switch, no API to forget.
+is exactly zero - no hidden mode switch, no API to forget.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ class LoraParameter(Variable):
     Keeping LoRA weights in their own collection means ``spx.grad(wrt="lora")``
     trains only the adapter. The class-based selector
     ``spx.grad(wrt=LoraParameter)`` (via :func:`spectrax.of_type`) is
-    equivalent — pick whichever spelling reads better at the call site.
+    equivalent - pick whichever spelling reads better at the call site.
     """
 
     default_kind: ClassVar[str] = "lora"
@@ -73,11 +73,11 @@ class LoRA(Module):
 
     Two usage shapes:
 
-    1. **Additive adapter** — constructed without ``base_module=``, the
+    1. **Additive adapter** - constructed without ``base_module=``, the
        module returns *only* the ``(A, B)`` delta. Useful for
        parameter-efficient insertions (e.g. a residual update on top
        of an existing activation).
-    2. **Wrapper over a pretrained layer** — passing ``base_module=``
+    2. **Wrapper over a pretrained layer** - passing ``base_module=``
        makes :meth:`forward` compute ``base(x) + delta(x)``. The
        canonical fine-tuning workflow: load the pretrained ``base``,
        leave its ``"parameters"`` collection frozen, train the adapter.
@@ -91,7 +91,7 @@ class LoRA(Module):
         >>> lora = spx_nn.LoRA(768, 8, 768, base_module=base, rngs=spx.Rngs(2))
         >>> y = lora(x)                     # base(x) + x·A·B (no alpha set)
 
-    The factors are initialized so that ``lora_b = 0`` — with the
+    The factors are initialized so that ``lora_b = 0`` - with the
     canonical LoRA zero-init, the adapter is a no-op on the first
     forward pass, meaning ``lora(x) == base(x)`` at step 0 and fine-tuning
     does not drift the pretrained behaviour before training begins.
@@ -105,7 +105,7 @@ class LoRA(Module):
             or another spectrax module.
         alpha: Optional scaling hyperparameter. When provided, the
             delta is multiplied by ``alpha / rank``; when ``None``
-            (default), no scaling is applied — equivalent to the
+            (default), no scaling is applied - equivalent to the
             behaviour where scaling is opt-in.
         rngs: PRNG source for parameter initialization.
         a_init: Initializer for ``lora_a``. Default
@@ -195,7 +195,7 @@ class LoRA(Module):
         return jnp.asarray(self.alpha / self.rank, dtype=out_dtype)
 
     def forward(self, x: ArrayLike, *args: object, **kwargs: object) -> Array:
-        """Return ``base(x) + scale * (x @ A @ B)`` — or just the delta.
+        """Return ``base(x) + scale * (x @ A @ B)`` - or just the delta.
 
         Downcasts the factors to ``x``'s dtype when ``x`` is lower
         precision, matching the policy used in
@@ -362,7 +362,7 @@ def wrap_lora(
 
     Args:
         base: Pretrained callable module. Must expose
-            ``in_features`` and ``out_features`` attributes —
+            ``in_features`` and ``out_features`` attributes -
             satisfied by :class:`~spectrax.nn.Linear`.
         rank: LoRA rank.
         alpha: Optional LoRA alpha.

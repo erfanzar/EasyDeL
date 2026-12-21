@@ -15,7 +15,7 @@
 """W8A8 grouped matmul on XLA's native int8 ragged_dot.
 
 TPU's ragged_dot custom call accepts int8 operands with an int32 accumulator
-and keeps its near-roofline expert-streaming pipeline — so the W8A8 expert
+and keeps its near-roofline expert-streaming pipeline - so the W8A8 expert
 path needs no custom kernel: quantize activations per row, run the int8
 ragged_dot, and apply the (row activation scale) x (per-expert per-channel
 weight scale) epilogue. Weight HBM traffic halves versus bf16, which is the

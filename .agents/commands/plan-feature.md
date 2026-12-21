@@ -8,7 +8,7 @@ description: Design an implementation plan for an EasyDeL feature before any cod
 Design a concrete implementation plan for the requested feature in the EasyDeL monorepo before writing any code.
 
 Act as the `architect` agent (`.agents/agents/architect.md`). Read `WORKSPACE.md`, `AGENTS.md`, and
-`.agents/repo-map.yaml`, then inspect every live code surface the feature touches — ground every file path and symbol
+`.agents/repo-map.yaml`, then inspect every live code surface the feature touches - ground every file path and symbol
 with `git grep` / `rg` or by opening the file (never guess paths; `rg` may not be installed in every container).
 
 ## Planning Constraints
@@ -21,7 +21,7 @@ with `git grep` / `rg` or by opening the file (never guess paths; `rg` may not b
   `add-ejkernel-kernel` (mandatory `Platform.XLA`, `Backend.ANY` fallback) with `port-ejkernel-to-easydel-operation`
   (Golden Rule 7).
 - **Config and contract hygiene**:
-  - **No new `os.environ` knobs** — wire settings through config dataclasses, ContextVars, or explicit setters.
+  - **No new `os.environ` knobs** - wire settings through config dataclasses, ContextVars, or explicit setters.
   - Any field added to `TrainingArguments` must include JSON roundtrip coverage in
     `libs/easydel/tests/trainers/test_training_arguments_save_load_roundtrip.py`.
 

@@ -17,7 +17,7 @@
 This package decomposes the very large surface area of an EasyDeL model
 module into focused mixins, each owning one cross-cutting concern. They are
 all composed by :class:`easydel.infra.base_module.EasyDeLBaseModule`, so
-model authors normally do not need to import them directly — subclass
+model authors normally do not need to import them directly - subclass
 ``EasyDeLBaseModule`` and the capabilities below are present automatically.
 
 Mixin roster:
@@ -25,7 +25,7 @@ Mixin roster:
       relies on (config, dtype, mesh accessors, parameter helpers). Acts as
       the typing contract between mixins so they can be combined without
       cyclic class-level imports.
-    - :class:`EasyBridgeMixin`: HuggingFace ↔ EasyDeL parameter bridge —
+    - :class:`EasyBridgeMixin`: HuggingFace ↔ EasyDeL parameter bridge -
       loading ``from_pretrained``, saving ``save_pretrained``, weight name
       remapping, and ``pytorch_model.bin`` / safetensors shard streaming.
     - :class:`EasyGenerationMixin`: ``generate``, ``prefill``/``decode``

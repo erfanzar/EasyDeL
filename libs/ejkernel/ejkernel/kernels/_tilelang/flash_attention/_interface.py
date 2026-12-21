@@ -17,7 +17,7 @@
 This module exposes :func:`flash_attention`, the entry point for running
 FlashAttention-2 (forward + backward) on NVIDIA GPUs via natively-authored
 tile-lang kernels. The signature mirrors the XLA reference in
-:mod:`ejkernel.kernels._xla.flash_attention`, and — unlike a feature gate —
+:mod:`ejkernel.kernels._xla.flash_attention`, and - unlike a feature gate -
 every argument is honoured:
 
 * ``attention_mask``, ``bias``, ``logits_soft_cap``, ``sliding_window``,
@@ -30,8 +30,8 @@ every argument is honoured:
   accumulates ``QK``, the softmax and ``PV`` in float32 (logits are always
   float32), which satisfies ``Precision.DEFAULT`` / ``HIGH`` / ``HIGHEST``.
 * ``cum_seqlens_q`` / ``cum_seqlens_k`` and ``block_tables`` are gated with
-  an explicit :class:`EjkernelRuntimeError` — exactly as the XLA reference
-  does — because neither the XLA reference nor this backend implements
+  an explicit :class:`EjkernelRuntimeError` - exactly as the XLA reference
+  does - because neither the XLA reference nor this backend implements
   ragged-packed or paged-KV flash attention.
 """
 

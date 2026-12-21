@@ -19,7 +19,7 @@ draft tokens in one fused forward. The scheduler later commits the recurrent
 state matching the ACCEPTED prefix length, so the model must stash the
 per-step ("per accepted prefix") recurrent states for every step of the
 window. This op advances the gated-delta-rule recurrence over the window and
-returns the state after every step, stacked step-major — exactly the layout
+returns the state after every step, stacked step-major - exactly the layout
 the prefix-major candidate rows use.
 
 The recurrence per step ``t`` (all in float32, matching the sequential decode
@@ -134,7 +134,7 @@ def gdn_spec_window_states(
         apply_silu: Apply SiLU to ``mixed_qkv`` before slicing.
 
     Returns:
-        ``[num_steps, batch, n_v, d_k, d_v]`` — the recurrent state after each
+        ``[num_steps, batch, n_v, d_k, d_v]`` - the recurrent state after each
         window step (step-major, matching prefix-major candidate rows), cast
         back to ``recurrent_state.dtype``.
     """

@@ -1,6 +1,6 @@
 # Writing an Eyvan capacity provider
 
-A provider is one driver, one capability entry, and a transport — with no edit
+A provider is one driver, one capability entry, and a transport - with no edit
 to the scheduler, the planner, or the durable model. If you find yourself
 reaching into `eyvan.server` or copying a driver to make your provider work,
 that is a bug in this contract: open an issue rather than forking.
@@ -71,10 +71,10 @@ ownership, fencing and cleanup validation.
 ## 4. What Eyvan guarantees to you
 
 - The scheduler, the capacity planner, and the durable model will not name
-  your provider or special-case it — enforced by
+  your provider or special-case it - enforced by
   `tests/test_provider_boundary.py`.
 - Your driver decides machine-level truth (exists? booting? gone?) and the
-  core trusts your answers, including "unavailable/inconclusive" — ambiguity
+  core trusts your answers, including "unavailable/inconclusive" - ambiguity
   is surfaced, never converted into a prettier verdict.
 - Planning uses the in-tree backend capability table. ABI 1.0 plugins cannot
   register capability declarations; an unknown backend is limited to
@@ -83,7 +83,7 @@ ownership, fencing and cleanup validation.
 ## 5. What you guarantee back
 
 - Every machine you create is trackable to a cell: if you created it, the
-  plane can name and reap it. Ownership bugs are the worst kind — the
+  plane can name and reap it. Ownership bugs are the worst kind - the
   conformance suite exists to catch them.
 - Refusals carry their reason. The renderer prints your diagnostic verbatim
   under `blocked … the plane is retrying`; a bare failure code helps nobody.
@@ -180,4 +180,4 @@ or workers, and retain redacted evidence with the candidate receipt.
 Host and disposable-PostgreSQL suites exercise the core with fake providers;
 your provider qualifies through the conformance suite plus a recorded spend
 on real infrastructure. A provider claim without an immutable
-exact-candidate receipt is not a claim — see [proofs](proofs.md).
+exact-candidate receipt is not a claim - see [proofs](proofs.md).

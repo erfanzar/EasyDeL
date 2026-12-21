@@ -102,7 +102,7 @@ For operation `<k>`, keep all layers aligned:
   - **`_registry.py` AST `del <param>` trap:** `_get_ignored_params()` treats any `del <param>` inside a registered
     kernel (for parameters not in `_TUNING_PARAM_NAMES`) as declaring `<param>` unsupported and raises
     `EjkernelRuntimeError` whenever a caller passes a non-default value. Use `del <param>` (or
-    `__ejkernel_unsupported__`) deliberately for unsupported features — never casually `del` a supported arg.
+    `__ejkernel_unsupported__`) deliberately for unsupported features - never casually `del` a supported arg.
   - **Silent optional-dep skips:** `libs/ejkernel/test/conftest.py` skips GPU/Triton/CuTe/TileLang tests when optional
     dependencies or hardware are absent. Verify tests actually executed rather than skipped.
 
@@ -161,7 +161,7 @@ Read `.agents/skills/optimize-ejkernel-kernel/docs/reference/profiling.md` for p
 
 ## Verification Commands
 
-Invoke `uv run pytest` directly from the repo root (do **not** invoke `libs/ejkernel/test/run_tests.py` from repo root —
+Invoke `uv run pytest` directly from the repo root (do **not** invoke `libs/ejkernel/test/run_tests.py` from repo root -
 it passes relative `test/...` paths without `chdir` and lacks `--cute`/`--tilelang`). All kernel/op tests execute JAX
 numerics and MUST run on TPU or GPU; without an accelerator, report the change as **unverified on hardware** (check
 `.agents/ops/OPS.md` if `libtpu` is busy).

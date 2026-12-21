@@ -28,7 +28,7 @@ variants depending on ``heads_first_cache``:
 The layout is inferred from the cache shape by ``_infer_cache_layout`` in
 ``_interface.py`` and baked in at compile time.
 
-**Grid**: ``(num_q_heads, batch)`` — one CTA per ``(head, sequence)``.
+**Grid**: ``(num_q_heads, batch)`` - one CTA per ``(head, sequence)``.
 
 Each CTA performs:
 1. Load ``Q[b, h, :]`` into a register fragment.
@@ -44,7 +44,7 @@ Optional features baked in at compile time:
 - **Logits soft-cap** via tanh approximation (``logits_soft_cap > 0``).
 - **Max-context-length clip** (``max_context_len``).
 
-No backward pass is provided — this is a decode-only kernel.
+No backward pass is provided - this is a decode-only kernel.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _dtype_str(dtype) -> str:
     """Map a JAX/NumPy activation dtype to the TileLang type string.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — float16, bfloat16,
+        dtype: Any dtype accepted by ``jnp.dtype()`` - float16, bfloat16,
             float32.
 
     Returns:
@@ -81,7 +81,7 @@ def _index_dtype_str(dtype) -> str:
     """Map a JAX/NumPy index dtype to the TileLang type string.
 
     Args:
-        dtype: Any dtype accepted by ``jnp.dtype()`` — int32 or int64.
+        dtype: Any dtype accepted by ``jnp.dtype()`` - int32 or int64.
 
     Returns:
         ``"int32"`` or ``"int64"``.

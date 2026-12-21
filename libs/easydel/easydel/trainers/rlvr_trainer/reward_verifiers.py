@@ -1043,7 +1043,7 @@ class JSONVerifier:
     """Valid-JSON verifier.
 
     Rewards completions that contain parseable JSON (optionally inside a
-    ```` ```json ```` fence), and — when ``required_keys`` is set — that the
+    ```` ```json ```` fence), and - when ``required_keys`` is set - that the
     parsed object contains those top-level keys. With ``graded=True`` and
     required keys, returns the fraction of required keys present (0.0 when
     the JSON does not parse).

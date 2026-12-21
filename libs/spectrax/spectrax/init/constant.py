@@ -50,7 +50,7 @@ def zeros(key: PRNGKey, shape: Shape, dtype: DType = jnp.float32) -> Array:
     """All-zeros initializer.
 
     Implements the :class:`~spectrax.typing.Initializer` protocol
-    directly (i.e. it is *not* a factory — pass it as-is, not
+    directly (i.e. it is *not* a factory - pass it as-is, not
     ``zeros()``). The PRNG key is accepted and discarded.
 
     Args:
@@ -69,7 +69,7 @@ def ones(key: PRNGKey, shape: Shape, dtype: DType = jnp.float32) -> Array:
     """All-ones initializer.
 
     Like :func:`zeros`, this directly implements the initializer
-    protocol — pass it as-is rather than ``ones()``. The PRNG key is
+    protocol - pass it as-is rather than ``ones()``. The PRNG key is
     accepted and discarded.
 
     Args:

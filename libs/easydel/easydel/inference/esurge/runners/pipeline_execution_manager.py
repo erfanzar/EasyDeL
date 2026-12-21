@@ -129,7 +129,7 @@ class PipelineExecutionManager(RunnerExecutionManager):
 
     Selected by :class:`eSurgeRunner` when
     :func:`build_pipeline_inference_plan` returns an enabled plan. The class
-    contributes no new behaviour beyond the base manager — the actual PP
+    contributes no new behaviour beyond the base manager - the actual PP
     work is done by :class:`ModelStepExecutor` (per-stage backbone compile),
     :class:`PipelineStageRuntime` (resident worker dispatch), and the
     sampler-placement logic in :class:`SamplerExecutor`. The subclass

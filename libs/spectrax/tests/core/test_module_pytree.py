@@ -39,7 +39,7 @@ def test_tree_leaves_are_arrays():
     """``jax.tree.leaves(model)`` returns the Variable value arrays.
 
     The number and ordering of leaves matches flattening the
-    module's :class:`~spectrax.State` directly — spectrax's canonical
+    module's :class:`~spectrax.State` directly - spectrax's canonical
     collection-sorted, path-sorted order.
     """
     m = spx_nn.Linear(4, 4, rngs=spx.Rngs(0))
@@ -103,7 +103,7 @@ def test_pytree_roundtrip_preserves_hooks_and_policy():
 
     Hooks and policy are carried through ``aux_data``; they are
     shallow-copied on unflatten so later mutation of the original
-    doesn't leak back — but at flatten time, the current content is
+    doesn't leak back - but at flatten time, the current content is
     captured.
     """
     m = spx_nn.Linear(4, 4, rngs=spx.Rngs(0))
@@ -156,7 +156,7 @@ def test_jit_mutating_forward_silently_drops_mutations():
 
     @jax.jit
     def mutate(m, new):
-        """Write into ``m.weight`` inside jit — silently lost on return."""
+        """Write into ``m.weight`` inside jit - silently lost on return."""
         m.weight.value = new
         return m(jnp.ones((2, 4)))
 
@@ -185,7 +185,7 @@ def test_cycle_still_detected_via_pytree_flatten():
     """Self-referential modules still raise :class:`CyclicGraphError`.
 
     Pytree registration delegates flatten to :func:`~spectrax.export`,
-    which already detects cycles — pytree semantics don't circumvent
+    which already detects cycles - pytree semantics don't circumvent
     that guard.
     """
 
@@ -198,7 +198,7 @@ def test_cycle_still_detected_via_pytree_flatten():
             self.fc = spx_nn.Linear(4, 4, rngs=rngs)
 
         def forward(self, x):
-            """Trivial forward — never actually called in this test."""
+            """Trivial forward - never actually called in this test."""
             return self.fc(x)
 
     m = Cyclic(rngs=spx.Rngs(0))

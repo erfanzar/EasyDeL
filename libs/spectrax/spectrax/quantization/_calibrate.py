@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Calibration and the quantize/dequantize round trip.
 
-Quantization is two decisions. *How* to slice the array — which axes get
-their own scale, which are tiled, and how wide the tiles are — is
+Quantization is two decisions. *How* to slice the array - which axes get
+their own scale, which are tiled, and how wide the tiles are - is
 :class:`HowToQuantize`. *What* the scale should be, given that slicing,
 is calibration: :func:`calibrate` reduces the array to per-tile
 statistics and :func:`compute_scale_zero_point` turns those statistics
@@ -20,8 +20,8 @@ Supported calibration methods, spelled ``<method>[,<arg>...]``:
 
 ``absmax[,scale]``
     Symmetric, ranged on the largest magnitude. The optional factor
-    clips the range, trading outlier fidelity for resolution in the bulk
-    — ``"absmax,0.8"`` is a common choice for 4-bit weights.
+    clips the range, trading outlier fidelity for resolution in the bulk -
+    ``"absmax,0.8"`` is a common choice for 4-bit weights.
 ``minmax[,scale]``
     Asymmetric, ranged on the true minimum and maximum, with the range
     forced to contain zero so that zero stays exactly representable.

@@ -2,13 +2,13 @@
 # This file is part of EasyDeL.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
-""":class:`Rngs` — explicit, named-stream RNG whose state lives in :class:`~spectrax.State`.
+""":class:`Rngs` - explicit, named-stream RNG whose state lives in :class:`~spectrax.State`.
 
 :class:`Rngs` is a :class:`~spectrax.Module` that owns a bag of
 :class:`RngStream` variables of kind ``'rng'``. Each stream packs a
 PRNG key together with a 64-bit counter (stored as two ``uint32``
 words: ``[*key_words, counter_hi, counter_lo]``) into a single JAX
-array leaf, so the entire stream — including its counter — round-trips
+array leaf, so the entire stream - including its counter - round-trips
 cleanly through ``jit`` / ``grad`` / ``vmap`` / ``scan`` / ``remat``.
 
 Every attribute access on a stream (``rngs.parameters``,
@@ -20,7 +20,7 @@ counter by one with explicit carry. The equivalent method form is
 
 A stream that has not been pre-declared at construction is created
 lazily by folding the default stream's key with a deterministic hash of
-the stream name (:func:`_str_hash`) — this is what lets layers ask for
+the stream name (:func:`_str_hash`) - this is what lets layers ask for
 ``rngs.dropout`` even if only ``Rngs(0)`` was constructed. Inside a JAX
 transform the lazy creation cannot mutate the module graph, so
 :meth:`Rngs.key` instead computes the same fold-in derivation on the
@@ -60,10 +60,10 @@ class RngStream(Variable):
     values.
 
     Class attributes:
-        default_kind: ``"rng"`` — collected separately from
+        default_kind: ``"rng"`` - collected separately from
             ``"param"`` / ``"state"`` by :class:`~spectrax.Module` graph
             walks.
-        inherit_stage_assignment: ``False`` — RNG streams are kept off
+        inherit_stage_assignment: ``False`` - RNG streams are kept off
             the MPMD pipeline-stage tagging system; the rank that runs a
             transform owns the stream value directly.
     """
@@ -159,7 +159,7 @@ class RngStream(Variable):
     def fold_in(self, tag: int | str) -> RngStream:
         """Return a derived stream whose key is ``fold_in(self.key, tag)``.
 
-        The new stream's counter is reset to ``0`` — the derivation is
+        The new stream's counter is reset to ``0`` - the derivation is
         purely on the key half, so the derived stream is statistically
         independent of the parent and of every sibling derived from a
         different ``tag``.
@@ -180,7 +180,7 @@ class RngStream(Variable):
         return RngStream(jax.random.fold_in(typed, jnp.int32(h)))
 
     def __call__(self) -> PRNGKey:
-        """Alias for :meth:`next_key` — convenient when treating the stream as a callable.
+        """Alias for :meth:`next_key` - convenient when treating the stream as a callable.
 
         Returns:
             Result of invoking the wrapped callable or module.
@@ -219,7 +219,7 @@ class Rngs(Module):
     captured graph.
 
     Class attributes:
-        _spx_container_kind: ``"dict"`` — tells the SpectraX module
+        _spx_container_kind: ``"dict"`` - tells the SpectraX module
             graph that the children live in a name-keyed dict.
     """
 
@@ -236,7 +236,7 @@ class Rngs(Module):
                 (wrapped by :func:`_coerce_seed`). Defaults to ``0``.
             **streams: Optional additional named streams, each with its
                 own seed. Any keyword named ``"default"`` is silently
-                ignored — the default stream is always set from the
+                ignored - the default stream is always set from the
                 ``default`` argument.
         """
         super().__init__()
@@ -250,7 +250,7 @@ class Rngs(Module):
         """Yield ``(name, stream)`` for every declared and derived stream.
 
         Used by the SpectraX module graph walker to discover the
-        :class:`RngStream` children — every entry in ``_spx_items``
+        :class:`RngStream` children - every entry in ``_spx_items``
         becomes a child variable visible to ``state`` extraction,
         sharding, etc.
         """
@@ -291,7 +291,7 @@ class Rngs(Module):
     def key(self, name: str = "default") -> PRNGKey:
         """Return the next PRNG key from the named stream (method form).
 
-        Equivalent to attribute access ``getattr(rngs, name)`` — both
+        Equivalent to attribute access ``getattr(rngs, name)`` - both
         routes call into this method.
 
         In-transform fallback: if ``name`` is not yet a declared stream
@@ -347,7 +347,7 @@ class Rngs(Module):
         :meth:`RngStream.fold_in` of the same ``tag``, producing a
         derived :class:`Rngs` whose every stream is statistically
         independent of the parent and of any sibling derivation. The
-        resulting :class:`Rngs` is a fresh object — neither the parent
+        resulting :class:`Rngs` is a fresh object - neither the parent
         nor the new instance share counter state.
 
         Args:
@@ -370,7 +370,7 @@ class Rngs(Module):
         Splits the next key from the ``"default"`` stream into ``n``
         sub-keys (advancing the ``"default"`` stream counter once) and
         returns them wrapped in a :class:`_ForkedRngs`. Indexing the
-        result yields a fresh :class:`Rngs` instance per slot — useful
+        result yields a fresh :class:`Rngs` instance per slot - useful
         as the input to ``vmap`` / ``pmap`` / ``shard_map`` when each
         replica needs its own RNG state.
 
@@ -457,9 +457,9 @@ def resolve_rngs(rngs: Rngs | int | None = None) -> Rngs:
     Args:
         rngs: One of:
 
-            * :class:`Rngs` — returned as-is.
-            * ``int`` — wrapped as ``Rngs(seed)``.
-            * ``None`` — fall back to the thread-local
+            * :class:`Rngs` - returned as-is.
+            * ``int`` - wrapped as ``Rngs(seed)``.
+            * ``None`` - fall back to the thread-local
               :func:`spectrax.seed` context if any.
 
     Returns:
@@ -546,7 +546,7 @@ def _str_hash(s: str) -> int:
 
     Used to derive integer tags from semantic stream names (``"dropout"``,
     ``"layer_3"``, …) for :func:`jax.random.fold_in`. The result is
-    re-mapped to the signed ``int32`` range expected by ``fold_in`` —
+    re-mapped to the signed ``int32`` range expected by ``fold_in`` -
     values >= 2**31 wrap around to the negative half.
 
     Args:

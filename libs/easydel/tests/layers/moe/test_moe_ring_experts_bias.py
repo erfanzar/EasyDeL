@@ -24,12 +24,12 @@ Two ways the tail was NOT zero, both fixed by explicitly zeroing it in the ring
 branch:
 
 1. The path assumed the down grouped_matmul zeros rows past ``sum(local
-   group_sizes)``. XLA:CPU honors that; **TPU does not** — the tail holds
+   group_sizes)``. XLA:CPU honors that; **TPU does not** - the tail holds
    garbage, so the multi-shard output was ~373x too large (with NaNs at small
    magnitudes) even with zero bias. This is a TPU-only bug; the CPU fake-device
    mesh masks it because ragged_dot zeros the tail there.
-2. ``wd_bias`` (down-proj bias) is added *after* the matmul — unlike wi/wu bias,
-   wiped by the matmul's tail-zeroing — and its clamped out-of-bounds gather
+2. ``wd_bias`` (down-proj bias) is added *after* the matmul - unlike wi/wu bias,
+   wiped by the matmul's tail-zeroing - and its clamped out-of-bounds gather
    tainted the tail, so every token accumulated ~``(ep-1)`` bogus bias terms.
 
 GPT-OSS is the only stacked-expert family carrying a ``wd_bias``. The ring path
@@ -99,14 +99,14 @@ def test_ring_down_bias_matches_across_expert_sharding():
     the math is independent of how experts are split across devices, so ep=1 and
     ep=N must produce the same per-token output. At ep=1 ``experts_per_shard ==
     n_routed_experts`` so the fix's local-row mask is all-True (a no-op) and the
-    expert-axis combine is a no-op too — that output is the correct reference.
+    expert-axis combine is a no-op too - that output is the correct reference.
 
     Pre-fix the multi-shard ring path corrupts the output via a nonzero tail:
     on TPU the grouped matmul leaves garbage in the tail (diverges O(1) even at
     zero bias), and on any backend the after-matmul ``wd_bias`` gather taints the
     tail (~(ep-1) spurious bias terms/token, ~6.8 at this unit-scale bias on the
     8-fake-device CPU mesh). The explicit tail-zero fix drops it to a small
-    cross-sharding residual (~1.6e-2 CPU / ~1.5e-5 TPU here — fp/bf16-ULP scale,
+    cross-sharding residual (~1.6e-2 CPU / ~1.5e-5 TPU here - fp/bf16-ULP scale,
     not a correctness leak). The ``1e-1`` tolerance sits an order of magnitude
     above that residual and well below the contamination, failing loudly on any
     real leak. Runs on the fake-8-device CPU mesh and on a real >=2-chip TPU.

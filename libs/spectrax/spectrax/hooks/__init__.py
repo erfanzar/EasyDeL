@@ -10,7 +10,7 @@ Two hook flavours are exposed:
   :func:`register_forward_pre_hook` and :func:`register_forward_hook`.
   They fire in eager mode around :meth:`Module.__call__` and are
   suppressed (with a single warning per module) under a spectrax
-  transform — use ``self.sow("intermediates", ...)`` inside a
+  transform - use ``self.sow("intermediates", ...)`` inside a
   transform when you need to capture intermediates safely.
 * Variable write observers attached via :func:`register_variable_hook`.
   They fire on successful eager writes to a :class:`~spectrax.Variable`

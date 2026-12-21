@@ -16,25 +16,25 @@
 
 ``fused_mlp`` computes ``down(act(gate(x)) * up(x))`` with:
 
-* **formats** — bf16 dense; channelwise int8; channelwise int4 (optionally
+* **formats** - bf16 dense; channelwise int8; channelwise int4 (optionally
   bit-packed for the TPU decode kernel);
-* **layouts** — gate/up separate, fused-concat, or TP-interleaved (normalized
+* **layouts** - gate/up separate, fused-concat, or TP-interleaved (normalized
   by :func:`split_gate_up` before any kernel runs);
-* **activations** — the shared table (silu, gelu, gelu_tanh, relu, sigmoid);
-* **forward** — dispatched through :class:`FusedMlp` (a ``Kernel`` over the
+* **activations** - the shared table (silu, gelu, gelu_tanh, relu, sigmoid);
+* **forward** - dispatched through :class:`FusedMlp` (a ``Kernel`` over the
   registry): op id ``"fused_mlp"`` (XLA composition, any format) or
   ``"fused_mlp_w4a4"`` (single-dispatch Pallas decode kernel on TPU, with a
   tile-exact XLA reference registered as the fallback);
-* **backward** — format-dependent, chosen by measurement:
+* **backward** - format-dependent, chosen by measurement:
   **dense** weights run the plain composition under JAX autodiff (XLA's
   saved-residual schedule measured strictly better than a recompute
-  ``custom_vjp``: 0.78x); **integer-code** weights use a ``custom_vjp`` —
+  ``custom_vjp``: 0.78x); **integer-code** weights use a ``custom_vjp`` -
   naive autodiff through the quantized forward produces garbage gradients
-  (cosine 0.03 vs ground truth, measured) — that recomputes pre-activations
+  (cosine 0.03 vs ground truth, measured) - that recomputes pre-activations
   through the fast channelwise forward and, under ``quantize_activations``,
   dynamically quantizes the cotangents per token so the transposed products
   run on the int8 MXU. Integer codes are frozen (``float0`` cotangents) with
-  correct ``dx`` (cosine 0.999 vs dequantized ground truth) — the
+  correct ``dx`` (cosine 0.999 vs dequantized ground truth) - the
   LoRA / frozen-backbone training contract.
 
 Gradient math (concat convention, ``a = x Wg``, ``b = x Wu``,
@@ -97,9 +97,9 @@ class FusedMlp(Kernel[FusedMlpConfig, Array]):
     Two variants share the class, mirroring :class:`GroupedMatmul`'s
     version pattern:
 
-    * ``variant="reference"`` → op id ``"fused_mlp"`` — the XLA composition
+    * ``variant="reference"`` → op id ``"fused_mlp"`` - the XLA composition
       for dense / channelwise-integer formats, differentiable.
-    * ``variant="w4a4"`` → op id ``"fused_mlp_w4a4"`` — bit-packed int4
+    * ``variant="w4a4"`` → op id ``"fused_mlp_w4a4"`` - bit-packed int4
       weights and int4 activations; the single-dispatch Pallas kernel on TPU
       (``Platform.PALLAS``/``Backend.TPU``), the tile-exact XLA reference
       anywhere else. Inference-only.
@@ -164,7 +164,7 @@ class FusedMlp(Kernel[FusedMlpConfig, Array]):
         """Default configuration (defaults are the measured TPU v5 optima).
 
         Args:
-            inv: Invocation context (unused — the defaults are shape-stable).
+            inv: Invocation context (unused - the defaults are shape-stable).
 
         Returns:
             The default :class:`FusedMlpConfig`.
@@ -308,14 +308,14 @@ def resolve_dense_sharded_plan(
 
     The decision policy is measurement-driven ("never slower than XLA"):
 
-    * rows (dp/fsdp/sp on the token axis) — shard-local, supported;
-    * tp on the intermediate axis — kernel-local columns + ``psum``, the
+    * rows (dp/fsdp/sp on the token axis) - shard-local, supported;
+    * tp on the intermediate axis - kernel-local columns + ``psum``, the
       same collective XLA's TP schedule pays, supported;
-    * K-sharded weights (fsdp storage sharding) — **rejected**: execution
+    * K-sharded weights (fsdp storage sharding) - **rejected**: execution
       needs a gather and XLA's GSPMD collective-matmul overlaps it in a way
       a shard_map'd kernel cannot (measured: every materialized-gather
       integration lands ~4% behind XLA on the 4B model);
-    * small per-shard row counts — rejected: below prefill scale XLA's
+    * small per-shard row counts - rejected: below prefill scale XLA's
       composition sits at the DMA roofline and the extra dispatch loses.
 
     Args:
@@ -356,7 +356,7 @@ def resolve_dense_sharded_plan(
     wd_k_axes = live_axes(wd_spec, 1)
 
     if x_k_axes or wf_k_axes or wd_k_axes:
-        # Contraction-dim (K) sharding: storage-style fsdp — XLA composition
+        # Contraction-dim (K) sharding: storage-style fsdp - XLA composition
         # keeps GSPMD's overlapped collective matmul.
         return None
     if set(wf_i_axes) != set(wd_i_axes):
@@ -364,7 +364,7 @@ def resolve_dense_sharded_plan(
     tp_axes = tuple(wf_i_axes)
     if tp_axes:
         # tp engagement measured a TIE forward and a loss on the train step
-        # at 4B shapes (psum-dominated; backward re-fusion churn) — the
+        # at 4B shapes (psum-dominated; backward re-fusion churn) - the
         # never-slower rule routes tp to the XLA composition. The sharded
         # machinery below still supports tp (covered by tests) for
         # re-evaluation at larger per-shard shapes.
@@ -372,7 +372,7 @@ def resolve_dense_sharded_plan(
 
     # Layout gate: the kernel reads its LOCAL shard as a concat [gate | up]
     # pair. A concat GLOBAL layout sharded on the intermediate axis puts all
-    # gate columns on the low ranks and all up columns on the high ranks —
+    # gate columns on the low ranks and all up columns on the high ranks -
     # locally garbage. Only two combinations are locally-concat:
     tp_size = _axes_size(mesh, tp_axes)
     if layout == "concat":
@@ -415,7 +415,7 @@ def _dense_sharded_call(plan: _DenseShardedPlan, x2d, wf, wd, *, save_preacts: b
     rows = plan.x_spec[0] if len(plan.x_spec) > 0 else None
     tp_entry = plan.wf_spec[1] if len(plan.wf_spec) > 1 else None
     # The output leaves EXACTLY as sharded as the activations arrived
-    # (rows stay sharded; hidden unsharded — guaranteed by the resolver,
+    # (rows stay sharded; hidden unsharded - guaranteed by the resolver,
     # which rejects hidden-sharded x). Never auto-replicated. Callers with a
     # different downstream layout (e.g. reduce-scattered sequence-parallel)
     # override via ``out_spec``.
@@ -459,7 +459,7 @@ def _dense_pallas_sharded(plan: _DenseShardedPlan, x2d, wf, wd):
 
 def _dense_sharded_fwd(plan, x2d, wf, wd):
     """Forward rule: the ``save_preacts`` kernel supplies bf16 residuals, so
-    the backward is recompute-free — structurally XLA's saved-residual
+    the backward is recompute-free - structurally XLA's saved-residual
     schedule (a recompute backward measured ~2% slower at 4B model level).
 
     Under tp the TRAINING forward runs the XLA composition instead: the tp
@@ -470,7 +470,7 @@ def _dense_sharded_fwd(plan, x2d, wf, wd):
     """
     if plan.tp_axes:
         combine = resolve_mlp_combine(plan.activation, plan.act_params)
-        # Fused dot then ACTIVATION split — the exact schedule the model's
+        # Fused dot then ACTIVATION split - the exact schedule the model's
         # XLA path runs; splitting the weight instead materializes ~2x
         # weight bytes per layer (measured +22ms at 4B model level).
         gu = x2d @ wf.astype(x2d.dtype)
@@ -496,7 +496,7 @@ def _dense_sharded_bwd(plan, res, gy):
     """Backward rule: plain XLA math on the GLOBAL (sharded) arrays.
 
     Every dot below is regular HLO, so GSPMD inserts and overlaps whatever
-    collectives the given shardings require — the transposed products under
+    collectives the given shardings require - the transposed products under
     tp contract over the sharded intermediate axis and psum automatically.
     The saved pre-activations are CANONICAL ``[m, i]`` (rank chunks assemble
     in canonical column order), so the weight gradient is computed in
@@ -569,7 +569,7 @@ def _fused_mlp_core(
 def _core_fwd(
     x, weights, scales, activation, act_params, quantize_activations, activation_bits, prefill_threshold, platform
 ):
-    """Forward rule: save only primals — the backward recomputes the rest."""
+    """Forward rule: save only primals - the backward recomputes the rest."""
     out = _forward_reference(
         x,
         weights,
@@ -590,7 +590,7 @@ def _core_bwd(activation, act_params, quantize_activations, activation_bits, pre
     Args:
         activation: Static activation name.
         quantize_activations: When set, cotangents are dynamically quantized
-            per token and the transposed products run on the int8 MXU — and
+            per token and the transposed products run on the int8 MXU - and
             the pre-activation recompute below runs the same int-dot regime
             the forward did.
         prefill_threshold: Token count where the forward's integer-dot path
@@ -610,7 +610,7 @@ def _core_bwd(activation, act_params, quantize_activations, activation_bits, pre
     combine = resolve_mlp_combine(activation, act_params)
 
     # Recompute the pre-activation products through the same fast forward
-    # composition (fused-upcast / int8-dot), in bf16 — an f32 recompute
+    # composition (fused-upcast / int8-dot), in bf16 - an f32 recompute
     # measured slower AND heavier than XLA's own residual saving. The
     # quantization knobs MUST be forwarded: with ``quantize_activations`` at
     # prefill sizes the forward produced int8-dot pre-activations, and
@@ -637,13 +637,13 @@ def _core_bwd(activation, act_params, quantize_activations, activation_bits, pre
     gy32 = gy.astype(jnp.float32)
 
     def transpose_dot(cotangent, w_codes, w_scale):
-        """``cotangent @ dequant(w)^T`` — int8 MXU when activations quantize.
+        """``cotangent @ dequant(w)^T`` - int8 MXU when activations quantize.
 
         The per-output-channel weight scale multiplies the cotangent BEFORE
         any quantization (it rides the contraction), so the transposed dot
         runs on raw codes. With ``quantize_activations`` the cotangent is
         dynamically quantized per token and the product runs at the int8 MXU
-        rate — the backward twin of the forward's int-dot path.
+        rate - the backward twin of the forward's int-dot path.
         """
         scaled = cotangent * w_scale.reshape(1, w_codes.shape[-1])
         if quantize_activations:
@@ -706,7 +706,7 @@ def fused_mlp(
 
     * **Differentiable path** (default): the XLA composition with a
       recompute-based backward. Dense weights train normally; integer-code
-      weights are frozen (symbolic-zero gradients) with exact ``dx`` — the
+      weights are frozen (symbolic-zero gradients) with exact ``dx`` - the
       LoRA / frozen-backbone contract.
     * **Packed decode path**: when ``packed_weights`` is given, the input is
       float, ``m < decode_threshold``, and the platform is TPU, the forward
@@ -722,15 +722,15 @@ def fused_mlp(
         w_up: Up weight ``[k, i]``.
         w_down: Down weight ``[i, k]``.
         gate_up: Fused gate/up weight ``[k, 2i]`` instead of separate arrays.
-        gate_up_layout: Fused layout — ``"concat"`` or ``"interleaved"``.
+        gate_up_layout: Fused layout - ``"concat"`` or ``"interleaved"``.
         gate_up_segments: TP segment count for the interleaved layout.
         gate_scale: Channel scale for integer gate weights.
         up_scale: Channel scale for integer up weights. When ``gate_up`` is
             given with one fused scale, pass it as ``gate_scale`` and leave
-            this ``None`` — it is split with the weight.
+            this ``None`` - it is split with the weight.
         down_scale: Channel scale for integer down weights.
         activation: Combine name (see
-            :func:`ejkernel.kernels._xla.fused_mlp.resolve_mlp_combine` —
+            :func:`ejkernel.kernels._xla.fused_mlp.resolve_mlp_combine` -
             unary activations plus parameterized two-branch combines:
             clamped_swiglu, swiglu_oai, scaled_silu, situ).
         act_params: Static float parameters for parameterized combines.
@@ -745,7 +745,7 @@ def fused_mlp(
         platform: Force an implementation family. ``"xla"`` is the vanilla-XLA
             opt-out: it disables the packed Pallas kernel entirely (packed
             weights are ignored and the integer codes run the channelwise XLA
-            composition — the production XLA path, not the unpack-heavy W4A4
+            composition - the production XLA path, not the unpack-heavy W4A4
             reference). ``None``/``"auto"`` (default) lets capability probes
             decide; ``"pallas"`` states intent but still yields to the
             capability gates (TPU + int4 MXU).
@@ -758,10 +758,10 @@ def fused_mlp(
             op is never slower than GSPMD.
         in_specs: ``(x_spec, gate_up_spec, down_spec)`` PartitionSpecs
             describing how the arrays are ACTUALLY sharded. The op consumes
-            the given shardings — it never re-replicates weights.
+            the given shardings - it never re-replicates weights.
         out_spec: Optional PartitionSpec for the output. Default: the output
             keeps the input's rows sharding with the hidden axis unsharded
-            (mirroring the activations as they arrived — never
+            (mirroring the activations as they arrived - never
             auto-replicated). Override for a different downstream layout.
 
     Returns:
@@ -793,7 +793,7 @@ def fused_mlp(
         raise ValueError("fused_mlp requires gate, up and down weights (separate or fused).")
 
     def _int4_mxu_available() -> bool:
-        """Capability probe — no TPU generation is hardcoded anywhere."""
+        """Capability probe - no TPU generation is hardcoded anywhere."""
         from ejkernel.kernels._pallas.tpu.quantized_matmul._packed_gemv import supports_int4_mxu
 
         return supports_int4_mxu()
@@ -865,7 +865,7 @@ def fused_mlp(
         # autodiff. Two measured lessons: XLA's saved-residual backward beats
         # a recompute custom_vjp (0.78x), and an f32 elementwise upcast costs
         # 3-6% vs computing the activation in bf16 as XLA's own schedule does
-        # — so for unary activations this path is bit-identical to the naive
+        # - so for unary activations this path is bit-identical to the naive
         # composition (and, under GSPMD with sharded operands, IS the
         # collective-matmul path). Parameterized combines run in the same
         # dtype discipline.

@@ -790,7 +790,7 @@ class Qwen3VLMoeTextModel(DeepStackVisualMixin, EasyDeLBaseModule):
         needs_trace_cache = mode == common_types.MODE_DECODE or has_cache_views
         has_deepstack = bool(deepstack_visual_embeds)
         # Router-logit aggregation grows a Python tuple per layer, which
-        # lax.scan cannot carry — collecting it forces the trace path too.
+        # lax.scan cannot carry - collecting it forces the trace path too.
         # Deepstack injection indexes a per-layer Python list, so it also
         # requires the trace path.
         trace_layers = self._layer_scan_trace(

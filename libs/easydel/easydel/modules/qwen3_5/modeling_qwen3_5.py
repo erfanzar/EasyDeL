@@ -23,10 +23,10 @@ visual tokens.
 
 This module exposes the task-specific wrappers for that stack:
 
-- :class:`Qwen3_5ForCausalLM` — text-only causal LM, registered under
+- :class:`Qwen3_5ForCausalLM` - text-only causal LM, registered under
   the ``qwen3_5`` model type. Reuses :class:`Qwen3NextModel` /
   :class:`Qwen3NextForCausalLM` and supports the fused decode path.
-- :class:`Qwen3_5VLForConditionalGeneration` — vision-language wrapper
+- :class:`Qwen3_5VLForConditionalGeneration` - vision-language wrapper
   combining the Qwen3-VL vision tower with the Qwen3-Next language
   backbone and merging visual embeddings at placeholder token
   positions before invoking the LM head.
@@ -408,7 +408,7 @@ class Qwen3_5MTPHead(spx.Module):
         """
         normed_h = self.pre_fc_norm_hidden(prev_hidden_states)
         normed_e = self.pre_fc_norm_embedding(next_token_embeds)
-        # Fusion order is [embedding, hidden] — the layout the released Qwen3.5/3.6
+        # Fusion order is [embedding, hidden] - the layout the released Qwen3.5/3.6
         # ``mtp.fc`` weights were trained with (vLLM's Qwen3NextMTP does
         # ``cat([inputs_embeds, hidden_states])``; the eSurge drafter fusion in
         # ``inference/speculative.py`` matches it). The reversed order silently
@@ -564,8 +564,8 @@ class Qwen3_5ForCausalLM(Qwen3_5MTPMixin, Qwen3NextForCausalLM):
     ) -> MoeCausalLMOutput:
         """Causal-LM forward with the MTP auxiliary loss folded in.
 
-        Runs the standard Qwen3-Next causal-LM forward, then — during
-        training/eval and when an MTP head is present — adds the MTP
+        Runs the standard Qwen3-Next causal-LM forward, then - during
+        training/eval and when an MTP head is present - adds the MTP
         cross-entropy loss to ``outputs.aux_loss`` via
         :meth:`_maybe_add_mtp_aux_loss`, so the trainer trains the
         MTP head automatically. See that method for the gating rules.
@@ -887,8 +887,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5VisionMTPMixin, BaseVisionLanguageM
     def forward(self, *args, apply_lm_head: bool = True, **kwargs):
         """Vision-language forward with the MTP auxiliary loss folded in.
 
-        Delegates to :meth:`BaseVisionLanguageModule.forward`, then —
-        during training/eval with an MTP head present — adds the MTP
+        Delegates to :meth:`BaseVisionLanguageModule.forward`, then -
+        during training/eval with an MTP head present - adds the MTP
         cross-entropy loss to ``outputs.aux_loss`` so the trainer
         trains the MTP head. See :meth:`_maybe_add_mtp_aux_loss`.
         """

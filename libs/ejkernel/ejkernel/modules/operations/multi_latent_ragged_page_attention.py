@@ -343,9 +343,9 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
 
         Sweep the two main MLRPA knobs:
 
-        * ``num_kv_pages_per_block`` ∈ {estimated, 2×estimated, 4} —
+        * ``num_kv_pages_per_block`` ∈ {estimated, 2×estimated, 4} -
           bracket the per-page estimate.
-        * ``num_queries_per_block`` ∈ {8, 16, 32, 64} — covers narrow
+        * ``num_queries_per_block`` ∈ {8, 16, 32, 64} - covers narrow
           (decode-style) and wide (prefill-style) batches.
         """
         requested = inv.kwargs.get("platform", None)

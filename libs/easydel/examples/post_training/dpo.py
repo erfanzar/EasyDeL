@@ -27,7 +27,7 @@ How it works:
     3. DPO computes the implicit reward difference between chosen and
        rejected completions relative to the reference model, then updates
        the policy with a sigmoid cross-entropy loss scaled by ``beta``.
-    4. No reward model is needed — preferences are learned directly from
+    4. No reward model is needed - preferences are learned directly from
        the paired data.
 
 Supports multiple loss variants via ``--loss_type``:

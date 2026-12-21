@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for eray.provision.qr — queued-resource argv contract and lifecycle."""
+"""Tests for eray.provision.qr - queued-resource argv contract and lifecycle."""
 
 from unittest import mock
 
@@ -52,7 +52,7 @@ class TestRuntimeVersionMap:
 
 
 class TestCreateArgv:
-    """The exact gcloud argv is the contract — validated against
+    """The exact gcloud argv is the contract - validated against
     `gcloud compute tpus queued-resources create --help` (see qr.py)."""
 
     def test_spot_default(self):

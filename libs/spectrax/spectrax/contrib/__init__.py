@@ -6,7 +6,7 @@
 
 Anything in this subpackage lives behind an optional install (e.g.
 ``pip install spectrax-lib[contrib]``) and must import gracefully
-when its dependency is missing — the typical pattern is to import the
+when its dependency is missing - the typical pattern is to import the
 optional dep at module level, capture any :class:`ImportError`, and
 defer the failure to the first call into the helper that actually
 needs it.

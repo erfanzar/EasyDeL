@@ -164,17 +164,17 @@ class FusedCrossEntropy(Kernel[FusedCrossEntropyConfig, Array]):
         """Run the registered backend, returning ``(loss, per_row_correct)``.
 
         ``per_row_correct`` is a 0/1 float array (with sentinel ``-1`` in
-        the dense / TP modes where argmax isn't computed) — the public
+        the dense / TP modes where argmax isn't computed) - the public
         wrapper rolls it into :attr:`CrossEntropyOutput.accuracy`.
 
         When ``attention_mask`` is supplied it is multiplied into
         ``weights`` before dispatch (a position with mask=0 has its loss
         and gradient zeroed out and triggers the kernel's per-block
-        sparse early-exit — saving the full ``O(V)`` softmax pass for
+        sparse early-exit - saving the full ``O(V)`` softmax pass for
         inactive rows). Combining order:
         ``effective_weights = (weights or valid) * attention_mask`` where
         ``valid = targets != ignore_index`` in sparse mode (``1.0`` in dense
-        mode) — the mask must not re-enable ``ignore_index`` rows, which the
+        mode) - the mask must not re-enable ``ignore_index`` rows, which the
         kernels only drop implicitly when ``weights`` is ``None``.
         """
         if attention_mask is not None:
@@ -424,10 +424,10 @@ class FusedCrossEntropy(Kernel[FusedCrossEntropyConfig, Array]):
         * ``block_v`` ∈ {256, 512, 1024, 2048, 4096, 8192}, pruned by
           actual vocab. Bigger ``block_v`` amortises chunk-loop overhead
           at the cost of SMEM/registers per CTA.
-        * ``block_m`` ∈ {1, 2, 4, 8} — ``1`` maximises occupancy for
+        * ``block_m`` ∈ {1, 2, 4, 8} - ``1`` maximises occupancy for
           wide-vocab; bigger values amortise fixed cost on small-V/big-N.
-        * ``num_warps`` ∈ {4, 8} — 8 helps when ``V >= 32K`` (memory-bound).
-        * ``num_stages`` ∈ {2, 3} — 3 helps memory-bound large-V.
+        * ``num_warps`` ∈ {4, 8} - 8 helps when ``V >= 32K`` (memory-bound).
+        * ``num_stages`` ∈ {2, 3} - 3 helps memory-bound large-V.
         * SMEM filter: rough fp32 estimate ``block_v * block_m * 12B``
           must fit in 192KB (H100 envelope; tighter than the 228KB
           hardware limit to leave buffer for the pipeline).
@@ -878,16 +878,16 @@ def fused_cross_entropy(
         chunk_size: Chunk length (>0 enables chunked/FLCE streaming).
         chunk_strategy: Which axis to stream in chunked-logits mode.
         compute_dtype: CE math dtype for the chunked / FLCE paths
-            (defaults to the input dtype — no forced fp32). Token weights,
+            (defaults to the input dtype - no forced fp32). Token weights,
             row softmax statistics and the reduced (``sum`` / ``mean``) loss,
             ``z_loss``, ``weight_sum`` and ``accuracy`` are fp32 regardless.
         checkpoint: For the FLCE and ``"block"`` chunked paths, whether to wrap
             each chunk/block body in :func:`jax.checkpoint` so the backward
-            recomputes its logits instead of storing them (default ``True`` —
+            recomputes its logits instead of storing them (default ``True`` -
             the memory-bounded behaviour). ``False`` keeps residuals live
             (faster, more memory). No effect on the dense / vocab / token paths.
         ignore_index: Sparse-mode sentinel for ignored positions.
-        label_smoothing: ``α ∈ [0, 1)`` — smoothed target distribution
+        label_smoothing: ``α ∈ [0, 1)`` - smoothed target distribution
             ``p[target] = 1 - α``, ``p[v ≠ target] = α / (V - 1)``.
         z_loss: Coefficient for ``z_loss · lse²`` regularisation
             (Mesh-TF / PaLM-style logit magnitude penalty).
@@ -923,7 +923,7 @@ def fused_cross_entropy(
         ... )
         >>> out.loss, out.z_loss
 
-    Example (distillation — dense soft targets from teacher):
+    Example (distillation - dense soft targets from teacher):
         >>> teacher_probs = jax.nn.softmax(teacher_logits / T, axis=-1)
         >>> out = fused_cross_entropy(
         ...     student_logits, soft_targets=teacher_probs, weights=mask,
@@ -946,8 +946,8 @@ def fused_cross_entropy(
         >>>
         >>> mesh = Mesh(create_device_mesh((2, 2, 2)), ("dp", "sp", "tp"))
         >>> in_specs = (
-        ...     P("dp", "sp", "tp"),  # logits — vocab on tp, batch+seq on dp+sp
-        ...     P("dp", "sp"),        # targets — only batch+seq sharded
+        ...     P("dp", "sp", "tp"),  # logits - vocab on tp, batch+seq on dp+sp
+        ...     P("dp", "sp"),        # targets - only batch+seq sharded
         ... )
         >>> out = fused_cross_entropy(
         ...     logits, targets,
@@ -963,7 +963,7 @@ def fused_cross_entropy(
         >>> in_specs = (
         ...     P("dp", "sp", "tp"),
         ...     P("dp", "sp"),
-        ...     P("dp", "sp"),       # weights — same sharding as targets
+        ...     P("dp", "sp"),       # weights - same sharding as targets
         ... )
         >>> out = fused_cross_entropy(
         ...     logits, targets, weights,

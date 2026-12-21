@@ -25,7 +25,7 @@ routing decision in ONE place for the whole zoo:
   layouts where it engages; the ejkernel resolver enforces the never-slower
   policy: tp / K-sharded fsdp weights / decode row counts all fall back);
 * **per-channel symmetric int8 quantized linears** -> the ejkernel
-  ``fused_mlp`` channelwise integer path (fused-upcast / int-MXU dots) —
+  ``fused_mlp`` channelwise integer path (fused-upcast / int-MXU dots) -
   inference only: the frozen-weight ``custom_vjp`` would zero trainable
   ``quant_scales`` gradients during training;
 * **anything else** (biases, grouped/affine quantization, separate
@@ -35,8 +35,8 @@ routing decision in ONE place for the whole zoo:
   remat name-policies rely on.
 
 Training under a *name-based* remat policy (``MLP_NOTSAVEABLE`` family,
-``SAVE_ONLY/EXCEPT_THESE_NAMES``) always takes the unfused composition —
-the fused ``custom_vjp`` would silently defeat those policies — and
+``SAVE_ONLY/EXCEPT_THESE_NAMES``) always takes the unfused composition -
+the fused ``custom_vjp`` would silently defeat those policies - and
 ``FORCE_NATIVE_RUNTIME`` (the repo-wide XLA-reference flag) forces the
 unfused composition everywhere so the standard bisect covers this route.
 
@@ -132,7 +132,7 @@ def moe_gated_expert_forward(
 #: Remat policies that select residuals by ``checkpoint_name``. The ejkernel
 #: fused route replaces the checkpoint_name-tagged composition with a
 #: ``custom_vjp`` that pins its own residuals, so these policies would
-#: silently lose effect on the MLP — training falls back to the unfused
+#: silently lose effect on the MLP - training falls back to the unfused
 #: composition when one is active (inference is unaffected).
 _NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
     str(policy)
@@ -202,7 +202,7 @@ def _resolved_specs(mlp, config, hidden_states):
     :func:`~easydel.infra.sharding.decode_mode_specs` scope first and only
     then from the shape. Both matter: ``_partition_spec_for_axis_names``
     takes an ALREADY-resolved mode and so bypasses the scope-aware
-    ``_resolve_mode``, and eSurge packs decode as ``[1, N]`` tokens — which
+    ``_resolve_mode``, and eSurge packs decode as ``[1, N]`` tokens - which
     shape-classifies as training. Deriving the mode from ``shape[1]`` alone
     therefore handed the fused kernel train-mode (tp-sharded) in_specs for a
     residual stream the rest of the trace had already replicated.
@@ -256,7 +256,7 @@ def _axis_size(mesh, name: str) -> int:
 def _mesh_supported(config: EasyDeLBaseConfig):
     """The mesh regimes the fused route understands today.
 
-    ``pp > 1`` runs layers under stage meshes — fall back to the legacy
+    ``pp > 1`` runs layers under stage meshes - fall back to the legacy
     composition there. Sequence sharding is fine: the flatten merges the
     batch and sequence entries into the rows entry of the x spec.
     """
@@ -274,7 +274,7 @@ def _declared_combine(mlp) -> tuple[str, tuple[float, ...]] | None:
     Families whose gate/up combine is not a unary activation (clamped
     SwiGLU, muP-scaled silu, SITU, ...) declare it explicitly in
     ``__init__``; the declaration bypasses the ``ACT2FN`` identity guard
-    because the model is stating — not implying — what it computes. The
+    because the model is stating - not implying - what it computes. The
     name/params must resolve in ejkernel's combine table or the declaration
     is ignored (safe fallback would be wrong here, so we validate eagerly).
     """
@@ -293,7 +293,7 @@ def _act_name(config: EasyDeLBaseConfig, mlp=None) -> str | None:
     a different config field than ``hidden_act`` (gemma-v1 reads
     ``hidden_activation``, xerxes reads ``swish_run``). The fused route only
     engages when the module's own ``act_fn`` is exactly the callable
-    ``ACT2FN[hidden_act]`` would give — an identity mismatch means we cannot
+    ``ACT2FN[hidden_act]`` would give - an identity mismatch means we cannot
     prove the kernel computes the same function, so the legacy composition
     (which calls ``mlp.act_fn`` itself) runs instead.
     """
@@ -452,7 +452,7 @@ def _quantized_fused_call(mlp, config, x2d: jax.Array) -> jax.Array | None:
         and not act_params
         # The fused W4A4 decode kernel wins where packed-weight INGEST
         # dominates its dispatch cost (measured ~2x at 27B decode shapes);
-        # at small-model shapes it measured 0.79x vs bf16 (v5p, 4B) —
+        # at small-model shapes it measured 0.79x vs bf16 (v5p, 4B) -
         # never-slower gates it to big per-shard weights. Below the gate,
         # decode runs the W4A16 fused-upcast path (measured 1.17x) and
         # prefill still uses the int4 MXU dots. The same floor gates
@@ -494,7 +494,7 @@ def _legacy_composition(
     """The exact composition the modeling files ran before the helper.
 
     Declared-combine families (SITU, clamped SwiGLU, ...) run their combine
-    here too — for them ``act_fn(gate) * up`` would be wrong math, so the
+    here too - for them ``act_fn(gate) * up`` would be wrong math, so the
     same declared combine executes on both the fused and fallback paths.
     """
     gate_proj = getattr(mlp, getattr(mlp, "_gate_proj_name", "gate_proj"), None)

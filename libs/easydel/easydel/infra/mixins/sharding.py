@@ -121,7 +121,7 @@ class EasyShardingMixin:
       the canonical entry points so callers don't have to repeat
       ``self.config.mesh`` in every site.
 
-    The mixin holds no state of its own — every operation is derived from
+    The mixin holds no state of its own - every operation is derived from
     ``self.config`` and the live SpecTrax variable metadata, so operations
     are safe to call any number of times.
 

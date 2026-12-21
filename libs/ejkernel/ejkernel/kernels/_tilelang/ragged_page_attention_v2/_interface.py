@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang ragged paged attention v2 — JAX-callable interface layer.
+"""TileLang ragged paged attention v2 - JAX-callable interface layer.
 
 Compiles and caches one TileLang ``@T.prim_func`` per unique combination of
 static shapes and scalar parameters.  The KV cache uses an interleaved layout

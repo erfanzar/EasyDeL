@@ -20,14 +20,14 @@ behind one signature. This is simultaneously:
 
 * the mandatory ``Platform.XLA`` fallback for the ``fused_mlp`` kernel;
 * the numerical ground truth the Pallas kernels are tested against;
-* the **training** path — quantized formats execute through the same
+* the **training** path - quantized formats execute through the same
   fused-upcast/int-dot compositions the channelwise op uses, so forward cost
   tracks the measured quantized matmul numbers.
 
 Layout policy: kernels only ever see gate and up as **separate** ``[K, I]``
 arrays. Fused ``[K, 2I]`` checkpoint layouts (plain concat or EasyDeL's
 TP-interleaved segments) are normalized once by :func:`split_gate_up` at
-pack/convert time — supporting layouts at the boundary keeps every kernel
+pack/convert time - supporting layouts at the boundary keeps every kernel
 free of layout branches.
 """
 
@@ -117,13 +117,13 @@ def resolve_mlp_combine(
     Unary names from :data:`ACTIVATIONS` compose as ``act(gate) * up`` in the
     operands' dtype. Parameterized names take static float ``act_params``:
 
-    * ``"clamped_swiglu"`` ``(limit,)`` — ``silu(min(g, l)) * clip(u, -l, l)``
+    * ``"clamped_swiglu"`` ``(limit,)`` - ``silu(min(g, l)) * clip(u, -l, l)``
       (DeepSeek-V4).
-    * ``"swiglu_oai"`` ``(alpha, limit)`` — GPT-OSS/MiniMax recipe
+    * ``"swiglu_oai"`` ``(alpha, limit)`` - GPT-OSS/MiniMax recipe
       ``(clip(u, -l, l) + 1) * min(g, l) * sigmoid(alpha * min(g, l))``.
-    * ``"scaled_silu"`` ``(gate_multiplier,)`` — muP ``silu(g * gm) * u``
+    * ``"scaled_silu"`` ``(gate_multiplier,)`` - muP ``silu(g * gm) * u``
       (Falcon-H1).
-    * ``"situ"`` ``(beta, linear_beta)`` — Kimi K3
+    * ``"situ"`` ``(beta, linear_beta)`` - Kimi K3
       ``beta * tanh(g / beta) * sigmoid(g) * squash(u)`` computed in float32;
       ``linear_beta == 0`` disables the linear-branch squash.
 
@@ -162,7 +162,7 @@ def split_gate_up(
     """Split a fused ``[K, 2I]`` gate_up weight into ``(gate, up)``.
 
     Args:
-        gate_up: Fused weight (or quantized codes / packed rows — anything
+        gate_up: Fused weight (or quantized codes / packed rows - anything
             whose last axis carries the fused output layout).
         layout: ``"concat"`` for ``[gate | up]``; ``"interleaved"`` for the
             TP-portable EasyDeL layout where the last axis is ``segments``
@@ -202,7 +202,7 @@ def _project(
 
     Args:
         x: Activations ``[m, k]``.
-        weight: ``[k, n]`` — floating (dense) or integer codes (channelwise).
+        weight: ``[k, n]`` - floating (dense) or integer codes (channelwise).
         scale: Per-output-channel scale for integer weights; ``None`` for
             dense.
         quantize_activations: Enable the integer-dot path at prefill sizes.
@@ -251,9 +251,9 @@ def fused_mlp_xla(
 
     Args:
         x: Input activations ``[m, k]``, floating dtype.
-        w_gate: Gate projection ``[k, i]`` — floating or integer codes.
-        w_up: Up projection ``[k, i]`` — same format as ``w_gate``.
-        w_down: Down projection ``[i, k]`` — same format family.
+        w_gate: Gate projection ``[k, i]`` - floating or integer codes.
+        w_up: Up projection ``[k, i]`` - same format as ``w_gate``.
+        w_down: Down projection ``[i, k]`` - same format family.
         gate_scale: Channel scale for integer ``w_gate`` (``None`` for dense).
         up_scale: Channel scale for integer ``w_up``.
         down_scale: Channel scale for integer ``w_down``.
@@ -304,7 +304,7 @@ def _unpack_adjacent_codes(w_packed: jax.Array) -> jax.Array:
         w_packed: ``uint8`` ``[K // 2, N]`` in ``pack_int4_adjacent`` layout.
 
     Returns:
-        Signed codes ``[K, N]`` as float32 (exact — int4 magnitudes).
+        Signed codes ``[K, N]`` as float32 (exact - int4 magnitudes).
     """
     packed = w_packed.astype(jnp.int32)
     low = packed & 0xF
@@ -334,7 +334,7 @@ def fused_mlp_w4a4_xla(
 
     Tile-for-tile float replication of the Pallas kernel: int4 input codes,
     per-channel weight scales, and per-``(token, tile_i)`` re-quantization of
-    the hidden state — so parity against this reference asserts
+    the hidden state - so parity against this reference asserts
     kernel-exactness, not a loose accuracy bound. Pure ``jnp``; runs on any
     backend. ``tile_i`` here is *semantic* (it changes the hidden-quant block
     boundaries) and must match the Pallas call being compared.
@@ -402,7 +402,7 @@ def fused_mlp_bf16_xla(
 
     Same schedule XLA compiles for the model path: one fused ``[m, 2i]``
     dot, activation combine, down projection. Tiling arguments are accepted
-    for signature parity and ignored — XLA schedules its own tiling.
+    for signature parity and ignored - XLA schedules its own tiling.
 
     Args:
         x: Activations ``[m, k]``, floating dtype.
