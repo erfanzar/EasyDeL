@@ -608,6 +608,8 @@ class NashMDTrainer(OnlinePreferenceMixin, GRPOTrainer):
                 top_k=top_k,
                 top_p=top_p,
             )
+            from .._shared.rollout_consistency import match_array_sharding
+
             call_args = (
                 policy_state.graphstate,
                 policy_state.graphother,
@@ -615,8 +617,8 @@ class NashMDTrainer(OnlinePreferenceMixin, GRPOTrainer):
                 ref_state.graphother,
                 prompt_ids,
                 prompt_mask,
-                jnp.asarray(mixture_coef, dtype=jnp.float32),
-                step_key,
+                match_array_sharding(prompt_ids, np.asarray(mixture_coef, dtype=np.float32)),
+                match_array_sharding(prompt_ids, step_key),
             )
             if use_kv_cache:
                 sequences, completion_mask = self._get_compiled_mixture_generate_fn(**gen_kw)(*call_args)
@@ -744,7 +746,9 @@ class NashMDTrainer(OnlinePreferenceMixin, GRPOTrainer):
             prompts_text, r_texts or [], raw_text=r_raw, reasoning=r_reason, tool_calls=r_tools, batch=reward_batch
         )
 
-        eos_id = getattr(self.processing_class, "eos_token_id", None)
+        eos_id = getattr(self, "_eos_token_id", None)
+        if eos_id is None or (isinstance(eos_id, (list, tuple)) and len(eos_id) == 0):
+            eos_id = getattr(self.processing_class, "eos_token_id", None)
         model_scores = self._apply_missing_eos_penalty(
             model_scores, completion_ids, completion_mask, eos_id, self.missing_eos_penalty
         )

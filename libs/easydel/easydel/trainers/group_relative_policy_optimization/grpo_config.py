@@ -239,6 +239,13 @@ class GRPOConfig(TrainingArguments):
             Requires ``num_generations >= 2``.
         dynamic_sampling_max_attempts: Total rollout attempts per
             training batch (the first rollout included).
+        dynamic_sampling_resample_mode: How dynamic sampling draws candidate
+            rollouts on attempts ``2..dynamic_sampling_max_attempts``.
+            ``"fresh_prompts"`` (default, DAPO) pulls fresh prompt batches
+            from the training dataloader and slot-packs any informative
+            candidate groups into remaining zero-variance slots (falling back
+            to ``"same_batch"`` when no live training dataloader hook is
+            active). ``"same_batch"`` re-rolls the original prompt batch.
         loop_rltt_aux_weight: RLTT (Rewarding Latent Thought Trajectories,
             arXiv:2602.10520) auxiliary policy-loss weight for looped models
             (``config.is_looped=True`` with ``num_loop_iterations > 1``). When
@@ -673,6 +680,16 @@ class GRPOConfig(TrainingArguments):
         default=3,
         metadata={"help": "Total rollout attempts per training batch when dynamic_sampling=True."},
     )
+    dynamic_sampling_resample_mode: str = field(
+        default="fresh_prompts",
+        metadata={
+            "help": (
+                "Candidate sourcing strategy when dynamic_sampling=True: 'fresh_prompts' (DAPO-style fresh "
+                "dataloader backfill with slot-packing across candidate groups, falling back to same-batch "
+                "when no live dataloader is active) or 'same_batch' (re-roll the current prompt batch)."
+            )
+        },
+    )
     log_completions: bool = field(
         default=False,
         metadata={"help": "Whether to log sampled prompt/completion pairs during GRPO preprocessing."},
@@ -920,6 +937,16 @@ class GRPOConfig(TrainingArguments):
         if self.dynamic_sampling_max_attempts <= 0:
             raise ValueError(
                 f"`dynamic_sampling_max_attempts` must be positive; got {self.dynamic_sampling_max_attempts}."
+            )
+        self.dynamic_sampling_resample_mode = (
+            self.dynamic_sampling_resample_mode.lower()
+            if isinstance(self.dynamic_sampling_resample_mode, str)
+            else self.dynamic_sampling_resample_mode
+        )
+        if self.dynamic_sampling_resample_mode not in {"fresh_prompts", "same_batch"}:
+            raise ValueError(
+                "`dynamic_sampling_resample_mode` must be 'fresh_prompts' or 'same_batch'; "
+                f"got {self.dynamic_sampling_resample_mode!r}."
             )
         if self.dynamic_sampling and int(self.num_generations or 0) < 2:
             raise ValueError("`dynamic_sampling=True` requires `num_generations >= 2` so group variance is defined.")

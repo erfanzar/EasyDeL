@@ -551,6 +551,7 @@ def test_pr306_f3_multihost_lockstep_syncs_hosts_deterministically_with_workers_
         return recv
 
     monkeypatch.setattr(multihost_utils, "broadcast_one_to_all", _sim_bcast)
+    monkeypatch.setattr(multihost_utils, "sync_global_devices", lambda *args, **kwargs: None)
 
     trace_by_host: dict[int, list[tuple[int, list[int]]]] = {0: [], 1: []}
     env_calls_by_host: dict[int, int] = {0: 0, 1: 0}
@@ -628,6 +629,7 @@ def test_pr306_f3_multihost_host0_error_aborts_worker_without_deadlock(monkeypat
         return ch_0_to_1.get(timeout=5.0)
 
     monkeypatch.setattr(multihost_utils, "broadcast_one_to_all", _sim_bcast)
+    monkeypatch.setattr(multihost_utils, "sync_global_devices", lambda *args, **kwargs: None)
     caught: dict[int, BaseException] = {}
 
     def _run_host(pid: int) -> None:
@@ -791,33 +793,34 @@ def test_pr306_f12_async_grpo_and_elarge_runtime_lifecycle_and_no_unused_boot(mo
     monkeypatch.setattr(env_mod.AutoEnvironment, "as_factory", staticmethod(lambda spec, runtime=None: lambda **k: None))
 
     # 1) AsyncGRPO with callable environment does NOT boot runtime.
-    monkeypatch.setattr(_GRPO, "__init__", lambda self, **kw: None)
-    monkeypatch.setattr(_GRPO, "_teardown_resources", lambda self: None)
-    t_call = AsyncGRPOTrainer(
-        arguments=AsyncGRPOConfig(environment_endpoints=["unix:///tmp/s.sock"]),
-        model=object(),
-        environment=lambda **kw: _ScriptedEnv(),
-    )
-    assert created == []
-    t_call._teardown_resources()
+    with monkeypatch.context() as mp:
+        mp.setattr(_GRPO, "__init__", lambda self, **kw: None)
+        mp.setattr(_GRPO, "_teardown_resources", lambda self: None)
+        t_call = AsyncGRPOTrainer(
+            arguments=AsyncGRPOConfig(environment_endpoints=["unix:///tmp/s.sock"]),
+            model=object(),
+            environment=lambda **kw: _ScriptedEnv(),
+        )
+        assert created == []
+        t_call._teardown_resources()
 
-    # 2) AsyncGRPO with string environment stores runtime and closes it on _teardown_resources.
-    t_str = AsyncGRPOTrainer(
-        arguments=AsyncGRPOConfig(environment_endpoints=["unix:///tmp/s.sock"]),
-        model=object(),
-        environment="code_judge",
-    )
-    assert len(created) == 1
-    assert created[0].closed == 0
-    t_str._teardown_resources()
-    assert created[0].closed == 1
+        # 2) AsyncGRPO with string environment stores runtime and closes it on _teardown_resources.
+        t_str = AsyncGRPOTrainer(
+            arguments=AsyncGRPOConfig(environment_endpoints=["unix:///tmp/s.sock"]),
+            model=object(),
+            environment="code_judge",
+        )
+        assert len(created) == 1
+        assert created[0].closed == 0
+        t_str._teardown_resources()
+        assert created[0].closed == 1
 
-    # 3) AsyncGRPO closes runtime if super().__init__ fails.
-    monkeypatch.setattr(_GRPO, "__init__", lambda self, **kw: (_ for _ in ()).throw(RuntimeError("init boom")))
-    with pytest.raises(RuntimeError, match="init boom"):
-        AsyncGRPOTrainer(arguments=AsyncGRPOConfig(), model=object(), environment="code_judge")
-    assert len(created) == 2
-    assert created[1].closed == 1
+        # 3) AsyncGRPO closes runtime if super().__init__ fails.
+        mp.setattr(_GRPO, "__init__", lambda self, **kw: (_ for _ in ()).throw(RuntimeError("init boom")))
+        with pytest.raises(RuntimeError, match="init boom"):
+            AsyncGRPOTrainer(arguments=AsyncGRPOConfig(), model=object(), environment="code_judge")
+        assert len(created) == 2
+        assert created[1].closed == 1
 
     # 4) eLarge GRPO with explicit environment_factory + reward_funcs=None must NOT boot runtime.
     elm = object.__new__(eLargeModel)
@@ -933,17 +936,18 @@ def test_pr306_f13_ppo_vapo_scores_old_values_applies_kl_gae_and_vapo_token_coun
     assert float(out["num_positive_tokens"]) == 4.0
 
     # Verify KL shaping + multi-turn GAE across the observation gap:
-    # Each of the 4 action tokens has old_lp=-0.2, ref_lp=-0.5 -> k1 KL = old_lp - ref_lp = +0.3
-    # -> non_score_reward = -0.1 * 0.3 = -0.03 per action token; terminal action gets +2.0.
+    # Each of the 4 action tokens uses learner scored old_lp=-0.3 (NOT sampler -0.2), ref_lp=-0.5
+    # -> k1 KL = old_lp - ref_lp = +0.2 -> non_score_reward = -0.1 * 0.2 = -0.02 per action token;
+    # terminal action gets +2.0.
     # With gamma=1, lam=1, V=0.5:
-    # returns at packed positions [0, 1, 2, 3] = [2.0 - 4*0.03, 2.0 - 3*0.03, 2.0 - 2*0.03, 2.0 - 0.03]
-    #                                         = [1.88, 1.91, 1.94, 1.97].
+    # returns at packed positions [0, 1, 2, 3] = [2.0 - 4*0.02, 2.0 - 3*0.02, 2.0 - 2*0.02, 2.0 - 0.02]
+    #                                         = [1.92, 1.94, 1.96, 1.98].
     mask = np.asarray(out["completion_mask"][0])
     active_idx = np.flatnonzero(mask > 0)
     obs_idx = np.flatnonzero(mask == 0)
     assert active_idx.size == 4
-    np.testing.assert_allclose(np.asarray(out["returns"][0])[active_idx], [1.88, 1.91, 1.94, 1.97], atol=1e-5)
-    np.testing.assert_allclose(np.asarray(out["advantages"][0])[active_idx], [1.38, 1.41, 1.44, 1.47], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out["returns"][0])[active_idx], [1.92, 1.94, 1.96, 1.98], atol=1e-5)
+    np.testing.assert_allclose(np.asarray(out["advantages"][0])[active_idx], [1.42, 1.44, 1.46, 1.48], atol=1e-5)
     # Observation and pad tokens must have exact 0.0 advantages and returns.
     np.testing.assert_array_equal(np.asarray(out["advantages"][0])[obs_idx], 0.0)
     np.testing.assert_array_equal(np.asarray(out["returns"][0])[obs_idx], 0.0)

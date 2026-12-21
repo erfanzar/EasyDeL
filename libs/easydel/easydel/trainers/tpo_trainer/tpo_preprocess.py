@@ -92,12 +92,21 @@ class TPOPreprocessTransform:
             name: self._tokenizer(example[name], add_special_tokens=False)["input_ids"]
             for name in ("chosen", "rejected", "reference")
         }
-        eos_id = getattr(self._tokenizer, "eos_token_id", None)
-        if isinstance(eos_id, (list, tuple)):
-            eos_id = eos_id[0] if eos_id else None
+        raw_eos = getattr(self._tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, (list, tuple)):
+            eos_set = {int(tok) for tok in raw_eos if tok is not None}
+            eos_id = int(raw_eos[0]) if raw_eos and raw_eos[0] is not None else None
+        elif raw_eos is not None:
+            eos_id = int(raw_eos)
+            eos_set = {eos_id}
+        else:
+            eos_id = None
+            eos_set = set()
         if eos_id is not None:
-            eos_int = int(eos_id)
-            branches = {k: [*v, eos_int] for k, v in branches.items()}
+            branches = {
+                k: ([*v, eos_id] if (not v or int(v[-1]) not in eos_set) else list(v))
+                for k, v in branches.items()
+            }
         if self._max_prompt_length is not None:
             prompt_ids = prompt_ids[-self._max_prompt_length :]
         if self._max_completion_length is not None:

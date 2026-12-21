@@ -40,6 +40,7 @@ _CAUSAL_ALIGNED_KEYS: frozenset[str] = frozenset(
         "labels",
         "loss_mask",
         "completion_mask",
+        "assistant_masks",
         "action_mask",
         "done_mask",
         "action_end_mask",
@@ -54,6 +55,11 @@ _CAUSAL_ALIGNED_KEYS: frozenset[str] = frozenset(
         "teacher_logprobs",
         "teacher_top_k_indices",
         "teacher_top_k_logprobs",
+        "teacher_topk_idx",
+        "teacher_topk_logp",
+        "teacher_tail_logp",
+        "loss_group_ids",
+        "loss_token_weights",
     }
 )
 
@@ -65,8 +71,14 @@ _COMPLETION_ALIGNED_KEYS: frozenset[str] = frozenset(
         "completion_attention_mask",
         "completion_loss_mask",
         "action_mask",
+        "action_end_mask",
+        "transition_mask",
+        "target_attention_mask",
+        "target_action_mask",
+        "target_transition_mask",
         "old_per_token_logps",
         "ref_per_token_logps",
+        "ref_token_logps",
         "sampling_per_token_logps",
         "behavior_per_token_logps",
         "importance_sampling_ratio",
@@ -75,10 +87,22 @@ _COMPLETION_ALIGNED_KEYS: frozenset[str] = frozenset(
         "sn_bridge_shadow_ids",
         "sn_bridge_shadow_deltas",
         "old_logps",
+        "behavior_logps",
         "old_values",
         "returns",
+        "critic_returns",
         "advantages",
+        "rewards",
+        "done_mask",
         "completion_weight_versions",
+    }
+)
+
+_MROPE_POSITION_KEYS: frozenset[str] = frozenset(
+    {
+        "position_ids",
+        "chosen_position_ids",
+        "rejected_position_ids",
     }
 )
 
@@ -291,28 +315,105 @@ def resolve_dynamic_sequence_length(
     return max_l
 
 
+def _iter_local_2d_shards(value: tp.Any) -> list[tuple[np.ndarray, int]]:
+    """Yield ``(shard_np, col_start)`` for each unique locally addressable 2D shard of ``value``.
+
+    Inspects ``shard.index[1]`` so sequence-parallel (``sp > 1``) sharding along axis 1
+    preserves true global column coordinates rather than silently truncating to ``S // sp``,
+    while deduplicating replicated shards across local devices.
+    """
+    if isinstance(value, jax.Array) and not getattr(value, "is_fully_addressable", True):
+        shards = getattr(value, "addressable_shards", None) or ()
+        if not shards:
+            return []
+        result: list[tuple[np.ndarray, int]] = []
+        seen_indices: set[tp.Any] = set()
+        for shard in shards:
+            idx = getattr(shard, "index", None)
+            if idx is not None:
+                if idx in seen_indices:
+                    continue
+                seen_indices.add(idx)
+                col_start = int(idx[1].start or 0) if len(idx) >= 2 and isinstance(idx[1], slice) else 0
+            else:
+                col_start = 0
+            result.append((np.asarray(shard.data), col_start))
+        return result
+    return [(np.asarray(jax.device_get(value)), 0)]
+
+
+def _sync_all_true_across_hosts(flag: bool, *, sync_multihost: bool) -> bool:
+    """Return True iff every host reports ``flag == True`` (zero-overhead on single-host)."""
+    if not sync_multihost:
+        return bool(flag)
+    return sync_max_int_across_hosts(0 if flag else 1) == 0
+
+
 def _rightmost_active_length(mask: tp.Any) -> int:
     """Return the 1-indexed rightmost non-zero position along axis 1 of a 2D mask."""
-    arr = np.asarray(jax.device_get(mask))
-    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
-        return int(arr.shape[-1]) if arr.ndim >= 1 else 0
-    active_cols = np.any(arr != 0, axis=0)
-    nz = np.flatnonzero(active_cols)
-    if nz.size == 0:
+    shards = _iter_local_2d_shards(mask)
+    if not shards:
+        shape = getattr(mask, "shape", None)
+        if shape is not None and len(shape) == 2 and int(shape[1]) == 0:
+            return 0
         return 1
-    return int(nz[-1]) + 1
+    max_len = 1
+    saw_2d = False
+    for arr, col_start in shards:
+        if arr.ndim != 2 or arr.shape[1] == 0:
+            if not saw_2d:
+                return int(arr.shape[-1]) if arr.ndim >= 1 else 0
+            continue
+        saw_2d = True
+        if arr.shape[0] == 0:
+            continue
+        active_cols = np.any(arr != 0, axis=0)
+        nz = np.flatnonzero(active_cols)
+        if nz.size > 0:
+            max_len = max(max_len, col_start + int(nz[-1]) + 1)
+    return max_len
 
 
 def _labels_tail_is_ignored(labels: tp.Any, cutoff: int, pad_token_id: int | None) -> bool:
-    """Return True iff every label at positions ``>= cutoff`` is ignored (``-100`` or pad)."""
-    arr = np.asarray(jax.device_get(labels))
-    if arr.ndim != 2 or cutoff >= arr.shape[1]:
-        return True
-    tail = arr[:, cutoff:]
-    ignored = tail == -100
-    if pad_token_id is not None:
-        ignored = ignored | (tail == int(pad_token_id))
-    return bool(np.all(ignored))
+    """Return True iff every label at global positions ``>= cutoff`` is ignored (``-100`` or pad)."""
+    for arr, col_start in _iter_local_2d_shards(labels):
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            continue
+        local_cutoff = max(0, int(cutoff) - col_start)
+        if local_cutoff >= arr.shape[1]:
+            continue
+        tail = arr[:, local_cutoff:]
+        ignored = tail == -100
+        if pad_token_id is not None:
+            ignored = ignored | (tail == int(pad_token_id))
+        if not bool(np.all(ignored)):
+            return False
+    return True
+
+
+def _mask_tail_is_zero(mask: tp.Any, cutoff: int) -> bool:
+    """Return True iff every mask entry at global positions ``>= cutoff`` is zero."""
+    for arr, col_start in _iter_local_2d_shards(mask):
+        if arr.ndim != 2 or arr.shape[0] == 0:
+            continue
+        local_cutoff = max(0, int(cutoff) - col_start)
+        if local_cutoff >= arr.shape[1]:
+            continue
+        if not bool(np.all(arr[:, local_cutoff:] == 0)):
+            return False
+    return True
+
+
+def _is_mrope_position_ids(key: str, value: tp.Any, batch_size: int | None, expected_width: int) -> bool:
+    """Return True for rank-3 mRoPE position IDs shaped ``(3, batch, seq_len)``."""
+    if key not in _MROPE_POSITION_KEYS:
+        return False
+    shape = getattr(value, "shape", None)
+    if shape is None or len(shape) != 3 or int(shape[0]) != 3:
+        return False
+    if batch_size is not None and int(shape[1]) != int(batch_size):
+        return False
+    return int(shape[2]) == int(expected_width)
 
 
 def _slice_axis1(value: tp.Any, width: int) -> tp.Any:
@@ -320,9 +421,30 @@ def _slice_axis1(value: tp.Any, width: int) -> tp.Any:
     return value[:, :width]
 
 
-def _can_slice_2d(value: tp.Any, expected_width: int) -> bool:
+def _can_slice_2d(value: tp.Any, expected_width: int, *, key: str | None = None) -> bool:
     shape = getattr(value, "shape", None)
-    return shape is not None and len(shape) >= 2 and int(shape[1]) == int(expected_width)
+    if shape is None or len(shape) < 2:
+        return False
+    # Never slice rank-3 mRoPE position_ids (3, B, S) along axis 1 (the batch axis).
+    if key in _MROPE_POSITION_KEYS and len(shape) == 3 and int(shape[0]) == 3:
+        return False
+    return int(shape[1]) == int(expected_width)
+
+
+def _maybe_slice_aligned_value(
+    key: str,
+    value: tp.Any,
+    *,
+    expected_width: int,
+    target_width: int,
+    batch_size: int | None = None,
+) -> tuple[bool, tp.Any]:
+    """Slice ``value`` along its sequence axis (axis 2 for mRoPE 3D position_ids, else axis 1)."""
+    if _is_mrope_position_ids(key, value, batch_size, expected_width):
+        return True, value[:, :, :target_width]
+    if _can_slice_2d(value, expected_width, key=key):
+        return True, _slice_axis1(value, target_width)
+    return False, value
 
 
 def bucket_right_padded_batch(
@@ -395,6 +517,28 @@ def bucket_right_padded_batch(
                 and _can_slice_2d(batch["completion_mask"], comp_w)
             ):
                 max_obs = max(max_obs, _rightmost_active_length(batch["completion_mask"]))
+            # SDPO / SDFT batches carry teacher_ids/teacher_mask of shape (B, P_t + C).
+            # Their completion suffix must shrink by the exact same delta as completion_ids
+            # so derived teacher_prompt_length = teacher_ids.shape[1] - completion_ids.shape[1]
+            # stays invariant.
+            has_teacher_pair = "teacher_ids" in batch or "teacher_mask" in batch
+            teacher_w: int | None = None
+            if has_teacher_pair:
+                t_ids = batch.get("teacher_ids")
+                t_mask = batch.get("teacher_mask")
+                if (
+                    t_ids is None
+                    or t_mask is None
+                    or getattr(t_ids, "ndim", 0) != 2
+                    or getattr(t_mask, "ndim", 0) != 2
+                    or int(t_ids.shape[1]) != int(t_mask.shape[1])
+                    or int(t_ids.shape[1]) < comp_w
+                ):
+                    return batch, None
+                teacher_w = int(t_ids.shape[1])
+                teacher_prompt_w = teacher_w - comp_w
+                teacher_obs_comp = max(1, _rightmost_active_length(t_mask) - teacher_prompt_w)
+                max_obs = max(max_obs, teacher_obs_comp)
             if sync_multihost:
                 max_obs = sync_max_int_across_hosts(max_obs)
             _, target_comp_w = resolve_dynamic_sequence_widths(
@@ -407,16 +551,32 @@ def bucket_right_padded_batch(
             )
             if target_comp_w >= comp_w:
                 return batch, None
+            target_teacher_w: int | None = None
+            if has_teacher_pair and teacher_w is not None:
+                target_teacher_w = teacher_w - (comp_w - target_comp_w)
+                if target_teacher_w <= 0:
+                    return batch, None
+                teacher_tail_ok = _mask_tail_is_zero(batch["teacher_mask"], target_teacher_w)
+                if not _sync_all_true_across_hosts(teacher_tail_ok, sync_multihost=sync_multihost):
+                    return batch, None
             total_w = prompt_w + comp_w
             target_total_w = prompt_w + target_comp_w
+            comp_batch_size = int(comp_ids.shape[0])
             updated = dict(batch)
             for key, val in batch.items():
-                if key in _COMPLETION_ALIGNED_KEYS and _can_slice_2d(val, comp_w):
+                if key in _COMPLETION_ALIGNED_KEYS and _can_slice_2d(val, comp_w, key=key):
                     updated[key] = _slice_axis1(val, target_comp_w)
-                elif key in _CAUSAL_ALIGNED_KEYS and _can_slice_2d(val, total_w) and key not in _COMPLETION_ALIGNED_KEYS:
+                elif key in _CAUSAL_ALIGNED_KEYS and key not in _COMPLETION_ALIGNED_KEYS:
+                    did_slice, sliced = _maybe_slice_aligned_value(
+                        key, val, expected_width=total_w, target_width=target_total_w, batch_size=comp_batch_size
+                    )
+                    if did_slice:
+                        updated[key] = sliced
+                elif key == "sequences" and _can_slice_2d(val, total_w, key=key):
                     updated[key] = _slice_axis1(val, target_total_w)
-                elif key == "sequences" and _can_slice_2d(val, total_w):
-                    updated[key] = _slice_axis1(val, target_total_w)
+            if target_teacher_w is not None:
+                updated["teacher_ids"] = _slice_axis1(batch["teacher_ids"], target_teacher_w)
+                updated["teacher_mask"] = _slice_axis1(batch["teacher_mask"], target_teacher_w)
             return updated, target_total_w
         return batch, None
 
@@ -431,6 +591,7 @@ def bucket_right_padded_batch(
             and int(chosen_mask.shape[1]) > 0
         ):
             seq_w = int(chosen_mask.shape[1])
+            pref_batch_size = int(chosen_mask.shape[0])
             max_obs = max(_rightmost_active_length(chosen_mask), _rightmost_active_length(rejected_mask))
             if sync_multihost:
                 max_obs = sync_max_int_across_hosts(max_obs)
@@ -442,16 +603,25 @@ def bucket_right_padded_batch(
             )
             if target_w >= seq_w:
                 return batch, None
+            tail_ok = True
             if "chosen_labels" in batch and not _labels_tail_is_ignored(batch["chosen_labels"], target_w, pad_token_id):
-                return batch, None
-            if "rejected_labels" in batch and not _labels_tail_is_ignored(
-                batch["rejected_labels"], target_w, pad_token_id
+                tail_ok = False
+            if (
+                tail_ok
+                and "rejected_labels" in batch
+                and not _labels_tail_is_ignored(batch["rejected_labels"], target_w, pad_token_id)
             ):
+                tail_ok = False
+            if not _sync_all_true_across_hosts(tail_ok, sync_multihost=sync_multihost):
                 return batch, None
             updated = dict(batch)
             for key, val in batch.items():
-                if (key in _CHOSEN_ALIGNED_KEYS or key in _REJECTED_ALIGNED_KEYS) and _can_slice_2d(val, seq_w):
-                    updated[key] = _slice_axis1(val, target_w)
+                if key in _CHOSEN_ALIGNED_KEYS or key in _REJECTED_ALIGNED_KEYS:
+                    did_slice, sliced = _maybe_slice_aligned_value(
+                        key, val, expected_width=seq_w, target_width=target_w, batch_size=pref_batch_size
+                    )
+                    if did_slice:
+                        updated[key] = sliced
             return updated, target_w
         return batch, None
 
@@ -466,12 +636,19 @@ def bucket_right_padded_batch(
             and int(input_ids.shape[1]) > 0
         ):
             seq_w = int(input_ids.shape[1])
-            # Detect PPO-style combined batch where input_ids has length P + C
-            # while completion_mask / advantages / returns / old_values / old_logps have width C < P + C.
+            causal_batch_size = int(input_ids.shape[0])
+            # Detect PPO / OnlineActorCritic combined batches where input_ids has length P + C
+            # (or L) while completion_mask / action_mask / advantages / returns / old_values / old_logps
+            # have width C < seq_w. Exclude width-1 broadcast tensors like (B, 1) advantages/rewards
+            # unless seq_w == 2 (where L - 1 == 1 is genuine).
             comp_keys_present = [
                 k
                 for k in _COMPLETION_ALIGNED_KEYS
-                if k in batch and getattr(batch[k], "ndim", 0) >= 2 and 0 < int(batch[k].shape[1]) < seq_w
+                if k in batch
+                and getattr(batch[k], "ndim", 0) >= 2
+                and int(batch[k].shape[0]) == causal_batch_size
+                and 0 < int(batch[k].shape[1]) < seq_w
+                and (int(batch[k].shape[1]) > 1 or seq_w == 2)
             ]
             if comp_keys_present:
                 comp_widths = {int(batch[k].shape[1]) for k in comp_keys_present}
@@ -483,8 +660,10 @@ def bucket_right_padded_batch(
                     return batch, None
                 max_obs_total = _rightmost_active_length(attn_mask)
                 max_obs_comp = max(1, max_obs_total - prompt_w)
-                if "completion_mask" in batch and _can_slice_2d(batch["completion_mask"], comp_w):
+                if "completion_mask" in batch and _can_slice_2d(batch["completion_mask"], comp_w, key="completion_mask"):
                     max_obs_comp = max(max_obs_comp, _rightmost_active_length(batch["completion_mask"]))
+                if "action_mask" in batch and _can_slice_2d(batch["action_mask"], comp_w, key="action_mask"):
+                    max_obs_comp = max(max_obs_comp, _rightmost_active_length(batch["action_mask"]))
                 if sync_multihost:
                     max_obs_comp = sync_max_int_across_hosts(max_obs_comp)
                 _, target_comp_w = resolve_dynamic_sequence_widths(
@@ -498,22 +677,27 @@ def bucket_right_padded_batch(
                 target_total_w = prompt_w + target_comp_w
                 if target_total_w >= seq_w:
                     return batch, None
-                if "labels" in batch and _can_slice_2d(batch["labels"], seq_w):
-                    if not _labels_tail_is_ignored(batch["labels"], target_total_w, pad_token_id):
-                        return batch, None
+                tail_ok = True
+                if "labels" in batch and _can_slice_2d(batch["labels"], seq_w, key="labels"):
+                    tail_ok = _labels_tail_is_ignored(batch["labels"], target_total_w, pad_token_id)
+                if not _sync_all_true_across_hosts(tail_ok, sync_multihost=sync_multihost):
+                    return batch, None
                 updated = dict(batch)
                 for key, val in batch.items():
-                    if key in _COMPLETION_ALIGNED_KEYS and _can_slice_2d(val, comp_w):
+                    if key in _COMPLETION_ALIGNED_KEYS and _can_slice_2d(val, comp_w, key=key):
                         updated[key] = _slice_axis1(val, target_comp_w)
-                    elif key in _CAUSAL_ALIGNED_KEYS and _can_slice_2d(val, seq_w):
-                        updated[key] = _slice_axis1(val, target_total_w)
+                    elif key in _CAUSAL_ALIGNED_KEYS:
+                        did_slice, sliced = _maybe_slice_aligned_value(
+                            key, val, expected_width=seq_w, target_width=target_total_w, batch_size=causal_batch_size
+                        )
+                        if did_slice:
+                            updated[key] = sliced
                 return updated, target_total_w
 
             max_obs = _rightmost_active_length(attn_mask)
-            if "loss_mask" in batch and _can_slice_2d(batch["loss_mask"], seq_w):
-                max_obs = max(max_obs, _rightmost_active_length(batch["loss_mask"]))
-            if "completion_mask" in batch and _can_slice_2d(batch["completion_mask"], seq_w):
-                max_obs = max(max_obs, _rightmost_active_length(batch["completion_mask"]))
+            for extra_mask_key in ("loss_mask", "completion_mask", "assistant_masks"):
+                if extra_mask_key in batch and _can_slice_2d(batch[extra_mask_key], seq_w, key=extra_mask_key):
+                    max_obs = max(max_obs, _rightmost_active_length(batch[extra_mask_key]))
             if sync_multihost:
                 max_obs = sync_max_int_across_hosts(max_obs)
             target_w = resolve_dynamic_sequence_length(
@@ -524,13 +708,19 @@ def bucket_right_padded_batch(
             )
             if target_w >= seq_w:
                 return batch, None
-            if "labels" in batch and _can_slice_2d(batch["labels"], seq_w):
-                if not _labels_tail_is_ignored(batch["labels"], target_w, pad_token_id):
-                    return batch, None
+            tail_ok = True
+            if "labels" in batch and _can_slice_2d(batch["labels"], seq_w, key="labels"):
+                tail_ok = _labels_tail_is_ignored(batch["labels"], target_w, pad_token_id)
+            if not _sync_all_true_across_hosts(tail_ok, sync_multihost=sync_multihost):
+                return batch, None
             updated = dict(batch)
             for key, val in batch.items():
-                if key in _CAUSAL_ALIGNED_KEYS and _can_slice_2d(val, seq_w):
-                    updated[key] = _slice_axis1(val, target_w)
+                if key in _CAUSAL_ALIGNED_KEYS:
+                    did_slice, sliced = _maybe_slice_aligned_value(
+                        key, val, expected_width=seq_w, target_width=target_w, batch_size=causal_batch_size
+                    )
+                    if did_slice:
+                        updated[key] = sliced
             return updated, target_w
 
     return batch, None

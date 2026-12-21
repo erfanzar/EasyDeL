@@ -113,14 +113,14 @@ _ELARGE_TRAINER_OVERRIDES: dict[str, dict[str, Any]] = {
     **{name: dict(_SCORED_SAMPLING_DEFAULTS) for name in ("sdpo", "sdft")},
     "agentic-moshpit": {**_RL_SAMPLING_DEFAULTS, "max_completion_length": 1024},
     "bco": {"learning_rate": 1e-6},
-    "compaction_rl": {"max_length": 65_536, "top_k": 50, "num_generations": 1},
+    "compaction_rl": {"top_k": 50, "num_generations": 1},
     "cpo": {"learning_rate": 1e-6},
     "dppo": {**_RL_SAMPLING_DEFAULTS, "loss_type": "dppo"},
     "embedding": {"learning_rate": 2e-5, "remove_unused_columns": False},
     "kto": {"learning_rate": 1e-6},
     "nash-md": {**_SCORED_SAMPLING_DEFAULTS, "mixture_coef": 0.5},
     "on_policy_distillation": {"alpha": 0.9},
-    "ppo": {"max_length": 768, "top_k": 50},
+    "ppo": {"top_k": 50},
     "reinforce_plus_plus": {**_RL_SAMPLING_DEFAULTS, "trainer_prefix": "ReinforcePlusPlus"},
     "rlvr": {
         **_RL_SAMPLING_DEFAULTS,
@@ -128,7 +128,7 @@ _ELARGE_TRAINER_OVERRIDES: dict[str, dict[str, Any]] = {
         "max_completion_length": 2048,
         "num_return_sequences": 8,
     },
-    "sao": {"max_length": 768, "top_k": 50, "num_generations": 1},
+    "sao": {"top_k": 50, "num_generations": 1},
     "sparse_distillation": {"alpha": 0.9},
     "speculative_decoding": {
         "target_output_hidden_states": True,
@@ -143,7 +143,7 @@ _ELARGE_TRAINER_OVERRIDES: dict[str, dict[str, Any]] = {
         ],
     },
     "tpo": {"reference_free": True},
-    "vapo": {"max_length": 768, "top_k": 50},
+    "vapo": {"top_k": 50},
     "xpo": {**_RL_SAMPLING_DEFAULTS, "alpha": 1e-5},
 }
 
@@ -379,6 +379,16 @@ def _ensure_initialized() -> None:
             overrides = _ELARGE_TRAINER_OVERRIDES.get(canonical)
             if overrides:
                 diff.update({key: value for key, value in overrides.items() if key in cls_defaults})
+            if (
+                cls_defaults.get("max_length") is None
+                and cls_defaults.get("max_prompt_length") is not None
+                and (cls_defaults.get("max_completion_length") is not None or "response_length" in cls_defaults)
+                and "max_length" not in diff
+            ):
+                # Prompt+completion RL/rollout trainers derive ``max_length = max_prompt_length + max_completion_length``
+                # in ``__post_init__`` when ``max_length`` is omitted. Keeping ``None`` prevents base ``max_length=4096``
+                # from silently inflating/shrinking ``max_completion_length`` or crashing on longer budgets.
+                diff["max_length"] = None
             specific_defaults[canonical] = diff
 
             if "max_completion_length" in cls_defaults and cls_defaults.get("max_prompt_length") is not None:

@@ -157,7 +157,31 @@ class SeqKDTrainer(AsyncRolloutMixin, PromptDistillationMixin, Trainer):
                         1,
                     )
                     expanded_prompt_texts = [p for p in prompt_texts for _ in range(gen_factor)]
-                    completion_texts = list(self.teacher_fn(expanded_prompt_texts))
+                    if jax.process_count() > 1:
+                        import pickle
+
+                        from jax.experimental import multihost_utils
+
+                        is_root = jax.process_index() == 0
+                        payload_obj: dict[str, tp.Any] | None = None
+                        if is_root:
+                            try:
+                                payload_obj = {"ok": True, "texts": list(self.teacher_fn(expanded_prompt_texts))}
+                            except BaseException as exc:
+                                payload_obj = {"ok": False, "type": type(exc).__name__, "message": str(exc)}
+                        raw = pickle.dumps(payload_obj) if is_root else b""
+                        n_bytes = int(
+                            np.asarray(multihost_utils.broadcast_one_to_all(np.array([len(raw)], dtype=np.int64)))[0]
+                        )
+                        buf = np.frombuffer(raw, dtype=np.uint8) if is_root else np.zeros(n_bytes, dtype=np.uint8)
+                        synced = pickle.loads(np.asarray(multihost_utils.broadcast_one_to_all(buf), dtype=np.uint8).tobytes())
+                        if not synced["ok"]:
+                            raise RuntimeError(
+                                f"SeqKD teacher_fn failed on host 0 ({synced['type']}): {synced['message']}"
+                            )
+                        completion_texts = list(synced["texts"])
+                    else:
+                        completion_texts = list(self.teacher_fn(expanded_prompt_texts))
                     if len(completion_texts) != len(expanded_prompt_texts):
                         raise ValueError(
                             "`teacher_fn` must return exactly one completion per prompt. "
@@ -167,8 +191,10 @@ class SeqKDTrainer(AsyncRolloutMixin, PromptDistillationMixin, Trainer):
                         )
                     completion_ids_np, completion_mask_np = self._encode_teacher_fn_completions(completion_texts)
                     generated_completions_text = completion_texts
-                    completion_ids = jnp.asarray(completion_ids_np)
-                    completion_mask = jnp.asarray(completion_mask_np)
+                    from .._shared.rollout_consistency import match_array_sharding
+
+                    completion_ids = match_array_sharding(prompt_ids, completion_ids_np)
+                    completion_mask = match_array_sharding(prompt_mask, completion_mask_np)
                 generation_time = generation_time_fn()
             else:
                 with capture_time() as generation_time_fn:

@@ -1138,16 +1138,21 @@ def test_pr306_47_replay_buffer_stores_behavior_logps_on_host_and_restores_jax_a
         "advantages": jnp.array([-1.0, 1.0, 0.0, 0.0], dtype=jnp.float32),
         "behavior_per_token_logps": behavior_logps,
     }
-    updated, replay_metrics = trainer._apply_replay_buffer(batch)
-    assert replay_metrics["replay_groups_added"] == 1
-    assert replay_metrics["replay_groups_replaced"] == 1
+    # First step adds informative group 0 without self-duplicating it into the same batch's group 1.
+    _, first_metrics = trainer._apply_replay_buffer(batch)
+    assert first_metrics["replay_groups_added"] == 1
+    assert first_metrics["replay_groups_replaced"] == 0
 
     # Stored buffer item must be a host NumPy array (never pinning accelerator HBM).
     stored_group = trainer.replay_buffer._heap[0][2]
     assert isinstance(stored_group["behavior_per_token_logps"], np.ndarray)
     assert not isinstance(stored_group["behavior_per_token_logps"], jax.Array)
 
-    # Sampled batch must restore jax.Array with group 0's behavior logps copied into group 1.
+    # Subsequent step replaces its zero-variance group 1 from the buffer and restores jax.Array.
+    next_batch = dict(batch)
+    next_batch["advantages"] = jnp.array([0.0, 0.0, 0.0, 0.0], dtype=jnp.float32)
+    updated, replay_metrics = trainer._apply_replay_buffer(next_batch)
+    assert replay_metrics["replay_groups_replaced"] >= 1
     assert isinstance(updated["behavior_per_token_logps"], jax.Array)
     np.testing.assert_allclose(np.asarray(updated["behavior_per_token_logps"][2:4]), [[-1.0, -2.0], [-1.5, -2.5]])
 

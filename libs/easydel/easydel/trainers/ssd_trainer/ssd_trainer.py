@@ -110,7 +110,10 @@ class SSDTrainer(DistillationTeacherMixin, GRPOTrainer):
         keep = np.asarray([self._ssd_keep_completion_text(t) for t in texts], dtype=np.int32)
         if keep.shape[0] != int(completion_mask.shape[0]):
             return completion_mask
-        return completion_mask * jnp.asarray(keep, dtype=completion_mask.dtype)[:, None]
+        from .._shared.rollout_consistency import match_array_sharding
+
+        keep_arr = match_array_sharding(completion_mask, keep, dtype=completion_mask.dtype)
+        return completion_mask * keep_arr[:, None]
 
     def _preprocess_batch_input(
         self, state: EasyDeLState, batch: dict[str, jax.Array], is_train: bool

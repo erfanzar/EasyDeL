@@ -342,6 +342,7 @@ class AgenticMoshPitTrainer(GRPOTrainer):
             max_seq_length=arguments.max_length,
             system_prompt=arguments.system_prompt,
             tool_schemas=self._tool_schemas,
+            max_prompt_length=arguments.max_prompt_length,
         )
 
     @staticmethod
@@ -446,6 +447,8 @@ class AgenticMoshPitTrainer(GRPOTrainer):
     def _extract_rollout_token_entries(
         results: tp.Any,
         target_len: int,
+        *,
+        pad_token_id: int | None = None,
     ) -> list[dict[str, np.ndarray | None]]:
         """Extract exact unpadded completion_ids and sampling_per_token_logps per row."""
         comp_ids = getattr(results, "completion_ids", None)
@@ -482,9 +485,14 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                     else None
                 )
             else:
-                toks = host_ids[i].astype(np.int64, copy=True)
+                row_ids = host_ids[i]
+                end = int(row_ids.shape[0])
+                if pad_token_id is not None:
+                    while end > 0 and int(row_ids[end - 1]) == int(pad_token_id):
+                        end -= 1
+                toks = row_ids[:end].astype(np.int64, copy=True)
                 lps = (
-                    host_logps[i].astype(np.float32, copy=True)
+                    host_logps[i, :end].astype(np.float32, copy=True)
                     if host_logps is not None and i < host_logps.shape[0]
                     else None
                 )
@@ -661,7 +669,9 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                 for i in range(len(action_texts))
             ]
             generate_fn.last_generation_tokens = active_trainer._extract_rollout_token_entries(
-                results, len(action_texts)
+                results,
+                len(action_texts),
+                pad_token_id=getattr(active_trainer, "_pad_token_id", None),
             )
             return action_texts
 
@@ -892,8 +902,11 @@ class AgenticMoshPitTrainer(GRPOTrainer):
             raw_completions.append([raw_message])
 
         total_rewards = np.zeros(len(trajectories), dtype=np.float32)
+        any_finite_aux = np.zeros(len(trajectories), dtype=bool)
+        force_unscorable_aux = np.zeros(len(trajectories), dtype=bool)
         reward_breakdown: dict[str, np.ndarray] = {}
         reward_weights = np.asarray(jax.device_get(self.reward_weights), dtype=np.float32)
+        discard_policy = getattr(getattr(self, "arguments", None), "discard_unscorable_groups", None)
 
         for idx in active_reward_indices:
             reward_func = self.reward_funcs[idx]
@@ -975,7 +988,17 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                     values = np.asarray([val if val is not None else np.nan for val in outputs], dtype=np.float32)
 
             reward_breakdown[name] = values
-            total_rewards = total_rewards + np.nan_to_num(values) * reward_weights[idx]
+            finite_mask = np.isfinite(values)
+            any_finite_aux |= finite_mask
+            if discard_policy is True or (
+                discard_policy is None and bool(getattr(reward_func, "discard_unscorable", False))
+            ):
+                force_unscorable_aux |= ~finite_mask
+            total_rewards = total_rewards + np.where(finite_mask, values, 0.0) * reward_weights[idx]
+
+        if reward_breakdown:
+            all_unscorable = (~any_finite_aux) | force_unscorable_aux
+            total_rewards = np.where(all_unscorable, np.nan, total_rewards).astype(np.float32)
 
         return total_rewards, reward_breakdown
 
@@ -1011,11 +1034,28 @@ class AgenticMoshPitTrainer(GRPOTrainer):
         estimator = self.arguments.advantage_estimator
         for idx, (traj, aux_reward) in enumerate(zip(trajectories, aux_rewards, strict=False)):
             env_reward = float(traj.episode_reward)
-            aux_value = float(np.nan_to_num(aux_reward))
+            traj_info = traj.info if isinstance(traj.info, dict) else {}
+            env_unscorable = (
+                bool(traj_info.get("unscorable") or traj_info.get("env_error") or traj_info.get("discard"))
+                or not np.isfinite(env_reward)
+            )
+            aux_finite = bool(np.isfinite(aux_reward))
             traj.info["env_reward"] = env_reward
-            traj.info["aux_reward"] = aux_value
+            traj.info["aux_reward"] = float(aux_reward) if aux_finite else float("nan")
             for name, values in reward_breakdown.items():
-                traj.info[f"aux_reward/{name}"] = float(np.nan_to_num(values[idx]))
+                val = float(values[idx])
+                traj.info[f"aux_reward/{name}"] = val if np.isfinite(val) else float("nan")
+            if env_unscorable or not aux_finite:
+                traj.info["unscorable"] = True
+                traj.episode_reward = float("nan")
+                traj.info["combined_reward"] = float("nan")
+                if estimator in ("step_reinforce", "agentic_reinforce"):
+                    if traj.step_rewards:
+                        traj.step_rewards[-1] = float("nan")
+                    else:
+                        traj.step_rewards.append(float("nan"))
+                continue
+            aux_value = float(aux_reward)
             traj.episode_reward = env_reward + aux_value
             traj.info["combined_reward"] = traj.episode_reward
             if estimator in ("step_reinforce", "agentic_reinforce"):
@@ -1107,6 +1147,30 @@ class AgenticMoshPitTrainer(GRPOTrainer):
                 max_completion_length=self.arguments.max_completion_length,
             )
 
+            env_rewards_np = np.asarray(collated["rewards"], dtype=np.float32).copy()
+            unscorable_rows = np.asarray(
+                [
+                    bool(
+                        isinstance(traj.info, dict)
+                        and (traj.info.get("unscorable") or traj.info.get("env_error") or traj.info.get("discard"))
+                    )
+                    for traj in trajectories
+                ],
+                dtype=bool,
+            ) | ~np.isfinite(env_rewards_np)
+            if unscorable_rows.any():
+                env_rewards_np[unscorable_rows] = np.nan
+                collated["rewards"] = env_rewards_np
+                collated["completion_mask"] = np.where(
+                    unscorable_rows[:, None],
+                    0,
+                    np.asarray(collated["completion_mask"], dtype=np.int32),
+                )
+                collated["step_rewards_list"] = [
+                    ([float("nan")] * len(sr) if unscorable_rows[row_idx] else sr)
+                    for row_idx, sr in enumerate(collated["step_rewards_list"])
+                ]
+
             check_replicated_rows(
                 getattr(self, "mesh", None),
                 prompt_ids=collated["prompt_ids"],
@@ -1122,7 +1186,6 @@ class AgenticMoshPitTrainer(GRPOTrainer):
             completion_ids = self._to_global_replicated_array(collated["completion_ids"])
             completion_attention_mask = self._to_global_replicated_array(collated["completion_attention_mask"])
             completion_mask = self._to_global_replicated_array(collated["completion_mask"])
-            env_rewards_np = np.asarray(collated["rewards"], dtype=np.float32)
             env_rewards = jnp.asarray(env_rewards_np)
             step_rewards_list = collated["step_rewards_list"]
             completion_turn_ids = collated.get("completion_turn_ids")

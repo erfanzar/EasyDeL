@@ -18,6 +18,7 @@ from __future__ import annotations
 import typing as tp
 
 import jax
+import numpy as np
 from jax import numpy as jnp
 
 from easydel.infra.base_module import EasyDeLBaseModule
@@ -111,38 +112,98 @@ class GFPOTrainer(GRPOTrainer):
             )
         return output
 
-    def _default_filter_func(self, completion_ids, rewards, completion_mask):
-        """Score completions by weighted reward-per-token and brevity."""
-        lengths = jnp.sum(completion_mask, axis=-1)
-        scores = jnp.zeros_like(rewards)
-        valid_rewards = jnp.isfinite(rewards)
+    def _default_filter_func(
+        self,
+        completion_ids,
+        rewards,
+        completion_mask,
+        *,
+        completion_attention_mask=None,
+    ):
+        """Score completions by weighted reward-per-token and brevity.
+
+        Rows masked out of the loss (e.g. truncated completions whose
+        ``completion_mask`` is all zeros) receive ``-inf`` so they never
+        outrank valid completions. True completion lengths (from
+        ``completion_attention_mask`` when supplied) are used for brevity and
+        efficiency, and negative rewards scale proportionally with length so
+        longer bad responses never outrank shorter bad responses.
+        """
+        active_lengths = jnp.sum(completion_mask, axis=-1).astype(jnp.float32)
+        true_lengths = (
+            jnp.sum(completion_attention_mask, axis=-1).astype(jnp.float32)
+            if completion_attention_mask is not None
+            else active_lengths
+        )
+        max_len = float(max(int(completion_mask.shape[-1]), 1))
+        scores = jnp.zeros_like(rewards, dtype=jnp.float32)
+        valid_rows = jnp.isfinite(rewards) & (active_lengths > 0)
         if self.arguments.filter_by_efficiency and self.arguments.efficiency_weight != 0.0:
-            efficiency = rewards / jnp.maximum(lengths, 1.0)
-            valid = jnp.isfinite(efficiency)
+            safe_len = jnp.maximum(true_lengths, 1.0)
+            efficiency = jnp.where(
+                rewards >= 0.0,
+                rewards / safe_len,
+                rewards * (safe_len / max_len),
+            )
+            valid = valid_rows & jnp.isfinite(efficiency)
             scale = jnp.max(jnp.where(valid, jnp.abs(efficiency), 0.0))
             efficiency_norm = jnp.where(valid, efficiency / (scale + 1e-8), 0.0)
             scores = scores + self.arguments.efficiency_weight * efficiency_norm
-            valid_rewards = valid_rewards & valid
+            valid_rows = valid
         if self.arguments.filter_by_length:
-            length_score = 1.0 - lengths / completion_mask.shape[-1]
+            length_score = 1.0 - true_lengths / max_len
             scores = scores + self.arguments.length_weight * length_score
-        if self.arguments.filter_by_efficiency:
-            scores = jnp.where(valid_rewards, scores, -jnp.inf)
+        scores = jnp.where(valid_rows, scores, -jnp.inf)
         return scores
 
-    def _select_rollout_indices(self, completion_ids, completion_mask, rewards, generation_factor):
+    def _select_rollout_indices(
+        self,
+        completion_ids,
+        completion_mask,
+        rewards,
+        generation_factor,
+        completion_attention_mask=None,
+    ):
         """Return top-scoring row indices, preserving prompt-group order."""
         num_remains = self.arguments.num_remains_in_group
         if num_remains is None or num_remains >= generation_factor:
             return None
-        return self._rank_rollout_indices(completion_ids, completion_mask, rewards, generation_factor, num_remains)
+        return self._rank_rollout_indices(
+            completion_ids,
+            completion_mask,
+            rewards,
+            generation_factor,
+            num_remains,
+            completion_attention_mask=completion_attention_mask,
+        )
 
-    def _rank_rollout_indices(self, completion_ids, completion_mask, rewards, num_generations, num_remains):
+    def _rank_rollout_indices(
+        self,
+        completion_ids,
+        completion_mask,
+        rewards,
+        num_generations,
+        num_remains,
+        completion_attention_mask=None,
+    ):
         """Rank each prompt group for both the rollout hook and legacy filtering API."""
-        filter_func = self.group_filter_func or self._default_filter_func
-        scores = filter_func(completion_ids, rewards, completion_mask).reshape(-1, num_generations)
+        if self.group_filter_func is not None:
+            scores = self.group_filter_func(completion_ids, rewards, completion_mask)
+        else:
+            scores = self._default_filter_func(
+                completion_ids,
+                rewards,
+                completion_mask,
+                completion_attention_mask=completion_attention_mask,
+            )
+        scores = scores.reshape(-1, num_generations)
         _, top_indices = jax.lax.top_k(scores, num_remains)
-        offsets = jnp.arange(scores.shape[0])[:, None] * num_generations
+        from .._shared.rollout_consistency import match_array_sharding
+
+        offsets = match_array_sharding(
+            top_indices,
+            np.arange(int(scores.shape[0]), dtype=np.int32)[:, None] * int(num_generations),
+        )
         return (offsets + top_indices).reshape(-1)
 
     def _filter_completions(

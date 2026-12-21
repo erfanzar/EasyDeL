@@ -415,6 +415,15 @@ def engine_kwargs(
         esurge_kwargs["max_cache_tokens"] = int(explicit_cache_tokens)
     elif args.esurge_hbm_utilization is None:
         seq_len = int(getattr(args, "max_length", 0) or 0)
+        if prompt_len is not None and max_new_tokens is not None:
+            seq_len = max(seq_len, generation_length_bound(args), int(prompt_len) + int(max_new_tokens))
+        else:
+            explicit_prompt = getattr(args, "max_prompt_length", None)
+            explicit_new = getattr(args, "generation_max_new_tokens", None)
+            if explicit_new is None:
+                explicit_new = getattr(args, "max_completion_length", None)
+            if explicit_prompt is not None and explicit_new is not None:
+                seq_len = max(seq_len, int(explicit_prompt) + int(explicit_new))
         if seq_len <= 0:
             seq_len = generation_length_bound(args)
         concurrency = int(esurge_kwargs.get("max_num_seqs", 0) or 0)
@@ -576,6 +585,8 @@ def extract_completion_tokens_and_logps(
     tokens = [int(t) for t in (getattr(completion, "token_ids", None) or ())]
     if max_new_tokens is not None and len(tokens) > int(max_new_tokens):
         tokens = tokens[: int(max_new_tokens)]
+        if finish_reason_str != "abort":
+            finish_reason_str = "length"
     token_logprobs = getattr(completion, "logprobs", None)
     if token_logprobs is None:
         return tokens, None, finish_reason_str
@@ -692,7 +703,15 @@ def outputs_to_arrays(
                 prompt_mask_rows[output_idx] = [0] * prompt_padding + [1] * len(reconciled_tokens)
             sequence_prefix = prompt_id_rows[output_idx]
         else:
-            base_prompt_tokens = admitted_prompt_tokens[:max_seq_len]
+            if len(admitted_prompt_tokens) > max_seq_len:
+                logger.warning(
+                    "eSurge admitted prompt tokens (len=%d) exceed max_seq_len=%d on row %d; "
+                    "keeping trailing suffix to preserve the prompt/completion seam.",
+                    len(admitted_prompt_tokens),
+                    max_seq_len,
+                    output_idx,
+                )
+            base_prompt_tokens = admitted_prompt_tokens[-max_seq_len:] if max_seq_len > 0 else []
             prompt_padding = max_seq_len - len(base_prompt_tokens)
             # Left-pad prompts for RL training.
             sequence_prefix = [pad_token_id] * prompt_padding + base_prompt_tokens
@@ -736,7 +755,7 @@ def outputs_to_arrays(
             raw_output_records.append(completion_raw_text)
 
             completion_finish_reason = getattr(completion, "finish_reason", None)
-            finish_reason_records.append(completion_finish_reason if isinstance(completion_finish_reason, str) else None)
+            completion_finish_reason_str = completion_finish_reason if isinstance(completion_finish_reason, str) else None
 
             completion_tokens: list[int] = []
             if completion:
@@ -744,6 +763,9 @@ def outputs_to_arrays(
 
             if len(completion_tokens) > max_new_tokens:
                 completion_tokens = completion_tokens[:max_new_tokens]
+                if completion_finish_reason_str != "abort":
+                    completion_finish_reason_str = "length"
+            finish_reason_records.append(completion_finish_reason_str)
 
             completion_len = len(completion_tokens)
             completion_padding = max_new_tokens - completion_len

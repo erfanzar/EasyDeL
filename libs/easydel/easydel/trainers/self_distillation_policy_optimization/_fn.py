@@ -18,6 +18,7 @@ import collections.abc
 import typing as tp
 
 import jax
+import numpy as np
 import optax  # pyright: ignore[reportMissingTypeStubs]
 from jax import lax
 from jax import numpy as jnp
@@ -29,6 +30,7 @@ from easydel.infra.loss_utils import LossConfig, LossMetrics
 
 from .._distillation_base import run_spmd_distillation_step, topk_xent_entropy
 from .._logprob_utils import resolve_lmhead_chunksize, resolve_lmhead_projection_module
+from .._shared.rollout_consistency import match_array_sharding
 from ..group_relative_policy_optimization._fn import _global_token_normalizer, get_per_token_logps
 from ..training_utils import (
     make_assertions_and_get_sizes,
@@ -88,9 +90,17 @@ def _slice_sdpo_chunk(
 def _apply_completion_loss_token_skip(completion_mask: jax.Array, num_loss_tokens_to_skip: int) -> jax.Array:
     if num_loss_tokens_to_skip <= 0:
         return completion_mask
-    return completion_mask * (jnp.arange(completion_mask.shape[1])[None, :] >= int(num_loss_tokens_to_skip)).astype(
-        completion_mask.dtype
-    )
+    if isinstance(completion_mask, jax.core.Tracer):
+        skip_mask = (jnp.arange(completion_mask.shape[1])[None, :] >= int(num_loss_tokens_to_skip)).astype(
+            completion_mask.dtype
+        )
+    else:
+        skip_mask = match_array_sharding(
+            completion_mask,
+            np.arange(completion_mask.shape[1])[None, :] >= int(num_loss_tokens_to_skip),
+            dtype=completion_mask.dtype,
+        )
+    return completion_mask * skip_mask
 
 
 def _completion_logits(model, input_ids: jax.Array, attention_mask: jax.Array, prompt_length: int) -> jax.Array:

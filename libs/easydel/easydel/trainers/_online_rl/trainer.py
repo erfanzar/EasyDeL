@@ -451,7 +451,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
     ) -> tuple[jax.Array, jax.Array]:
         """Compute GAE while bridging across non-action observation tokens."""
         if bootstrap_value is None:
-            bootstrap_value = jnp.zeros(rewards.shape[:-1], dtype=jnp.float32)
+            bootstrap_value = jnp.zeros_like(rewards[..., 0], dtype=jnp.float32)
         transition_mask = action_mask.astype(jnp.bool_) & ~done_mask.astype(jnp.bool_)
         return skip_observation_gae(
             rewards,
@@ -465,11 +465,14 @@ class OnlineActorCriticTrainer(PPOTrainer):
 
     def _policy_lambdas(self, batch: dict[str, jax.Array]) -> jax.Array:
         """Resolve one fixed or length-adaptive lambda per trajectory row."""
-        batch_size = int(batch["action_mask"].shape[0])
-        if self.arguments.policy_gae_mode == "fixed":
-            return jnp.full((batch_size,), float(self.arguments.lam), dtype=jnp.float32)
+        from .._shared.rollout_consistency import match_array_sharding
 
-        action_counts = np.asarray(jax.device_get(jnp.sum(batch["action_mask"], axis=1)), dtype=np.float32)
+        action_mask = batch["action_mask"]
+        batch_size = int(action_mask.shape[0])
+        if self.arguments.policy_gae_mode == "fixed":
+            return match_array_sharding(action_mask, np.full((batch_size,), float(self.arguments.lam), dtype=np.float32))
+
+        action_counts = np.asarray(jax.device_get(jnp.sum(action_mask, axis=1)), dtype=np.float32)
         trajectory_ids = batch.get("trajectory_ids")
         if trajectory_ids is not None:
             host_ids = np.asarray(jax.device_get(trajectory_ids)).reshape(-1)
@@ -478,7 +481,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
                 total_by_trajectory[int(trajectory_id)] = total_by_trajectory.get(int(trajectory_id), 0.0) + count
             action_counts = np.asarray([total_by_trajectory[int(value)] for value in host_ids], dtype=np.float32)
         return length_adaptive_lambda(
-            jnp.asarray(action_counts, dtype=jnp.float32),
+            match_array_sharding(action_mask, action_counts, dtype=jnp.float32),
             alpha=float(self.arguments.length_adaptive_alpha),
         )
 
@@ -530,9 +533,9 @@ class OnlineActorCriticTrainer(PPOTrainer):
             gae_lambda=policy_lambdas,
             bootstrap_value=bootstrap_value,
         )
-        advantages = self._transform_policy_advantages(advantages, batch, policy_lambdas)
         if self.arguments.whiten_advantages:
             advantages = self._masked_whiten(advantages, action_mask, shift_mean=True) * action_mask
+        advantages = self._transform_policy_advantages(advantages, batch, policy_lambdas)
         batch = {
             **batch,
             "action_mask": action_mask,
@@ -549,6 +552,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
         ppo_batch: dict[str, jax.Array],
     ) -> dict[str, jax.Array]:
         """Convert the inherited contiguous PPO batch to full-row target masks."""
+        from .._shared.rollout_consistency import match_array_sharding
+
         input_ids = ppo_batch["input_ids"]
         batch_size, sequence_length = input_ids.shape
         completion_mask = ppo_batch["completion_mask"].astype(jnp.float32)
@@ -556,7 +561,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
         prompt_length = sequence_length - completion_length
         target_length = sequence_length - 1
         start = prompt_length - 1
-        action_mask = jnp.zeros((batch_size, target_length), dtype=jnp.float32)
+        action_mask = match_array_sharding(input_ids, np.zeros((batch_size, target_length), dtype=np.float32))
         action_mask = action_mask.at[:, start : start + completion_length].set(completion_mask)
         behavior_logps = jnp.zeros_like(action_mask)
         behavior_logps = behavior_logps.at[:, start : start + completion_length].set(ppo_batch["old_logps"])
@@ -574,7 +579,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
         rewards = rewards.at[:, start : start + completion_length].set(completion_rewards)
         done_mask = jnp.zeros_like(action_mask)
         lengths = jnp.sum(completion_mask, axis=1).astype(jnp.int32)
-        rows = jnp.arange(batch_size)
+        rows = match_array_sharding(input_ids, np.arange(batch_size, dtype=np.int32))
         last_targets = start + jnp.maximum(lengths - 1, 0)
         done_mask = done_mask.at[rows, last_targets].set((lengths > 0).astype(jnp.float32))
         return self._prepare_target_batch(
@@ -594,6 +599,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
         state: EasyDeLState,
         input_ids: jax.Array,
         attention_mask: jax.Array,
+        *,
+        prompt_length: int | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         """Score a synchronous rollout with the plain actor and critic.
 
@@ -601,6 +608,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
             state: Exact actor snapshot used for generation.
             input_ids: Full prompt-plus-completion token IDs.
             attention_mask: Full attention mask.
+            prompt_length: Runtime prompt sequence length. Defaults to
+                ``self.arguments.max_prompt_length`` when omitted.
 
         Returns:
             Completion-aligned actor log-probabilities and critic values.
@@ -627,7 +636,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
                 input_ids,
                 attention_mask,
             )
-        completion_start = int(self.arguments.max_prompt_length) - 1
+        resolved_prompt_len = int(self.arguments.max_prompt_length) if prompt_length is None else int(prompt_length)
+        completion_start = resolved_prompt_len - 1
         return logps[:, completion_start:], values[:, completion_start:]
 
     def _normalize_provider_batch(
@@ -676,12 +686,18 @@ class OnlineActorCriticTrainer(PPOTrainer):
             missing.append("action_mask or target_action_mask")
         if missing:
             raise ValueError(f"Rollout provider batch is missing required fields: {missing}.")
+        from .._shared.rollout_consistency import match_array_sharding
+
+        has_mesh = getattr(getattr(self, "model", None), "mesh", None) is not None and callable(
+            getattr(self, "_all_gather", None)
+        )
         normalized: dict[str, jax.Array] = {}
         for key, value in provider_batch.items():
             if value is None:
                 continue
             try:
-                normalized[key] = jnp.asarray(value)
+                arr = jnp.asarray(value)
+                normalized[key] = self._all_gather(arr) if has_mesh else arr
             except (TypeError, ValueError):
                 continue
         input_ids = normalized["input_ids"]
@@ -711,6 +727,8 @@ class OnlineActorCriticTrainer(PPOTrainer):
         ):
             raise ValueError("`action_mask` cannot select a target outside the attended causal context.")
 
+        host_action_mask = np.asarray(jax.device_get(action_mask), dtype=np.bool_)
+        has_any_action = bool(np.any(host_action_mask))
         behavior_logps = normalized.get("target_behavior_logps", normalized.get("behavior_logps"))
         if behavior_logps is not None:
             if behavior_logps.shape == input_ids.shape:
@@ -719,9 +737,14 @@ class OnlineActorCriticTrainer(PPOTrainer):
                 raise ValueError(f"`behavior_logps` must have shape {expected_shape}, got {behavior_logps.shape}.")
             host_behavior_logps = np.asarray(jax.device_get(behavior_logps))
             # OnlineRLTrajectoryCollator fills absent behavior_logps with NaN; treat
-            # all-NaN arrays as absent so pre-collated dicts match raw trajectories.
+            # all-NaN arrays as absent only when active action tokens exist (0-action
+            # provider batches have no tokens to score and should step with zero loss).
             if np.all(np.isnan(host_behavior_logps)):
-                behavior_logps = None
+                if has_any_action:
+                    behavior_logps = None
+                else:
+                    behavior_logps = jnp.zeros_like(action_mask, dtype=jnp.float32)
+                    host_behavior_logps = np.zeros(expected_shape, dtype=np.float32)
         if behavior_logps is None:
             if self.arguments.rollout_logprob_source == "engine":
                 raise ValueError(
@@ -736,8 +759,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
             if behavior_logps.shape != expected_shape:
                 raise ValueError(f"`behavior_logps` must have shape {expected_shape}, got {behavior_logps.shape}.")
             host_behavior_logps = np.asarray(jax.device_get(behavior_logps))
-        host_action_mask = np.asarray(jax.device_get(action_mask), dtype=np.bool_)
-        if not np.all(np.isfinite(host_behavior_logps[host_action_mask])):
+        if has_any_action and not np.all(np.isfinite(host_behavior_logps[host_action_mask])):
             raise ValueError("`behavior_logps` must be finite at every optimized action token.")
         behavior_logps = jnp.where(
             action_mask.astype(jnp.bool_),
@@ -747,7 +769,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
 
         rewards = normalized.get("target_rewards", normalized.get("rewards"))
         if rewards is None:
-            rewards = jnp.zeros(expected_shape, dtype=jnp.float32)
+            rewards = jnp.zeros_like(action_mask, dtype=jnp.float32)
         elif rewards.shape == input_ids.shape:
             rewards = rewards[:, 1:]
         if rewards.shape != expected_shape:
@@ -860,7 +882,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
                 positions = np.flatnonzero(row_actions)
                 if positions.size:
                     reward_endpoints[row, positions[-1]] = True
-            rewards = rewards + scores[:, None] * jnp.asarray(reward_endpoints, dtype=jnp.float32)
+            rewards = rewards + scores[:, None] * match_array_sharding(rewards, reward_endpoints, dtype=jnp.float32)
 
         host_traj_ids: np.ndarray | None = None
         if "trajectory_ids" in normalized:
@@ -908,22 +930,28 @@ class OnlineActorCriticTrainer(PPOTrainer):
             rewards = rewards - float(self.arguments.kl_coef) * kl * action_mask
 
         if "done_mask" not in normalized:
-            last_mask = jnp.zeros_like(action_mask)
-            rows = jnp.arange(action_mask.shape[0])
-            last_indices = jnp.maximum(
-                jnp.max(
-                    jnp.where(
-                        action_mask.astype(jnp.bool_),
-                        jnp.arange(action_mask.shape[1])[None, :],
-                        -1,
+            if "bootstrap_value" in normalized:
+                # Explicit bootstrap value indicates non-terminal truncation at the last action token;
+                # keep done_mask=0 so skip_observation_gae bootstraps from bootstrap_value instead of zeroing it.
+                normalized["done_mask"] = jnp.zeros_like(action_mask)
+            else:
+                last_mask = jnp.zeros_like(action_mask)
+                rows = match_array_sharding(action_mask, np.arange(int(action_mask.shape[0]), dtype=np.int32))
+                positions = match_array_sharding(action_mask, np.arange(int(action_mask.shape[1]), dtype=np.int32))
+                last_indices = jnp.maximum(
+                    jnp.max(
+                        jnp.where(
+                            action_mask.astype(jnp.bool_),
+                            positions[None, :],
+                            -1,
+                        ),
+                        axis=1,
                     ),
-                    axis=1,
-                ),
-                0,
-            )
-            has_action = jnp.any(action_mask.astype(jnp.bool_), axis=1)
-            last_mask = last_mask.at[rows, last_indices].set(has_action.astype(jnp.float32))
-            normalized["done_mask"] = last_mask
+                    0,
+                )
+                has_action = jnp.any(action_mask.astype(jnp.bool_), axis=1)
+                last_mask = last_mask.at[rows, last_indices].set(has_action.astype(jnp.float32))
+                normalized["done_mask"] = last_mask
         if getattr(self.arguments, "whiten_rewards", False):
             rewards = self._masked_whiten(rewards, action_mask, shift_mean=False)
         learner_batch = {
@@ -1485,7 +1513,6 @@ class OnlineActorCriticTrainer(PPOTrainer):
             gae_lambda=lambdas,
             bootstrap_value=batch.get("bootstrap_value"),
         )
-        advantages = self._transform_policy_advantages(advantages, batch, lambdas)
         if self.arguments.whiten_advantages:
             advantages = (
                 self._masked_whiten(
@@ -1495,6 +1522,7 @@ class OnlineActorCriticTrainer(PPOTrainer):
                 )
                 * batch["action_mask"]
             )
+        advantages = self._transform_policy_advantages(advantages, batch, lambdas)
         return {**batch, "advantages": advantages}
 
     def _execute_train_step(

@@ -88,7 +88,8 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
         )
         self.lmbda = None if arguments.lmbda is None else float(arguments.lmbda)
         self.seq_kd = bool(arguments.seq_kd)
-        self._on_policy_rng = random.Random(getattr(arguments, "seed", None))
+        raw_seed = getattr(arguments, "seed", None)
+        self._on_policy_rng = random.Random(0 if raw_seed is None else int(raw_seed))
         self._warned_missing_prompt = False
 
         teacher_model = self._resolve_teacher_model(teacher_model=teacher_model)
@@ -209,7 +210,17 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
         return batch_copy, info
 
     def _should_use_student_sampling(self) -> bool:
-        return bool(self.lmbda is not None and self.lmbda > 0 and self._on_policy_rng.random() <= self.lmbda)
+        if self.lmbda is None or self.lmbda <= 0:
+            return False
+        if jax.process_count() > 1:
+            from jax.experimental import multihost_utils
+
+            local_draw = np.array(
+                [1 if (jax.process_index() == 0 and self._on_policy_rng.random() <= self.lmbda) else 0],
+                dtype=np.int32,
+            )
+            return bool(int(np.asarray(multihost_utils.broadcast_one_to_all(local_draw))[0]))
+        return bool(self._on_policy_rng.random() <= self.lmbda)
 
     def _apply_generation(
         self, generator_state: EasyDeLState, batch: dict[str, jax.Array], *, source: str
@@ -235,8 +246,8 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
             )
             sequences = jax.block_until_ready(results.sequences)
         except Exception as exc:  # pragma: no cover
-            if source == "teacher":
-                raise RuntimeError("Sequence-KD teacher generation failed.") from exc
+            if source == "teacher" or jax.process_count() > 1:
+                raise RuntimeError(f"GKD {source} generation failed.") from exc
             logger.warning("Failed to generate %s continuations: %s", source, exc)
             return None, {}
 
@@ -297,10 +308,16 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
         )
         p_ids_np = np.full((bs, width), self.pad_token_id, dtype=input_ids.dtype)
         p_mask_np, p_lens = np.zeros((bs, width), dtype=np.int32), np.zeros((bs,), dtype=np.int32)
+        fallback_tok = getattr(self.tokenizer, "eos_token_id", None) if hasattr(self, "tokenizer") else None
+        if isinstance(fallback_tok, (list, tuple)):
+            fallback_tok = fallback_tok[0] if fallback_tok else None
+        fallback_id = int(fallback_tok) if fallback_tok is not None else int(self.pad_token_id)
         for i, tokens in enumerate(row_tokens):
             if tokens.size > 0:
                 length = int(min(tokens.size, width))
                 p_ids_np[i, -length:], p_mask_np[i, -length:], p_lens[i] = tokens[-length:], 1, length
+            elif width > 0:
+                p_ids_np[i, -1], p_mask_np[i, -1], p_lens[i] = fallback_id, 1, 1
         return jnp.asarray(p_ids_np), jnp.asarray(p_mask_np), p_lens
 
     def _build_batch_from_sequences(
@@ -312,10 +329,10 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
         prompt_mask: jax.Array | np.ndarray | None = None,
         completion_mask: jax.Array | np.ndarray | None = None,
     ) -> dict[str, jax.Array]:
-        seq_np = np.asarray(sequences)
+        seq_np = np.asarray(jax.device_get(sequences))
         seq_len, max_len, cutoff = int(seq_np.shape[1]), self.arguments.max_length, max(int(prompt_seq_len), 0)
-        pm_np = None if prompt_mask is None else (np.asarray(prompt_mask) != 0).astype(np.int32)
-        cm_np = None if completion_mask is None else (np.asarray(completion_mask) != 0).astype(np.int32)
+        pm_np = None if prompt_mask is None else (np.asarray(jax.device_get(prompt_mask)) != 0).astype(np.int32)
+        cm_np = None if completion_mask is None else (np.asarray(jax.device_get(completion_mask)) != 0).astype(np.int32)
 
         if pm_np is not None and cm_np is not None and pm_np.shape[1] + cm_np.shape[1] == seq_len:
             attn_mask = np.concatenate([pm_np, cm_np], axis=1)
@@ -340,15 +357,17 @@ class GKDTrainer(AsyncRolloutMixin, DistillationTeacherMixin, SFTTrainer):
         labels[(attn_mask == 0) | (comp_mask == 0)] = -100
         new_batch = {k: v for k, v in original_batch.items() if k not in _STALE_SEQUENCE_KEYS}
         attn_dtype = np.asarray(original_batch.get("attention_mask", attn_mask)).dtype
+        has_mesh = getattr(getattr(self, "model", None), "mesh", None) is not None
+        gather = self._all_gather if (has_mesh and callable(getattr(self, "_all_gather", None))) else jnp.asarray
         new_batch.update(
             {
-                "input_ids": jnp.asarray(seq_np.astype(np.asarray(original_batch["input_ids"]).dtype, copy=False)),
-                "attention_mask": jnp.asarray(attn_mask.astype(attn_dtype, copy=False)),
-                "completion_mask": jnp.asarray(comp_mask.astype(attn_dtype, copy=False)),
-                "labels": jnp.asarray(labels),
+                "input_ids": gather(seq_np.astype(np.asarray(original_batch["input_ids"]).dtype, copy=False)),
+                "attention_mask": gather(attn_mask.astype(attn_dtype, copy=False)),
+                "completion_mask": gather(comp_mask.astype(attn_dtype, copy=False)),
+                "labels": gather(labels),
             }
         )
         if "position_ids" in original_batch:
             pos = np.cumsum(attn_mask, axis=-1, dtype=np.int32) - 1
-            new_batch["position_ids"] = jnp.asarray(np.where(attn_mask > 0, pos, 0).astype(np.int32))
+            new_batch["position_ids"] = gather(np.where(attn_mask > 0, pos, 0).astype(np.int32))
         return new_batch

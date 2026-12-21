@@ -18,7 +18,9 @@ from __future__ import annotations
 import typing as tp
 
 import jax
+import numpy as np
 from jax import numpy as jnp
+from jax.experimental import multihost_utils
 
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.base_state import EasyDeLState
@@ -113,16 +115,17 @@ class PAPOTrainer(GRPOTrainer):
             return completion_mask
         if mask_ratio >= 1.0:
             return jnp.zeros_like(completion_mask)
-        positions = jnp.arange(completion_mask.shape[1], dtype=jnp.int32)[None, :]
-        active_lengths = jnp.maximum(jnp.sum(completion_mask, axis=1, keepdims=True), 1)
+        active_bool = completion_mask > 0
+        active_pos = jnp.cumsum(active_bool.astype(jnp.int32), axis=1) - 1
+        active_lengths = jnp.maximum(jnp.sum(active_bool.astype(jnp.int32), axis=1, keepdims=True), 1)
         if self.arguments.mask_type == "prefix":
-            keep_mask = positions >= jnp.floor(active_lengths * mask_ratio).astype(jnp.int32)
+            keep_mask = active_pos >= jnp.floor(active_lengths * mask_ratio).astype(jnp.int32)
         elif self.arguments.mask_type == "suffix":
-            keep_mask = positions < jnp.ceil(active_lengths * (1.0 - mask_ratio)).astype(jnp.int32)
+            keep_mask = active_pos < jnp.ceil(active_lengths * (1.0 - mask_ratio)).astype(jnp.int32)
         elif self.arguments.mask_type == "alternate":
-            # Evenly space masked positions at density ``mask_ratio``; matches
-            # ``(positions % 2) == 0`` exactly when ``mask_ratio == 0.5``.
-            pos_f = positions.astype(jnp.float32)
+            # Evenly space masked positions at density ``mask_ratio`` over active tokens;
+            # matches ``(positions % 2) == 0`` on contiguous masks when ``mask_ratio == 0.5``.
+            pos_f = jnp.maximum(active_pos, 0).astype(jnp.float32)
             is_masked = jnp.floor((pos_f + 1.0) * mask_ratio) > jnp.floor(pos_f * mask_ratio)
             keep_mask = ~is_masked
         else:
@@ -132,6 +135,9 @@ class PAPOTrainer(GRPOTrainer):
             base_seed = int(getattr(self.arguments, "seed", 0) or 0)
             key = jax.random.fold_in(jax.random.PRNGKey(base_seed), int(step))
             samples = jax.random.uniform(key, shape=completion_mask.shape, dtype=jnp.float32)
+            from .._shared.rollout_consistency import match_array_sharding
+
+            samples = match_array_sharding(completion_mask, samples, dtype=jnp.float32)
             keep_mask = samples >= mask_ratio
         return completion_mask * keep_mask.astype(completion_mask.dtype)
 
@@ -148,25 +154,25 @@ class PAPOTrainer(GRPOTrainer):
             )
         )
 
-    def _apply_papo_reward_columns(
+    def _compute_papo_reward_delta(
         self,
         model_batch: dict[str, jax.Array],
         reward_columns: dict[str, object],
         local_prompt_count: int,
-    ) -> tuple[dict[str, jax.Array], dict[str, float | int]]:
-        """Add weighted PAPO reward columns into completion advantages.
+    ) -> tuple[jax.Array, dict[str, float | int]]:
+        """Compute aligned per-completion weighted PAPO reward deltas and metrics."""
+        from .._shared.rollout_consistency import match_array_sharding
 
-        Reward columns can be prompt-shaped or completion-shaped. Prompt-shaped
-        rewards are repeated over the generation factor; mismatched shapes are
-        skipped and reported in metrics instead of being broadcast implicitly.
-        """
-        if not reward_columns:
-            return model_batch, {"papo/reward_columns": 0}
         num_prompts = int(model_batch["prompt_ids"].shape[0])
         num_completions = int(model_batch["completion_ids"].shape[0])
         generation_factor = max(num_completions // max(num_prompts, 1), 1)
-        reward_delta = jnp.zeros((num_completions,), dtype=jnp.float32)
+        ref_arr = model_batch.get("advantages")
+        if ref_arr is None:
+            ref_arr = model_batch.get("completion_mask", model_batch["completion_ids"])
+        reward_delta = match_array_sharding(ref_arr, np.zeros((num_completions,), dtype=np.float32))
         metrics: dict[str, float | int] = {"papo/reward_columns": 0}
+        if not reward_columns:
+            return reward_delta, metrics
         for name, weight in (
             ("perception", self.arguments.perception_loss_weight),
             ("der1", self.arguments.der_loss_weight1),
@@ -180,7 +186,15 @@ class PAPOTrainer(GRPOTrainer):
                 local_prompt_count,
                 local_prompt_count * generation_factor,
             ):
-                rewards = self._all_gather(rewards)
+                if jax.process_count() > 1:
+                    gathered = multihost_utils.process_allgather(
+                        np.asarray(jax.device_get(rewards), dtype=np.float32),
+                        tiled=True,
+                    )
+                    rewards = self._all_gather(jnp.asarray(gathered, dtype=jnp.float32))
+                else:
+                    rewards = self._all_gather(rewards)
+            rewards = match_array_sharding(ref_arr, rewards, dtype=jnp.float32)
             if rewards.shape[0] == num_prompts:
                 rewards = rewards.repeat(generation_factor, axis=0)
             if rewards.shape[0] != num_completions:
@@ -189,10 +203,64 @@ class PAPOTrainer(GRPOTrainer):
             reward_delta = reward_delta + float(weight) * rewards
             metrics[f"papo/{name}_reward_mean"] = _host_mean_float(rewards)
             metrics["papo/reward_columns"] += 1
+        return reward_delta, metrics
+
+    def _apply_papo_reward_columns(
+        self,
+        model_batch: dict[str, jax.Array],
+        reward_columns: dict[str, object],
+        local_prompt_count: int,
+    ) -> tuple[dict[str, jax.Array], dict[str, float | int]]:
+        """Add weighted PAPO reward columns into completion advantages.
+
+        Reward columns can be prompt-shaped or completion-shaped. Prompt-shaped
+        rewards are repeated over the generation factor; mismatched shapes are
+        skipped and reported in metrics instead of being broadcast implicitly.
+        Zeroed/discarded rows (all-zero ``completion_mask``) receive zero delta.
+        """
+        from .._shared.rollout_consistency import match_array_sharding
+
+        model_batch = dict(model_batch)
+        precomputed_delta = model_batch.pop("_papo_reward_delta", None)
+        if precomputed_delta is not None:
+            advantages = model_batch["advantages"]
+            reward_delta = match_array_sharding(advantages, precomputed_delta, dtype=jnp.float32)
+            comp_mask = model_batch.get("completion_mask")
+            if comp_mask is not None:
+                active_rows = jnp.any(comp_mask > 0, axis=-1).astype(reward_delta.dtype)
+                reward_delta = reward_delta * active_rows
+                active_count = int(jax.device_get(jnp.sum(active_rows > 0)))
+            else:
+                active_count = int(reward_delta.shape[0])
+            metrics: dict[str, float | int] = {"papo/reward_columns": int(bool(reward_columns)) or (1 if active_count > 0 else 0)}
+            return {**model_batch, "advantages": advantages + reward_delta.reshape(advantages.shape)}, metrics
+        if not reward_columns:
+            return model_batch, {"papo/reward_columns": 0}
+        reward_delta, metrics = self._compute_papo_reward_delta(model_batch, reward_columns, local_prompt_count)
         if metrics["papo/reward_columns"] == 0:
             return model_batch, metrics
+        comp_mask = model_batch.get("completion_mask")
+        if comp_mask is not None:
+            active_rows = jnp.any(comp_mask > 0, axis=-1).astype(reward_delta.dtype)
+            reward_delta = reward_delta * active_rows
         advantages = model_batch["advantages"]
         return {**model_batch, "advantages": advantages + reward_delta.reshape(advantages.shape)}, metrics
+
+    def _generate_and_score_batch(
+        self,
+        state: EasyDeLState,
+        batch: dict[str, jax.Array],
+        is_train: bool,
+    ):
+        """Carry prompt-aligned PAPO reward deltas through GRPO dynamic sampling replacements."""
+        raw_batch = self._apply_user_data_collator(batch)
+        cand_cols = self._extract_papo_reward_columns(raw_batch)
+        local_count = int(raw_batch["input_ids"].shape[0]) if "input_ids" in raw_batch else 0
+        scored = super()._generate_and_score_batch(state, raw_batch, is_train)
+        if cand_cols and local_count > 0:
+            delta, _ = self._compute_papo_reward_delta(scored.model_batch, cand_cols, local_count)
+            scored.model_batch["_papo_reward_delta"] = delta
+        return scored
 
     def _apply_papo_objective_shaping(
         self,

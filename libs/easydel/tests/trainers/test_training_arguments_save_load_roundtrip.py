@@ -677,6 +677,30 @@ def test_save_load_preserves_grpo_loop_rltt_aux_weight(tmp_path):
     assert get_capture_loop_aux_states() is None
 
 
+def test_save_load_preserves_grpo_dynamic_sampling_resample_mode(tmp_path):
+    """``GRPOConfig.dynamic_sampling_resample_mode`` validates values and roundtrips cleanly."""
+    from easydel.trainers.group_relative_policy_optimization.grpo_config import GRPOConfig
+
+    assert GRPOConfig().dynamic_sampling_resample_mode == "fresh_prompts"
+    grpo_args = GRPOConfig(
+        dynamic_sampling=True,
+        dynamic_sampling_max_attempts=4,
+        dynamic_sampling_resample_mode="SAME_BATCH",
+        save_directory=str(tmp_path / "grpo_ds"),
+    )
+    assert grpo_args.dynamic_sampling_resample_mode == "same_batch"
+    grpo_path = tmp_path / "grpo_ds_args.json"
+    grpo_args.save_arguments(grpo_path)
+    loaded = TrainingArguments.load_arguments(grpo_path)
+    assert isinstance(loaded, GRPOConfig)
+    assert loaded.dynamic_sampling_resample_mode == "same_batch"
+    assert loaded.to_dict() == grpo_args.to_dict()
+    assert GRPOConfig.from_dict(grpo_args.to_dict()).dynamic_sampling_resample_mode == "same_batch"
+
+    with pytest.raises(ValueError, match="dynamic_sampling_resample_mode"):
+        GRPOConfig(dynamic_sampling_resample_mode="invalid_mode")
+
+
 def test_unused_logwatcher_import_is_available():
     """LogWatcher is importable so future tests can extend watcher coverage."""
     assert LogWatcher is not None

@@ -124,7 +124,10 @@ class BCOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
             train_dataset=train_dataset,
         )
         self.beta = arguments.beta
-        self._rng = np.random.default_rng(getattr(arguments, "seed", None))
+        udm_seed = getattr(arguments, "seed", None)
+        if udm_seed is None:
+            udm_seed = int(getattr(arguments, "shuffle_seed_train", 0) or 0)
+        self._rng = np.random.default_rng(int(udm_seed))
         self.max_length = arguments.max_length
         self.max_prompt_length = arguments.max_prompt_length
         self.max_completion_length = arguments.max_completion_length
@@ -151,7 +154,7 @@ class BCOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
             data_collator=self.input_data_collator_tfds,
             processing_class=processing_class,
         )
-        if self.embedding_func is not None and self.embedding_tokenizer is not None:
+        if self.clf_weights is None and self.embedding_func is not None and self.embedding_tokenizer is not None:
             self._train_density_ratio_classifier()
 
     @staticmethod
@@ -278,7 +281,24 @@ class BCOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
         labels = np.concatenate(
             [np.ones(len(desirable), dtype=np.float32), np.zeros(len(undesirable), dtype=np.float32)], axis=0
         )
-        self.clf_weights = self._fit_logistic_regression(embeddings, labels)
+        weights, bias = self._fit_logistic_regression(embeddings, labels)
+        if jax.process_count() > 1 and callable(getattr(self, "_can_use_multihost_collectives", None)):
+            if self._can_use_multihost_collectives():
+                from jax.experimental import multihost_utils
+
+                is_source = int(jax.process_index()) == 0
+                weights = np.asarray(
+                    multihost_utils.broadcast_one_to_all(np.asarray(weights, dtype=np.float32), is_source=is_source),
+                    dtype=np.float32,
+                )
+                bias = float(
+                    np.asarray(
+                        multihost_utils.broadcast_one_to_all(np.asarray(bias, dtype=np.float32), is_source=is_source)
+                    )
+                    .reshape(())
+                    .item()
+                )
+        self.clf_weights = (weights, bias)
         logger.info("Trained UDM classifier for BCO density ratio estimation.")
 
     def _fit_logistic_regression(
@@ -432,6 +452,12 @@ class BCOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
             data: dict[str, tp.Any] = dict(self.running.as_dict())
             if classes := getattr(self, "_class_moments", None):
                 data["classes"] = {n: s.as_dict() for n, s in classes.items()}
+            if (clf_weights := getattr(self, "clf_weights", None)) is not None:
+                weights, bias = clf_weights
+                data["clf_weights"] = {
+                    "weights": np.asarray(weights, dtype=np.float32).tolist(),
+                    "bias": float(bias),
+                }
             (ePath(directory) / BCO_RUNNING_MOMENTS_FILE).write_text(json.dumps(data))
         return directory
 
@@ -445,6 +471,9 @@ class BCOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
                 stats = RunningMoments()
                 stats.load_dict(values)
                 self._class_moments[name] = stats
+            clf = data.get("clf_weights")
+            if isinstance(clf, dict) and "weights" in clf and "bias" in clf:
+                self.clf_weights = (np.asarray(clf["weights"], dtype=np.float32), float(clf["bias"]))
 
     def _preprocess_batch_input(
         self, state: EasyDeLState, batch: dict[str, np.ndarray], is_train: bool

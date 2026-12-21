@@ -82,7 +82,7 @@ def generate_rollout_completions(
         config_overrides=generation_overrides,
         release_runtime_after_generation=release_runtime_after_generation,
     )
-    texts = results.generation_results
+    texts = results.text if getattr(results, "text", None) is not None else results.generation_results
     if isinstance(texts, str):
         texts = [texts]
     prompt_ids = getattr(results, "prompt_ids", None)

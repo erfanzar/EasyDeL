@@ -572,7 +572,7 @@ class RewardPreprocessTransform(Transform):
         result["attention_mask_chosen"] = chosen_tok["attention_mask"]
         result["input_ids_rejected"] = rejected_tok["input_ids"]
         result["attention_mask_rejected"] = rejected_tok["attention_mask"]
-        return purify_example(result)
+        return purify_example(result, keep_fields={"margin"})
 
     def __repr__(self) -> str:
         return f"RewardPreprocessTransform(max_length={self._max_length})"

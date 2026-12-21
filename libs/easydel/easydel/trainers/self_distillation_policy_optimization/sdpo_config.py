@@ -211,6 +211,16 @@ class SDPOConfig(GRPOConfig):
             )
         },
     )
+    ref_model_sync_steps: int | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optimizer-step interval between reference/EMA teacher updates. "
+                "Defaults to 1 when `teacher_regularization='ema'` so the EMA teacher updates every step, "
+                "and 64 otherwise."
+            )
+        },
+    )
 
     def __post_init__(
         self,
@@ -272,6 +282,10 @@ class SDPOConfig(GRPOConfig):
         if self.teacher_regularization == "ema":
             self.sync_ref_model = True
             self.ref_model_mixup_alpha = float(self.teacher_update_rate)
+            if self.ref_model_sync_steps is None:
+                self.ref_model_sync_steps = 1
+        elif self.ref_model_sync_steps is None:
+            self.ref_model_sync_steps = 64
         if self.max_reprompt_len <= 0:
             raise ValueError("`max_reprompt_len` must be positive.")
         if self.diagnostics_warning_interval < 0:

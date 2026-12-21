@@ -448,6 +448,11 @@ class DistillationTrainer(DistillationTeacherMixin, AssistantOnlyMaskMixin, Trai
         weights = getattr(getattr(self, "arguments", None), "loss_group_weights", None)
         return len(weights) if weights else 0
 
+    @property
+    def supports_local_data_lane_batch(self) -> bool:
+        """Disable host-local data-lane batching when global ``loss_group_weights`` normalization is active."""
+        return not bool(self._num_loss_groups())
+
     def _attach_loss_groups(
         self, batch: dict[str, tp.Any], infos: dict[str, tp.Any], token_ids: tp.Any, row_ids: tp.Any, *, is_train: bool
     ) -> dict[str, tp.Any]:

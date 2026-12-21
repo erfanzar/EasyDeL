@@ -60,7 +60,7 @@ from .._shared.environment import ToolEnvWrapper, create_tool_call_parser
 from .._shared.esurge_generation import clamp_new_tokens_to_bound, generation_length_bound
 from .._shared.off_policy import check_startup_behavior_parity
 from .._shared.reward_scores import reward_scores
-from .._shared.rollout_consistency import check_reward_rows
+from .._shared.rollout_consistency import check_reward_rows, match_array_sharding
 from .._shared.tools import function_to_json, make_tool
 from ..async_rollout_mixin import AsyncRolloutMixin
 from ..base_trainer import BaseTrainer, GenerationResults
@@ -76,6 +76,7 @@ from ..training_utils import (
     compile_trainer_step,
     extract_generation_model_kwargs,
     filter_kwargs_for_callable,
+    infer_prompt_batch_axis,
     normalize_generation_model_kwargs,
     repeat_prompt_aligned_model_kwargs,
     resolve_straight_through_emulator,
@@ -221,7 +222,7 @@ def _unscorable_group_rows(
     """
     nan = jnp.isnan(rewards_per_func)
     if discard_columns is not None:
-        nan = nan & jnp.asarray(discard_columns, dtype=bool)[None, :]
+        nan = nan & match_array_sharding(rewards_per_func, np.asarray(discard_columns, dtype=bool))[None, :]
     row_bad = jnp.any(nan, axis=-1)
     group_bad = jnp.any(row_bad.reshape(-1, generation_factor), axis=-1)
     return jnp.repeat(group_bad, generation_factor, axis=0)
@@ -301,7 +302,7 @@ def _apply_discarded_groups(
     if num_discarded > 0:
         weights = model_batch.get("difficulty_weights")
         if weights is None:
-            weights = jnp.ones((keep.shape[0],), dtype=jnp.float32)
+            weights = jnp.ones_like(keep, dtype=jnp.float32)
         keep_w = keep.reshape((-1,) + (1,) * (weights.ndim - 1)).astype(weights.dtype)
         model_batch["difficulty_weights"] = weights * keep_w
     return model_batch, {
@@ -315,7 +316,10 @@ def _leave_one_out_group_baseline(grouped: jax.Array, *, axis: int) -> tuple[jax
 
     Divides each sibling's leave-one-out sum by the actual count of finite
     siblings rather than ``generation_factor - 1``, preventing NaN siblings from
-    biasing the baseline or producing NaN advantages.
+    biasing the baseline or producing NaN advantages. Invalid and singleton rows
+    (fewer than two finite siblings in the group) emit ``NaN`` in ``centered`` so
+    downstream batch whitening (``nanmean``/``nanstd``) excludes them rather than
+    treating them as artificial zero observations.
     """
     valid_mask = ~jnp.isnan(grouped)
     valid_f = valid_mask.astype(grouped.dtype)
@@ -324,8 +328,35 @@ def _leave_one_out_group_baseline(grouped: jax.Array, *, axis: int) -> tuple[jax
     other_sum = jnp.sum(safe_vals, axis=axis, keepdims=True) - safe_vals
     other_count = valid_count - valid_f
     baseline = jnp.where(other_count > 0, other_sum / jnp.maximum(other_count, 1.0), safe_vals)
-    centered = jnp.where(valid_mask & (other_count > 0), grouped - baseline, 0.0)
+    centered = jnp.where(valid_mask & (other_count > 0), grouped - baseline, jnp.nan)
     return baseline, centered
+
+
+def _raw_weighted_rewards(
+    *,
+    rewards_per_func: jax.Array,
+    reward_weights: jax.Array,
+    generation_factor: int,
+    arguments: GRPOConfig,
+    discard_columns: np.ndarray | None = None,
+) -> jax.Array:
+    """Compute un-centered weighted scalar rewards for honest logging across aggregation modes."""
+    policy = getattr(arguments, "discard_unscorable_groups", None)
+    if policy is False:
+        discard_columns = None
+    elif discard_columns is None and policy is True:
+        discard_columns = np.ones((rewards_per_func.shape[-1],), dtype=bool)
+    discarded_rows = (
+        _unscorable_group_rows(rewards_per_func, generation_factor, discard_columns)
+        if discard_columns is not None and bool(np.any(discard_columns))
+        else None
+    )
+    aligned_weights = match_array_sharding(rewards_per_func, reward_weights, dtype=rewards_per_func.dtype)
+    rewards = jnp.nansum(rewards_per_func * aligned_weights[None, :], axis=1)
+    rewards = _clip_rewards_if_configured(rewards, arguments)
+    if discarded_rows is not None:
+        rewards = jnp.where(discarded_rows, jnp.nan, rewards)
+    return rewards
 
 
 def _compute_rewards_and_advantages(
@@ -343,8 +374,8 @@ def _compute_rewards_and_advantages(
     """Aggregate reward-function outputs and compute grouped advantages.
 
     Returns the scalar reward per completion, normalized advantages, per-group
-    reward means, and per-group reward standard deviations used by the GRPO
-    loss and logging path.
+    (or batch) reward standard deviations, and per-group zero-variance flags
+    used by the GRPO loss and logging path.
 
     ``group_reduction`` selects how the per-group baseline subtracted from the
     rewards is reduced over the ``num_generations`` completions: ``"mean"``
@@ -382,17 +413,27 @@ def _compute_rewards_and_advantages(
         if discard_columns is not None and bool(np.any(discard_columns))
         else None
     )
+    aligned_weights = match_array_sharding(rewards_per_func, reward_weights, dtype=rewards_per_func.dtype)
+    adv_valid_bool = (
+        match_array_sharding(rewards_per_func, advantage_valid_mask, dtype=jnp.bool_)
+        if advantage_valid_mask is not None
+        else None
+    )
     if multi_objective_aggregation == "sum_then_normalize":
-        rewards = jnp.nansum(rewards_per_func * reward_weights[None, :], axis=1)
+        rewards = jnp.nansum(rewards_per_func * aligned_weights[None, :], axis=1)
         rewards = _clip_rewards_if_configured(rewards, arguments)
         if discarded_rows is not None:
             rewards = jnp.where(discarded_rows, jnp.nan, rewards)
-        adv_rewards = (
-            jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_), rewards, jnp.nan)
-            if advantage_valid_mask is not None
-            else rewards
-        )
+        adv_rewards = jnp.where(adv_valid_bool, rewards, jnp.nan) if adv_valid_bool is not None else rewards
         grouped_rewards = adv_rewards.reshape(-1, generation_factor)
+        valid_per_group = jnp.sum(~jnp.isnan(grouped_rewards), axis=-1)
+        group_std = jnp.nanstd(grouped_rewards, axis=-1)
+        has_group_contrast = valid_per_group >= 2
+        row_has_contrast = has_group_contrast.repeat(generation_factor, axis=0)
+        is_std_zero = ((~has_group_contrast) | jnp.isnan(group_std) | jnp.isclose(group_std, 0.0)).repeat(
+            generation_factor, axis=0
+        )
+
         if advantage_estimator == "leave_one_out":
             if generation_factor <= 1:
                 raise ValueError("RLOO leave-one-out advantages require `num_generations > 1`.")
@@ -404,35 +445,45 @@ def _compute_rewards_and_advantages(
             else:
                 grouped_baseline = jnp.nanmean(grouped_rewards, axis=-1)
             advantages = adv_rewards - grouped_baseline.repeat(generation_factor, axis=0)
+            if group_reduction != "sum":
+                # Singleton valid groups (e.g. 1 non-truncated row + G-1 truncated rows) have no
+                # sibling contrast; keep them NaN so batch whitening does not treat them as 0.0 samples.
+                advantages = jnp.where(row_has_contrast, advantages, jnp.nan)
 
         if scale_rewards in ("group", "none"):
-            std_rewards = jnp.nanstd(grouped_rewards, axis=-1)
-            std_rewards = std_rewards.repeat(generation_factor, axis=0)
+            std_rewards = group_std.repeat(generation_factor, axis=0)
         elif scale_rewards == "batch":
-            std_rewards = jnp.nanstd(adv_rewards)
-            std_rewards = jnp.broadcast_to(std_rewards, advantages.shape)
+            batch_adv_rewards = jnp.where(row_has_contrast, adv_rewards, jnp.nan) if group_reduction != "sum" else adv_rewards
+            std_rewards = jnp.broadcast_to(jnp.nanstd(batch_adv_rewards), advantages.shape)
         elif scale_rewards == "batch_advantage":
             std_rewards = jnp.broadcast_to(jnp.nanstd(advantages), advantages.shape)
             advantages = advantages - jnp.nanmean(advantages)
+            if group_reduction != "sum":
+                advantages = jnp.where(is_std_zero, 0.0, advantages)
         else:
             raise ValueError(
                 f"Invalid value for scale_rewards: {scale_rewards}. "
                 "Must be 'batch', 'batch_advantage', 'group', or 'none'."
             )
-        is_std_zero = jnp.isnan(std_rewards) | jnp.isclose(std_rewards, 0.0)
         if scale_rewards != "none":
             advantages = advantages / (std_rewards + 1e-4)
-        return rewards, jnp.nan_to_num(advantages), jnp.nan_to_num(std_rewards), is_std_zero
+        out_std = (
+            jnp.where(discarded_rows, jnp.nan, jnp.nan_to_num(std_rewards))
+            if (discarded_rows is not None and scale_rewards in ("group", "none"))
+            else jnp.nan_to_num(std_rewards)
+        )
+        return rewards, jnp.nan_to_num(advantages), out_std, is_std_zero
 
     if multi_objective_aggregation == "normalize_then_sum":
         if discarded_rows is not None:
             rewards_per_func = jnp.where(discarded_rows[:, None], jnp.nan, rewards_per_func)
         adv_rewards_per_func = (
-            jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_)[:, None], rewards_per_func, jnp.nan)
-            if advantage_valid_mask is not None
+            jnp.where(adv_valid_bool[:, None], rewards_per_func, jnp.nan)
+            if adv_valid_bool is not None
             else rewards_per_func
         )
         grouped = adv_rewards_per_func.reshape(-1, generation_factor, rewards_per_func.shape[-1])
+        valid_per_col = jnp.sum(~jnp.isnan(grouped), axis=1, keepdims=True)
         if advantage_estimator == "leave_one_out":
             if generation_factor <= 1:
                 raise ValueError("RLOO leave-one-out advantages require `num_generations > 1`.")
@@ -441,24 +492,34 @@ def _compute_rewards_and_advantages(
             centered_per_reward = grouped - jnp.nansum(grouped, axis=1, keepdims=True)
         else:
             centered_per_reward = grouped - jnp.nanmean(grouped, axis=1, keepdims=True)
+            centered_per_reward = jnp.where(valid_per_col >= 2, centered_per_reward, jnp.nan)
         std_per_reward = jnp.nanstd(grouped, axis=1, keepdims=True)
         if scale_rewards == "none":
             normalized_per_reward = centered_per_reward
         else:
             normalized_per_reward = centered_per_reward / (std_per_reward + 1e-4)
         normalized_per_reward = normalized_per_reward.reshape(-1, rewards_per_func.shape[-1])
-        rewards = jnp.nansum(normalized_per_reward * reward_weights[None, :], axis=1)
+        weighted_norm = normalized_per_reward * aligned_weights[None, :]
+        row_has_finite = jnp.any(~jnp.isnan(weighted_norm), axis=1)
+        rewards = jnp.where(row_has_finite, jnp.nansum(weighted_norm, axis=1), jnp.nan)
         rewards = _clip_rewards_if_configured(rewards, arguments)
         if discarded_rows is not None:
             rewards = jnp.where(discarded_rows, jnp.nan, rewards)
-        if advantage_valid_mask is not None:
-            rewards = jnp.where(jnp.asarray(advantage_valid_mask, dtype=jnp.bool_), rewards, jnp.nan)
+        if adv_valid_bool is not None:
+            rewards = jnp.where(adv_valid_bool, rewards, jnp.nan)
+        grouped_summed = rewards.reshape(-1, generation_factor)
+        valid_in_group = jnp.sum(~jnp.isnan(grouped_summed), axis=-1)
+        group_std = jnp.nanstd(grouped_summed, axis=-1)
+        is_std_zero = ((valid_in_group < 2) | jnp.isnan(group_std) | jnp.isclose(group_std, 0.0)).repeat(
+            generation_factor, axis=0
+        )
         std_rewards = jnp.broadcast_to(jnp.nanstd(rewards), rewards.shape)
-        is_std_zero = jnp.isnan(std_rewards) | jnp.isclose(std_rewards, 0.0)
         if scale_rewards == "none":
             advantages = rewards - jnp.nanmean(rewards)
         else:
             advantages = (rewards - jnp.nanmean(rewards)) / (std_rewards + 1e-4)
+        if group_reduction != "sum":
+            advantages = jnp.where(is_std_zero, 0.0, advantages)
         return rewards, jnp.nan_to_num(advantages), jnp.nan_to_num(std_rewards), is_std_zero
 
     raise ValueError(
@@ -508,13 +569,18 @@ def _zero_variance_groups(
     generation_factor: int,
     multi_objective_aggregation: str,
     arguments: GRPOConfig,
+    scale_rewards: str | None = None,
+    group_reduction: str = "mean",
     discard_columns: np.ndarray | None = None,
+    advantage_valid_mask: jax.Array | None = None,
 ) -> np.ndarray:
-    """Flag prompt groups whose aggregated reward is constant (DAPO dynamic-sampling filter).
+    """Flag prompt groups whose advantage-eligible reward has zero variance (DAPO filter).
 
-    The aggregated reward is built exactly as for advantages (weighted sum, or
-    per-function group normalisation then sum for ``normalize_then_sum``), so a
-    group is flagged precisely when it would contribute a zero advantage.
+    Uses the exact same normalization, discard, and ``advantage_valid_mask`` rules as
+    :func:`_compute_rewards_and_advantages`, so a group is flagged precisely when it
+    would contribute zero policy advantage (including ``pass_vs_trunc_ONLY`` groups
+    under ``exclude_truncated_from_advantage=True`` and per-reward normalized sums
+    under ``normalize_then_sum``).
 
     Args:
         rewards_per_func: Rewards of shape ``[completions, reward_funcs]``.
@@ -522,21 +588,130 @@ def _zero_variance_groups(
         generation_factor: Completions per prompt group.
         multi_objective_aggregation: ``"sum_then_normalize"`` or ``"normalize_then_sum"``.
         arguments: GRPO config (reward clipping / advantage estimator).
+        scale_rewards: Advantage scaling mode. Defaults to ``"group"`` (preserving
+            per-reward normalization under ``normalize_then_sum``).
+        group_reduction: Per-group baseline reduction (``"mean"`` or ``"sum"``).
+        discard_columns: Optional boolean mask of discarding reward columns.
+        advantage_valid_mask: Optional per-completion boolean mask excluding
+            truncated rows from advantage contrast computation.
 
     Returns:
         Host boolean array of shape ``[groups]``.
     """
-    rewards, _, _, _ = _compute_rewards_and_advantages(
+    resolved_scale = scale_rewards if scale_rewards is not None else getattr(arguments, "scale_rewards", "group")
+    if resolved_scale is True:
+        resolved_scale = "group"
+    elif resolved_scale is False:
+        resolved_scale = "none"
+    _, _, _, is_std_zero = _compute_rewards_and_advantages(
         rewards_per_func=rewards_per_func,
         reward_weights=reward_weights,
         generation_factor=generation_factor,
-        scale_rewards="none",
+        scale_rewards=str(resolved_scale),
         multi_objective_aggregation=multi_objective_aggregation,
         arguments=arguments,
+        group_reduction=group_reduction,
         discard_columns=discard_columns,
+        advantage_valid_mask=advantage_valid_mask,
     )
-    group_std = jnp.nanstd(rewards.reshape(-1, generation_factor), axis=-1)
-    return np.asarray(jax.device_get(jnp.isclose(group_std, 0.0) | jnp.isnan(group_std)), dtype=bool)
+    return np.array(jax.device_get(is_std_zero.reshape(-1, generation_factor)[:, 0]), dtype=bool, copy=True)
+
+
+def _pad_array_along_axis(
+    array: jax.Array,
+    *,
+    axis: int,
+    target_size: int,
+    pad_value: int | float,
+    side: tp.Literal["left", "right"],
+) -> jax.Array:
+    """Pad ``array`` on ``side`` along ``axis`` up to ``target_size``."""
+    pad_len = int(target_size) - int(array.shape[axis])
+    if pad_len <= 0:
+        return array
+    pad_width = [(0, 0)] * array.ndim
+    pad_width[axis] = (pad_len, 0) if side == "left" else (0, pad_len)
+    const_val = match_array_sharding(array, np.asarray(pad_value, dtype=array.dtype))
+    return jnp.pad(array, pad_width, constant_values=const_val)
+
+
+def _align_dynamic_sampling_batches(
+    target_batch: dict[str, jax.Array],
+    cand_batch: dict[str, jax.Array],
+    *,
+    pad_token_id: int,
+    align_prompts: bool,
+    sequence_importance_sampling: bool = False,
+) -> tuple[dict[str, jax.Array], dict[str, jax.Array]]:
+    """Align completion (and optionally prompt) sequence widths between two GRPO batches."""
+    target_batch = dict(target_batch)
+    cand_batch = dict(cand_batch)
+    t_comp_w = int(target_batch["completion_ids"].shape[1])
+    c_comp_w = int(cand_batch["completion_ids"].shape[1])
+    if t_comp_w != c_comp_w:
+        max_comp_w = max(t_comp_w, c_comp_w)
+        t_is = target_batch.get("importance_sampling_ratio")
+        c_is = cand_batch.get("importance_sampling_ratio")
+        skip_seq_is = sequence_importance_sampling or (
+            t_is is not None
+            and c_is is not None
+            and hasattr(t_is, "ndim")
+            and hasattr(c_is, "ndim")
+            and t_is.ndim >= 2
+            and c_is.ndim >= 2
+            and int(t_is.shape[1]) == 1
+            and int(c_is.shape[1]) == 1
+        )
+        for batch_dict, cur_w in ((target_batch, t_comp_w), (cand_batch, c_comp_w)):
+            if cur_w >= max_comp_w:
+                continue
+            for key in (*_COMPLETION_ALIGNED_BATCH_KEYS, "_papo_reward_delta"):
+                if key == "importance_sampling_ratio" and skip_seq_is:
+                    continue
+                val = batch_dict.get(key)
+                if val is None or not hasattr(val, "ndim") or val.ndim < 2 or int(val.shape[1]) != cur_w:
+                    continue
+                if key == "completion_ids":
+                    pad_val: int | float = pad_token_id
+                elif key == "importance_sampling_ratio":
+                    pad_val = 1.0
+                else:
+                    pad_val = 0
+                batch_dict[key] = _pad_array_along_axis(
+                    val, axis=1, target_size=max_comp_w, pad_value=pad_val, side="right"
+                )
+    if align_prompts:
+        t_prompt_w = int(target_batch["prompt_ids"].shape[1])
+        c_prompt_w = int(cand_batch["prompt_ids"].shape[1])
+        if t_prompt_w != c_prompt_w:
+            max_prompt_w = max(t_prompt_w, c_prompt_w)
+            for batch_dict, cur_w in ((target_batch, t_prompt_w), (cand_batch, c_prompt_w)):
+                if cur_w >= max_prompt_w:
+                    continue
+                batch_dict["prompt_ids"] = _pad_array_along_axis(
+                    batch_dict["prompt_ids"], axis=1, target_size=max_prompt_w, pad_value=pad_token_id, side="left"
+                )
+                batch_dict["prompt_mask"] = _pad_array_along_axis(
+                    batch_dict["prompt_mask"], axis=1, target_size=max_prompt_w, pad_value=0, side="left"
+                )
+    return target_batch, cand_batch
+
+
+def _replace_indexed_axis_slots(
+    current: jax.Array,
+    replacement: jax.Array,
+    *,
+    axis: int,
+    dst_indices: np.ndarray,
+    src_indices: np.ndarray,
+) -> jax.Array:
+    """Copy ``replacement[src_indices]`` into ``current[dst_indices]`` along ``axis``."""
+    src = match_array_sharding(replacement, np.asarray(src_indices, dtype=np.int32))
+    dst = match_array_sharding(current, np.asarray(dst_indices, dtype=np.int32))
+    gathered = jnp.take(replacement, src, axis=axis)
+    idx = [slice(None)] * current.ndim
+    idx[axis] = dst
+    return current.at[tuple(idx)].set(gathered)
 
 
 def _fileaf(x):
@@ -701,9 +876,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if isinstance(model, str):
             reject_string_model_id(model, role="policy model")
         if not isinstance(model, EasyDeLState):
+            model_selector = getattr(model, "trainable_selector", "parameters")
             effective_selector = (
-                model.trainable_selector
-                if arguments.trainable_selector == "parameters" and model.trainable_selector != "parameters"
+                model_selector
+                if arguments.trainable_selector == "parameters" and model_selector != "parameters"
                 else arguments.trainable_selector
             )
             model = model.to_state(trainable_selector=effective_selector)
@@ -859,15 +1035,30 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         self._initialize_conversational_flags(train_dataset, eval_dataset)
 
         self.data_tokenize_fn = data_tokenize_fn
+        _m = model.model
+        self._resume_model_meta: dict[str, tp.Any] | None = {
+            "dtype": _m.dtype,
+            "param_dtype": _m.param_dtype,
+            "precision": _m.precision,
+            "partition_axis": _m.config.partition_axis,
+            "sharding_axis_names": _m.config.sharding_axis_names,
+            "sharding_axis_dims": _m.config.sharding_axis_dims,
+            "sharding_dcn_axis_dims": _m.config.sharding_dcn_axis_dims,
+            "model_task": _m.model_task,
+        }
+        del _m
 
-        super().__init__(
-            model_state=model,
-            arguments=arguments,
-            dataset_train=train_dataset,
-            dataset_eval=eval_dataset,
-            data_collator=None,
-            processing_class=processing_class,
-        )
+        try:
+            super().__init__(
+                model_state=model,
+                arguments=arguments,
+                dataset_train=train_dataset,
+                dataset_eval=eval_dataset,
+                data_collator=None,
+                processing_class=processing_class,
+            )
+        finally:
+            self._resume_model_meta = None
         self._setup_completion_hub_logging()
 
     def _uses_ref_bypass_loop_core(self) -> bool:
@@ -999,6 +1190,23 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 continue
             if isinstance(first, (np.ndarray, jax.Array)):
                 arrays = [np.asarray(val) for val in values]
+                is_mrope_pos = (key == "position_ids" or key.endswith("_position_ids")) and all(
+                    arr.ndim >= 3 and arr.shape[0] == 3 for arr in arrays
+                )
+                if is_mrope_pos:
+                    if len({arr.shape[2] for arr in arrays}) > 1:
+                        max_width = max(arr.shape[2] for arr in arrays)
+                        padded = []
+                        for arr in arrays:
+                            pad_len = max_width - arr.shape[2]
+                            if pad_len > 0:
+                                pad_shape = (*arr.shape[:2], pad_len, *arr.shape[3:])
+                                pad_block = np.zeros(pad_shape, dtype=arr.dtype)
+                                arr = np.concatenate([pad_block, arr], axis=2)
+                            padded.append(arr)
+                        arrays = padded
+                    combined[key] = np.concatenate(arrays, axis=1)
+                    continue
                 if all(arr.ndim == 2 for arr in arrays) and len({arr.shape[1] for arr in arrays}) > 1:
                     max_width = max(arr.shape[1] for arr in arrays)
                     pad_val = 0 if "mask" in key else pad_token_id
@@ -1014,6 +1222,17 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 continue
             combined[key] = first
         return combined
+
+    def _fetch_fresh_raw_batch(self, data_iter, dataloader):
+        """Pull a fresh generation-sized raw prompt batch without advancing GRPO's reuse cycle."""
+        steps_per_generation = max(1, int(getattr(self, "steps_per_generation", 1) or 1))
+        if steps_per_generation <= 1:
+            return super()._get_next_batch(data_iter, dataloader)
+        chunks: list[object] = []
+        for _ in range(steps_per_generation):
+            chunk, data_iter = super()._get_next_batch(data_iter, dataloader)
+            chunks.append(chunk)
+        return self._concat_raw_prompt_batches(chunks), data_iter
 
     def _get_next_batch(self, data_iter, dataloader):
         """Pause training dataloader advancement while reusing buffered GRPO steps.
@@ -1082,14 +1301,19 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         prompt_step = prompt_rows // num_chunks
         completion_step = completion_rows // num_chunks
 
-        def _slice_leaf(val, p_start: int, p_end: int, c_start: int, c_end: int):
+        def _slice_leaf(key: str, val, p_start: int, p_end: int, c_start: int, c_end: int):
             if not hasattr(val, "shape") or len(val.shape) == 0:
                 return val
-            lead = int(val.shape[0])
-            if lead == completion_rows:
-                return val[c_start:c_end]
-            if lead == prompt_rows:
-                return val[p_start:p_end]
+            comp_axis = infer_prompt_batch_axis(val, completion_rows, key=key)
+            if comp_axis is not None:
+                index = [slice(None)] * val.ndim
+                index[comp_axis] = slice(c_start, c_end)
+                return val[tuple(index)]
+            prompt_axis = infer_prompt_batch_axis(val, prompt_rows, key=key)
+            if prompt_axis is not None:
+                index = [slice(None)] * val.ndim
+                index[prompt_axis] = slice(p_start, p_end)
+                return val[tuple(index)]
             return val
 
         chunks: list[dict[str, jax.Array]] = []
@@ -1103,7 +1327,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 if key == "num_items_in_batch":
                     continue
                 sub[key] = jax.tree_util.tree_map(
-                    lambda leaf, ps=p_start, pe=p_end, cs=c_start, ce=c_end: _slice_leaf(leaf, ps, pe, cs, ce),
+                    lambda leaf, k=key, ps=p_start, pe=p_end, cs=c_start, ce=c_end: _slice_leaf(
+                        k, leaf, ps, pe, cs, ce
+                    ),
                     value,
                 )
             if "completion_mask" in sub:
@@ -1142,7 +1368,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         reused_metrics = dict(metrics)
         reused_metrics["generation_reused"] = 1
         reused_metrics["generation_reuse_remaining"] = buffered_remaining
-        return self._refresh_cached_reference(dict(model_batch)), reused_metrics
+        refresh_ref = getattr(self, "_refresh_cached_reference", None)
+        out_batch = refresh_ref(dict(model_batch)) if callable(refresh_ref) else dict(model_batch)
+        return out_batch, reused_metrics
 
     def _store_buffered_grpo_batch(
         self,
@@ -1421,7 +1649,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         users. It does not affect normal GRPO and keeps dynamic access
         limited to user-supplied environment objects.
         """
-        if self.environment_factory is None:
+        if getattr(self, "environment_factory", None) is None:
             return None
 
         observations: list[object] = []
@@ -1495,7 +1723,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         a non-zero iteration budget. A zero budget disables the loop while still
         allowing tool schemas to be rendered into the prompt.
         """
-        return bool(self._environment_tools) and self.arguments.max_tool_calling_iterations != 0
+        return bool(getattr(self, "_environment_tools", None)) and self.arguments.max_tool_calling_iterations != 0
 
     def _encode_tool_loop_fragment(self, text: str) -> list[int]:
         """Encode one tool-observation fragment with the trainer processor.
@@ -2826,7 +3054,14 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         """Whether the objective adds a signal independent of the group baseline."""
         return bool(getattr(self.arguments, "rkl_advantage", False))
 
-    def _select_rollout_indices(self, completion_ids, completion_mask, rewards, generation_factor):
+    def _select_rollout_indices(
+        self,
+        completion_ids,
+        completion_mask,
+        rewards,
+        generation_factor,
+        completion_attention_mask=None,
+    ):
         """Optionally select completion rows before computing final advantages."""
         return None
 
@@ -3228,6 +3463,23 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             )
         return True
 
+    def _make_replicated_int32_scalar(
+        self,
+        value: int,
+        reference: jax.Array | None = None,
+    ) -> jax.Array:
+        """Create a globally replicated int32 scalar safe for multi-host SPMD JIT calls."""
+        host = np.asarray(int(value), dtype=np.int32)
+        if reference is not None:
+            return match_array_sharding(reference, host, dtype=jnp.int32)
+        mesh = getattr(getattr(self, "model", None), "mesh", None)
+        if mesh is None:
+            return jnp.asarray(host, dtype=jnp.int32)
+        target = replicated_named_sharding(mesh)
+        if getattr(target, "is_fully_addressable", True):
+            return jnp.asarray(host, dtype=jnp.int32)
+        return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+
     def _with_behavior_parity_gate(
         self,
         model_batch: dict[str, jax.Array],
@@ -3243,7 +3495,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             return model_batch, metrics
         model_batch = dict(model_batch)
         pending = not bool(getattr(self, "_startup_behavior_parity_checked", False))
-        model_batch["behavior_parity_gate"] = jnp.asarray(int(pending), dtype=jnp.int32)
+        ref_arr = next((v for v in model_batch.values() if isinstance(v, jax.Array)), None)
+        model_batch["behavior_parity_gate"] = self._make_replicated_int32_scalar(int(pending), reference=ref_arr)
         return model_batch, metrics
 
     def _refresh_behavior_parity_gate_for_step(
@@ -3269,7 +3522,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         if isinstance(existing, jax.Array):
             refreshed["behavior_parity_gate"] = jnp.full_like(existing, int(pending), dtype=jnp.int32)
         else:
-            refreshed["behavior_parity_gate"] = jnp.asarray(int(pending), dtype=jnp.int32)
+            ref_arr = next((v for v in refreshed.values() if isinstance(v, jax.Array)), None)
+            refreshed["behavior_parity_gate"] = self._make_replicated_int32_scalar(int(pending), reference=ref_arr)
         return refreshed
 
     def _advantage_valid_mask(self, completion_mask: jax.Array | None) -> jax.Array | None:
@@ -3289,15 +3543,19 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         batch: dict[str, jax.Array],
         scored: _ScoredRollout,
     ) -> _ScoredRollout:
-        """Re-sample prompt groups whose rewards have zero variance (DAPO dynamic sampling).
+        """Re-sample or backfill prompt groups whose advantage-eligible rewards have zero variance.
 
-        The raw prompt batch is rolled out again up to
-        ``dynamic_sampling_max_attempts`` times in total. Each still-uninformative
-        group takes its rows from the first later attempt in which that group has
-        non-zero reward variance; advantages are then recomputed from the merged
-        rewards so batch-level normalisation stays consistent. Groups that remain
-        uninformative are removed from the loss by zeroing their completion mask,
-        which keeps every compiled shape fixed.
+        In ``"fresh_prompts"`` mode (default, DAPO), attempts ``2..dynamic_sampling_max_attempts``
+        draw fresh prompt batches from the active training dataloader hook (falling back to
+        re-rolling ``batch`` when no live dataloader hook is attached) and pack any informative
+        candidate group into any still-zero-variance slot — swapping both prompt-aligned and
+        completion-aligned tensors. In ``"same_batch"`` mode, the original prompt batch is
+        re-rolled and groups are replaced in-place by matching prompt index.
+
+        Groups that remain uninformative after ``dynamic_sampling_max_attempts`` are masked out
+        of ``completion_mask``, ``difficulty_weights``, and ``advantage_valid_mask`` *before*
+        recomputing advantages so filtered groups never distort batch-level whitening or loss
+        denominators.
 
         Args:
             state: Current policy state used for the extra rollouts.
@@ -3312,25 +3570,42 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         rewards_per_func = scored.rewards_per_func
         reward_weights = scored.reward_weights
         num_rows = int(model_batch["completion_ids"].shape[0])
-        generation_factor = max(num_rows // max(int(model_batch["prompt_ids"].shape[0]), 1), 1)
+        num_prompt_groups = max(int(model_batch["prompt_ids"].shape[0]), 1)
+        generation_factor = max(num_rows // num_prompt_groups, 1)
         aggregation = self.multi_objective_aggregation
+        group_reduction = getattr(self, "_group_reduction", "mean")
         discard_columns = self._discard_columns(int(rewards_per_func.shape[-1]))
+        pad_token_id = int(getattr(self, "_pad_token_id", getattr(self, "padding_value", 0)) or 0)
+        resample_mode = str(getattr(self.arguments, "dynamic_sampling_resample_mode", "fresh_prompts")).lower()
+        fetch_extra_fn = getattr(self, "_dynamic_sampling_fetch_batch_fn", None)
+        use_fresh_prompts = resample_mode == "fresh_prompts" and callable(fetch_extra_fn)
 
-        def zero_variance(rewards: jax.Array) -> np.ndarray:
+        def zero_variance(rewards: jax.Array, completion_mask: jax.Array | None) -> np.ndarray:
             return _zero_variance_groups(
                 rewards_per_func=rewards,
                 reward_weights=reward_weights,
                 generation_factor=generation_factor,
+                scale_rewards=self.scale_rewards,
                 multi_objective_aggregation=aggregation,
                 arguments=self.arguments,
+                group_reduction=group_reduction,
                 discard_columns=discard_columns,
+                advantage_valid_mask=self._advantage_valid_mask(completion_mask),
             )
 
-        zero = zero_variance(rewards_per_func)
+        zero = zero_variance(rewards_per_func, model_batch.get("completion_mask"))
         num_groups = max(int(zero.size), 1)
         initial_zero = int(zero.sum())
         attempts = 1
         max_attempts = int(self.arguments.dynamic_sampling_max_attempts)
+        completion_key_set = set(_COMPLETION_ALIGNED_BATCH_KEYS)
+        non_swappable_keys = completion_key_set | {
+            "advantages",
+            "num_items_in_batch",
+            "behavior_parity_gate",
+            "_papo_reward_delta",
+        }
+
         while zero.any() and attempts < max_attempts:
             check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
             if callable(check_eyvan_reclaim):
@@ -3341,37 +3616,127 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     cur_step = int(raw_step) if isinstance(raw_step, (int, np.integer)) else 0
                 if check_eyvan_reclaim(cur_step) is not None:
                     break
-            candidate = self._generate_and_score_batch(state, batch, True)
+            candidate_raw_batch = fetch_extra_fn() if use_fresh_prompts else batch
+            candidate = self._generate_and_score_batch(state, candidate_raw_batch, True)
             attempts += 1
             metrics["generation_time"] = float(metrics.get("generation_time", 0.0)) + float(
                 candidate.metrics.get("generation_time", 0.0)
             )
             if (
-                candidate.model_batch["completion_ids"].shape != model_batch["completion_ids"].shape
+                int(candidate.model_batch["completion_ids"].shape[0]) != num_rows
+                or int(candidate.model_batch["prompt_ids"].shape[0]) != num_prompt_groups
                 or candidate.rewards_per_func.shape != rewards_per_func.shape
             ):
                 continue
-            take = zero & ~zero_variance(candidate.rewards_per_func)
-            if not take.any():
-                continue
-            row_take = jnp.asarray(np.repeat(take, generation_factor))
-            for key in _COMPLETION_ALIGNED_BATCH_KEYS:
+            cand_zero = zero_variance(candidate.rewards_per_func, candidate.model_batch.get("completion_mask"))
+            if use_fresh_prompts:
+                dst_groups = np.flatnonzero(zero)
+                src_groups = np.flatnonzero(~cand_zero)
+                pack_count = min(dst_groups.size, src_groups.size)
+                if pack_count == 0:
+                    continue
+                dst_groups = dst_groups[:pack_count]
+                src_groups = src_groups[:pack_count]
+            else:
+                take = zero & ~cand_zero
+                if not take.any():
+                    continue
+                dst_groups = np.flatnonzero(take)
+                src_groups = dst_groups
+
+            seq_is_mode = str(
+                getattr(self.arguments, "esurge_importance_sampling_mode", "token_truncate") or ""
+            ).startswith("sequence_")
+            aligned_model_batch, aligned_cand_batch = _align_dynamic_sampling_batches(
+                model_batch,
+                candidate.model_batch,
+                pad_token_id=pad_token_id,
+                align_prompts=use_fresh_prompts,
+                sequence_importance_sampling=seq_is_mode,
+            )
+            if use_fresh_prompts:
+                prompt_keys_compatible = True
+                prompt_swap_specs: list[tuple[str, int]] = []
+                for key, current in aligned_model_batch.items():
+                    if key in non_swappable_keys or not isinstance(current, jax.Array):
+                        continue
+                    replacement = aligned_cand_batch.get(key)
+                    p_axis = infer_prompt_batch_axis(current, num_prompt_groups, key=key)
+                    if p_axis is None:
+                        continue
+                    if not isinstance(replacement, jax.Array) or replacement.shape != current.shape:
+                        prompt_keys_compatible = False
+                        break
+                    prompt_swap_specs.append((key, p_axis))
+                if not prompt_keys_compatible:
+                    continue
+                model_batch, cand_batch = aligned_model_batch, aligned_cand_batch
+                for key, p_axis in prompt_swap_specs:
+                    model_batch[key] = _replace_indexed_axis_slots(
+                        model_batch[key],
+                        cand_batch[key],
+                        axis=p_axis,
+                        dst_indices=dst_groups,
+                        src_indices=src_groups,
+                    )
+            else:
+                model_batch, cand_batch = aligned_model_batch, aligned_cand_batch
+
+            dst_rows = np.concatenate(
+                [np.arange(g * generation_factor, (g + 1) * generation_factor, dtype=np.int32) for g in dst_groups]
+            )
+            src_rows = np.concatenate(
+                [np.arange(g * generation_factor, (g + 1) * generation_factor, dtype=np.int32) for g in src_groups]
+            )
+            for key in (*_COMPLETION_ALIGNED_BATCH_KEYS, "_papo_reward_delta"):
                 current = model_batch.get(key)
-                replacement = candidate.model_batch.get(key)
+                replacement = cand_batch.get(key)
                 if key == "difficulty_weights" and current is not None and replacement is None:
                     # A candidate without weights discarded nothing and carries no dataset weights, so
                     # every row it contributes has the implicit weight 1. Keeping ``current`` would let a
                     # resampled group inherit the zero weight of the discarded group it replaces.
                     replacement = jnp.ones_like(current)
+                elif key == "difficulty_weights" and current is None and replacement is not None:
+                    current = jnp.ones_like(replacement)
+                    model_batch[key] = current
                 if current is None or replacement is None or current.shape != replacement.shape:
                     continue
-                selector = row_take.reshape((num_rows,) + (1,) * (current.ndim - 1))
-                model_batch[key] = jnp.where(selector, replacement, current)
-            rewards_per_func = jnp.where(row_take[:, None], candidate.rewards_per_func, rewards_per_func)
-            zero = zero & ~take
+                model_batch[key] = _replace_indexed_axis_slots(
+                    current,
+                    replacement,
+                    axis=0,
+                    dst_indices=dst_rows,
+                    src_indices=src_rows,
+                )
+            rewards_per_func = _replace_indexed_axis_slots(
+                rewards_per_func,
+                candidate.rewards_per_func,
+                axis=0,
+                dst_indices=dst_rows,
+                src_indices=src_rows,
+            )
+            zero[dst_groups] = False
 
         resampled = initial_zero - int(zero.sum())
-        if resampled > 0:
+        if zero.any():
+            completion_mask = model_batch["completion_mask"]
+            keep_rows = match_array_sharding(completion_mask, np.repeat(~zero, generation_factor), dtype=jnp.bool_)
+            model_batch["completion_mask"] = completion_mask * keep_rows[:, None].astype(completion_mask.dtype)
+            weights = model_batch.get("difficulty_weights")
+            if weights is None:
+                weights = jnp.ones_like(keep_rows, dtype=jnp.float32)
+            keep_w = keep_rows.reshape((-1,) + (1,) * (weights.ndim - 1)).astype(weights.dtype)
+            model_batch["difficulty_weights"] = weights * keep_w
+
+        if resampled > 0 or zero.any():
+            base_adv_mask = self._advantage_valid_mask(model_batch.get("completion_mask"))
+            if zero.any():
+                keep_rows_bool = match_array_sharding(
+                    model_batch["completion_mask"], np.repeat(~zero, generation_factor), dtype=jnp.bool_
+                )
+                effective_adv_mask = keep_rows_bool if base_adv_mask is None else (base_adv_mask & keep_rows_bool)
+            else:
+                effective_adv_mask = base_adv_mask
             rewards, advantages, std_rewards, is_std_zero = _compute_rewards_and_advantages(
                 rewards_per_func=rewards_per_func,
                 reward_weights=reward_weights,
@@ -3379,39 +3744,50 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 scale_rewards=self.scale_rewards,
                 multi_objective_aggregation=aggregation,
                 arguments=self.arguments,
-                group_reduction=getattr(self, "_group_reduction", "mean"),
+                group_reduction=group_reduction,
                 discard_columns=discard_columns,
-                advantage_valid_mask=self._advantage_valid_mask(model_batch.get("completion_mask")),
+                advantage_valid_mask=effective_adv_mask,
             )
+            if zero.any():
+                keep_rows_bool = match_array_sharding(
+                    advantages, np.repeat(~zero, generation_factor), dtype=jnp.bool_
+                )
+                advantages = jnp.where(
+                    keep_rows_bool.reshape((-1,) + (1,) * (advantages.ndim - 1)),
+                    advantages,
+                    0.0,
+                )
             model_batch["advantages"] = advantages
-            metrics["reward_mean"] = _host_mean_float(jnp.nanmean(rewards, -1))
-            metrics["reward_std"] = _host_scalar_float(jnp.nanmean(std_rewards))
+            logged_rewards = (
+                _raw_weighted_rewards(
+                    rewards_per_func=rewards_per_func,
+                    reward_weights=reward_weights,
+                    generation_factor=generation_factor,
+                    arguments=self.arguments,
+                    discard_columns=discard_columns,
+                )
+                if aggregation == "normalize_then_sum"
+                else rewards
+            )
+            metrics["reward_mean"] = _host_mean_float(jnp.nanmean(logged_rewards, -1))
+            metrics["reward_std"] = _host_scalar_float(jnp.nan_to_num(jnp.nanmean(std_rewards)))
             metrics["frac_reward_zero_std"] = _host_mean_float(is_std_zero.astype(jnp.float32))
-            rewards_resampled_np = np.asarray(jax.device_get(rewards), dtype=np.float32).reshape(-1)
-            finite_resampled = rewards_resampled_np[np.isfinite(rewards_resampled_np)]
-            metrics["rl/pass_rate"] = float(np.mean(finite_resampled > 0.0)) if finite_resampled.size > 0 else 0.0
-            metrics["rl/zero_var_group_frac"] = float(metrics["frac_reward_zero_std"])
+            metrics["completion_length"] = _host_mean_float(jnp.sum(model_batch["completion_mask"], -1))
+            rl_health_metrics, _, _ = self._compute_grpo_rl_health_metrics(
+                rewards=logged_rewards,
+                is_std_zero=is_std_zero,
+                completion_ids=model_batch["completion_ids"],
+                completion_mask=model_batch["completion_mask"],
+                completion_attention_mask=model_batch.get("completion_attention_mask"),
+                importance_sampling_ratio=model_batch.get("importance_sampling_ratio"),
+            )
+            metrics.update(rl_health_metrics)
             if discard_columns is not None:
                 discarded_rows = _unscorable_group_rows(rewards_per_func, generation_factor, discard_columns)
                 discarded_groups = discarded_rows.reshape(-1, max(int(generation_factor), 1))[:, 0]
                 num_discarded = int(jax.device_get(jnp.sum(discarded_groups)))
                 metrics["rewards/discarded_groups"] = num_discarded
                 metrics["rewards/discarded_group_fraction"] = num_discarded / max(int(discarded_groups.shape[0]), 1)
-        if zero.any():
-            keep_rows = jnp.asarray(np.repeat(~zero, generation_factor))
-            completion_mask = model_batch["completion_mask"]
-            model_batch["completion_mask"] = completion_mask * keep_rows[:, None].astype(completion_mask.dtype)
-            advantages = model_batch["advantages"]
-            model_batch["advantages"] = jnp.where(
-                keep_rows.reshape((-1,) + (1,) * (advantages.ndim - 1)),
-                advantages,
-                0.0,
-            )
-            weights = model_batch.get("difficulty_weights")
-            if weights is None:
-                weights = jnp.ones((keep_rows.shape[0],), dtype=jnp.float32)
-            keep_w = keep_rows.reshape((-1,) + (1,) * (weights.ndim - 1)).astype(weights.dtype)
-            model_batch["difficulty_weights"] = weights * keep_w
         model_batch["num_items_in_batch"] = jnp.sum(model_batch["completion_mask"])
         metrics["dynamic_sampling/attempts"] = attempts
         metrics["dynamic_sampling/initial_zero_std_group_frac"] = initial_zero / num_groups
@@ -3493,10 +3869,12 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 completion_attention_mask = self._make_attn_mask(completion_ids)
             unmasked_completion_mask = completion_mask
             if self.arguments.mask_truncated_completions:
-                eos_tokens = jnp.asarray(self._eos_token_id).reshape(-1)
+                eos_tokens = match_array_sharding(completion_ids, np.asarray(self._eos_token_id).reshape(-1))
                 active_bool = completion_mask > 0
                 has_active = jnp.any(active_bool, axis=1)
-                positions = jnp.arange(completion_ids.shape[1], dtype=jnp.int32)[None, :]
+                positions = match_array_sharding(
+                    completion_ids, np.arange(int(completion_ids.shape[1]), dtype=np.int32)
+                )[None, :]
                 last_active_idx = jnp.max(jnp.where(active_bool, positions, 0), axis=1)
                 last_token = jnp.take_along_axis(completion_ids, last_active_idx[:, None], axis=1).squeeze(-1)
                 ends_with_eos = has_active & jnp.isin(last_token, eos_tokens)
@@ -3504,11 +3882,15 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     getattr(results, "finish_reason", None),
                     target_len=int(completion_ids.shape[0]),
                 )
-                is_finish_length = jnp.asarray(
-                    [reason == "length" for reason in finish_reasons_raw],
-                    dtype=jnp.bool_,
+                is_finish_stop = match_array_sharding(
+                    completion_ids,
+                    np.asarray([reason == "stop" for reason in finish_reasons_raw], dtype=np.bool_),
                 )
-                not_truncated = ends_with_eos & (~is_finish_length)
+                is_finish_length = match_array_sharding(
+                    completion_ids,
+                    np.asarray([reason == "length" for reason in finish_reasons_raw], dtype=np.bool_),
+                )
+                not_truncated = has_active & (ends_with_eos | is_finish_stop) & (~is_finish_length)
                 completion_mask = completion_mask * not_truncated[:, None].astype(completion_mask.dtype)
             # Derive how many completions we have per prompt instead of trusting config-only value.
             generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
@@ -3872,9 +4254,18 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     advantage_valid_mask=self._advantage_valid_mask(completion_mask),
                 )
                 with capture_time() as filter_time_fn:
-                    selected_indices = self._select_rollout_indices(
-                        completion_ids, completion_mask, rewards, generation_factor
-                    )
+                    try:
+                        selected_indices = self._select_rollout_indices(
+                            completion_ids,
+                            completion_mask,
+                            rewards,
+                            generation_factor,
+                            completion_attention_mask=completion_attention_mask,
+                        )
+                    except TypeError:
+                        selected_indices = self._select_rollout_indices(
+                            completion_ids, completion_mask, rewards, generation_factor
+                        )
                     if selected_indices is not None:
                         completion_ids = completion_ids[selected_indices]
                         completion_mask = completion_mask[selected_indices]
@@ -3883,8 +4274,11 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         rewards_per_func = rewards_per_func[selected_indices]
                         if discarded_rows is not None:
                             discarded_rows = discarded_rows[selected_indices]
+                            discard_cols_arr = match_array_sharding(
+                                rewards_per_func, np.asarray(discard_columns, dtype=bool)
+                            )[None, :]
                             rewards_per_func = jnp.where(
-                                discarded_rows[:, None] & jnp.asarray(discard_columns, dtype=bool)[None, :],
+                                discarded_rows[:, None] & discard_cols_arr,
                                 jnp.nan,
                                 rewards_per_func,
                             )
@@ -3935,8 +4329,19 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             if len(effective_finish_reasons) > 0 and max(host_selected, default=-1) < len(effective_finish_reasons):
                 effective_finish_reasons = [effective_finish_reasons[idx] for idx in host_selected]
 
+        logged_rewards = (
+            _raw_weighted_rewards(
+                rewards_per_func=rewards_per_func,
+                reward_weights=reward_weights,
+                generation_factor=generation_factor,
+                arguments=self.arguments,
+                discard_columns=discard_columns,
+            )
+            if self.multi_objective_aggregation == "normalize_then_sum"
+            else rewards
+        )
         rl_health_metrics, truncated_flags, active_is_ratios = self._compute_grpo_rl_health_metrics(
-            rewards=rewards,
+            rewards=logged_rewards,
             is_std_zero=is_std_zero,
             completion_ids=completion_ids,
             completion_mask=completion_mask,
@@ -3945,8 +4350,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             importance_sampling_ratio=importance_sampling_ratio,
         )
         metrics_dict: dict[str, float | int | str] = {
-            "reward_mean": _host_mean_float(jnp.nanmean(rewards, -1)),
-            "reward_std": _host_scalar_float(jnp.nanmean(std_rewards)),
+            "reward_mean": _host_mean_float(jnp.nanmean(logged_rewards, -1)),
+            "reward_std": _host_scalar_float(jnp.nan_to_num(jnp.nanmean(std_rewards))),
             "completion_length": _host_mean_float(completion_length),
             "grouped_comp_time": grouped_comp_time,
             "filter_time": filter_time,
@@ -3969,7 +4374,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 cur_step=cur_step,
                 prompts=effective_prompts,
                 completions=effective_completions,
-                rewards=rewards,
+                rewards=logged_rewards,
                 rewards_per_func=rewards_per_func,
                 reward_weights=reward_weights,
                 advantages=advantages,
@@ -4161,6 +4566,108 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             max_groups=max_groups,
         )
 
+    def _optimizer_steps_per_batch(self) -> int:
+        """Each raw prompt batch contributes ``num_iterations`` optimizer steps."""
+        return max(1, int(getattr(self, "num_iterations", getattr(self.arguments, "num_iterations", 1)) or 1))
+
+    def _save_state(
+        self,
+        state: EasyDeLState,
+        save_directory: str | None = None,
+        *args,
+        merge_lora_before_save: bool = False,
+        **kwargs,
+    ) -> str:
+        """Save policy state and, when ``sync_ref_model=True``, persist ``ref_state`` alongside it."""
+        directory = super()._save_state(
+            state,
+            save_directory,
+            *args,
+            merge_lora_before_save=merge_lora_before_save,
+            **kwargs,
+        )
+        if bool(getattr(self.arguments, "sync_ref_model", False)) and getattr(self, "ref_state", None) is not None:
+            ref_directory = ePath(directory) / "ref_state"
+            self.ref_state.save_state(
+                save_directory=ref_directory,
+                float_dtype=self.ref_state.model.param_dtype,
+                save_optimizer=False,
+                merge_lora_before_save=False,
+            )
+        return directory
+
+    def _load_auxiliary_states(self, checkpoint_path: str) -> None:
+        """Restore persisted ``ref_state`` on resume when ``sync_ref_model=True``."""
+        if not bool(getattr(self.arguments, "sync_ref_model", False)):
+            return
+        ref_directory = ePath(checkpoint_path) / "ref_state"
+        if not ref_directory.exists():
+            logger.warning(
+                "Resuming `sync_ref_model=True` checkpoint at %s without a saved `ref_state` subdirectory; "
+                "keeping the newly initialized reference model state.",
+                checkpoint_path,
+            )
+            return
+        meta = getattr(self, "_resume_model_meta", None)
+        if meta is None:
+            model_ref = getattr(getattr(self, "ref_state", None), "model", None) or getattr(
+                getattr(self, "model_state", None), "model", None
+            )
+            if model_ref is None:
+                return
+            meta = {
+                "dtype": model_ref.dtype,
+                "param_dtype": model_ref.param_dtype,
+                "precision": model_ref.precision,
+                "partition_axis": model_ref.config.partition_axis,
+                "sharding_axis_names": model_ref.config.sharding_axis_names,
+                "sharding_axis_dims": model_ref.config.sharding_axis_dims,
+                "sharding_dcn_axis_dims": model_ref.config.sharding_dcn_axis_dims,
+                "model_task": model_ref.model_task,
+            }
+        loaded_ref = EasyDeLState.load_state(
+            load_directory=str(ref_directory),
+            dtype=meta["dtype"],
+            param_dtype=meta["param_dtype"],
+            precision=meta["precision"],
+            auto_shard_model=True,
+            partition_axis=meta["partition_axis"],
+            sharding_axis_names=meta["sharding_axis_names"],
+            sharding_axis_dims=meta["sharding_axis_dims"],
+            sharding_dcn_axis_dims=meta["sharding_dcn_axis_dims"],
+            model_task=meta["model_task"],
+            verbose=False,
+        )
+        loaded_ref = drop_optimizer_state(loaded_ref)
+        if getattr(self.arguments, "disable_dropout", False):
+            (loaded_ref,) = self._disable_state_dropout(loaded_ref)
+        self.ref_state = loaded_ref
+        logger.info("Restored `ref_state` from %s.", ref_directory)
+
+    def _check_startup_behavior_parity(self, metrics: MetricsType) -> None:
+        """Enforce the one-shot first-step rollout/learner behaviour parity gate."""
+        k3_max = getattr(self.arguments, "startup_behavior_k3_max", None)
+        if k3_max is not None and not bool(getattr(self, "_startup_behavior_parity_checked", False)):
+            self._startup_behavior_parity_checked = True
+            other_metrics = getattr(metrics, "other_metrics", None)
+            if other_metrics is None and isinstance(metrics, dict):
+                other_metrics = metrics
+            check_startup_behavior_parity(
+                other_metrics,
+                k3_max=float(k3_max),
+                tail_fraction_max=float(self.arguments.startup_behavior_tail_fraction_max),
+            )
+
+    def on_step_skipped(
+        self,
+        state: EasyDeLState,
+        metrics: MetricsType,
+        step: int,
+    ) -> tuple[EasyDeLState, MetricsType]:
+        """Run fail-fast startup parity validation even when step 0's update was skipped."""
+        self._check_startup_behavior_parity(metrics)
+        return state, metrics
+
     def on_step_end(
         self,
         state: EasyDeLState,
@@ -4183,18 +4690,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             tuple[EasyDeLState, MetricsType]: The (possibly unchanged) state
                 and metrics, passed through for further processing.
         """
-
-        k3_max = getattr(self.arguments, "startup_behavior_k3_max", None)
-        if k3_max is not None and not bool(getattr(self, "_startup_behavior_parity_checked", False)):
-            self._startup_behavior_parity_checked = True
-            other_metrics = getattr(metrics, "other_metrics", None)
-            if other_metrics is None and isinstance(metrics, dict):
-                other_metrics = metrics
-            check_startup_behavior_parity(
-                other_metrics,
-                k3_max=float(k3_max),
-                tail_fraction_max=float(self.arguments.startup_behavior_tail_fraction_max),
-            )
+        self._check_startup_behavior_parity(metrics)
         if (
             self.arguments.sync_ref_model
             and self.ref_state is not None
@@ -4207,7 +4703,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     alpha=self.arguments.ref_model_mixup_alpha,
                 )
             )
-        if bool(getattr(self.arguments, "async_mode", False)):
+        if bool(getattr(self.arguments, "async_mode", False)) and not bool(
+            getattr(self, "_async_loop_handles_eyvan_reclaim", False)
+        ):
             check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
             if callable(check_eyvan_reclaim):
                 eyvan_notice = check_eyvan_reclaim(step)

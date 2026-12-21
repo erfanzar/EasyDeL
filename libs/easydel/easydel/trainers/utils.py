@@ -992,22 +992,44 @@ def _extract_preference_completion(
     use_jax: bool,
 ):
     input_ids_np = np.asarray(feature[f"{prefix}_input_ids"])
+    orig_len = int(input_ids_np.shape[-1])
     mask = feature.get(f"{prefix}_attention_mask")
     mask_np = np.ones_like(input_ids_np) if mask is None else np.asarray(mask)
+    raw_loss_mask = feature.get(f"{prefix}_loss_mask")
+    loss_mask_np = None if raw_loss_mask is None else np.asarray(raw_loss_mask)
     labels = feature.get(f"{prefix}_labels")
     if labels is not None:
         comp_tokens = np.asarray(labels) != label_pad_token_id
         input_ids_np = input_ids_np[comp_tokens]
         mask_np = mask_np[comp_tokens]
-        valid_ids = input_ids_np[mask_np.astype(bool)]
+        valid_bool = mask_np.astype(bool)
+        valid_ids = input_ids_np[valid_bool]
+        if loss_mask_np is not None:
+            if int(loss_mask_np.shape[-1]) == orig_len:
+                loss_mask_np = loss_mask_np[comp_tokens][valid_bool]
+            elif int(loss_mask_np.shape[-1]) != int(valid_ids.shape[-1]):
+                loss_mask_np = loss_mask_np[..., : int(valid_ids.shape[-1])]
     else:
+        valid_bool = mask_np.astype(bool)
+        masked_ids = input_ids_np[valid_bool]
         valid_ids = _strip_matching_prompt_prefix_np(
-            input_ids_np[mask_np.astype(bool)], feature, is_encoder_decoder=is_encoder_decoder
+            masked_ids, feature, is_encoder_decoder=is_encoder_decoder
         )
+        if loss_mask_np is not None:
+            prefix_stripped = int(masked_ids.shape[-1]) - int(valid_ids.shape[-1])
+            if int(loss_mask_np.shape[-1]) == orig_len:
+                loss_mask_np = loss_mask_np[valid_bool][prefix_stripped:]
+            elif int(loss_mask_np.shape[-1]) == int(masked_ids.shape[-1]):
+                loss_mask_np = loss_mask_np[prefix_stripped:]
+            elif int(loss_mask_np.shape[-1]) != int(valid_ids.shape[-1]):
+                loss_mask_np = loss_mask_np[..., : int(valid_ids.shape[-1])]
     if use_jax:
         out_ids = jnp.asarray(valid_ids)
-        return out_ids, jnp.ones_like(out_ids, dtype=jnp.asarray(mask_np).dtype)
-    return valid_ids, np.ones_like(valid_ids, dtype=mask_np.dtype)
+        out_mask = jnp.ones_like(out_ids, dtype=jnp.asarray(mask_np).dtype)
+        out_lm = None if loss_mask_np is None else jnp.asarray(loss_mask_np)
+        return out_ids, out_mask, out_lm
+    out_mask = np.ones_like(valid_ids, dtype=mask_np.dtype)
+    return valid_ids, out_mask, loss_mask_np
 
 
 def _collate_preference(
@@ -1037,8 +1059,8 @@ def _collate_preference(
     ]
 
     p_ids, p_mask = [x[0] for x in prompts], [x[1] for x in prompts]
-    c_ids, c_mask = [x[0] for x in chosen], [x[1] for x in chosen]
-    r_ids, r_mask = [x[0] for x in rejected], [x[1] for x in rejected]
+    c_ids, c_mask, c_lm = [x[0] for x in chosen], [x[1] for x in chosen], [x[2] for x in chosen]
+    r_ids, r_mask, r_lm = [x[0] for x in rejected], [x[1] for x in rejected], [x[2] for x in rejected]
 
     prompt_len = _round_to_multiple(
         max_prompt_length if max_prompt_length is not None else max(int(t.shape[-1]) for t in p_ids),
@@ -1062,6 +1084,12 @@ def _collate_preference(
         "rejected_input_ids": _apply_pad(r_ids, comp_len, pad_token_id),
         "rejected_attention_mask": _apply_pad(r_mask, comp_len, 0),
     }
+    if any(m is not None for m in c_lm):
+        c_lm_filled = [m if m is not None else fallback for m, fallback in zip(c_lm, c_mask, strict=True)]
+        output["chosen_loss_mask"] = _apply_pad(c_lm_filled, comp_len, 0)
+    if any(m is not None for m in r_lm):
+        r_lm_filled = [m if m is not None else fallback for m, fallback in zip(r_lm, r_mask, strict=True)]
+        output["rejected_loss_mask"] = _apply_pad(r_lm_filled, comp_len, 0)
 
     first = rows[0]
     for key, pad_val in (("pixel_values", 0.0), ("pixel_attention_mask", 0), ("image_grid_thw", 0)):

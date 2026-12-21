@@ -135,6 +135,8 @@ class RLVRTrainer(GRPOTrainer):
         external_reward_processing_classes: ProcessingClassType | list[ProcessingClassType] | None = None,
         external_reward_weights: list[float] | None = None,
         data_tokenize_fn: tp.Callable | None = None,
+        tools: list[dict | tp.Callable] | None = None,
+        environment_factory: tp.Callable[[], tp.Any] | None = None,
     ):
         """Initialize the RLVR trainer.
 
@@ -259,6 +261,8 @@ class RLVRTrainer(GRPOTrainer):
             processing_class=processing_class,
             reward_processing_classes=reward_processing_classes,
             data_tokenize_fn=data_tokenize_fn,
+            tools=tools,
+            environment_factory=environment_factory,
         )
 
     @staticmethod

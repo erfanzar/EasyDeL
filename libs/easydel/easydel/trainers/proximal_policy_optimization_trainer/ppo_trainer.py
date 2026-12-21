@@ -560,7 +560,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         )
         self._runtime_trace("eval.compile_wrapper.end")
 
-        def _compute_refmodel_logps(graphtree, graphother, ids, mask, graphdef):
+        def _compute_refmodel_logps(graphtree, graphother, ids, mask, graphdef, prompt_length=prompt_length):
             """Compute frozen reference-model per-token log probabilities.
 
             Args:
@@ -642,7 +642,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             self.compute_refmodel_logps = compile_trainer_step(
                 partial(_compute_refmodel_logps, graphdef=self.ref_state.graphdef),
                 mesh=mesh,
-                static_argnames=("graphdef",),
+                static_argnames=("graphdef", "prompt_length"),
                 in_shardings=(
                     self.ref_state.shardings.graphstate,
                     self.ref_state.shardings.graphother,
@@ -652,7 +652,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 out_shardings=empty_sharding,
             )
 
-        def _compute_rollout_logps_values(graphtree, graphother, ids, mask, graphdef):
+        def _compute_rollout_logps_values(graphtree, graphother, ids, mask, graphdef, prompt_length=prompt_length):
             """Compute policy log-probabilities and value-head predictions for a rollout.
 
             Args:
@@ -736,7 +736,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         self.compute_rollout_logps_values = compile_trainer_step(
             partial(_compute_rollout_logps_values, graphdef=self.model_state.graphdef),
             mesh=mesh,
-            static_argnames=("graphdef",),
+            static_argnames=("graphdef", "prompt_length"),
             in_shardings=(
                 self.model_state.shardings.graphstate,
                 self.model_state.shardings.graphother,
@@ -759,6 +759,10 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
     def _optimizer_steps_per_rollout(self) -> int:
         """Each rollout is replayed for ``num_ppo_epochs`` optimizer steps."""
         return max(1, int(self.arguments.num_ppo_epochs))
+
+    def _optimizer_steps_per_batch(self) -> int:
+        """Each raw rollout batch advances ``_optimizer_steps_per_rollout()`` optimizer steps."""
+        return self._optimizer_steps_per_rollout()
 
     def _should_run_evaluation(self, current_step: int) -> bool:
         """Trigger evaluation even if multi-epoch PPO steps jumped over an exact multiple."""
@@ -866,6 +870,10 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                     information_keys=tuple(informations.keys()) if isinstance(informations, dict) else None,
                 )
             informations = dict(informations)
+            if not getattr(self, "_has_buckets", False):
+                bucket_fn = getattr(self, "bucket_training_batch", None)
+                if callable(bucket_fn):
+                    batch = bucket_fn(batch, is_train=True)
 
             prev_step = int(jax.device_get(state.step))
             self._last_train_step_prev = prev_step
@@ -876,14 +884,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
 
             for ppo_epoch in range(epochs_to_run):
                 self._runtime_trace("execute_train_step.compiled_call.begin", ppo_epoch=ppo_epoch)
-                state, metrics = jax.block_until_ready(
-                    self.sharded_training_step_function(
-                        state,
-                        batch,
-                        *self._train_shared_fn_extra_args,
-                        *self._train_shared_fn_static_args,
-                    )
-                )
+                state, metrics = jax.block_until_ready(self._dispatch_train_step(state, batch))
                 self._runtime_trace(
                     "execute_train_step.compiled_call.end",
                     step=int(jax.device_get(state.step)),
@@ -1042,19 +1043,20 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         """
         batch_size = rewards.shape[0]
         lam = float(self.arguments.lam)
-        if self.arguments.length_adaptive_gae:
+        use_length_adaptive = bool(getattr(self.arguments, "length_adaptive_gae", False))
+        if use_length_adaptive:
             lengths = jnp.sum(mask.astype(jnp.float32), axis=1)
             policy_lam: float | jax.Array = length_adaptive_gae_lambda(
                 lengths,
-                alpha=float(self.arguments.length_adaptive_gae_alpha),
+                alpha=float(getattr(self.arguments, "length_adaptive_gae_alpha", 0.05)),
             )
         else:
             policy_lam = lam
         advantages, returns = self._compute_gae(rewards, values, mask, lam=policy_lam)
 
-        critic_lam = self.arguments.gae_lambda_critic
+        critic_lam = getattr(self.arguments, "gae_lambda_critic", None)
         critic_lam = lam if critic_lam is None else float(critic_lam)
-        if self.arguments.length_adaptive_gae or critic_lam != lam:
+        if use_length_adaptive or critic_lam != lam:
             _, returns = self._compute_gae(rewards, values, mask, lam=critic_lam)
         policy_lambdas = jnp.broadcast_to(jnp.asarray(policy_lam, dtype=jnp.float32), (batch_size,))
         return advantages, returns, policy_lambdas
@@ -1079,6 +1081,8 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         state: EasyDeLState,
         input_ids: jax.Array,
         attention_mask: jax.Array,
+        *,
+        prompt_length: int | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         """Score a generated batch under PPO's rollout policy and value head.
 
@@ -1090,16 +1094,33 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             state: Policy snapshot that generated the rollout.
             input_ids: Full prompt-plus-completion token IDs.
             attention_mask: Full attention mask.
+            prompt_length: Optional runtime prompt length override.
 
         Returns:
             Completion-aligned ``(log_probs, values)``.
         """
-        return self.compute_rollout_logps_values(
-            state.graphstate,
-            state.graphother,
-            input_ids,
-            attention_mask,
-        )
+        if prompt_length is None:
+            return self.compute_rollout_logps_values(
+                state.graphstate,
+                state.graphother,
+                input_ids,
+                attention_mask,
+            )
+        try:
+            return self.compute_rollout_logps_values(
+                state.graphstate,
+                state.graphother,
+                input_ids,
+                attention_mask,
+                prompt_length=int(prompt_length),
+            )
+        except TypeError:
+            return self.compute_rollout_logps_values(
+                state.graphstate,
+                state.graphother,
+                input_ids,
+                attention_mask,
+            )
 
     def _preprocess_batch_input(
         self,
@@ -1185,23 +1206,34 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             generation_time = generation_time_fn()
 
             stop_ids = list(self._eos_token_id)
-            if self.arguments.stop_token_id is not None:
-                stop_ids.append(self.arguments.stop_token_id)
+            stop_token_id = getattr(self.arguments, "stop_token_id", None)
+            if stop_token_id is not None:
+                stop_ids.append(stop_token_id)
             finish_reasons = self._coerce_generation_metadata_list(
                 getattr(results, "finish_reason", None), target_len=int(completion_ids.shape[0])
             )
-            completion_mask, ended = _ppo_rollout_masks(
-                completion_ids, getattr(results, "completion_mask", None), stop_ids, finish_reasons
+            rollout_comp_mask = getattr(results, "completion_mask", None)
+            if rollout_comp_mask is None:
+                rollout_comp_mask = self._make_attn_mask(completion_ids)
+                pad_id = getattr(self, "_pad_token_id", None)
+                if pad_id is not None and int(pad_id) not in {int(t) for t in stop_ids}:
+                    rollout_comp_mask = rollout_comp_mask * (completion_ids != int(pad_id)).astype(
+                        rollout_comp_mask.dtype
+                    )
+            raw_completion_mask, ended = _ppo_rollout_masks(
+                completion_ids, rollout_comp_mask, stop_ids, finish_reasons
             )
+            completion_mask = raw_completion_mask
             if self.arguments.mask_truncated_completions:
                 completion_mask = completion_mask * ended[:, None].astype(completion_mask.dtype)
 
             generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
             generation_factor = max(generation_factor, 1)
             prompt_mask_rep = prompt_mask.repeat(generation_factor, 0)
-            attention_mask = jnp.concatenate([prompt_mask_rep, completion_mask], axis=1)
+            attention_mask = jnp.concatenate([prompt_mask_rep, raw_completion_mask], axis=1)
             input_ids = sequences
 
+            runtime_prompt_length = int(prompt_ids.shape[1])
             if self.ref_state is None:
                 # kl_coef == 0: the KL penalty is identically zero, so the
                 # reference forward is skipped along with the reference model.
@@ -1209,20 +1241,37 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 ref_logps_time = 0.0
             else:
                 with capture_time() as ref_logps_time_fn:
-                    ref_per_token_logps = self.compute_refmodel_logps(
-                        self.ref_state.graphstate,
-                        self.ref_state.graphother,
-                        input_ids,
-                        attention_mask,
-                    )
+                    try:
+                        ref_per_token_logps = self.compute_refmodel_logps(
+                            self.ref_state.graphstate,
+                            self.ref_state.graphother,
+                            input_ids,
+                            attention_mask,
+                            prompt_length=runtime_prompt_length,
+                        )
+                    except TypeError:
+                        ref_per_token_logps = self.compute_refmodel_logps(
+                            self.ref_state.graphstate,
+                            self.ref_state.graphother,
+                            input_ids,
+                            attention_mask,
+                        )
                 ref_logps_time = ref_logps_time_fn()
 
             with capture_time() as rollout_stats_time_fn:
-                old_logps, old_values = self._score_rollout_policy_and_values(
-                    state,
-                    input_ids,
-                    attention_mask,
-                )
+                try:
+                    old_logps, old_values = self._score_rollout_policy_and_values(
+                        state,
+                        input_ids,
+                        attention_mask,
+                        prompt_length=runtime_prompt_length,
+                    )
+                except TypeError:
+                    old_logps, old_values = self._score_rollout_policy_and_values(
+                        state,
+                        input_ids,
+                        attention_mask,
+                    )
             rollout_stats_time = rollout_stats_time_fn()
 
             raw_completions_text = self._coerce_generation_texts(
@@ -1233,9 +1282,9 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 results.text,
                 fallback=raw_completions_text,
             )
+            host_raw_completion_mask = np.asarray(jax.device_get(raw_completion_mask), dtype=np.int32)
+            host_completion_ids = np.asarray(jax.device_get(completion_ids), dtype=np.int64)
             if not raw_completions_text or not completions_text:
-                host_completion_ids = np.asarray(jax.device_get(completion_ids), dtype=np.int64)
-                host_completion_mask = np.asarray(jax.device_get(completion_mask), dtype=np.int32)
                 if not raw_completions_text:
                     raw_completions_text = self._decode_prompt_batch(
                         self.processing_class,
@@ -1243,7 +1292,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                         skip_special_tokens=False,
                         pad_token_id=self._pad_token_id,
                         pop_pad_tokens=True,
-                        attention_mask=host_completion_mask,
+                        attention_mask=host_raw_completion_mask,
                     )
                 if not completions_text:
                     completions_text = self._decode_prompt_batch(
@@ -1252,7 +1301,7 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                         skip_special_tokens=True,
                         pad_token_id=self._pad_token_id,
                         pop_pad_tokens=True,
-                        attention_mask=host_completion_mask,
+                        attention_mask=host_raw_completion_mask,
                     )
 
             is_conv = self.train_is_conversational if is_train else self.eval_is_conversational
@@ -1277,6 +1326,23 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 results.tool_calls,
                 target_len=target_len,
             )
+            truncated_records = [
+                (reason == "length") if isinstance(reason, str) else None for reason in finish_reasons
+            ]
+            completion_length_records = self._coerce_generation_metadata_list(
+                [int(length) for length in host_raw_completion_mask.sum(axis=-1).tolist()],
+                target_len=target_len,
+            )
+            completion_ids_records = self._coerce_generation_metadata_list(
+                [
+                    row[mask.astype(bool)].tolist()
+                    for row, mask in zip(host_completion_ids, host_raw_completion_mask, strict=True)
+                ],
+                target_len=target_len,
+            )
+            prompt_texts_records = [
+                p if isinstance(p, str) else str(p) for p in completion_prompts
+            ]
             structured_completions = (
                 self._build_structured_assistant_messages(
                     completions_text,
@@ -1327,12 +1393,17 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                         reward_call_kwargs = self._build_reward_call_kwargs(
                             reward_func,
                             prompts=completion_prompts,
+                            prompt_texts=prompt_texts_records,
                             completions=completions,
                             raw_completions=raw_completions,
                             completion_texts=completions_text,
                             raw_text=raw_completions_text,
                             reasoning=reasoning_records,
                             tool_calls=tool_call_records,
+                            finish_reason=finish_reasons,
+                            truncated=truncated_records,
+                            completion_length=completion_length_records,
+                            completion_ids=completion_ids_records,
                             max_length=self.arguments.max_length,
                             batch=reward_batch,
                         )
@@ -1344,12 +1415,13 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                     rewards_per_func = rewards_per_func.at[:, i].set(rew.reshape(-1))
             check_reward_rows(self, rewards_per_func)
             rewarding_time = rewarding_time_fn()
-            log_completion_length = jnp.sum(completion_mask, axis=1)
+            log_completion_length = jnp.sum(raw_completion_mask, axis=1)
 
             prompt_ids = self._all_gather(prompt_ids)
             prompt_mask = self._all_gather(prompt_mask)
             completion_ids = self._all_gather(completion_ids)
             completion_mask = self._all_gather(completion_mask)
+            raw_completion_mask = self._all_gather(raw_completion_mask)
             ended = self._all_gather(ended)
             input_ids = self._all_gather(input_ids)
             attention_mask = self._all_gather(attention_mask)
@@ -1359,9 +1431,16 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 ref_per_token_logps = self._all_gather(ref_per_token_logps)
             rewards_per_func = self._all_gather(rewards_per_func)
 
-            scores = jnp.nansum(rewards_per_func * self.reward_weights[None, :], axis=1)
+            from .._shared.rollout_consistency import match_array_sharding
+
+            reward_weights = match_array_sharding(rewards_per_func, self.reward_weights, dtype=jnp.float32)
+            weighted_rewards = rewards_per_func * reward_weights[None, :]
+            has_any_reward = jnp.any(jnp.isfinite(weighted_rewards), axis=1)
+            scores = jnp.where(has_any_reward, jnp.nansum(weighted_rewards, axis=1), jnp.nan)
             if self.arguments.missing_eos_penalty is not None:
                 scores = scores - (~ended).astype(scores.dtype) * float(self.arguments.missing_eos_penalty)
+            # Exclude unscorable rows (all reward functions returned None/NaN) from loss and GAE.
+            completion_mask = completion_mask * has_any_reward[:, None].astype(completion_mask.dtype)
 
             mask_bool = completion_mask.astype(jnp.bool_)
             old_logps = jnp.where(mask_bool, old_logps.astype(jnp.float32), 0.0)
@@ -1379,9 +1458,11 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             non_score_reward = -float(self.arguments.kl_coef) * kl
             rewards = non_score_reward
 
-            last_idx = jnp.max(jnp.where(mask_bool, jnp.arange(completion_mask.shape[1]), 0), axis=1)
-            batch_idx = jnp.arange(rewards.shape[0])
-            rewards = rewards.at[batch_idx, last_idx].add(scores.astype(rewards.dtype))
+            positions = match_array_sharding(completion_mask, np.arange(int(completion_mask.shape[1]), dtype=np.int32))
+            last_idx = jnp.max(jnp.where(mask_bool, positions, 0), axis=1)
+            batch_idx = match_array_sharding(rewards, np.arange(int(rewards.shape[0]), dtype=np.int32))
+            safe_scores = jnp.where(jnp.isfinite(scores), scores, 0.0).astype(rewards.dtype)
+            rewards = rewards.at[batch_idx, last_idx].add(safe_scores)
             rewards = rewards * completion_mask
 
             if self.arguments.whiten_rewards:
@@ -1398,10 +1479,15 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
                 advantages = advantages * completion_mask
 
             vapo_batch: dict[str, jax.Array] = {}
-            if self.arguments.token_level_loss:
+            if getattr(self.arguments, "token_level_loss", False):
                 vapo_batch["num_items_in_batch"] = jnp.sum(completion_mask.astype(jnp.float32))
-            if self.arguments.positive_nll_coef > 0.0:
-                positive_mask = (scores > float(self.arguments.positive_reward_threshold)).astype(jnp.float32)
+            if float(getattr(self.arguments, "positive_nll_coef", 0.0) or 0.0) > 0.0:
+                row_active = jnp.any(mask_bool, axis=1)
+                positive_mask = (
+                    jnp.isfinite(scores)
+                    & (scores > float(self.arguments.positive_reward_threshold))
+                    & row_active
+                ).astype(jnp.float32)
                 vapo_batch["positive_mask"] = positive_mask
                 vapo_batch["num_positive_tokens"] = jnp.sum(completion_mask.astype(jnp.float32) * positive_mask[:, None])
 
@@ -1414,10 +1500,10 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
         truncated_flags = np.asarray(jax.device_get(~ended), dtype=bool).tolist()
         rl_truncation_rate = float(np.mean(truncated_flags)) if truncated_flags else 0.0
         metrics_dict: dict[str, float | int | str] = {
-            "score_mean": _host_scalar_float(jnp.nanmean(scores)),
+            "score_mean": _host_scalar_float(jnp.nan_to_num(jnp.nanmean(scores))),
             "reward_mean": _host_scalar_float(jnp.sum(rewards) / token_count),
             "mean_kl": _host_scalar_float(jnp.sum(kl * completion_mask) / token_count),
-            "completion_length": _host_mean_float(jnp.sum(completion_mask, axis=1)),
+            "completion_length": _host_mean_float(jnp.sum(raw_completion_mask, axis=1)),
             "rewarding_time": rewarding_time,
             "rollout_stats_time": rollout_stats_time,
             "ref_logps_time": ref_logps_time,
@@ -1426,14 +1512,14 @@ class PPOTrainer(AsyncRolloutMixin, Trainer):
             "rl/pass_rate": rl_pass_rate,
             "rl/truncation_rate": rl_truncation_rate,
         }
-        if self.arguments.length_adaptive_gae:
+        if getattr(self.arguments, "length_adaptive_gae", False):
             metrics_dict["policy_gae_lambda_mean"] = _host_scalar_float(jnp.mean(policy_lambdas))
         if "positive_mask" in vapo_batch:
             metrics_dict["positive_fraction"] = _host_scalar_float(jnp.mean(vapo_batch["positive_mask"]))
         for i, reward_func_name in enumerate(self.reward_func_names):
             metrics_dict[reward_func_name] = _host_scalar_float(jnp.nanmean(rewards_per_func[:, i]))
-        cur_step = int(jax.device_get(state.step))
         if getattr(self.arguments, "eyvan_tracking_enabled", False):
+            cur_step = int(jax.device_get(getattr(state, "step", 0)))
             self._log_eyvan_ppo_rl_metrics(
                 cur_step=cur_step,
                 prompts=completion_prompts,

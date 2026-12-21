@@ -298,7 +298,9 @@ def resolve_step_count(
         auto_steps = 0
     else:
         per_epoch = num_examples // batch_size if drop_remainder else (num_examples + batch_size - 1) // batch_size
-        auto_steps = int(per_epoch * num_epochs)
+        steps_per_batch_fn = getattr(trainer, "_optimizer_steps_per_batch", None)
+        steps_per_batch = max(1, int(steps_per_batch_fn() or 1)) if is_train and callable(steps_per_batch_fn) else 1
+        auto_steps = int(per_epoch * steps_per_batch * num_epochs)
 
     if forced_steps is None:
         return _ResolvedStepCount(auto_steps, num_examples, num_examples_exact, source_label, True, False)
@@ -1203,10 +1205,19 @@ def configure_buckets(trainer: tp.Any) -> None:
                 )
             trainer._bucket_graphdefs[i] = gdef_i
 
+            should_pack_train = (
+                bool(trainer._should_pack_split(is_eval=False))
+                if callable(getattr(trainer, "_should_pack_split", None))
+                else bool(
+                    getattr(trainer.arguments, "sequence_packing", False)
+                    or getattr(trainer.arguments, "packing", False)
+                    or getattr(trainer.arguments, "padding_free", False)
+                )
+            )
             if i < len(trainer._bucket_sources):
                 source = trainer._prepare_bucket_source(trainer._bucket_sources[i], bucket=bucket)
             elif (
-                getattr(trainer.arguments, "sequence_packing", False)
+                should_pack_train
                 and getattr(trainer, "_unpacked_train_source", None) is not None
                 and int(bucket.max_length) != int(getattr(trainer.arguments, "max_length", 0) or 0)
             ):

@@ -396,6 +396,8 @@ class ContinuousRolloutSession:
             }
             if self._accepts_request_id:
                 gen_kwargs["request_id"] = [req_id]
+            if self.stop_event.is_set():
+                raise SessionCutoffError()
             outputs = self.esurge.generate(**gen_kwargs)
         finally:
             if timer is not None:
@@ -447,6 +449,7 @@ class ContinuousRolloutSession:
         req_id = f"{self._request_prefix}-{uuid.uuid4().hex}"
 
         def _aborted_output() -> RequestOutput:
+            aborted_logprobs = [] if getattr(req_sp, "logprobs", None) is not None else None
             return RequestOutput(
                 request_id=req_id,
                 prompt=prompt_text,
@@ -456,7 +459,7 @@ class ContinuousRolloutSession:
                         index=i,
                         text="",
                         token_ids=[],
-                        logprobs=[],
+                        logprobs=aborted_logprobs,
                         finish_reason="abort",
                     )
                     for i in range(req_n)
@@ -503,6 +506,8 @@ class ContinuousRolloutSession:
                 gen_kwargs["prompt_token_ids"] = [list(prompt_token_ids)]
             if self._accepts_request_id:
                 gen_kwargs["request_id"] = [req_id]
+            if self.stop_event.is_set():
+                return _aborted_output()
             outputs = self.esurge.generate(**gen_kwargs)
         except Exception as exc:
             if self.stop_event.is_set() or timed_out[0]:
@@ -574,6 +579,7 @@ class ContinuousRolloutSession:
     def drain_and_close(self, *, drain_timeout_s: float = 10.0) -> None:
         """Cancel timers, close any active TITO gateway, abort stray requests, and drain eSurge."""
         with self.state_lock:
+            self.stop_event.set()
             timer = self._grace_timer
             self._grace_timer = None
             stray_rids = list(self.active_req_ids)
@@ -588,9 +594,15 @@ class ContinuousRolloutSession:
         for rid in stray_rids:
             _abort_esurge_request(self.esurge, rid)
         deadline = time.monotonic() + max(0.0, float(drain_timeout_s))
-        while (
-            getattr(self.esurge, "num_running_requests", 0) > 0 or getattr(self.esurge, "num_pending_requests", 0) > 0
-        ) and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            with self.state_lock:
+                remaining_rids = list(self.active_req_ids)
+            running = getattr(self.esurge, "num_running_requests", 0) > 0
+            pending = getattr(self.esurge, "num_pending_requests", 0) > 0
+            if not remaining_rids and not running and not pending:
+                break
+            for rid in remaining_rids:
+                _abort_esurge_request(self.esurge, rid)
             time.sleep(0.02)
 
     def metrics(self, prefix: str = "rollout") -> dict[str, float]:
@@ -803,14 +815,21 @@ def serialize_request_outputs(outputs: collections.abc.Sequence[tp.Any]) -> byte
                 }
             )
         raw_prompt = getattr(out, "prompt", None)
-        if isinstance(raw_prompt, (list, tuple)):
-            prompt_str = "".join(str(p) for p in raw_prompt if p is not None)
+        if raw_prompt is None:
+            prompt_payload: tp.Any = None
+        elif isinstance(raw_prompt, (list, tuple)):
+            if all(p is None or isinstance(p, str) for p in raw_prompt):
+                prompt_payload = "".join(p for p in raw_prompt if p is not None)
+            else:
+                prompt_payload = _to_jsonable(list(raw_prompt))
+        elif isinstance(raw_prompt, dict):
+            prompt_payload = _to_jsonable(raw_prompt)
         else:
-            prompt_str = str(raw_prompt or "")
+            prompt_payload = str(raw_prompt)
         records.append(
             {
                 "request_id": str(getattr(out, "request_id", "") or ""),
-                "prompt": prompt_str,
+                "prompt": prompt_payload,
                 "prompt_token_ids": esurge_generation._flatten_prompt_token_ids(getattr(out, "prompt_token_ids", None)),
                 "finished": bool(getattr(out, "finished", True)),
                 "outputs": comps,
@@ -867,7 +886,7 @@ def deserialize_request_outputs(payload: bytes) -> list[tp.Any]:
         restored.append(
             RequestOutput(
                 request_id=str(rec.get("request_id", "")),
-                prompt=str(rec.get("prompt", "")),
+                prompt=rec.get("prompt"),
                 prompt_token_ids=esurge_generation._flatten_prompt_token_ids(rec.get("prompt_token_ids")),
                 outputs=comps,
                 finished=bool(rec.get("finished", True)),
@@ -937,9 +956,13 @@ def run_continuous_prompt_rollout(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_run_one, idx) for idx in range(n_prompts)]
-        for fut in concurrent.futures.as_completed(futs):
-            idx, out = fut.result()
-            results[idx] = out
+        try:
+            for fut in concurrent.futures.as_completed(futs):
+                idx, out = fut.result()
+                results[idx] = out
+        except BaseException:
+            session.trigger_cutoff("worker_error")
+            raise
     return results
 
 

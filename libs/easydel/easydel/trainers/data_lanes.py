@@ -1142,6 +1142,13 @@ def resolve_lane_batch_size(trainer: tp.Any) -> tuple[int, bool]:
     arguments = trainer.arguments
     if not bool(getattr(arguments, "data_lane_local_batch", False)):
         return global_batch_size, False
+    if not bool(getattr(trainer, "supports_local_data_lane_batch", True)):
+        logger.warn_once(
+            f"data lanes: `data_lane_local_batch=True` is unsupported on rollout/expansion trainer "
+            f"{type(trainer).__name__} (replicated rollout prompts and B->B*G expansion require global batches); "
+            "falling back to global batch."
+        )
+        return global_batch_size, False
     try:
         mesh = getattr(trainer, "mesh", None)
     except (AttributeError, RuntimeError, TypeError, ValueError):
