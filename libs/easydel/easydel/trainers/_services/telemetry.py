@@ -249,12 +249,80 @@ def log_to_tensorboard(args: tp.Any, metrics: dict[str, tp.Any], step: int) -> N
         summary_writer.flush()
 
 
+def _host_materialize_collective(tree: tp.Any) -> tp.Any:
+    """Materialize a pytree of possibly MPMD stage-local JAX arrays to host NumPy arrays in lockstep.
+
+    Must be called by every JAX process in the same order when ``jax.process_count() > 1``.
+    Uses global ``sharding.device_set`` ownership (identical on every host) so stage-local
+    MPMD arrays owned by a subset of hosts are broadcast cleanly without deadlocking or
+    calling ``jax.device_get`` asymmetrically on non-addressable leaves.
+    """
+    proc_count = int(jax.process_count())
+    my_proc = int(jax.process_index())
+
+    def _fetch_leaf(leaf: tp.Any) -> tp.Any:
+        if not isinstance(leaf, jax.Array):
+            return leaf
+        if proc_count <= 1:
+            return jax.device_get(leaf)
+        sharding = getattr(leaf, "sharding", None)
+        if sharding is None:
+            return jax.device_get(leaf)
+        owner_procs = sorted({int(d.process_index) for d in sharding.device_set})
+        if not owner_procs:
+            return jax.device_get(leaf)
+        is_replicated = bool(getattr(leaf, "is_fully_replicated", False))
+        if len(owner_procs) == proc_count and is_replicated:
+            shards = getattr(leaf, "addressable_shards", None) or ()
+            if shards:
+                return np.asarray(shards[0].data)
+            return jax.device_get(leaf)
+        from jax.experimental import multihost_utils
+
+        if len(owner_procs) < proc_count:
+            if len(owner_procs) == 1 or is_replicated:
+                src_proc = owner_procs[0]
+                is_source = my_proc == src_proc
+                if is_source:
+                    shards = getattr(leaf, "addressable_shards", None) or ()
+                    if is_replicated and shards:
+                        local_np = np.asarray(shards[0].data)
+                    else:
+                        local_np = np.asarray(jax.device_get(leaf))
+                else:
+                    local_np = np.zeros(leaf.shape, dtype=leaf.dtype)
+                return np.asarray(multihost_utils.broadcast_one_to_all(local_np, is_source=is_source))
+            # Stage-local array sharded across a strict subset of hosts (1 < len(owner_procs) < proc_count):
+            # assemble in lockstep across all processes without ever calling jax.device_get on a non-addressable leaf.
+            assembled = np.zeros(leaf.shape, dtype=leaf.dtype)
+            for owner_p in owner_procs:
+                is_owner = my_proc == owner_p
+                chunk = np.zeros(leaf.shape, dtype=leaf.dtype)
+                mask = np.zeros(leaf.shape, dtype=np.bool_)
+                if is_owner:
+                    seen_indices: set[tp.Any] = set()
+                    for shard in getattr(leaf, "addressable_shards", None) or ():
+                        idx = getattr(shard, "index", None)
+                        if idx is None or idx in seen_indices:
+                            continue
+                        seen_indices.add(idx)
+                        chunk[idx] = np.asarray(shard.data)
+                        mask[idx] = True
+                b_chunk = np.asarray(multihost_utils.broadcast_one_to_all(chunk, is_source=is_owner))
+                b_mask = np.asarray(multihost_utils.broadcast_one_to_all(mask, is_source=is_owner), dtype=np.bool_)
+                assembled = np.where(b_mask, b_chunk, assembled)
+            return assembled
+        return np.asarray(multihost_utils.process_allgather(leaf, tiled=True))
+
+    return jax.tree_util.tree_map(_fetch_leaf, tree)
+
+
 def log_weight_distribution(args: tp.Any, state: tp.Any, step: int) -> None:
     """Compute and log weight histograms and summary statistics when ``step`` matches interval."""
     if args.weight_distribution_log_steps <= 0 or (step % args.weight_distribution_log_steps) != 0:
         return
     try:
-        stats = jax.device_get(compute_weight_stats(state.graphstate, args.weight_distribution_pattern))
+        stats = _host_materialize_collective(compute_weight_stats(state.graphstate, args.weight_distribution_pattern))
         metrics: dict[str, tp.Any] = {}
         for key, histogram in stats.items():
             try:
@@ -286,7 +354,7 @@ def log_watchers(args: tp.Any, state: tp.Any, step: int) -> None:
     try:
         metrics = run_watchers(args.watchers, state.graphstate, step)
         if metrics:
-            args.log_metrics(jax.device_get(metrics), step)
+            args.log_metrics(_host_materialize_collective(metrics), step)
     except Exception as e:
         _log().warning(f"Failed to log watchers: {e}...")
 
@@ -663,7 +731,43 @@ def log_training_generations_to_wandb(
         return
 
     def _to_host(val, dtype=None):
-        arr = np.asarray(jax.device_get(val) if isinstance(val, jax.Array) else val)
+        if isinstance(val, jax.Array) and not getattr(val, "is_fully_addressable", True):
+            shards = getattr(val, "addressable_shards", None) or ()
+            if not shards:
+                arr = np.zeros((0, *val.shape[1:]), dtype=val.dtype) if val.ndim > 0 else np.zeros((), dtype=val.dtype)
+            elif bool(getattr(val, "is_fully_replicated", False)) or val.ndim == 0:
+                arr = np.asarray(shards[0].data)
+            else:
+                unique_shards = []
+                seen_indices: set[tp.Any] = set()
+                for shard in shards:
+                    idx = getattr(shard, "index", None)
+                    if idx is not None:
+                        if idx in seen_indices:
+                            continue
+                        seen_indices.add(idx)
+                    unique_shards.append((idx, np.asarray(shard.data)))
+                if len(unique_shards) == 1:
+                    arr = unique_shards[0][1]
+                elif all(idx is not None and len(idx) == val.ndim for idx, _ in unique_shards):
+                    # Stitch unique addressable shards preserving exact row/column placement (handles DP + SP + TP).
+                    row_slices = sorted(
+                        {(idx[0].start or 0, idx[0].stop or val.shape[0]) for idx, _ in unique_shards}
+                    )
+                    row_offsets: dict[int, int] = {}
+                    total_rows = 0
+                    for start, stop in row_slices:
+                        row_offsets[start] = total_rows
+                        total_rows += stop - start
+                    arr = np.zeros((total_rows, *val.shape[1:]), dtype=val.dtype)
+                    for idx, data in unique_shards:
+                        r0 = row_offsets[idx[0].start or 0]
+                        r1 = r0 + data.shape[0]
+                        arr[(slice(r0, r1), *idx[1:])] = data
+                else:
+                    arr = np.concatenate([data for _, data in unique_shards], axis=0)
+        else:
+            arr = np.asarray(jax.device_get(val) if isinstance(val, jax.Array) else val)
         return arr.astype(dtype) if dtype is not None else arr
 
     def _decode_ids(ids_arr, mask_arr):
@@ -695,11 +799,12 @@ def log_training_generations_to_wandb(
         completion_rows = _decode_ids(completion_ids, completion_mask)
 
     if completion_lengths is None and completion_mask is not None:
-        completion_lengths = jnp.sum(jnp.asarray(completion_mask), axis=-1)
-    length_rows = None if completion_lengths is None else _to_host(completion_lengths).reshape(-1)
+        length_rows = np.sum(_to_host(completion_mask, np.float32), axis=-1).reshape(-1)
+    else:
+        length_rows = None if completion_lengths is None else _to_host(completion_lengths).reshape(-1)
 
     raw_step = getattr(state, "step", 0)
-    cur_step = int(jax.device_get(raw_step) if isinstance(raw_step, jax.Array) else raw_step)
+    cur_step = int(_to_host(raw_step).reshape(()).item())
     reasoning_list = list(reasoning or [])
     tool_calls_list = list(tool_calls or [])
     table_rows = [

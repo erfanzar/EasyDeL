@@ -54,6 +54,14 @@ def _debug(msg: str) -> None:
     bt_attr("log_debug_maybe", _log().debug)(msg)
 
 
+def _place_array_on_sharding(value: jax.Array, sharding: jax.sharding.Sharding) -> jax.Array:
+    """Place a scalar or host-replicated array onto ``sharding``, safely supporting multi-host shardings."""
+    host = np.asarray(jax.device_get(value))
+    if not getattr(sharding, "is_fully_addressable", True):
+        return jax.make_array_from_callback(host.shape, sharding, lambda idx, h=host: h[idx])
+    return jax.device_put(host, sharding)
+
+
 def apply_step_start_point(trainer: tp.Any) -> None:
     """Initialize a fresh training state from ``step_start_point`` when requested."""
     requested_step_value = trainer.arguments.step_start_point
@@ -69,7 +77,7 @@ def apply_step_start_point(trainer: tp.Any) -> None:
     if isinstance(trainer.model_state.step, jax.Array):
         step_sharding = getattr(trainer.model_state.step, "sharding", None)
         if isinstance(step_sharding, jax.sharding.Sharding):
-            normalized_step = jax.device_put(jax.device_get(normalized_step), step_sharding)
+            normalized_step = _place_array_on_sharding(normalized_step, step_sharding)
     if current_step == requested_step:
         if not isinstance(trainer.model_state.step, jax.Array):
             trainer.model_state = trainer.model_state.replace(step=normalized_step)
@@ -118,7 +126,7 @@ def apply_step_start_point_to_optimizer_state(trainer: tp.Any) -> None:
         if isinstance(leaf, jax.Array):
             leaf_sharding = getattr(leaf, "sharding", None)
             if isinstance(leaf_sharding, jax.sharding.Sharding):
-                value = jax.device_put(jax.device_get(value), leaf_sharding)
+                value = _place_array_on_sharding(value, leaf_sharding)
         return value
 
     def _has_named_count(node) -> bool:
@@ -683,7 +691,7 @@ def coordinate_eyvan_reclaim_notice_multihost(trainer: tp.Any, *, step: int, loc
                 multihost_utils.broadcast_one_to_all(buf, is_source=is_source),
                 dtype=np.uint8,
             )
-            if local_notice is not None:
+            if is_source and local_notice is not None:
                 return local_notice
             decoded = json.loads(synced_buf.tobytes().decode("utf-8"))
             if isinstance(decoded, dict):
@@ -693,9 +701,9 @@ def coordinate_eyvan_reclaim_notice_multihost(trainer: tp.Any, *, step: int, loc
         trainer._eyvan_reclaim_multihost_sync_available = False
         _log().warning_once(
             f"Eyvan multi-host reclaim coordination unavailable at step {step} "
-            f"({type(exc).__name__}: {exc}); falling back to host-local notice checks."
+            f"({type(exc).__name__}: {exc}); suppressing uncoordinated host-local reclaim to prevent deadlock."
         )
-        return local_notice
+        return None
 
 
 def should_save_eyvan_reclaim_checkpoint(trainer: tp.Any, step: int) -> tp.Any:
@@ -708,13 +716,22 @@ def should_save_eyvan_reclaim_checkpoint(trainer: tp.Any, step: int) -> tp.Any:
         _debug(f"Failed to read Eyvan preemption notice at step {step}: {exc}")
         local_notice = None
 
+    if jax.process_count() <= 1:
+        return local_notice
+
+    has_eyvan_env = bool(os.environ.get("EYVAN_RECLAIM_NOTICE_PATH") or os.environ.get("EYVAN_WORKLOAD_ID"))
     if (
-        jax.process_count() <= 1
+        not has_eyvan_env
         or not trainer._can_use_multihost_collectives()
         or getattr(trainer, "_eyvan_reclaim_multihost_sync_available", None) is False
-        or not (os.environ.get("EYVAN_RECLAIM_NOTICE_PATH") or os.environ.get("EYVAN_WORKLOAD_ID"))
     ):
-        return local_notice
+        if local_notice is not None:
+            _log().warning_once(
+                "Ignoring uncoordinated host-local Eyvan reclaim signal at step %d on multi-host mesh "
+                "(multi-host collective coordination unavailable) to prevent collective deadlock.",
+                int(step),
+            )
+        return None
 
     return trainer._coordinate_eyvan_reclaim_notice_multihost(step=step, local_notice=local_notice)
 

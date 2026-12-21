@@ -38,7 +38,6 @@ from easydel.trainers.self_distillation_policy_optimization import SDPOConfig
 from easydel.trainers.self_distillation_policy_optimization import _fn as sdpo_fn
 from easydel.trainers.self_distillation_policy_optimization.sdpo_trainer import (
     _FEEDBACK_CORRECT,
-    _FEEDBACK_TEMPLATE_SOLVE,
     SDPOTrainer,
     _build_feedback_separator,
 )
@@ -205,7 +204,7 @@ class TestFeedbackSeparator:
             env_feedback="",
             correct_solution=None,
         )
-        assert result == _FEEDBACK_TEMPLATE_SOLVE
+        assert result == ""
 
 
 class TestSelfFeedback:
@@ -312,7 +311,7 @@ class TestRichFeedback:
         rewards = jnp.array([0.0])
         texts = _mock_trainer._get_rich_feedback(prompts, completions, rewards)
         assert "err_0" not in texts[0]
-        assert texts[0] == _FEEDBACK_TEMPLATE_SOLVE
+        assert texts[0] == ""
 
 
 class TestSDPOStepLoss:
@@ -610,9 +609,21 @@ class TestSDPOChunkedFullVocab:
 
 
 class TestSDPORefLogpsAndBuffering:
-    """Verify ref-logp positional pjit compilation/chunking and steps_per_generation buffering."""
+    """Verify ref-logp positional pjit compilation/chunking and SDPO fresh-feedback enforcement."""
 
     def test_refmodel_logps_chunked_call_and_buffered_reuse(self):
+        with pytest.raises(ValueError, match="steps_per_generation=1"):
+            SDPOConfig(
+                max_prompt_length=3,
+                max_completion_length=4,
+                max_feedback_length=2,
+                beta=0.1,
+                ref_logps_chunk_size=2,
+                total_batch_size=2,
+                num_generations=2,
+                steps_per_generation=2,
+            )
+
         trainer = object.__new__(SDPOTrainer)
         trainer.arguments = SDPOConfig(
             max_prompt_length=3,
@@ -622,7 +633,7 @@ class TestSDPORefLogpsAndBuffering:
             ref_logps_chunk_size=2,
             total_batch_size=2,
             num_generations=2,
-            steps_per_generation=2,
+            steps_per_generation=1,
         )
         trainer.num_generations = 2
         trainer.steps_per_generation = 2

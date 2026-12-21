@@ -1483,6 +1483,8 @@ def compute_xpo_loss_from_logps(
     beta: jax.Array,
     alpha: jax.Array,
     loss_type: jax.Array,
+    pair_valid_mask: jax.Array | None = None,
+    dpo_denominator: jax.Array | None = None,
     return_diagnostics: bool = False,
 ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
     """Compute XPO loss (DPO/IPO + exploration bonus) and optional diagnostic metrics."""
@@ -1498,7 +1500,16 @@ def compute_xpo_loss_from_logps(
     safe_beta = jnp.where(loss_type == 0, jnp.ones_like(beta), beta)
     dpo_losses = jnp.where(loss_type == 0, -jnn.log_sigmoid(beta * logits), (logits - 1.0 / (2.0 * safe_beta)) ** 2)
     xpo_losses = alpha * pol_ref
-    total_loss = (dpo_losses + xpo_losses).mean()
+    if pair_valid_mask is not None:
+        valid_f32 = pair_valid_mask.astype(jnp.float32)
+        if dpo_denominator is not None:
+            denom = jnp.maximum(jnp.asarray(dpo_denominator, dtype=jnp.float32), jnp.float32(1e-8))
+        else:
+            denom = jnp.maximum(jnp.sum(valid_f32), jnp.float32(1.0))
+        dpo_mean = jnp.sum(dpo_losses * valid_f32) / denom
+    else:
+        dpo_mean = dpo_losses.mean()
+    total_loss = dpo_mean + xpo_losses.mean()
     if not return_diagnostics:
         return total_loss
 
@@ -1507,7 +1518,7 @@ def compute_xpo_loss_from_logps(
     kl_pol = sum_masked_logps(policy_on_policy - ref_on_policy, policy_completion_mask)
     kl_ref = sum_masked_logps(policy_on_ref - ref_on_ref, ref_completion_mask)
     return total_loss, {
-        "loss_dpo": dpo_losses.mean(),
+        "loss_dpo": dpo_mean,
         "loss_xpo": xpo_losses.mean(),
         "kl": jnp.mean((kl_pol - kl_ref) / 2.0),
         "entropy": jnp.mean((-pol_pol - pol_ref) / 2),
@@ -1606,7 +1617,7 @@ def run_spmd_preference_step(
 
     if not is_train:
         with jax.named_scope(scope_root + "/eval_call"):
-            _, metrics = loss_fn(state.graphstate, batch)
+            _, metrics = loss_fn(getattr(state, "graphstate", None), batch)
         return metrics
 
     with jax.named_scope(scope_root + "/grad_and_minibatch"):
@@ -2271,8 +2282,11 @@ class OnlinePreferenceMixin:
         eos_ids = eos_token_id if isinstance(eos_token_id, (list, tuple)) else [eos_token_id]
         if not eos_ids:
             return scores
-        has_eos = (jnp.isin(completion_ids, jnp.asarray(eos_ids)) & completion_mask.astype(bool)).any(axis=1)
-        return scores - jnp.where(has_eos, 0.0, penalty)
+        from ._shared.rollout_consistency import match_array_sharding
+
+        eos_arr = match_array_sharding(completion_ids, eos_ids)
+        has_eos = (jnp.isin(completion_ids, eos_arr) & completion_mask.astype(bool)).any(axis=1)
+        return scores - match_array_sharding(scores, jnp.where(has_eos, 0.0, penalty))
 
     def _prepare_online_batch(
         self, state: EasyDeLState, batch: dict[str, tp.Any]

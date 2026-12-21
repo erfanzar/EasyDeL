@@ -32,7 +32,7 @@ from .._preference_base import OnlinePreferenceMixin
 from .._shared import drop_optimizer_state
 from .._shared.preference_forward_helpers import preference_rewards, require_scored_pairs
 from .._shared.reward_scores import reward_scores
-from .._shared.rollout_consistency import check_reward_rows
+from .._shared.rollout_consistency import check_reward_rows, match_array_sharding
 from ..async_rollout_mixin import AsyncRolloutMixin
 from ..direct_preference_optimization_trainer import DPOTrainer
 from ..metrics import _host_mean_float, _host_scalar_float
@@ -217,7 +217,9 @@ class OnlineDPOTrainer(AsyncRolloutMixin, OnlinePreferenceMixin, DPOTrainer):
                         **sidechannels,
                     )
                 )
-            reward_rows.append(jnp.asarray([jnp.nan if v is None else v for v in vals], dtype=jnp.float32))
+            reward_rows.append(
+                match_array_sharding(completion_ids, [np.nan if v is None else v for v in vals], dtype=np.float32)
+            )
         check_reward_rows(self, *reward_rows)
         return preference_rewards(reward_rows, self.reward_weights)
 
@@ -235,18 +237,23 @@ class OnlineDPOTrainer(AsyncRolloutMixin, OnlinePreferenceMixin, DPOTrainer):
         if gen_factor < 2:
             raise RuntimeError("OnlineDPO requires at least two generated completions per prompt.")
         eos_token_id = getattr(self, "_eos_token_id", None)
-        eos_tokens = None if eos_token_id is None else jnp.asarray(eos_token_id).reshape(-1)
+        eos_tokens = (
+            None
+            if eos_token_id is None
+            else match_array_sharding(completion_ids, np.asarray(eos_token_id).reshape(-1))
+        )
         adjusted = self._apply_missing_eos_penalty(
             rewards,
             completion_ids,
             completion_mask,
-            None if eos_tokens is None or eos_tokens.size == 0 else eos_tokens.tolist(),
+            None if eos_tokens is None or eos_tokens.size == 0 else np.asarray(jax.device_get(eos_tokens)).tolist(),
             self.arguments.missing_eos_penalty,
         )
-        first_idx = jnp.arange(prompt_count) * gen_factor
+        first_idx = match_array_sharding(completion_ids, np.arange(prompt_count, dtype=np.int32) * gen_factor)
         second_idx = first_idx + 1
         first_r, second_r = adjusted[first_idx], adjusted[second_idx]
         require_scored_pairs(first_r, second_r)
+        is_tie = jnp.isclose(first_r, second_r, rtol=0.0, atol=1e-8)
         choose_first = first_r >= second_r
         chosen_idx, rejected_idx = (
             jnp.where(choose_first, first_idx, second_idx),
@@ -254,6 +261,8 @@ class OnlineDPOTrainer(AsyncRolloutMixin, OnlinePreferenceMixin, DPOTrainer):
         )
         c_ids, r_ids = completion_ids[chosen_idx], completion_ids[rejected_idx]
         c_mask, r_mask = completion_mask[chosen_idx], completion_mask[rejected_idx]
+        pair_active = (~is_tie).astype(c_mask.dtype)[:, None]
+        c_loss_mask, r_loss_mask = c_mask * pair_active, r_mask * pair_active
         if eos_tokens is not None and eos_tokens.size > 0:
             c_eos = jnp.any(jnp.isin(c_ids, eos_tokens) & c_mask.astype(bool), axis=-1)
             r_eos = jnp.any(jnp.isin(r_ids, eos_tokens) & r_mask.astype(bool), axis=-1)
@@ -261,21 +270,28 @@ class OnlineDPOTrainer(AsyncRolloutMixin, OnlinePreferenceMixin, DPOTrainer):
             c_eos = r_eos = jnp.zeros((prompt_count,), dtype=jnp.bool_)
 
         lpad = self.arguments.label_pad_token_id
-        return {
+        out_batch: dict[str, jax.Array] = {
             "prompt_input_ids": prompt_ids,
             "prompt_attention_mask": prompt_mask,
             "chosen_input_ids": c_ids,
             "chosen_attention_mask": c_mask,
+            "chosen_loss_mask": c_loss_mask,
             "chosen_labels": jnp.where(c_mask.astype(bool), c_ids, lpad),
             "rejected_input_ids": r_ids,
             "rejected_attention_mask": r_mask,
+            "rejected_loss_mask": r_loss_mask,
             "rejected_labels": jnp.where(r_mask.astype(bool), r_ids, lpad),
-        }, {
+        }
+        has_mesh = getattr(getattr(self, "model", None), "mesh", None) is not None
+        if has_mesh and callable(getattr(self, "_all_gather", None)):
+            out_batch = {k: self._all_gather(v) for k, v in out_batch.items()}
+        return out_batch, {
             "online_dpo/reward_margin": _host_scalar_float(jnp.nanmean(adjusted[chosen_idx] - adjusted[rejected_idx])),
             "online_dpo/chosen_reward": _host_scalar_float(jnp.nanmean(adjusted[chosen_idx])),
             "online_dpo/rejected_reward": _host_scalar_float(jnp.nanmean(adjusted[rejected_idx])),
             "online_dpo/chosen_contains_eos": _host_mean_float(c_eos.astype(jnp.float32)),
             "online_dpo/rejected_contains_eos": _host_mean_float(r_eos.astype(jnp.float32)),
+            "online_dpo/tie_rate": _host_mean_float(is_tie.astype(jnp.float32)),
         }
 
     def _preprocess_batch_input(

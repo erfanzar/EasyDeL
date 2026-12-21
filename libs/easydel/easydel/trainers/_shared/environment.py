@@ -201,7 +201,7 @@ def _default_tool_call_parser(action: str) -> list[tuple[str, str]]:
         name = data.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
-        args = json.dumps(data.get("arguments", {}))
+        args = ToolEnvWrapper._coerce_tool_args_json(data.get("arguments"))
         results.append((name.strip(), args))
     return results
 
@@ -232,7 +232,7 @@ def _make_regex_parser(pattern: str) -> tp.Callable[[str], list[tuple[str, str]]
             name = data.get("name")
             if not isinstance(name, str) or not name.strip():
                 continue
-            args = json.dumps(data.get("arguments", {}))
+            args = ToolEnvWrapper._coerce_tool_args_json(data.get("arguments"))
             results.append((name.strip(), args))
         return results
 

@@ -334,6 +334,7 @@ class RolloutManager:
         max_seq_length: int = 4096,
         system_prompt: str | None = None,
         tool_schemas: list[dict[str, tp.Any]] | None = None,
+        max_prompt_length: int | None = None,
     ):
         """Cache the tokenizer and rollout limits.
 
@@ -348,10 +349,14 @@ class RolloutManager:
                 of every trajectory.
             tool_schemas: Optional list of tool function-call schemas
                 forwarded to chat templates.
+            max_prompt_length: Optional initial prompt token budget. When set,
+                turn-0 initial prompts are left-clipped to this budget so
+                generation-time conditioning matches ``collate_trajectories``.
         """
         self.tokenizer = tokenizer
         self.max_steps = max_steps
         self.max_seq_length = max_seq_length
+        self.max_prompt_length = int(max_prompt_length) if max_prompt_length is not None else None
         self.system_prompt = system_prompt
         self.tool_schemas = tool_schemas
 
@@ -402,10 +407,14 @@ class RolloutManager:
                 continue
             if token_ids is not None:
                 encode = getattr(self.tokenizer, "encode", None)
-                if callable(encode) and len(token_ids) > 0:
+                if callable(encode):
                     sp_ids = encode(sp, add_special_tokens=False)
-                    if sp_ids and len(token_ids) >= len(sp_ids) and np.array_equal(token_ids[-len(sp_ids) :], sp_ids):
-                        return transition_text[len(sp) :]
+                    if sp_ids:
+                        if len(token_ids) >= len(sp_ids) and np.array_equal(token_ids[-len(sp_ids) :], sp_ids):
+                            return transition_text[len(sp) :]
+                        # Exact token IDs are authoritative for the token stream: do not strip `sp`
+                        # solely from `assistant_text` when `token_ids` did not actually end with `sp_ids`.
+                        continue
                 if assistant_text.endswith(sp):
                     return transition_text[len(sp) :]
             elif assistant_text.endswith(sp):
@@ -699,7 +708,9 @@ class RolloutManager:
             ]
 
             episodes: list[_EpisodeState] = []
-            for env, reset_result in zip(envs, reset_results, strict=True):
+            active_indices: list[int] = []
+            decode_fn = getattr(self.tokenizer, "decode", None)
+            for ep_idx, (env, reset_result) in enumerate(zip(envs, reset_results, strict=True)):
                 turns: list[TurnRecord] = []
                 if self.system_prompt:
                     turns.append(TurnRecord(role="system", content=self.system_prompt))
@@ -711,24 +722,41 @@ class RolloutManager:
                     add_generation_prompt=True,
                     tools=self.tool_schemas,
                 )
-                running_ids = list(encode_fn(initial_prompt, add_special_tokens=False)) if pass_prompt_ids else None
+                init_info = dict(reset_result.info) if isinstance(reset_result.info, dict) else dict(reset_result.info or {})
+                running_ids: list[int] | None = None
+                if callable(encode_fn):
+                    encoded_init = list(encode_fn(initial_prompt, add_special_tokens=False))
+                    if self.max_prompt_length is not None and len(encoded_init) > self.max_prompt_length:
+                        encoded_init = encoded_init[-self.max_prompt_length :]
+                        init_info["prompt_clipped"] = True
+                        if callable(decode_fn):
+                            try:
+                                initial_prompt = decode_fn(encoded_init, skip_special_tokens=False)
+                            except TypeError:
+                                initial_prompt = decode_fn(encoded_init)
+                    if pass_prompt_ids:
+                        running_ids = encoded_init
+
+                reset_unscorable = bool(init_info.get("env_error") or init_info.get("discard"))
+                if reset_unscorable:
+                    init_info["unscorable"] = True
                 episodes.append(
                     _EpisodeState(
                         env=env,
                         turns=turns,
                         step_rewards=[],
-                        episode_reward=0.0,
+                        episode_reward=float("nan") if reset_unscorable else 0.0,
                         num_steps=0,
-                        done=False,
-                        info=dict(reset_result.info) if isinstance(reset_result.info, dict) else reset_result.info,
+                        done=reset_unscorable,
+                        info=init_info,
                         initial_prompt_text=initial_prompt,
                         rendered_prompt=initial_prompt,
                         uses_sentinel_tracking=True,
                         running_token_ids=running_ids,
                     )
                 )
-
-            active_indices = list(range(total))
+                if not reset_unscorable:
+                    active_indices.append(ep_idx)
 
             for _step in range(self.max_steps):
                 if not active_indices:
@@ -813,16 +841,24 @@ class RolloutManager:
                         step_result = ep.env.step_with_tool_calls(action_text, tool_calls=tool_calls)
                     else:
                         step_result = ep.env.step(action_text)
-                    is_deferred = math.isnan(step_result.reward)
-                    ep.step_rewards.append(0.0 if is_deferred else step_result.reward)
-                    if not is_deferred:
-                        ep.episode_reward += step_result.reward
+                    step_info = step_result.info if isinstance(step_result.info, dict) else {}
+                    step_unscorable = bool(step_info.get("env_error") or step_info.get("discard"))
+                    is_deferred = (not step_unscorable) and math.isnan(step_result.reward)
+                    if step_unscorable:
+                        ep.step_rewards.append(float("nan"))
+                        ep.episode_reward = float("nan")
+                        ep.info["unscorable"] = True
+                    else:
+                        ep.step_rewards.append(0.0 if is_deferred else step_result.reward)
+                        if not is_deferred:
+                            ep.episode_reward += step_result.reward
                     ep.num_steps += 1
 
                     reached_limit = ep.num_steps >= step_limits[idx]
                     ep.info.update(step_result.info)
 
-                    is_done = bool(step_result.terminated or step_result.truncated or reached_limit)
+                    is_truncated = bool(step_result.truncated or (reached_limit and not step_result.terminated))
+                    is_done = bool(step_result.terminated or is_truncated or step_unscorable)
                     obs_turn: TurnRecord | None = None
                     if step_result.observation:
                         is_tool = step_result.info.get("tool_calls") is not None
@@ -871,28 +907,45 @@ class RolloutManager:
 
                     if is_done:
                         ep.done = True
-                        if reached_limit and not step_result.terminated:
+                        if is_truncated:
                             ep.info["truncated"] = True
-                        if is_deferred or (reached_limit and not step_result.terminated):
-                            pending_verify.append(idx)
+                        if (not step_unscorable) and (is_deferred or (is_truncated and not step_result.terminated)):
+                            pending_verify.append((idx, is_deferred))
                         continue
 
                     next_active.append(idx)
 
                 if pending_verify:
-                    pending_envs = [envs[idx] for idx in pending_verify]
+                    pending_indices = [idx for idx, _ in pending_verify]
+                    pending_envs = [envs[idx] for idx in pending_indices]
                     finalize_batch = getattr(pending_envs[0], "finalize_batch", None)
                     final_results = (
                         finalize_batch(pending_envs) if callable(finalize_batch) else [None] * len(pending_envs)
                     )
-                    for idx, result in zip(pending_verify, final_results, strict=True):
-                        if result is None:
-                            continue
+                    for (idx, was_deferred), result in zip(pending_verify, final_results, strict=True):
                         episode = episodes[idx]
+                        if result is None:
+                            if was_deferred:
+                                episode.info["unscorable"] = True
+                                episode.episode_reward = float("nan")
+                                if episode.step_rewards:
+                                    episode.step_rewards[-1] = float("nan")
+                            continue
+                        res_info = result.info if isinstance(result.info, dict) else {}
+                        episode.info.update(result.info)
+                        if (
+                            res_info.get("env_error")
+                            or res_info.get("discard")
+                            or not math.isfinite(float(result.reward))
+                        ):
+                            episode.info["unscorable"] = True
+                            episode.episode_reward = float("nan")
+                            if episode.step_rewards:
+                                episode.step_rewards[-1] = float("nan")
+                            continue
                         previous_reward = episode.step_rewards[-1]
                         episode.episode_reward += result.reward - previous_reward
                         episode.step_rewards[-1] = result.reward
-                        episode.info.update(result.info)
 
                 active_indices = next_active
 
@@ -999,6 +1052,8 @@ class RolloutManager:
                 completion_turn_ids = completion_turn_ids[:max_completion_length]
                 if completion_logps is not None:
                     completion_logps = completion_logps[:max_completion_length]
+                if isinstance(traj.info, dict):
+                    traj.info["truncated"] = True
             comp_pad_len = max_completion_length - len(completion_ids)
             padded_completion = np.concatenate(
                 [
@@ -1184,6 +1239,8 @@ class RolloutManager:
             turn_ids = turn_ids[: self.max_seq_length]
             if sampling_logps is not None:
                 sampling_logps = sampling_logps[: self.max_seq_length]
+            if isinstance(ep.info, dict):
+                ep.info["truncated"] = True
 
         attention_mask = np.ones(len(input_ids), dtype=np.int32)
         prompt_mask = (1 - response_mask).astype(np.int32)

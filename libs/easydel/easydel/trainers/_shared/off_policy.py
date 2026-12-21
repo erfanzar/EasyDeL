@@ -149,21 +149,23 @@ def behavior_policy_terms(
     """
     mask_f = (action_mask > 0).astype(jnp.float32)
     log_ratio, nonfinite = behavior_log_ratio(learner_logps, behavior_logps, action_mask)
-    k3 = token_k3(log_ratio) * mask_f
+    finite_mask_f = mask_f * (~nonfinite).astype(jnp.float32)
+    k3 = token_k3(log_ratio) * finite_mask_f
     row_tokens = jnp.sum(mask_f, axis=-1, keepdims=True)
-    sequence_k3 = jnp.sum(k3, axis=-1, keepdims=True) / jnp.maximum(row_tokens, 1.0)
+    row_finite_tokens = jnp.sum(finite_mask_f, axis=-1, keepdims=True)
+    sequence_k3 = jnp.sum(k3, axis=-1, keepdims=True) / jnp.maximum(row_finite_tokens, 1.0)
     eligible = row_tokens > 0
     accepted = eligible & ~jnp.any(nonfinite, axis=-1, keepdims=True)
     if k3_threshold is not None:
         accepted = accepted & (sequence_k3 <= k3_threshold)
-    weights = jnp.exp(log_ratio) * mask_f
+    weights = jnp.exp(log_ratio) * finite_mask_f
     sums = {
         "tokens": jnp.sum(mask_f),
         "k3_sum": jnp.sum(k3),
         "w_sum": jnp.sum(weights),
         "w2_sum": jnp.sum(jnp.square(weights)),
-        "chi2_sum": jnp.sum(jnp.square(jnp.exp(log_ratio) - 1.0) * mask_f),
-        "tail_count": jnp.sum(((jnp.abs(log_ratio) > TAIL_LOG_RATIO) & (mask_f > 0)).astype(jnp.float32)),
+        "chi2_sum": jnp.sum(jnp.square(jnp.exp(log_ratio) - 1.0) * finite_mask_f),
+        "tail_count": jnp.sum(((jnp.abs(log_ratio) > TAIL_LOG_RATIO) & (finite_mask_f > 0)).astype(jnp.float32)),
         "nonfinite_count": jnp.sum(nonfinite.astype(jnp.float32)),
         "eligible_rows": jnp.sum(eligible.astype(jnp.float32)),
         "accepted_rows": jnp.sum(accepted.astype(jnp.float32)),
@@ -219,19 +221,20 @@ def summarize_behavior_sums(
         Dict of scalar float32 metrics.
     """
     tokens = sums["tokens"]
-    safe_tokens = jnp.maximum(tokens, 1e-12)
-    has_tokens = tokens > 0
+    finite_tokens = jnp.maximum(tokens - sums["nonfinite_count"], 0.0)
+    safe_finite_tokens = jnp.maximum(finite_tokens, 1e-12)
+    has_finite_tokens = finite_tokens > 0
     ess = jnp.where(
-        has_tokens,
-        jnp.square(sums["w_sum"]) / jnp.maximum(tokens * sums["w2_sum"], 1e-30),
+        has_finite_tokens,
+        jnp.square(sums["w_sum"]) / jnp.maximum(finite_tokens * sums["w2_sum"], 1e-30),
         1.0,
     )
     eligible = sums["eligible_rows"]
     return {
-        "off_policy/behavior_k3": jnp.where(has_tokens, sums["k3_sum"] / safe_tokens, 0.0),
+        "off_policy/behavior_k3": jnp.where(has_finite_tokens, sums["k3_sum"] / safe_finite_tokens, 0.0),
         "off_policy/ess": ess,
-        "off_policy/chi2": jnp.where(has_tokens, sums["chi2_sum"] / safe_tokens, 0.0),
-        "off_policy/tail_fraction": jnp.where(has_tokens, sums["tail_count"] / safe_tokens, 0.0),
+        "off_policy/chi2": jnp.where(has_finite_tokens, sums["chi2_sum"] / safe_finite_tokens, 0.0),
+        "off_policy/tail_fraction": jnp.where(has_finite_tokens, sums["tail_count"] / safe_finite_tokens, 0.0),
         "off_policy/accepted_fraction": jnp.where(
             eligible > 0, sums["accepted_rows"] / jnp.maximum(eligible, 1e-12), 1.0
         ),
@@ -270,9 +273,18 @@ def behavior_parity_ok(
     *,
     k3_max: float,
     tail_fraction_max: float,
+    nonfinite_tokens: jax.Array | None = None,
 ) -> jax.Array:
-    """First-step parity check: ``behavior_k3 <= k3_max`` and ``tail_fraction <= tail_fraction_max``."""
-    return (behavior_k3 <= k3_max) & (tail_fraction <= tail_fraction_max)
+    """First-step parity check: finite K3/tail within bounds and zero non-finite tokens."""
+    ok = (
+        jnp.isfinite(behavior_k3)
+        & jnp.isfinite(tail_fraction)
+        & (behavior_k3 <= k3_max)
+        & (tail_fraction <= tail_fraction_max)
+    )
+    if nonfinite_tokens is not None:
+        ok = ok & jnp.isfinite(nonfinite_tokens) & (nonfinite_tokens <= 0.0)
+    return ok
 
 
 def check_startup_behavior_parity(
@@ -289,7 +301,7 @@ def check_startup_behavior_parity(
         tail_fraction_max: Bound on the fraction of tokens with ``|lr_t| > 0.25``.
 
     Raises:
-        RuntimeError: When the diagnostics are missing or exceed either bound.
+        RuntimeError: When the diagnostics are missing, non-finite, or exceed either bound.
     """
     metrics = metrics or {}
     if "off_policy/behavior_k3" not in metrics or "off_policy/tail_fraction" not in metrics:
@@ -299,11 +311,20 @@ def check_startup_behavior_parity(
         )
     behavior_k3 = float(jax.device_get(metrics["off_policy/behavior_k3"]))
     tail_fraction = float(jax.device_get(metrics["off_policy/tail_fraction"]))
-    if not (behavior_k3 <= k3_max and tail_fraction <= tail_fraction_max):
+    nonfinite_raw = metrics.get("off_policy/nonfinite_tokens", 0.0)
+    nonfinite_tokens = float(jax.device_get(nonfinite_raw))
+    finite_ok = (
+        bool(jnp.isfinite(behavior_k3))
+        and bool(jnp.isfinite(tail_fraction))
+        and bool(jnp.isfinite(nonfinite_tokens))
+        and nonfinite_tokens <= 0.0
+    )
+    if not (finite_ok and behavior_k3 <= k3_max and tail_fraction <= tail_fraction_max):
         raise RuntimeError(
             "Behaviour-policy parity check failed on the first training step: "
             f"token-mean K3={behavior_k3:.6g} (max {k3_max:.6g}), "
-            f"tail fraction={tail_fraction:.6g} (max {tail_fraction_max:.6g}). "
+            f"tail fraction={tail_fraction:.6g} (max {tail_fraction_max:.6g}), "
+            f"nonfinite tokens={nonfinite_tokens:.6g}. "
             "The rollout engine's log-probabilities do not match the learner's. Likely causes: rollout engine "
             "weights not in sync with the learner, a quantisation mismatch between rollout and learner, or "
             "sampling temperature / top-k / top-p filters that the learner's logprob computation does not apply. "

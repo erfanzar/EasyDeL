@@ -186,23 +186,36 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
         model_batch = dict(model_batch)
         model_batch.setdefault("completion_attention_mask", model_batch["completion_mask"])
         advantages = model_batch["advantages"]
-        advantage_groups = advantages.reshape(num_groups, num_generations, *advantages.shape[1:])
-        advantage_magnitude = jnp.max(jnp.abs(advantage_groups).reshape(num_groups, -1), axis=1)
-        has_variance = np.asarray(jax.device_get(advantage_magnitude > 1e-8), dtype=bool)
-        added = 0
+        host_adv = np.asarray(jax.device_get(advantages), dtype=np.float32)
+        host_mask = np.asarray(jax.device_get(model_batch["completion_mask"]))
+        active_rows = np.any(host_mask > 0, axis=-1)
+        active_groups = active_rows.reshape(num_groups, num_generations)
+        group_has_active = np.any(active_groups, axis=1)
+        adv_groups_np = host_adv.reshape(num_groups, num_generations, *host_adv.shape[1:])
+        live_adv_groups_np = np.where(
+            active_groups.reshape((num_groups, num_generations) + (1,) * (adv_groups_np.ndim - 2)),
+            adv_groups_np,
+            0.0,
+        )
+        live_magnitude = np.max(np.abs(live_adv_groups_np).reshape(num_groups, -1), axis=1)
+        live_finite = np.all(np.isfinite(live_adv_groups_np).reshape(num_groups, -1), axis=1)
+        has_variance = (live_magnitude > 1e-8) & group_has_active & live_finite
+
+        # Collect informative groups from the current batch first, then sample replacements
+        # from *prior* replay entries before inserting current groups so flat slots are never
+        # filled with duplicates of another group already present in the same batch.
+        new_replay_entries: list[tuple[float, dict[str, np.ndarray]]] = []
         for group_index, keep_group in enumerate(has_variance):
             if not keep_group:
                 continue
             start = group_index * num_generations
             end = start + num_generations
-            group_advantages = advantage_groups[group_index]
-            score = float(
-                jax.device_get(
-                    jnp.sum(jnp.abs(group_advantages)) * (jnp.std(group_advantages.astype(jnp.float32)) + 1e-8)
-                )
-            )
+            group_live_adv = live_adv_groups_np[group_index]
+            score = float(np.sum(np.abs(group_live_adv)) * (np.std(group_live_adv.astype(np.float32)) + 1e-8))
+            if not np.isfinite(score) or score <= 0.0:
+                continue
             replay_group = {
-                "advantages": self._to_host_array(group_advantages),
+                "advantages": self._to_host_array(advantages[start:end]),
                 "completion_ids": self._to_host_array(model_batch["completion_ids"][start:end]),
                 "completion_mask": self._to_host_array(model_batch["completion_mask"][start:end]),
                 "completion_attention_mask": self._to_host_array(model_batch["completion_attention_mask"][start:end]),
@@ -219,21 +232,46 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
             ):
                 if key in model_batch and model_batch[key] is not None:
                     replay_group[key] = self._to_host_array(model_batch[key][start:end])
-            replay_buffer.add(score, replay_group)
-            added += 1
+            new_replay_entries.append((score, replay_group))
 
         replace_group_indices = [int(index) for index, keep_group in enumerate(has_variance) if not keep_group]
         sampled_groups = replay_buffer.sample(len(replace_group_indices))
-        if not sampled_groups:
+
+        # Now insert current batch's informative groups into the buffer for future steps.
+        added = 0
+        for score, replay_group in new_replay_entries:
+            replay_buffer.add(score, replay_group)
+            added += 1
+
+        required_side_keys = tuple(
+            key
+            for key in (
+                "behavior_per_token_logps",
+                "importance_sampling_ratio",
+                "old_per_token_logps",
+                "ref_per_token_logps",
+                "sampling_per_token_logps",
+            )
+            if model_batch.get(key) is not None
+        )
+        compatible_pairs = [
+            (group_index, sampled_group)
+            for group_index, sampled_group in zip(replace_group_indices, sampled_groups, strict=False)
+            if all(key in sampled_group for key in required_side_keys)
+        ]
+        if not compatible_pairs:
             return model_batch, {
                 "replay_buffer_size": len(replay_buffer),
                 "replay_groups_added": added,
                 "replay_groups_replaced": 0,
             }
+        compatible_groups = [group for _, group in compatible_pairs]
 
         updated_batch = dict(model_batch)
         # Missing weights mean one, including when a discarded group is replaced.
-        if updated_batch.get("difficulty_weights") is None and any("difficulty_weights" in g for g in sampled_groups):
+        if updated_batch.get("difficulty_weights") is None and any(
+            "difficulty_weights" in g for g in compatible_groups
+        ):
             updated_batch["difficulty_weights"] = self._to_batch_array(
                 np.ones((model_batch["completion_ids"].shape[0],), dtype=np.float32),
                 model_batch["completion_ids"],
@@ -241,11 +279,11 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
         pad_token_id = int(getattr(self, "_pad_token_id", 0) or 0)
         target_prompt_len = max(
             int(updated_batch["prompt_ids"].shape[1]),
-            *(int(group["prompt_ids"].shape[1]) for group in sampled_groups),
+            *(int(group["prompt_ids"].shape[1]) for group in compatible_groups),
         )
         target_completion_len = max(
             int(updated_batch["completion_ids"].shape[1]),
-            *(int(group["completion_ids"].shape[1]) for group in sampled_groups),
+            *(int(group["completion_ids"].shape[1]) for group in compatible_groups),
         )
         updated_batch["prompt_ids"] = self._pad_sequence_axis(
             updated_batch["prompt_ids"], target_prompt_len, value=pad_token_id, left=True
@@ -282,7 +320,7 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
                 updated_batch[key] = self._pad_sequence_axis(value, target_completion_len, value=pad_value, left=False)
 
         replaced = 0
-        for group_index, sampled_group in zip(replace_group_indices, sampled_groups, strict=False):
+        for group_index, sampled_group in compatible_pairs:
             start = group_index * num_generations
             end = start + num_generations
             sampled_prompt_ids = self._pad_sequence_axis(
@@ -381,12 +419,49 @@ class GRPOWithReplayBufferTrainer(GRPOTrainer):
     ) -> tuple[dict[str, jax.Array], dict[str, float | int | str]]:
         """Apply replay-buffer substitution before normal GRPO batch buffering.
 
-        The replay pass may add metrics describing inserted and replaced groups.
-        Those metrics are merged into the original rollout metrics and then
-        passed to the parent GRPO reuse cache unchanged.
+        When executing on an async background rollout worker, replay admission
+        is deferred to :meth:`_on_async_rollout_admitted` on the learner thread
+        so stale-dropped rollouts never pollute ``self.replay_buffer``.
         """
+        if bool(getattr(self, "_is_async_rollout_worker_thread", False)):
+            return super()._store_buffered_grpo_batch(model_batch, metrics)
         model_batch, replay_metrics = self._apply_replay_buffer(model_batch)
         if replay_metrics["replay_groups_replaced"]:
             model_batch = self._refresh_cached_reference(model_batch)
         merged_metrics = {**metrics, **replay_metrics}
         return super()._store_buffered_grpo_batch(model_batch, merged_metrics)
+
+    def _on_async_rollout_admitted(self, rollout):
+        """Apply replay admission and substitution on the learner thread after staleness admission."""
+        steps_per_generation = max(1, int(getattr(self, "steps_per_generation", 1) or 1))
+        num_iterations = max(1, int(getattr(self, "num_iterations", 1) or 1))
+        minibatches = list(getattr(rollout, "minibatches", (rollout.batch,)))
+        distinct_count = min(steps_per_generation, len(minibatches))
+        updated_chunks: list[dict[str, jax.Array]] = []
+        total_added = 0
+        total_replaced = 0
+        last_replay_metrics: dict[str, float | int] = {}
+        for chunk in minibatches[:distinct_count]:
+            updated_chunk, replay_metrics = self._apply_replay_buffer(dict(chunk))
+            if replay_metrics.get("replay_groups_replaced"):
+                updated_chunk = self._refresh_cached_reference(updated_chunk)
+            updated_chunks.append(updated_chunk)
+            total_added += int(replay_metrics.get("replay_groups_added", 0))
+            total_replaced += int(replay_metrics.get("replay_groups_replaced", 0))
+            last_replay_metrics = replay_metrics
+        rebuilt_schedule = (
+            tuple(dict(chunk) for _ in range(num_iterations) for chunk in updated_chunks)
+            if len(minibatches) > 1
+            else tuple(updated_chunks)
+        )
+        merged_infos = dict(rollout.informations)
+        merged_infos.update(last_replay_metrics)
+        merged_infos["replay_groups_added"] = total_added
+        merged_infos["replay_groups_replaced"] = total_replaced
+        return type(rollout)(
+            batch=rebuilt_schedule[0],
+            informations=merged_infos,
+            produced_at_step=rollout.produced_at_step,
+            preprocessing_time=rollout.preprocessing_time,
+            minibatches=rebuilt_schedule,
+        )

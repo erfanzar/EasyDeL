@@ -918,7 +918,9 @@ def trust_region_distillation_loss(
     loss_mask: Array | None = None,
     *,
     temperature: float = 1.0,
+    alpha: float = 1.0,
     top_k: int = 64,
+    add_tail: bool = True,
     rng: Array | None = None,
     acceptance_mask: Array | None = None,
     acceptance_uniform: Array | None = None,
@@ -965,9 +967,16 @@ def trust_region_distillation_loss(
 
     pg = jax.lax.stop_gradient(s_lp - t_lp) * s_lp
     lt = stats["topk_teacher_logp"]
-    topk_kl = jnp.sum(jnp.exp(lt) * (lt - stats["topk_student_logp"]), axis=-1)
+    ls = stats["topk_student_logp"]
+    vocab = student_projection.layout(h_s.reshape(-1, h_s.shape[-1]))[0]
+    if add_tail and min(int(top_k), vocab) < vocab:
+        topk_xent, topk_ent = topk_xent_entropy(lt, ls, add_tail=True, beta=0.0)
+        topk_kl = topk_xent - topk_ent
+    else:
+        topk_kl = jnp.sum(jnp.exp(lt) * (lt - ls), axis=-1)
     norm = jnp.maximum(jnp.sum(mask), jnp.float32(1.0))
-    return _masked_mean(accepted * pg + (1.0 - accepted) * topk_kl, mask, norm), {
+    total_loss = jnp.float32(alpha) * _masked_mean(accepted * pg + (1.0 - accepted) * topk_kl, mask, norm)
+    return total_loss, {
         "kl_loss": _masked_mean(jax.lax.stop_gradient(s_lp - t_lp), mask, norm),
         "acceptance_rate": _masked_mean(accepted, mask, norm),
         "accepted_pg_loss": _masked_mean(accepted * pg, mask, norm),
@@ -1407,9 +1416,10 @@ def tokenize_with_padding_side(
     *,
     max_length: int,
     padding_side: tp.Literal["left", "right"],
+    truncation_side: tp.Literal["left", "right"] | None = None,
     add_special_tokens: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Tokenize ``texts`` with explicit ``padding_side``, falling back cleanly when unsupported as a kwarg."""
+    """Tokenize ``texts`` with explicit ``padding_side`` (and optional ``truncation_side``)."""
     call_kwargs: dict[str, tp.Any] = {
         "add_special_tokens": add_special_tokens,
         "max_length": int(max_length),
@@ -1418,19 +1428,27 @@ def tokenize_with_padding_side(
         "padding_side": padding_side,
         "return_tensors": "np",
     }
+    tokenizer = getattr(processing_class, "tokenizer", processing_class)
+    had_ts = truncation_side is not None and hasattr(tokenizer, "truncation_side")
+    prev_ts = getattr(tokenizer, "truncation_side", None) if had_ts else None
+    if had_ts:
+        tokenizer.truncation_side = truncation_side
     try:
-        encoded = processing_class(texts, **call_kwargs)
-    except TypeError:
-        call_kwargs.pop("padding_side", None)
-        tokenizer = getattr(processing_class, "tokenizer", processing_class)
-        had_ps, prev = hasattr(tokenizer, "padding_side"), getattr(tokenizer, "padding_side", None)
-        if had_ps:
-            tokenizer.padding_side = padding_side
         try:
             encoded = processing_class(texts, **call_kwargs)
-        finally:
+        except TypeError:
+            call_kwargs.pop("padding_side", None)
+            had_ps, prev = hasattr(tokenizer, "padding_side"), getattr(tokenizer, "padding_side", None)
             if had_ps:
-                tokenizer.padding_side = prev
+                tokenizer.padding_side = padding_side
+            try:
+                encoded = processing_class(texts, **call_kwargs)
+            finally:
+                if had_ps:
+                    tokenizer.padding_side = prev
+    finally:
+        if had_ts:
+            tokenizer.truncation_side = prev_ts
     return np.array(encoded["input_ids"], copy=True), np.array(encoded["attention_mask"], copy=True)
 
 
@@ -1438,12 +1456,16 @@ def mask_truncated_completion_rows(
     completion_ids: jax.Array, completion_mask: jax.Array, eos_token_id: tp.Any, finish_reasons: tp.Any = None
 ) -> jax.Array:
     """Zero out completion rows that did not terminate cleanly with EOS or hit ``finish_reason='length'``."""
-    eos_tokens = jnp.asarray(eos_token_id).reshape(-1)
+    from ._shared.rollout_consistency import match_array_sharding
+
+    eos_tokens = match_array_sharding(completion_ids, np.asarray(eos_token_id).reshape(-1))
     active_counts = jnp.sum(completion_mask > 0, axis=1)
     last_tok = jnp.take_along_axis(completion_ids, jnp.maximum(active_counts - 1, 0)[:, None], axis=1).squeeze(-1)
     keep = (active_counts > 0) & jnp.isin(last_tok, eos_tokens)
     if isinstance(finish_reasons, (list, tuple)) and len(finish_reasons) == int(completion_ids.shape[0]):
-        keep = keep & jnp.asarray([str(r or "").lower() != "length" for r in finish_reasons], dtype=jnp.bool_)
+        keep = keep & match_array_sharding(
+            completion_ids, [str(r or "").lower() != "length" for r in finish_reasons], dtype=np.bool_
+        )
     return completion_mask * keep[:, None].astype(completion_mask.dtype)
 
 

@@ -20,6 +20,7 @@ import typing as tp
 from functools import partial
 
 from eformer.loggings import get_logger
+from eformer.paths import ePath
 
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.base_state import EasyDeLState
@@ -38,6 +39,7 @@ from .._shared import (
     copy_frozen_policy as copy_frozen_policy,
 )
 from .._shared import (
+    drop_optimizer_state,
     polyak_update_reference_graphstate,
 )
 from ..base_trainer import TrainerConfigureFunctionOutput  # pyright: ignore[reportPrivateLocalImportUsage]
@@ -122,14 +124,29 @@ class DPOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
             reference_free=bool(arguments.reference_free and not arguments.force_use_ref_model),
             pad_token_override=arguments.pad_token,
         )
-        super().__init__(
-            model_state=model_state,
-            arguments=arguments,
-            dataset_train=train_dataset,
-            dataset_eval=eval_dataset,
-            data_collator=None,
-            processing_class=processing_class,
-        )
+        _m = model_state.model
+        self._resume_ref_meta: dict[str, tp.Any] | None = {
+            "dtype": _m.dtype,
+            "param_dtype": _m.param_dtype,
+            "precision": _m.precision,
+            "partition_axis": _m.config.partition_axis,
+            "sharding_axis_names": _m.config.sharding_axis_names,
+            "sharding_axis_dims": _m.config.sharding_axis_dims,
+            "sharding_dcn_axis_dims": _m.config.sharding_dcn_axis_dims,
+            "model_task": _m.model_task,
+        }
+        del _m
+        try:
+            super().__init__(
+                model_state=model_state,
+                arguments=arguments,
+                dataset_train=train_dataset,
+                dataset_eval=eval_dataset,
+                data_collator=None,
+                processing_class=processing_class,
+            )
+        finally:
+            self._resume_ref_meta = None
 
     def _effective_reference_free(self) -> bool:
         return bool(self.arguments.reference_free and not self.arguments.force_use_ref_model)
@@ -319,6 +336,80 @@ class DPOTrainer(PreferenceTrainerMixin, RefLogprobPrecomputerMixin, Trainer):
         if self.arguments.sync_ref_model:
             batch = {k: v for k, v in batch.items() if k not in _REF_LOGP_KEYS}
         return batch, infos
+
+    def _save_state(
+        self,
+        state: EasyDeLState,
+        save_directory: str | None = None,
+        *args,
+        merge_lora_before_save: bool = False,
+        **kwargs,
+    ) -> str:
+        """Save policy state and, when ``sync_ref_model=True``, persist ``reference_state``."""
+        directory = super()._save_state(
+            state,
+            save_directory,
+            *args,
+            merge_lora_before_save=merge_lora_before_save,
+            **kwargs,
+        )
+        if bool(getattr(self.arguments, "sync_ref_model", False)) and getattr(self, "reference_state", None) is not None:
+            ref_directory = ePath(directory) / "reference_state"
+            self.reference_state.save_state(
+                save_directory=ref_directory,
+                float_dtype=self.reference_state.model.param_dtype,
+                save_optimizer=False,
+                merge_lora_before_save=False,
+            )
+        return directory
+
+    def _load_auxiliary_states(self, checkpoint_path: str) -> None:
+        """Restore persisted ``reference_state`` on resume when ``sync_ref_model=True``."""
+        if not bool(getattr(self.arguments, "sync_ref_model", False)):
+            return
+        ref_directory = ePath(checkpoint_path) / "reference_state"
+        if not ref_directory.exists():
+            logger.warning(
+                "Resuming `sync_ref_model=True` DPO checkpoint at %s without a saved `reference_state` subdirectory; "
+                "keeping the newly initialized reference model state.",
+                checkpoint_path,
+            )
+            return
+        meta = getattr(self, "_resume_ref_meta", None)
+        if meta is None:
+            model_ref = getattr(getattr(self, "reference_state", None), "model", None) or getattr(
+                getattr(self, "model_state", None), "model", None
+            )
+            if model_ref is None:
+                return
+            meta = {
+                "dtype": model_ref.dtype,
+                "param_dtype": model_ref.param_dtype,
+                "precision": model_ref.precision,
+                "partition_axis": model_ref.config.partition_axis,
+                "sharding_axis_names": model_ref.config.sharding_axis_names,
+                "sharding_axis_dims": model_ref.config.sharding_axis_dims,
+                "sharding_dcn_axis_dims": model_ref.config.sharding_dcn_axis_dims,
+                "model_task": model_ref.model_task,
+            }
+        loaded_ref = EasyDeLState.load_state(
+            load_directory=str(ref_directory),
+            dtype=meta["dtype"],
+            param_dtype=meta["param_dtype"],
+            precision=meta["precision"],
+            auto_shard_model=True,
+            partition_axis=meta["partition_axis"],
+            sharding_axis_names=meta["sharding_axis_names"],
+            sharding_axis_dims=meta["sharding_axis_dims"],
+            sharding_dcn_axis_dims=meta["sharding_dcn_axis_dims"],
+            model_task=meta["model_task"],
+            verbose=False,
+        )
+        loaded_ref = drop_optimizer_state(loaded_ref)
+        if getattr(self.arguments, "disable_dropout", False):
+            (loaded_ref,) = self._disable_state_dropout(loaded_ref)
+        self.reference_state = loaded_ref
+        logger.info("Restored DPO `reference_state` from %s.", ref_directory)
 
     def on_step_end(self, state: EasyDeLState, metrics: MetricsType, step: int) -> tuple[EasyDeLState, MetricsType]:
         """Sync the reference model from the policy at the configured TR-DPO cadence."""

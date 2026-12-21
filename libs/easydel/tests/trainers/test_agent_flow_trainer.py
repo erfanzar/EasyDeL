@@ -817,8 +817,7 @@ def test_agent_flow_rloo_excludes_self_and_failed_siblings():
 
 _ADV_REWARDS = np.asarray([1.0, 3.0, 0.0, 5.0, 2.0, 0.0], dtype=np.float32)
 _ADV_VALID = np.asarray([1.0, 1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32)
-_SQRT_2_3 = float(np.sqrt(2.0 / 3.0))
-_BATCH_REF = (np.asarray([1.0, 3.0, 5.0]) - 3.0) / (np.std([1.0, 3.0, 5.0]) + 1e-4)
+_BATCH_STD = float(np.std([1.0, 3.0, 5.0]))
 
 
 @pytest.mark.cpu_ok
@@ -826,12 +825,13 @@ _BATCH_REF = (np.asarray([1.0, 3.0, 5.0]) - 3.0) / (np.std([1.0, 3.0, 5.0]) + 1e
     ("scale_rewards", "expected"),
     [
         # Group 0: valid rewards [1, 3] -> mean 2, std 1; failed row gets 0 and never enters the stats.
-        # Group 1 has a single valid row -> zero advantage for the whole group.
+        # Group 1 has a single valid row -> zero advantage for the whole group (matching GRPOTrainer).
         ("group", [-1.0 / 1.0001, 1.0 / 1.0001, 0.0, 0.0, 0.0, 0.0]),
         (True, [-1.0 / 1.0001, 1.0 / 1.0001, 0.0, 0.0, 0.0, 0.0]),
-        ("batch", [_BATCH_REF[0], _BATCH_REF[1], 0.0, _BATCH_REF[2], 0.0, 0.0]),
-        # Group-centred valid rows [-1, 1, 0] (row 3 alone in its group) -> batch mean 0, std sqrt(2/3).
-        ("batch_advantage", [-1.0 / (_SQRT_2_3 + 1e-4), 1.0 / (_SQRT_2_3 + 1e-4), 0.0, 0.0, 0.0, 0.0]),
+        # Group-centered valid rows [-1, 1] scaled by batch valid-reward std (singleton group 1 stays 0).
+        ("batch", [-1.0 / (_BATCH_STD + 1e-4), 1.0 / (_BATCH_STD + 1e-4), 0.0, 0.0, 0.0, 0.0]),
+        # Group-centered multi-valid rows [-1, 1] (singleton group 1 excluded from stats) -> std 1.0.
+        ("batch_advantage", [-1.0 / 1.0001, 1.0 / 1.0001, 0.0, 0.0, 0.0, 0.0]),
         ("none", [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
         (False, [-1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
     ],

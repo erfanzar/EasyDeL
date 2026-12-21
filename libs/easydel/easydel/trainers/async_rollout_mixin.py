@@ -103,6 +103,7 @@ class AsyncRolloutMixin:
     """
 
     supports_async_rollout: tp.ClassVar[bool] = True
+    supports_local_data_lane_batch: tp.ClassVar[bool] = False
     emit_legacy_async_grpo_metrics: tp.ClassVar[bool] = False
 
     def _optimizer_steps_per_rollout(self) -> int:
@@ -511,9 +512,16 @@ class AsyncRolloutMixin:
                 "to prevent concurrent JAX/eSurge collective-order deadlocks.",
                 int(jax.process_count()),
             )
-        # (future, raw batch, data time, sync time, anchor policy step, ref sync generation)
-        pending_rollouts: deque[tuple[concurrent.futures.Future, dict[str, object], float, float, int, int]] = deque()
-        active_reuse_batches: deque[tuple[dict[str, jax.Array], dict[str, float | int | str], int, float, int]] = deque()
+        # (future, raw batch, data time, sync time, anchor policy step, ref sync generation, bucket idx)
+        pending_rollouts: deque[
+            tuple[concurrent.futures.Future, dict[str, object], float, float, int, int, int | None]
+        ] = deque()
+        # (batch, infos, produced_at_step, pre_time, ref_generation, bucket_idx)
+        active_reuse_batches: deque[
+            tuple[dict[str, jax.Array], dict[str, float | int | str], int, float, int, int | None]
+        ] = deque()
+        # Deferred raw batches from stale-drop events waiting for normal deadline-gated re-admission.
+        retry_batches: deque[tuple[dict[str, object], float, int | None]] = deque()
         ref_sync_generation = 0
         admission_deferred = 0
         stale_dropped = 0
@@ -524,12 +532,64 @@ class AsyncRolloutMixin:
         )
 
         has_buckets = bool(getattr(self, "_has_buckets", False)) and getattr(self, "_bucket_rule", None) is not None
+        fetch_lock = threading.Lock()
+        max_consecutive_skips_cfg = getattr(self.arguments, "max_consecutive_skipped_steps", None)  # type: ignore[attr-defined]
+        max_consecutive_skips = (
+            max(int(max_consecutive_skips_cfg), 1)
+            if max_consecutive_skips_cfg is not None
+            else max(min(int(self.max_training_steps), 100), 10)  # type: ignore[attr-defined]
+        )
+        consecutive_skipped_steps = 0
+        latest_step_ref = [int(jax.device_get(state.step))]
 
-        def fetch_batch(target_step: int | None = None) -> tuple[dict[str, object], float]:
+        def fetch_batch(target_step: int | None = None) -> tuple[dict[str, object], float, int | None]:
             nonlocal train_iter
-            with capture_time() as data_collection_time:
+            bucket_idx: int | None = None
+            with fetch_lock:
+                with capture_time() as data_collection_time:
+                    if has_buckets:
+                        bi = self._bucket_rule.select(0 if target_step is None else int(target_step))  # type: ignore[attr-defined]
+                        bucket_idx = int(bi)
+                        bucket_loader = self._bucket_loaders[bi]  # type: ignore[attr-defined]
+                        bucket_collator = self._bucket_collators[bi]  # type: ignore[attr-defined]
+                        if steps_per_generation <= 1 or not callable(concat_chunks):
+                            raw_batch, self._bucket_iters[bi] = self._get_next_batch(  # type: ignore[attr-defined]
+                                self._bucket_iters[bi],  # type: ignore[attr-defined]
+                                bucket_loader,
+                            )
+                            collated = bucket_collator(raw_batch)
+                        else:
+                            chunks = []
+                            for _ in range(steps_per_generation):
+                                raw_chunk, self._bucket_iters[bi] = self._get_next_batch(  # type: ignore[attr-defined]
+                                    self._bucket_iters[bi],  # type: ignore[attr-defined]
+                                    bucket_loader,
+                                )
+                                chunks.append(bucket_collator(raw_chunk))
+                            collated = concat_chunks(chunks)
+                    elif steps_per_generation <= 1 or not callable(concat_chunks):
+                        raw_batch, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
+                        collated = data_collator(raw_batch)
+                    else:
+                        chunks = []
+                        for _ in range(steps_per_generation):
+                            raw_chunk, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
+                            chunks.append(data_collator(raw_chunk))
+                        collated = concat_chunks(chunks)
+            return collated, float(data_collection_time()), bucket_idx
+
+        def fetch_extra_fresh_batch() -> dict[str, object]:
+            """Thread-safe fresh-prompt batch fetcher for DAPO dynamic sampling in async mode."""
+            nonlocal train_iter
+            flags = self.__dict__.get("_async_rollout_thread_flags")
+            active_bucket_idx = getattr(flags, "bucket_idx", None) if flags is not None else None
+            with fetch_lock:
                 if has_buckets:
-                    bi = self._bucket_rule.select(0 if target_step is None else int(target_step))  # type: ignore[attr-defined]
+                    bi = (
+                        int(active_bucket_idx)
+                        if active_bucket_idx is not None
+                        else self._bucket_rule.select(int(latest_step_ref[0]))  # type: ignore[attr-defined]
+                    )
                     bucket_loader = self._bucket_loaders[bi]  # type: ignore[attr-defined]
                     bucket_collator = self._bucket_collators[bi]  # type: ignore[attr-defined]
                     if steps_per_generation <= 1 or not callable(concat_chunks):
@@ -537,30 +597,27 @@ class AsyncRolloutMixin:
                             self._bucket_iters[bi],  # type: ignore[attr-defined]
                             bucket_loader,
                         )
-                        collated = bucket_collator(raw_batch)
-                    else:
-                        chunks = []
-                        for _ in range(steps_per_generation):
-                            raw_chunk, self._bucket_iters[bi] = self._get_next_batch(  # type: ignore[attr-defined]
-                                self._bucket_iters[bi],  # type: ignore[attr-defined]
-                                bucket_loader,
-                            )
-                            chunks.append(bucket_collator(raw_chunk))
-                        collated = concat_chunks(chunks)
-                elif steps_per_generation <= 1 or not callable(concat_chunks):
-                    raw_batch, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
-                    collated = data_collator(raw_batch)
-                else:
+                        return bucket_collator(raw_batch)
                     chunks = []
                     for _ in range(steps_per_generation):
-                        raw_chunk, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
-                        chunks.append(data_collator(raw_chunk))
-                    collated = concat_chunks(chunks)
-            return collated, float(data_collection_time())
+                        raw_chunk, self._bucket_iters[bi] = self._get_next_batch(  # type: ignore[attr-defined]
+                            self._bucket_iters[bi],  # type: ignore[attr-defined]
+                            bucket_loader,
+                        )
+                        chunks.append(bucket_collator(raw_chunk))
+                    return concat_chunks(chunks)
+                if steps_per_generation <= 1 or not callable(concat_chunks):
+                    raw_batch, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
+                    return data_collator(raw_batch)
+                chunks = []
+                for _ in range(steps_per_generation):
+                    raw_chunk, train_iter = self._get_next_batch(train_iter, train_dataset)  # type: ignore[attr-defined]
+                    chunks.append(data_collator(raw_chunk))
+                return concat_chunks(chunks)
 
         def wait_for_inflight_rollouts() -> None:
             """Wait for currently queued/running rollouts to finish without discarding them."""
-            for future, _, _, _, _, _ in tuple(pending_rollouts):
+            for future, _, _, _, _, _, _ in tuple(pending_rollouts):
                 if not future.done():
                     future.result(timeout=rollout_timeout)
 
@@ -570,6 +627,7 @@ class AsyncRolloutMixin:
             rollout_state: EasyDeLState,
             rollout_batch: dict[str, object],
             produced_at_step: int,
+            bucket_idx: int | None = None,
         ) -> concurrent.futures.Future[AsyncRolloutResult]:
             submitted_futures.difference_update(future for future in tuple(submitted_futures) if future.done())
 
@@ -579,6 +637,7 @@ class AsyncRolloutMixin:
                     with _THREAD_FLAGS_LOCK:
                         flags = self.__dict__.setdefault("_async_rollout_thread_flags", threading.local())
                 flags.in_worker = True
+                flags.bucket_idx = bucket_idx
                 try:
                     return self._preprocess_async_rollout(
                         state=rollout_state,
@@ -587,6 +646,7 @@ class AsyncRolloutMixin:
                     )
                 finally:
                     flags.in_worker = False
+                    flags.bucket_idx = None
 
             future = executor.submit(_run_worker)
             submitted_futures.add(future)
@@ -668,9 +728,20 @@ class AsyncRolloutMixin:
                 after_futures(readers, release_rollout_snapshot)
 
             cleanup.callback(retire_workers)
+            prev_extra_fetch_fn = getattr(self, "_dynamic_sampling_fetch_batch_fn", None)
+            prev_eyvan_flag = getattr(self, "_async_loop_handles_eyvan_reclaim", False)
+            self._dynamic_sampling_fetch_batch_fn = fetch_extra_fresh_batch
+            self._async_loop_handles_eyvan_reclaim = True
+
+            def _restore_async_hooks():
+                self._dynamic_sampling_fetch_batch_fn = prev_extra_fetch_fn
+                self._async_loop_handles_eyvan_reclaim = prev_eyvan_flag
+
+            cleanup.callback(_restore_async_hooks)
             while True:
                 with capture_time() as iteration_time:
                     current_step = int(jax.device_get(state.step))
+                    latest_step_ref[0] = current_step
                     if current_step >= self.max_training_steps or current_step >= epoch_end_step:  # type: ignore[attr-defined]
                         break
                     if has_buckets:
@@ -687,6 +758,8 @@ class AsyncRolloutMixin:
                             ref_sync_generation += 1
                         del prev_ref_state, prev_ref_graphstate, curr_ref_state, curr_ref_graphstate
 
+                        rollout_bucket_idx: int | None = None
+                        is_reused_step = False
                         with capture_time() as rollout_wait_time:
                             if active_reuse_batches:
                                 (
@@ -695,7 +768,9 @@ class AsyncRolloutMixin:
                                     reused_produced_step,
                                     reused_pre_time,
                                     rollout_ref_generation,
+                                    rollout_bucket_idx,
                                 ) = active_reuse_batches.popleft()
+                                is_reused_step = True
                                 reused_infos = dict(reused_infos)
                                 reused_infos["generation_reused"] = 1
                                 reused_infos["generation_reuse_remaining"] = len(active_reuse_batches)
@@ -717,9 +792,13 @@ class AsyncRolloutMixin:
                                         pending_sync_time,
                                         _,
                                         rollout_ref_generation,
+                                        rollout_bucket_idx,
                                     ) = pending_rollouts.popleft()
                                 if pending_future is None:
-                                    pending_batch, pending_data_time = fetch_batch(current_step)
+                                    if retry_batches:
+                                        pending_batch, pending_data_time, rollout_bucket_idx = retry_batches.popleft()
+                                    else:
+                                        pending_batch, pending_data_time, rollout_bucket_idx = fetch_batch(current_step)
                                     # Never generate from a snapshot that is already past its deadline.
                                     snapshot_expired = (
                                         rollout_snapshot is not None
@@ -736,6 +815,7 @@ class AsyncRolloutMixin:
                                         rollout_state=snapshot.state,
                                         rollout_batch=pending_batch,
                                         produced_at_step=snapshot.policy_step,
+                                        bucket_idx=rollout_bucket_idx,
                                     )
                                 if not bool(getattr(self, "_async_grpo_train_compiled_once", False)):
                                     first_timeout = float(
@@ -764,6 +844,8 @@ class AsyncRolloutMixin:
                                             )
                                 else:
                                     rollout = pending_future.result(timeout=rollout_timeout)
+                        if has_buckets and rollout_bucket_idx is not None:
+                            self._bucket_for_step = rollout_bucket_idx
                         rollout_wait_seconds = float(rollout_wait_time())
                         rollout_sync_seconds = pending_sync_time
                         pending_sync_time = 0.0
@@ -775,15 +857,19 @@ class AsyncRolloutMixin:
                             # Cancel unstarted futures first before waiting on any
                             # running worker so queued tasks are not drained and wasted.
                             stale_dropped += 1
-                            queued_batches = []
+                            queued_batches: list[tuple[dict[str, object], float, int | None]] = []
                             queued_items = list(pending_rollouts)
                             pending_rollouts.clear()
-                            for future, _, _, _, _, _ in queued_items:
+                            for future, _, _, _, _, _, _ in queued_items:
                                 future.cancel()
-                            for future, queued_batch, data_time, _, _, _ in queued_items:
+                            for future, queued_batch, data_time, _, _, _, queued_bi in queued_items:
                                 if not future.cancelled():
                                     future.result(timeout=rollout_timeout)
-                                queued_batches.append((queued_batch, data_time))
+                                queued_batches.append((queued_batch, data_time, queued_bi))
+                            # Queue cancelled raw batches for normal deadline/admission-gated
+                            # rescheduling instead of blindly re-submitting all of them on one snapshot.
+                            for queued_entry in reversed(queued_batches):
+                                retry_batches.appendleft(queued_entry)
                             snapshot, resync_seconds = ensure_rollout_snapshot(
                                 state,
                                 current_step,
@@ -796,25 +882,20 @@ class AsyncRolloutMixin:
                                 rollout_state=snapshot.state,
                                 rollout_batch=tp.cast(dict[str, object], pending_batch),
                                 produced_at_step=snapshot.policy_step,
+                                bucket_idx=rollout_bucket_idx,
                             )
                             rollout = pending_future.result(timeout=rollout_timeout)
                             pending_future = None
                             rollout_staleness = 0
                             rollout_wait_seconds = 0.0
-                            for queued_batch, data_time in queued_batches:
-                                future = submit_rollout(
-                                    executor,
-                                    rollout_state=snapshot.state,
-                                    rollout_batch=queued_batch,
-                                    produced_at_step=snapshot.policy_step,
-                                )
-                                pending_rollouts.append(
-                                    (future, queued_batch, data_time, 0.0, snapshot.policy_step, ref_sync_generation)
-                                )
 
                         # Reused chunks have no raw pending batch to regenerate.
                         if rollout_staleness > max_staleness:
                             raise RuntimeError("Async rollout exceeded max_staleness before its final update.")
+                        if not is_reused_step:
+                            admit_hook = getattr(self, "_on_async_rollout_admitted", None)
+                            if callable(admit_hook):
+                                rollout = admit_hook(rollout)
                         # Enqueue any additional minibatches produced for steps_per_generation / num_iterations.
                         if len(rollout.minibatches) > 1:
                             for extra_mb in rollout.minibatches[1:]:
@@ -825,6 +906,7 @@ class AsyncRolloutMixin:
                                         int(rollout.produced_at_step),
                                         float(rollout.preprocessing_time),
                                         rollout_ref_generation,
+                                        rollout_bucket_idx,
                                     )
                                 )
 
@@ -878,16 +960,28 @@ class AsyncRolloutMixin:
                                 if next_lag > sync_lag_cap:
                                     rollout_sync_seconds += sync_time
                                     break
-                                next_batch, data_time = fetch_batch(next_unscheduled_step)
+                                if retry_batches:
+                                    next_batch, data_time, next_bucket_idx = retry_batches.popleft()
+                                else:
+                                    next_batch, data_time, next_bucket_idx = fetch_batch(next_unscheduled_step)
                                 next_data_time += data_time
                                 future = submit_rollout(
                                     executor,
                                     rollout_state=snapshot.state,
                                     rollout_batch=next_batch,
                                     produced_at_step=snapshot.policy_step,
+                                    bucket_idx=next_bucket_idx,
                                 )
                                 pending_rollouts.append(
-                                    (future, next_batch, data_time, sync_time, snapshot.policy_step, ref_sync_generation)
+                                    (
+                                        future,
+                                        next_batch,
+                                        data_time,
+                                        sync_time,
+                                        snapshot.policy_step,
+                                        ref_sync_generation,
+                                        next_bucket_idx,
+                                    )
                                 )
                                 scheduled_lookahead += 1
 
@@ -939,6 +1033,7 @@ class AsyncRolloutMixin:
                     ):
                         step_batch = refresh_ref(dict(step_batch))
 
+                    prev_step = current_step
                     with self.train_tracker.trace_compilation():  # type: ignore[attr-defined]
                         with capture_time() as execution_time:
                             state, metrics, run_exception = self._execute_preprocessed_train_step(
@@ -947,7 +1042,10 @@ class AsyncRolloutMixin:
                                 informations=rollout.informations,
                             )
                             metrics.execution_time = execution_time()
-                            current_step = int(jax.device_get(state.step))
+                            new_step = int(jax.device_get(state.step))
+                    step_skipped = new_step == prev_step
+                    current_step = new_step
+                    latest_step_ref[0] = current_step
                     self._async_grpo_train_compiled_once = True
                     if run_exception is not None:
                         if pending_future is not None:
@@ -956,12 +1054,75 @@ class AsyncRolloutMixin:
 
                     self._maybe_start_profiler(current_step)  # type: ignore[attr-defined]
                     try:
+                        metrics = self.apply_training_hooks(metrics=metrics)  # type: ignore[attr-defined]
+                        if step_skipped:
+                            on_step_skipped = getattr(self, "on_step_skipped", None)
+                            if callable(on_step_skipped):
+                                state, metrics = on_step_skipped(state=state, metrics=metrics, step=current_step)
+                                self.model_state = state
+                            other_metrics = getattr(metrics, "other_metrics", None) or {}
+                            scalar_fn = getattr(self, "_metric_scalar_to_float", None)
+
+                            def _to_f(val: object, _scalar_fn=scalar_fn) -> float:
+                                if callable(_scalar_fn):
+                                    return float(_scalar_fn(val))
+                                return float(jax.device_get(val))
+
+                            off_policy_skipped_raw = other_metrics.get("off_policy/step_skipped")
+                            off_policy_skipped = (
+                                off_policy_skipped_raw is not None and _to_f(off_policy_skipped_raw) > 0.0
+                            )
+                            skip_log_metrics = {
+                                k: _to_f(v)
+                                for k, v in other_metrics.items()
+                                if isinstance(k, str) and k.startswith("off_policy/")
+                            }
+                            if skip_log_metrics:
+                                self.log_metrics(  # type: ignore[attr-defined]
+                                    metrics=skip_log_metrics,
+                                    pbar=pbar,
+                                    step=current_step,
+                                    mode="train",
+                                    update_progress=False,
+                                )
+                            if self._should_save_tpu_preemption_checkpoint(current_step):  # type: ignore[attr-defined]
+                                wait_for_inflight_rollouts()
+                                self._save_tpu_preemption_checkpoint(state=state, step=current_step)  # type: ignore[attr-defined]
+                                return state, EasyDeLPreemptionSignal("TPU preemption checkpoint saved"), train_iter
+                            check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
+                            if callable(check_eyvan_reclaim):
+                                eyvan_notice = check_eyvan_reclaim(current_step)
+                                if eyvan_notice is not None:
+                                    wait_for_inflight_rollouts()
+                                    handle_reclaim = getattr(self, "_handle_eyvan_reclaim_preemption", None)
+                                    reclaim_signal = (
+                                        handle_reclaim(state=state, step=current_step, notice=eyvan_notice)
+                                        if callable(handle_reclaim)
+                                        else EasyDeLPreemptionSignal("Eyvan reclaim requested")
+                                    )
+                                    return state, reclaim_signal, train_iter
+                            consecutive_skipped_steps += 1
+                            skip_reason = "off-policy gated" if off_policy_skipped else "non-finite"
+                            logger.warning(
+                                "Skipping %s optimizer update at step %d in async loop "
+                                "(consecutive skipped updates: %d/%d).",
+                                skip_reason,
+                                current_step,
+                                consecutive_skipped_steps,
+                                max_consecutive_skips,
+                            )
+                            if consecutive_skipped_steps >= max_consecutive_skips:
+                                raise EasyDeLBreakRequest(
+                                    f"Aborting async training after {consecutive_skipped_steps} consecutive skipped "
+                                    f"{skip_reason} updates at step {current_step}."
+                                )
+                            continue
+                        consecutive_skipped_steps = 0
                         mean_loss, mean_accuracy = metrics_tracker.update(
                             loss=metrics.loss,
                             accuracy=metrics.accuracy,
                             step=current_step,
                         )
-                        metrics = self.apply_training_hooks(metrics=metrics)  # type: ignore[attr-defined]
                         train_metrics = step_metrics.calculate(
                             metrics=metrics,
                             current_step=current_step,
@@ -1010,8 +1171,21 @@ class AsyncRolloutMixin:
                                 mode="train",
                             )
                         if self._should_save_tpu_preemption_checkpoint(current_step):  # type: ignore[attr-defined]
+                            wait_for_inflight_rollouts()
                             self._save_tpu_preemption_checkpoint(state=state, step=current_step)  # type: ignore[attr-defined]
                             return state, EasyDeLPreemptionSignal("TPU preemption checkpoint saved"), train_iter
+                        check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
+                        if callable(check_eyvan_reclaim):
+                            eyvan_notice = check_eyvan_reclaim(current_step)
+                            if eyvan_notice is not None:
+                                wait_for_inflight_rollouts()
+                                handle_reclaim = getattr(self, "_handle_eyvan_reclaim_preemption", None)
+                                reclaim_signal = (
+                                    handle_reclaim(state=state, step=current_step, notice=eyvan_notice)
+                                    if callable(handle_reclaim)
+                                    else EasyDeLPreemptionSignal("Eyvan reclaim requested")
+                                )
+                                return state, reclaim_signal, train_iter
                         with capture_time() as weight_distribution_time:
                             self.log_weight_distribution(state=state, step=current_step)  # type: ignore[attr-defined]
                         with capture_time() as watchers_time:

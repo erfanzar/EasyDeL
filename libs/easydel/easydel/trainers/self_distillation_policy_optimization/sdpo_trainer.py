@@ -112,6 +112,8 @@ def _build_feedback_separator(
         if env_feedback
         else ""
     )
+    if not sol_text and not fb_text:
+        return ""
     return _format_sdpo_template(reprompt_template, solution=sol_text, feedback=fb_text)
 
 
@@ -184,12 +186,22 @@ class SDPOTrainer(GRPOTrainer):
         )
 
     @property
+    def _uses_ref_teacher(self) -> bool:
+        return (
+            self._uses_ema_teacher
+            or (
+                bool(getattr(self.arguments, "generate_from_teacher", False))
+                and getattr(self, "ref_state", None) is not None
+            )
+        )
+
+    @property
     def _train_shared_fn_extra_args(self) -> tuple[tp.Any, ...]:
-        return (self.ref_state,) if self._uses_ema_teacher else ()
+        return (self.ref_state,) if self._uses_ref_teacher else ()
 
     @property
     def _eval_shared_fn_extra_args(self) -> tuple[tp.Any, ...]:
-        if not self._uses_ema_teacher:
+        if not self._uses_ref_teacher:
             return ()
         gdef = getattr(self, "_eval_ref_graphdef", None)
         return (
@@ -287,9 +299,9 @@ class SDPOTrainer(GRPOTrainer):
             args.distillation_is_clip,
             bool(args.distillation_add_tail),
         )
-        uses_ema = self._uses_ema_teacher
-        step_fn = _sdpo_step_with_teacher_state if uses_ema else sdpo_step
-        static_argnames = tuple(range(3, 22)) if uses_ema else tuple(range(2, 21))
+        uses_ref_teacher = self._uses_ref_teacher
+        step_fn = _sdpo_step_with_teacher_state if uses_ref_teacher else sdpo_step
+        static_argnames = tuple(range(3, 22)) if uses_ref_teacher else tuple(range(2, 21))
         self._train_shared_fn_static_args = (
             self.num_generations,
             *shared_prefix,
@@ -307,12 +319,12 @@ class SDPOTrainer(GRPOTrainer):
 
         train_in = (
             (self.state_shardings, empty_sharding, self.ref_state.shardings)
-            if uses_ema
+            if uses_ref_teacher
             else (self.state_shardings, empty_sharding)
         )
         eval_in = (
             (self.eval_state_shardings, empty_sharding, self._eval_shared_fn_extra_args[0].shardings)
-            if uses_ema
+            if uses_ref_teacher
             else (self.eval_state_shardings, empty_sharding)
         )
         self._runtime_trace("train.compile_wrapper.begin")
@@ -360,9 +372,19 @@ class SDPOTrainer(GRPOTrainer):
         return _resolve_feedback_template_kwargs(getattr(self, "arguments", None))
 
     def _get_self_feedback(
-        self, completions: list[str], rewards: jax.Array, generation_factor: int
+        self,
+        completions: list[str],
+        rewards: jax.Array,
+        generation_factor: int,
+        *,
+        eligible_demo_mask: np.ndarray | None = None,
     ) -> tuple[list[str], list[str]]:
-        rewards_np = np.asarray(jax.device_get(rewards))
+        rewards_np = np.asarray(jax.device_get(rewards), dtype=np.float64)
+        elig_np = (
+            np.asarray(eligible_demo_mask, dtype=bool)
+            if eligible_demo_mask is not None
+            else np.ones(rewards_np.shape, dtype=bool)
+        )
         args = getattr(self, "arguments", None)
         threshold = float(getattr(args, "success_reward_threshold", 0.0))
         use_succ = bool(getattr(args, "use_successful_as_teacher", True))
@@ -370,11 +392,16 @@ class SDPOTrainer(GRPOTrainer):
         feedback_texts: list[str] = []
         for i in range(len(completions) // generation_factor):
             sl = slice(i * generation_factor, (i + 1) * generation_factor)
-            grp_c, grp_r = completions[sl], rewards_np[sl]
-            best = int(np.argmax(grp_r))
-            sol = grp_c[best] if (use_succ and grp_r[best] > threshold) else None
+            grp_c, grp_r, grp_elig = completions[sl], rewards_np[sl], elig_np[sl]
+            valid_demo = grp_elig & np.isfinite(grp_r)
+            sol: str | None = None
+            if use_succ and np.any(valid_demo):
+                masked_r = np.where(valid_demo, grp_r, -np.inf)
+                best = int(np.argmax(masked_r))
+                if masked_r[best] > threshold:
+                    sol = grp_c[best]
             for j in range(generation_factor):
-                ok = bool(grp_r[j] > threshold)
+                ok = bool(valid_demo[j] and grp_r[j] > threshold)
                 feedback_texts.append(
                     _build_feedback_separator(
                         is_successful=ok, env_feedback="", correct_solution=None if ok else sol, **tpl_kw
@@ -387,11 +414,23 @@ class SDPOTrainer(GRPOTrainer):
         return self.feedback_func is not None
 
     def _get_rich_feedback(
-        self, completion_prompts: list, completions: list, rewards: jax.Array, generation_factor: int | None = None
+        self,
+        completion_prompts: list,
+        completions: list,
+        rewards: jax.Array,
+        generation_factor: int | None = None,
+        *,
+        eligible_demo_mask: np.ndarray | None = None,
     ) -> list[str]:
         if not completions or not completion_prompts:
             return []
-        rewards_list = [float(r) for r in jax.device_get(rewards)]
+        rewards_np = np.asarray(jax.device_get(rewards), dtype=np.float64)
+        rewards_list = [float(r) for r in rewards_np]
+        elig_np = (
+            np.asarray(eligible_demo_mask, dtype=bool)
+            if eligible_demo_mask is not None
+            else np.ones(rewards_np.shape, dtype=bool)
+        )
         args = getattr(self, "arguments", None)
         threshold = float(getattr(args, "success_reward_threshold", 0.0))
         include_env = bool(getattr(args, "include_environment_feedback", True))
@@ -409,13 +448,17 @@ class SDPOTrainer(GRPOTrainer):
             g_sz = int(generation_factor)
             for start in range(0, len(rewards_list), g_sz):
                 end = min(start + g_sz, len(rewards_list))
-                best = max(range(end - start), key=rewards_list[start:end].__getitem__)
-                if rewards_list[start + best] > threshold:
-                    group_sols[start:end] = [str(completions[start + best])] * (end - start)
+                grp_r = rewards_np[start:end]
+                grp_valid = elig_np[start:end] & np.isfinite(grp_r)
+                if np.any(grp_valid):
+                    masked_r = np.where(grp_valid, grp_r, -np.inf)
+                    best = int(np.argmax(masked_r))
+                    if masked_r[best] > threshold:
+                        group_sols[start:end] = [str(completions[start + best])] * (end - start)
 
         return [
             _build_feedback_separator(
-                is_successful=(ok := reward > threshold),
+                is_successful=(ok := bool(elig_np[idx] and np.isfinite(reward) and reward > threshold)),
                 env_feedback=(raw_fb or "")
                 if (include_env and not (fb_only_no_sol and (None if ok else group_sols[idx]) is not None))
                 else "",
@@ -481,7 +524,9 @@ class SDPOTrainer(GRPOTrainer):
             if combined.size > 0:
                 out_ids[row, target_len - combined.size :] = combined
                 out_mask[row, target_len - combined.size :] = 1
-        return jnp.asarray(out_ids), jnp.asarray(out_mask)
+        from .._shared.rollout_consistency import match_array_sharding
+
+        return match_array_sharding(prompt_ids, out_ids), match_array_sharding(prompt_mask, out_mask)
 
     def _ensure_non_empty_prompts(
         self, prompt_ids: jax.Array, prompt_mask: jax.Array
@@ -600,7 +645,12 @@ class SDPOTrainer(GRPOTrainer):
                 prompt_count=prompt_ids.shape[0],
                 completion_count=prompt_ids.shape[0] * gen_factor,
             )
-            rewards_per_func = jnp.full((prompt_ids.shape[0] * gen_factor, len(self.reward_funcs)), jnp.nan, dtype="f4")
+            from .._shared.rollout_consistency import match_array_sharding
+
+            rewards_per_func = match_array_sharding(
+                completion_ids,
+                np.full((prompt_ids.shape[0] * gen_factor, len(self.reward_funcs)), np.nan, dtype=np.float32),
+            )
             with capture_time() as rew_t:
                 for i, (rf, r_proc) in enumerate(zip(self.reward_funcs, self.reward_processing_classes, strict=True)):
                     if isinstance(rf, EasyDeLState):
@@ -646,20 +696,39 @@ class SDPOTrainer(GRPOTrainer):
                             batch=reward_batch,
                         )
                         rew = jnp.array([v if v is not None else jnp.nan for v in rf(**kw)], dtype="f4")
-                    rewards_per_func = rewards_per_func.at[:, i].set(rew.reshape(-1))
+                    rew_aligned = match_array_sharding(rewards_per_func, rew.reshape(-1), dtype=jnp.float32)
+                    rewards_per_func = rewards_per_func.at[:, i].set(rew_aligned)
             check_reward_rows(self, rewards_per_func)
             rewarding_time = rew_t()
 
-            rewards = jnp.nansum(rewards_per_func * self.reward_weights[None, :], axis=1)
+            all_nan_rows = jnp.all(jnp.isnan(rewards_per_func), axis=1)
+            reward_weights = match_array_sharding(rewards_per_func, self.reward_weights, dtype=jnp.float32)
+            rewards = jnp.where(
+                all_nan_rows,
+                jnp.nan,
+                jnp.nansum(rewards_per_func * reward_weights[None, :], axis=1),
+            )
+            if bool(jax.device_get(jnp.any(all_nan_rows))):
+                all_nan_aligned = match_array_sharding(completion_mask, all_nan_rows, dtype=jnp.bool_)
+                completion_mask = jnp.where(all_nan_aligned[:, None], 0, completion_mask)
+            has_active_np = np.asarray(jax.device_get(jnp.sum(completion_mask > 0, axis=1) > 0), dtype=bool)
+            finite_rewards_np = np.isfinite(np.asarray(jax.device_get(rewards), dtype=np.float32))
+            eligible_demo_mask = has_active_np & finite_rewards_np
             feedback_texts = (
                 self._get_rich_feedback(
                     completion_prompts=completion_prompts,
                     completions=comp_texts,
                     rewards=rewards,
                     generation_factor=gen_factor,
+                    eligible_demo_mask=eligible_demo_mask,
                 )
                 if self._uses_rich_feedback
-                else self._get_self_feedback(completions=comp_texts, rewards=rewards, generation_factor=gen_factor)[0]
+                else self._get_self_feedback(
+                    completions=comp_texts,
+                    rewards=rewards,
+                    generation_factor=gen_factor,
+                    eligible_demo_mask=eligible_demo_mask,
+                )[0]
             )
             self._maybe_warn_diagnostics(feedback_texts, rewards)
 
@@ -712,7 +781,13 @@ class SDPOTrainer(GRPOTrainer):
             old_logps = self._all_gather(old_logps) if old_logps is not None else None
             teacher_ids, teacher_mask = self._all_gather(teacher_ids), self._all_gather(teacher_mask)
             rewards_per_func = self._all_gather(rewards_per_func)
-            gathered_rewards = jnp.nansum(rewards_per_func * self.reward_weights[None, :], axis=1)
+            gathered_all_nan = jnp.all(jnp.isnan(rewards_per_func), axis=1)
+            gathered_reward_weights = match_array_sharding(rewards_per_func, self.reward_weights, dtype=jnp.float32)
+            gathered_rewards = jnp.where(
+                gathered_all_nan,
+                jnp.nan,
+                jnp.nansum(rewards_per_func * gathered_reward_weights[None, :], axis=1),
+            )
             ref_per_token_logps = self._all_gather(ref_per_token_logps) if ref_per_token_logps is not None else None
 
         metrics_dict: dict[str, float | int | str] = {

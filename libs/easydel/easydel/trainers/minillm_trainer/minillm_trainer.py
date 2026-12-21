@@ -123,6 +123,19 @@ class MiniLLMTrainer(GRPOTrainer):
             raise TypeError(f"arguments must be MiniLLMConfig, got {type(arguments)}")
         if isinstance(teacher_model, str):
             reject_string_model_id(teacher_model, role="teacher model")
+        using_zero_reward_only = reward_funcs is None or (
+            reward_funcs is zero_reward_func
+            or (
+                isinstance(reward_funcs, (list, tuple))
+                and len(reward_funcs) > 0
+                and all(rf is zero_reward_func for rf in reward_funcs)
+            )
+        )
+        if getattr(arguments, "dynamic_sampling", False) and using_zero_reward_only:
+            raise ValueError(
+                "MiniLLMTrainer cannot enable `dynamic_sampling=True` when using only the default constant "
+                "`zero_reward_func`; supply non-constant `reward_funcs` or set `dynamic_sampling=False`."
+            )
         reward_funcs = strip_reward_state_optimizers(reward_funcs)
         super().__init__(
             arguments=arguments,

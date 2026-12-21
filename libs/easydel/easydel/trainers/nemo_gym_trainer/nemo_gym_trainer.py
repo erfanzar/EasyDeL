@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import pickle
 import typing as tp
 from collections.abc import Mapping
@@ -30,6 +31,7 @@ from easydel.utils import Registry
 
 from .._shared.environment import ToolEnvWrapper
 from ..group_relative_policy_optimization import GRPOTrainer
+from ..group_relative_policy_optimization.grpo_trainer import _feedback_unscorable
 from ..training_utils import filter_kwargs_for_callable
 from ._fn import (
     _as_mapping,
@@ -438,6 +440,7 @@ class NeMoGymTrainer(GRPOTrainer):
                     max_tool_calls_per_step=self.arguments.max_tool_calls_per_step,
                 )
             try:
+                reset_result: object | None = None
                 reset = getattr(env, "reset", None)
                 if callable(reset):
                     if isinstance(env, ToolEnvWrapper):
@@ -447,7 +450,7 @@ class NeMoGymTrainer(GRPOTrainer):
                                 inner_reset,
                                 {"metadata": metadata_rows[idx], "agent_ref": agent_refs[idx]},
                             )
-                            env.reset(**reset_payload)
+                            reset_result = env.reset(**reset_payload)
                         else:
                             env._tool_calls_this_step = 0
                             env._reset_tools()
@@ -456,7 +459,37 @@ class NeMoGymTrainer(GRPOTrainer):
                             reset,
                             {"metadata": metadata_rows[idx], "agent_ref": agent_refs[idx]},
                         )
-                        reset(**reset_payload)
+                        reset_result = reset(**reset_payload)
+
+                reset_info: dict[str, object] = {}
+                if isinstance(reset_result, tuple) and len(reset_result) == 2:
+                    reset_info = _as_mapping(reset_result[1])
+                elif isinstance(reset_result, dict):
+                    reset_info = _as_mapping(reset_result.get("info"))
+                    if "env_error" in reset_result or "discard" in reset_result:
+                        reset_info = {
+                            **reset_info,
+                            **{k: reset_result[k] for k in ("env_error", "discard") if k in reset_result},
+                        }
+                elif reset_result is not None:
+                    reset_info = _as_mapping(getattr(reset_result, "info", None))
+
+                if _feedback_unscorable(reset_result) or bool(reset_info.get("discard") or reset_info.get("env_error")):
+                    reset_obs = (
+                        reset_result[0]
+                        if isinstance(reset_result, tuple) and len(reset_result) >= 1
+                        else (
+                            reset_result.get("observation", "")
+                            if isinstance(reset_result, dict)
+                            else getattr(reset_result, "observation", "")
+                        )
+                    )
+                    observations.append(reset_obs)
+                    rewards.append(float("nan"))
+                    terminated.append(True)
+                    truncated.append(False)
+                    infos.append(reset_info)
+                    continue
 
                 step_with_tool_calls = getattr(env, "step_with_tool_calls", None)
                 if callable(step_with_tool_calls):
@@ -473,8 +506,17 @@ class NeMoGymTrainer(GRPOTrainer):
                     step_result = runner(action_text)
 
                 observation, reward, done, is_truncated, info = _normalize_step_result(step_result)
+                step_unscorable = (
+                    _feedback_unscorable(step_result)
+                    or bool(info.get("discard") or info.get("env_error"))
+                    or not math.isfinite(float(reward))
+                )
                 observations.append(observation)
-                rewards.append(float(reward) * float(self.arguments.environment_reward_weight))
+                rewards.append(
+                    float("nan")
+                    if step_unscorable
+                    else float(reward) * float(self.arguments.environment_reward_weight)
+                )
                 terminated.append(done)
                 truncated.append(is_truncated)
                 infos.append(info)

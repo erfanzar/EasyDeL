@@ -1097,18 +1097,19 @@ def make_scheduled_module_binder(
     if binder_fn is not None and binder_fn is not bind_scheduled_module:
         raw_state = getattr(call, "state", None)
         state_shell = make_scheduled_state_shell(call) if raw_state is not None else None
-        detached_bound = {straight_through_field: straight_through} if straight_through is not None else {}
         call_shell = ScheduledStepCall(
             step_fn=getattr(call, "step_fn", None),
             state=state_shell,
             batch={},
             args=(),
             kwargs={},
-            bound_arguments=detached_bound,
+            bound_arguments={},
             schedule=schedule,
         )
 
         def _bind_override(tree: tp.Any) -> tp.Any:
+            if straight_through is not None:
+                tree = straight_through(tree)
             return binder_fn(call_shell, tree)
 
         return _bind_override
@@ -2427,6 +2428,36 @@ def compile_trainer_step(
     # SPMD mesh. Honor TrainingArguments' contract: ignore it in that case.
     if mesh is not None and not bool(getattr(mesh, "is_mpmd", False)):
         schedule = None
+    def _build_regular_jit() -> tp.Callable[..., tp.Any]:
+        from .batch_placement import release_batch_slot, replicated_batch_slot_spec, wrap_batch_placed
+
+        batch_spec = replicated_batch_slot_spec(arguments, mesh, in_shardings)
+        effective_in_shardings = release_batch_slot(in_shardings, batch_spec)
+
+        static_nums = _normalize_static_argnums(static_argnums)
+        kwargs = {
+            "mutable": mutable,
+            "static_argnums": static_argnums,
+            "static_argnames": static_argnames,
+            "donate_argnums": donate_argnums,
+            "donate_argnames": donate_argnames,
+            "keep_unused": keep_unused,
+            **jit_kwargs,
+        }
+        if arguments is not None:
+            _compiler_options = getattr(arguments, "xla_compiler_options", None)
+            if _compiler_options:
+                kwargs.setdefault("compiler_options", dict(_compiler_options))
+        if mesh is not None:
+            kwargs["mesh"] = mesh
+        if effective_in_shardings is not _UNSPECIFIED:
+            kwargs["in_shardings"] = effective_in_shardings
+        if out_shardings is not _UNSPECIFIED:
+            kwargs["out_shardings"] = out_shardings
+        compiled = spx.jit(fn, **kwargs)
+        compiled.static_argnums_ = static_nums
+        return wrap_batch_placed(compiled, batch_spec, mesh)
+
     scheduled_adapter = get_scheduled_loss_adapter(fn) if schedule is not None else None
     if scheduled_adapter is not None:
         scheduled_jit_kwargs = dict(jit_kwargs)
@@ -2442,41 +2473,14 @@ def compile_trainer_step(
             static_argnums=static_argnums,
             adapter=scheduled_adapter,
             jit_kwargs=scheduled_jit_kwargs,
+            eval_fallback_factory=_build_regular_jit,
         )
     # SpectraX's schedule= path is a scalar-loss custom-VJP runtime. Whole
     # EasyDeL trainer steps usually return (state, metrics) or metrics, and
     # auxiliary forwards return logits/log-probs. Keep all unregistered
     # callables on the regular marker-based MPMD path so custom trainers keep
     # their full metrics and is_training behavior.
-
-    from .batch_placement import release_batch_slot, replicated_batch_slot_spec, wrap_batch_placed
-
-    batch_spec = replicated_batch_slot_spec(arguments, mesh, in_shardings)
-    in_shardings = release_batch_slot(in_shardings, batch_spec)
-
-    static_nums = _normalize_static_argnums(static_argnums)
-    kwargs = {
-        "mutable": mutable,
-        "static_argnums": static_argnums,
-        "static_argnames": static_argnames,
-        "donate_argnums": donate_argnums,
-        "donate_argnames": donate_argnames,
-        "keep_unused": keep_unused,
-        **jit_kwargs,
-    }
-    if arguments is not None:
-        _compiler_options = getattr(arguments, "xla_compiler_options", None)
-        if _compiler_options:
-            kwargs.setdefault("compiler_options", dict(_compiler_options))
-    if mesh is not None:
-        kwargs["mesh"] = mesh
-    if in_shardings is not _UNSPECIFIED:
-        kwargs["in_shardings"] = in_shardings
-    if out_shardings is not _UNSPECIFIED:
-        kwargs["out_shardings"] = out_shardings
-    compiled = spx.jit(fn, **kwargs)
-    compiled.static_argnums_ = static_nums
-    return wrap_batch_placed(compiled, batch_spec, mesh)
+    return _build_regular_jit()
 
 
 def _slice_batch_for_scheduled_step(
@@ -2892,8 +2896,10 @@ def _run_scheduled_value_and_grad(
         return acc
 
     def _zero_like_safe(template: tp.Any) -> tp.Any:
+        if isinstance(template, jax.Array):
+            return jnp.zeros_like(template)
         arr = jnp.asarray(template)
-        return jnp.where(False, arr, jnp.zeros((), dtype=arr.dtype))
+        return jnp.zeros_like(arr)
 
     loss_acc = None
     grad_acc = None
@@ -2969,6 +2975,7 @@ def _compile_scheduled_training_step(
     static_argnums: int | tp.Sequence[int] | None,
     adapter: ScheduledLossAdapter,
     jit_kwargs: dict[str, tp.Any] | None = None,
+    eval_fallback_factory: tp.Callable[[], tp.Callable[..., tp.Any]] | None = None,
 ) -> tp.Callable[..., tp.Any]:
     """Build the scheduled-VJP version of a registered trainer step.
 
@@ -3006,29 +3013,29 @@ def _compile_scheduled_training_step(
         adapter=adapter,
         jit_kwargs=dict(jit_kwargs or {}),
     )
+    eval_fallback: tp.Callable[..., tp.Any] | None = None
 
     def scheduled_training_step(
         state: EasyDeLState,
         batch: collections.abc.Mapping[str, jax.Array],
         *step_args: tp.Any,
         **step_kwargs: tp.Any,
-    ) -> tuple[EasyDeLState, LossMetrics]:
-        """Run one scheduled-VJP training step with optional gradient accumulation.
-
-        Args:
-            state: Current model/optimizer state.
-            batch: Minibatch dictionary of sharded JAX arrays.
-            *step_args: Forwarded positional arguments matching
-                ``step_fn``'s signature.
-            **step_kwargs: Forwarded keyword arguments.
-
-        Returns:
-            ``(new_state, metrics)`` after applying the optimizer update.
-        """
-        batch = dict(batch)
+    ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
+        """Run one scheduled-VJP training step (or marker-based eval fallback when eval mode is requested)."""
+        nonlocal eval_fallback
         bound = step_signature.bind(state, batch, *step_args, **step_kwargs)
         bound.apply_defaults()
         bound_arguments = dict(bound.arguments)
+        is_eval_call = (
+            bound_arguments.get("is_training") is False
+            or bound_arguments.get("is_train") is False
+            or bound_arguments.get("mode") == "eval"
+        )
+        if is_eval_call and eval_fallback_factory is not None:
+            if eval_fallback is None:
+                eval_fallback = eval_fallback_factory()
+            return eval_fallback(state, batch, *step_args, **step_kwargs)
+        batch = dict(batch)
         loss_config = bound_arguments.get("loss_config")
         learning_rate_fn = bound_arguments.get("learning_rate_fn")
         gradient_accumulation_steps = bound_arguments.get("gradient_accumulation_steps", 1)
@@ -3053,7 +3060,13 @@ def _compile_scheduled_training_step(
             _t_prep = time.perf_counter()
             batch = dict(adapter.prepare_batch(call))
             _log_sched_section("prepare_batch (teacher/ref fwd)", _t_prep, batch)
+            batch_size, minibatch_size, partition_spec = make_assertions_and_get_sizes(
+                batch=batch,
+                gradient_accumulation_steps=gradient_accumulation_steps,
+                batch_partition_spec=bound_arguments.get("partition_spec"),
+            )
             bound_arguments["batch"] = batch
+            bound_arguments["partition_spec"] = partition_spec
             call = ScheduledStepCall(
                 step_fn=step_fn,
                 state=state,

@@ -106,6 +106,20 @@ class _ReplayIterator(collections.abc.Iterator[tp.Any]):
             raise StopIteration
         return next(self._tail)
 
+    def close(self) -> None:
+        """Close the owning prefetcher (if still attached) and underlying tail iterator."""
+        owner = self._owner
+        if owner is not None:
+            owner.close()
+            self._materialize_from_closed_owner()
+        self._buffered.clear()
+        tail = self._tail
+        self._tail = None
+        if tail is not None:
+            close_fn = getattr(tail, "close", None)
+            if callable(close_fn):
+                close_fn()
+
 
 class TrainBatchPrefetcher:
     """Ordered lookahead pipeline for host-side dataloader fetch and collation.
@@ -306,6 +320,57 @@ class TrainBatchPrefetcher:
         the device is busy with the current step.
         """
         self._top_up()
+
+    def fetch_unbuffered(
+        self,
+        fetch_fn: tp.Callable[
+            [collections.abc.Iterator[tp.Any], collections.abc.Iterable[tp.Any]],
+            tuple[tp.Any, collections.abc.Iterator[tp.Any]],
+        ]
+        | None = None,
+    ) -> tp.Any:
+        """Synchronously pull and collate one extra batch without disturbing buffered lookahead.
+
+        Serializes access to ``_data_iter`` through the same fetch ticket queue
+        used by background prefetch workers, so it never races with in-flight
+        prefetching and does not alter already-scheduled ``_pending`` batches.
+        Used by DAPO dynamic sampling when backfilling fresh prompt batches.
+
+        Args:
+            fetch_fn: Optional override fetch callable ``(data_iter, dataloader) -> (raw_batch, next_iter)``.
+                Defaults to ``self._fetch_fn``.
+
+        Returns:
+            Collated batch ready for immediate consumption.
+
+        Raises:
+            RuntimeError: If the prefetcher is already closed.
+        """
+        active_fetch_fn = self._fetch_fn if fetch_fn is None else fetch_fn
+        with self._fetch_cond:
+            if self._closed:
+                raise RuntimeError("Batch prefetcher was closed before an extra batch could be fetched.")
+            ticket = self._submitted_tickets
+            self._submitted_tickets += 1
+            while ticket != self._next_fetch_ticket and not self._closed:
+                self._fetch_cond.wait()
+            if self._closed:
+                raise RuntimeError("Batch prefetcher was closed while waiting to fetch an extra batch.")
+            data_iter = self._data_iter
+        try:
+            raw_batch, next_iter = active_fetch_fn(data_iter, self._dataloader)
+        except BaseException:
+            with self._fetch_cond:
+                self._next_fetch_ticket = ticket + 1
+                self._fetch_cond.notify_all()
+            raise
+        with self._fetch_cond:
+            self._data_iter = next_iter
+            if not isinstance(next_iter, collections.abc.Iterator):
+                self._last_delivered_iter = next_iter
+            self._next_fetch_ticket = ticket + 1
+            self._fetch_cond.notify_all()
+        return self._data_collator(raw_batch)
 
     @property
     def data_iter(self) -> collections.abc.Iterator[tp.Any]:

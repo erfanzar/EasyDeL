@@ -1028,6 +1028,11 @@ def _distillation_scheduled_loss_cache_key(call) -> tuple[tp.Any, ...]:
             "cakld_gamma",
             "loss_top_k",
             "loss_add_tail",
+            "teacher_from_cache",
+            "teacher_cache_topk",
+            "teacher_cache_add_tail",
+            "num_loss_groups",
+            "self_distill_bypass_loop_core",
         ),
         object_fields=("straight_through_emulator", "teacher_state"),
     )
@@ -1051,16 +1056,30 @@ def _make_distillation_scheduled_loss(call):
     hidden_state_weight, attention_weight = call.get("hidden_state_weight", 0.0), call.get("attention_weight", 0.0)
     req_hs, req_attn = hidden_state_weight != 0.0, attention_weight != 0.0
     teacher_state, loss_config = call.get("teacher_state"), call.get("loss_config")
+    teacher_from_cache = bool(call.get("teacher_from_cache", False))
+    teacher_cache_topk = int(call.get("teacher_cache_topk", 0) or 0)
+    teacher_cache_add_tail = bool(call.get("teacher_cache_add_tail", True))
+    num_loss_groups = int(call.get("num_loss_groups", 0) or 0)
+    self_distill_bypass_loop_core = bool(call.get("self_distill_bypass_loop_core", False))
+    beta = call.get("beta")
+    cakld_gamma = call.get("cakld_gamma")
+    loss_top_k = int(call.get("loss_top_k", 0) or 0)
+    loss_add_tail = bool(call.get("loss_add_tail", False))
+    use_adv = beta is not None or cakld_gamma is not None or loss_top_k > 0 or loss_add_tail
+    if teacher_from_cache and (not use_chunked or use_adv):
+        raise ValueError(
+            "teacher_from_cache needs the chunked KL path (logits_chunk_size > 0, no beta/cakld/loss_top_k)."
+        )
     eval_kw = dict(
         use_chunked=use_chunked,
         logits_chunk_size=logits_chunk_size,
         checkpoint_kl_loss=bool(call.get("checkpoint_kl_loss", True)),
         temperature=call.get("temperature", 4.0),
         alpha=call.get("alpha", 0.9),
-        beta=call.get("beta"),
-        cakld_gamma=call.get("cakld_gamma"),
-        loss_top_k=int(call.get("loss_top_k", 0) or 0),
-        loss_add_tail=bool(call.get("loss_add_tail", False)),
+        beta=beta,
+        cakld_gamma=cakld_gamma,
+        loss_top_k=loss_top_k,
+        loss_add_tail=loss_add_tail,
         z_loss_coef=float(getattr(loss_config, "z_loss", 0.0) or 0.0) if loss_config is not None else 0.0,
         shift_tokens=bool(getattr(loss_config, "shift_tokens", True)) if loss_config is not None else True,
         hidden_state_weight=hidden_state_weight,
@@ -1068,6 +1087,9 @@ def _make_distillation_scheduled_loss(call):
         attention_weight=attention_weight,
         attention_layers=call.get("attention_layers"),
         attention_normalize=call.get("attention_normalize", False),
+        teacher_from_cache=teacher_from_cache,
+        teacher_cache_add_tail=teacher_cache_add_tail,
+        num_loss_groups=num_loss_groups,
         stop_grad_teacher_aux=True,
     )
     bind_module = make_scheduled_module_binder(call, binder_fn=bind_scheduled_module)
@@ -1077,25 +1099,66 @@ def _make_distillation_scheduled_loss(call):
         with jax.named_scope("easydel/trainer/distillation/scheduled_loss/bind_module"):
             module = bind_module(tree)
             call_batch = _constrain_distillation_input_batch(batch, partition_spec, mesh=module.mesh)
+            group_ids = call_batch.pop(LOSS_GROUP_IDS_KEY, None)
+            token_weights = call_batch.pop(LOSS_TOKEN_WEIGHTS_KEY, None)
+            cached_teacher: dict[str, tp.Any] = {}
+            if teacher_from_cache:
+                for key in ("teacher_topk_idx", "teacher_topk_logp", "teacher_tail_logp"):
+                    if (val := call_batch.pop(key, None)) is not None:
+                        cached_teacher[key] = val
+                if "teacher_topk_idx" not in cached_teacher or "teacher_topk_logp" not in cached_teacher:
+                    raise ValueError(
+                        "teacher_from_cache is on but the batch carries no cached teacher top-k tensors."
+                    )
+                k_cache = int(cached_teacher["teacher_topk_idx"].shape[-1])
+                if teacher_cache_topk > k_cache:
+                    raise ValueError(f"teacher_cache_topk={teacher_cache_topk} exceeds the cached k={k_cache}.")
+                if 0 < teacher_cache_topk < k_cache:
+                    cached_teacher["teacher_topk_idx"] = cached_teacher["teacher_topk_idx"][..., :teacher_cache_topk]
+                    cached_teacher["teacher_topk_logp"] = cached_teacher["teacher_topk_logp"][..., :teacher_cache_topk]
+                    cached_teacher.pop("teacher_tail_logp", None)
         with jax.named_scope("easydel/trainer/distillation/scheduled_loss/student_forward"):
             student_out = _distillation_forward_outputs(
                 module, call_batch, use_chunked=use_chunked, request_hidden_states=req_hs, request_attentions=req_attn
             )
         with jax.named_scope("easydel/trainer/distillation/scheduled_loss/teacher_forward"):
-            if teacher_state is None:
-                raise RuntimeError("Distillation scheduled MPMD training requires teacher_state.")
-            teacher_module = teacher_state.merge(jax.lax.stop_gradient(teacher_state.graphstate))
-            sync_module_schedule_config(teacher_module, schedule)
-            teacher_out = stop_gradient_tree(
-                _distillation_forward_outputs(
-                    teacher_module,
-                    call_batch,
-                    use_chunked=use_chunked,
-                    request_hidden_states=req_hs,
-                    request_attentions=req_attn,
+            if teacher_from_cache:
+                teacher_out: dict[str, tp.Any] = {}
+                teacher_lm_head_fn = None
+            elif self_distill_bypass_loop_core:
+                from easydel.infra.mixins.looping import bypass_loop_core
+
+                teacher_module = bind_module(jax.lax.stop_gradient(tree))
+                sync_module_schedule_config(teacher_module, schedule)
+                with bypass_loop_core(True):
+                    teacher_out = stop_gradient_tree(
+                        _distillation_forward_outputs(
+                            teacher_module,
+                            call_batch,
+                            use_chunked=use_chunked,
+                            request_hidden_states=req_hs,
+                            request_attentions=req_attn,
+                        )
+                    )
+                teacher_lm_head_fn = teacher_module.make_lm_head_fn() if use_chunked else None
+            else:
+                if teacher_state is None:
+                    raise RuntimeError("Distillation scheduled MPMD training requires teacher_state.")
+                teacher_module = teacher_state.merge(jax.lax.stop_gradient(teacher_state.graphstate))
+                sync_module_schedule_config(teacher_module, schedule)
+                teacher_out = stop_gradient_tree(
+                    _distillation_forward_outputs(
+                        teacher_module,
+                        call_batch,
+                        use_chunked=use_chunked,
+                        request_hidden_states=req_hs,
+                        request_attentions=req_attn,
+                    )
                 )
-            )
+                teacher_lm_head_fn = teacher_module.make_lm_head_fn() if use_chunked else None
         with jax.named_scope("easydel/trainer/distillation/scheduled_loss/distillation_loss"):
+            attention_mask = call_batch.get("attention_mask")
+            completion_mask = _weighted_loss_mask(call_batch.get("completion_mask"), attention_mask, token_weights)
             total_loss, _ = _evaluate_distillation_terms(
                 module=module,
                 student_logits=student_out.get("logits"),
@@ -1104,10 +1167,12 @@ def _make_distillation_scheduled_loss(call):
                 student_attentions=student_out.get("attentions"),
                 student_aux_loss=student_out.get("aux_loss"),
                 teacher_outputs=teacher_out,
-                teacher_lm_head_fn=teacher_module.make_lm_head_fn() if use_chunked else None,
-                attention_mask=call_batch.get("attention_mask"),
-                completion_mask=call_batch.get("completion_mask"),
+                teacher_lm_head_fn=teacher_lm_head_fn,
+                attention_mask=attention_mask,
+                completion_mask=completion_mask,
                 labels=call_batch.get("labels"),
+                cached_teacher=cached_teacher,
+                group_ids=group_ids,
                 **eval_kw,
             )
         return total_loss

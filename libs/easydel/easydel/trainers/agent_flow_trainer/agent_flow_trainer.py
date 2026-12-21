@@ -35,7 +35,7 @@ from jax import numpy as jnp
 
 from easydel.utils import Registry
 
-from .._shared.rollout_consistency import check_replicated_rows
+from .._shared.rollout_consistency import check_replicated_rows, match_array_sharding
 from .._shared.sequence_bucketing import resolve_dynamic_sequence_widths
 from ..eyvan_tracker import (
     EYVAN_CONFIG_FIELDS,
@@ -60,10 +60,28 @@ from .agent_flow_config import (
 logger = get_logger(__name__)
 
 
-def _is_informative_group(episodes: tp.Sequence[AgentFlowEpisode]) -> tuple[bool, float, int]:
+def _is_episode_truncated(ep: AgentFlowEpisode, *, max_comp_width: int | None = None) -> bool:
+    """Return ``True`` when an episode was truncated by turn limit, env timeout, or completion width."""
+    if any(t.truncated for t in ep.turns):
+        return True
+    if max_comp_width is not None and len(ep.completion_token_ids) > max_comp_width:
+        return True
+    return False
+
+
+def _is_informative_group(
+    episodes: tp.Sequence[AgentFlowEpisode],
+    *,
+    exclude_truncated: bool = False,
+    max_comp_width: int | None = None,
+) -> tuple[bool, float, int]:
     """Return ``(is_informative, reward_std, valid_count)`` for one prompt group."""
     valid_rewards = [
-        float(ep.episode_reward) for ep in episodes if (not ep.env_error) and math.isfinite(float(ep.episode_reward))
+        float(ep.episode_reward)
+        for ep in episodes
+        if (not ep.env_error)
+        and math.isfinite(float(ep.episode_reward))
+        and (not exclude_truncated or not _is_episode_truncated(ep, max_comp_width=max_comp_width))
     ]
     if len(valid_rewards) < 2:
         return False, 0.0, len(valid_rewards)
@@ -78,6 +96,8 @@ def select_target_episode_groups(
     group_size: int,
     prefer_informative: bool = True,
     completion_order: tp.Mapping[int, int] | None = None,
+    exclude_truncated: bool = False,
+    max_comp_width: int | None = None,
 ) -> tuple[list[AgentFlowEpisode], dict[str, float]]:
     """Select ``target_num_groups`` prompt groups from an oversampled rollout pool.
 
@@ -98,7 +118,15 @@ def select_target_episode_groups(
     eff_group_size = max(1, int(group_size))
     oversampled_groups = len(by_prompt)
     if oversampled_groups <= target_num_groups:
-        informative_count = sum(1 for grp_eps in by_prompt.values() if _is_informative_group(grp_eps)[0])
+        informative_count = sum(
+            1
+            for grp_eps in by_prompt.values()
+            if _is_informative_group(
+                grp_eps,
+                exclude_truncated=exclude_truncated,
+                max_comp_width=max_comp_width,
+            )[0]
+        )
         return list(episodes), {
             "agent_flow/oversampled_groups": float(oversampled_groups),
             "agent_flow/selected_informative_groups": float(informative_count),
@@ -108,7 +136,11 @@ def select_target_episode_groups(
     scored: list[tuple[int, float, int, int, int]] = []
     for p_idx, grp_eps in by_prompt.items():
         complete = len(grp_eps) >= eff_group_size
-        informative, std, valid_n = _is_informative_group(grp_eps)
+        informative, std, valid_n = _is_informative_group(
+            grp_eps,
+            exclude_truncated=exclude_truncated,
+            max_comp_width=max_comp_width,
+        )
         rank_ord = int(order_map.get(p_idx, p_idx))
         if complete and prefer_informative and informative:
             tier = 0
@@ -128,14 +160,26 @@ def select_target_episode_groups(
     selected_informative = 0
     for new_p_idx, orig_p_idx in enumerate(chosen_prompts):
         grp_eps = sorted(by_prompt[orig_p_idx], key=lambda e: int(e.group_id))[:eff_group_size]
-        if _is_informative_group(grp_eps)[0]:
+        if _is_informative_group(
+            grp_eps,
+            exclude_truncated=exclude_truncated,
+            max_comp_width=max_comp_width,
+        )[0]:
             selected_informative += 1
         template_prompt_ids = list(grp_eps[0].prompt_token_ids) if grp_eps else []
         for g_offset in range(eff_group_size):
             new_gid = new_p_idx * eff_group_size + g_offset
             if g_offset < len(grp_eps):
                 ep = grp_eps[g_offset]
-                selected.append(dataclasses.replace(ep, prompt_index=new_p_idx, group_id=new_gid))
+                src_p_idx = ep.source_prompt_index if ep.source_prompt_index is not None else orig_p_idx
+                selected.append(
+                    dataclasses.replace(
+                        ep,
+                        prompt_index=new_p_idx,
+                        group_id=new_gid,
+                        source_prompt_index=src_p_idx,
+                    )
+                )
             else:
                 selected.append(
                     AgentFlowEpisode(
@@ -149,6 +193,7 @@ def select_target_episode_groups(
                         turns=(),
                         logprobs=[],
                         env_error=True,
+                        source_prompt_index=orig_p_idx,
                     )
                 )
 
@@ -309,6 +354,11 @@ def _serialize_episodes(episodes: list[AgentFlowEpisode]) -> bytes:
             "env_error": ep.env_error,
             "error_reason": ep.error_reason,
             "prompt_clipped": ep.prompt_clipped,
+            **(
+                {"source_prompt_index": int(ep.source_prompt_index)}
+                if ep.source_prompt_index is not None
+                else {}
+            ),
             "prior_segments": [
                 {
                     "prompt_token_ids": seg.prompt_token_ids,
@@ -372,6 +422,9 @@ def _deserialize_episodes(raw: bytes) -> list[AgentFlowEpisode]:
                 error_reason=(str(item["error_reason"]) if item.get("error_reason") else None),
                 prompt_clipped=bool(item.get("prompt_clipped", False)),
                 prior_segments=prior_segments,
+                source_prompt_index=(
+                    int(item["source_prompt_index"]) if item.get("source_prompt_index") is not None else None
+                ),
             )
         )
     return episodes
@@ -422,6 +475,7 @@ class AgentFlowEpisode:
     error_reason: str | None = None
     prompt_clipped: bool = False
     prior_segments: tuple[AgentFlowCompactedSegment, ...] = ()
+    source_prompt_index: int | None = None
 
 
 TurnGenerateFn = tp.Callable[[tp.Any, list[int], str, int], tuple[list[int], str, list[float] | None]]
@@ -1633,8 +1687,8 @@ class AgentFlowTrainer:
         mask_np = np.zeros((batch_size, max_len), dtype=np.int32)
         for i, row in enumerate(clipped_rows):
             n = len(row)
-            arr_np[i, :n] = row
-            mask_np[i, :n] = 1
+            arr_np[i, max_len - n :] = row
+            mask_np[i, max_len - n :] = 1
 
         overrides: dict[str, tp.Any] = {"num_return_sequences": 1}
         if self.arguments.per_turn_max_tokens is not None or max_len > p_w:
@@ -2146,12 +2200,14 @@ class AgentFlowTrainer:
             for g in range(max(1, rewards.shape[0] // size)):
                 idx = all_idx[g * size : (g + 1) * size]
                 sel = idx[valid[idx]]
-                if sel.size:
+                if sel.size >= 2:
                     centred[sel] = rewards[sel] - rewards[sel].mean()
                     in_stats[sel] = True
             vals = centred[in_stats]
             if vals.size >= 2:
-                out[in_stats] = (vals - vals.mean()) / (vals.std() + 1e-4)
+                std = float(vals.std())
+                if not np.isclose(std, 0.0):
+                    out[in_stats] = (vals - vals.mean()) / (std + 1e-4)
             return out.astype(np.float32)
 
         # With group_size == 1 (e.g. PPO/VAPO or single-rollout), group-centering would zero all rows.
@@ -2162,7 +2218,22 @@ class AgentFlowTrainer:
             return np.where(valid, rewards, 0.0).astype(np.float32)
 
         if scale_rewards == "batch":
-            _normalize(all_idx, scale=True)
+            # Group-center each prompt group with >=2 valid episodes, then scale by batch valid reward std
+            # (matching GRPOTrainer._compute_rewards_and_advantages).
+            valid_rewards = rewards[valid]
+            if valid_rewards.size < 2:
+                return out.astype(np.float32)
+            batch_std = float(valid_rewards.std())
+            if np.isclose(batch_std, 0.0):
+                return out.astype(np.float32)
+            num_groups = max(1, rewards.shape[0] // max(1, group_size))
+            for g in range(num_groups):
+                idx = all_idx[g * group_size : (g + 1) * group_size]
+                sel = idx[valid[idx]]
+                if sel.size < 2:
+                    continue
+                vals = rewards[sel]
+                out[sel] = (vals - vals.mean()) / (batch_std + 1e-4)
             return out.astype(np.float32)
 
         num_groups = max(1, rewards.shape[0] // max(1, group_size))
@@ -2338,10 +2409,22 @@ class AgentFlowTrainer:
                 sequence_length_buckets=getattr(self.arguments, "sequence_length_buckets", None),
                 loss_type=inner_loss_type,
             )
+        inner_args_trunc = getattr(self.trainer, "arguments", None)
+        mask_truncated = bool(getattr(inner_args_trunc, "mask_truncated_completions", False))
+        exclude_trunc_adv = bool(
+            mask_truncated or getattr(inner_args_trunc, "exclude_truncated_from_advantage", False)
+        )
+        ep_truncated = [
+            _is_episode_truncated(ep, max_comp_width=comp_width) for ep in episodes
+        ]
         invalid_rows = [bool(ep.env_error or not np.isfinite(ep.episode_reward)) for ep in episodes]
+        masked_loss_rows = [
+            bool(bad or (mask_truncated and trunc))
+            for bad, trunc in zip(invalid_rows, ep_truncated, strict=True)
+        ]
         act_rows = [
-            ([0] * len(ep.action_mask) if bad else ep.action_mask)
-            for ep, bad in zip(episodes, invalid_rows, strict=True)
+            ([0] * len(ep.action_mask) if masked else ep.action_mask)
+            for ep, masked in zip(episodes, masked_loss_rows, strict=True)
         ]
         comp_attn_rows = [
             ([0] * len(ep.completion_token_ids) if bad else [1] * len(ep.completion_token_ids))
@@ -2355,8 +2438,19 @@ class AgentFlowTrainer:
 
         rewards_np = np.asarray([ep.episode_reward for ep in episodes], dtype=np.float32)
         finite_rewards = np.isfinite(rewards_np)
+        scorable_bool = np.asarray([not bad for bad in invalid_rows], dtype=bool)
+        loss_valid_np = np.asarray([0.0 if masked else 1.0 for masked in masked_loss_rows], dtype=np.float32)
         valid_np = np.asarray(
-            [0.0 if (ep.env_error or not np.isfinite(ep.episode_reward)) else 1.0 for ep in episodes],
+            [
+                0.0
+                if (
+                    ep.env_error
+                    or not np.isfinite(ep.episode_reward)
+                    or (exclude_trunc_adv and trunc)
+                )
+                else 1.0
+                for ep, trunc in zip(episodes, ep_truncated, strict=True)
+            ],
             dtype=np.float32,
         )
         ep_action_tokens = [
@@ -2407,10 +2501,7 @@ class AgentFlowTrainer:
         )
         valid_bool = valid_np > 0.0
         ep_obs_tokens = [max(0, int(sum(len(t.observation_token_ids) for t in ep.turns))) for ep in episodes]
-        ep_truncated = [
-            bool(any(t.truncated for t in ep.turns) or len(ep.completion_token_ids) > max_comp_width) for ep in episodes
-        ]
-        pass_rate = float(np.mean(rewards_np[valid_bool] > 0.0)) if np.any(valid_bool) else 0.0
+        pass_rate = float(np.mean(rewards_np[scorable_bool] > 0.0)) if np.any(scorable_bool) else 0.0
         truncation_rate = float(np.mean(ep_truncated)) if episodes else 0.0
         eff_group_size = max(1, int(group_size))
         zero_var_flags: list[bool] = []
@@ -2487,6 +2578,18 @@ class AgentFlowTrainer:
 
         icepop_comp_mask_np = comp_mask_np
 
+        if compaction_segments > 0 and (
+            self._is_online_dpo() or self._is_ppo_family() or self._is_distillation_or_preference_family()
+        ):
+            if not getattr(self, "_warned_dropped_compaction_segments", False):
+                self._warned_dropped_compaction_segments = True
+                logger.warning(
+                    "AgentFlow collected %d compacted prior segments, but inner trainer %s does not expand "
+                    "prior_segments; only the post-compaction final segment will be trained.",
+                    compaction_segments,
+                    type(self.trainer).__name__,
+                )
+
         if self._is_online_dpo():
             final_batch, pair_metrics = self._build_preference_pair_batch(
                 episodes,
@@ -2502,10 +2605,16 @@ class AgentFlowTrainer:
             input_ids = self._gather_array(jnp.concatenate([prompt_ids, completion_ids], axis=1))
             attention_mask = self._gather_array(jnp.concatenate([prompt_mask, completion_attention_mask], axis=1))
             inner_args = getattr(self.trainer, "arguments", None)
-            adv_2d = jnp.broadcast_to(jnp.asarray(advantages_np)[:, None], completion_ids.shape)
-            ret_2d = jnp.broadcast_to(jnp.asarray(rewards_safe_np)[:, None], completion_ids.shape)
+            adv_2d = match_array_sharding(
+                completion_mask, np.broadcast_to(advantages_np[:, None], completion_ids.shape), dtype=jnp.float32
+            )
+            ret_2d = match_array_sharding(
+                completion_mask, np.broadcast_to(rewards_safe_np[:, None], completion_ids.shape), dtype=jnp.float32
+            )
             pos_thresh = float(getattr(inner_args, "positive_reward_threshold", 0.0))
-            positive_mask = jnp.asarray((rewards_safe_np > pos_thresh) & (valid_np > 0.0), dtype=jnp.float32)
+            positive_mask = match_array_sharding(
+                completion_mask, (rewards_safe_np > pos_thresh) & (valid_np > 0.0), dtype=jnp.float32
+            )
             old_values = jnp.zeros_like(ret_2d)
 
             score_fn = getattr(self.trainer, "_score_rollout_policy_and_values", None)
@@ -2515,10 +2624,12 @@ class AgentFlowTrainer:
 
             if can_score_rollout:
                 scored_logps, scored_values = score_fn(state, input_ids, attention_mask)
-                scored_logps = jnp.asarray(scored_logps)[:, -comp_width:]
-                old_logps = lp_arr if lp_arr is not None else scored_logps
+                scored_logps = match_array_sharding(completion_mask, scored_logps)[:, -comp_width:]
+                # Always use the learner's scored log-probs for `old_logps` when available so
+                # sampler/learner drift or prefix clipping does not distort initial PPO ratios or KL.
+                old_logps = scored_logps
                 if scored_values is not None:
-                    old_values = jnp.asarray(scored_values)[:, -comp_width:]
+                    old_values = match_array_sharding(completion_mask, scored_values)[:, -comp_width:]
             elif lp_arr is not None:
                 old_logps = lp_arr
             else:
@@ -2553,7 +2664,7 @@ class AgentFlowTrainer:
                         input_ids,
                         attention_mask,
                     )
-                    ref_logps = jnp.asarray(ref_logps)[:, -comp_width:]
+                    ref_logps = match_array_sharding(completion_mask, ref_logps)[:, -comp_width:]
                     ref_logps = jnp.where(mask_bool, ref_logps.astype(jnp.float32), 0.0)
                     ref_logps_for_kl = self._gather_array(ref_logps)
                     logr = jnp.where(mask_bool, ref_logps - old_logps_masked, 0.0)
@@ -2580,46 +2691,88 @@ class AgentFlowTrainer:
                         if pos.size > 0:
                             gather_idx_np[b, : pos.size] = pos.astype(np.int32)
                             packed_mask_np[b, : pos.size] = 1.0
-                            packed_score_np[b, pos.size - 1] = float(rewards_safe_np[b])
-                    row_idx = jnp.arange(batch_sz)[:, None]
-                    gather_idx = jnp.asarray(gather_idx_np)
-                    packed_mask = jnp.asarray(packed_mask_np)
+                            ep_b = episodes[b]
+                            step_rews = ep_b.step_rewards
+                            use_per_turn_rewards = (
+                                valid_np[b] > 0.0
+                                and self.arguments.reward_mode != "terminal"
+                                and len(step_rews) > 1
+                                and all(np.isfinite(r) for r in step_rews)
+                            )
+                            if use_per_turn_rewards:
+                                placed_any = False
+                                if ep_b.turns and len(ep_b.turns) == len(step_rews):
+                                    cursor = 0
+                                    for turn_rec, step_r in zip(ep_b.turns, step_rews, strict=True):
+                                        t_len = len(turn_rec.action_token_ids)
+                                        if t_len <= 0:
+                                            continue
+                                        end_idx = cursor + t_len
+                                        if end_idx <= pos.size:
+                                            packed_score_np[b, end_idx - 1] += float(step_r)
+                                            placed_any = True
+                                        cursor = end_idx
+                                else:
+                                    # Fallback: contiguous action spans in comp_mask_np[b].
+                                    row_mask = comp_mask_np[b] > 0
+                                    starts = np.flatnonzero(row_mask & ~np.r_[False, row_mask[:-1]])
+                                    ends = np.flatnonzero(row_mask & ~np.r_[row_mask[1:], False]) + 1
+                                    cursor = 0
+                                    for seg_i, (s_idx, e_idx) in enumerate(zip(starts, ends, strict=True)):
+                                        seg_len = int(e_idx - s_idx)
+                                        cursor += seg_len
+                                        if seg_i < len(step_rews) and cursor <= pos.size:
+                                            packed_score_np[b, cursor - 1] += float(step_rews[seg_i])
+                                            placed_any = True
+                                if not placed_any:
+                                    packed_score_np[b, pos.size - 1] = float(rewards_safe_np[b])
+                                elif eff_weight > 0.0 or (eff_soft_budget is not None and eff_overlong_weight > 0.0):
+                                    # Fold any efficiency-shaping delta onto the final active token.
+                                    packed_score_np[b, pos.size - 1] += float(rewards_safe_np[b]) - float(rewards_np[b])
+                            else:
+                                packed_score_np[b, pos.size - 1] = float(rewards_safe_np[b])
+                    row_idx = match_array_sharding(completion_mask, np.arange(batch_sz, dtype=np.int32)[:, None])
+                    gather_idx = match_array_sharding(completion_mask, gather_idx_np)
+                    packed_mask = match_array_sharding(completion_mask, packed_mask_np)
+                    packed_score = match_array_sharding(completion_mask, packed_score_np)
                     packed_non_score = non_score_reward[row_idx, gather_idx] * packed_mask
                     packed_values = old_values_masked[row_idx, gather_idx] * packed_mask
-                    packed_rewards = (packed_non_score + jnp.asarray(packed_score_np)) * packed_mask
+                    packed_rewards = (packed_non_score + packed_score) * packed_mask
                     whiten_fn = getattr(self.trainer, "_masked_whiten", None)
                     if bool(getattr(inner_args, "whiten_rewards", False)) and callable(whiten_fn):
                         packed_rewards = whiten_fn(packed_rewards, packed_mask, shift_mean=False) * packed_mask
                     packed_adv, packed_ret, _ = compute_adv_ret(packed_rewards, packed_values, packed_mask)
                     if bool(getattr(inner_args, "whiten_advantages", False)) and callable(whiten_fn):
                         packed_adv = whiten_fn(packed_adv, packed_mask, shift_mean=True) * packed_mask
-                    flat_rows = np.concatenate(
-                        [np.full(pos.size, b, dtype=np.int32) for b, pos in enumerate(active_pos) if pos.size > 0]
+                    flat_rows = match_array_sharding(
+                        completion_mask,
+                        np.concatenate(
+                            [np.full(pos.size, b, dtype=np.int32) for b, pos in enumerate(active_pos) if pos.size > 0]
+                        ),
                     )
-                    flat_cols = np.concatenate([pos.astype(np.int32) for pos in active_pos if pos.size > 0])
-                    flat_pcols = np.concatenate(
-                        [np.arange(pos.size, dtype=np.int32) for pos in active_pos if pos.size > 0]
+                    flat_cols = match_array_sharding(
+                        completion_mask,
+                        np.concatenate([pos.astype(np.int32) for pos in active_pos if pos.size > 0]),
                     )
-                    adv_2d = (
-                        jnp.zeros((batch_sz, comp_width), dtype=jnp.float32)
-                        .at[flat_rows, flat_cols]
-                        .set(packed_adv[flat_rows, flat_pcols])
+                    flat_pcols = match_array_sharding(
+                        completion_mask,
+                        np.concatenate(
+                            [np.arange(pos.size, dtype=np.int32) for pos in active_pos if pos.size > 0]
+                        ),
                     )
-                    ret_2d = (
-                        jnp.zeros((batch_sz, comp_width), dtype=jnp.float32)
-                        .at[flat_rows, flat_cols]
-                        .set(packed_ret[flat_rows, flat_pcols])
-                    )
+                    zeros_2d = jnp.zeros_like(completion_mask, dtype=jnp.float32)
+                    adv_2d = zeros_2d.at[flat_rows, flat_cols].set(packed_adv[flat_rows, flat_pcols])
+                    ret_2d = zeros_2d.at[flat_rows, flat_cols].set(packed_ret[flat_rows, flat_pcols])
                 else:
-                    adv_2d = jnp.zeros((batch_sz, comp_width), dtype=jnp.float32)
-                    ret_2d = jnp.zeros((batch_sz, comp_width), dtype=jnp.float32)
+                    adv_2d = jnp.zeros_like(completion_mask, dtype=jnp.float32)
+                    ret_2d = jnp.zeros_like(completion_mask, dtype=jnp.float32)
 
             comp_mask_f32 = completion_mask.astype(jnp.float32)
             out: dict[str, tp.Any] = {
                 "input_ids": input_ids,
                 "attention_mask": attention_mask,
                 "completion_mask": completion_mask,
-                "rewards": jnp.asarray(rewards_safe_np),
+                "rewards": match_array_sharding(completion_mask, rewards_safe_np),
                 "returns": ret_2d,
                 "advantages": adv_2d,
                 "old_values": old_values,
@@ -2628,6 +2781,8 @@ class AgentFlowTrainer:
                 "num_items_in_batch": jnp.sum(comp_mask_f32),
                 "num_positive_tokens": jnp.sum(comp_mask_f32 * positive_mask[:, None]),
             }
+            if lp_arr is not None:
+                out["sampling_per_token_logps"] = lp_arr
             final_batch = self._gather_batch(out)
             policy_logps_for_kl = final_batch.get("old_logps")
         elif self._is_ssd():
@@ -2703,7 +2858,7 @@ class AgentFlowTrainer:
             grpo_completion_attention_mask = completion_attention_mask
             grpo_advantages_np = advantages_np
             grpo_rewards_safe_np = rewards_safe_np
-            grpo_valid_np = valid_np
+            grpo_valid_np = loss_valid_np
             grpo_lp_arr = lp_arr
             grpo_lp_np = lp_np
 
@@ -2714,21 +2869,23 @@ class AgentFlowTrainer:
                 exp_comp_attn_rows: list[list[int]] = list(comp_attn_rows)
                 exp_advantages: list[float] = [float(x) for x in advantages_np.tolist()]
                 exp_rewards: list[float] = [float(x) for x in rewards_safe_np.tolist()]
-                exp_valid: list[float] = [float(x) for x in valid_np.tolist()]
+                exp_valid: list[float] = [float(x) for x in loss_valid_np.tolist()]
                 exp_has_lps = has_lps and all(seg.logprobs is not None for ep in episodes for seg in ep.prior_segments)
                 exp_lp_rows: list[list[float]] = [ep.logprobs or [] for ep in episodes] if exp_has_lps else []
 
                 for ep_idx, ep in enumerate(episodes):
-                    bad = invalid_rows[ep_idx]
+                    bad = masked_loss_rows[ep_idx]
                     ep_adv = float(advantages_np[ep_idx])
                     ep_rew = float(rewards_safe_np[ep_idx])
-                    ep_val = float(valid_np[ep_idx])
+                    ep_val = float(loss_valid_np[ep_idx])
                     for seg in ep.prior_segments:
                         exp_prompt_rows.append(seg.prompt_token_ids)
                         exp_comp_rows.append(seg.completion_token_ids)
                         exp_act_rows.append([0] * len(seg.action_mask) if bad else seg.action_mask)
                         exp_comp_attn_rows.append(
-                            [0] * len(seg.completion_token_ids) if bad else [1] * len(seg.completion_token_ids)
+                            [0] * len(seg.completion_token_ids)
+                            if invalid_rows[ep_idx]
+                            else [1] * len(seg.completion_token_ids)
                         )
                         exp_advantages.append(ep_adv)
                         exp_rewards.append(ep_rew)
@@ -2782,6 +2939,27 @@ class AgentFlowTrainer:
                 except AttributeError:
                     pass
 
+            total_grpo_rows = int(grpo_prompt_ids.shape[0])
+            effective_num_chunks = (
+                total_grpo_rows // fixed_step_rows
+                if (fixed_step_rows > 0 and total_grpo_rows % fixed_step_rows == 0)
+                else 1
+            )
+            # When compaction appends zero-masked filler rows into a sparse tail chunk, equalize
+            # the per-chunk loss denominator across all chunks of the wave so the sparse tail
+            # chunk never receives an inflated gradient multiplier.
+            wave_loss_denom = 0.0
+            if is_train and compaction_segments > 0 and effective_num_chunks > 1:
+                inner_loss_type = str(getattr(inner_args, "loss_type", "grpo") or "grpo").lower()
+                if inner_loss_type in {"grpo", "sapo", "gmpo", "luspo"}:
+                    total_den = float(np.sum(grpo_valid_np))
+                elif inner_loss_type == "dr_grpo":
+                    total_den = float(np.sum(grpo_valid_np)) * float(comp_width)
+                else:
+                    total_den = float(np.sum(icepop_comp_mask_np * grpo_valid_np[:, None]))
+                if total_den > 0.0:
+                    wave_loss_denom = max(total_den / float(effective_num_chunks), 1.0)
+
             out = {
                 "prompt_ids": grpo_prompt_ids,
                 "prompt_mask": grpo_prompt_mask,
@@ -2792,10 +2970,14 @@ class AgentFlowTrainer:
                 "environment_rewards": jnp.asarray(grpo_rewards_safe_np),
                 "difficulty_weights": jnp.asarray(grpo_valid_np, dtype=jnp.float32),
                 "num_items_in_batch": jnp.sum(grpo_completion_mask),
+                "loss_denominator_override": jnp.asarray(wave_loss_denom, dtype=jnp.float32),
             }
+            compute_state_logps = getattr(self.trainer, "compute_state_logps", None)
+            has_state_scorer = callable(compute_state_logps) and state is not None
             if grpo_lp_arr is not None:
                 out["sampling_per_token_logps"] = grpo_lp_arr
-                out["old_per_token_logps"] = grpo_lp_arr
+                if not has_state_scorer:
+                    out["old_per_token_logps"] = grpo_lp_arr
                 if is_train and getattr(inner_args, "esurge_importance_sampling_correction", False):
                     out["behavior_per_token_logps"] = grpo_lp_arr.astype(jnp.float32)
             elif is_train and any(
@@ -2809,15 +2991,19 @@ class AgentFlowTrainer:
             )
             reuse_span_fn = getattr(self.trainer, "_generation_reuse_span", None)
             reuse_span = int(reuse_span_fn()) if callable(reuse_span_fn) else 1
-            total_grpo_rows = int(grpo_prompt_ids.shape[0])
-            effective_num_chunks = (
-                total_grpo_rows // fixed_step_rows
-                if (fixed_step_rows > 0 and total_grpo_rows % fixed_step_rows == 0)
-                else 1
+            has_context_mismatch = (
+                any(
+                    ep.prompt_clipped or any(seg.prompt_clipped for seg in ep.prior_segments)
+                    for ep in episodes
+                )
+                or self.arguments.context_mode != "append"
             )
             needs_state_old_logps = is_train and (
                 needs_esurge_is
-                or ((force_old_logps or reuse_span > 1 or effective_num_chunks > 1) and grpo_lp_arr is None)
+                or force_old_logps
+                or reuse_span > 1
+                or effective_num_chunks > 1
+                or (has_context_mismatch and grpo_lp_arr is not None)
             )
             full_ids_cached: jax.Array | None = None
             full_mask_cached: jax.Array | None = None
@@ -2862,8 +3048,7 @@ class AgentFlowTrainer:
                 return jnp.concatenate(parts, axis=0)
 
             if needs_state_old_logps:
-                compute_state_logps = getattr(self.trainer, "compute_state_logps", None)
-                if callable(compute_state_logps) and state is not None:
+                if has_state_scorer:
                     full_ids, full_mask, empty_model_kwargs = _get_full_inputs()
                     vocab_chunk = getattr(inner_args, "logprob_vocab_chunk_size", None)
                     policy_old_logps = _run_chunked_logps(
@@ -2879,7 +3064,9 @@ class AgentFlowTrainer:
                         ),
                     )
                     out["old_per_token_logps"] = self._gather_array(policy_old_logps)
-                if needs_esurge_is:
+                elif grpo_lp_arr is not None:
+                    out["old_per_token_logps"] = grpo_lp_arr
+                if needs_esurge_is and "old_per_token_logps" in out:
                     is_fn = getattr(self.trainer, "_esurge_importance_sampling_ratio", None)
                     if callable(is_fn):
                         out["importance_sampling_ratio"] = is_fn(
@@ -3621,12 +3808,19 @@ class AgentFlowTrainer:
                     if env is not None:
                         self._safe_close_env(env)
 
+            exclude_trunc_sel = bool(
+                getattr(inner_args, "mask_truncated_completions", False)
+                or getattr(inner_args, "exclude_truncated_from_advantage", False)
+            )
+            _, sel_comp_width = self._resolve_widths()
             selected, sel_metrics = select_target_episode_groups(
                 collected,
                 target_num_groups=target_num_groups,
                 group_size=eff_group_size,
                 prefer_informative=prefer_informative,
                 completion_order=group_completion_order,
+                exclude_truncated=exclude_trunc_sel,
+                max_comp_width=sel_comp_width,
             )
             sel_metrics.update(session.metrics("agent_flow"))
             return selected, sel_metrics
@@ -4246,11 +4440,18 @@ class AgentFlowTrainer:
                     release_fn(state=state)
 
         if target_num_groups < len(tasks) and not extra_rollout_metrics:
+            exclude_trunc_sel = bool(
+                getattr(inner_args, "mask_truncated_completions", False)
+                or getattr(inner_args, "exclude_truncated_from_advantage", False)
+            )
+            _, sel_comp_width = self._resolve_widths()
             episodes, extra_rollout_metrics = select_target_episode_groups(
                 episodes,
                 target_num_groups=target_num_groups,
                 group_size=group_size,
                 prefer_informative=prefer_informative,
+                exclude_truncated=exclude_trunc_sel,
+                max_comp_width=sel_comp_width,
             )
 
         if episodes and all(ep.env_error for ep in episodes):
@@ -4286,7 +4487,7 @@ class AgentFlowTrainer:
             return {}
         grouped: dict[int, list[float | None]] = {}
         for ep in episodes:
-            p_idx = int(ep.prompt_index)
+            p_idx = int(ep.source_prompt_index if ep.source_prompt_index is not None else ep.prompt_index)
             val = None if (ep.env_error or not np.isfinite(ep.episode_reward)) else float(ep.episode_reward)
             grouped.setdefault(p_idx, []).append(val)
         for p_idx, vals in grouped.items():

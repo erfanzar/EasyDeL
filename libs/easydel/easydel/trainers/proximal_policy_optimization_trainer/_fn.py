@@ -587,13 +587,16 @@ def ppo_step(
             advantages = jax.lax.stop_gradient(jnp.where(mask_bool, minibatch["advantages"].astype(jnp.float32), 0.0))
             returns = jax.lax.stop_gradient(jnp.where(mask_bool, minibatch["returns"].astype(jnp.float32), 0.0))
             in_value_pretrain = jnp.asarray(state.step) < value_pretrain_steps if value_pretrain_steps > 0 else None
+            effective_prompt_length = int(input_ids.shape[1]) - int(completion_mask.shape[1])
+            if effective_prompt_length <= 0:
+                effective_prompt_length = int(prompt_length)
 
             with jax.named_scope(scope_root + "/loss_fn/policy_forward"):
                 new_logps, new_values, entropies = get_per_token_logps_values_entropies(
                     module,
                     input_ids,
                     attention_mask,
-                    prompt_length,
+                    effective_prompt_length,
                     logprob_vocab_chunk_size,
                     detach_value_hidden=False if in_value_pretrain is None else in_value_pretrain,
                 )
@@ -623,10 +626,10 @@ def ppo_step(
                 values_clipped = old_values + jnp.clip(safe_new_values - old_values, -cliprange_value, cliprange_value)
                 vf_losses1 = jnp.square(safe_new_values - returns)
                 vf_losses2 = jnp.square(values_clipped - returns)
-                vf_loss = 0.5 * _masked_mean(jnp.maximum(vf_losses1, vf_losses2), completion_mask)
+                vf_loss = 0.5 * jnp.sum(jnp.where(mask_bool, jnp.maximum(vf_losses1, vf_losses2), 0.0)) / pg_denominator
 
             with jax.named_scope(scope_root + "/loss_fn/entropy_and_combine"):
-                entropy = _masked_mean(jnp.where(mask_bool, entropies.astype(jnp.float32), 0.0), completion_mask)
+                entropy = jnp.sum(jnp.where(mask_bool, entropies.astype(jnp.float32), 0.0)) / pg_denominator
                 loss = pg_loss + vf_coef * vf_loss - entropy_coef * entropy
                 positive_nll = jnp.zeros((), dtype=jnp.float32)
                 if positive_nll_coef > 0.0:

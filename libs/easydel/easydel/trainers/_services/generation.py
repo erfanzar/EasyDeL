@@ -659,6 +659,15 @@ def generate_aio(
         )
         has_model_kwargs = bool(compact_generation_model_kwargs(normalized_model_kwargs))
 
+    if int(jax.process_count()) > 1 and callable(getattr(trainer, "_all_gather", None)):
+        input_ids = trainer._all_gather(input_ids)
+        attention_mask = trainer._all_gather(attention_mask)
+        if normalized_model_kwargs is not None:
+            normalized_model_kwargs = jax.tree_util.tree_map(
+                lambda x: trainer._all_gather(x) if x is not None else None,
+                normalized_model_kwargs,
+            )
+
     if generation_config or config_overrides or generate_kwargs:
         merged_kwargs = trainer._default_generation_kwargs()
         merged_kwargs.update(generate_kwargs)
@@ -1455,12 +1464,21 @@ def generate_via_esurge(
             if entry is None:
                 sp_i = copy.copy(sampling_params)
             elif isinstance(entry, collections.abc.Mapping):
-                sp_i = esurge_generation.apply_sampling_overrides(copy.copy(sampling_params), dict(entry))
+                entry_overrides = dict(entry)
+                if entry_overrides.get("stop") and "detokenize" not in entry_overrides:
+                    entry_overrides["detokenize"] = True
+                sp_i = esurge_generation.apply_sampling_overrides(copy.copy(sampling_params), entry_overrides)
             else:
                 sp_i = copy.copy(entry)
             if getattr(sp_i, "logprobs", None) is None:
                 sp_i.logprobs = 0
-            if not detokenize_rollout and not getattr(sp_i, "stop", None):
+            explicit_detok = (
+                entry.get("detokenize") if isinstance(entry, collections.abc.Mapping) else None
+            )
+            if getattr(sp_i, "stop", None):
+                if explicit_detok is None:
+                    sp_i.detokenize = True
+            elif not detokenize_rollout and explicit_detok is None:
                 sp_i.detokenize = False
             resolved_per_prompt_sp.append(sp_i)
 
@@ -2237,6 +2255,9 @@ def maybe_generate(trainer: tp.Any, state: EasyDeLState, step: int, metrics: tp.
         )
     except Exception as exc:  # pragma: no cover
         _debug(f"Preview generation failed: {exc}")
+        if int(jax.process_count()) > 1:
+            _finalize(results)
+            return
         for prepared in prepared_prompts:
             try:
                 single_extra: dict[str, tp.Any] = {}

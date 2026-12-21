@@ -265,6 +265,39 @@ def place_batch(
                         f"{global_batch_size} (global), got {inferred}."
                     )
 
+    def _place_host(host: np.ndarray, key: tp.Any) -> tp.Any:
+        if not is_numeric_dtype(host.dtype):
+            return host
+        if (
+            lifting_local
+            and global_batch_size is not None
+            and local_batch_size is not None
+            and global_to_local is not None
+            and host.ndim > 0
+            and key not in _NON_BATCH_LEADING_KEYS
+        ):
+            if _is_mrope_position_key(key, tuple(host.shape)):
+                batch_axis = 1
+            else:
+                batch_axis = 0
+            if int(host.shape[batch_axis]) == local_batch_size:
+                global_shape = (
+                    *host.shape[:batch_axis],
+                    global_batch_size,
+                    *host.shape[batch_axis + 1 :],
+                )
+                target = batch_leaf_sharding(global_shape, partition_spec, mesh, key=key)
+                if len(target.spec) > batch_axis and target.spec[batch_axis] is not None:
+                    return jax.make_array_from_callback(
+                        global_shape,
+                        target,
+                        lambda index, h=host, ax=batch_axis: _local_slice_for_global_index(
+                            h, index, ax, global_batch_size, global_to_local
+                        ),
+                    )
+        target = batch_leaf_sharding(tuple(host.shape), partition_spec, mesh, key=key)
+        return jax.make_array_from_callback(host.shape, target, lambda index, h=host: h[index])
+
     def _place(path: tuple[tp.Any, ...], leaf: tp.Any) -> tp.Any:
         key = next((entry.key for entry in reversed(path) if isinstance(entry, jax.tree_util.DictKey)), None)
         if isinstance(leaf, jax.Array):
@@ -272,40 +305,18 @@ def place_batch(
             current = getattr(leaf, "sharding", None)
             if isinstance(current, NamedSharding) and current.is_equivalent_to(target, leaf.ndim):
                 return leaf
+            if (
+                not getattr(target, "is_fully_addressable", True)
+                and getattr(leaf, "is_fully_addressable", False)
+                and getattr(current, "device_set", None) != getattr(target, "device_set", None)
+            ):
+                return _place_host(np.asarray(jax.device_get(leaf)), key)
             return jax.device_put(leaf, target)
         if isinstance(leaf, np.ndarray) or (hasattr(leaf, "__array__") and hasattr(leaf, "shape")):
             host = np.asarray(leaf)
             if not is_numeric_dtype(host.dtype):
                 return leaf
-            if (
-                lifting_local
-                and global_batch_size is not None
-                and local_batch_size is not None
-                and global_to_local is not None
-                and host.ndim > 0
-                and key not in _NON_BATCH_LEADING_KEYS
-            ):
-                if _is_mrope_position_key(key, tuple(host.shape)):
-                    batch_axis = 1
-                else:
-                    batch_axis = 0
-                if int(host.shape[batch_axis]) == local_batch_size:
-                    global_shape = (
-                        *host.shape[:batch_axis],
-                        global_batch_size,
-                        *host.shape[batch_axis + 1 :],
-                    )
-                    target = batch_leaf_sharding(global_shape, partition_spec, mesh, key=key)
-                    if len(target.spec) > batch_axis and target.spec[batch_axis] is not None:
-                        return jax.make_array_from_callback(
-                            global_shape,
-                            target,
-                            lambda index, h=host, ax=batch_axis: _local_slice_for_global_index(
-                                h, index, ax, global_batch_size, global_to_local
-                            ),
-                        )
-            target = batch_leaf_sharding(tuple(host.shape), partition_spec, mesh, key=key)
-            return jax.make_array_from_callback(host.shape, target, lambda index: host[index])
+            return _place_host(host, key)
         return leaf
 
     return jax.tree_util.tree_map_with_path(_place, batch)

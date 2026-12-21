@@ -170,10 +170,21 @@ def preference_rewards(rows: list[jax.Array], weights: jax.Array | None) -> jax.
     """Combine reward columns, preserving an absent judgment when all columns are missing."""
     if not rows:
         raise ValueError("A pairwise preference requires a reward function.")
-    values = jnp.stack(rows, axis=1)
+    from .rollout_consistency import match_array_sharding
+
+    ref_row = next(
+        (r for r in rows if isinstance(r, jax.Array) and not getattr(r, "is_fully_addressable", True)),
+        rows[0],
+    )
+    aligned_rows = [match_array_sharding(ref_row, r, dtype=jnp.float32) for r in rows]
+    values = jnp.stack(aligned_rows, axis=1)
     if values.ndim != 2:
         raise ValueError("Each reward function must return one score per candidate.")
-    weighted = values if weights is None else values * weights[None, :]
+    if weights is None:
+        weighted = values
+    else:
+        aligned_weights = match_array_sharding(values, weights, dtype=jnp.float32)
+        weighted = values * aligned_weights[None, :]
     return jnp.where(jnp.any(~jnp.isnan(weighted), axis=1), jnp.nansum(weighted, axis=1), jnp.nan)
 
 

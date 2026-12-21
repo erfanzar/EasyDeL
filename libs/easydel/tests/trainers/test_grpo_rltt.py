@@ -26,6 +26,7 @@ from easydel.trainers.group_relative_policy_optimization._fn import (
     get_per_token_logps,
     grpo_step,
 )
+from ejkernel.modules.operations.configs import GatedDeltaRuleConfig
 from jax.sharding import PartitionSpec
 
 
@@ -57,6 +58,8 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         loop_aux_step_loss_weight=0.0,
         scan_layers=False,
         max_position_embeddings=64,
+        attn_mechanism="vanilla",
+        operation_configs={"gated_delta_rule": GatedDeltaRuleConfig(platform="xla")},
         sharding_axis_dims=(1, 1, -1, 1, 1, 1),
     )
     assert cfg.is_looped is True
@@ -65,6 +68,7 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
         config=cfg,
         dtype=jnp.float32,
         param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
         rngs=spx.Rngs(0),
     )
     if getattr(model.model, "loop_iter_embeddings", None) is not None:
@@ -84,13 +88,15 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
 
     full_ids = jnp.concatenate([prompt_ids, completion_ids], axis=1)
     full_mask = jnp.concatenate([prompt_mask, completion_mask], axis=1)
-    main_lp, aux_lps = get_per_token_logps(
-        model,
-        full_ids,
-        full_mask,
-        prompt_len,
-        return_loop_aux_logps=True,
-    )
+    main_lp, aux_lps = jax.jit(
+        lambda gs, ids, m: get_per_token_logps(
+            state.merge(gs),
+            ids,
+            m,
+            prompt_len,
+            return_loop_aux_logps=True,
+        )
+    )(state.graphstate, full_ids, full_mask)
     assert len(aux_lps) == 1
     assert not jnp.allclose(main_lp, aux_lps[0], atol=1e-4)
 
@@ -106,35 +112,39 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
 
     w = 0.25
     beta = 0.01
-    m_unchunked = grpo_step(
-        state=state,
-        batch=batch,
-        num_generations=1,
-        beta=beta,
-        partition_spec=PartitionSpec(),
-        is_training=False,
-        loss_type="dapo",
-        epsilon=3e-4,
-        epsilon_high=6e-4,
-        importance_sampling_level="sequence",
-        kl_estimator="k2",
-        loop_rltt_aux_weight=w,
-    )
-    m_chunked = grpo_step(
-        state=state,
-        batch=batch,
-        num_generations=1,
-        beta=beta,
-        partition_spec=PartitionSpec(),
-        is_training=False,
-        loss_type="dapo",
-        epsilon=3e-4,
-        epsilon_high=6e-4,
-        importance_sampling_level="sequence",
-        kl_estimator="k2",
-        completion_chunk_size=2,
-        loop_rltt_aux_weight=w,
-    )
+    m_unchunked = jax.jit(
+        lambda st, b: grpo_step(
+            state=st,
+            batch=b,
+            num_generations=1,
+            beta=beta,
+            partition_spec=PartitionSpec(),
+            is_training=False,
+            loss_type="dapo",
+            epsilon=3e-4,
+            epsilon_high=6e-4,
+            importance_sampling_level="sequence",
+            kl_estimator="k2",
+            loop_rltt_aux_weight=w,
+        )
+    )(state, batch)
+    m_chunked = jax.jit(
+        lambda st, b: grpo_step(
+            state=st,
+            batch=b,
+            num_generations=1,
+            beta=beta,
+            partition_spec=PartitionSpec(),
+            is_training=False,
+            loss_type="dapo",
+            epsilon=3e-4,
+            epsilon_high=6e-4,
+            importance_sampling_level="sequence",
+            kl_estimator="k2",
+            completion_chunk_size=2,
+            loop_rltt_aux_weight=w,
+        )
+    )(state, batch)
 
     main_pl, _ = _compute_grpo_policy_loss_terms(
         per_token_logps=main_lp,
@@ -179,37 +189,41 @@ def test_grpo_step_rltt_parity_and_chunked_equivalence():
     assert jnp.allclose(m_unchunked.other_metrics["rltt/delta_logp"], expected_delta, atol=1e-5)
     assert jnp.allclose(m_chunked.other_metrics["rltt/delta_logp"], expected_delta, atol=1e-5)
 
-    next_unchunked, _ = grpo_step(
-        state=state,
-        batch=batch,
-        num_generations=1,
-        beta=beta,
-        learning_rate_fn=lambda _: 1.0,
-        partition_spec=PartitionSpec(),
-        is_training=True,
-        loss_type="dapo",
-        epsilon=3e-4,
-        epsilon_high=6e-4,
-        importance_sampling_level="sequence",
-        kl_estimator="k2",
-        loop_rltt_aux_weight=w,
-    )
-    next_chunked, _ = grpo_step(
-        state=state,
-        batch=batch,
-        num_generations=1,
-        beta=beta,
-        learning_rate_fn=lambda _: 1.0,
-        partition_spec=PartitionSpec(),
-        is_training=True,
-        loss_type="dapo",
-        epsilon=3e-4,
-        epsilon_high=6e-4,
-        importance_sampling_level="sequence",
-        kl_estimator="k2",
-        completion_chunk_size=2,
-        loop_rltt_aux_weight=w,
-    )
+    next_unchunked, _ = jax.jit(
+        lambda st, b: grpo_step(
+            state=st,
+            batch=b,
+            num_generations=1,
+            beta=beta,
+            learning_rate_fn=lambda _: 1.0,
+            partition_spec=PartitionSpec(),
+            is_training=True,
+            loss_type="dapo",
+            epsilon=3e-4,
+            epsilon_high=6e-4,
+            importance_sampling_level="sequence",
+            kl_estimator="k2",
+            loop_rltt_aux_weight=w,
+        )
+    )(state, batch)
+    next_chunked, _ = jax.jit(
+        lambda st, b: grpo_step(
+            state=st,
+            batch=b,
+            num_generations=1,
+            beta=beta,
+            learning_rate_fn=lambda _: 1.0,
+            partition_spec=PartitionSpec(),
+            is_training=True,
+            loss_type="dapo",
+            epsilon=3e-4,
+            epsilon_high=6e-4,
+            importance_sampling_level="sequence",
+            kl_estimator="k2",
+            completion_chunk_size=2,
+            loop_rltt_aux_weight=w,
+        )
+    )(state, batch)
     for l_u, l_c in zip(
         jax.tree_util.tree_leaves(next_unchunked.graphstate),
         jax.tree_util.tree_leaves(next_chunked.graphstate),

@@ -140,6 +140,7 @@ class SFTTrainer(AssistantOnlyMaskMixin, Trainer):
                 if transform is not None:
                     setattr(self, attr, self._preprocess_source(source, transform))
 
+        self._unpacked_train_source = self._train_source
         train_pack = self._should_pack_split(is_eval=False)
         eval_pack = self._should_pack_split(is_eval=True)
         if train_pack or eval_pack:

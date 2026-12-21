@@ -825,12 +825,12 @@ def test_gfpo_efficiency_filter_with_nan_rewards_avoids_nan_scores(efficiency_we
     ids = jnp.ones((4, 3), dtype=jnp.int32)
     mask = jnp.array([[1, 1, 1], [1, 1, 0], [1, 0, 0], [1, 1, 1]], dtype=jnp.int32)
     rewards = jnp.array([jnp.nan, 0.0, 2.0, 1.0], dtype=jnp.float32)
-    scores = trainer._default_filter_func(ids, mask, rewards)
+    scores = trainer._default_filter_func(ids, rewards, mask)
     assert not bool(jnp.any(jnp.isnan(scores)))
     assert float(scores[0]) == float("-inf")
     selected = trainer._select_rollout_indices(ids, mask, rewards, 4)
     assert 0 not in np.asarray(selected).tolist()
-    np.testing.assert_array_equal(selected, [2, 3])
+    np.testing.assert_array_equal(selected, [2, 1])
 
 
 def test_grpo_eval_allows_single_generation_while_train_rejects_it():

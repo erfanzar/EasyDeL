@@ -21,6 +21,7 @@ import typing as tp
 
 import jax
 import spectrax as spx
+from jax import numpy as jnp
 from jax.sharding import PartitionSpec
 from spectrax import with_sharding_constraint
 
@@ -172,6 +173,11 @@ def xpo_step(
         )
         del ref_module
 
+    full_dpo_denom: jax.Array | None = None
+    if is_train and gradient_accumulation_steps > 1 and batch.get("pair_valid_mask") is not None:
+        total_valid = jnp.maximum(jnp.sum(batch["pair_valid_mask"].astype(jnp.float32)), jnp.float32(1.0))
+        full_dpo_denom = total_valid / jnp.asarray(gradient_accumulation_steps, dtype=jnp.float32)
+
     def loss_fn(tree: spx.State, minibatch: dict[str, jax.Array]):
         if is_train and straight_through_emulator is not None:
             tree = straight_through_emulator(tree)
@@ -200,6 +206,8 @@ def xpo_step(
             policy_completion_mask=minibatch["policy_completion_mask"],
             ref_completion_mask=minibatch["ref_completion_mask"],
             chosen_mask=minibatch["chosen_mask"].astype(bool),
+            pair_valid_mask=minibatch.get("pair_valid_mask"),
+            dpo_denominator=full_dpo_denom,
             beta=minibatch["beta"][0],
             alpha=minibatch["alpha"][0],
             loss_type=minibatch["loss_type"][0],
@@ -225,6 +233,18 @@ def xpo_step(
 def _prepare_xpo_scheduled_batch(call) -> dict[str, tp.Any]:
     """Augment a scheduled-loss batch with stop-gradient reference per-token logps."""
     batch = dict(call.batch)
+    sched_microbatches = max(1, int(getattr(call.schedule, "microbatches", None) or 1))
+    grad_accum_steps = max(1, int(call.get("gradient_accumulation_steps", 1) or 1))
+    total_microbatches = sched_microbatches * grad_accum_steps
+    ref_microbatches = max(
+        1, int(getattr(call.schedule, "microbatches", None) or grad_accum_steps)
+    )
+    if batch.get("pair_valid_mask") is not None and total_microbatches > 1 and "_xpo_dpo_denom" not in batch:
+        total_valid = jnp.maximum(jnp.sum(batch["pair_valid_mask"].astype(jnp.float32)), jnp.float32(1.0))
+        batch["_xpo_dpo_denom"] = jnp.broadcast_to(
+            total_valid / jnp.asarray(total_microbatches, dtype=jnp.float32),
+            (batch["prompt_ids"].shape[0],),
+        )
     if "_ref_on_policy" in batch and "_ref_on_ref" in batch:
         return batch
     reference_state = call.get("reference_state")
@@ -234,11 +254,8 @@ def _prepare_xpo_scheduled_batch(call) -> dict[str, tp.Any]:
     ref_module.eval()
     with sync_module_physical_stage_config(ref_module):
         batch_for_ref = constrain_scheduled_batch(ref_module, batch, call.get("partition_spec"))
-        microbatches = max(
-            1, int(getattr(call.schedule, "microbatches", None) or call.get("gradient_accumulation_steps", 1) or 1)
-        )
         ref_on_policy, ref_on_ref = _cached_xpo_reference_forward(
-            ref_module.mesh, logprob_vocab_chunk_size=call.get("logprob_vocab_chunk_size"), microbatches=microbatches
+            ref_module.mesh, logprob_vocab_chunk_size=call.get("logprob_vocab_chunk_size"), microbatches=ref_microbatches
         )(ref_module, batch_for_ref)
     batch["_ref_on_policy"] = jax.lax.stop_gradient(ref_on_policy)
     batch["_ref_on_ref"] = jax.lax.stop_gradient(ref_on_ref)
@@ -275,6 +292,8 @@ def _make_xpo_scheduled_loss(call):
             policy_completion_mask=batch["policy_completion_mask"],
             ref_completion_mask=batch["ref_completion_mask"],
             chosen_mask=batch["chosen_mask"].astype(bool),
+            pair_valid_mask=batch.get("pair_valid_mask"),
+            dpo_denominator=batch["_xpo_dpo_denom"][0] if "_xpo_dpo_denom" in batch else None,
             beta=batch["beta"][0],
             alpha=batch["alpha"][0],
             loss_type=batch["loss_type"][0],

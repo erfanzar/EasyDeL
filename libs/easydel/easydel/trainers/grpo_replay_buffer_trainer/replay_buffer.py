@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 
 import jax
 import numpy as np
@@ -62,7 +63,10 @@ class _ReplayBuffer:
         """
         if self.max_size <= 0:
             return
-        item = (float(score), self._counter, data)
+        score_f = float(score)
+        if not math.isfinite(score_f):
+            return
+        item = (score_f, self._counter, data)
         self._counter += 1
         if len(self._heap) < self.max_size:
             heapq.heappush(self._heap, item)

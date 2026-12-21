@@ -132,6 +132,8 @@ class SDFTTrainer(SDPOTrainer):
         completions: list,
         rewards: jax.Array,
         generation_factor: int | None = None,
+        *,
+        eligible_demo_mask: tp.Any = None,
     ) -> list[str]:
         if self._teacher_template is None:
             return super()._get_rich_feedback(
@@ -139,6 +141,7 @@ class SDFTTrainer(SDPOTrainer):
                 completions=completions,
                 rewards=rewards,
                 generation_factor=generation_factor,
+                eligible_demo_mask=eligible_demo_mask,
             )
         if not completions:
             self._sdft_rendered_teacher_prefixes = []
@@ -168,7 +171,11 @@ class SDFTTrainer(SDPOTrainer):
             empty = jnp.zeros((len(teacher_prefixes), 0), dtype=jnp.int32)
             return empty, empty
         ids, mask = tokenize_with_padding_side(
-            self.processing_class, teacher_prefixes, max_length=int(target_length), padding_side="left"
+            self.processing_class,
+            teacher_prefixes,
+            max_length=int(target_length),
+            padding_side="left",
+            truncation_side="left",
         )
         return jnp.asarray(ids), jnp.asarray(mask)
 

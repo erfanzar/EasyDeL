@@ -142,6 +142,7 @@ def on_policy_distillation_step(
                     attention_mask,
                     completion_mask,
                     temperature=float(sampling_temperature),
+                    alpha=float(alpha),
                     top_k=int(trust_region_top_k),
                     acceptance_uniform=uniform,
                     shift_tokens=shift_tokens,

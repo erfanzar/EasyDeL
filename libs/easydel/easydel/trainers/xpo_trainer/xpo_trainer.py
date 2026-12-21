@@ -228,10 +228,15 @@ class XPOTrainer(OnlinePreferenceMixin, GRPOTrainer):
             batch=reward_batch,
         )
 
-        eos_id, penalty = getattr(self.processing_class, "eos_token_id", None), self.arguments.missing_eos_penalty
+        eos_id = getattr(self, "_eos_token_id", None)
+        if eos_id is None or (isinstance(eos_id, (list, tuple)) and len(eos_id) == 0):
+            eos_id = getattr(self.processing_class, "eos_token_id", None)
+        penalty = self.arguments.missing_eos_penalty
         policy_scores = self._apply_missing_eos_penalty(policy_scores, pol_cids, pol_cmask, eos_id, penalty)
         ref_scores = self._apply_missing_eos_penalty(ref_scores, ref_cids, ref_cmask, eos_id, penalty)
         require_scored_pairs(policy_scores, ref_scores)
+        is_tie = jnp.isclose(policy_scores, ref_scores, rtol=0.0, atol=1e-8)
+        pair_valid_mask = (~is_tie).astype(jnp.float32)
         chosen_mask = policy_scores >= ref_scores
         chosen_scores = jnp.where(chosen_mask, policy_scores, ref_scores)
         rejected_scores = jnp.where(chosen_mask, ref_scores, policy_scores)
@@ -269,6 +274,7 @@ class XPOTrainer(OnlinePreferenceMixin, GRPOTrainer):
             "ref_completion_ids": self._all_gather(ref_cids),
             "ref_completion_mask": self._all_gather(ref_cmask),
             "chosen_mask": self._all_gather(chosen_mask),
+            "pair_valid_mask": self._all_gather(pair_valid_mask),
             "beta": self._gather_scalar(beta_value, bs),
             "alpha": self._gather_scalar(alpha_value, bs),
             "loss_type": self._gather_scalar(float(self.loss_type_id), bs),

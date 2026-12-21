@@ -164,11 +164,16 @@ class BaseTrainer(BaseTrainerProtocol):
     """Base trainer class implementing core training functionality for EasyDeL models."""
 
     supports_async_rollout: tp.ClassVar[bool] = False
+    supports_local_data_lane_batch: tp.ClassVar[bool] = True
     arguments: TrainingArguments | None
     model_state: EasyDeLState | None
     _train_source: ShardedDataSource | None
     _eval_source: ShardedDataSource | None
     supports_sequence_packing: tp.ClassVar[bool] = True
+
+    def _optimizer_steps_per_batch(self) -> int:
+        """Return how many optimizer steps one raw training batch advances on average."""
+        return 1
 
     # Class-level fallbacks for partially constructed instances (``object.__new__(Trainer)``).
     _has_buckets = False
@@ -653,15 +658,30 @@ class BaseTrainer(BaseTrainerProtocol):
 
     def _make_attn_mask(self, arr):
         """Build a causal attention mask that masks positions after the first EOS token."""
-        is_eos = jnp.isin(arr, jnp.asarray(self._eos_token_id).reshape(-1))
-        return (
-            (jnp.arange(is_eos.shape[1])[None, :].repeat(is_eos.shape[0], axis=0))
-            <= jnp.where(
-                is_eos.any(axis=1),
-                jnp.argmax(is_eos.astype(jnp.int32), axis=1),
-                jnp.full((is_eos.shape[0],), is_eos.shape[1]),
-            )[:, None]
-        ).astype(jnp.int32)
+        from ._shared.rollout_consistency import match_array_sharding
+
+        seq_len = int(arr.shape[1])
+        if seq_len == 0:
+            return jnp.zeros_like(arr, dtype=jnp.int32)
+        eos_ids = match_array_sharding(arr, np.asarray(self._eos_token_id).reshape(-1))
+        is_eos = jnp.isin(arr, eos_ids)
+        batch_size = int(is_eos.shape[0])
+        positions = match_array_sharding(arr, np.arange(seq_len, dtype=np.int32))[None, :]
+        default_len = match_array_sharding(arr, np.full((batch_size,), seq_len, dtype=np.int32))
+        first_eos = jnp.where(
+            is_eos.any(axis=1),
+            jnp.argmax(is_eos.astype(jnp.int32), axis=1),
+            default_len,
+        )
+        return (positions <= first_eos[:, None]).astype(jnp.int32)
+
+    @staticmethod
+    def _resolve_generation_seed(arguments: tp.Any) -> int:
+        """Return a deterministic generation seed shared across all SPMD hosts."""
+        seed = getattr(arguments, "generation_seed", None)
+        if seed is None:
+            seed = int(getattr(arguments, "shuffle_seed_train", 0) or 0)
+        return int(seed)
 
     def _initialize_attributes(self):
         """Initialize all trainer attributes with default values."""
@@ -689,8 +709,7 @@ class BaseTrainer(BaseTrainerProtocol):
         self.latest_benchmark_results = getattr(self, "latest_benchmark_results", {})
         rng = getattr(self, "_generation_rng", None)
         if rng is None:
-            seed = self.arguments.generation_seed
-            rng = np.random.default_rng() if seed is None else np.random.default_rng(seed)
+            rng = np.random.default_rng(self._resolve_generation_seed(self.arguments))
         self._generation_rng = rng
 
     def _initialize_memory_tracking(self):
@@ -1102,13 +1121,20 @@ class BaseTrainer(BaseTrainerProtocol):
                 info = "Prevent Running Model Due to NaN Loss"
                 logger.info(info)
                 raise EasyDeLBreakRequest(info)
-        if (
-            self.arguments.training_time_seconds is not None
-            and time.time() > self.arguments.training_time_seconds + self._training_time_start
-        ):
-            info = "Prevent Running Model Due to Time Limit"
-            logger.info(info)
-            raise EasyDeLTimerError(info)
+        if self.arguments.training_time_seconds is not None:
+            timed_out = time.time() > self.arguments.training_time_seconds + self._training_time_start
+            if int(jax.process_count()) > 1:
+                from jax.experimental import multihost_utils
+
+                timed_out = bool(
+                    np.asarray(
+                        multihost_utils.broadcast_one_to_all(np.asarray(int(timed_out), dtype=np.int32))
+                    ).item()
+                )
+            if timed_out:
+                info = "Prevent Running Model Due to Time Limit"
+                logger.info(info)
+                raise EasyDeLTimerError(info)
         return metrics
 
     def start_training_hook(self):

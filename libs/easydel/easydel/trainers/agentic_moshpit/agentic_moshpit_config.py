@@ -197,6 +197,11 @@ class AgenticMoshPitConfig(GRPOConfig):
                 "AgenticMoshPit does not support `mask_truncated_completions=True`; "
                 "multi-turn episodes track truncation per episode rather than single-turn EOS."
             )
+        if self.dynamic_sampling:
+            raise ValueError(
+                "AgenticMoshPit does not support `dynamic_sampling=True`; "
+                "multi-turn environment rollouts do not run GRPO's single-turn resampling loop."
+            )
         if self.off_policy_mask_threshold is not None:
             raise ValueError(
                 f"AgenticMoshPit does not support `off_policy_mask_threshold`; got {self.off_policy_mask_threshold!r}."

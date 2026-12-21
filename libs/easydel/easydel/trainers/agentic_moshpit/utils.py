@@ -140,8 +140,14 @@ def compute_advantages_episode(
         Tuple of (advantages, std_rewards) arrays.
     """
     grouped = rewards.reshape(-1, group_size)
+    finite_grouped = jnp.isfinite(grouped)
+    valid_group_counts = jnp.sum(finite_grouped, axis=-1, keepdims=True)
+    singleton_or_empty = valid_group_counts < 2
     mean_grouped = jnp.nanmean(grouped, axis=-1)
     advantages = rewards - mean_grouped.repeat(group_size, axis=0)
+    singleton_rows = jnp.repeat(singleton_or_empty.reshape(-1), group_size, axis=0)
+    if scale_rewards == "batch_advantage":
+        advantages = jnp.where(singleton_rows, jnp.nan, advantages)
 
     if scale_rewards == "group":
         std_rewards = jnp.nanstd(grouped, axis=-1)
@@ -160,10 +166,12 @@ def compute_advantages_episode(
         advantages = normalize_rewards_group(rewards, group_size)
     elif scale_rewards != "none":
         advantages = jnp.where(
-            jnp.isclose(std_rewards, 0.0),
+            jnp.isclose(std_rewards, 0.0) | singleton_rows,
             0.0,
             advantages / (std_rewards + 1e-4),
         )
+    else:
+        advantages = jnp.where(singleton_rows, 0.0, advantages)
     advantages = jnp.nan_to_num(advantages)
 
     return advantages, std_rewards
@@ -210,16 +218,17 @@ def _compute_per_step_normalized_returns(
             arr = np.asarray(vals, dtype=np.float64)
             batch_step_std[t] = float(np.nanstd(arr)) if arr.size and not np.all(np.isnan(arr)) else 0.0
 
-    group_step_stats: list[dict[int, tuple[float, float]]] = [{} for _ in range(num_groups)]
+    group_step_stats: list[dict[int, tuple[float, float, int]]] = [{} for _ in range(num_groups)]
     for group_idx, step_map in enumerate(group_step_values):
         for t, vals in step_map.items():
             arr = np.asarray(vals, dtype=np.float64)
-            if arr.size == 0 or np.all(np.isnan(arr)):
-                group_step_stats[group_idx][t] = (0.0, 0.0)
+            finite_arr = arr[np.isfinite(arr)]
+            if finite_arr.size == 0:
+                group_step_stats[group_idx][t] = (0.0, 0.0, 0)
             else:
-                mean = float(np.nanmean(arr))
-                std = float(np.nanstd(arr)) if scale_rewards == "group" else batch_step_std.get(t, 0.0)
-                group_step_stats[group_idx][t] = (mean, std)
+                mean = float(np.mean(finite_arr))
+                std = float(np.std(finite_arr)) if scale_rewards == "group" else batch_step_std.get(t, 0.0)
+                group_step_stats[group_idx][t] = (mean, std, int(finite_arr.size))
 
     normalized_returns: list[np.ndarray] = []
     for row, returns in enumerate(raw_returns):
@@ -227,12 +236,23 @@ def _compute_per_step_normalized_returns(
             normalized_returns.append(np.zeros(0, dtype=np.float32))
             continue
         group_idx = row // group_size
+        base_stats = group_step_stats[group_idx].get(0, (0.0, 0.0, 0))
         norm = np.zeros_like(returns, dtype=np.float32)
         for t, val in enumerate(returns):
-            if np.isnan(val):
+            if not np.isfinite(val):
                 norm[t] = 0.0
                 continue
-            mean, std = group_step_stats[group_idx][t]
+            mean, std, valid_count = group_step_stats[group_idx][t]
+            # When only a single trajectory in a multi-rollout group survives to turn `t`,
+            # self-centering (`val - val`) would silently zero the decisive late turn. Fall
+            # back to the group's turn-0 return baseline whenever >=2 trajectories in the
+            # group had valid returns, preserving zero-advantage for single-valid/identical groups.
+            if valid_count < 2 and group_size > 1:
+                if base_stats[2] >= 2:
+                    mean, std = base_stats[0], base_stats[1]
+                else:
+                    norm[t] = np.float32(0.0)
+                    continue
             centered = float(val) - mean
             if scale_rewards == "none":
                 norm[t] = np.float32(centered)

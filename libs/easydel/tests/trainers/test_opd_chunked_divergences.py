@@ -166,7 +166,14 @@ def _trust_region_reference(hs, h_t, w_s, w_t, ids, mask, accepted, temperature,
     lt_k = jnp.take_along_axis(lt, top, axis=-1)
     ls_k = jnp.take_along_axis(ls, top, axis=-1)
     # Both branches score the same (sampling-temperature) distributions, so neither carries a T**2 factor.
-    kl = jnp.sum(jnp.exp(lt_k) * (lt_k - ls_k), axis=-1)
+    # Include the normalized tail bucket when k < vocab so top-k KL is strictly non-negative with 0 grad at p_s == p_t.
+    pt_k = jnp.exp(lt_k)
+    ps_k = jnp.exp(ls_k)
+    kl = jnp.sum(pt_k * (lt_k - ls_k), axis=-1)
+    if k < lt.shape[-1]:
+        pt_tail = jnp.clip(1.0 - jnp.sum(pt_k, axis=-1), 1e-12, 1.0)
+        ps_tail = jnp.clip(1.0 - jnp.sum(ps_k, axis=-1), 1e-12, 1.0)
+        kl = kl + pt_tail * (jnp.log(pt_tail) - jnp.log(ps_tail))
     per = accepted * pg + (1.0 - accepted) * kl
     m = mask[:, 1:].astype(jnp.float32)
     return jnp.sum(per * m) / jnp.maximum(jnp.sum(m), 1.0)

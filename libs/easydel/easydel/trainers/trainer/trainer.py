@@ -234,11 +234,17 @@ class Trainer(BaseTrainer):
                 start_epoch = self._get_resume_epoch(initial_step)
                 if initial_step < self.max_training_steps:
                     if getattr(self.arguments, "dataloader_fast_forward_on_resume", True):
+                        steps_per_batch_fn = getattr(self, "_optimizer_steps_per_batch", None)
+                        steps_per_batch = max(1, int(steps_per_batch_fn() or 1)) if callable(steps_per_batch_fn) else 1
+                        batches_to_skip = initial_step // steps_per_batch
                         logger.info(
                             f"Resuming training from step {initial_step}; fast-forwarding dataloader by "
-                            f"{initial_step} batches."
+                            f"{batches_to_skip} batches (steps_per_batch={steps_per_batch})."
                         )
-                        train_iter = self._fast_forward_batches(train_iter, self.dataloader_train, initial_step)
+                        if batches_to_skip > 0:
+                            train_iter = self._fast_forward_batches(
+                                train_iter, self.dataloader_train, batches_to_skip
+                            )
                     else:
                         logger.info(
                             f"Resuming training from step {initial_step} WITHOUT dataloader fast-forward "
@@ -385,7 +391,15 @@ class Trainer(BaseTrainer):
         initial_train_iter = train_iter
 
         try:
-            if bool(getattr(self.arguments, "dataloader_prefetch", False)):
+            reuse_span_fn = getattr(self, "_generation_reuse_span", None)
+            has_stateful_reuse = callable(reuse_span_fn) and int(reuse_span_fn() or 1) > 1
+            if bool(getattr(self.arguments, "dataloader_prefetch", False)) and has_stateful_reuse:
+                logger.info(
+                    "Disabling TrainBatchPrefetcher while stateful rollout-reuse cycling is active "
+                    "(reuse_span=%d) to preserve step-to-batch synchronization.",
+                    int(reuse_span_fn()),
+                )
+            if bool(getattr(self.arguments, "dataloader_prefetch", False)) and not has_stateful_reuse:
                 if self._has_buckets:
                     for i in sorted(self._bucket_loaders):
                         bucket_prefetchers[i] = TrainBatchPrefetcher(
@@ -512,16 +526,50 @@ class Trainer(BaseTrainer):
                         )
                         return state, exc, close_prefetcher()
 
+                    def _fetch_extra_train_batch(
+                        _step_prefetcher=step_prefetcher,
+                        _train_dataset=train_dataset,
+                        _data_collator=data_collator,
+                        _current_step=current_step,
+                        _state=state,
+                    ):
+                        nonlocal train_iter
+                        fetch_raw = getattr(self, "_fetch_fresh_raw_batch", self._get_next_batch)
+                        if _step_prefetcher is not None:
+                            extra_batch = _step_prefetcher.fetch_unbuffered(fetch_fn=fetch_raw)
+                            train_iter = _step_prefetcher.data_iter
+                        else:
+                            extra_batch, train_iter = fetch_raw(train_iter, _train_dataset)
+                            if self._has_buckets:
+                                self._bucket_iters[self._bucket_for_step] = train_iter
+                            extra_batch = _data_collator(extra_batch)
+                        extra_batch = self._apply_pose_to_batch(extra_batch, _current_step)
+                        extra_batch = self._apply_randomized_yarn_to_batch(extra_batch, _current_step)
+                        try:
+                            extra_batch = self._apply_process_encoder_to_batch(
+                                extra_batch, _current_step, state=_state
+                            )
+                        except TypeError as exc:
+                            if "state" not in str(exc):
+                                raise
+                            extra_batch = self._apply_process_encoder_to_batch(extra_batch, _current_step)
+                        return extra_batch
+
                     self._runtime_trace("train_step.execute.begin", epoch=epoch, current_step=current_step)
                     if getattr(self.arguments, "profiler_include_compile", False):
                         self._maybe_start_profiler(current_step)
-                    with jax.profiler.StepTraceAnnotation("train", step_num=current_step + 1):
-                        with self.train_tracker.trace_compilation():
-                            with capture_time() as execution_time:
-                                state, metrics, run_exception = self._execute_train_step(state=state, batch=batch)
-                                self.model_state = state
-                                metrics.execution_time = execution_time()
-                                new_step = int(jax.device_get(state.step))
+                    prev_extra_fetch_fn = getattr(self, "_dynamic_sampling_fetch_batch_fn", None)
+                    self._dynamic_sampling_fetch_batch_fn = _fetch_extra_train_batch
+                    try:
+                        with jax.profiler.StepTraceAnnotation("train", step_num=current_step + 1):
+                            with self.train_tracker.trace_compilation():
+                                with capture_time() as execution_time:
+                                    state, metrics, run_exception = self._execute_train_step(state=state, batch=batch)
+                                    self.model_state = state
+                                    metrics.execution_time = execution_time()
+                                    new_step = int(jax.device_get(state.step))
+                    finally:
+                        self._dynamic_sampling_fetch_batch_fn = prev_extra_fetch_fn
                     step_skipped = new_step == prev_step
                     current_step = new_step
                     self._runtime_trace(
@@ -548,9 +596,53 @@ class Trainer(BaseTrainer):
                         loss_value = self._metric_scalar_to_float(metrics.loss)
                         metrics = self.apply_training_hooks(metrics=metrics, loss_value=loss_value)
                         if step_skipped:
+                            on_step_skipped = getattr(self, "on_step_skipped", None)
+                            if callable(on_step_skipped):
+                                state, metrics = on_step_skipped(state=state, metrics=metrics, step=current_step)
+                                self.model_state = state
+                            other_metrics = getattr(metrics, "other_metrics", None) or {}
+                            off_policy_skipped_raw = other_metrics.get("off_policy/step_skipped")
+                            off_policy_skipped = (
+                                off_policy_skipped_raw is not None
+                                and self._metric_scalar_to_float(off_policy_skipped_raw) > 0.0
+                            )
+                            skip_log_metrics = {
+                                k: self._metric_scalar_to_float(v)
+                                for k, v in other_metrics.items()
+                                if isinstance(k, str) and k.startswith("off_policy/")
+                            }
+                            if skip_log_metrics:
+                                self.log_metrics(
+                                    metrics=skip_log_metrics,
+                                    pbar=pbar,
+                                    step=current_step,
+                                    mode="train",
+                                    update_progress=False,
+                                )
+                            if self._should_save_tpu_preemption_checkpoint(current_step):
+                                if jax.process_index() == 0 or self.arguments.log_all_workers:
+                                    logger.warning(
+                                        f"TPU preemption sync point reached at step {current_step}. "
+                                        "Saving coordinated checkpoint."
+                                    )
+                                self._save_tpu_preemption_checkpoint(state=state, step=current_step)
+                                return state, EasyDeLPreemptionSignal("TPU preemption checkpoint saved"), close_prefetcher()
+                            check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
+                            if callable(check_eyvan_reclaim):
+                                eyvan_notice = check_eyvan_reclaim(current_step)
+                                if eyvan_notice is not None:
+                                    handle_reclaim = getattr(self, "_handle_eyvan_reclaim_preemption", None)
+                                    reclaim_signal = (
+                                        handle_reclaim(state=state, step=current_step, notice=eyvan_notice)
+                                        if callable(handle_reclaim)
+                                        else EasyDeLPreemptionSignal("Eyvan reclaim requested")
+                                    )
+                                    return state, reclaim_signal, close_prefetcher()
                             consecutive_skipped_steps += 1
+                            skip_reason = "off-policy gated" if off_policy_skipped else "non-finite"
                             logger.warning(
-                                "Skipping non-finite optimizer update at step %d (consecutive skipped updates: %d/%d).",
+                                "Skipping %s optimizer update at step %d (consecutive skipped updates: %d/%d).",
+                                skip_reason,
                                 current_step,
                                 consecutive_skipped_steps,
                                 max_consecutive_skips,
@@ -558,7 +650,7 @@ class Trainer(BaseTrainer):
                             if consecutive_skipped_steps >= max_consecutive_skips:
                                 raise EasyDeLBreakRequest(
                                     f"Aborting training after {consecutive_skipped_steps} consecutive skipped "
-                                    f"non-finite updates at step {current_step}."
+                                    f"{skip_reason} updates at step {current_step}."
                                 )
                             continue
                         consecutive_skipped_steps = 0

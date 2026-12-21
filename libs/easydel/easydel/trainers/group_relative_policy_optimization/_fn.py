@@ -133,19 +133,26 @@ def _resolve_grpo_loss_denominator(
     has_difficulty_weights: bool,
     weighted_denominator: tp.Callable[[jax.Array], jax.Array],
     normalizer: jax.Array,
+    loss_denominator_override: jax.Array | None = None,
 ) -> jax.Array:
     """Resolve the minibatch loss denominator shared by chunked and unchunked GRPO paths."""
     if loss_type in {"grpo", "sapo", "gmpo", "luspo"}:
-        return weighted_denominator(jnp.sum(difficulty_weights))
-    if loss_type == "bnpo":
-        return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
-    if loss_type == "dr_grpo":
-        return weighted_denominator(jnp.sum(difficulty_weights) * completion_mask.shape[1])
-    if loss_type in {"cispo", "dapo", "vespo", "dppo", "sn_bridge"}:
+        denom = weighted_denominator(jnp.sum(difficulty_weights))
+    elif loss_type == "bnpo":
+        denom = weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
+    elif loss_type == "dr_grpo":
+        denom = weighted_denominator(jnp.sum(difficulty_weights) * completion_mask.shape[1])
+    elif loss_type in {"cispo", "dapo", "vespo", "dppo", "sn_bridge"}:
         if has_difficulty_weights:
-            return weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
-        return normalizer
-    raise ValueError(f"Unknown loss type: {loss_type}")
+            denom = weighted_denominator(jnp.sum(completion_mask * difficulty_weights))
+        else:
+            denom = normalizer
+    else:
+        raise ValueError(f"Unknown loss type: {loss_type}")
+    if loss_denominator_override is not None:
+        override = jnp.asarray(loss_denominator_override, dtype=jnp.float32)
+        return jnp.where(override > 0.0, override, denom)
+    return denom
 
 
 def _init_grpo_chunk_metric_acc(
@@ -388,16 +395,17 @@ def _compute_log_importance_weights(
     importance_sampling_level: str,
 ) -> jax.Array:
     """Compute token- or sequence-level GRPO log importance weights."""
-    log_ratio = per_token_logps - old_per_token_logps
+    active = completion_mask > 0
+    safe_cur = jnp.where(active, per_token_logps, 0.0)
+    safe_old = jnp.where(active, old_per_token_logps, 0.0)
+    masked_log_ratio = safe_cur - safe_old
     if importance_sampling_level == "token":
-        return jnp.where(completion_mask > 0, log_ratio, 0.0)
+        return masked_log_ratio
     if importance_sampling_level == "sequence":
-        masked_log_ratio = jnp.where(completion_mask > 0, log_ratio, 0.0)
         return (masked_log_ratio.sum(axis=-1) / jnp.maximum(completion_mask.sum(axis=-1), 1.0))[:, None]
     if importance_sampling_level == "sequence_token":
-        masked_log_ratio = jnp.where(completion_mask > 0, log_ratio, 0.0)
         sequence_log_weight = (masked_log_ratio.sum(axis=-1) / jnp.maximum(completion_mask.sum(axis=-1), 1.0))[:, None]
-        return per_token_logps - jax.lax.stop_gradient(per_token_logps) + jax.lax.stop_gradient(sequence_log_weight)
+        return safe_cur - jax.lax.stop_gradient(safe_cur) + jax.lax.stop_gradient(sequence_log_weight)
     raise ValueError(
         f"Unknown importance sampling level: {importance_sampling_level}. "
         "Possible values are 'token', 'sequence', and 'sequence_token'."
@@ -412,14 +420,13 @@ def _compute_importance_weights(
     importance_sampling_level: str,
 ) -> jax.Array:
     """Compute GRPO importance weights without loss-specific clipping/capping."""
-    return jnp.exp(
-        _compute_log_importance_weights(
-            per_token_logps=per_token_logps,
-            old_per_token_logps=old_per_token_logps,
-            completion_mask=completion_mask,
-            importance_sampling_level=importance_sampling_level,
-        )
+    log_weights = _compute_log_importance_weights(
+        per_token_logps=per_token_logps,
+        old_per_token_logps=old_per_token_logps,
+        completion_mask=completion_mask,
+        importance_sampling_level=importance_sampling_level,
     )
+    return jnp.exp(jnp.clip(log_weights, -80.0, 30.0))
 
 
 def _compute_per_token_kl(
@@ -511,7 +518,9 @@ def _gmpo_sequence_ratio(
         keep = jnp.isfinite(weights) & (weights > 0)
         mask = mask & keep
         is_log_weight = jnp.log(jnp.where(keep, weights, 1.0))
-    log_ratio = jnp.where(mask, per_token_logps - old_per_token_logps, 0.0)
+    safe_cur = jnp.where(mask, per_token_logps, 0.0)
+    safe_old = jnp.where(mask, old_per_token_logps, 0.0)
+    log_ratio = safe_cur - safe_old
     clipped = jnp.where(
         advantages > 0,
         jnp.minimum(log_ratio, math.log1p(epsilon_high)),
@@ -519,12 +528,13 @@ def _gmpo_sequence_ratio(
     )
     if delta is not None:
         clipped = jnp.minimum(clipped, math.log(delta))
-    clipped = jnp.maximum(clipped, math.log(1e-6))
+    clipped = jnp.clip(clipped, math.log(1e-6), 30.0)
     if is_log_weight is not None:
         clipped = clipped + is_log_weight
     kept = jnp.sum(mask, axis=-1, keepdims=True).astype(jnp.float32)
     token_count = jnp.maximum(kept, 1.0)
     sequence_log_ratio = jnp.sum(jnp.where(mask, clipped, 0.0), axis=-1, keepdims=True) / token_count
+    sequence_log_ratio = jnp.clip(sequence_log_ratio, -80.0, 30.0)
     # A row with no kept token (every IS weight zero/non-finite) leaves the objective: ratio 0, not exp(0) = 1.
     return jnp.where(kept > 0, jnp.exp(sequence_log_ratio), 0.0)
 
@@ -662,7 +672,9 @@ def _compute_grpo_policy_loss_terms(
     entropy_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute TRL-compatible GRPO/CISPO per-token surrogate terms."""
-    log_ratio = per_token_logps - old_per_token_logps
+    log_ratio = jnp.where(completion_mask > 0, per_token_logps, 0.0) - jnp.where(
+        completion_mask > 0, old_per_token_logps, 0.0
+    )
     log_importance_weights = _compute_log_importance_weights(
         per_token_logps=per_token_logps,
         old_per_token_logps=old_per_token_logps,
@@ -670,7 +682,7 @@ def _compute_grpo_policy_loss_terms(
         importance_sampling_level=importance_sampling_level,
     )
 
-    coef_1 = jnp.exp(log_importance_weights)
+    coef_1 = jnp.exp(jnp.clip(log_importance_weights, -80.0, 30.0))
     if loss_type == "cispo":
         clamped_ratios = jax.lax.stop_gradient(jnp.minimum(coef_1, 1.0 + epsilon_high))
         return -clamped_ratios * advantages * per_token_logps, coef_1
@@ -706,12 +718,20 @@ def _compute_grpo_policy_loss_terms(
         )
         return jnp.broadcast_to(-advantages * sequence_ratio, per_token_logps.shape), coef_1
     if loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
-        coef_2 = jnp.clip(coef_1, 1 - epsilon, 1 + epsilon_high)
+        low = 1.0 - epsilon
+        high = 1.0 + epsilon_high
+        coef_2 = jnp.clip(coef_1, low, high)
         if delta is not None:
-            coef_1 = jnp.minimum(coef_1, delta)
-        per_token_loss1 = coef_1 * advantages
+            use_delta = coef_1 > delta
+            effective_coef_1 = jnp.where(use_delta, delta, jnp.where(~use_delta, coef_1, 1.0))
+        else:
+            effective_coef_1 = coef_1
+        per_token_loss1 = effective_coef_1 * advantages
         per_token_loss2 = coef_2 * advantages
-        return -jnp.minimum(per_token_loss1, per_token_loss2), coef_1
+        use_clipped = per_token_loss2 < per_token_loss1
+        safe_unclipped_coef = jnp.where(~use_clipped, effective_coef_1, 1.0)
+        surrogate = jnp.where(use_clipped, coef_2 * advantages, safe_unclipped_coef * advantages)
+        return -surrogate, effective_coef_1
     raise ValueError(f"Unknown loss type: {loss_type}")
 
 
@@ -1233,6 +1253,7 @@ def get_per_token_logps_and_selected_logps(
     selected_indices,
     model_kwargs=None,
     logprob_vocab_chunk_size: int | None = None,
+    return_loop_aux_logps: bool = False,
 ):
     """Return generated-token log-probs plus log-probs at selected vocab indices.
 
@@ -1240,6 +1261,9 @@ def get_per_token_logps_and_selected_logps(
     interpreted as the fixed support from the sampling policy. The returned
     selected log-probs are current-policy log-probs gathered at exactly those
     indices, so top-k trust-region losses compare like-for-like supports.
+    When ``return_loop_aux_logps=True``, also captures and scores intermediate
+    loop-pass coda hidden states for RLTT and returns
+    ``(target_logps, selected_logps, aux_logps)``.
     """
     model_kwargs = compact_generation_model_kwargs(
         normalize_generation_model_kwargs(model_kwargs, model_callable=getattr(model, "forward", model)),
@@ -1261,7 +1285,7 @@ def get_per_token_logps_and_selected_logps(
     }
     if model_kwargs.get("inputs_embeds", None) is None:
         call_kwargs["input_ids"] = input_ids
-    with capture_loop_aux_states(False):
+    with capture_loop_aux_states(bool(return_loop_aux_logps)):
         outputs = model(**call_kwargs)
     logits = outputs.logits
     if logits is None:
@@ -1276,7 +1300,19 @@ def get_per_token_logps_and_selected_logps(
     support_logps, _ = compute_token_logps_and_entropies_chunked(
         logits[..., None, :], scoring_indices, return_entropy=False, chunk_size=logprob_vocab_chunk_size
     )
-    return support_logps[..., 0].astype(logits.dtype), support_logps[..., 1:].astype(logits.dtype)
+    target_logps = support_logps[..., 0].astype(logits.dtype)
+    selected_logps = support_logps[..., 1:].astype(logits.dtype)
+    if return_loop_aux_logps:
+        aux_logps = _score_loop_aux_hidden_states_to_logps(
+            model,
+            outputs,
+            targets,
+            prompt_length=prompt_length,
+            lmhead_chunksize=resolve_lmhead_chunksize(model),
+            logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+        )
+        return target_logps, selected_logps, aux_logps
+    return target_logps, selected_logps
 
 
 def get_per_token_logps_and_topk(
@@ -1934,10 +1970,19 @@ def grpo_step(
         # fully or mostly discarded microbatch a full ``1/K`` share of the averaged gradient, so each
         # microbatch divides by the full-batch count instead, scaled by ``1/K`` to undo the uniform average.
         accumulated_weighted_denominator = None
-        if is_training and effective_ga_steps > 1 and "difficulty_weights" in batch:
-            accumulated_weighted_denominator = jnp.maximum(
-                _grpo_weighted_loss_denominator(batch, loss_type, max_loss_completion_tokens), 1.0
-            ) / float(effective_ga_steps)
+        accumulated_truncated_token_count = None
+        if is_training and effective_ga_steps > 1:
+            if "difficulty_weights" in batch:
+                accumulated_weighted_denominator = jnp.maximum(
+                    _grpo_weighted_loss_denominator(batch, loss_type, max_loss_completion_tokens), 1.0
+                ) / float(effective_ga_steps)
+            elif (
+                max_loss_completion_tokens is not None
+                and batch["completion_mask"].shape[1] > max_loss_completion_tokens
+            ):
+                accumulated_truncated_token_count = jnp.sum(
+                    batch["completion_mask"][:, :max_loss_completion_tokens]
+                )
 
     def _prepare_minibatch(
         minibatch: collections.abc.Mapping[str, tp.Any],
@@ -2024,11 +2069,23 @@ def grpo_step(
             behavior_per_token_logps = behavior_per_token_logps[:, :completion_len]
 
         normalizer = _global_token_normalizer(
-            minibatch.get("num_items_in_batch"),
+            accumulated_truncated_token_count
+            if accumulated_truncated_token_count is not None
+            else minibatch.get("num_items_in_batch"),
             completion_token_count,
-            completion_was_truncated,
+            False if accumulated_truncated_token_count is not None else completion_was_truncated,
             effective_ga_steps,
             is_training=is_training,
+        )
+        raw_den_override = minibatch.get("loss_denominator_override")
+        loss_denominator_override = (
+            jnp.where(
+                jnp.asarray(raw_den_override, dtype=jnp.float32) > 0.0,
+                jnp.maximum(jnp.asarray(raw_den_override, dtype=jnp.float32), 1.0) / float(effective_ga_steps),
+                0.0,
+            )
+            if raw_den_override is not None
+            else None
         )
         loss_denominator = _resolve_grpo_loss_denominator(
             loss_type=loss_type,
@@ -2037,6 +2094,7 @@ def grpo_step(
             has_difficulty_weights=has_difficulty_weights,
             weighted_denominator=weighted_denominator,
             normalizer=normalizer,
+            loss_denominator_override=loss_denominator_override,
         )
         return {
             "prompt_ids": prompt_ids,
@@ -2119,15 +2177,31 @@ def grpo_step(
                     )
                 )
             elif dppo_divergence_type in {"topk_tv", "topk_kl"} and chunk_topk_indices is not None:
-                chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
-                    module,
-                    chunk_input_ids,
-                    chunk_attention_mask,
-                    prompt_len,
-                    chunk_topk_indices,
-                    model_kwargs=chunk_model_kwargs,
-                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                )
+                if loop_rltt_aux_weight > 0.0:
+                    (
+                        chunk_per_token_logps,
+                        chunk_current_topk_logps,
+                        chunk_aux_per_token_logps,
+                    ) = get_per_token_logps_and_selected_logps(
+                        module,
+                        chunk_input_ids,
+                        chunk_attention_mask,
+                        prompt_len,
+                        chunk_topk_indices,
+                        model_kwargs=chunk_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                        return_loop_aux_logps=True,
+                    )
+                else:
+                    chunk_per_token_logps, chunk_current_topk_logps = get_per_token_logps_and_selected_logps(
+                        module,
+                        chunk_input_ids,
+                        chunk_attention_mask,
+                        prompt_len,
+                        chunk_topk_indices,
+                        model_kwargs=chunk_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    )
             elif loop_rltt_aux_weight > 0.0:
                 chunk_per_token_logps, chunk_aux_per_token_logps = get_per_token_logps(
                     module,
@@ -2575,15 +2649,31 @@ def grpo_step(
                     logprob_vocab_chunk_size=logprob_vocab_chunk_size,
                 )
             elif dppo_divergence_type in {"topk_tv", "topk_kl"} and sampling_topk_indices is not None:
-                per_token_logps, current_topk_logps = get_per_token_logps_and_selected_logps(
-                    module,
-                    input_ids,
-                    attention_mask,
-                    prompt_len,
-                    sampling_topk_indices,
-                    model_kwargs=completion_model_kwargs,
-                    logprob_vocab_chunk_size=logprob_vocab_chunk_size,
-                )
+                if loop_rltt_aux_weight > 0.0:
+                    (
+                        per_token_logps,
+                        current_topk_logps,
+                        aux_per_token_logps,
+                    ) = get_per_token_logps_and_selected_logps(
+                        module,
+                        input_ids,
+                        attention_mask,
+                        prompt_len,
+                        sampling_topk_indices,
+                        model_kwargs=completion_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                        return_loop_aux_logps=True,
+                    )
+                else:
+                    per_token_logps, current_topk_logps = get_per_token_logps_and_selected_logps(
+                        module,
+                        input_ids,
+                        attention_mask,
+                        prompt_len,
+                        sampling_topk_indices,
+                        model_kwargs=completion_model_kwargs,
+                        logprob_vocab_chunk_size=logprob_vocab_chunk_size,
+                    )
             elif top_entropy_quantile < 1.0:
                 if loop_rltt_aux_weight > 0.0:
                     per_token_logps, entropies, aux_per_token_logps = get_per_token_logps_and_entropies(
@@ -2890,6 +2980,7 @@ def grpo_step(
                     behavior_summary["off_policy/tail_fraction"],
                     k3_max=startup_behavior_k3_max,
                     tail_fraction_max=startup_behavior_tail_fraction_max,
+                    nonfinite_tokens=behavior_summary["off_policy/nonfinite_tokens"],
                 )
                 update_gate = update_gate & (parity | (jnp.asarray(parity_flag) <= 0))
         elif off_policy_min_acceptance is not None:
@@ -3073,6 +3164,7 @@ def _grpo_scheduled_prepare_batch(call):
         model_callable = getattr(state_model, "forward", state_model) if state_model is not None else None
         prepared = _expand_grpo_prompt_batch(prepared, model_callable=model_callable)
         prepared.pop("num_items_in_batch", None)
+        prepared.pop("loss_denominator_override", None)
     prepared.pop("behavior_parity_gate", None)
     return prepared
 
@@ -3211,7 +3303,16 @@ def _make_grpo_scheduled_loss(call):
 _GRPO_GATE_AUX_PREFIX = "grpo_gate_sums/"
 """Aux-key prefix of the additive sums the gated scheduled GRPO loss reports per microbatch."""
 
-_GRPO_GATE_SUM_KEYS = ("has_behavior", "eligible_rows", "accepted_rows", "tokens", "k3_sum", "tail_count")
+_GRPO_GATE_SUM_KEYS = (
+    "has_behavior",
+    "eligible_rows",
+    "accepted_rows",
+    "tokens",
+    "finite_tokens",
+    "nonfinite_tokens",
+    "k3_sum",
+    "tail_count",
+)
 
 
 def _grpo_update_gate_active(call) -> bool:
@@ -3258,13 +3359,17 @@ def _grpo_scheduled_gate_sums(
     other = metrics.other_metrics or {}
     zero = jnp.zeros((), jnp.float32)
     if "off_policy/accepted_fraction" in other:
+        nonfinite_tokens = jnp.asarray(other.get("off_policy/nonfinite_tokens", 0.0), jnp.float32)
+        finite_tokens = jnp.maximum(tokens - nonfinite_tokens, 0.0)
         sums = {
             "has_behavior": jnp.ones((), jnp.float32),
             "eligible_rows": eligible,
             "accepted_rows": jnp.asarray(other["off_policy/accepted_fraction"], jnp.float32) * eligible,
             "tokens": tokens,
-            "k3_sum": jnp.asarray(other["off_policy/behavior_k3"], jnp.float32) * tokens,
-            "tail_count": jnp.asarray(other["off_policy/tail_fraction"], jnp.float32) * tokens,
+            "finite_tokens": finite_tokens,
+            "nonfinite_tokens": nonfinite_tokens,
+            "k3_sum": jnp.asarray(other["off_policy/behavior_k3"], jnp.float32) * finite_tokens,
+            "tail_count": jnp.asarray(other["off_policy/tail_fraction"], jnp.float32) * finite_tokens,
         }
     else:
         sums = {key: zero for key in _GRPO_GATE_SUM_KEYS}
@@ -3291,10 +3396,17 @@ def _grpo_scheduled_finalize_aux(call, aux):
     if not aux or not any(key.startswith(_GRPO_GATE_AUX_PREFIX) for key in aux):
         return aux
     aux = dict(aux)
-    sums = {
-        key: float(np.asarray(jax.device_get(aux.pop(_GRPO_GATE_AUX_PREFIX + key)), np.float64).reshape(()))
-        for key in _GRPO_GATE_SUM_KEYS
-    }
+    sums: dict[str, float] = {}
+    for key in _GRPO_GATE_SUM_KEYS:
+        full_key = _GRPO_GATE_AUX_PREFIX + key
+        if full_key in aux:
+            sums[key] = float(np.asarray(jax.device_get(aux.pop(full_key)), np.float64).reshape(()))
+        elif key == "finite_tokens":
+            sums[key] = sums.get("tokens", 0.0)
+        elif key == "nonfinite_tokens":
+            sums[key] = 0.0
+        else:
+            raise KeyError(full_key)
     min_acceptance = call.get("off_policy_min_acceptance")
     k3_max = call.get("startup_behavior_k3_max")
     tail_max = call.get("startup_behavior_tail_fraction_max", 0.01)
@@ -3302,18 +3414,23 @@ def _grpo_scheduled_finalize_aux(call, aux):
     parity_pending = parity_flag is not None and int(np.asarray(jax.device_get(parity_flag))) > 0
     has_behavior = sums["has_behavior"] > 0.5 or (call.batch.get("behavior_per_token_logps") is not None)
     if has_behavior:
-        eligible, tokens = sums["eligible_rows"], sums["tokens"]
+        eligible = sums["eligible_rows"]
+        finite_tokens = sums["finite_tokens"]
+        nonfinite_tokens = sums["nonfinite_tokens"]
         accepted_fraction = sums["accepted_rows"] / eligible if eligible > 0 else 1.0
-        behavior_k3 = sums["k3_sum"] / tokens if tokens > 0 else 0.0
-        tail_fraction = sums["tail_count"] / tokens if tokens > 0 else 0.0
+        behavior_k3 = sums["k3_sum"] / finite_tokens if finite_tokens > 0 else 0.0
+        tail_fraction = sums["tail_count"] / finite_tokens if finite_tokens > 0 else 0.0
         aux["off_policy/accepted_fraction"] = jnp.asarray(accepted_fraction, jnp.float32)
         aux["off_policy/behavior_k3"] = jnp.asarray(behavior_k3, jnp.float32)
         aux["off_policy/tail_fraction"] = jnp.asarray(tail_fraction, jnp.float32)
-        # Compare in float32, as the SPMD gate does on device.
+        aux["off_policy/nonfinite_tokens"] = jnp.asarray(nonfinite_tokens, jnp.float32)
+        # Compare in float32, as the SPMD gate does on device; fail closed on any non-finite token.
         gate = min_acceptance is None or bool(np.float32(accepted_fraction) >= np.float32(min_acceptance))
         if k3_max is not None and parity_pending:
-            parity = bool(np.float32(behavior_k3) <= np.float32(k3_max)) and bool(
-                np.float32(tail_fraction) <= np.float32(tail_max)
+            parity = (
+                bool(nonfinite_tokens <= 0.0)
+                and bool(np.float32(behavior_k3) <= np.float32(k3_max))
+                and bool(np.float32(tail_fraction) <= np.float32(tail_max))
             )
             gate = gate and parity
     elif min_acceptance is not None:
