@@ -8,14 +8,19 @@ import * as Ic from "lucide-react";
 import { useMemo, type ReactNode } from "react";
 
 import { workloadStatus } from "../api/client";
+import { ActionMenu } from "../components/ActionMenu";
 import { InferenceApproval, type InferenceApprovalAccess } from "../components/InferenceApproval";
+import { InferenceDeploymentDrawer } from "../components/InferenceDeploymentDrawer";
 import {
-  InferenceDeploymentDrawer,
+  CLASS_LABEL,
+  unwrapElarge,
+  yamlFields,
   type InferenceDeploymentDraftPrefill,
-} from "../components/InferenceDeploymentDrawer";
+} from "../components/inferenceDeploymentForm";
 import * as S from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
-import { formatDateTime } from "../lib/format";
+import { formatDateTime, formatHardware, formatMesh } from "../lib/format";
+import { eventLabel } from "../lib/status";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 
@@ -55,7 +60,7 @@ export interface InferencePageProps {
 
 export interface ServeConfigSummary {
   model: string | null;
-  dpTpLabel: string | null;
+  meshLabel: string | null;
   maxModelLenLabel: string | null;
   toolParser: string | null;
   reasoningParser: string | null;
@@ -63,17 +68,16 @@ export interface ServeConfigSummary {
 }
 
 const ACTIVE_STATES = new Set(["running", "provisioning", "planning", "queued"]);
-export const DEPLOY_TONE: Record<string, T.WorkloadStatus> = {
+const DEPLOY_TONE: Partial<Record<T.InferenceDeploymentState, T.WorkloadStatus>> = {
   active: "running",
   scaled_to_zero: "queued",
   paused: "queued",
   deleting: "preempting",
 };
-const trimStr = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
-export const unwrapElarge = (raw: unknown) => {
-  const m = S.asMap(raw);
-  return S.asMap(m.config ?? m.elarge_model ?? m.elm ?? m);
-};
+export const deploymentBadge = (state: T.InferenceDeploymentState, chip = false) =>
+  S.statusPill(DEPLOY_TONE[state] ?? "cancelled", eventLabel(state), { chip });
+export const capacityLabel = (c: T.InferenceCapacityPolicy) =>
+  `${c.capacity_class === "on_demand" || c.capacity_class === "reserved" ? CLASS_LABEL[c.capacity_class] : CLASS_LABEL.spot}${c.capacity_class === "spot" && c.spot_strict ? " only" : ""}`;
 export const fmtCtx = (n?: number | null) =>
   n == null || !Number.isFinite(n) || n <= 0
     ? "-"
@@ -101,36 +105,23 @@ export function extractServeSummary(
 ): ServeConfigSummary {
   const base: ServeConfigSummary = {
     model: wf.model_name ?? null,
-    dpTpLabel: null,
+    meshLabel: null,
     maxModelLenLabel: null,
     toolParser: null,
     reasoningParser: null,
     hardwareLabel: null,
   };
   if (!detail) return base;
-  const cfg = unwrapElarge(detail.latest_revision.elarge_config);
-  const d = S.asMap(cfg.sharding).axis_dims;
-  const dims = Array.isArray(d) ? (d as unknown[]) : null;
-  const es = S.asMap(cfg.esurge);
-  const rt = S.asMap(es.runtime);
-  const ps = S.asMap(es.parsing);
-  const rawMax = rt.max_model_len ?? es.max_model_len;
-  const hw = detail.latest_revision.hardware;
+  const { elarge_config: config, hardware: hw } = detail.latest_revision;
+  const sharding = S.asMap(unwrapElarge(config).sharding);
+  const yaml = yamlFields(config);
+  const context = Number(yaml.maxModelLen);
   return {
-    model: trimStr(S.asMap(cfg.model).name_or_path) ?? base.model,
-    dpTpLabel:
-      dims && dims.length >= 5
-        ? [
-            dims[1] !== undefined && `dp=${dims[1]}`,
-            dims[4] !== undefined && `tp=${dims[4]}`,
-            dims[2] !== undefined && dims[2] !== 1 && `fsdp=${dims[2]}`,
-          ]
-            .filter(Boolean)
-            .join(", ")
-        : null,
-    maxModelLenLabel: typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax > 0 ? fmtCtx(rawMax) : null,
-    toolParser: trimStr(ps.tool_parser) ?? trimStr(es.tool_parser),
-    reasoningParser: trimStr(ps.reasoning_parser) ?? trimStr(es.reasoning_parser),
+    model: yaml.model ?? base.model,
+    meshLabel: Array.isArray(sharding.axis_dims) ? formatMesh(sharding.axis_dims, sharding.axis_names) : null,
+    maxModelLenLabel: context > 0 ? fmtCtx(context) : null,
+    toolParser: yaml.toolParser ?? null,
+    reasoningParser: yaml.reasoningParser ?? null,
     hardwareLabel: hw.shape
       ? `${hw.fleet ? `${hw.fleet}/` : ""}${hw.shape}${hw.pods > 1 ? ` × ${hw.pods}` : ""}`
       : null,
@@ -187,7 +178,7 @@ export function ServeSpecMeta({ s, version }: { s?: ServeConfigSummary; version?
       items={[
         version !== undefined && ["Version", `v${version}`],
         s?.maxModelLenLabel && ["Context", s.maxModelLenLabel],
-        s?.dpTpLabel && ["Sharding", s.dpTpLabel],
+        s?.meshLabel && ["Sharding", s.meshLabel],
         s?.toolParser && ["Tool parser", s.toolParser],
         s?.reasoningParser && ["Reasoning parser", s.reasoningParser],
         s?.hardwareLabel && ["Hardware", s.hardwareLabel],
@@ -238,9 +229,9 @@ const cellStack = (main: ReactNode, sub?: ReactNode, mainCls?: string) => (
   </span>
 );
 const tableOpts = <R,>(rowTestId: (r: R) => string) => ({
-  cls: "ei-table",
+  cls: "ei-table ei-stack",
   rawCls: true,
-  wrapCls: "ei-table-wrap",
+  wrapCls: "ei-table-wrap ei-stack-wrap",
   rowTestId,
 });
 
@@ -269,13 +260,7 @@ export function InferencePage(p: InferencePageProps) {
   const detailsById = serveRes.data?.details ?? {};
   const deployments = depRes.data ?? [];
   const canDeploy = canSubmit && Boolean(p.onCreateInferenceDeployment);
-  const openNewFleet = (prefill: InferenceDeploymentDraftPrefill | null = null) => {
-    patchSt({ drawer: { prefill } });
-    void p
-      .loadShapes()
-      .then(setStKey("shapes"))
-      .catch(() => {});
-  };
+  const openDeploy = (prefill: InferenceDeploymentDraftPrefill | null = null) => patchSt({ drawer: { prefill } });
   const runForWf = (id: string, fn: () => Promise<void>, fb: string) => {
     patchSt({ busyId: id });
     void action.run(fn, fb).finally(() => patchSt({ busyId: null }));
@@ -286,23 +271,15 @@ export function InferencePage(p: InferencePageProps) {
       wf.id,
       async () => {
         const detail = await getDetail(wf.id);
-        const s = extractServeSummary(detail, wf);
         const rev = detail.latest_revision;
-        const es = S.asMap(unwrapElarge(rev.elarge_config).esurge);
-        const rt = S.asMap(es.runtime);
-        const rawMax = rt.max_model_len ?? es.max_model_len;
-        const rawSeqs = rt.max_num_seqs ?? es.max_num_seqs;
-        openNewFleet({
+        openDeploy({
           name: wf.name,
           description: wf.description,
-          engine: "esurge",
-          model: s.model ?? wf.model_name ?? "",
-          shape: rev.hardware.shape || "v6e-8",
+          model: wf.model_name ?? undefined,
+          shape: rev.hardware.shape || undefined,
           fleet: rev.hardware.fleet || undefined,
-          maxModelLen: typeof rawMax === "number" ? rawMax : undefined,
-          maxNumSeqs: typeof rawSeqs === "number" ? rawSeqs : undefined,
-          reasoningParser: s.reasoningParser ?? undefined,
-          toolParser: s.toolParser ?? undefined,
+          pods: rev.hardware.pods,
+          zones: rev.hardware.zone ? [rev.hardware.zone] : [],
           workflowId: wf.id,
           workflowVersion: rev.version,
           elargeConfig: rev.elarge_config,
@@ -417,7 +394,7 @@ export function InferencePage(p: InferencePageProps) {
       "Status",
       ({ deployment: dep, summary: sum }) =>
         cellStack(
-          S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled"),
+          deploymentBadge(dep.state),
           sum.preemption_warn_replicas + sum.draining_replicas > 0 && (
             <span className="ei-warn">
               {S.plural(sum.preemption_warn_replicas, "preemption warning")}, {sum.draining_replicas} draining
@@ -464,7 +441,6 @@ export function InferencePage(p: InferencePageProps) {
           sum.mean_ttft_ms != null ? `TTFT ${Math.round(sum.mean_ttft_ms)} ms` : undefined,
           "tabular",
         ),
-      "ei-col-opt",
     ],
     [
       "endpoint",
@@ -481,16 +457,7 @@ export function InferencePage(p: InferencePageProps) {
         </span>
       ),
     ],
-    [
-      "capacity",
-      "Capacity",
-      ({ deployment: { capacity_policy: cp } }) =>
-        cellStack(
-          cp.shape,
-          `${cp.capacity_class === "on_demand" ? "On-demand" : "Spot"}${cp.spot_strict ? ", strict" : ""}`,
-        ),
-      "ei-col-opt",
-    ],
+    ["hardware", "Hardware", ({ deployment: { capacity_policy: cp } }) => cellStack(cp.shape, capacityLabel(cp))],
   ]);
 
   const servingCols = S.cols<T.WorkloadSummary>([
@@ -507,13 +474,7 @@ export function InferencePage(p: InferencePageProps) {
       },
     ],
     ["status", "Status", (wl) => S.badge(wl.status, wl.status, true)],
-    [
-      "hw",
-      "Hardware",
-      ({ resources: r }) =>
-        r.accelerator ? `${r.accelerator}${r.slices && r.slices > 1 ? ` × ${r.slices}` : ""}` : `${r.cpu} CPU`,
-      "ei-col-opt",
-    ],
+    ["hw", "Hardware", (wl) => formatHardware(wl.resources).label],
     [
       "endpoint",
       "Endpoint",
@@ -553,26 +514,37 @@ export function InferencePage(p: InferencePageProps) {
       (wf) =>
         cellStack(
           S.rb(wf.name, () => p.onOpenWorkflow(wf.id), "ei-link"),
-          wf.description || undefined,
+          wf.description && (
+            <span className="ei-one-line" title={wf.description}>
+              {wf.description}
+            </span>
+          ),
         ),
+      "ei-col-name",
     ],
     ["model", "Model", (wf) => <span className="mono">{summariesById.get(wf.id)?.model ?? "No model set"}</span>],
-    ["config", "Serving config", (wf) => <ServeSpecMeta s={summariesById.get(wf.id)} version={wf.latest_version} />],
+    ["context", "Context", (wf) => summariesById.get(wf.id)?.maxModelLenLabel ?? "Default", "tabular"],
+    [
+      "hardware",
+      "Hardware",
+      (wf) => {
+        const s = summariesById.get(wf.id);
+        return cellStack(s?.hardwareLabel ?? "Not set", s?.meshLabel);
+      },
+    ],
     [
       "status",
       "Last launch",
       (wf) =>
         cellStack(
           wf.latest_workload_state ? (
-            S.badge(wf.latest_workload_state, workloadStatus(wf.latest_workload_state), true)
+            S.badge(workloadStatus(wf.latest_workload_state), undefined, true)
           ) : (
             <span className="ei-sub">Never launched</span>
           ),
-          S.plural(wf.launch_count, "launch", "launches"),
+          wf.launch_count > 0 && S.plural(wf.launch_count, "launch", "launches"),
         ),
-      "ei-col-opt",
     ],
-    ["owner", "Owner", (wf) => cellStack(wf.owner, `Updated ${formatDateTime(wf.updated_at)}`), "ei-col-opt"],
     [
       "actions",
       <span className="sr-only">Actions</span>,
@@ -581,11 +553,29 @@ export function InferencePage(p: InferencePageProps) {
         const editWf = () =>
           runForWf(wf.id, async () => p.onEditWorkflow(await getDetail(wf.id)), "Could not open the workflow editor");
         return (
-          <span className="ei-row-actions">
-            {canSubmit && S.uiBtn(Ic.Play, "Launch", () => openLaunch(wf.id), "sm", busy)}
-            {canDeploy && S.uiBtn(null, "Deploy", () => promoteWorkflow(wf), "text", busy)}
-            {S.uiBtn(null, "Evaluate", () => p.onAttachEvals({ inferenceWorkflowId: wf.id }), "text")}
-            {wf.can_manage && S.uiBtn(null, "Edit", editWf, "text", busy)}
+          <span className="ei-row-actions ei-row-actions-wide">
+            {canSubmit &&
+              S.uiBtn(null, "Run one server", () => openLaunch(wf.id), "sm", {
+                disabled: busy,
+                title: "A single job, no autoscaling",
+              })}
+            {canDeploy &&
+              S.uiBtn(null, "Deploy with autoscaling", () => promoteWorkflow(wf), "sm", {
+                disabled: busy,
+                title: "Replicas behind one URL and key",
+              })}
+            <ActionMenu
+              label={`More actions for ${wf.name}`}
+              disabled={busy}
+              items={[
+                {
+                  label: "Evaluate",
+                  icon: Ic.Target,
+                  onSelect: () => p.onAttachEvals({ inferenceWorkflowId: wf.id }),
+                },
+                ...(wf.can_manage ? [{ label: "Edit", icon: Ic.Pencil, onSelect: editWf }] : []),
+              ]}
+            />
             {canSubmit && p.approvalAccess && (
               <InferenceApproval
                 key={JSON.stringify([
@@ -615,7 +605,7 @@ export function InferencePage(p: InferencePageProps) {
           <div className="ei-actions">
             {canSubmit &&
               S.uiBtn(Ic.Plus, "New serve workflow", p.onCreateServeWorkflow, canDeploy ? "secondary" : "primary")}
-            {canDeploy && S.uiBtn(Ic.Rocket, "Deploy model", () => openNewFleet(null), "primary")}
+            {canDeploy && S.uiBtn(Ic.Rocket, "Deploy model", () => openDeploy(), "primary")}
           </div>
         )}
       </header>
@@ -631,7 +621,7 @@ export function InferencePage(p: InferencePageProps) {
           </p>
           {canDeploy && (
             <div className="ei-start-actions">
-              {S.uiBtn(Ic.Rocket, "Deploy model", () => openNewFleet(null), "primary")}
+              {S.uiBtn(Ic.Rocket, "Deploy model", () => openDeploy(), "primary")}
               {S.rb(
                 "Or save a serve workflow to launch a single eSurge server",
                 p.onCreateServeWorkflow,
@@ -657,7 +647,7 @@ export function InferencePage(p: InferencePageProps) {
           className="ei-panel"
           testId="managed-inference-section"
           title={countTitle("Deployments", deployments.length)}
-          subtitle="Managed multi-replica deployments behind the unified router. Refreshes every 5 seconds."
+          subtitle="Models served from replicas that scale with load. Refreshes every 5 seconds."
         >
           {S.errCard(depRes.errorMessage, "Could not load deployments", { retry: depRes.reload, wrap: true })}
           {depRes.error && !deployments.length ? null : depRes.loading && deployments.length === 0 ? (
@@ -703,7 +693,21 @@ export function InferencePage(p: InferencePageProps) {
         <S.Panel
           className="ei-panel"
           title={countTitle("Serve workflows", workflows.length)}
-          subtitle="Saved eLarge serving templates. Launch one as a workload or deploy it as a managed deployment."
+          subtitle={
+            canSubmit ? (
+              <p>
+                <strong>Run one server</strong> starts a single job, no autoscaling.
+                {canDeploy && (
+                  <>
+                    {" "}
+                    <strong>Deploy with autoscaling</strong> starts replicas behind one URL and key.
+                  </>
+                )}
+              </p>
+            ) : (
+              "Saved setups for serving a model."
+            )
+          }
           actions={
             workflows.length > 0 &&
             S.searchBox(st.search, setStKey("search"), "Search inference workflows", "Search model, name, parser")
@@ -750,7 +754,7 @@ export function InferencePage(p: InferencePageProps) {
         <InferenceDeploymentDrawer
           open={st.drawer !== null}
           prefill={st.drawer?.prefill ?? null}
-          shapes={st.shapes}
+          loadShapes={p.loadShapes}
           onClose={() => patchSt({ drawer: null })}
           onCreate={async (input) => {
             const res = await p.onCreateInferenceDeployment!(input);

@@ -58,9 +58,8 @@ function Ledger({ data }: { data: TeamCapacitySnapshot }) {
         <span className={data.borrowed_tpu_units ? "capacity-warning" : undefined}>
           {data.borrowed_tpu_units} borrowed
         </span>
-        <span>
-          {data.guaranteed_tpu_units ?? 0} guaranteed · {data.remaining_guarantee_tpu_units} remaining
-        </span>
+        <span>{data.guaranteed_tpu_units ?? 0} guaranteed</span>
+        <span>{data.remaining_guarantee_tpu_units} remaining</span>
       </div>
       <div>
         <strong>{data.tpu_units_in_use_or_queued} active + queued</strong>
@@ -68,8 +67,8 @@ function Ledger({ data }: { data: TeamCapacitySnapshot }) {
         {data.cap_headroom_tpu_units !== null && <span>{data.cap_headroom_tpu_units} headroom</span>}
       </div>
       <p>
-        Active by priority: {priority.join(", ") || "none"} · Borrowing {data.can_borrow ? "allowed" : "off"} ·{" "}
-        {approval}
+        Active by priority: {priority.join(", ") || "none"}. Borrowing is {data.can_borrow ? "allowed" : "off"};{" "}
+        {approval}.
       </p>
     </div>
   );
@@ -257,7 +256,7 @@ export function TeamCapacity({ client, guard }: CapacityAccess) {
             )}
             {review?.kind === "receipt" && (
               <p role="status">
-                {review.replayed ? "Replayed receipt" : "Request receipt"} <code>{review.id}</code> · Latest requested
+                {review.replayed ? "Replayed receipt" : "Request receipt"} <code>{review.id}</code>. Latest requested
                 deadline: <time dateTime={review.deadline}>{new Date(review.deadline).toLocaleString()}</time>. This is
                 not proof of checkpoint, release or placement.
               </p>

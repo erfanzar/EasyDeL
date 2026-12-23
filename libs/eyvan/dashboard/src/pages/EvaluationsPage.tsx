@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import "../styles/evals-inference.css";
+import "../styles/evaluations.css";
 import * as Ic from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -17,6 +18,8 @@ import {
   formatTokenCount,
   groupShapeOffers,
   parseTokenCount,
+  podsHint,
+  titleCase,
   zonesForOffer,
 } from "../lib/format";
 import type * as T from "../types";
@@ -61,22 +64,23 @@ type Admission =
     }
   | { phase: "accepted"; workloadId: string; workflowId?: string };
 
+/** Names the plane generates repeat a workflow or workload ID (`evaluation_name` in _workflow_helpers.py). */
+const GENERATED_NAME = /^eval-(?:w[fl]_[0-9a-f]+|live)(?:-|$)/;
 const validId = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id);
 
-/** [id, label, benchmarks, max tokens, reasoning effort, harbor agent] */
-const SUITE_PRESETS: Array<[string, string, string[], number?, string?, string?]> = [
+/** The API returns the newest evaluations first and accepts at most 200 per request. */
+const PAGE_SIZE = 50;
+const MAX_LOADED = 200;
+
+/** [id, label, benchmarks, max tokens (null is Auto), reasoning effort (empty is Default), harbor agent] */
+const SUITE_PRESETS: Array<[string, string, string[], number | null, string, string?]> = [
   ["frontier_262k", "Frontier reasoning 256K", ["aime25", "lcb_v6", "gpqa_diamond"], 262_144, "xhigh"],
-  [
-    "agentic_swe",
-    "Agentic SWE",
-    ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro"],
-    undefined,
-    undefined,
-    "claude-code",
-  ],
-  ["math_olympiad", "Math olympiad", ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"], 32_768],
-  ["coding_suite", "Coding", ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"], 65_536],
+  ["agentic_swe", "Agentic SWE", ["deep_swe_1_1", "terminal_bench_2_1", "swe_bench_pro"], null, "", "claude-code"],
+  ["math_olympiad", "Math olympiad", ["aime24", "aime25", "hmmt_feb25", "math500", "amc23"], 32_768, ""],
+  ["coding_suite", "Coding", ["lcb_v6", "livecodebench", "humaneval_plus", "mbpp_plus"], 65_536, ""],
 ];
+/** The form starts on the first suite, with all of its settings applied. */
+const [, , DEFAULT_BENCHMARKS, DEFAULT_MAX_TOKENS, DEFAULT_EFFORT] = SUITE_PRESETS[0];
 const CATEGORY_TABS: Array<[string, string]> = [
   ["all", "All"],
   ["math", "Math"],
@@ -102,12 +106,36 @@ const REASONING_LEVELS: Array<[string, string]> = [
 ];
 const HARBOR_AGENTS = ["claude-code", "mini-swe-agent", "terminus-2"];
 const METRIC_LABELS: Array<[string, string]> = [
-  ["avg_at_k", "avg@k"],
-  ["pass_rate", "pass%"],
-  ["pass_at_k", "pass@k"],
-  ["acc_norm", "acc_norm"],
-  ["exact_match", "EM"],
+  ["avg_at_k", "Average over k samples"],
+  ["pass_rate", "Pass rate"],
+  ["pass_at_k", "Any of k samples passes"],
+  ["acc_norm", "Normalized accuracy"],
+  ["exact_match", "Exact match"],
+  ["acc", "Accuracy"],
 ];
+const GRADER_LABELS: Record<string, string> = {
+  math_int: "Integer answer",
+  math_expr: "Math expression",
+  mcqa: "Multiple choice",
+  short_answer: "Short answer",
+  ifeval: "Instruction checks",
+  livecodebench: "LiveCodeBench tests",
+  evalplus: "EvalPlus tests",
+  harbor_verifier: "Harbor verifier",
+  lm_eval: "lm-eval",
+};
+/** Raw states whose dashboard word differs. The rest read as they are. */
+const STATE_LABELS: Record<string, string> = {
+  pending: "Queued",
+  admitted: "Planning",
+  leased: "Provisioning",
+  dispatching: "Provisioning",
+  succeeded: "Completed",
+};
+const WAITING_STATES = new Set(["pending", "admitted", "leased", "dispatching"]);
+const FINISHED_STATES = new Set(["succeeded", "failed", "cancelled"]);
+const stateLabel = (state: string) => (validId(state) ? (STATE_LABELS[state] ?? titleCase(state)) : "Unknown");
+const shortId = (id: string) => (id.length > 14 ? `${id.slice(0, 11)}…` : id);
 const NUM_OPT_FIELDS: ReadonlyArray<
   [
     "k" | "temperature" | "concurrency" | "num_fewshot" | "limit",
@@ -157,11 +185,9 @@ const ENDPOINT_FIELDS: ReadonlyArray<["openai" | "model" | "anthropic" | "secret
 ];
 const asNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const fmtScore = (v: number | null) => (v === null ? "-" : `${(v >= 0 && v <= 1 ? v * 100 : v).toFixed(1)}%`);
-const metricLabel = (key: string | undefined) => METRIC_LABELS.find(([k]) => k === key)?.[1] ?? key ?? "score";
-const primaryLabel = (spec: T.EasyDeLBenchmarkSpec | undefined, m: T.EvaluationBenchmarkMetrics) =>
-  METRIC_LABELS.find(([k]) => spec?.primary_metric === k || (m as Record<string, unknown>)[k] !== undefined)?.[1] ??
-  spec?.primary_metric ??
-  "score";
+const metricLabel = (key: string | undefined) => METRIC_LABELS.find(([k]) => k === key)?.[1] ?? key ?? "Score";
+const primaryMetric = (spec: T.EasyDeLBenchmarkSpec | undefined, m: T.EvaluationBenchmarkMetrics) =>
+  spec?.primary_metric ?? METRIC_LABELS.find(([k]) => m[k] !== undefined)?.[0];
 const progressPct = (m: T.EvaluationBenchmarkMetrics, state: string) => {
   const done = asNum(m.completed);
   const total = asNum(m.total);
@@ -211,7 +237,7 @@ interface BenchResult {
   id: string;
   spec?: T.EasyDeLBenchmarkSpec;
   m: T.EvaluationBenchmarkMetrics;
-  /** Run state, or "pending" for a benchmark the tracker reported as missing. */
+  /** Run state, or "missing" for a benchmark the tracker has no score for. */
   state: string;
 }
 
@@ -236,7 +262,13 @@ const resultColumns = S.cols<BenchResult>([
       return (
         <span className="ei-cell-stack ei-progress-cell">
           <span className="tabular">
-            {done !== null && total !== null ? `${done} / ${total}` : pct > 0 ? `${Math.round(pct)}%` : "Pending"}
+            {done !== null && total !== null
+              ? `${done} / ${total}`
+              : pct > 0
+                ? `${Math.round(pct)}%`
+                : WAITING_STATES.has(state)
+                  ? "Not started"
+                  : "Not reported"}
           </span>
           <span
             className={S.cx("ei-bar", pct >= 100 && "ei-bar-done")}
@@ -258,7 +290,7 @@ const resultColumns = S.cols<BenchResult>([
     ({ spec, m }) => (
       <span className="ei-cell-stack">
         <strong className="ei-score tabular">{fmtScore(asNum(m.score))}</strong>
-        <span className="ei-sub">{primaryLabel(spec, m)}</span>
+        <span className="ei-sub">{metricLabel(primaryMetric(spec, m))}</span>
       </span>
     ),
   ],
@@ -271,10 +303,18 @@ const resultColumns = S.cols<BenchResult>([
       const tokS = n("tok_per_s") ?? n("agg_tok_per_s");
       const elapsed = n("elapsed_s");
       const items: Array<[string, string | null, string?]> = [
-        ["maj@k", n("maj_at_k") === null ? null : fmtScore(n("maj_at_k"))],
-        ["pass@k", primaryLabel(spec, m) === "pass@k" || n("pass_at_k") === null ? null : fmtScore(n("pass_at_k"))],
-        ["pass|stop", n("pass_given_stop") === null ? null : fmtScore(n("pass_given_stop"))],
-        ["trunc", trunc === null ? null : fmtScore(trunc), trunc !== null && trunc > 5 ? "ei-warn" : undefined],
+        ["Majority of k samples", n("maj_at_k") === null ? null : fmtScore(n("maj_at_k"))],
+        [
+          metricLabel("pass_at_k"),
+          primaryMetric(spec, m) === "pass_at_k" || n("pass_at_k") === null ? null : fmtScore(n("pass_at_k")),
+        ],
+        ["Passes among finished answers", n("pass_given_stop") === null ? null : fmtScore(n("pass_given_stop"))],
+        // Already a percentage, unlike the scores: 0.5 here means 0.5%.
+        [
+          "Cut off at token limit",
+          trunc === null ? null : `${trunc.toFixed(1)}%`,
+          trunc !== null && trunc > 5 ? "ei-warn" : undefined,
+        ],
         ["Speed", tokS === null ? null : `${tokS.toFixed(1)} tok/s`],
         ["Elapsed", elapsed === null ? null : formatDurationSeconds(elapsed)],
       ];
@@ -310,7 +350,9 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     model: initModel ?? "",
     secret: "",
   });
-  const [selected, setSelected] = useState(["aime25", "lcb_v6", "gpqa_diamond"]);
+  /** Undefined until the first list arrives, which decides whether an empty project starts on the form. */
+  const [formOpen, setFormOpen] = useState<boolean | undefined>(initWfId || initUrl ? true : undefined);
+  const [selected, setSelected] = useState(DEFAULT_BENCHMARKS);
   const [ui, patchUi, setU] = S.useForm({
     cat: "all",
     search: "",
@@ -321,8 +363,8 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   });
   const [cfg, patchCfg, setC] = S.useForm({
     /** Raw Max tokens text as typed; parsed with parseTokenCount (empty = Auto). */
-    maxTokens: "262144",
-    effort: "",
+    maxTokens: String(DEFAULT_MAX_TOKENS ?? ""),
+    effort: DEFAULT_EFFORT,
     k: "",
     temperature: "",
     concurrency: "",
@@ -344,8 +386,9 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => pending.current?.abort(), []);
   const initialLookup = validId(p.initialEvaluationId) ? p.initialEvaluationId : "";
-  const [searchId, setSearchId] = useState(initialLookup);
+  const [query, setQuery] = useState(initialLookup);
   const [lookupId, setLookupId] = useState(initialLookup);
+  const [limit, setLimit] = useState(PAGE_SIZE);
   const showStudio = !initialLookup || !lookupId;
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [expandedRuns, setExpandedRuns] = useState<Record<string, boolean>>({});
@@ -353,6 +396,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   useEffect(() => {
     if (initWfId) patchSrc({ mode: "workflow", wfId: initWfId });
     else if (initUrl) patchSrc({ mode: "endpoint", openai: initUrl, ...(initModel && { model: initModel }) });
+    if (initWfId || initUrl) setFormOpen(true);
   }, [initModel, initUrl, initWfId, patchSrc]);
 
   const studioRes = S.useQuery(
@@ -369,12 +413,14 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
         serveWorkflows: wfRes.status === "fulfilled" ? wfRes.value.items : [],
         serveDetails: wfRes.status === "fulfilled" ? wfRes.value.details : {},
         shapes: shapesRes.status === "fulfilled" ? shapesRes.value : [],
+        shapesFailed: shapesRes.status === "rejected",
         experiments: expRes.status === "fulfilled" ? expRes.value : [],
       };
     },
     [p.loadCatalog, p.loadExperiments, p.loadShapes, p.loadWorkflowDetail, p.loadWorkflows],
     { enabled: showStudio, rev: refreshRevision },
   );
+  const loadResults = lookupId ? p.loadEvaluation : p.loadEvaluations;
   const evalsRes = S.useQuery(
     async (sig) => {
       const detail = lookupId ? await p.loadEvaluation(lookupId, sig) : null;
@@ -386,16 +432,28 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       ) {
         throw new Error("Invalid evaluation result");
       }
-      const items = detail ? [detail] : (await p.loadEvaluations({ limit: 50 }, sig)).items;
-      return { items, refreshedAt: new Date().toISOString() };
+      const list: T.EvaluationListResponse = detail
+        ? { items: [detail], total: 1 }
+        : await p.loadEvaluations({ limit }, sig);
+      return { ...list, limit, lookupId, loadResults, refreshedAt: new Date().toISOString() };
     },
-    [lookupId, p.loadEvaluation, p.loadEvaluations],
-    { rev: refreshRevision, pollMs: lookupId ? undefined : 5000, keep: false },
+    [limit, loadResults, lookupId],
+    // A poll aborts the request before it, so give the slower, longer lists more time to answer.
+    { rev: refreshRevision, pollMs: lookupId ? undefined : limit > PAGE_SIZE ? 20_000 : 5000 },
   );
+  // Previous data stays on screen while more loads, but never across a lookup or a project switch.
+  const evals =
+    evalsRes.data?.lookupId === lookupId && evalsRes.data.loadResults === loadResults && !(lookupId && evalsRes.error)
+      ? evalsRes.data
+      : undefined;
+  useEffect(() => {
+    // Decide once, so a run that arrives later never closes a form someone is filling in.
+    if (evals && !lookupId) setFormOpen((cur) => cur ?? (canSubmit && evals.items.length === 0));
+  }, [canSubmit, evals, lookupId]);
   const serveWorkflows = useMemo(() => studioRes.data?.serveWorkflows ?? [], [studioRes.data?.serveWorkflows]);
   const serveDetails = useMemo(() => studioRes.data?.serveDetails ?? {}, [studioRes.data?.serveDetails]);
   const experiments = studioRes.data?.experiments ?? [];
-  const evaluations = evalsRes.data?.items ?? [];
+  const evaluations = evals?.items ?? [];
 
   useEffect(() => {
     if (!initWfId && !initUrl && serveWorkflows.length > 0 && !src.wfId) patchSrc({ wfId: serveWorkflows[0].id });
@@ -416,7 +474,9 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     zone: hwOverrides.zone || inheritedZone,
   };
   const pools = offers.find(([k]) => k === hw.offer)?.[1];
-  const staleOffer = Boolean(hwOverrides.offer && !pools);
+  const shapesKnown = Boolean(studioRes.data && !studioRes.data.shapesFailed);
+  const unlistedOffer = Boolean(shapesKnown && hw.offer && !pools);
+  const inheritedUnlisted = shapesKnown && !offers.some(([k]) => k === inheritedOffer);
   const availableZones = zonesForOffer(pools ?? []);
   const unlistedZone = Boolean(hw.zone && !availableZones.includes(hw.zone));
   const zoneOptions: [string, string][] = availableZones.map((z) => [z, z === inheritedZone ? `${z} (inherited)` : z]);
@@ -437,7 +497,10 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
     const flt = all.filter(
       (b) =>
         (ui.cat === "all" || b.category === ui.cat) &&
-        (!q || [b.id, b.display_name, b.description, b.grader, ...b.aliases].some((s) => s.toLowerCase().includes(q))),
+        (!q ||
+          [b.id, b.display_name, b.description, b.grader, GRADER_LABELS[b.grader] ?? "", ...b.aliases].some((s) =>
+            s.toLowerCase().includes(q),
+          )),
     );
     const selSet = new Set(selected);
     const agentic = selected.some((id) => {
@@ -472,7 +535,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       : Boolean(src.openai.trim() && src.model.trim());
   const step2Ready = selected.length > 0;
   const [effectiveFleet, effectiveShape] = hw.offer.split("/", 2);
-  const step3Ready = Boolean(effectiveFleet && effectiveShape && !staleOffer && !unlistedZone && !zoneRequired);
+  const step3Ready = Boolean(effectiveFleet && effectiveShape && pools && !unlistedZone && !zoneRequired);
   const tok = parseTokenCount(cfg.maxTokens);
   const tokError = !tok.ok && ui.tokBlurred ? tok.error : null;
   const setMaxTokens = (raw: string) => {
@@ -580,7 +643,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
   };
 
   const sourceLabel =
-    src.mode === "workflow" ? (source ? `Saved workflow v${sourceVersion}` : "No workflow chosen") : "Running endpoint";
+    src.mode === "workflow" ? (source ? `${source.name} v${sourceVersion}` : "No workflow chosen") : "Running endpoint";
   const hardwareLabel = step3Ready ? `${effectiveFleet}/${effectiveShape}${hw.pods > 1 ? ` × ${hw.pods}` : ""}` : null;
   const tokenLabel = !tok.ok
     ? "Max tokens needs a whole number"
@@ -668,9 +731,9 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       (b) => b.description,
     ],
     ["items", "Items", (b) => (b.num_items != null ? b.num_items.toLocaleString() : "-"), "H:numeric ei-col-narrow"],
-    ["k", "k", (b) => b.default_k, "H:numeric"],
+    ["k", "Samples (k)", (b) => b.default_k, "H:numeric"],
     ["metric", "Metric", (b) => metricLabel(b.primary_metric), "H:ei-col-opt"],
-    ["grader", "Grader", (b) => b.grader, "H:ei-col-opt"],
+    ["grader", "Graded by", (b) => GRADER_LABELS[b.grader] ?? b.grader, "H:ei-col-opt"],
     [
       "needs",
       "Needs",
@@ -701,8 +764,14 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       id,
       spec: byId.get(id),
       m: run.live_metrics[id] ?? {},
-      state: missing.has(id) ? "pending" : run.state,
+      state: missing.has(id) ? "missing" : run.state,
     }));
+    const names = rows.map((r) => r.spec?.display_name ?? r.id);
+    const measures =
+      names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ");
+    const chosenName = run.name && !GENERATED_NAME.test(run.name) ? run.name : null;
+    const title = chosenName ?? (measures || "Evaluation");
+    const waiting = !detail && WAITING_STATES.has(run.state) && Object.keys(run.live_metrics).length === 0;
     return (
       <article key={run.workload_id} className="ei-run" data-testid={`eval-run-card-${run.workload_id}`}>
         <div className="ei-run-head">
@@ -716,8 +785,14 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 onChange={toggleCmp}
               />
             )}
-            {S.rb(run.workload_id, () => p.onOpenWorkload(run.workload_id), "ei-link")}
-            {S.badge(validId(run.state) ? run.state : "Unknown", workloadStatus(run.state), true)}
+            {S.rb(title, () => p.onOpenWorkload(run.workload_id), "ei-link")}
+            {S.statusPill(workloadStatus(run.state), stateLabel(run.state), { chip: true })}
+            <S.CopyBtn
+              text={run.workload_id}
+              label={shortId(run.workload_id)}
+              aria={`Copy workload ID ${run.workload_id}`}
+              cls="ev-id mono"
+            />
           </div>
           <div className="ei-run-links">
             {validId(run.inference_workflow_id) &&
@@ -735,12 +810,16 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
         <Pairs
           inline
           items={[
+            Boolean(chosenName && measures) && ["Benchmarks", measures],
+            Boolean(run.model) && ["Model", run.model],
             validId(run.fleet) &&
               validId(run.shape) && ["Hardware", `${run.fleet}/${run.shape}${run.pods > 1 ? ` × ${run.pods}` : ""}`],
             run.duration_seconds !== null && ["Duration", formatDurationSeconds(run.duration_seconds)],
-            run.spend_usd !== null && ["Cost", formatSpend(run.spend_usd)],
-            ["Started", formatDateTime(run.created_at)],
-            validId(run.tracker_run_status) && ["Tracker run", run.tracker_run_status],
+            run.spend_usd !== null
+              ? [FINISHED_STATES.has(run.state) ? "Cost" : "Reserved so far", formatSpend(run.spend_usd)]
+              : run.duration_seconds !== null && ["Cost", "No price set"],
+            ["Submitted", formatDateTime(run.created_at)],
+            validId(run.tracker_run_status) && ["Tracker run", titleCase(run.tracker_run_status)],
             detail &&
               Number.isSafeInteger(detail.inference_version) && ["Inference version", `v${detail.inference_version}`],
             detail && validId(detail.launch_id) && ["Launch", detail.launch_id],
@@ -755,9 +834,16 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 .join(", ")}.`}
           </p>
         )}
-        {rows.length > 0 &&
+        {waiting && (
+          <p className="ei-note ei-run-note">
+            {names.length > 3 && `Benchmarks: ${names.join(", ")}. `}
+            Scores appear here once the evaluation starts.
+          </p>
+        )}
+        {!waiting &&
+          rows.length > 0 &&
           S.tbl(rows, resultColumns, (r) => r.id, {
-            cls: "ei-table ei-results-table",
+            cls: "ei-table ev-results",
             rawCls: true,
             wrapCls: "ei-table-wrap",
             rowTestId: (r) => `eval-metric-${run.workload_id}-${r.id}`,
@@ -801,6 +887,15 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
               {validId(workflowId) &&
                 S.uiBtn(null, "Open saved eval workflow", () => p.onOpenWorkflow(workflowId), "sm")}
               {S.uiBtn(Ic.Plus, "New admission", () => setAdmission(undefined), "sm")}
+              {S.uiBtn(
+                null,
+                "Done",
+                () => {
+                  setAdmission(undefined);
+                  setFormOpen(false);
+                },
+                "sm",
+              )}
             </div>
           </div>
         </S.Panel>
@@ -811,6 +906,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
       const busy = phase === "sending";
       const retry = phase === "uncertain";
       const options = Object.entries(body.eval_options ?? {});
+      const reviewed = serveWorkflows.find((wf) => wf.id === body.inference_workflow_id);
       return (
         <S.Panel
           className="ei-panel ei-eval-review"
@@ -824,7 +920,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 "Source",
                 body.live_endpoint
                   ? "Running endpoint"
-                  : `Saved inference workflow ${body.inference_workflow_id} v${body.inference_version}`,
+                  : `Saved workflow ${reviewed?.name ?? body.inference_workflow_id} v${body.inference_version}`,
               ],
               ["Hardware", `${body.fleet}/${body.shape} × ${body.pods}`],
               ["Zone", body.zone || "Any available zone"],
@@ -899,7 +995,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
         className="ei-panel ei-eval-setup"
         ariaLabel="New evaluation"
         title="New evaluation"
-        subtitle="Pick a model, choose benchmarks, then review and start. Results appear in the runs table below."
+        subtitle="Pick a model, choose benchmarks, then review and start. Results appear in the list below."
       >
         {step(
           1,
@@ -936,7 +1032,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                   {serveWorkflows.map((wf) => {
                     const s = serveSummaries.get(wf.id);
                     const active = src.wfId === wf.id;
-                    const isPrivate = wf.visibility === "private";
+                    const duplicate = serveWorkflows.some((other) => other.id !== wf.id && other.name === wf.name);
                     return (
                       <button
                         key={wf.id}
@@ -949,8 +1045,10 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                       >
                         <span className="ei-radio" aria-hidden="true" />
                         <span className="ei-choice-main">
-                          <strong>{isPrivate ? wf.id : wf.name}</strong>
-                          {!isPrivate && <span className="ei-sub mono">{s?.model ?? "No model set"}</span>}
+                          <strong>{wf.name}</strong>
+                          {duplicate && <span className="ei-sub mono">{shortId(wf.id)}</span>}
+                          <span className="ei-sub mono">{s?.model ?? "No model set"}</span>
+                          {wf.visibility === "private" && <span className="ei-sub">Private</span>}
                         </span>
                         <ServeSpecMeta
                           s={s}
@@ -987,26 +1085,28 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
               <span className="ei-option-label">Suites</span>
               <div className="ei-option-row">
                 {SUITE_PRESETS.map(([id, label, benches, maxTok, effort, agent]) => {
-                  const active = benches.length === selected.length && benches.every((x) => selectedSet.has(x));
+                  const chosen = benches.length === selected.length && benches.every((x) => selectedSet.has(x));
+                  const applied =
+                    tok.ok && tok.value === maxTok && cfg.effort === effort && (!agent || cfg.agent === agent);
                   return (
                     <button
                       key={id}
                       type="button"
-                      aria-pressed={active}
-                      className="ei-suite"
+                      aria-pressed={chosen && applied}
+                      className={S.cx("ei-suite", chosen && !applied && "ev-suite-modified")}
                       data-testid={`eval-preset-${id}`}
                       title={benches.map((b) => byId.get(b)?.display_name ?? b).join(", ")}
                       onClick={() => {
                         setSelected(benches);
                         patchCfg({
-                          ...(maxTok !== undefined && { maxTokens: String(maxTok) }),
-                          ...(effort !== undefined && { effort }),
+                          maxTokens: String(maxTok ?? ""),
+                          effort,
                           ...(agent !== undefined && { agent }),
                         });
                       }}
                     >
                       {label}
-                      <span className="ei-suite-count">{benches.length}</span>
+                      <span className="ei-suite-count">{chosen && !applied ? "modified" : benches.length}</span>
                     </button>
                   );
                 })}
@@ -1128,22 +1228,38 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           4,
           "Hardware",
           step3Ready,
-          hardwareLabel ?? "No hardware chosen",
+          hardwareLabel ??
+            (unlistedOffer ? `${hw.offer} is not available now` : hw.offer ? "Needs a choice" : "No hardware chosen"),
           <div className="ei-fields">
             {S.fieldSel(
               "Hardware shape",
               hw.offer,
               (offer) => (!offer && inheritedOffer ? resetHw({}) : patchHw({ offer, zone: undefined })),
               [
-                ...(staleOffer ? [hw.offer] : []),
+                ...(unlistedOffer ? [[hw.offer, `${hw.offer} (not available)`] as const] : []),
                 ...offers.map(([k, ps]): [string, string] => [k, `${k} (${S.plural(ps.length, "zone")})`]),
               ],
               {
                 aria: "Evaluation hardware shape",
                 cls: "field ei-w-long",
-                empty: inheritedOffer ? `Same as workflow: ${inheritedOffer}` : "Choose a fleet and shape",
-                hint: staleOffer ? "This shape is no longer listed. Choose another shape." : undefined,
+                empty:
+                  inheritedOffer && !inheritedUnlisted
+                    ? `Same as workflow: ${inheritedOffer}`
+                    : "Choose a fleet and shape",
+                hint: unlistedOffer ? (
+                  <span className="ei-warn">Not available now. Choose another shape.</span>
+                ) : shapesKnown && offers.length === 0 ? (
+                  "No hardware is available to this project now."
+                ) : undefined,
               },
+            )}
+            {studioRes.data?.shapesFailed && (
+              <div className="ei-actions">
+                <span className="ei-alert" role="alert">
+                  Couldn&apos;t load available hardware.
+                </span>
+                {S.uiBtn(null, "Retry", studioRes.reload, "sm", { aria: "Retry loading hardware" })}
+              </div>
             )}
             <div className="ei-pair-row">
               {S.fieldSel(
@@ -1161,9 +1277,10 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
                 aria: "Evaluation pods",
                 min: 1,
                 max: 256,
+                hint: podsHint(effectiveShape || undefined, hw.pods),
               })}
             </div>
-            {(unlistedZone || zoneRequired) && (
+            {pools && (unlistedZone || zoneRequired) && (
               <small className="field-hint">
                 {unlistedZone
                   ? "Choose a listed zone or change hardware."
@@ -1220,6 +1337,7 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
               ["Hardware", hardwareLabel ?? "-"],
             ]}
           />
+          {!canSubmit && <p className="ei-note">You need submit access to this project to start an evaluation.</p>}
           <div className="ei-actions">
             {S.check("Save as a reusable eval workflow", meta.save, setM("save"), { cls: "ei-check" })}
             {meta.save && (
@@ -1245,12 +1363,36 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
 
   const lookup = (id: string) => {
     evalsRes.setError(null);
-    setSearchId(id);
+    setQuery(id);
     if (lookupId === id) evalsRes.reload();
     else setLookupId(id);
   };
 
-  const updated = evalsRes.data?.refreshedAt ? ` Updated ${formatDateTime(evalsRes.data.refreshedAt)}.` : "";
+  const text = query.trim();
+  const needle = text.toLowerCase();
+  const matches =
+    lookupId || !needle
+      ? evaluations
+      : evaluations.filter((run) =>
+          [
+            run.workload_id,
+            run.name,
+            run.model,
+            stateLabel(run.state),
+            run.fleet,
+            run.shape,
+            ...run.benchmarks.flatMap((id) => [id, byId.get(id)?.display_name]),
+          ].some((s) => s?.toLowerCase().includes(needle)),
+        );
+  const canLookUp = validId(text) && (Boolean(lookupId) || matches.length === 0);
+  const hasOlder = Boolean(evals && !lookupId && evals.total > evaluations.length);
+  const loadingOlder = evals?.limit !== limit && !evalsRes.error;
+  const loadOlder = () => {
+    if (evals?.limit === limit) return setLimit(Math.min(MAX_LOADED, limit + PAGE_SIZE));
+    evalsRes.setError(null);
+    evalsRes.reload();
+  };
+  const updated = evals ? ` Updated ${formatDateTime(evals.refreshedAt)}.` : "";
 
   return (
     <div className="page-stack ei-page">
@@ -1259,19 +1401,24 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           <h1>Evaluations</h1>
           <p className="ei-head-sub">Benchmark a served model and follow scores as they stream in.</p>
         </div>
+        {showStudio &&
+          !admission &&
+          (canSubmit || formOpen) &&
+          S.btn(formOpen ? "Close form" : "New evaluation", () => setFormOpen(!formOpen), {
+            v: formOpen ? "s" : "p",
+            icon: formOpen ? Ic.X : Ic.Plus,
+            size: 14,
+          })}
       </header>
 
-      {showStudio && renderStudio()}
+      {showStudio && (admission || formOpen) && renderStudio()}
 
       <S.Panel
         className="ei-panel"
         ariaLabel="Evaluation runs"
         title={lookupId ? "Evaluation results" : "Evaluation runs"}
         subtitle={
-          (lookupId
-            ? "Refresh to check for new scores."
-            : "Latest 50 evaluations, refreshed every 5 seconds. Look up an older one by its exact workload ID.") +
-          updated
+          (lookupId ? "Refresh to check for new scores." : "Newest first. New scores appear on their own.") + updated
         }
         actions={
           <div className="ei-actions">
@@ -1287,45 +1434,66 @@ export function EvaluationsPage(p: EvaluationsPageProps) {
           </div>
         }
       >
-        <form
-          className="ei-add-row ei-lookup"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (validId(searchId.trim())) lookup(searchId.trim());
-          }}
-        >
-          <input
-            className="ei-input"
-            aria-label="Evaluation workload ID"
-            placeholder="Exact workload ID"
-            value={searchId}
-            onChange={(e) => setSearchId(e.target.value)}
-          />
-          {S.submitBtn("Look up evaluation", false, undefined, {
-            kind: "secondary",
-            disabled: !validId(searchId.trim()),
-          })}
-          {lookupId && S.uiBtn(null, "Recent evaluations", () => lookup(""), "sm")}
-        </form>
+        {(!evals || evaluations.length > 0 || text) && (
+          <form
+            className="ei-add-row"
+            role="search"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (canLookUp) lookup(text);
+            }}
+          >
+            <input
+              className="ei-input"
+              type="search"
+              aria-label="Search evaluations"
+              placeholder="Name, model, benchmark, hardware, state or ID"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            {canLookUp && S.submitBtn("Look up evaluation", false, undefined, { kind: "secondary" })}
+            {lookupId && S.uiBtn(null, "Recent evaluations", () => lookup(""))}
+          </form>
+        )}
         {evalsRes.error && (
           <p className="ei-alert" role="alert">
             {lookupId
               ? "Evaluation unavailable. Check the workload ID and project access."
-              : "Unable to load evaluations. Try refreshing."}
+              : evals
+                ? `Couldn't refresh. Showing evaluations from ${formatDateTime(evals.refreshedAt)}.`
+                : "Unable to load evaluations. Try refreshing."}
           </p>
         )}
-        {evalsRes.error && !evaluations.length ? null : evalsRes.loading && evaluations.length === 0 ? (
-          <S.LoadingState label="Loading evaluation runs" />
+        {!evals ? (
+          !evalsRes.error && <S.LoadingState label="Loading evaluation runs" />
         ) : evaluations.length === 0 ? (
           S.empty(
             "No evaluation runs yet",
             canSubmit
-              ? "Pick a model and benchmarks above, then start an evaluation."
+              ? formOpen
+                ? "Pick a model and benchmarks above, then start an evaluation."
+                : "Choose New evaluation, pick a model and benchmarks, then start it."
               : "Runs appear here when a project member starts an evaluation.",
             Ic.Target,
           )
+        ) : matches.length === 0 ? (
+          <p className="ei-note" role="status">
+            None of the {evaluations.length} loaded evaluations match. To open one that is not loaded, enter its full
+            workload ID.
+          </p>
         ) : (
-          <div className="ei-runs">{evaluations.map(renderRun)}</div>
+          <div className="ei-runs ev-runs">{matches.map(renderRun)}</div>
+        )}
+        {evals && hasOlder && (
+          <div className="ei-actions">
+            {limit < MAX_LOADED || evals.limit < limit
+              ? S.btn(loadingOlder ? "Loading older…" : "Load older", loadOlder, { dis: loadingOlder })
+              : null}
+            <span className="ei-note">
+              Showing the {evaluations.length} most recent of {evals.total}.
+              {evals.limit >= MAX_LOADED && " Open an older one by its full workload ID."}
+            </span>
+          </div>
         )}
       </S.Panel>
     </div>

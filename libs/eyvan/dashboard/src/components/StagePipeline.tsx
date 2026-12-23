@@ -6,286 +6,303 @@
 import * as Ic from "lucide-react";
 import { useMemo } from "react";
 
-import type { TimelineEvent, WorkloadStatus } from "../types";
+import type { TimelineEvent } from "../types";
 import * as U from "./ui";
 
+/** In the order the plane records them: a job is admitted only once it has capacity to run on. */
 export const PIPELINE_STAGES = [
   { key: "submit", label: "Submitted" },
-  { key: "admitted", label: "Admitted" },
   { key: "capacity", label: "Capacity" },
   { key: "provision", label: "Provisioning" },
+  { key: "admitted", label: "Admitted" },
   { key: "dispatch", label: "Dispatched" },
   { key: "workers", label: "Workers ready" },
   { key: "running", label: "Running" },
-  { key: "settled", label: "Settled" },
+  { key: "finished", label: "Finished" },
 ] as const;
-export type PipelineVariant = "rail" | "bar" | "ledger";
+type StageKey = (typeof PIPELINE_STAGES)[number]["key"];
+export type PipelineVariant = "rail" | "bar";
 
 const HEAVY_STAGE_SECONDS = 600;
-const expandMap = (groups: Record<string, string>) =>
-  Object.fromEntries(Object.entries(groups).flatMap(([stage, list]) => list.split(",").map((k) => [k, stage])));
-const PHASE_TO_STAGE = expandMap({
-  capacity: "waiting_for_autoscaler,requesting_capacity,waiting_for_capacity,provider_failure",
-  provision: "provisioning",
-  dispatch: "capacity_allocated,waiting_for_scheduler,waiting_for_dispatch,ready_for_dispatch",
-  workers: "native_workers_connecting",
-});
-const STATE_TO_STAGE = expandMap({
-  admitted: "pending,queued,planning",
-  provision: "provisioning",
-  capacity: "leased",
-  dispatch: "dispatching",
-  running: "running,checkpointing,preempting",
-  settled: "completed,succeeded,failed,cancelled",
-}) as Record<WorkloadStatus, string> & Record<string, string>;
-const STAGE_TRANSITIONS: Record<string, string[]> = {
-  submit: ["submitted"],
-  admitted: ["admitted", "queue admission denied"],
-  capacity: ["leased capacity", "workload.leased", "lease.activated"],
-  provision: ["provisioning"],
-  dispatch: ["dispatch reserved", "dispatched to its cells", "workload.dispatched", "dispatched"],
-  workers: ["workers ready", "workers_ready"],
-  running: ["workload.started", "running", "checkpoint_saved"],
-  settled: ["failed", "succeeded", "cancelled", "settled"],
-};
-const isHeavy = (s: StageReading) => (s.duration ?? 0) > HEAVY_STAGE_SECONDS;
+const LAST = PIPELINE_STAGES.length - 1;
+const stageIndex = (key: StageKey) => PIPELINE_STAGES.findIndex((s) => s.key === key);
 
+const PHASE_TO_STAGE: Partial<Record<string, StageKey>> = {
+  waiting_for_autoscaler: "capacity",
+  requesting_capacity: "capacity",
+  waiting_for_capacity: "capacity",
+  provider_failure: "capacity",
+  quota_blocked: "capacity",
+  queue_admission_denied: "capacity",
+  preempted: "capacity",
+  provisioning: "provision",
+  capacity_allocated: "provision",
+  native_workers_connecting: "provision",
+  ready_for_dispatch: "admitted",
+  waiting_for_scheduler: "admitted",
+  waiting_for_dispatch: "dispatch",
+  dispatching: "dispatch",
+};
+const STATUS_TO_STAGE: Partial<Record<string, StageKey>> = {
+  queued: "capacity",
+  planning: "admitted",
+  provisioning: "provision",
+  running: "running",
+  checkpointing: "running",
+  preempting: "running",
+  completed: "finished",
+  succeeded: "finished",
+  failed: "finished",
+  cancelled: "finished",
+};
+/** The stage a job is in once the plane has recorded it entering this state. */
+const RECORDED_STATE_TO_STAGE: Partial<Record<string, StageKey>> = {
+  pending: "capacity",
+  admitted: "admitted",
+  leased: "dispatch",
+  dispatching: "workers",
+  running: "running",
+  checkpointing: "running",
+};
+const ENDED_STATES = new Set(["succeeded", "failed", "cancelled"]);
+const STOPPED_WHILE: Partial<Record<StageKey, string>> = {
+  capacity: "while waiting for capacity",
+  admitted: "while being admitted",
+  dispatch: "before it was sent to its machines",
+  workers: "while its workers were starting",
+  running: "while running",
+};
+
+export interface PipelineSource {
+  status: string;
+  phase?: string;
+  timeline: TimelineEvent[];
+  startedAt?: string;
+}
+
+type StageState = "done" | "current" | "ahead" | "stopped" | "ended" | "skipped" | "unknown";
 interface StageReading {
-  key: string;
+  key: StageKey;
   label: string;
-  done: boolean;
-  current: boolean;
-  failed: boolean;
+  state: StageState;
   duration?: number;
 }
+const STATE_NOTES: Partial<Record<StageState, string>> = {
+  stopped: "Stopped here",
+  skipped: "Not reached",
+  unknown: "Unknown",
+};
+const STATE_CLASS: Partial<Record<StageState, string>> = { done: "stage-done", current: "stage-active" };
 
-function stageDurations(timeline: TimelineEvent[]): Map<string, number> {
-  const stamps = timeline
-    .map((e) => ({ action: e.title, at: new Date(e.timestamp).getTime() }))
-    .filter((e) => Number.isFinite(e.at))
-    .sort((a, b) => a.at - b.at);
-  const gaps = new Map<string, number>();
-  for (let i = 1; i < stamps.length; i++) {
-    const a = stamps[i - 1].action;
-    if (![...gaps.keys()].some((seen) => seen.includes(a) || a.includes(seen))) {
-      gaps.set(a, Math.round((stamps[i].at - stamps[i - 1].at) / 1000));
+const isHeavy = (s: StageReading) => (s.duration ?? 0) > HEAVY_STAGE_SECONDS;
+const reached = (s: StageReading) => s.state === "done" || s.state === "current" || s.state === "stopped";
+const stoppedEarly = (status: string) => status === "failed" || status === "cancelled";
+const outcomeLabel = (status: string) => (status === "failed" ? "Failed" : "Cancelled");
+
+/** Oldest first. The API lists newest first, so reversing keeps events that share a timestamp in order. */
+export const chronological = (events: readonly TimelineEvent[]): TimelineEvent[] =>
+  [...events].reverse().sort((a, b) => {
+    const delta = Date.parse(a.timestamp) - Date.parse(b.timestamp);
+    return Number.isFinite(delta) ? delta : 0;
+  });
+
+/** Replay the recorded state changes of the latest attempt. */
+function readHistory(timeline: TimelineEvent[]) {
+  const durations = new Map<StageKey, number>();
+  let last: StageKey | undefined;
+  let open: { stage: StageKey; since: number } | undefined;
+  for (const event of chronological(timeline)) {
+    const change = /^(\w+) -> (\w+)/.exec(event.detail);
+    if (!change) continue;
+    const [, from, to] = change;
+    const at = Date.parse(event.timestamp);
+    if (open && Number.isFinite(at)) {
+      durations.set(open.stage, (durations.get(open.stage) ?? 0) + (at - open.since) / 1000);
+      open.since = at;
+    }
+    const stage = RECORDED_STATE_TO_STAGE[to];
+    if (stage) {
+      if (to === "pending" && from !== "pending") durations.clear();
+      last = stage;
+      open = Number.isFinite(at) ? { stage, since: at } : undefined;
+    } else if (ENDED_STATES.has(to)) {
+      last = RECORDED_STATE_TO_STAGE[from] ?? last;
+      open = undefined;
     }
   }
-  return gaps;
+  return { last, durations, open };
 }
 
-const fmt = (s: number) =>
-  s < 60
-    ? `${s}s`
-    : Math.floor(s / 60) < 60
-      ? `${Math.floor(s / 60)}m ${s % 60}s`
-      : `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
+const stoppedStage = (source: PipelineSource, last: StageKey | undefined): StageKey | undefined =>
+  last ?? (source.startedAt ? "running" : undefined);
+
+const fmt = (seconds: number) => {
+  const s = Math.round(seconds);
+  if (s < 1) return "<1s";
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+};
 
 export function pipelinePosition(status: string, phase?: string): { active: number; activeLabel: string } {
-  if (STATE_TO_STAGE[status] === "settled") return { active: PIPELINE_STAGES.length - 1, activeLabel: "Settled" };
-  const key = (phase && PHASE_TO_STAGE[phase]) || STATE_TO_STAGE[status] || "submit";
-  const idx = Math.max(
-    0,
-    PIPELINE_STAGES.findIndex((s) => s.key === key),
-  );
-  return { active: idx, activeLabel: PIPELINE_STAGES[idx].label };
+  const byStatus = STATUS_TO_STAGE[status];
+  const byPhase = phase ? PHASE_TO_STAGE[phase] : undefined;
+  const active = stageIndex(byStatus === "finished" ? byStatus : (byPhase ?? byStatus ?? "submit"));
+  return { active, activeLabel: PIPELINE_STAGES[active].label };
 }
 
-function readStages(status: string, phase: string | undefined, timeline: TimelineEvent[]): StageReading[] {
-  const terminal = STATE_TO_STAGE[status] === "settled";
-  const bad = status === "failed" || status === "lost_agent";
-  const { active } = pipelinePosition(status, phase);
-  const durations = stageDurations(timeline);
-  const latest = timeline.reduce(
-    (best, e) => {
-      const ms = new Date(e.timestamp).getTime();
-      return Number.isFinite(ms) && (best === null || ms > best) ? ms : best;
-    },
-    null as number | null,
-  );
-  const activeElapsed =
-    !terminal && latest !== null ? Math.max(0, Math.round((Date.now() - latest) / 1000)) : undefined;
-  return PIPELINE_STAGES.map((stage, index) => {
-    const done = terminal ? index <= active : index < active;
-    const current = !terminal && index === active;
-    const hits = (STAGE_TRANSITIONS[stage.key] ?? [])
-      .map((needle) => {
-        if (stage.key === "settled") {
-          for (const [a, sec] of durations)
-            if (/^(workload )?(failed|succeeded|cancelled|settled)/i.test(a)) return sec;
-        }
-        let best: number | undefined;
-        for (const [a, sec] of durations) {
-          if (a.toLowerCase().includes(needle) && (best === undefined || sec < best)) best = sec;
-        }
-        return best;
-      })
-      .filter((v): v is number => v !== undefined);
-    return {
-      key: stage.key,
-      label: stage.label,
-      done,
-      current,
-      failed: bad && index === PIPELINE_STAGES.length - 1,
-      duration: done && hits.length > 0 ? Math.min(...hits) : current ? activeElapsed : undefined,
-    };
+/** A job being cancelled or preempted can be at any step, so its recorded one is better than the default. */
+const activeIndex = ({ status, phase }: PipelineSource, last: StageKey | undefined) =>
+  status === "preempting" && last ? stageIndex(last) : pipelinePosition(status, phase).active;
+
+function readStages(source: PipelineSource): StageReading[] {
+  const { status, startedAt, timeline } = source;
+  const { last, durations, open } = readHistory(timeline);
+  const active = activeIndex(source, last);
+
+  if (stoppedEarly(status)) {
+    const stop = stoppedStage(source, last);
+    const stopIndex = stop ? stageIndex(stop) : undefined;
+    return PIPELINE_STAGES.map(({ key, label }, index): StageReading => {
+      if (index === LAST) return { key, label: outcomeLabel(status), state: "ended" };
+      if (stopIndex === undefined) return { key, label, state: index === 0 ? "done" : "unknown" };
+      if (index > stopIndex) return { key, label, state: "skipped" };
+      return { key, label, state: index === stopIndex ? "stopped" : "done", duration: durations.get(key) };
+    });
+  }
+
+  const finished = active === LAST;
+  const elapsed = (key: StageKey) => {
+    const since = open?.stage === key ? open.since : key === "running" && startedAt ? Date.parse(startedAt) : NaN;
+    return Number.isFinite(since) ? (durations.get(key) ?? 0) + Math.max(0, (Date.now() - since) / 1000) : undefined;
+  };
+  return PIPELINE_STAGES.map(({ key, label }, index): StageReading => {
+    if (finished || index < active) return { key, label, state: "done", duration: durations.get(key) };
+    return index === active ? { key, label, state: "current", duration: elapsed(key) } : { key, label, state: "ahead" };
   });
 }
 
-const toneStyle = (s: StageReading, measured: boolean, heavy: boolean) => ({
-  opacity: measured ? (heavy ? 1 : 0.55) : 0.12,
-  background: s.failed ? "var(--red)" : heavy ? "var(--amber)" : "var(--accent)",
+const toneStyle = (s: StageReading, measured: boolean) => ({
+  opacity: measured ? (isHeavy(s) ? 1 : 0.55) : 0.12,
+  background: isHeavy(s) ? "var(--amber)" : "var(--accent)",
 });
 
+function legendText(s: StageReading): string {
+  if (reached(s)) return s.duration === undefined ? "Not measured" : fmt(s.duration);
+  return STATE_NOTES[s.state] ?? (s.state === "ended" ? "" : "Not started");
+}
+
 function StageBar({ stages }: { stages: StageReading[] }) {
-  const measured = stages.filter((s) => (s.done || s.current) && s.duration !== undefined);
+  const measured = stages.filter((s) => reached(s) && s.duration !== undefined);
   const total = measured.reduce((sum, s) => sum + (s.duration ?? 0), 0);
   if (!total) {
     return (
       <div className="stage-bar-wrap">
-        <p className="stage-bar-note" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
-          The timeline for this run carries no stage durations, so there is nothing to draw to scale yet.
-        </p>
+        <p className="stage-bar-note stage-bar-note-only">No step times were recorded for this workload.</p>
       </div>
     );
   }
   const heaviest = measured.reduce((w, s) => ((s.duration ?? 0) > (w.duration ?? 0) ? s : w));
+  const rest = total - (heaviest.duration ?? 0);
   return (
     <div className="stage-bar-wrap">
-      <div className="stage-bar" aria-label="Stage durations to scale">
+      <div className="stage-bar" role="img" aria-label="Time spent in each step">
         {stages.map((s) => {
-          const isM = (s.done || s.current) && s.duration !== undefined;
+          const known = reached(s) && s.duration !== undefined;
           return (
             <span
               key={s.key}
-              title={`${s.label} - ${isM ? `${fmt(s.duration ?? 0)} (${Math.round(((s.duration ?? 0) / total) * 1000) / 10}%)` : s.done ? "unmeasured" : "not reached"}`}
-              style={{ flexGrow: isM ? Math.max(s.duration ?? 0, total * 0.006) : 0, ...toneStyle(s, isM, isHeavy(s)) }}
+              title={`${s.label}: ${legendText(s)}`}
+              style={{ flexGrow: known ? Math.max(s.duration ?? 0, total * 0.006) : 0, ...toneStyle(s, known) }}
             />
           );
         })}
       </div>
       <div className="stage-bar-legend">
-        {stages.map((s) => {
-          const reached = s.done || s.current,
-            heavy = isHeavy(s);
-          return (
-            <span key={s.key}>
-              <span
-                className="stage-bar-swatch"
-                aria-hidden
-                style={toneStyle(s, reached && s.duration !== undefined, heavy)}
-              />
-              <span className={U.cx(reached ? "stage-seg-reached" : "stage-seg-pending", heavy && "stage-seg-heavy")}>
-                {s.label}
-              </span>
-              <span className="stage-bar-duration">
-                {!reached ? "pending" : s.duration === undefined ? "-" : s.duration > 0 ? fmt(s.duration) : "<1s"}
-              </span>
+        {stages.map((s) => (
+          <span key={s.key}>
+            <span
+              className="stage-bar-swatch"
+              aria-hidden
+              style={toneStyle(s, reached(s) && s.duration !== undefined)}
+            />
+            <span
+              className={U.cx(reached(s) ? "stage-seg-reached" : "stage-seg-pending", isHeavy(s) && "stage-seg-heavy")}
+            >
+              {s.label}
             </span>
-          );
-        })}
+            <span className="stage-bar-duration">{legendText(s)}</span>
+          </span>
+        ))}
       </div>
       <div className="stage-bar-note">
-        {`${heaviest.label} held ${Math.round(((heaviest.duration ?? 0) / total) * 100)}% of the elapsed time. Every other measured stage together took ${fmt(total - (heaviest.duration ?? 0))}.`}
+        {`${heaviest.label} took ${Math.round(((heaviest.duration ?? 0) / total) * 100)}% of the measured time.`}
+        {measured.length > 1 && ` The other measured steps together took ${fmt(rest)}.`}
       </div>
     </div>
   );
+}
+
+function stageIcon(s: StageReading) {
+  if (s.state === "current") return U.ico(Ic.Loader2, 15, "spin");
+  if (s.state === "done") return U.ico(Ic.CircleCheck, 15);
+  if (s.state === "ended") return U.ico(Ic.CircleX, 15);
+  return U.ico(s.state === "stopped" ? Ic.CircleStop : Ic.CircleDashed, 15);
 }
 
 export function StagePipeline({
   status,
   phase,
   timeline,
+  startedAt,
   variant = "rail",
-}: {
-  status: string;
-  phase?: string;
-  timeline: TimelineEvent[];
-  variant?: PipelineVariant;
-}) {
-  const stages = useMemo(() => readStages(status, phase, timeline), [status, phase, timeline]);
+}: PipelineSource & { variant?: PipelineVariant }) {
+  const stages = useMemo(
+    () => readStages({ status, phase, timeline, startedAt }),
+    [status, phase, timeline, startedAt],
+  );
   if (variant === "bar") return <StageBar stages={stages} />;
-  if (variant === "ledger") {
-    const terminal = STATE_TO_STAGE[status] === "settled",
-      bad = status === "failed" || status === "lost_agent",
-      activeIdx = stages.findIndex((s) => s.current),
-      now = terminal ? stages.at(-1)! : stages[Math.max(activeIdx, 0)],
-      notable = stages.filter((s) => (s.done || s.current) && (s.duration ?? 0) >= 60);
-    return (
-      <div className="stage-ledger">
-        <div className="stage-ticks" aria-hidden>
-          {stages.map((s) => (
-            <span
-              key={s.key}
-              title={s.label}
-              className={
-                s.failed ? "stage-tick-failed" : s.done ? "stage-tick-done" : s.current ? "stage-tick-active" : ""
-              }
-            />
-          ))}
-        </div>
-        <div className={U.cx("stage-now", bad ? "stage-now-failed" : terminal && "stage-now-done")}>
-          <strong>{now.label}</strong>
-          <span>
-            stage {terminal ? stages.length : activeIdx + 1} of {stages.length}
-          </span>
-          {now.duration !== undefined && <span>for {fmt(now.duration)}</span>}
-        </div>
-        <div className="stage-notables">
-          {notable.length === 0 ? (
-            <div className="stage-notable">
-              <span aria-hidden />
-              <span>No stage held this run longer than a minute</span>
-              <span>-</span>
-            </div>
-          ) : (
-            notable.map((s) => (
-              <div key={s.key} className={U.cx("stage-notable", isHeavy(s) && "stage-notable-heavy")}>
-                <span aria-hidden />
-                <span>Held at {s.label}</span>
-                <span>{fmt(s.duration ?? 0)}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    );
-  }
   return (
     <ol className="stage-pipeline" aria-label="Dispatch pipeline">
-      {stages.map((s) => (
-        <li
-          key={s.key}
-          className={U.cx(
-            "stage-node",
-            s.done && "stage-done",
-            s.current && "stage-active",
-            s.failed && "stage-failed",
-          )}
-          aria-current={s.current ? "step" : undefined}
-        >
-          <span className="stage-icon">
-            {U.ico(
-              s.failed ? Ic.CircleX : s.done ? Ic.CircleCheck : s.current ? Ic.Loader2 : Ic.CircleDashed,
-              15,
-              s.current && !s.failed && !s.done ? "spin" : undefined,
-            )}
-            <span className="stage-link" aria-hidden />
-          </span>
-          <span className="stage-label" title={s.label}>
-            {s.label}
-          </span>
-          <span className={U.cx("stage-duration", isHeavy(s) && "stage-duration-heavy")}>
-            {s.duration !== undefined && s.duration > 0 && <span>+{fmt(s.duration)}</span>}
-          </span>
-        </li>
-      ))}
+      {stages.map((s) => {
+        const failed = status === "failed" && (s.state === "ended" || s.state === "stopped");
+        const note = STATE_NOTES[s.state];
+        return (
+          <li
+            key={s.key}
+            className={U.cx("stage-node", STATE_CLASS[s.state], failed && "stage-failed")}
+            aria-current={s.state === "current" ? "step" : undefined}
+          >
+            <span className="stage-icon">
+              {stageIcon(s)}
+              <span className="stage-link" aria-hidden />
+            </span>
+            <span className="stage-label" title={s.label}>
+              {s.label}
+            </span>
+            {note && <span className="stage-note">{note}</span>}
+            <span className={U.cx("stage-duration", isHeavy(s) && "stage-duration-heavy")}>
+              {s.duration !== undefined && s.duration >= 1 && <span>+{fmt(s.duration)}</span>}
+            </span>
+          </li>
+        );
+      })}
     </ol>
   );
 }
 
-export function pipelineCaption(status: string, phase?: string): string {
-  if (STATE_TO_STAGE[status] === "settled") return `Finished, all ${PIPELINE_STAGES.length} stages recorded`;
-  const { active, activeLabel } = pipelinePosition(status, phase);
-  return `Stage ${active + 1} of ${PIPELINE_STAGES.length}: ${activeLabel}`;
+/** `timelineFailed` keeps a failed events request from reading as "nothing was recorded". */
+export function pipelineCaption(source: PipelineSource, timelineFailed = false): string {
+  const { status, timeline } = source;
+  const { last } = readHistory(timeline);
+  if (stoppedEarly(status)) {
+    const stop = stoppedStage(source, last);
+    const how = stop && STOPPED_WHILE[stop];
+    if (how) return `${outcomeLabel(status)} ${how}`;
+    return `${outcomeLabel(status)}. ${timelineFailed ? "Its events could not be loaded, so how far it got is unknown." : "How far it got was not recorded."}`;
+  }
+  const active = activeIndex(source, last);
+  return active === LAST
+    ? "Finished"
+    : `Step ${active + 1} of ${PIPELINE_STAGES.length}: ${PIPELINE_STAGES[active].label}`;
 }

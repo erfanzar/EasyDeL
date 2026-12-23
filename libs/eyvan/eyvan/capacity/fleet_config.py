@@ -21,6 +21,7 @@ from eyvan.capacity.drivers.base import canonical_execution_backend, capacity_ba
 from eyvan.capacity.hardware_catalog import shape_for, validate_accelerator_write_boundary
 from eyvan.capacity.providers.colab.types import normalize_colab_accelerator
 from eyvan.capacity.providers.gcp.queued_resources import bootstrap_egress_choices
+from eyvan.capacity.providers.gcp.tpu_nodes import ATTACH_CAPACITY_BACKEND, OPTION_GCLOUD_ACCOUNT
 from eyvan.records import (
     AvailabilityPolicy,
     CanonicalCapacityClass,
@@ -633,6 +634,12 @@ class EyvanFleetConfig(FleetConfigModel):
                 "fleet_name": self.name,
                 "node_type": name,
                 **{k: tpl[k] for k in _TEMPLATE_POOL_KEYS},
+                **(
+                    {"provider_account": nt.provider_options[OPTION_GCLOUD_ACCOUNT]}
+                    if tpl["capacity_backend"] == ATTACH_CAPACITY_BACKEND
+                    and OPTION_GCLOUD_ACCOUNT in nt.provider_options
+                    else {}
+                ),
                 "agent_endpoint": tpl["endpoint"],
                 "max_hold_s": nt.max_hold_s,
                 **({"chip_sharing": True} if nt.chip_sharing else {}),

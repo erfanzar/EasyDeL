@@ -467,6 +467,91 @@ def _patch_transport(monkeypatch, plane: _Plane) -> None:
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
 
 
+# --------------------------------------------------------------------------- test events
+
+
+@pytest.mark.asyncio
+async def test_a_test_event_is_signed_and_leaves_the_delivery_state_alone(monkeypatch) -> None:
+    """Trying a broken receiver must not count toward disabling it, or skip a real event."""
+
+    repository = InMemoryRepository()
+    plane = _Plane(repository, responses=[httpx.ConnectError("refused")])
+    plane.service = ControlPlaneService(repository)
+    webhook = await _seed(repository, consecutive_failures=3)
+    _patch_transport(monkeypatch, plane)
+
+    assert await plane.test_webhook(_principal(), webhook.id) == "ConnectError"
+    assert await plane.test_webhook(_principal(), webhook.id) is None
+
+    _url, body, headers = plane.sent[1]
+    assert headers[SIGNATURE_HEADER] == sign(SECRET, body)
+    assert json.loads(body)["test"] is True
+    assert json.loads(body)["events"] == []
+    async with repository.transaction() as tx:
+        assert await tx.get_webhook(webhook.id) == webhook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actions", [(), ("workload.settled",)])
+async def test_test_delivery_audit_never_reaches_the_delivery_queue(monkeypatch, actions) -> None:
+    repository = InMemoryRepository()
+    plane = _Plane(repository, responses=[httpx.ConnectError("refused"), httpx.ConnectError("refused")])
+    plane.service = ControlPlaneService(repository)
+    webhook = await _seed(repository, events=0, consecutive_failures=9, actions=actions)
+    _patch_transport(monkeypatch, plane)
+
+    assert await plane.test_webhook(_principal(), webhook.id) == "ConnectError"
+    assert await plane.deliver_webhooks_once() == 0
+    async with repository.transaction() as tx:
+        audit = await tx.list_events(org_id="acme", project_id="research")
+        stored = await tx.get_webhook(webhook.id)
+        assert [event.action for event in audit] == ["webhook.test_requested"]
+        assert len(plane.sent) == 1
+        assert stored.enabled and stored.consecutive_failures == 9
+        await tx.append_event(
+            AuditEvent(
+                id="evt-real",
+                actor="scheduler",
+                entity_type="workload",
+                entity_id="wl-1",
+                action="workload.settled",
+                org_id="acme",
+                project_id="research",
+            )
+        )
+
+    assert await plane.deliver_webhooks_once() == 0
+    assert [event["id"] for event in json.loads(plane.sent[1][1])["events"]] == ["evt-real"]
+    async with repository.transaction() as tx:
+        assert not (await tx.get_webhook(webhook.id)).enabled
+
+
+@pytest.mark.asyncio
+async def test_a_test_event_cannot_reach_the_planes_own_network(monkeypatch) -> None:
+    repository = InMemoryRepository()
+    plane = _Plane(repository, allow_private=False)
+    plane.service = ControlPlaneService(repository)
+    webhook = await _seed(repository, url="http://127.0.0.1:8080/api/v1/system/reconcile")
+    _patch_transport(monkeypatch, plane)
+
+    assert await plane.test_webhook(_principal(), webhook.id) == "WebhookTargetRefused"
+    assert plane.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", (_principal(org="rival"), _principal(Role.PROJECT_VIEWER)))
+async def test_only_a_project_admin_can_send_a_test_event(monkeypatch, caller) -> None:
+    repository = InMemoryRepository()
+    plane = _Plane(repository)
+    plane.service = ControlPlaneService(repository)
+    webhook = await _seed(repository)
+    _patch_transport(monkeypatch, plane)
+
+    with pytest.raises(AuthorizationError):
+        await plane.test_webhook(caller, webhook.id)
+    assert plane.sent == []
+
+
 # --------------------------------------------------------------------------- who may subscribe
 
 

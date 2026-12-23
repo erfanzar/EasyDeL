@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import typing as tp
+from dataclasses import replace
 
 from eyvan.assistant_knowledge.security import SECRET_TOKEN_PREFIXES
 from eyvan.records import Principal
@@ -36,6 +38,9 @@ if tp.TYPE_CHECKING:
     from eyvan.server.service import ControlPlaneService
 
 _RUNS = "/api/v1/tracking/runs"
+_RUN_SOURCE_LIMIT = 1000
+_MAX_SCOPE_PROBES = 32
+_CONCURRENT_SCOPE_PROBES = 4
 # Do not flatten arbitrary config, env, notes or tracker diagnostics into model context.
 _SETTINGS = (
     "lr learning_rate weight_decay dropout seed batch_size total_batch_size gradient_accumulation_steps max_steps epochs"
@@ -62,6 +67,43 @@ async def _get(sc: McpScope, path: str, **query: object) -> _Obj:
     if not isinstance(data := response["body"], dict):
         raise McpToolError("Invalid tracking response", status=502)
     return data
+
+
+def _listed_runs(data: _Obj) -> list[_Obj]:
+    return [r for r in data.get("runs", []) if isinstance(r, dict) and isinstance(r.get("run_id"), str)]
+
+
+async def _other_scopes(svc: ControlPlaneService, p: Principal, sc: McpScope, path: str, **query: object) -> list[_Obj]:
+    """Name the caller's other projects in which ``path`` finds a visible run.
+
+    A job may choose its own tracking project, so a workload and its run need not share one.
+    Every probe uses the authorized route: a hidden run or foreign project is never named.
+    """
+    here = sc.require()
+    async with svc._read_session() as tx:
+        registered = [project.key for project in await tx.list_projects()]
+    scopes = []
+    for scope in dict.fromkeys((*sc.candidates, *registered)):
+        if scope == here:
+            continue
+        try:
+            require_project_member(svc, p, org_id=scope[0], project_id=scope[1])
+        except AuthorizationError:
+            continue
+        scopes.append(scope)
+    scopes = sorted(scopes, key=lambda scope: (scope[0] != here[0], scope))[:_MAX_SCOPE_PROBES]
+    slots = asyncio.Semaphore(_CONCURRENT_SCOPE_PROBES)
+
+    async def tracked(scope: tuple[str, str]) -> bool:
+        try:
+            async with slots:
+                data = await _get(replace(sc, org_id=scope[0], project_id=scope[1]), path, **query)
+        except McpToolError:
+            return False
+        return bool(_listed_runs(data) if path == _RUNS else data.get("run_id"))
+
+    found = await asyncio.gather(*(tracked(scope) for scope in scopes))
+    return [{"org_id": o, "project_id": pr} for (o, pr), hit in zip(scopes, found, strict=True) if hit]
 
 
 def _mapping(value: object) -> _Obj:
@@ -175,13 +217,20 @@ async def list_runs(svc: ControlPlaneService, p: Principal, sc: McpScope, args: 
     if wid and not _RUN_ID.fullmatch(wid):
         raise McpToolError("invalid workload_id", status=400)
     limit = _integer(args, "limit", default=50, low=1, high=200)
-    data = await _get(sc, _RUNS, workload_id=wid, status=status, limit=1000)
-    runs = [r for r in data.get("runs", []) if isinstance(r, dict) and isinstance(r.get("run_id"), str)]
+    # The proxy scales its upstream search horizon with limit, before applying visibility.
+    query = {"workload_id": wid, "status": status, "limit": _RUN_SOURCE_LIMIT}
+    runs = _listed_runs(await _get(sc, _RUNS, **query))
     context = ("runs", p.subject, org, project, status or "", wid or "", page_revision(r["run_id"] for r in runs))
     start = _page_start(context, _opt_str(args, "cursor"), len(runs))
     fields = "run_id name group status workload_id attempts last_step updated_at keys_count".split()
     rows: list[_Obj] = []
-    page: _Obj = {"org_id": org, "project_id": project, "runs": rows, "next_cursor": None, "source_limit": 1000}
+    page: _Obj = {
+        "org_id": org,
+        "project_id": project,
+        "runs": rows,
+        "next_cursor": None,
+        "source_limit": _RUN_SOURCE_LIMIT,
+    }
     for i, run in enumerate(runs[start : start + limit], start + 1):
         row = _run_fields(run, fields)
         cursor = page_cursor(context, str(i)) if i < len(runs) else None
@@ -191,6 +240,9 @@ async def list_runs(svc: ControlPlaneService, p: Principal, sc: McpScope, args: 
             break
         rows.append(row)
         page["next_cursor"] = cursor
+    if wid and not runs:
+        if others := await _other_scopes(svc, p, sc, _RUNS, **query):
+            page["tracked_in"] = others
     return page
 
 
@@ -201,9 +253,19 @@ def _page_start(context: tuple[str, ...], cursor: str | None, count: int) -> int
     return int(position or 0)
 
 
-async def _run_detail(sc: McpScope, rid: str, *, allow_mixed: bool = False) -> _Obj:
+async def _run_detail(
+    svc: ControlPlaneService, p: Principal, sc: McpScope, rid: str, *, allow_mixed: bool = False
+) -> _Obj:
     org, project = sc.require()
-    detail = await _get(sc, f"{_RUNS}/{rid}")
+    path = f"{_RUNS}/{rid}"
+    try:
+        detail = await _get(sc, path)
+    except McpToolError as exc:
+        if exc.status != 404 or not (others := await _other_scopes(svc, p, sc, path)):
+            raise
+        names = ", ".join(f"{s['org_id']}/{s['project_id']}" for s in others)
+        message = f"This run is not tracked in {org}/{project}. Pass org_id and project_id for: {names}"
+        raise McpToolError(message, status=404, kind=exc.kind) from None
     if detail.get("run_id") != rid or (detail.get("org_id", org), detail.get("project_id", project)) != (org, project):
         raise McpToolError("Unexpected tracking run", status=502)
     if not allow_mixed and detail.get("workload_conflict", False) is not False:
@@ -211,10 +273,12 @@ async def _run_detail(sc: McpScope, rid: str, *, allow_mixed: bool = False) -> _
     return detail
 
 
-async def _recheck_binding(sc: McpScope, run: _Obj, *, allow_mixed: bool = False) -> _Obj:
+async def _recheck_binding(
+    svc: ControlPlaneService, p: Principal, sc: McpScope, run: _Obj, *, allow_mixed: bool = False
+) -> _Obj:
     # Series and samples have no atomic workload binding. Reauthorize after
     # reading them and never upgrade an already ambiguous snapshot to a match.
-    current = await _run_detail(sc, run["run_id"], allow_mixed=allow_mixed)
+    current = await _run_detail(svc, p, sc, run["run_id"], allow_mixed=allow_mixed)
     if current.get("workload_id") != run.get("workload_id") or current.get("workload_conflict", False) is not False:
         if not allow_mixed:
             raise McpToolError("Workload identity changed while reading metrics; retry the comparison.", status=409)
@@ -343,7 +407,7 @@ async def run_manifest(svc: ControlPlaneService, p: Principal, sc: McpScope, arg
     rid = _opt_str(args, "run_id", 128, req=True) or ""
     if not _RUN_ID.fullmatch(rid) or _TOKEN_COMPONENT.search(rid):
         raise McpToolError("invalid run_id", status=400)
-    run = await _run_detail(sc, rid)
+    run = await _run_detail(svc, p, sc, rid)
     config, summary = _mapping(run.get("config")), _mapping(run.get("summary"))
     train = _mapping(config.get("train", config.get("training")))
     data = _mapping(config.get("data", config.get("dataset")))
@@ -444,7 +508,7 @@ def _valid_sample(row: object) -> bool:
     )
 
 
-async def _raw_metrics(sc: McpScope, p: Principal, rid: str, key: str, args: _Obj) -> _Obj:
+async def _raw_metrics(svc: ControlPlaneService, p: Principal, sc: McpScope, rid: str, key: str, args: _Obj) -> _Obj:
     limit = _integer(args, "limit", default=50, low=1, high=100)
     context = ("samples", p.subject, *sc.require(), rid, key)
     position = resume_position(context, _opt_str(args, "cursor"))
@@ -454,7 +518,7 @@ async def _raw_metrics(sc: McpScope, p: Principal, rid: str, key: str, args: _Ob
     ):
         raise McpToolError("Invalid raw metrics cursor", status=400)
     offset = int(start or 0)
-    detail = await _run_detail(sc, rid, allow_mixed=True)
+    detail = await _run_detail(svc, p, sc, rid, allow_mixed=True)
     data = await _get(sc, f"{_RUNS}/{rid}/samples", key=key, offset=offset, limit=limit)
     samples, more, revision = data.get("samples"), data.get("has_more"), data.get("revision")
     if not (
@@ -472,7 +536,7 @@ async def _raw_metrics(sc: McpScope, p: Principal, rid: str, key: str, args: _Ob
         raise McpToolError("Invalid raw metrics page", status=502)
     if expected and (expected != revision or not samples):
         raise McpToolError("Tracker segments changed; restart from the first page.", status=409)
-    detail = await _recheck_binding(sc, detail, allow_mixed=True)
+    detail = await _recheck_binding(svc, p, sc, detail, allow_mixed=True)
     result: _Obj = {
         "run": _run_fields(detail, ["run_id", "workload_id", "status"]),
         "key": key,
@@ -510,16 +574,16 @@ async def get_run_metrics(svc: ControlPlaneService, p: Principal, sc: McpScope, 
     if raw:
         if not keys or len(keys) != 1 or "points" in args or "x" in args:
             raise McpToolError("raw requires exactly one key and no points or x", status=400)
-        return await _raw_metrics(sc, p, rid, keys[0], args)
+        return await _raw_metrics(svc, p, sc, rid, keys[0], args)
     if "limit" in args or "cursor" in args:
         raise McpToolError("limit and cursor require raw=true", status=400)
-    detail = await _run_detail(sc, rid, allow_mixed=True)
+    detail = await _run_detail(svc, p, sc, rid, allow_mixed=True)
     available = [k for k in detail.get("keys", ()) if _safe(k, _METRIC_KEY)]
     selected = keys or available[:8]
     data: _Obj = {}
     if selected:
         data = await _get(sc, f"{_RUNS}/{rid}/series", x=x, points=points, key=selected)
-        detail = await _recheck_binding(sc, detail, allow_mixed=True)
+        detail = await _recheck_binding(svc, p, sc, detail, allow_mixed=True)
     rows = []
     for item in data.get("series", []):
         if not isinstance(item, dict) or item.get("key") not in selected:
@@ -588,7 +652,7 @@ async def compare_runs(svc: ControlPlaneService, p: Principal, sc: McpScope, arg
 
     # Authorize every run before reading series. The individual series route retains
     # downsampling flags that the aggregate /tracking/compare projection drops.
-    runs = {rid: await _run_detail(sc, rid) for rid in dict.fromkeys(ids)}
+    runs = {rid: await _run_detail(svc, p, sc, rid) for rid in dict.fromkeys(ids)}
     if keys is None:
         available = [{k for k in _run_keys(run) if _safe(k, _METRIC_KEY)} for run in runs.values()]
         keys = sorted(set.intersection(*available) or set.union(*available))[:12]
@@ -610,7 +674,7 @@ async def compare_runs(svc: ControlPlaneService, p: Principal, sc: McpScope, arg
             truncated |= stat["finite_points"] > len(stat["series"])
     if metrics:
         for run in runs.values():
-            await _recheck_binding(sc, run)
+            await _recheck_binding(svc, p, sc, run)
     for metric in metrics.values():
         metric["comparable"], metric["direction"] = _compatibility(metric.pop("metadata"))
         rows = metric["values"]

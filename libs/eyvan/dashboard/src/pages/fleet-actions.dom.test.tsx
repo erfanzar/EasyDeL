@@ -169,12 +169,12 @@ describe("draining a cell", () => {
   });
 
   it("distinguishes a cell being drained from one being released", () => {
-    // Both render as `maintenance`, and an operator deciding what to do about a
+    // An operator deciding what to do about a
     // machine needs to know which of the two it is already doing.
     renderFleet({
       cells: [
-        cell({ status: "maintenance", state: "draining" }),
-        cell({ id: "cell-b", name: "us-east5-b-v6e-02", status: "maintenance", state: "deleting" }),
+        cell({ status: "draining", state: "draining" }),
+        cell({ id: "cell-b", name: "us-east5-b-v6e-02", status: "deleting", state: "deleting" }),
       ],
       onDrainCell: () => Promise.resolve(),
     });
@@ -190,7 +190,7 @@ describe("draining a cell", () => {
         cell({
           id: "laptop-cpu-0004",
           name: "laptop-cpu-0004",
-          status: "maintenance",
+          status: "deleting",
           state: "deleting",
           unavailableReason: "agent_unreachable",
         }),
@@ -205,13 +205,23 @@ describe("draining a cell", () => {
 
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("Force delete cell laptop-cpu-0004?");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Force delete" }));
+    expect(dialog.textContent).toContain("The machine may keep running, and billing.");
+    const confirm = within(dialog).getByRole("button", { name: "Force delete" });
+    expect(confirm.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "laptop-cpu-0003" } });
+    fireEvent.click(confirm);
+    expect(onDeleteCell).not.toHaveBeenCalled();
+    fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "laptop-cpu-0004" } });
+    fireEvent.click(confirm);
 
     await waitFor(() => expect(onDeleteCell).toHaveBeenCalledWith("laptop-cpu-0004", { force: true }));
   });
 
   it("offers to drain an unhealthy cell, which is when it is most needed", () => {
-    renderFleet({ cells: [cell({ status: "degraded", state: "unreachable" })], onDrainCell: () => Promise.resolve() });
+    renderFleet({
+      cells: [cell({ status: "unavailable", state: "unavailable" })],
+      onDrainCell: () => Promise.resolve(),
+    });
 
     expect(screen.getByRole("button", { name: "Drain" }).hasAttribute("disabled")).toBe(false);
   });
@@ -252,7 +262,8 @@ describe("draining a cell", () => {
       />,
     );
 
-    expect(screen.getByText("Mean fleet utilization")).toBeTruthy();
+    expect(screen.getByText("Average utilization")).toBeTruthy();
+    expect(screen.getByText(/Scheduler allocation across all projects/)).toBeTruthy();
     expect(screen.getAllByText("100%").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("In use by")).toBeTruthy();
 
@@ -262,7 +273,7 @@ describe("draining a cell", () => {
     expect(dialog.textContent).toContain("acme/project-beta");
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
 
-    const leasesTab = await screen.findByRole("tab", { name: "Capacity leases (1)" });
+    const leasesTab = await screen.findByRole("tab", { name: "Leases (1)" });
     fireEvent.click(leasesTab);
     expect(await screen.findByText("wl_beta_1")).toBeTruthy();
   });

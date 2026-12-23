@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from eyvan.server.service._control_plane import shared as s
 from eyvan.server.service.pricing_resolver import has_capacity_price
+from eyvan.server.service.reservation_calendar import holds_cell
 
 _CROSS_ZONE_IGNORED_LABELS = frozenset(
     {
@@ -115,6 +116,40 @@ class EstimatesMixin:
             return False
         cross_zone = bool(spec.required_labels.get(s.cap_plan.POOL_ALTERNATES_LABEL))
         return not spec.region or pool.region == spec.region or cross_zone
+
+    async def capacity_availability(
+        self, principal: s.Principal, *, org_id: str, project_id: str
+    ) -> s.rec.CapacityAvailability:
+        """Report free cells in each pool this project can use, and the project's own waiting workloads."""
+        self._auth(principal, s.Permission.SUBMIT, org_id, project_id)
+        can_read = self.authorizer.allows(principal, s.Permission.READ, org_id=org_id, project_id=project_id)
+        now = s.utcnow()
+        async with self._read_session() as tx:
+            visible = await self._visible_capacity(tx, principal, org_id, project_id)
+            pools = [p for p in visible if p.enabled and p.max_cells > 0]
+            cells = await tx.list_cells(state=s.CellState.READY)
+            leases = await tx.list_leases(states=s.ACTIVE_LEASE_STATES)
+            reservations = await tx.list_cell_reservations()
+            pending = (
+                await tx.list_workloads(org_id=org_id, project_id=project_id, state=s.WorkloadState.PENDING)
+                if can_read
+                else None
+            )
+        booked = {cid for row in reservations if holds_cell(row, now) for cid in row.cell_ids}
+        free = s.cap_plan.ready_free_cells(pools, [c for c in cells if c.id not in booked], leases, now=now)
+        waiting = None
+        if pending is not None:
+            counts = s.cap_plan.waiting_by_hardware(pools, pending)
+            hardware = sorted({(p.fleet_name, p.accelerator_type or p.node_type) for p in pools})
+            waiting = tuple(
+                s.rec.WaitingHardware(fleet=fleet, accelerator_type=shape, workloads=counts[(fleet, shape)])
+                for fleet, shape in hardware
+            )
+        return s.rec.CapacityAvailability(
+            observed_at=now,
+            pools=tuple(s.rec.PoolFreeCells(pool=p.id, free_cells=dict(free[p.id])) for p in pools),
+            waiting=waiting,
+        )
 
     async def queue_trend(
         self,

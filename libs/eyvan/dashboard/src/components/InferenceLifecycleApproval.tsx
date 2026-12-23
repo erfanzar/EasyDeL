@@ -167,14 +167,14 @@ function Review({ access, detail, drained }: Props & { drained: boolean }) {
         }
       >
         <p>
-          {dep.org_id}/{dep.project_id} · {dep.name} ({dep.id}) · revision {dep.revision} · updated {dep.updated_at} ·{" "}
-          {dep.state}
+          {dep.name} in {dep.org_id}/{dep.project_id} ({dep.id}), revision {dep.revision}, updated {dep.updated_at}.
+          State: {dep.state}.
           {dep.engine_spec.workflow_id &&
-            ` · workflow ${dep.engine_spec.workflow_id} v${dep.engine_spec.workflow_version}`}
+            ` Workflow ${dep.engine_spec.workflow_id} v${dep.engine_spec.workflow_version}.`}
         </p>
         <fieldset className="inf-fieldset" disabled={busy}>
           <legend>
-            Original bounds: {min}–{max} replicas · hourly ceiling: {dep.reviewed_hourly_limit}
+            Original bounds: {min}–{max} replicas, hourly ceiling: {dep.reviewed_hourly_limit}
           </legend>
           <div className="inf-grid-2">
             <label>
@@ -214,9 +214,9 @@ function Review({ access, detail, drained }: Props & { drained: boolean }) {
               )}
           </div>
           <p>
-            Fleet: {dep.desired_replicas} desired, {summary.ready_replicas} ready · {summary.total_running_requests}{" "}
-            in-flight, {summary.total_waiting_requests} waiting. Drain timeout: {dep.drain_policy.drain_timeout_s}s.
-            Unfinished requests may be interrupted.
+            Replicas: {dep.desired_replicas} desired, {summary.ready_replicas} ready. Requests:{" "}
+            {summary.total_running_requests} in-flight, {summary.total_waiting_requests} waiting. Drain timeout:{" "}
+            {dep.drain_policy.drain_timeout_s}s. Unfinished requests may be interrupted.
           </p>
           <p>Retirement is irreversible and only available while paused and fully drained.</p>
           <p>

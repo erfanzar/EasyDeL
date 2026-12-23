@@ -7,16 +7,36 @@ import "../styles/overview.css";
 import * as Ic from "lucide-react";
 import { useMemo, useState, type CSSProperties } from "react";
 
+import { OUTCOME_WINDOW_DAYS } from "../api/client";
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import * as S from "../components/ui";
-import { formatMoney, formatRelativeTime, percent } from "../lib/format";
+import {
+  formatDurationSeconds,
+  formatHardware,
+  formatMoney,
+  formatRelativeTime,
+  formatShape,
+  percent,
+} from "../lib/format";
+import { cellFailureSummary, cellStateLabel, eventLabel } from "../lib/status";
 import type * as T from "../types";
+import {
+  activityDetail,
+  flipTitle,
+  groupActivity,
+  groupSeverity,
+  latestPerTarget,
+  logAttempt,
+  type ActivityGroup,
+} from "./overviewActivity";
 
 interface OverviewPageProps {
   overview: T.OverviewData;
   workloads: T.WorkloadSummary[];
   /** Per-cell inventory. When absent the chip map groups chips by accelerator type from `overview.fleetBreakdown`. */
   cells?: T.Cell[];
+  /** Names the cell behind a lease in recent activity. */
+  leases?: T.CapacityLease[];
   auditEvents?: T.AuditEvent[];
   activeReclaims?: T.ActiveReclaim[];
   loadGovernanceSummary?: (signal: AbortSignal) => Promise<T.GovernanceSummary | null>;
@@ -25,29 +45,26 @@ interface OverviewPageProps {
   onShowWorkloads: () => void;
   onShowFleet?: () => void;
   onShowAudit?: () => void;
+  onShowBudgets?: () => void;
   fleetAvailable: boolean;
 }
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
-const waited = (m: number) =>
-  !Number.isFinite(m)
-    ? "-"
-    : m >= 1440
-      ? `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`
-      : m < 60
-        ? `${m}m`
-        : `${Math.floor(m / 60)}h ${m % 60}m`;
+const waited = (minutes: number) => formatDurationSeconds(minutes * 60);
+/** Capitalise prose; a single word is a project or workload name and keeps its spelling. */
+const sentence = (text: string) => (text.includes(" ") ? text.charAt(0).toUpperCase() + text.slice(1) : text);
 
 // ---- Fleet chip map ----
 
-type ChipState = "running" | "waiting" | "preempted" | "failed" | "idle";
+type ChipState = "running" | "waiting" | "preempted" | "starting" | "failed" | "idle";
 const CHIP_STATES: ReadonlyArray<readonly [ChipState, string]> = [
   ["running", "Running"],
   ["waiting", "Waiting or reserved"],
   ["preempted", "Preempting"],
+  ["starting", "Cell starting"],
   ["failed", "Unavailable"],
-  ["idle", "Idle"],
+  ["idle", "Free"],
 ];
 const HOLDER_STATE: Partial<Record<T.WorkloadStatus, ChipState>> = {
   running: "running",
@@ -73,6 +90,8 @@ interface MapCell {
   mono: boolean;
   total: number;
   used: number;
+  /** Only a ready cell can take work, so chips not in use elsewhere are unavailable rather than free. */
+  ready: boolean;
   runs: ChipRun[];
   bar: boolean;
 }
@@ -82,14 +101,31 @@ interface Holder {
   count: number;
 }
 
+/** An empty cell being deleted is a request that ended, not chips anyone can wait for. */
+const isLeaving = (c: T.Cell) => c.status === "deleting" && c.resources.every((r) => r.used === 0);
+
 const clampBusy = (used: number, total: number) => Math.min(Math.max(used, 0), total);
+
+function chipCounts(cells: MapCell[]) {
+  const counts = { busy: 0, free: 0, unavailable: 0 };
+  for (const c of cells) {
+    const busy = clampBusy(c.used, c.total);
+    counts.busy += busy;
+    counts[c.ready ? "free" : "unavailable"] += c.total - busy;
+  }
+  return counts;
+}
 
 // The API reports how many chips a cell has in use, not which chip each workload holds.
 // So busy chips are allocated proportionally: workloads placed on the cell claim chips in
 // list order by their requested chip count, and busy chips left over belong to work
-// outside this view (another project, a warm pool). Idle chips on an unhealthy cell are
-// drawn as unavailable.
-function chipRuns(total: number, used: number, holders: Holder[], unhealthy: boolean): ChipRun[] {
+// outside this view (another project, a warm pool). `rest` is what the other chips are.
+function chipRuns(
+  total: number,
+  used: number,
+  holders: Holder[],
+  rest: "idle" | "starting" | "failed" = "idle",
+): ChipRun[] {
   const busy = clampBusy(used, total);
   const runs: ChipRun[] = [];
   let left = busy;
@@ -101,13 +137,9 @@ function chipRuns(total: number, used: number, holders: Holder[], unhealthy: boo
     left -= n;
   }
   if (left > 0) runs.push({ state: "running", count: left, who: null, label: `${S.plural(left, "chip")} busy` });
-  const free = total - busy;
-  if (free > 0)
-    runs.push(
-      unhealthy
-        ? { state: "failed", count: free, who: null, label: `${S.plural(free, "chip")} unavailable` }
-        : { state: "idle", count: free, who: null, label: `${S.plural(free, "chip")} idle` },
-    );
+  const others = total - busy;
+  const word = { idle: "free", starting: "unavailable while the cell starts", failed: "unavailable" }[rest];
+  if (others > 0) runs.push({ state: rest, count: others, who: null, label: `${S.plural(others, "chip")} ${word}` });
   return runs;
 }
 
@@ -121,32 +153,48 @@ function buildChipMap(
   const holders = (match: (w: T.WorkloadSummary) => boolean): Holder[] =>
     workloads.flatMap((w) => {
       const state = HOLDER_STATE[w.status];
-      return state && w.cell && match(w) ? [{ name: w.name, state, count: w.resources.acceleratorCount ?? 0 }] : [];
+      return state && w.cell && match(w)
+        ? [{ name: w.name, state, count: formatHardware(w.resources).chips ?? 0 }]
+        : [];
     });
   if (cells?.length)
     return cells.flatMap((c): MapCell[] => {
+      if (isLeaving(c)) return [];
       const accel = c.resources.filter((r) => ACCELERATOR.test(r.name) && r.total > 0);
-      const unhealthy = c.status === "degraded" || c.status === "maintenance";
+      const ready = c.status === "healthy";
       if (!accel.length) {
         // No chip count on this cell: a plain utilization bar stands in for the grid.
         const r = c.resources.find((x) => x.total > 0);
         return r
-          ? [{ key: c.id, name: c.name, shape: r.name, mono: true, total: r.total, used: r.used, runs: [], bar: true }]
+          ? [
+              {
+                key: c.id,
+                name: c.name,
+                shape: r.name,
+                mono: true,
+                total: r.total,
+                used: r.used,
+                ready,
+                runs: [],
+                bar: true,
+              },
+            ]
           : [];
       }
       return accel.map((r) => ({
         key: `${c.id}:${r.name}`,
         name: c.name,
-        shape: accel.length === 1 && c.acceleratorType ? c.acceleratorType : r.name,
+        shape: accel.length === 1 && c.acceleratorType ? formatShape(c.acceleratorType, c.workers) : r.name,
         mono: true,
         total: r.total,
         used: r.used,
+        ready,
         bar: false,
         runs: chipRuns(
           r.total,
           r.used,
           holders((w) => w.cell === c.name && (accel.length === 1 || sameName(w.resources.accelerator, r.name))),
-          unhealthy,
+          ready ? "idle" : c.status === "starting" ? "starting" : "failed",
         ),
       }));
     });
@@ -161,6 +209,7 @@ function buildChipMap(
         mono: false,
         total: r.total,
         used: r.used,
+        ready: true,
         bar,
         runs: bar
           ? []
@@ -168,7 +217,6 @@ function buildChipMap(
               r.total,
               r.used,
               holders((w) => sameName(w.resources.accelerator, r.resource)),
-              false,
             ),
       };
     });
@@ -176,7 +224,8 @@ function buildChipMap(
 
 function ChipCell({ cell }: { cell: MapCell }) {
   const [hover, setHover] = useState<string | null>(null);
-  const busy = clampBusy(cell.used, cell.total);
+  const counts = chipCounts([cell]);
+  const { busy } = counts;
   const unit = Math.max(1, Math.ceil(cell.total / MAX_SQUARES));
   const squares = useMemo(() => {
     // Cumulative rounding keeps the square count equal to total / unit.
@@ -197,7 +246,9 @@ function ChipCell({ cell }: { cell: MapCell }) {
       <span className={S.cx("chip-cell-name", cell.mono && "monospace")}>{cell.name}</span>
       {cell.shape && <span className={S.cx("chip-cell-shape", cell.mono && "monospace")}>{cell.shape}</span>}
       <span className="chip-cell-count">
-        {busy.toLocaleString()} of {cell.total.toLocaleString()} busy
+        {(cell.ready ? (["busy", "free"] as const) : (["busy", "unavailable"] as const))
+          .map((k) => `${counts[k].toLocaleString()} ${k}`)
+          .join(", ")}
       </span>
     </div>
   );
@@ -220,7 +271,7 @@ function ChipCell({ cell }: { cell: MapCell }) {
         className="chip-grid"
         role="img"
         tabIndex={0}
-        aria-label={`${title}: ${busy} of ${cell.total} chips busy. ${cell.runs.map((r) => r.label).join(". ")}.`}
+        aria-label={`${title}, ${S.plural(cell.total, "chip")}. ${cell.runs.map((r) => r.label).join(". ")}.`}
         onMouseOver={(e) => {
           const run = (e.target as HTMLElement).dataset.run;
           setHover(run === undefined ? null : cell.runs[Number(run)].label);
@@ -239,15 +290,17 @@ function ChipCell({ cell }: { cell: MapCell }) {
   );
 }
 
-function FleetChipMap({ map }: { map: MapCell[] }) {
+function FleetChipMap({ map, leaving }: { map: MapCell[]; leaving: T.Cell[] }) {
   const present = new Set(map.flatMap((c) => c.runs.map((r) => r.state)));
   return (
     <div className="chip-map-wrap">
-      <ul className="chip-map" aria-label="Fleet chip map">
-        {map.map((c) => (
-          <ChipCell key={c.key} cell={c} />
-        ))}
-      </ul>
+      {map.length > 0 && (
+        <ul className="chip-map" aria-label="Fleet chip map">
+          {map.map((c) => (
+            <ChipCell key={c.key} cell={c} />
+          ))}
+        </ul>
+      )}
       {present.size > 0 && (
         <ul className="chip-legend" aria-label="Chip states">
           {CHIP_STATES.filter(([s]) => present.has(s)).map(([s, l]) => (
@@ -257,6 +310,24 @@ function FleetChipMap({ map }: { map: MapCell[] }) {
             </li>
           ))}
         </ul>
+      )}
+      {leaving.length > 0 && (
+        <section className="chip-leaving" aria-label="Cells being deleted">
+          <h3>Being deleted, not counted as chips</h3>
+          <ul>
+            {leaving.map((c) => (
+              <li key={c.id}>
+                <div className="chip-cell-label">
+                  <span className="chip-cell-name monospace">{c.name}</span>
+                  {c.acceleratorType && (
+                    <span className="chip-cell-shape monospace">{formatShape(c.acceleratorType, c.workers)}</span>
+                  )}
+                </div>
+                <p>{[`${cellStateLabel(c)}.`, cellFailureSummary(c)].filter(Boolean).join(" ")}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
     </div>
   );
@@ -304,53 +375,46 @@ function mergeReclaims(workloads: T.WorkloadSummary[], extra: T.ActiveReclaim[])
   return [...byId.values()].sort((a, b) => Date.parse(a.deadlineAt) - Date.parse(b.deadlineAt));
 }
 
-// Collapse consecutive per-rank logs only within the same workload attempt.
-function groupActivity(events: T.AuditEvent[]) {
-  const groups: T.AuditEvent[][] = [];
-  const logAttempt = (target: string) => /^(eyvan:\/\/logs\/.*-a\d+)-r\d+$/.exec(target)?.[1];
-  for (const event of events) {
-    const previous = groups.at(-1);
-    const first = previous?.[0];
-    const attempt = logAttempt(event.target);
-    if (
-      previous &&
-      first &&
-      attempt &&
-      event.action.startsWith("artifact.upload") &&
-      first.action === event.action &&
-      first.category === event.category &&
-      first.severity === event.severity &&
-      first.detail === event.detail &&
-      first.actor === event.actor &&
-      logAttempt(first.target) === attempt
-    ) {
-      previous.push(event);
-    } else groups.push([event]);
-  }
-  return groups;
-}
+const RECENT_ROWS = 8;
+// A lease can flip hundreds of times; the audit page has the rest.
+const MAX_GROUP_ITEMS = 20;
 
-function ActivityRow({ events, onOpenWorkload }: { events: T.AuditEvent[]; onOpenWorkload: (id: string) => void }) {
+function ActivityRow({
+  group: { kind, events },
+  cell,
+  onOpenWorkload,
+}: {
+  group: ActivityGroup;
+  cell?: string;
+  onOpenWorkload: (id: string) => void;
+}) {
   const e = events[0];
-  const grouped = events.length > 1;
-  const name = e.action.replace(/[._]/g, " ");
+  const grouped = kind !== "event";
+  const flips = kind === "flips";
+  const items = kind === "uploads" ? latestPerTarget(events) : events;
+  const title = flips ? flipTitle(events, cell) : grouped ? "Log uploads" : eventLabel(e.action);
   const age = (event: T.AuditEvent) => (
     <time className="activity-age" dateTime={event.timestamp} title={event.timestamp}>
       {formatRelativeTime(event.timestamp)}
     </time>
   );
-  const target = grouped ? e.target.replace(/-r\d+$/, "") : e.target;
+  const target = (grouped && logAttempt(e.target)) || e.target;
+  const detail = activityDetail(e);
   const row = (
     <>
-      <span className={`activity-dot activity-${e.severity}`} aria-hidden="true" />
+      <span className={`activity-dot activity-${groupSeverity(events)}`} aria-hidden="true" />
       <div>
-        <strong title={e.action}>{name.charAt(0).toUpperCase() + name.slice(1)}</strong>
+        <strong title={grouped ? undefined : e.action}>{title}</strong>
         {grouped && (
           <span className="ops-repeat">
-            {events.length} uploads <Ic.ChevronDown size={13} aria-hidden="true" />
+            {S.plural(items.length, flips ? "change" : "upload")} <Ic.ChevronDown size={13} aria-hidden="true" />
           </span>
         )}
-        {e.detail && <span className="activity-detail">{e.detail.replaceAll("->", "→")}</span>}
+        {detail && (
+          <span className="activity-detail">
+            {grouped ? `Latest: ${detail}. First: ${formatRelativeTime(events.at(-1)!.timestamp)}.` : detail}
+          </span>
+        )}
       </div>
       {!grouped && e.category === "workload" && target && !target.includes("://") ? (
         S.tb(target, () => onOpenWorkload(target), "activity-target")
@@ -365,12 +429,15 @@ function ActivityRow({ events, onOpenWorkload }: { events: T.AuditEvent[]; onOpe
   return grouped ? (
     <details className="ops-group">
       <summary className="activity-row">{row}</summary>
-      {events.map((item) => (
+      {items.slice(0, MAX_GROUP_ITEMS).map((item) => (
         <div key={item.id} className="ops-upload">
-          <code>{item.target}</code>
+          {flips ? <span>{activityDetail(item)}</span> : <code>{item.target}</code>}
           {age(item)}
         </div>
       ))}
+      {items.length > MAX_GROUP_ITEMS && (
+        <div className="ops-upload">{(items.length - MAX_GROUP_ITEMS).toLocaleString()} more in audit events</div>
+      )}
     </details>
   ) : (
     <div className="activity-row">{row}</div>
@@ -385,17 +452,29 @@ const total = (label: string, value: string, note?: string) => (
   </span>
 );
 
-const placement = (w: T.WorkloadSummary) => {
-  const r = w.resources;
-  if (w.cell) return w.cell;
-  if (!r.accelerator) return r.acceleratorCount ? S.plural(r.acceleratorCount, "chip") : `${r.cpu} CPU`;
-  return r.replicas > 1 ? `${r.replicas} x ${r.accelerator}` : r.accelerator;
+const hardware = (w: T.WorkloadSummary) => {
+  const { label, chips } = formatHardware(w.resources);
+  return w.resources.accelerator && chips ? `${label}, ${S.plural(chips, "chip")}` : label;
 };
+
+/** "0 running, 1 waiting", then any other active state that has workloads. */
+function activeSummary(active: T.WorkloadSummary[]): string {
+  const count = (...states: T.WorkloadStatus[]) => active.filter((w) => states.includes(w.status)).length;
+  const others: Array<[number, string]> = [
+    [count("planning", "provisioning"), "starting"],
+    [count("checkpointing"), "checkpointing"],
+    [count("preempting"), "preempting"],
+  ];
+  return [[count("running"), "running"], [count("queued"), "waiting"], ...others.filter(([n]) => n > 0)]
+    .map(([n, word]) => `${n} ${word}`)
+    .join(", ");
+}
 
 export function OverviewPage({
   overview,
   workloads,
   cells,
+  leases,
   auditEvents = [],
   activeReclaims,
   loadGovernanceSummary,
@@ -404,6 +483,7 @@ export function OverviewPage({
   onShowWorkloads,
   onShowFleet,
   onShowAudit,
+  onShowBudgets,
   fleetAvailable,
 }: OverviewPageProps) {
   const govRes = S.useQuery(
@@ -425,6 +505,7 @@ export function OverviewPage({
     () => (fleetAvailable ? buildChipMap(cells, overview.fleetBreakdown, workloads) : []),
     [cells, fleetAvailable, overview.fleetBreakdown, workloads],
   );
+  const leaving = fleetAvailable ? (cells ?? []).filter(isLeaving) : [];
 
   const view = useMemo(() => {
     const active = workloads
@@ -434,35 +515,67 @@ export function OverviewPage({
     const budgetPct =
       overview.monthlyBudget > 0 ? Math.round((overview.monthlySpend / overview.monthlyBudget) * 100) : 0;
     const chipCells = map.filter((c) => !c.bar);
-    const chipTotal = chipCells.reduce((n, c) => n + c.total, 0);
-    const chipBusy = chipCells.reduce((n, c) => n + clampBusy(c.used, c.total), 0);
+    const chips = chipCounts(chipCells);
+    const { outcomes, successRate } = overview;
+    const finished = outcomes ? outcomes.completed + outcomes.failed : 0;
+    // Rounding must not turn a failure into 100%.
+    const rate =
+      successRate === undefined
+        ? 0
+        : successRate < 100
+          ? Math.min(99, Math.round(successRate))
+          : Math.round(successRate);
     const preempting = workloads.filter((w) => w.status === "preempting").length;
     const totals = [
       !fleetAvailable
         ? total("Fleet utilization", "Restricted", "Fleet inventory is restricted")
-        : chipTotal > 0
-          ? total("Chips busy", `${chipBusy.toLocaleString()} of ${chipTotal.toLocaleString()}`)
+        : chipCells.length > 0
+          ? total(
+              "Chips",
+              (["busy", "free", "unavailable"] as const).map((k) => `${chips[k].toLocaleString()} ${k}`).join(", "),
+            )
           : total("Fleet utilization", `${overview.fleetUtilization}%`),
       total("Running", String(overview.running)),
       total("Waiting", String(overview.queued), overview.queued ? `oldest ${waited(maxWait)}` : undefined),
       preempting > 0 && total("Preempting", String(preempting)),
-      overview.successRate !== undefined && total("Completion rate", `${Math.round(overview.successRate)}%`),
+      successRate !== undefined &&
+        total(
+          "Success rate",
+          finished ? `${rate}% (${outcomes!.completed} of ${finished})` : `${rate}%`,
+          `completed or failed in the last ${OUTCOME_WINDOW_DAYS} days`,
+        ),
+      outcomes &&
+        outcomes.cancelled > 0 &&
+        total("Cancelled", String(outcomes.cancelled), `in the last ${OUTCOME_WINDOW_DAYS} days`),
       overview.monthlyBudget > 0
         ? total(
-            "Budgeted spend",
+            "Budget used",
             formatMoney(overview.monthlySpend),
             `${budgetPct}% of ${formatMoney(overview.monthlyBudget)}`,
           )
-        : total("Budgeted spend", "No budget", "cell cost still accrues"),
+        : total("Budget used", "No budget", "cell cost still accrues"),
     ];
     return {
       active,
       overBudget: budgetPct > 90,
       maxQueue: Math.max(0, ...overview.queueTrend.flatMap((p) => [p.submitted, p.admitted])),
-      recent: groupActivity(auditEvents.slice(0, 8)),
+      recent: groupActivity(auditEvents).slice(0, RECENT_ROWS),
       totals,
     };
   }, [auditEvents, fleetAvailable, map, overview, workloads]);
+
+  const leaseCells = useMemo(() => {
+    const names = new Map((cells ?? []).map((c) => [c.id, c.name]));
+    return new Map((leases ?? []).map((l) => [l.id, names.get(l.cell) ?? l.cell]));
+  }, [cells, leases]);
+
+  const alertAction = ({ link }: T.OverviewAlert): [string, (() => void) | undefined] => {
+    if (link?.section === "fleet") return ["Review cells", onShowFleet];
+    if (link?.section === "budgets") return ["Review budgets", onShowBudgets];
+    const id = link?.workloadId;
+    if (id) return ["Open workload", () => onOpenWorkload(id)];
+    return ["Review workloads", link ? onShowWorkloads : undefined];
+  };
 
   const totals = (
     <section className={S.cx("ops-totals", view.overBudget && "ops-totals-over")} aria-label="Operations metrics">
@@ -554,25 +667,52 @@ export function OverviewPage({
   return (
     <div className="page-stack operations">
       <S.PageHeading
-        title="Operations overview"
+        title="Overview"
         actions={
           overview.alerts.length === 0 && (
             <span className="ops-clear">
               <Ic.CircleCheck size={16} aria-hidden="true" />
-              No active alerts
+              {fleetAvailable ? "No active alerts" : "No active alerts in this project"}
             </span>
           )
         }
       />
 
-      {map.length > 0 ? (
+      {overview.alerts.length > 0 && (
+        <section aria-label="Needs attention" className="ops-attention">
+          <h2>Needs attention</h2>
+          <ul>
+            {overview.alerts.map((a) => {
+              const [label, open] = alertAction(a);
+              return (
+                <li className={`ops-attention-item ops-attention-${a.severity}`} key={a.id}>
+                  {S.ico(a.severity === "critical" ? Ic.CircleX : Ic.AlertTriangle, 16, "ops-attention-icon")}
+                  <span className="ops-attention-text">
+                    <strong>{a.title}</strong>
+                    <span>{sentence(a.detail)}</span>
+                  </span>
+                  {/* The waiting alert already says how long in its title. */}
+                  {a.timestamp && a.id !== "workloads-waiting" && (
+                    <time dateTime={a.timestamp} title={a.timestamp}>
+                      {formatRelativeTime(a.timestamp)}
+                    </time>
+                  )}
+                  {open && S.tb(label, open, "ops-attention-action")}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {map.length > 0 || leaving.length > 0 ? (
         <div className="ops-resources ops-split">
           <S.Panel
             className="ops-capacity-map"
             title="Fleet capacity"
             actions={onShowFleet && S.uiBtn(null, "View fleet", onShowFleet, "text", { after: Ic.ArrowRight })}
           >
-            <FleetChipMap map={map} />
+            <FleetChipMap map={map} leaving={leaving} />
             {totals}
           </S.Panel>
           {queue}
@@ -587,26 +727,6 @@ export function OverviewPage({
           )}
           {queue}
         </>
-      )}
-
-      {overview.alerts.length > 0 && (
-        <section aria-label="Needs attention" className="ops-attention">
-          <h2>Needs attention</h2>
-          <ul>
-            {overview.alerts.map((a) => (
-              <li className={`ops-attention-item ops-attention-${a.severity}`} key={a.id}>
-                {S.ico(a.severity === "critical" ? Ic.CircleX : Ic.AlertTriangle, 16, "ops-attention-icon")}
-                <span className="ops-attention-text">
-                  <strong>{a.title}</strong>
-                  <span>{a.detail}</span>
-                </span>
-                <time dateTime={a.timestamp} title={a.timestamp}>
-                  {formatRelativeTime(a.timestamp)}
-                </time>
-              </li>
-            ))}
-          </ul>
-        </section>
       )}
 
       {mergedReclaims.length > 0 && (
@@ -655,8 +775,10 @@ export function OverviewPage({
         <S.RegionPanel
           cls="active-workloads-panel"
           ariaLabel="Active workloads"
-          title={`Running now (${view.active.length})`}
-          subtitle={view.active.length > 5 ? "Showing five; queued workloads are listed last" : undefined}
+          title={`Active workloads: ${activeSummary(view.active)}`}
+          subtitle={
+            view.active.length > 5 ? `Showing 5 of ${view.active.length}; queued workloads are listed last` : undefined
+          }
           actions={S.uiBtn(null, "All workloads", onShowWorkloads, "text", { after: Ic.ArrowRight })}
         >
           <div className="compact-workload-list">
@@ -664,7 +786,7 @@ export function OverviewPage({
               <span>Workload</span>
               <span>Owner</span>
               <span>Status</span>
-              <span>Cell or request</span>
+              <span>Hardware</span>
               <span>Submitted</span>
             </div>
             {view.active.slice(0, 5).map((w) =>
@@ -677,17 +799,16 @@ export function OverviewPage({
                     </small>
                   </span>
                   <span className="ops-owner">{w.user}</span>
-                  <span className="mini-progress">
-                    {S.badge(w.status, w.status)}
-                    {w.progress !== undefined && <small>{w.progress}%</small>}
-                  </span>
-                  <span className="ops-placement" title={w.queueReason}>
-                    {placement(w)}
+                  <span className="ops-status">{S.badge(w.status, w.status)}</span>
+                  <span className="ops-placement">
+                    {hardware(w)}
+                    {w.cell && <small title={w.cell}>{w.cell}</small>}
                   </span>
                   <time dateTime={w.submittedAt} title={w.submittedAt}>
                     {formatRelativeTime(w.submittedAt)}
                   </time>
                   {S.ico(Ic.ChevronRight, 16)}
+                  {w.queueReason && <span className="ops-reason">{sentence(w.queueReason)}</span>}
                 </>,
                 () => onOpenWorkload(w.id),
                 "compact-workload",
@@ -704,8 +825,13 @@ export function OverviewPage({
         actions={onShowAudit && S.uiBtn(null, "All events", onShowAudit, "text", { after: Ic.ArrowRight })}
       >
         {view.recent.length ? (
-          view.recent.map((events) => (
-            <ActivityRow key={events[0].id} events={events} onOpenWorkload={onOpenWorkload} />
+          view.recent.map((group) => (
+            <ActivityRow
+              key={group.events[0].id}
+              group={group}
+              cell={leaseCells.get(group.events[0].target)}
+              onOpenWorkload={onOpenWorkload}
+            />
           ))
         ) : (
           <p className="ops-note">No recent events in this project.</p>

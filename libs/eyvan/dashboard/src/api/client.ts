@@ -16,6 +16,8 @@ import {
 } from "../auth/oidc";
 import { normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { EventStreamHttpError, followEventStream, type StreamEvent } from "../lib/eventStream";
+import { formatDurationSeconds } from "../lib/format";
+import { cellFailed, cellFailureSummary, eventSeverity, isSystemLabel } from "../lib/status";
 import type * as T from "../types";
 
 type MockModule = typeof import("./mockData");
@@ -66,9 +68,11 @@ type RawWorkload = T.OrgScope &
   Record<"id" | "state" | "created_by", string> &
   Partial<Record<"lease_id" | "checkpoint_uri" | "scheduling_reason" | "failure_reason", string | null>> &
   Partial<Record<"service_endpoint" | "reclaim_deadline_at" | "reclaim_requested_by", string | null>> &
-  Partial<Record<"preemption_count" | "capacity_loss_count", number>> & {
+  Partial<Record<"preemption_count" | "capacity_loss_count" | "generation", number>> & {
     attempt: number;
     reclaim_policy?: T.ReclaimPolicy | null;
+    parent_workload_id?: string | null;
+    depends_on?: string[];
     spec: Partial<Record<"cell_group_count" | "worker_count", number>> & {
       name: string;
       execution: { kind: "command"; command: string } | { kind: "callable"; artifact_uri: string };
@@ -78,12 +82,30 @@ type RawWorkload = T.OrgScope &
       accelerator_type?: string;
       checkpoint_grace_seconds?: number | null;
       reclaim_policy?: T.ReclaimPolicy | null;
+      required_labels?: T.StrMap;
+      environment?: T.StrMap;
+      secret_mounts?: T.StrMap;
+      estimated_duration_seconds?: number;
+      checkpointable?: boolean;
+      checkpoint_hook?: string | null;
+      checkpoint_output_uri?: string | null;
+      max_retries?: number;
+      max_failure_retries?: number;
+      max_preemption_retries?: number;
+      intra_band_priority?: number;
+      can_submit_children?: boolean;
+      dependencies?: string[];
+      named_assets?: string[];
+      setup?: Dict | null;
+      tpu_chips?: Dict | null;
+      workspace?: Dict | null;
+      cross_region_transfer_policy?: string | null;
     };
   };
 type RawCell = Record<"id" | "provider" | "region" | "state", string> &
   Partial<Record<"provider_project" | "zone" | "accelerator_type" | "capacity_class" | "last_heartbeat_at", string>> &
-  Partial<Record<"provider_account" | "unavailable_reason" | "unavailable_detail", string | null>> &
-  Partial<Record<"active_workloads" | "observed_tpu_vms", number | null>> & {
+  Partial<Record<"provider_account" | "unavailable_reason" | "unavailable_detail" | "pool_id", string | null>> &
+  Partial<Record<"active_workloads" | "observed_tpu_vms" | "worker_count", number | null>> & {
     capacity: RawResources;
     allocated?: RawResources | null;
     active_projects?: string[] | null;
@@ -215,12 +237,60 @@ const WORKLOAD_STATES = kv<T.WorkloadStatus>(
   "pending:queued admitted:planning leased:provisioning dispatching:provisioning running:running checkpointing:checkpointing cancelling:preempting succeeded:completed failed:failed cancelled:cancelled",
 );
 const CELL_STATES = kv<T.Cell["status"]>(
-  "ready:healthy registering:starting draining:maintenance deleting:maintenance",
+  "ready:healthy registering:starting unavailable:unavailable draining:draining deleting:deleting",
 );
 export const workloadStatus = (value: string): T.WorkloadStatus => WORKLOAD_STATES[value] ?? "queued";
-export const cellStatus = (s: string): T.Cell["status"] => CELL_STATES[s] ?? "degraded";
+export const cellStatus = (s: string): T.Cell["status"] => CELL_STATES[s] ?? "unknown";
 const policySummary = (r: string[], c: string[], p: string[], pre: boolean) =>
   `${[r.join(", ") || "all regions", c.join(", ") || "all capacity classes", p.join(", ") || "all providers"].join("; ")}; preemption ${pre ? "enabled" : "disabled"}`;
+
+/** A plain command on fleet pools is all the submit form can recreate; launches keep their link to what made them. */
+function resubmitSource(raw: RawWorkload): T.ResubmitSource | undefined {
+  const { spec } = raw;
+  const { eyvan_pool: pool, eyvan_pool_alternates: alternates } = spec.required_labels ?? {};
+  if (
+    spec.execution.kind !== "command" ||
+    !pool ||
+    spec.estimated_duration_seconds === undefined ||
+    raw.parent_workload_id ||
+    raw.depends_on?.length ||
+    spec.gang.replicas !== 1 ||
+    (spec.cell_group_count ?? 1) !== 1 ||
+    Object.keys(spec.metadata).some((key) => key.startsWith("eyvan."))
+  )
+    return undefined;
+  return {
+    poolIds: [pool, ...(alternates ?? "").split(",")].map((id) => id.trim()).filter(Boolean),
+    form: {
+      name: spec.name,
+      command: spec.execution.command,
+      pods: spec.worker_count ?? 1,
+      priority: spec.priority_band,
+      estimatedDurationSeconds: spec.estimated_duration_seconds,
+      checkpointable: spec.checkpointable ?? false,
+      checkpointHook: spec.checkpoint_hook ?? undefined,
+      checkpointUri: spec.checkpoint_output_uri ?? undefined,
+      environment: spec.environment ?? {},
+      labels: Object.fromEntries(Object.entries(spec.metadata).filter(([key]) => !isSystemLabel(key))),
+    },
+    hidden: {
+      maxRetries: spec.max_retries,
+      maxFailureRetries: spec.max_failure_retries,
+      maxPreemptionRetries: spec.max_preemption_retries,
+      checkpointGraceSeconds: spec.checkpoint_grace_seconds ?? undefined,
+      reclaimPolicy: spec.reclaim_policy ?? undefined,
+      intraBandPriority: spec.intra_band_priority,
+      canSubmitChildren: spec.can_submit_children,
+      secretMounts: spec.secret_mounts,
+      dependencies: spec.dependencies,
+      namedAssets: spec.named_assets,
+      setup: spec.setup ?? undefined,
+      tpuChips: spec.tpu_chips,
+      workspace: spec.workspace,
+      crossRegionTransferPolicy: spec.cross_region_transfer_policy,
+    },
+  };
+}
 
 function mapWorkload(raw: RawWorkload): T.WorkloadDetail {
   const { spec } = raw;
@@ -250,6 +320,7 @@ function mapWorkload(raw: RawWorkload): T.WorkloadDetail {
       topology: Object.values(spec.gang.required_topology).join(", ") || undefined,
     },
     submittedAt: raw.created_at,
+    updatedAt: raw.updated_at,
     startedAt: raw.state === "running" ? raw.updated_at : undefined,
     queueReason: raw.scheduling_reason ?? undefined,
     command: spec.execution.kind === "command" ? spec.execution.command : spec.execution.artifact_uri,
@@ -261,6 +332,7 @@ function mapWorkload(raw: RawWorkload): T.WorkloadDetail {
     timeline: [],
     logs: [],
     labels: spec.metadata,
+    resubmit: resubmitSource(raw),
   };
 }
 
@@ -357,7 +429,7 @@ const mapAuditEvent = (e: RawEvent, fixedCategory?: T.AuditEvent["category"]): T
   ),
   target: e.entity_id,
   category: fixedCategory ?? EVENT_CATS[e.entity_type] ?? "system",
-  severity: e.action.includes("failed") ? "critical" : "info",
+  severity: eventSeverity(e.action),
   detail: `${e.previous_state ?? "new"} -> ${e.new_state ?? "recorded"}`,
 });
 
@@ -407,6 +479,71 @@ const mapLogRecord = (rec: RawLogRecord, id: string): T.LogEntry => {
   };
 };
 
+const HOUR_MS = 3_600_000;
+const countOf = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+const endedAt = (w: T.WorkloadSummary) => w.updatedAt ?? w.submittedAt;
+export const OUTCOME_WINDOW_DAYS = 7;
+
+/** Workloads that failed in the last 24 hours, newest first. */
+export const recentFailures = (workloads: T.WorkloadSummary[], now = Date.now()): T.WorkloadSummary[] =>
+  workloads
+    .filter((w) => w.status === "failed" && now - Date.parse(endedAt(w)) < 24 * HOUR_MS)
+    .sort((a, b) => Date.parse(endedAt(b)) - Date.parse(endedAt(a)));
+
+/** Everything that needs a person: broken cells, stuck and failed workloads, then budgets. */
+function overviewAlerts(
+  workloads: T.WorkloadSummary[],
+  cells: T.Cell[],
+  budgets: T.Budget[],
+  now: number,
+): T.OverviewAlert[] {
+  const alerts: T.OverviewAlert[] = [];
+  const down = cells.filter(cellFailed);
+  if (down.length)
+    alerts.push({
+      id: "cells-unavailable",
+      severity: down.length === cells.length ? "critical" : "warning",
+      title: `${down.length} of ${countOf(cells.length, "cell")} unavailable`,
+      detail: [...new Set(down.map(cellFailureSummary))].join(" "),
+      link: { section: "fleet" },
+    });
+  const waiting = workloads
+    .filter((w) => w.status === "queued" && now - Date.parse(w.submittedAt) >= HOUR_MS)
+    .sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+  if (waiting.length) {
+    const oldest = waiting[0];
+    const wait = formatDurationSeconds((now - Date.parse(oldest.submittedAt)) / 1000);
+    alerts.push({
+      id: "workloads-waiting",
+      severity: "warning",
+      title: `${countOf(waiting.length, "workload")} waiting${waiting.length > 1 ? ", longest" : ""} ${wait}`,
+      detail: oldest.queueReason ?? oldest.name,
+      timestamp: oldest.submittedAt,
+      link: { section: "workloads", workloadId: oldest.id },
+    });
+  }
+  const failed = recentFailures(workloads, now);
+  if (failed.length)
+    alerts.push({
+      id: "workloads-failed",
+      severity: "critical",
+      title: `${countOf(failed.length, "workload")} failed in the last 24 hours`,
+      detail: failed.length === 1 ? (failed[0].failureReason ?? failed[0].name) : failed.map((w) => w.name).join(", "),
+      timestamp: endedAt(failed[0]),
+      link: { section: "workloads", ...(failed.length === 1 ? { workloadId: failed[0].id } : {}) },
+    });
+  for (const b of budgets)
+    if (b.forecast !== undefined && b.forecast > b.limit)
+      alerts.push({
+        id: b.id,
+        severity: "warning",
+        title: "Budget forecast above limit",
+        detail: b.owner,
+        link: { section: "budgets" },
+      });
+  return alerts;
+}
+
 export function computeOverview(
   workloads: T.WorkloadSummary[],
   cells: T.Cell[],
@@ -415,8 +552,7 @@ export function computeOverview(
 ): T.OverviewData {
   let queued = 0;
   let running = 0;
-  let terminal = 0;
-  let completed = 0;
+  const outcomes = { completed: 0, failed: 0, cancelled: 0 };
   const breakdown = new Map<string, { used: number; total: number; pending: number }>();
   const bump = (name: string) =>
     breakdown.get(name) ?? breakdown.set(name, { used: 0, total: 0, pending: 0 }).get(name)!;
@@ -429,15 +565,15 @@ export function computeOverview(
   const now = Date.now();
   const prios: T.PriorityBand[] = ["production", "interactive", "batch"];
   const qByPrio = Object.fromEntries(prios.map((p) => [p, { count: 0, oldest: now }]));
-  for (const { status, priority, submittedAt, resources: r } of workloads) {
+  for (const w of workloads) {
+    const { status, priority, submittedAt, resources: r } = w;
     if (status === "queued") {
       queued += 1;
       qByPrio[priority].count += 1;
       qByPrio[priority].oldest = Math.min(qByPrio[priority].oldest, Date.parse(submittedAt));
     } else if (status === "running") running += 1;
     else if (status === "completed" || status === "failed" || status === "cancelled") {
-      terminal += 1;
-      if (status === "completed") completed += 1;
+      if (now - Date.parse(endedAt(w)) < OUTCOME_WINDOW_DAYS * 24 * HOUR_MS) outcomes[status] += 1;
     }
     if (status === "queued" || status === "planning") {
       bump("CPU").pending += r.cpu * r.replicas;
@@ -445,6 +581,7 @@ export function computeOverview(
       bump(r.acceleratorKind === "gpu" ? "GPU" : "TPU").pending += (r.acceleratorCount ?? 0) * r.replicas;
     }
   }
+  const finished = outcomes.completed + outcomes.failed;
   return {
     queued,
     running,
@@ -452,21 +589,14 @@ export function computeOverview(
     fleetUtilization: cells.length ? Math.round(sumBy(cells, (c) => c.utilization) / cells.length) : 0,
     monthlySpend: sumBy(budgets, (b) => b.spent),
     monthlyBudget: sumBy(budgets, (b) => b.limit),
-    successRate: terminal ? (completed / terminal) * 100 : undefined,
+    successRate: finished ? (outcomes.completed / finished) * 100 : undefined,
+    outcomes,
     priorityQueue: prios.map((priority) => {
       const { count, oldest } = qByPrio[priority];
       return { priority, count, oldestMinutes: count ? Math.max(0, Math.floor((now - oldest) / 60_000)) : 0 };
     }),
     fleetBreakdown: [...breakdown].map(([resource, values]) => ({ resource, ...values })),
-    alerts: budgets
-      .filter((b) => b.forecast !== undefined && b.forecast > b.limit)
-      .map((b) => ({
-        id: b.id,
-        severity: "warning",
-        title: "Budget forecast above limit",
-        detail: b.owner,
-        timestamp: new Date().toISOString(),
-      })),
+    alerts: overviewAlerts(workloads, cells, budgets, now),
   };
 }
 
@@ -762,10 +892,21 @@ export class EyvanApiClient {
       ? this.demoClone((m) => m.mockAttachmentJobs)
       : this.liveList<T.AttachmentJob>("/api/v1/attachments", "jobs", sig);
   listDiscoveredTpus = this.demoGet("/api/v1/attachments/discovered", (m) => m.cloneMock(m.mockDiscoveredTpus));
+  setDiscoveryAccounts = async (accounts: string[]): Promise<void> => {
+    await this.live("Demo mode cannot change discovery accounts", 400, () =>
+      this.put<{ enabled_accounts: string[] }>("/api/v1/attachments/discovery-accounts", {
+        enabled_accounts: accounts,
+      }),
+    );
+  };
   getStorageStatus = (sig?: Sig) =>
     this.forceDemo
       ? this.demo((m) => m.demoStorageStatus())
       : this.optGet<T.StorageStatus>("/api/v1/storage/status", [404, 405, 501], sig);
+  updateStorageConfig = (input: T.StorageConfigUpdateInput, signal?: Sig) =>
+    this.forceDemo
+      ? this.demo((m) => m.updateMockStorageConfig(input))
+      : this.patch<T.StorageStatus>("/api/v1/storage/config", input, { signal });
   getFleetInitScript = (fleet: string, sig?: Sig) =>
     this.live("Demo mode has no fleet init script", 400, () =>
       this.get<T.FleetInitScriptDocument>(`/api/v1/fleets/${enc(fleet)}/init-script`, sig),
@@ -847,6 +988,22 @@ export class EyvanApiClient {
   }
   readonly reservations = {
     admin: this.localGrants.admin,
+    /** Only what the plane can book: pending workloads and ready cells, read fresh for their exact generation and pool. */
+    choices: (s: AuthScope, signal?: Sig) =>
+      this.live("Reservations require a live session", 400, async () => {
+        const [workloads, cells] = await Promise.all([
+          this.get<RawWorkload[]>(this.scope("/workloads", s), signal),
+          this.get<RawCell[]>("/cells", signal),
+        ]);
+        return {
+          workloads: workloads.flatMap((w) =>
+            w.state === "pending" && w.generation !== undefined
+              ? [{ id: w.id, name: w.spec.name, generation: w.generation }]
+              : [],
+          ),
+          cells: cells.flatMap((c) => (c.state === "ready" && c.pool_id ? [{ id: c.id, poolId: c.pool_id }] : [])),
+        };
+      }),
     list: (org_id: string, project_id: string, offset: number, limit: number, signal: Sig) =>
       this.live("Reservations require a live session", 400, () =>
         this.request<{ items: Reservation[]; next_offset: number | null; enabled: boolean }>(
@@ -1240,8 +1397,18 @@ export class EyvanApiClient {
         if (sig?.aborted) throw e;
         return fb(e);
       });
+    const why = (e: unknown) => (e instanceof Error ? e.message : "Unknown error");
     const [events, logs, prog, leases] = await Promise.all([
-      soft(this.get<RawEvent[]>(this.scope(`/events?entity_type=workload&entity_id=${enc(id)}`, ws), sig), () => []),
+      soft(
+        this.get<RawEvent[]>(
+          this.scope(`/events?entity_type=workload&entity_id=${enc(id)}&limit=1000&newest_first=true`, ws),
+          sig,
+        ),
+        (e) => {
+          d.timelineError = why(e);
+          return [];
+        },
+      ),
       soft(
         this.requestBody(
           `/workloads/${enc(id)}/logs`,
@@ -1249,7 +1416,10 @@ export class EyvanApiClient {
           TO.worker,
           (r) => r.text(),
         ),
-        (e) => `logs unavailable: ${e instanceof Error ? e.message : "unknown error"}`,
+        (e) => {
+          d.logsError = why(e);
+          return "";
+        },
       ),
       soft(
         this.get<
@@ -1283,14 +1453,8 @@ export class EyvanApiClient {
       .map((line, i): T.LogEntry => ({ id: `${id}-log-${i}`, ...parseLogLine(line) }));
     if (prog) {
       const req = prog.request.cells * prog.request.workers_per_cell;
-      d.progress =
-        prog.phase === "terminal"
-          ? prog.workload_state === "succeeded"
-            ? 100
-            : undefined
-          : req > 0
-            ? Math.round((Math.min(prog.capacity.ready_workers, req) / req) * 100)
-            : undefined;
+      if (prog.phase === "terminal") d.progress = prog.workload_state === "succeeded" ? 100 : undefined;
+      else if (req > 0) d.workersReady = { ready: Math.min(prog.capacity.ready_workers, req), total: req };
       d.queueReason ??= prog.failure_reason ?? prog.scheduling_reason ?? undefined;
       d.phase = prog.phase;
     }
@@ -1361,7 +1525,7 @@ export class EyvanApiClient {
       priority_band: i.priority,
       checkpoint_output_uri: i.checkpointUri,
       ...pick(
-        "command pods zone name environment estimatedDurationSeconds checkpointable checkpointHook maxRetries maxFailureRetries maxPreemptionRetries checkpointGraceSeconds reclaimPolicy",
+        "command pods zone name environment estimatedDurationSeconds checkpointable checkpointHook maxRetries maxFailureRetries maxPreemptionRetries checkpointGraceSeconds reclaimPolicy intraBandPriority canSubmitChildren",
       ),
       ...pick("setup tpuChips crossRegionTransferPolicy workspace", (v) => v || undefined),
       secret_mounts: i.secretMounts && Object.keys(i.secretMounts).length ? i.secretMounts : undefined,
@@ -1407,14 +1571,21 @@ export class EyvanApiClient {
     this.capGet<T.LaunchLatencyReport>("Launch latency", "/capacity/launch-latency", s, sig);
   getWarmth = (s = this.cur, sig?: Sig) => this.capGet<T.WarmthReport>("Warm capacity", "/capacity/warmth", s, sig);
   getBilling = (s = this.cur, sig?: Sig) => this.capGet<T.BillingReport>("Fleet billing", "/capacity/billing", s, sig);
-  getTpuQuota = (s = this.cur, sig?: Sig, o: { project?: string; refresh?: boolean } = {}) =>
-    this.capGet<T.TpuQuotaSnapshot>(
+  getTpuQuota = async (s = this.cur, sig?: Sig, o: T.QuotaLoadOptions = {}) => {
+    if (o.account !== undefined && (!o.account.trim() || !o.project?.trim()))
+      throw new ApiError("An explicit quota read requires both an account and a project", 400);
+    return this.capGet<T.TpuQuotaSnapshot>(
       "Provider quota",
-      appendQuery("/capacity/quota", { project: o.project, refresh: o.refresh ? "true" : undefined }),
+      appendQuery("/capacity/quota", {
+        project: o.project,
+        account: o.account,
+        refresh: o.refresh ? "true" : undefined,
+      }),
       s,
       sig,
       TO.prov,
     );
+  };
 
   async listCells(knownLeases?: T.CapacityLease[], scope = this.cur, sig?: Sig): Promise<T.Cell[]> {
     if (this.forceDemo) return this.demoClone((m) => m.mockCells);
@@ -1451,6 +1622,7 @@ export class EyvanApiClient {
           status: cellStatus(c.state),
           state: c.state,
           acceleratorType: c.accelerator_type || undefined,
+          workers: c.worker_count ?? undefined,
           observedHosts:
             typeof c.observed_tpu_vms === "number" && c.observed_tpu_vms > 0 ? c.observed_tpu_vms : undefined,
           backend: `${c.provider}${c.provider_project ? ` / ${c.provider_project}` : ""}`,
@@ -1487,7 +1659,7 @@ export class EyvanApiClient {
   async listCapacityEvents(limit = 200, sig?: Sig) {
     if (this.forceDemo)
       return this.demo((m) => m.cloneMock(m.mockAuditEvents).filter((e) => e.category === "capacity"));
-    return (await this.get<RawEvent[]>(`/fleet/events?entity_type=cell&limit=${limit}`, sig))
+    return (await this.get<RawEvent[]>(`/fleet/events?entity_type=cell&limit=${limit}&newest_first=true`, sig))
       .map((e) => mapAuditEvent(e, "capacity"))
       .sort((a, b) => (b.sequence ?? 0) - (a.sequence ?? 0));
   }
@@ -1514,7 +1686,7 @@ export class EyvanApiClient {
   }
   async listAuditEvents(s = this.cur, sig?: Sig) {
     if (this.forceDemo) return this.demoClone((m) => m.mockAuditEvents);
-    return (await this.get<RawEvent[]>(this.scope("/events?limit=1000", this.snap(s)), sig))
+    return (await this.get<RawEvent[]>(this.scope("/events?limit=1000&newest_first=true", this.snap(s)), sig))
       .map((e) => mapAuditEvent(e))
       .sort((a, b) => byTimeDesc(a.timestamp, b.timestamp, () => (b.sequence ?? 0) - (a.sequence ?? 0)));
   }
@@ -1532,6 +1704,10 @@ export class EyvanApiClient {
         zone: (p.zone as string | null) ?? undefined,
       }));
   }
+  getCapacityAvailability = this.scopedDemo<T.CapacityAvailability>(
+    "/capacity/availability",
+    (m) => m.mockCapacityAvailability,
+  );
   drainCell = (id: string, sig?: Sig) =>
     this.cellOp("POST", `/cells/${enc(id)}/drain`, "Demo mode has no fleet to drain", sig);
   deleteCell = (id: string, sig?: Sig, o: { force?: boolean } = {}) =>
@@ -1664,6 +1840,10 @@ export class EyvanApiClient {
     this.forceDemo
       ? this.demoOr("Webhook not found", (m) => spliceOne(m.mockWebhooks, (x) => x.id === id), true)
       : this.del<T.WebhookSubscription>(`/webhooks/${enc(id)}`, { signal });
+  testWebhook = (id: string, signal?: Sig) =>
+    this.live("Demo mode does not send webhooks", 409, () =>
+      this.post<T.WebhookTestResult>(`/webhooks/${enc(id)}/test`, undefined, { signal }),
+    );
   checkStorageRegion = (i: T.StorageRegionCheckInput, signal?: Sig) =>
     this.forceDemo
       ? this.demo((m) => m.checkMockStorageRegion(i))

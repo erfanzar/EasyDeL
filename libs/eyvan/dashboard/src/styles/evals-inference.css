@@ -391,6 +391,80 @@ span.ei-pair {
   text-decoration: underline;
 }
 
+/* Inference lists: a table when there is room, labelled rows when there is not.
+   The wrapper is positioned so the visually hidden "Actions" header cannot widen the page. */
+.ei-stack-wrap {
+  position: relative;
+  container-type: inline-size;
+}
+/* An open row menu may extend past the last row, so nothing around the table clips it. */
+.ei-stack-wrap:has(.action-menu-list),
+.panel.ei-panel:has(.ei-stack-wrap .action-menu-list) {
+  overflow: visible;
+}
+.ei-one-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ei-stack .ei-col-name .ei-cell-stack {
+  display: flex;
+}
+@container (min-width: 900.02px) {
+  .ei-stack .ei-col-name {
+    width: 22%;
+    max-width: 0;
+  }
+  /* Room for both launch buttons and the menu on one line; an approval button wraps below them. */
+  .ei-stack .ei-row-actions-wide {
+    min-width: 320px;
+  }
+}
+@container (max-width: 900px) {
+  .ei-stack,
+  .ei-stack tbody {
+    display: block;
+  }
+  .ei-stack thead {
+    display: none;
+  }
+  .ei-stack tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .ei-stack tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .ei-stack tbody td {
+    width: auto;
+    max-width: none;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ei-stack tbody td:is(:first-child, .ei-col-actions) {
+    grid-column: 1 / -1;
+  }
+  .ei-stack tbody td[data-label]:not(:first-child)::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    color: var(--text-2);
+    font-family: var(--sans);
+    font-size: var(--fs-1);
+  }
+  .ei-stack .ei-row-actions {
+    justify-content: flex-start;
+  }
+}
+
 /* Progress */
 .ei-progress-cell {
   min-width: 120px;
@@ -973,9 +1047,6 @@ span.ei-pair {
 }
 
 /* Exact workload lookup above the runs list */
-.panel.ei-panel > .ei-lookup {
-  max-width: 640px;
-}
 
 /* Inline alerts (preflight failures, stale review, lookup errors) */
 .ei-alert {
@@ -1122,8 +1193,45 @@ span.ei-pair {
 .ei-drawer .ei-form {
   gap: var(--space-5);
 }
-.ei-drawer .ei-form .inf-fieldset > :not(legend) {
+/* Deploy and Edit: the decisions first, everything else in closed sections. */
+.ei-deploy {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.ei-fold {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+.ei-fold-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-4);
+  min-width: 0;
+}
+.ei-fold-head h3 {
+  margin: 0;
+}
+.ei-fold-body {
+  display: grid;
+  gap: var(--space-4);
   max-width: 640px;
+  min-width: 0;
+}
+.ei-fold-body[hidden] {
+  display: none;
+}
+.ei-deploy input[readonly] {
+  background: var(--surface-inset);
+  color: var(--text-2);
+}
+.ei-deploy :is(input, textarea)[aria-invalid="true"] {
+  border-color: var(--danger);
 }
 /* Short free-text pair (Reasoning parser + Tool call parser): 240px each, stacked below 480px. */
 .ei-form .ei-pair-short > .field input {
@@ -1138,55 +1246,13 @@ span.ei-pair {
     width: 100%;
   }
 }
-/* Field rows: numbers and selects at natural width side by side; free text takes a full row. */
-.ei-drawer .ei-form :is(.inf-grid-2, .inf-grid-3, .inf-grid-4) {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: var(--space-4);
-}
-.ei-drawer .ei-form :is(.inf-grid-2, .inf-grid-3, .inf-grid-4) > * {
-  flex: 1 1 100%;
-  min-width: 0;
-}
-.ei-drawer
-  .ei-form
-  :is(.inf-grid-2, .inf-grid-3, .inf-grid-4)
-  > :is(.field:has(input[type="number"]), .field:has(select)) {
-  flex: 0 0 auto;
-  max-width: 100%;
-}
-.ei-drawer .ei-form .inf-fieldset {
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-}
-.ei-drawer .ei-form .inf-fieldset + .inf-fieldset {
-  padding-top: var(--space-5);
-  border-top: 1px solid var(--border-subtle);
-}
-.ei-drawer .ei-form .inf-fieldset legend {
-  float: left;
-  width: 100%;
-  margin: 0 0 var(--space-3);
-  padding: 0;
-  color: var(--text-1);
-  font-size: var(--fs-3);
-  font-weight: var(--fw-semibold);
-  text-transform: none;
-  letter-spacing: normal;
-}
-.ei-drawer .ei-form .inf-fieldset legend + * {
-  clear: both;
-}
 .ei-drawer .ei-form .ei-output {
   min-height: 120px;
   white-space: pre-wrap;
 }
 .ei-snippets {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
 }
 .ei-snippet-head {
@@ -1201,6 +1267,7 @@ span.ei-pair {
 }
 .ei-form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
 }
 

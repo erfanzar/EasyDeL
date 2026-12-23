@@ -18,7 +18,7 @@ from datetime import datetime
 import httpx
 
 from eyvan._internal.json_types import JsonObject
-from eyvan.records import AuditEvent, WebhookRecord, WorkloadWatchRecord, utcnow
+from eyvan.records import AuditEvent, Principal, WebhookRecord, WorkloadWatchRecord, utcnow
 from eyvan.server.controller._support import _system_principal, logger, run_bounded
 from eyvan.server.service import webhooks as _wh
 
@@ -86,6 +86,20 @@ class _ControllerWebhookDelivery:
 
         return sum(await run_bounded(webhooks, _try_one, concurrency=max(1, self.settings.service_health_concurrency)))
 
+    async def test_webhook(self, principal: Principal, webhook_id: str) -> str | None:
+        """Send one signed test body now and return why it failed, or None.
+
+        It carries no events and repeats the delivered sequence, so a receiver that tracks
+        sequences skips nothing. The cursor and the failure count stay as they are.
+        """
+        webhook = await self.service.webhook_for_test(principal, webhook_id)
+        body = json.dumps({**delivery_body(webhook, ()), "test": True}, separators=(",", ":")).encode()
+        try:
+            return await self._send_signed(webhook, body, webhook.delivered_sequence)
+        except Exception:
+            # Transport diagnostics can carry the receiver URL or its credentials.
+            return "UnexpectedSendError"
+
     async def deliver_watch_alerts_once(self) -> int:
         """Only opted-in watches are due. The subscriber's inbox remains independent of delivery."""
         async with self.repository.transaction() as tx:
@@ -135,7 +149,7 @@ class _ControllerWebhookDelivery:
         highest = max(e.sequence for e in events)
         wanted = [e for e in events if _wh.matches(e.entity_type, e.action, webhook.entity_types, webhook.actions)]
         if not wanted:
-            await self._advance(webhook, highest)
+            await self._advance(webhook, highest, delivered=False)
             return False
 
         try:
@@ -147,7 +161,7 @@ class _ControllerWebhookDelivery:
         if detail is not None:
             await self._record_failure(webhook, detail)
             return False
-        await self._advance(webhook, highest)
+        await self._advance(webhook, highest, delivered=True)
         return True
 
     async def _send_signed(
@@ -212,10 +226,13 @@ class _ControllerWebhookDelivery:
             if (cur := await tx.get_webhook(webhook_id)) is not None:
                 await tx.put_webhook(cur.model_copy(update={**build_update(cur), "updated_at": utcnow()}))
 
-    async def _advance(self, webhook: WebhookRecord, sequence: int) -> None:
+    async def _advance(self, webhook: WebhookRecord, sequence: int, *, delivered: bool) -> None:
         await self._update_webhook(
             webhook.id,
-            lambda cur: {"delivered_sequence": max(cur.delivered_sequence, sequence), "consecutive_failures": 0},
+            lambda cur: {
+                "delivered_sequence": max(cur.delivered_sequence, sequence),
+                "consecutive_failures": 0 if delivered else cur.consecutive_failures,
+            },
         )
 
     async def _record_failure(self, webhook: WebhookRecord, detail: str) -> None:

@@ -25,15 +25,6 @@
 .policy-ban-banner {
   background: var(--danger-bg);
 }
-.budget-cell {
-  gap: 1px;
-}
-.budget-cell > .budget-figure {
-  align-items: baseline;
-}
-.budget-cell .progress-track {
-  margin-top: var(--space-1);
-}
 .project-custom-form {
   flex-wrap: wrap;
 }
@@ -93,10 +84,6 @@
 }
 .billing-headline-unpriced {
   color: var(--warning);
-}
-.billing-headline-note {
-  color: var(--text-3);
-  font-size: var(--fs-2);
 }
 .billing-facts {
   display: grid;
@@ -573,46 +560,11 @@
 }
 
 /* ---- Audit ---- */
-.audit-heading-meta {
-  margin-left: var(--space-3);
-  color: var(--text-3);
-}
-.audit-table {
-  table-layout: fixed;
-}
-.audit-table td {
-  overflow-wrap: anywhere;
-}
 .table-scroll:has(.audit-table, .responsive-table) {
   container-type: inline-size;
 }
-.audit-category {
-  color: var(--text-2);
-}
 .audit-caret-open {
   transform: rotate(90deg);
-}
-.audit-detail code {
-  word-break: break-word;
-}
-.audit-detail small {
-  color: var(--text-2);
-  font-size: var(--fs-1);
-  text-transform: none;
-  letter-spacing: 0;
-}
-.audit-detail-row:hover {
-  background: var(--surface-inset) !important;
-}
-@media (max-width: 700px) {
-  .audit-detail {
-    gap: var(--space-2);
-    padding-left: 0;
-  }
-  .audit-heading-meta {
-    display: block;
-    margin-left: 0;
-  }
 }
 
 /* ---- Users ---- */
@@ -665,7 +617,7 @@
   gap: 0 var(--space-3);
 }
 
-/* ---- Settings: left nav, plain stacked sections ---- */
+/* ---- Settings: left nav, one section at a time ---- */
 .settings-layout {
   display: grid;
   gap: var(--space-6);
@@ -691,6 +643,11 @@
 .settings-nav .settings-nav-item:hover {
   color: var(--text-1);
 }
+.settings-nav .settings-nav-item[aria-current="page"] {
+  background: var(--surface-3);
+  color: var(--text-1);
+  font-weight: var(--fw-medium);
+}
 .settings-main {
   display: grid;
   gap: var(--space-7);
@@ -701,19 +658,12 @@
   gap: var(--space-3);
   min-width: 0;
 }
+.settings-section[hidden],
+.team-tabpanel[hidden] {
+  display: none;
+}
 .settings-section > .page-stack {
   gap: var(--space-4);
-}
-.settings-section-title {
-  margin: 0;
-  padding-bottom: var(--space-2);
-  border-bottom: 1px solid var(--border-subtle);
-  color: var(--text-1);
-  font-size: var(--fs-5);
-  font-weight: var(--fw-semibold);
-}
-.settings-section-anchor {
-  scroll-margin-top: calc(var(--topbar) + var(--space-4));
 }
 .connect-agent-facts {
   display: flex;
@@ -745,19 +695,6 @@
 .provider-advanced .form-grid {
   margin-top: var(--space-2);
 }
-.governance-form-actions {
-  justify-content: flex-end;
-}
-.governance-compact-row {
-  align-items: flex-end;
-  gap: var(--space-2);
-}
-.governance-compact-row .field {
-  flex: 1 1 140px;
-}
-.governance-row-error {
-  margin: 0;
-}
 /* Governance panels have no body padding: inset the forms to the table text edge, and let the
    inline form's divider span the panel while its fields keep the 640px column. */
 .governance-inline-form,
@@ -788,6 +725,150 @@
   .settings-nav .settings-nav-item {
     width: auto;
   }
+}
+
+/* Regional buckets keep one short line per region at every width. */
+.data-table.storage-buckets-table {
+  width: 100%;
+  min-width: 0;
+}
+.storage-buckets-table td {
+  height: 40px;
+  padding-block: var(--space-1);
+}
+.storage-buckets-table :is(th, td):last-child {
+  width: 1%;
+}
+@media (max-width: 600px) {
+  .storage-buckets-table :is(th, td) {
+    padding-inline: var(--space-2);
+  }
+  .storage-buckets-table .storage-copy-value code {
+    padding-inline: 0;
+    background: none;
+  }
+}
+
+/* Webhooks, projects and grants fit the settings column as rows, and stack only on a phone. */
+.table-scroll:has(.settings-table) {
+  container-type: inline-size;
+}
+.data-table.settings-table {
+  width: 100%;
+  min-width: 0;
+}
+.settings-table td {
+  max-width: none;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+@container (max-width: 600px) {
+  .settings-table,
+  .settings-table tbody {
+    display: block;
+  }
+  .settings-table thead {
+    display: none;
+  }
+  .settings-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+    padding: var(--space-3) var(--space-4);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .settings-table tbody tr td:nth-child(n) {
+    display: flex;
+    gap: var(--space-3);
+    width: auto;
+    height: auto;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    white-space: normal;
+  }
+  .settings-table td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 96px;
+    color: var(--text-2);
+    font-family: var(--sans);
+    font-size: var(--fs-2);
+  }
+}
+
+/* Webhook events */
+.webhook-events {
+  display: grid;
+  gap: var(--space-4);
+  padding: 0;
+  border: 0;
+}
+.webhook-events > legend {
+  padding: 0;
+  margin-bottom: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.webhook-event-group {
+  display: grid;
+  gap: var(--space-2);
+}
+.webhook-event-group > strong {
+  color: var(--text-1);
+  font-size: var(--fs-2);
+  font-weight: var(--fw-semibold);
+}
+.webhook-event-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+  gap: var(--space-1) var(--space-4);
+}
+.webhook-event-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+.form-stack .role-field select {
+  width: 100%;
+}
+
+/* ---- Team: temporary grants and reservations ---- */
+.team-tabs {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.reviewed-write {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.reviewed-write > :is(p, h3) {
+  margin: 0;
+}
+.reviewed-write > h3 {
+  font-size: var(--fs-3);
+  font-weight: var(--fw-semibold);
+}
+.reviewed-write > article {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+}
+.reservation-cells {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.reservation-cells > legend {
+  padding: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
 }
 
 /* Focus stays visible on everything this area adds. */

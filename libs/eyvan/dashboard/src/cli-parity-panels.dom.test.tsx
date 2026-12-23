@@ -13,7 +13,7 @@ import { BudgetsPage } from "./pages/BudgetsPage";
 import { FleetPage } from "./pages/FleetPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import type { AssistantSettingsClient } from "./pages/AssistantProvidersSettings";
-import type { TeamClient } from "./pages/UsersPage";
+import type { PersonalTokenClient } from "./pages/UsersPage";
 import type { Cell, SchedulingPolicy, StorageStatus } from "./types";
 
 afterEach(() => {
@@ -40,13 +40,8 @@ function sampleCell(overrides: Partial<Cell> = {}): Cell {
   };
 }
 
-function emptyTeamAndAssistantClient(): TeamClient & AssistantSettingsClient {
+function emptyTeamAndAssistantClient(): PersonalTokenClient & AssistantSettingsClient {
   return {
-    listTeamUsers: vi.fn(async () => []),
-    setTeamUserDisabled: vi.fn(),
-    listTeamInvites: vi.fn(async () => []),
-    createTeamInvite: vi.fn(),
-    revokeTeamInvite: vi.fn(),
     listTeamTokens: vi.fn(async () => []),
     createTeamToken: vi.fn(),
     revokeTeamToken: vi.fn(),
@@ -143,9 +138,9 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       />,
     );
 
-    // Configure budget even when budgets.length === 0.
-    fireEvent.click(screen.getByRole("button", { name: "Configure budget" }));
-    const budgetDialog = screen.getByRole("dialog", { name: "Configure project budget" });
+    // Create a budget from its empty state.
+    fireEvent.click(screen.getByRole("button", { name: "Create budget" }));
+    const budgetDialog = screen.getByRole("dialog", { name: "Create project budget" });
     fireEvent.change(within(budgetDialog).getByLabelText("Limit (USD)"), { target: { value: "25000" } });
     fireEvent.change(within(budgetDialog).getByLabelText("Period"), { target: { value: "weekly" } });
     fireEvent.change(within(budgetDialog).getByLabelText("Alert thresholds (0–1, comma-separated)"), {
@@ -169,9 +164,9 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       accelerator_hour_limits: { tpu: 400 },
     });
 
-    // Configure full scheduling policy when policies.length === 0.
-    fireEvent.click(screen.getByRole("button", { name: "Configure policy" }));
-    const policyDialog = screen.getByRole("dialog", { name: "Configure project scheduling policy" });
+    // Create a full scheduling policy from its empty state.
+    fireEvent.click(screen.getByRole("button", { name: "Create policy" }));
+    const policyDialog = screen.getByRole("dialog", { name: "Create project scheduling policy" });
     fireEvent.change(within(policyDialog).getByLabelText("Allowed regions (comma-separated)"), {
       target: { value: "europe-west4, us-central2" },
     });
@@ -188,6 +183,17 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       within(policyDialog).getByLabelText("Allow continental multi-region buckets (uncheck for strict same-region)"),
     );
     fireEvent.click(within(policyDialog).getByRole("button", { name: "Save policy" }));
+
+    // "Block and kill" asks first; cancelling returns to the form with every field intact.
+    const question = screen.getByRole("dialog", { name: "Block and kill cross-region transfers?" });
+    expect(onPolicyUpdate).not.toHaveBeenCalled();
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    const reopened = screen.getByRole("dialog", { name: "Create project scheduling policy" });
+    expect((within(reopened).getByLabelText("Allowed providers (comma-separated)") as HTMLInputElement).value).toBe(
+      "gcp",
+    );
+    fireEvent.click(within(reopened).getByRole("button", { name: "Save policy" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Block and kill" }));
 
     await waitFor(() => expect(onPolicyUpdate).toHaveBeenCalledTimes(1));
     const [policyUrl, policyInit] = fetchMock.mock.calls[1];
@@ -220,21 +226,21 @@ describe("CLI-to-Dashboard Gap Closers", () => {
     expect(screen.getByRole("dialog", { name: `Edit budget (${mockBudgets[0].owner})` })).toBeDefined();
   });
 
-  it("offers Delete cell ONLY for draining/maintenance or degraded cells on FleetPage, never healthy cells", async () => {
+  it("offers Delete cell ONLY for draining or unavailable cells on FleetPage, never healthy cells", async () => {
     const onDeleteCell = vi.fn(async () => undefined);
     const healthy = sampleCell({ id: "cell-healthy", name: "healthy-v6e-01", status: "healthy", state: "ready" });
     const draining = sampleCell({
       id: "cell-draining",
       name: "draining-v6e-02",
-      status: "maintenance",
+      status: "draining",
       state: "draining",
       activeWorkloads: 0,
     });
     const degraded = sampleCell({
       id: "cell-degraded",
       name: "degraded-v6e-03",
-      status: "degraded",
-      state: "unreachable",
+      status: "unavailable",
+      state: "unavailable",
       activeWorkloads: 0,
     });
 
@@ -353,7 +359,10 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       />,
     );
 
+    const openSection = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
     // 1. Storage cross-region URI checker
+    openSection("Storage");
     const storageRegion = await screen.findByRole("region", { name: "Storage and experiment tracking" });
     fireEvent.change(within(storageRegion).getByLabelText("GCS URI to check"), {
       target: { value: "gs://example-us-bucket/ckpt" },
@@ -372,6 +381,7 @@ describe("CLI-to-Dashboard Gap Closers", () => {
     expect(await within(storageRegion).findByText("gs://example-eu-bucket/workspaces/sha256-abc.tar.gz")).toBeDefined();
 
     // 3. Webhooks CRUD
+    openSection("Webhooks");
     const webhooksRegion = await screen.findByRole("region", { name: "Webhook subscriptions" });
     expect(await within(webhooksRegion).findByText("https://hooks.example.org/old")).toBeDefined();
     fireEvent.change(within(webhooksRegion).getByLabelText("Webhook URL"), {
@@ -387,9 +397,12 @@ describe("CLI-to-Dashboard Gap Closers", () => {
     fireEvent.click(
       within(webhooksRegion).getByRole("button", { name: "Delete webhook https://hooks.example.org/old" }),
     );
+    expect(deleteWebhook).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete webhook" }));
     await waitFor(() => expect(deleteWebhook).toHaveBeenCalledWith("whk-1"));
 
     // 4. Projects & Role Grants
+    openSection("Projects and access");
     const tenancyRegion = screen.getByRole("region", { name: "Projects and role grants" });
     fireEvent.change(within(tenancyRegion).getByLabelText("New project ID"), { target: { value: "evals" } });
     fireEvent.change(within(tenancyRegion).getByLabelText("Project owner"), { target: { value: "alice" } });
@@ -398,10 +411,16 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       expect(registerProject).toHaveBeenCalledWith(expect.objectContaining({ orgId: "acme", projectId: "evals" })),
     );
 
-    fireEvent.change(within(tenancyRegion).getByLabelText("Grant subject"), { target: { value: "carol" } });
+    fireEvent.change(within(tenancyRegion).getByLabelText("Grant user"), { target: { value: "carol" } });
     fireEvent.click(within(tenancyRegion).getByRole("button", { name: "Grant role" }));
-    await waitFor(() => expect(issueRoleGrant).toHaveBeenCalledWith(expect.objectContaining({ subject: "carol" })));
-    fireEvent.click(await within(tenancyRegion).findByRole("button", { name: "Revoke project_operator from carol" }));
+    await waitFor(() =>
+      expect(issueRoleGrant).toHaveBeenCalledWith(
+        expect.objectContaining({ subject: "carol", role: "project_viewer" }),
+      ),
+    );
+    fireEvent.click(await within(tenancyRegion).findByRole("button", { name: "Revoke Viewer from carol" }));
+    expect(revokeRoleGrant).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke role" }));
     await waitFor(() => expect(revokeRoleGrant).toHaveBeenCalled());
   });
 
@@ -439,6 +458,7 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "Projects and access" }));
     const tenancyRegion = await screen.findByRole("region", { name: "Projects and role grants" });
     await waitFor(() => expect(listRoleGrants).toHaveBeenCalledWith({}, expect.any(AbortSignal)));
 
@@ -463,8 +483,8 @@ describe("CLI-to-Dashboard Gap Closers", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Configure policy" }));
-    const dialog = screen.getByRole("dialog", { name: "Configure project scheduling policy" });
+    fireEvent.click(screen.getByRole("button", { name: "Create policy" }));
+    const dialog = screen.getByRole("dialog", { name: "Create project scheduling policy" });
     expect(document.body.classList.contains("modal-open")).toBe(true);
 
     const maxPriorityInput = within(dialog).getByLabelText("Max priority") as HTMLInputElement;
@@ -476,7 +496,7 @@ describe("CLI-to-Dashboard Gap Closers", () => {
     expect(onPolicyUpdate).not.toHaveBeenCalled();
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Configure project scheduling policy" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Create project scheduling policy" })).toBeNull();
     expect(document.body.classList.contains("modal-open")).toBe(false);
   });
 

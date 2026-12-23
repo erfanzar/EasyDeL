@@ -141,9 +141,10 @@ function ApprovalForm({ access, workflow, onClose }: Props & { onClose: () => vo
       }
     >
       <fieldset className="inf-fieldset" disabled={busy}>
-        <legend>
-          Priced, strict Spot pools only · {workflow.id} · pinned to latest workflow version {version}
-        </legend>
+        <legend>Priced, strict Spot pools only</legend>
+        <p className="muted">
+          {workflow.id}, pinned to latest workflow version {version}.
+        </p>
         <div className="inf-grid-3">
           {U.inp("Deployment name", draft.name, edit("name"), { required: true, maxLength: 160 })}
           {U.inp("Slug", draft.slug, edit("slug"), { required: true, ph: "qwen-spot" })}
@@ -200,8 +201,8 @@ function ApprovalForm({ access, workflow, onClose }: Props & { onClose: () => vo
       {error && <p role="alert">{error}</p>}
       {receipt && (
         <p role="status">
-          Approval ID: <code>{receipt.approval_id}</code> · Expires{" "}
-          <time dateTime={receipt.expires_at}>{receipt.expires_at}</time> · Max pods: {receipt.max_pods}
+          Approval ID: <code>{receipt.approval_id}</code>. Expires{" "}
+          <time dateTime={receipt.expires_at}>{receipt.expires_at}</time>. Max pods: {receipt.max_pods}.
         </p>
       )}
     </U.ModalShell>

@@ -11,9 +11,18 @@ import * as Oidc from "./oidc";
 import { serverIdentity } from "./oidc";
 import { AcceptInviteScreen, AuthState, TeamLoginScreen, takeInviteTokenFromLocation } from "./TeamAuth";
 
+/** Until the plane has described itself, a loopback address is the only sign of a local setup. */
+function isLocalSetup(planeKnown: boolean): boolean {
+  if (Oidc.isOidcConfigured() || Oidc.isTeamMode()) return false;
+  return planeKnown
+    ? Oidc.planeAllowsOwnDashboard()
+    : ["localhost", "127.0.0.1", "[::1]"].includes(globalThis.location?.hostname ?? "");
+}
+
 export function AuthGate({ children }: { children: ReactNode }) {
   const [st, patch] = U.usePatch(() => ({
     checking: true,
+    planeKnown: false,
     error: null as string | null,
     inviteToken: takeInviteTokenFromLocation(),
     identity: Oidc.currentIdentity(),
@@ -37,7 +46,10 @@ export function AuthGate({ children }: { children: ReactNode }) {
     Oidc.absorbLocalCredentialFromLocation();
     const startRev = Oidc.authRevision();
     Promise.all([Oidc.loadRuntimeOidcConfig(), Oidc.loadTeamState()])
-      .then(() => serverIdentity())
+      .then(() => {
+        if (!cancelled) patch({ planeKnown: true });
+        return serverIdentity();
+      })
       .then((server) => {
         const resolved = Oidc.isTeamSession() ? Oidc.currentIdentity() : server;
         if (!cancelled && Oidc.authRevision() === startRev) patch((c) => ({ identity: c.identity ?? resolved }));
@@ -76,7 +88,12 @@ export function AuthGate({ children }: { children: ReactNode }) {
   }, [patch]);
 
   if (st.checking) {
-    return <AuthState icon={<LoaderCircle className="spin" size={22} />} title="Completing secure sign-in" />;
+    return (
+      <AuthState
+        icon={<LoaderCircle className="spin" size={22} />}
+        title={isLocalSetup(st.planeKnown) ? "Connecting to Eyvan" : "Completing secure sign-in"}
+      />
+    );
   }
 
   const ownPlane = Oidc.planeAllowsOwnDashboard() && !Oidc.isOidcConfigured();

@@ -61,7 +61,7 @@ describe("phase-3 run panels", () => {
     const tracks = await screen.findByRole("img", { name: /Per-step tracks/ });
     expect(screen.getByText("NOOP")).toBeDefined();
     expect(screen.getByText("entropy")).toBeDefined();
-    expect(screen.getByText(/Video not uploaded/)).toBeDefined();
+    expect(screen.getByText("No video logged for this episode.")).toBeDefined();
     const scrubber = screen.getByRole("slider", { name: "Rollout step" });
     fireEvent.change(scrubber, { target: { value: "12" } });
     expect(screen.getByTestId("rollout-position").textContent).toContain("12");

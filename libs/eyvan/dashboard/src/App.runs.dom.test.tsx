@@ -90,7 +90,7 @@ describe("Runs navigation and authority integration", () => {
     const listRuns = vi.spyOn(client, "listRuns");
     window.location.hash = "#/runs/pong-seed-3";
     render(<App client={client} />);
-    await screen.findByRole("heading", { name: "Operations overview" });
+    await screen.findByRole("heading", { name: "Overview" });
     expect(screen.queryByRole("button", { name: "Runs" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Experiments" })).toBeNull();
     expect(getRun).not.toHaveBeenCalled();

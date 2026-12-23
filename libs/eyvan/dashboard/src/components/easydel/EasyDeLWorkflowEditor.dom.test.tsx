@@ -17,6 +17,7 @@ import type {
   WorkloadDetail,
 } from "../../types";
 import { SubmitWorkloadModal, type EasyDeLSubmitBridge } from "../SubmitWorkloadModal";
+import type { EasyDeLWorkflowEditorProps } from "./EasyDeLWorkflowEditor";
 import {
   BUILTIN_EASYDEL_CATALOG,
   EasyDeLWorkflowEditor,
@@ -46,15 +47,19 @@ function makeDraft(): EasyDeLWorkflowDraft {
   };
 }
 
+function makeLaunchableDraft(): EasyDeLWorkflowDraft {
+  return { ...makeDraft(), hardware: { ...createDefaultHardware(), fleet: "research", shape: "v6e-8" } };
+}
+
 function StatefulEditor({
   initial = makeDraft(),
   catalog = BUILTIN_EASYDEL_CATALOG,
   validateWorkflow,
+  onValidationChange,
   onDraftChange,
-}: {
+}: Pick<EasyDeLWorkflowEditorProps, "validateWorkflow" | "onValidationChange"> & {
   initial?: EasyDeLWorkflowDraft;
   catalog?: EasyDeLCatalogResponse;
-  validateWorkflow?: (input: EasyDeLValidateRequest, signal?: AbortSignal) => Promise<EasyDeLValidateResponse>;
   onDraftChange?: (next: EasyDeLWorkflowDraft) => void;
 }) {
   const [draft, setDraft] = useState(initial);
@@ -67,6 +72,7 @@ function StatefulEditor({
       }}
       catalog={catalog}
       validateWorkflow={validateWorkflow}
+      onValidationChange={onValidationChange}
     />
   );
 }
@@ -221,6 +227,38 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
     expect(screen.getByText(/'HF_TOKEN' must be bound in Secret Mounts/i)).toBeTruthy();
   });
 
+  it("asks before a template replaces edited settings, and keeps them when declined", () => {
+    let draft = makeDraft();
+    render(<StatefulEditor initial={draft} onDraftChange={(next) => (draft = next)} />);
+    fireEvent.click(screen.getByTestId("wf-node-model"));
+    fireEvent.change(screen.getByLabelText("Model name_or_path"), { target: { value: "org/my-model" } });
+    const preset = screen.getByRole<HTMLSelectElement>("combobox", { name: "Workflow preset" });
+
+    fireEvent.change(preset, { target: { value: "agent_flow" } });
+    expect(draft.elargeConfig.model).toMatchObject({ name_or_path: "org/my-model" });
+    const prompt = screen.getByRole("alertdialog", { name: "Replace your changes with the AgentFlow template?" });
+    fireEvent.click(within(prompt).getByRole("button", { name: "Keep my changes" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(preset.value).toBe("sft");
+    expect(draft.elargeConfig.model).toMatchObject({ name_or_path: "org/my-model" });
+
+    fireEvent.change(preset, { target: { value: "agent_flow" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace my changes" }));
+    expect(draft.mode).toBe("agent_flow");
+    expect(draft.elargeConfig.model).not.toMatchObject({ name_or_path: "org/my-model" });
+  });
+
+  it("switches between untouched templates without asking", () => {
+    let draft = makeDraft();
+    render(<StatefulEditor initial={draft} onDraftChange={(next) => (draft = next)} />);
+    const preset = screen.getByRole("combobox", { name: "Workflow preset" });
+    for (const mode of ["agent_flow", "serve", "sft"]) {
+      fireEvent.change(preset, { target: { value: mode } });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(draft.mode).toBe(mode);
+    }
+  });
+
   it("renders live-shaped catalog parser and environment objects without crashing React", () => {
     const liveCatalog: EasyDeLCatalogResponse = {
       ...BUILTIN_EASYDEL_CATALOG,
@@ -359,8 +397,80 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
     expect(latestRepoDraft.runtime.extra_packages[0].resolved_commit).toBeNull();
   });
 
+  it("says Ready only when the config is valid and hardware is chosen, and links to the hardware step", async () => {
+    const ok: EasyDeLValidateResponse = {
+      valid: true,
+      normalized_config: {},
+      canonical_yaml: "",
+      errors: [],
+      warnings: [],
+      sizing: null,
+    };
+    const { unmount } = render(<StatefulEditor validateWorkflow={async () => ok} />);
+    expect(screen.queryByText(/^Ready/)).toBeNull();
+    expect(screen.getByTestId("wf-node-infra").textContent).toContain("Choose hardware");
+    fireEvent.click(screen.getByRole("button", { name: "YAML" }));
+    fireEvent.click(screen.getByRole("button", { name: "Choose hardware to launch" }));
+    expect(screen.getByTestId("wf-node-infra").getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByLabelText("Workflow hardware shape")).toBeTruthy();
+    unmount();
+
+    const checked = render(<StatefulEditor initial={makeLaunchableDraft()} validateWorkflow={async () => ok} />);
+    expect(screen.queryByRole("button", { name: "Choose hardware to launch" })).toBeNull();
+    expect(screen.getByTestId("wf-health-pill").textContent).toContain("Checking the config");
+    await waitFor(() => expect(screen.getByTestId("wf-health-pill").textContent).toContain("Ready"), { timeout: 2000 });
+    checked.unmount();
+
+    const offline = async (): Promise<EasyDeLValidateResponse> => {
+      throw new Error("offline");
+    };
+    render(<StatefulEditor initial={makeLaunchableDraft()} validateWorkflow={offline} />);
+    await screen.findByText("Couldn't check this config", undefined, { timeout: 2000 });
+  });
+
+  it("drops old server findings when corrected YAML cannot be checked offline", async () => {
+    const initial = makeLaunchableDraft();
+    initial.elargeConfig = { model: { name_or_path: "bad" } };
+    initial.elargeYaml = serializeYaml(initial.elargeConfig);
+    const validate = vi
+      .fn<(input: EasyDeLValidateRequest) => Promise<EasyDeLValidateResponse>>()
+      .mockResolvedValueOnce({
+        valid: false,
+        normalized_config: null,
+        canonical_yaml: null,
+        errors: [{ code: "model", path: "model.name_or_path", message: "Unknown model" }],
+        warnings: [{ code: "size", path: "model", message: "Unknown size" }],
+        sizing: null,
+      })
+      .mockRejectedValueOnce(new Error("offline"));
+    const onValidationChange = vi.fn();
+    render(<StatefulEditor initial={initial} validateWorkflow={validate} onValidationChange={onValidationChange} />);
+    await screen.findByText("Unknown model", undefined, { timeout: 2000 });
+    expect(onValidationChange).toHaveBeenLastCalledWith({ valid: false, errorCount: 1, warningCount: 1 });
+
+    fireEvent.click(screen.getByRole("button", { name: "YAML" }));
+    const editor = screen.getByLabelText("eLarge YAML editor");
+    const corrected = "model:\n  name_or_path: org/model\n";
+    fireEvent.change(editor, { target: { value: corrected } });
+    expect(screen.getByTestId("wf-health-pill").textContent).toBe("Checking the config");
+    await screen.findByText("Couldn't check this config", undefined, { timeout: 2000 });
+    expect(validate.mock.calls[1][0].elarge_yaml).toBe(corrected);
+    expect(screen.queryByLabelText("Validation findings")).toBeNull();
+    expect(onValidationChange).toHaveBeenLastCalledWith({ valid: true, errorCount: 0, warningCount: 0 });
+
+    fireEvent.change(editor, { target: { value: "model: [" } });
+    expect(screen.getByLabelText("Validation findings").textContent).toContain("YAML syntax error");
+    expect(onValidationChange).toHaveBeenLastCalledWith({ valid: false, errorCount: 1, warningCount: 0 });
+  });
+
+  it("describes a mesh that uses every chip instead of calling it a single device", () => {
+    render(<StatefulEditor />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Workflow preset" }), { target: { value: "serve" } });
+    expect(screen.getByTestId("wf-node-model").textContent).toContain("Tensor parallel across all chips");
+  });
+
   it("shows required checkpoint hook/URI fields when Spot checkpointing is enabled and validates them", () => {
-    let latestDraft = makeDraft();
+    let latestDraft = makeLaunchableDraft();
     render(
       <StatefulEditor
         initial={latestDraft}
@@ -419,7 +529,7 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
       }),
     );
 
-    const { unmount } = render(<StatefulEditor validateWorkflow={validateFits} />);
+    const { unmount } = render(<StatefulEditor initial={makeLaunchableDraft()} validateWorkflow={validateFits} />);
     await waitFor(() => expect(screen.getByTestId("wf-health-pill").textContent).toContain("102 / 256 GiB HBM"), {
       timeout: 2000,
     });
@@ -449,7 +559,7 @@ describe("EasyDeLWorkflowEditor visual pipeline & extensions GUI", () => {
         },
       }),
     );
-    render(<StatefulEditor validateWorkflow={validateTooTight} />);
+    render(<StatefulEditor initial={makeLaunchableDraft()} validateWorkflow={validateTooTight} />);
     await waitFor(() => expect(screen.getByTestId("wf-health-pill").textContent).toContain("180 / 128 GiB HBM"), {
       timeout: 2000,
     });
@@ -532,10 +642,10 @@ describe("SubmitWorkloadModal EasyDeL tab", () => {
     fireEvent.click(screen.getByRole("tab", { name: "EasyDeL" }));
     expect(screen.getByTestId("easydel-pipeline-graph")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Preview Generated Files/i })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Launch Once/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Launch without saving" })).toBeTruthy();
   });
 
-  it("passes resolve_refs=false on preview, resolve_refs=true on Launch Once, and forwards setup and hardware fields", async () => {
+  it("passes resolve_refs=false on preview, resolve_refs=true on Launch without saving, and forwards setup and hardware fields", async () => {
     const onSubmit = vi.fn(async () => ({ id: "wl-1" }) as WorkloadDetail);
     const renderMock = vi.fn(async () => ({
       yaml: "actions: [validate, train]\n",
@@ -638,7 +748,10 @@ describe("SubmitWorkloadModal EasyDeL tab", () => {
     await waitFor(() => expect(renderMock).toHaveBeenCalledTimes(1));
     expect(renderMock).toHaveBeenLastCalledWith(expect.objectContaining({ resolve_refs: false }));
 
-    fireEvent.click(screen.getByRole("button", { name: /Launch Once/i }));
+    expect(screen.getByRole("button", { name: "Save and launch" }).className).toContain("button-primary");
+    expect(screen.getByRole("button", { name: "Save" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "More launch options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Launch without saving" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(renderMock).toHaveBeenLastCalledWith(expect.objectContaining({ resolve_refs: true }));
     expect(onSubmit).toHaveBeenCalledWith(
@@ -662,5 +775,45 @@ describe("SubmitWorkloadModal EasyDeL tab", () => {
         workspace: { uri: "gs://ws/archive.tar.gz", sha256: "abc" },
       }),
     );
+
+    // Loading a saved workflow replaces the whole draft, so it asks only once something was edited.
+    cleanup();
+    const getWorkflow = vi.fn(async () => ({
+      workflow: { ...editingWorkflow.workflow, id: "wf_2", name: "other-run" },
+      latest_revision: editingWorkflow.revision,
+      can_manage: true,
+      fork_parent: null,
+      forks: [],
+      recent_launches: [],
+    }));
+    const items = [{ ...editingWorkflow.workflow, id: "wf_2", name: "other-run" }];
+    render(
+      <SubmitWorkloadModal
+        open
+        project="research"
+        shapes={SHAPES}
+        initialTab="easydel"
+        easydelBridge={{ ...bridge, getWorkflow, listWorkflows: async () => ({ items, total: 1 }) }}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+      />,
+    );
+    const load = await screen.findByLabelText("Load a saved workflow");
+    fireEvent.change(load, { target: { value: "wf_2" } });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("EasyDeL ref").value).toBe("main"));
+    expect(getWorkflow).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(screen.getByLabelText("EasyDeL ref"), { target: { value: "my-branch" } });
+    fireEvent.change(load, { target: { value: "wf_2" } });
+    fireEvent.keyDown(screen.getByRole("alertdialog", { name: "Replace your changes with other-run?" }), {
+      key: "Escape",
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByLabelText<HTMLInputElement>("EasyDeL ref").value).toBe("my-branch");
+    expect(getWorkflow).toHaveBeenCalledTimes(1);
+    fireEvent.change(load, { target: { value: "wf_2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Replace my changes" }));
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("EasyDeL ref").value).toBe("main"));
   });
 });

@@ -850,13 +850,3 @@ export function scanClientSecrets(
   );
   return findings;
 }
-
-/** Estimate total chips for a shape like `v5p-128`, `v6e-8`, `h100-8`, `a100-4`. */
-export function inferShapeChips(shape: string | null | undefined, pods = 1): number | null {
-  if (!shape) return null;
-  const match = /-(\d+)$/.exec(shape.trim());
-  const perSlice = match ? Number(match[1]) : 0;
-  if (!Number.isFinite(perSlice) || perSlice <= 0) return null;
-  const chipsPerSlice = /^(?:v4|v5p)-/i.test(shape.trim()) ? Math.max(1, Math.floor(perSlice / 2)) : perSlice;
-  return chipsPerSlice * Math.max(1, pods);
-}

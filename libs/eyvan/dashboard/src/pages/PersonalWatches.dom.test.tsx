@@ -61,7 +61,7 @@ function transport() {
   return request;
 }
 const button = (name: string) => screen.findByRole("button", { name });
-const open = () => fireEvent.click(screen.getByRole("tab", { name: "My alerts" }));
+const open = () => fireEvent.click(screen.getByRole("tab", { name: "Alerts" }));
 const url = (path: string) => new URL(path, "https://example.test");
 
 afterEach(() => {
@@ -134,7 +134,7 @@ it("rejects another watch's alerts and a mismatched acknowledgment", async () =>
   open();
   fireEvent.click(await button("View alerts"));
   await screen.findByRole("alert");
-  expect(screen.queryByText(/workload.resumed/)).toBeNull();
+  expect(screen.queryByText(/workload resumed/i)).toBeNull();
   fireEvent.click(await button("Refresh alerts"));
   fireEvent.click(await button("Acknowledge"));
   await screen.findByText(/could not confirm acknowledgment/i);

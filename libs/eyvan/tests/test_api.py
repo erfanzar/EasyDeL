@@ -1285,6 +1285,46 @@ def test_direct_capacity_api_rejects_gcp_backend_with_non_gcp_provider(boundary:
     assert "requires provider 'gcp'" in response.text
 
 
+def test_event_routes_can_return_the_newest_page() -> None:
+    client = TestClient(create_app(settings=EyvanSettings(dev_auth_enabled=True)))
+    for name in ("cell-old", "cell-new"):
+        created = client.post(
+            "/api/v1/cells",
+            headers={**_headers("fleet_admin"), "Idempotency-Key": name},
+            json={
+                "id": name,
+                "provider": "gcp",
+                "provider_project": "gcp-project-a",
+                "region": "us-central2",
+                "zone": "us-central2-b",
+                "capacity": {"cpu": 360, "memory_gib": 1440, "tpu": 8},
+                "allocatable": {"cpu": 360, "memory_gib": 1440, "tpu": 8},
+                "accelerator_type": "v6e-8",
+            },
+        )
+        assert created.status_code == 200, created.text
+    workloads = []
+    for key in ("workload-old", "workload-new"):
+        submitted = client.post("/api/v1/workloads", headers={**_headers(), "Idempotency-Key": key}, json=_workload())
+        assert submitted.status_code == 201, submitted.text
+        workloads.append(submitted.json())
+
+    def newest_and_oldest(path: str, headers: dict[str, str], params: dict[str, str]) -> tuple[str, str]:
+        def one(**extra: str) -> str:
+            response = client.get(path, headers=headers, params={**params, "limit": "1", **extra})
+            assert response.status_code == 200, response.text
+            return response.json()[0]["entity_id"]
+
+        return one(newest_first="true"), one()
+
+    # A limited page used to be the oldest events, so a dashboard asking for "the last 200" showed history.
+    fleet = newest_and_oldest("/api/v1/fleet/events", _headers("fleet_admin"), {"entity_type": "cell"})
+    assert fleet == ("cell-new", "cell-old")
+    scope = {"org_id": workloads[0]["org_id"], "project_id": workloads[0]["project_id"], "entity_type": "workload"}
+    scoped = newest_and_oldest("/api/v1/events", _headers(), scope)
+    assert scoped == (workloads[1]["id"], workloads[0]["id"])
+
+
 def test_api_cell_topology_reaches_global_scheduler() -> None:
     repository = InMemoryRepository()
     app = create_app(settings=EyvanSettings(dev_auth_enabled=True), repository=repository)

@@ -24,21 +24,25 @@ import asyncio
 import time
 import typing as tp
 from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from click.testing import CliRunner
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 import eyvan.sdk.cli as cli
 import eyvan.server.api.app as app_module
+import eyvan.server.api.attachments as attachments
 from eyvan._internal.compat import UTC
 from eyvan.capacity.providers.gcp.quota_discovery import GcloudQuotaError, TpuQuotaAvailability
 from eyvan.config import EyvanSettings
-from eyvan.records import CapacityClass
+from eyvan.records import CapacityClass, Principal, Role, RoleGrant
 from eyvan.server.api.app import create_app
 from eyvan.server.api.schemas import TpuQuotaEntry, TpuQuotaState
+from eyvan.server.api.server_bind import ServerBindPolicy
 
 OBSERVED_AT = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
 
@@ -133,7 +137,7 @@ def _rows(payload: dict[str, tp.Any], zone: str) -> list[dict[str, tp.Any]]:
     return [row for row in payload["entries"] if row["zone"] == zone]
 
 
-def _apply_gcp_fleet(client: TestClient, *, project: str = "declared-project") -> None:
+def _apply_gcp_fleet(client: TestClient, *, project: str = "declared-project", account: str | None = None) -> None:
     """Apply one real GCP pool so the route can resolve a provider project."""
 
     applied = client.put(
@@ -148,6 +152,7 @@ def _apply_gcp_fleet(client: TestClient, *, project: str = "declared-project") -
                     "provider": "gcp",
                     "capacity_backend": "gcp-tpu",
                     "provider_project": project,
+                    "provider_account": account,
                     "region": "us-central2",
                     "zone": "us-central2-b",
                     "capacity": {"cpu": 180, "memory_gib": 720, "tpu": 8},
@@ -399,6 +404,101 @@ def test_reading_quota_requires_the_same_authority_as_reading_the_pools() -> Non
 
     assert response.status_code == 403
     assert "manage_fleet" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("plane", ["remote", "shared", "viewer"])
+def test_quota_account_requires_local_fleet_admin_before_any_reads(plane, monkeypatch) -> None:
+    class Verifier:
+        async def verify(self, token: str) -> Principal:
+            return Principal(subject="alice", grants=(RoleGrant(role=Role.FLEET_ADMIN),))
+
+    unexpected_read = AsyncMock(return_value=[])
+    monkeypatch.setattr(attachments, "require_discovery_account", unexpected_read, raising=False)
+    app = create_app(
+        settings=EyvanSettings(
+            dev_auth_enabled=plane == "viewer",
+            allow_insecure_plaintext_bind=True,
+            metrics_token="metrics-test",
+            artifact_token_key="k" * 32,
+        ),
+        verifier=Verifier(),
+        server_bind=ServerBindPolicy.from_host("0.0.0.0" if plane == "remote" else "127.0.0.1"),
+        quota_discovery=FakeDiscovery(),
+    )
+    monkeypatch.setattr(app.state.service, "list_capacity_pools", unexpected_read)
+    headers = _headers("project_viewer") if plane == "viewer" else {"Authorization": "Bearer test"}
+    response = TestClient(app).get(
+        "/api/v1/capacity/quota", headers=headers, params={"account": "one@example.com", "project": "demo-project"}
+    )
+    unexpected_read.assert_not_awaited()
+    assert response.status_code == 403, response.text
+
+
+@pytest.fixture
+def quota_accounts(monkeypatch):
+    accounts = {"one@example.com": "demo-project", "two@example.com": "demo-project"}
+
+    async def check(request: Request, account: str, project: str) -> None:
+        if not account or not project:
+            pytest.fail("validate blank selectors before reading discovery")
+        if accounts.get(account) != project:
+            raise HTTPException(status_code=403)
+
+    monkeypatch.setattr(attachments, "require_discovery_account", check, raising=False)
+    return accounts
+
+
+def test_quota_account_rejects_missing_or_undiscovered_selectors(quota_accounts) -> None:
+    discovery = FakeDiscovery()
+    client = _client(discovery)
+    _apply_gcp_fleet(client, project="demo-project")
+    for params in (
+        {"account": "one@example.com"},
+        {"account": "one@example.com", "project": " "},
+        {"account": "", "project": "demo-project"},
+        {"account": " ", "project": "demo-project"},
+        {"account": "unknown@example.com", "project": "demo-project"},
+        {"account": "one@example.com", "project": "other-project"},
+    ):
+        response = client.get("/api/v1/capacity/quota", headers=_headers(), params=params)
+        assert response.status_code in {400, 403, 422}, (params, response.text)
+    assert discovery.projects == []
+
+
+def test_quota_account_does_not_fall_back_to_a_legacy_reader(quota_accounts) -> None:
+    discovery = FakeDiscovery()
+    client = _client(discovery)
+    response = client.get(
+        "/api/v1/capacity/quota", headers=_headers(), params={"account": "one@example.com", "project": "demo-project"}
+    )
+    assert response.status_code == 503
+    assert discovery.projects == []
+
+
+def test_quota_account_overrides_pool_isolates_cache_and_rechecks_access(quota_accounts) -> None:
+    calls = []
+    limits = {"one@example.com": 8, "two@example.com": 16, "pool@example.com": 32}
+
+    class Discovery:
+        def discover(self, *, project: str, preemptible: bool, account: str, **kwargs):
+            assert project == "demo-project"
+            calls.append((account, preemptible))
+            return (_availability(quota_tpus=limits[account], available_tpus=0, preemptible=preemptible),)
+
+    client = _client(Discovery())
+    _apply_gcp_fleet(client, project="demo-project", account="pool@example.com")
+    for account, limit in limits.items():
+        params = {} if account == "pool@example.com" else {"account": account}
+        payload = _quota(client, project="demo-project", **params)
+        assert not payload["cached"]
+        assert [row["limit_chips"] for row in payload["entries"]] == [limit, limit]
+    assert _quota(client, account="one@example.com", project="demo-project")["cached"]
+    del quota_accounts["one@example.com"]
+    response = client.get(
+        "/api/v1/capacity/quota", headers=_headers(), params={"account": "one@example.com", "project": "demo-project"}
+    )
+    assert response.status_code == 403
+    assert sorted(calls) == sorted((account, spot) for account in limits for spot in (True, False))
 
 
 async def test_concurrent_readers_share_one_provider_reading() -> None:

@@ -46,7 +46,7 @@ const RT_TABLE = `
   s | accelerator         | Accelerator ~ Runtime accelerator   | | | auto=Auto-detect from shape;tpu=TPU (JAX TPU + torch CPU);cuda=NVIDIA CUDA GPU;cpu=CPU
   t | repo                | EasyDeL repo                        | erfanzar/EasyDeL | when:setup
   t | ref                 | Branch / Tag / Commit hash ~ EasyDeL ref | main or 40-char SHA | when:setup
-  b | pin_ref             | Pin commit SHA on save              | | wide when:setup | Resolves branch refs to exact commit hashes so reruns stay bitwise reproducible.
+  b | pin_ref             | Pin commit SHA on save              | | wide when:setup | Saves the exact commit a branch points to, so every launch uses the same code.
   t | custom_setup_script | Custom setup script                 | uv pip install ... | wide null rows:4 when:custom
 `;
 const PKG_TABLE = `
@@ -208,14 +208,14 @@ function hookInputRow(key: string, input: ReactNode, sub?: string, cls?: string)
   );
 }
 
-function renderHookInput(f: T.HookInputField, val: unknown, readOnly: boolean, onVal: (raw: string) => void) {
+function renderHookInput(f: T.HookInputField, val: unknown, onVal: (raw: string) => void) {
   const vt = f.value_type;
   const isBool = vt === "bool";
   const txtVal = String(val ?? "");
   const attrs = isBool ? { checked: Boolean(val) } : { value: txtVal, step: vt === "float" ? "any" : undefined };
   const onCh = (e: ChangeEvent<HTMLInputElement>) => onVal(isBool ? String(e.target.checked) : e.target.value);
   const type = isBool ? "checkbox" : vt === "int" || vt === "float" ? "number" : "text";
-  return hookInputRow(f.name, <input type={type} disabled={readOnly} {...attrs} onChange={onCh} />, vt);
+  return hookInputRow(f.name, <input type={type} {...attrs} onChange={onCh} />, vt);
 }
 
 function CodeSection(p: EasyDeLExtensionsInspectorProps) {
@@ -263,7 +263,9 @@ function CodeSection(p: EasyDeLExtensionsInspectorProps) {
     <span className="monospace">Pinned: {rt.resolved_commit.slice(0, 10)}</span>
   ) : undefined;
   const rtWhen = { setup: isSetup, custom: rt.install_mode === "custom_setup" };
-  const rtSpecs = F.fields(RT_TABLE, { ref: { hint: pinHint } }, rtWhen);
+  const pinnedRef = (v: unknown) =>
+    rt.resolved_commit ? `${F.strVal(v)} (pinned at ${rt.resolved_commit.slice(0, 10)})` : F.strVal(v);
+  const rtSpecs = F.fields(RT_TABLE, { ref: readOnly ? { format: pinnedRef } : { hint: pinHint } }, rtWhen);
   const pkgOvs = {
     label: { ph: isGit ? "my-muon-opt" : "optax", flags: isGit ? undefined : "wide" },
     authMount: { list: ["wf-secret-mount-options", Object.keys(secretMounts)] as [string, string[]] },
@@ -433,13 +435,12 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
   };
   const hookInput = (it: T.WorkflowCallableHook, f: T.HookInputField) => {
     if (f.value_type !== "json")
-      return renderHookInput(f, it.inputs[f.name] ?? f.default ?? "", readOnly, (raw) => updInput(it.id, f, raw));
+      return renderHookInput(f, it.inputs[f.name] ?? f.default ?? "", (raw) => updInput(it.id, f, raw));
     const raw = jsonRaw[`${it.id}.${f.name}`] ?? formatHookJson(it.inputs[f.name] ?? f.default);
     const input = (
       <JsonTextarea
         label={`${it.label} ${f.name}`}
         value={raw}
-        disabled={readOnly}
         error={parseHookJson(raw).error}
         onChange={(r) => updJson(it.id, f, r)}
       />
@@ -468,9 +469,14 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
     const meta = lib ? `From library: ${lib}` : null;
     return (
       <ItemCard key={it.id} dim={!it.enabled} head={head} pills={pills} meta={meta} right={right}>
-        {it.input_schema.length > 0 && (
-          <div className="wf-hook-inputs-grid">{it.input_schema.map((f) => hookInput(it, f))}</div>
-        )}
+        {it.input_schema.length > 0 &&
+          (readOnly ? (
+            <F.ReadOnlyFields
+              rows={it.input_schema.map((f) => [f.name, formatHookJson(it.inputs[f.name] ?? f.default)] as const)}
+            />
+          ) : (
+            <div className="wf-hook-inputs-grid">{it.input_schema.map((f) => hookInput(it, f))}</div>
+          ))}
         {it.target === "register_optimizer" &&
           pickOpt &&
           !readOnly &&
@@ -497,7 +503,7 @@ function HooksSection(p: EasyDeLExtensionsInspectorProps) {
       custom parsers.
     </>
   );
-  const hookHint = "Typed inputs travel with the workflow so anyone forking or rerunning gets clean GUI fields.";
+  const hookHint = "Typed inputs travel with the workflow so anyone who forks or launches it gets the same fields.";
 
   return (
     <>

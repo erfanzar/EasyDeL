@@ -37,6 +37,25 @@ describe("hash queries", () => {
   });
 });
 
+describe("settings and team routes", () => {
+  it("links to one settings section and one team tab", () => {
+    const storage = { section: "settings", settingsSection: "storage" } as const;
+    expect(routeHash(storage)).toBe("#/settings/storage");
+    expect(parseRoute(routeHash(storage))).toEqual(storage);
+    const invites = { section: "team", teamTab: "invites" } as const;
+    expect(routeHash(invites)).toBe("#/team/invites");
+    expect(parseRoute(routeHash(invites))).toEqual(invites);
+    expect(parseRoute("#/settings/unknown")).toEqual({ section: "settings" });
+    expect(parseRoute("#/team/unknown")).toEqual({ section: "team" });
+  });
+
+  it("opens Team from old #/users links, or Settings for people who cannot manage the team", () => {
+    expect(parseRoute("#/users")).toEqual({ section: "team" });
+    expect(accessibleRoute(parseRoute("#/users"), { team: false })).toEqual({ section: "settings" });
+    expect(accessibleRoute(parseRoute("#/users"), { team: false, settings: false })).toEqual({ section: "overview" });
+  });
+});
+
 describe("every section the rail offers", () => {
   it("parses back to itself, so pressing it and reloading land in the same place", () => {
     for (const section of [
@@ -143,7 +162,7 @@ describe("run tracking routes", () => {
   });
 
   it("round trips episode and histogram tabs while preserving the default charts route", () => {
-    for (const tab of ["episodes", "histograms"] as const) {
+    for (const tab of ["config", "episodes", "histograms"] as const) {
       const route = { section: "runs", runId: "ppo/seed 3", tab } as const;
       expect(routeHash(route)).toBe(`#/runs/ppo%2Fseed%203/${tab}`);
       expect(parseRoute(routeHash(route))).toEqual(route);

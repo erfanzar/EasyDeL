@@ -163,9 +163,6 @@ textarea {
 .panel-header > .attachment-actions {
   flex: none;
 }
-.stage-notable > span:first-child {
-  flex: none;
-}
 .topbar,
 .brand-row,
 .discovered-scope-wrap,
@@ -201,7 +198,6 @@ textarea {
   border-bottom: 1px solid var(--border);
 }
 .attachment-actions,
-.attachment-advanced,
 .brand-row,
 .budget-card-heading,
 .chart-cell-heading,
@@ -238,7 +234,6 @@ textarea {
 .storage-subhead,
 .table-toolbar,
 .toast,
-.topology-region-label,
 .wf-diff-title-wrap,
 .wf-hook-input-row,
 .wf-inline-add-row,
@@ -257,7 +252,6 @@ textarea {
 .collab-note-meta,
 .collab-note-refs,
 .compare-top-row,
-.completion-card-head,
 .completion-prompt-head,
 .cross-region-policy-row,
 .detail-title-with-status,
@@ -278,7 +272,6 @@ textarea {
 .inf-fleet-row-head,
 .inf-playground-actions,
 .inf-quiet-empty,
-.inf-section-toolbar,
 .inf-topbar-endpoint,
 .log-footer,
 .metric-group-pagination,
@@ -297,7 +290,6 @@ textarea {
 .wf-modal-footer-left,
 .wf-modal-footer-right,
 .wf-modal-tabbar,
-.wf-origin-banner,
 .wf-raw-pane-header,
 .wf-section-head-row,
 .wf-studio-controls,
@@ -310,7 +302,6 @@ textarea {
   gap: 8px;
 }
 .charts-toolbar,
-.completion-card-head,
 .dock-header,
 .dock-tool-row,
 .histogram-browser-search,
@@ -325,9 +316,7 @@ textarea {
 .table-toolbar,
 .timeline-gap,
 .tracking-table-controls,
-.detail-wait-banner > .detail-wait-age,
 :is(.parsed-block-toggle, .parsed-turn-head, .step-picker-chip, .wf-issue-row):hover,
-.completion-matrix-row:hover td,
 .stage-node .stage-duration > span,
 .step-picker-arrow:hover:not(:disabled) {
   background: var(--wash);
@@ -337,7 +326,6 @@ textarea {
 .attachment-facts,
 .budget-card,
 .claude-code-card,
-.collab-activity-strip,
 .collab-note-item,
 .collab-notes-body,
 .compare-header-panel,
@@ -388,16 +376,13 @@ textarea {
 .wf-raw-pane,
 .wf-section-card,
 .wf-studio-inspector,
-.wf-unified-diff,
-.completion-card-body.completion-response {
+.wf-unified-diff {
   padding: 10px 12px;
 }
 .claude-code-card,
-.collab-activity-strip,
 .collab-note-form,
 .collab-note-list,
 .compare-header-panel,
-.completion-cards-stack,
 .completion-sidebar,
 .dock-empty,
 .dock-requests,
@@ -436,7 +421,6 @@ textarea {
 .step-picker-popover-head,
 .storage-card,
 .storage-kv,
-.table-progress,
 .wf-aux-list,
 .wf-card,
 .wf-drawer-body,
@@ -452,9 +436,7 @@ textarea {
   flex-direction: column;
   gap: 8px;
 }
-.attachment-advanced,
 .button,
-.collab-live-run-top,
 .collab-note-text,
 .collab-sharing-item,
 .compare-run-chip,
@@ -478,7 +460,6 @@ textarea {
 .preset-card,
 .quota-cooldown-badge,
 .research-actions,
-.stage-notable,
 .text-button,
 .wf-bound-hooks-note,
 .wf-diff-semantic-row,
@@ -491,16 +472,14 @@ textarea {
 .panel-note pre,
 .research-notes li,
 .storage-kv > div,
-:is(.audit-detail, .panel-note) code,
-:is(.budget-amount-row, .large-budget-value, .stage-now) span,
-:is(.budget-cell, .checkbox-field, .eval-flow-node, .profile-button) strong {
+:is(.panel-note) code,
+:is(.budget-amount-row, .large-budget-value) span,
+:is(.checkbox-field, .eval-flow-node, .profile-button) strong {
   font-size: var(--text-xs);
 }
 .allocation-item,
 .budget-card,
-.budget-cell,
 .cell-card,
-.collab-live-run-top,
 .completion-main,
 .crumb-target,
 .detail-title-with-status,
@@ -524,7 +503,6 @@ textarea {
 .main-column,
 .metric-card,
 .metric-figure,
-.mini-progress,
 .model-check,
 .panel,
 .parsed-tool-head-left,
@@ -538,15 +516,11 @@ textarea {
 .stage-node,
 .storage-card,
 .table-primary-link,
-.table-progress,
 .timeline-body,
-.topology-panel,
-.topology-region,
 .tracking-row-dialog-title,
 .tracking-row-meta-item,
 .wf-studio-main,
 .workload-primary,
-.audit-detail > div,
 .cell-stat-row > span,
 .error-card-command code,
 .field textarea,
@@ -554,7 +528,6 @@ textarea {
 .storage-kv dd,
 :is(.dock-history-rename, .field) input,
 :is(.environment-switcher, .field) > label,
-.completion-card-body.completion-response,
 .data-table.tracking-table,
 .log-line .log-source,
 .alert-item > span:last-child,
@@ -565,12 +538,9 @@ textarea {
 }
 .button,
 .collab-inline-field,
-.collab-live-run-top,
-.collab-researcher-chip,
 .collab-shared-with-form,
 .collab-sharing-item,
 .compare-run-chip,
-.completion-card-actions,
 .dock-picker-button,
 .dock-step,
 .dock-title,
@@ -595,8 +565,6 @@ textarea {
 .pool-credentials-label,
 .project-custom-form,
 .project-pill,
-.quota-age-item,
-.quota-project-label,
 .reclaim-badge,
 .reclaim-badge-group,
 .reclaim-policy-chip,
@@ -618,7 +586,6 @@ textarea {
 .wf-health-pill,
 .wf-inline-check,
 .wf-legend-item,
-.wf-mini-stage,
 .wf-modal-tab,
 .wf-node-eyebrow,
 .wf-origin-chip,
@@ -630,15 +597,10 @@ textarea {
   display: inline-flex;
   gap: 6px;
 }
-.code-block,
-.collab-live-run-card,
 .collab-note-item,
 .collab-owner-pill,
-.collab-researcher-chip,
 .collab-vis-badge,
-.completion-adv-pill,
 .completion-groups,
-.completion-reward-pill,
 .dock-starter,
 .eval-empty-inline,
 .eval-flow-strip,
@@ -671,7 +633,6 @@ textarea {
 .step-picker-mode,
 .step-picker-stepper,
 .storage-command-code,
-.topology-node,
 .tracking-inspect-btn,
 .wf-diff-group,
 .wf-node-footer,
@@ -684,11 +645,8 @@ textarea {
   background: var(--surface-sunk);
   border: 1px solid var(--border);
 }
-.cell-card-error,
 .checkbox-field,
-.collab-live-run-card,
 .completion-answer,
-.completion-card-rewards,
 .detail-wait-banner,
 .dock-alert,
 .dock-bubble,
@@ -721,11 +679,9 @@ textarea {
 .wf-diff-group-title,
 .wf-issues-banner,
 .md-code pre,
-.tracking-meta > span,
-.wf-stage-popover button {
+.tracking-meta > span {
   padding: 8px 10px;
 }
-.collab-live-run-card,
 .collab-note-item,
 .dock-card,
 .dock-starters,
@@ -744,9 +700,7 @@ textarea {
 .policy-ban-banner-copy,
 .research-actions,
 .run-heading-meta,
-.stage-notables,
 .storage-check-verdict,
-.topology-cell-row,
 .wf-param-list,
 .tracking-cell-long-wrap,
 .usage-bar-cell,
@@ -781,7 +735,6 @@ textarea {
 .status-chip,
 .step-picker-chip,
 .step-picker-mode,
-.topology-node,
 .tracking-inspect-btn,
 .tracking-meta-action,
 .environment-switcher select,
@@ -794,13 +747,11 @@ textarea {
     border-color 120ms,
     color 120ms;
 }
-.action-name,
 .alert-count,
 .avatar,
 .band-rank,
 .budget-scope,
 .chart-latest-value,
-.collab-activity-label,
 .collab-researcher-live,
 .compare-baseline-tag,
 .compare-delta-bad,
@@ -827,7 +778,6 @@ textarea {
 .nav-label,
 .parsed-exit-badge,
 .pool-credentials-label,
-.quota-project-label,
 .quota-stale-pill,
 .rollout-item-id,
 .run-tag-overflow,
@@ -844,13 +794,11 @@ textarea {
 .inf-spec-cell dd,
 .md-table th,
 .segmented button,
-.topology-region-label strong,
 .tracking-row-field-toggle h4,
 .tracking-row-meta-item dt,
-:is(.audit-detail, .environment-switcher) small,
-:is(.budget-amount-row, .large-budget-value, .policy-callout, .reclaim-strip-identity, .stage-now) strong,
+:is(.environment-switcher) small,
+:is(.budget-amount-row, .large-budget-value, .policy-callout, .reclaim-strip-identity) strong,
 :is(.detail-title-row, .inf-detail-heading, .inf-topbar-title) h2,
-.detail-wait-banner > .detail-wait-age,
 :is(.metric-subgroup-pill-active, .nav-item-active):hover,
 .project-pill-active:hover:not(:disabled) {
   font-weight: 600;
@@ -860,7 +808,6 @@ textarea {
 .actor-tile-label,
 .budget-owner,
 .budget-scope,
-.completion-card-preview-text,
 .completion-group-snippet,
 .crumb-target,
 .dock-history-title,
@@ -897,14 +844,13 @@ textarea {
 .storage-uri-row code,
 .tracking-row-meta-item dt,
 .workload-primary strong,
-:is(.allocation-item, .budget-cell, .eval-flow-node, .profile-button, .resource-cell, .topology-node) small,
-:is(.allocation-item, .cell-stat-row, .collab-live-run-top, .completion-group-head, .profile-button) strong,
+:is(.allocation-item, .eval-flow-node, .profile-button, .resource-cell) small,
+:is(.allocation-item, .cell-stat-row, .completion-group-head, .profile-button) strong,
 :is(.model-check, .table-primary-link) span,
 :is(.wf-lineage-node-btn, .workload-primary) small,
-:is(.resource-cell, .system-health, .table-primary-link, .topology-node, .wf-lineage-node-btn) strong,
+:is(.resource-cell, .system-health, .table-primary-link, .wf-lineage-node-btn) strong,
 .log-line .log-source,
 .stage-node .stage-label,
-.audit-table td.audit-target-cell,
 .data-table td.cell-ellipsis,
 .discovered-table td.discovered-fleet,
 .data-table.tracking-table td.tracking-cell-scalar {
@@ -950,7 +896,6 @@ textarea {
 :is(.profile-button, .reclaim-strip-identity) small,
 :is(.wf-param-row, .wf-schema-row) select,
 .allocation-item .status-badge,
-.stage-notable > span:last-child,
 .wf-param-row input:not([type="checkbox"]) {
   font-size: var(--text-2xs);
 }
@@ -977,16 +922,14 @@ textarea {
 .table-count,
 .table-footer,
 .timeline-span,
-.topology-region-label,
 .tracking-row-index,
-.wf-mini-arrow,
 .cell-card-heading p,
 .dock-thinking > p,
 .segmented button,
 .table-primary-link span,
-:is(.alert-item, .allocation-item, .budget-cell, .cell-stat-row, .policy-callout) small,
+:is(.alert-item, .allocation-item, .cell-stat-row, .policy-callout) small,
 :is(.definition-grid, .runtime-list, .storage-kv) dt,
-:is(.topology-node, .workload-primary) small,
+:is(.workload-primary) small,
 :is(.priority-band-list, .resource-cell, .storage-command-meta, .timeline-list) small,
 .stage-bar-legend .stage-bar-duration {
   color: var(--text-faint);
@@ -994,8 +937,6 @@ textarea {
 }
 .budget-card-meta,
 .collab-inline-field,
-.completion-card-stat,
-.completion-safety-note,
 .dock-card-meta,
 .dock-tool-head,
 .dock-trace-toggle,
@@ -1024,7 +965,6 @@ textarea {
 .step-picker-mode,
 .tracking-row-dialog-meta,
 .tracking-toolbar,
-.wf-card-meta,
 .wf-graph-legend,
 .wf-raw-hint,
 .dock-card-spec summary,
@@ -1043,7 +983,6 @@ textarea {
 .cell-grid,
 .charts-toolbar,
 .checkbox-field,
-.completion-matrix-wrap,
 .completion-stats,
 .dock-bubble,
 .dock-tool-row,
@@ -1059,7 +998,6 @@ textarea {
 .parsed-turn-reward,
 .rollout-layout,
 .run-chart-grid,
-.run-panels,
 .run-tag,
 .status-chip,
 .storage-check-verdict,
@@ -1070,7 +1008,6 @@ textarea {
 .topbar-actions > .icon-button {
   border: 1px solid var(--border);
 }
-.code-block,
 .collab-checkbox-field,
 .compare-diff-toggle,
 .dock-empty,
@@ -1087,13 +1024,11 @@ textarea {
 .md-heading-3,
 .nav-item,
 .project-pill,
-.quota-empty-compact,
 .resource-row-heading,
 .status-badge,
 .status-chip,
 .toggle-field,
 .tracking-page-indicator,
-.wf-card-desc,
 .wf-diff-select,
 .wf-inline-check,
 .wf-modal-tab,
@@ -1107,7 +1042,6 @@ textarea {
 .badge-tag,
 .chart-readout,
 .compare-delta,
-.completion-card-chars,
 .completion-group-snippet,
 .completion-tok-badge,
 .dock-state,
@@ -1156,16 +1090,16 @@ textarea {
 .tracking-cell-preview,
 .wf-node-title,
 .storage-kv dd,
-:is(.confirm-consequence, .empty-state, .page-state, .quota-empty-compact) strong,
+:is(.confirm-consequence, .empty-state, .page-state) strong,
 :is(.environment-switcher, .select-field) option,
-:is(.tracking-item-list, .wf-stage-popover) button,
+:is(.tracking-item-list) button,
 :is(.error-card-command, .policy-ban-banner-tip, .storage-command-code) code,
 :is(.run-heading-meta, .table-primary-link, .tracker-empty) strong,
 :is(.search-field, .step-picker-search) input,
 :is(.select-field, .tracking-toolbar, .wf-modal-template-picker) select,
 .dock-picker-button[aria-expanded="true"],
 .research-meter-head .numeric,
-:is(.collab-researcher-chip, .dock-picker-button, .dock-starter, .dock-tool-head, .dock-trace-toggle):hover,
+:is(.dock-picker-button, .dock-starter, .dock-tool-head, .dock-trace-toggle):hover,
 :is(.md-copy, .parsed-block-toggle, .search-clear, .sortable-th-btn, .text-button):hover,
 :is(.stage-active, .stage-done) .stage-label,
 .segmented button:hover,
@@ -1175,8 +1109,6 @@ textarea {
 .alert-item,
 .bar-chart,
 .compact-workload,
-.completion-card-head,
-.completion-card-rewards,
 .error-card-details-bar,
 .experiments-feed-note,
 .experiments-feed-row,
@@ -1203,7 +1135,6 @@ textarea {
 }
 .action-legend,
 .charts-toolbar-controls,
-.collab-activity-head,
 .collab-sharing-bar,
 .collab-sharing-items,
 .eval-empty-inline,
@@ -1213,7 +1144,6 @@ textarea {
 .inf-topbar,
 .pool-credentials-bar,
 .quota-project-bar,
-.quota-source-meta,
 .reclaim-banner-meta,
 .reclaim-overview-row,
 .reclaim-strip-row,
@@ -1230,8 +1160,6 @@ textarea {
   display: flex;
   flex-wrap: wrap;
 }
-.cell-card-error,
-.collab-researcher-chip,
 .dock-note,
 .dock-picker-button,
 .eval-metric-score-label,
@@ -1244,7 +1172,6 @@ textarea {
 .parsed-copy-btn,
 .parsed-tool-def-desc,
 .policy-ban-banner-tip,
-.quota-source-meta,
 .reclaim-banner-meta,
 .wf-card-lineage,
 .wf-item-card-sub,
@@ -1272,7 +1199,6 @@ textarea {
 .tracking-media,
 .wf-lineage-node-title,
 .wf-node-line,
-.audit-detail code,
 .completion-pass-track > i,
 .eval-progress i,
 .lag-column > i,
@@ -1284,13 +1210,11 @@ textarea {
 .system-health > span:last-child {
   display: block;
 }
-.collab-researcher-stat,
 .dock-picker-sep,
 .dock-tool-args,
 .inf-quiet-empty,
 .inf-spec-sep,
 .log-empty,
-.pool-credential-sep,
 .search-field,
 .select-field,
 .stage-node,
@@ -1302,7 +1226,7 @@ textarea {
 .compact-workload > svg,
 .detail-title-row p,
 .tabs button,
-:is(.large-budget-value, .stage-now) span,
+:is(.large-budget-value) span,
 .step-picker-input::placeholder,
 .fleet-init-editor:disabled,
 .tracking-toolbar label.search-field,
@@ -1322,7 +1246,6 @@ textarea {
 .lag-column,
 .policy-ban-banner-copy,
 .pool-credentials-list,
-.quota-project-pills,
 .run-heading-main,
 .chart-cell-heading h4,
 .panel-header p,
@@ -1337,9 +1260,7 @@ textarea {
   min-width: 0;
 }
 .cell-projects-row,
-.collab-live-run-meta,
 .completion-group-metrics,
-.completion-matrix-preview,
 .dock-card-actions,
 .dock-history-confirm,
 .dock-history-rename,
@@ -1349,7 +1270,6 @@ textarea {
 .experiments-feed-meta,
 .filter-group,
 .inf-breadcrumb,
-.inf-preset-row,
 .inf-topbar-actions,
 .metric-pagination-actions,
 .metric-subgroup-bar,
@@ -1357,24 +1277,19 @@ textarea {
 .parsed-tool-def-head,
 .pool-credentials-list,
 .provider-row-title,
-.quota-project-pills,
 .run-sub-meta,
 .settings-jump-nav,
 .status-chips,
 .step-picker-quick-row,
 .tier-cell,
 .tracking-row-dialog-actions,
-.wf-card-title-group,
 .wf-graph-quick-actions,
-.wf-item-card-title,
-.wf-mini-pipeline {
+.wf-item-card-title {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.collab-live-run-card,
-.completion-card-toggle,
 .dock-history-open,
 .dock-starter,
 .dock-trace-toggle,
@@ -1387,11 +1302,9 @@ textarea {
 .wf-card-title-btn,
 .wf-lineage-node-btn,
 .wf-node-card,
-.audit-detail-row td,
 .data-table th,
 .md-table :is(td, th),
-:is(.completion-groups, .tracking-item-list, .wf-stage-popover) button,
-.audit-table .audit-detail-row td:last-child {
+:is(.completion-groups, .tracking-item-list) button {
   text-align: left;
 }
 .band-rank,
@@ -1408,14 +1321,12 @@ textarea {
 .tracking-row-field-header,
 .wf-code-preview,
 .wf-modal-tabbar,
-.audit-detail-row td,
 .collab-inline-field input,
 .data-table th,
 .policy-ban-banner-tip code,
 .table-totals-row td,
 .wf-hook-input-row input:not([type="checkbox"]),
-.data-table.tracking-table thead th,
-.audit-table .audit-detail-row td:last-child {
+.data-table.tracking-table thead th {
   background: var(--surface-sunk);
 }
 .cross-region-policy-cell,
@@ -1428,7 +1339,6 @@ textarea {
 .inf-fleet-metric,
 .inf-spec-cell,
 .parsed-tool-def-card,
-.quota-empty-compact,
 .reclaim-banner-copy,
 .wf-axis-cell,
 .wf-issues-banner,
@@ -1440,7 +1350,6 @@ textarea {
   flex-direction: column;
   gap: 4px;
 }
-.collab-activity-label,
 .collab-sharing-label,
 .dock-history-heading,
 .dock-picker-group,
@@ -1453,15 +1362,12 @@ textarea {
 .inf-topbar-label,
 .nav-label,
 .pool-credentials-label,
-.quota-project-label,
 .inf-spec-cell dt,
 .tracking-row-meta-item dt,
-:is(.audit-detail, .environment-switcher) small {
+:is(.environment-switcher) small {
   color: var(--text-faint);
   font-size: var(--text-3xs);
 }
-.action-name,
-.completion-card-index,
 .dock-history-open,
 .error-card-summary,
 .eval-harbor-head,
@@ -1474,7 +1380,7 @@ textarea {
 .wf-lineage-node-btn strong,
 :is(.collab-inline-field, .project-custom-form) input,
 :is(.environment-switcher, .tier-cell) select,
-:is(.policy-callout, .reclaim-strip-identity, .resource-row-heading, .topology-region-label) strong {
+:is(.policy-callout, .reclaim-strip-identity, .resource-row-heading) strong {
   color: var(--text);
   font-size: var(--text-xs);
 }
@@ -1492,8 +1398,6 @@ textarea {
 }
 .button-ghost,
 .button-secondary,
-.collab-live-run-meta,
-.completion-card-preview-text,
 .completion-reward-zero,
 .confirm-consequence,
 .dock-card-confirm,
@@ -1517,7 +1421,7 @@ textarea {
 .tracking-meta-action,
 .checkbox-field small,
 .research-card-facts dd,
-:is(.audit-detail, .auth-panel, .dock-tool-detail, .storage-check-verdict) p,
+:is(.auth-panel, .dock-tool-detail, .storage-check-verdict) p,
 .attachment-steps li small,
 .research-heading .research-goal,
 .environment-switcher select:disabled {
@@ -1526,7 +1430,6 @@ textarea {
 .page-title,
 .activity-detail,
 .claude-code-status,
-.completion-card-preview-text,
 .detail-wait-banner,
 .dock-bubble,
 .inf-chart-readout,
@@ -1545,7 +1448,6 @@ textarea {
 :is(.dock-composer, .field) textarea,
 :is(.empty-state, .page-state) span,
 :is(.field, .search-field) input,
-.quota-empty-compact strong,
 .select-field input[type="number"] {
   font-size: var(--text-sm);
 }
@@ -1568,8 +1470,7 @@ textarea {
 :is(.environment-switcher, .field) select,
 .allocation-item .status-badge,
 .run-heading h2 .status-badge,
-.stage-node .stage-duration > span,
-.stage-notable > span:last-child {
+.stage-node .stage-duration > span {
   font-weight: 500;
 }
 .eval-bench-desc {
@@ -1582,7 +1483,6 @@ textarea {
 .completion-groups .completion-group-snippet {
   line-height: 1.4;
 }
-.cell-card-error,
 .dock-card-title,
 .dock-picker-option,
 .error-card-badge-val,
@@ -1595,13 +1495,11 @@ textarea {
 .run-heading h2,
 .run-kv dt,
 .tracking-meta > span,
-:is(.audit-detail, .log-line) code,
+:is(.log-line) code,
 :is(.definition-grid, .research-card-facts, .runtime-list, .storage-kv, .tracking-row-meta-item) dd {
   overflow-wrap: anywhere;
 }
 .activity-row,
-.audit-detail,
-.audit-table,
 .bar-values,
 .collab-notes-heading,
 .collab-notes-toggle,
@@ -1613,7 +1511,6 @@ textarea {
 .dock-starters,
 .drawer-scrim,
 .eval-progress-track,
-.governance-row-error,
 .inf-chart-svg,
 .line-chart,
 .line-chart-wrap,
@@ -1668,10 +1565,9 @@ textarea {
 .reclaim-banner-icon,
 .run-sub-meta,
 .wf-param-help,
-.audit-detail code,
 .cell-stat-row strong,
 .dock-note > svg,
-:is(.alert-item, .audit-detail, .detail-title-row, .modal-header) p,
+:is(.alert-item, .detail-title-row, .modal-header) p,
 :is(.alert-item, .timeline-list) small,
 .md li + li {
   margin-top: 2px;
@@ -1681,7 +1577,6 @@ textarea {
 }
 .auth-panel,
 .budget-card,
-.completion-card,
 .eval-bench-card,
 .eval-metric-card,
 .experiment-subject-pill,
@@ -1716,13 +1611,11 @@ textarea {
 .policy-ban-banner-icon,
 .reclaim-banner-icon,
 .run-pinned-star,
-.switch-control,
-.audit-table td:last-child .status-badge {
+.switch-control {
   display: inline-flex;
 }
 .actor-tile,
 .avatar,
-.collab-live-run-meta,
 .collab-researcher-live,
 .completion-pass-badge,
 .eval-bench-desc,
@@ -1764,7 +1657,6 @@ textarea {
   gap: 6px;
 }
 .activity-row,
-.cell-card-error,
 .checkbox-field,
 .error-card-head,
 .eval-bench-card-top,
@@ -1780,7 +1672,6 @@ textarea {
 .reclaim-banner-top,
 .submission-acknowledgement,
 .system-health,
-.wf-card-top,
 .wf-inspector-header,
 .wf-item-card {
   align-items: flex-start;
@@ -1801,7 +1692,6 @@ textarea {
 .wf-item-card,
 .wf-lineage-node,
 .wf-lineage-shell,
-.wf-stage-popover,
 .wf-studio-inspector,
 .field textarea {
   background: var(--surface);
@@ -1820,7 +1710,6 @@ textarea {
 .tracking-clear-inline,
 .wf-drawer-toggle,
 .field-hint a,
-.stage-now strong,
 :is(.dock-empty, .dock-note, .dock-title, .dock-welcome, .policy-callout) > svg,
 .histogram-key-item-active .chart-key-leaf,
 .metric-subgroup-pill-active .metric-subgroup-count,
@@ -1828,16 +1717,15 @@ textarea {
 .stage-active .stage-icon,
 .wf-pill-clickable:hover,
 :is(.log-repeat-pill, .status-chip-active, .tracking-row-field-toggle, .wf-card-title-btn):hover,
-.table-primary-link:hover strong,
-.completion-card-toggle:hover .completion-card-index {
+.table-primary-link:hover strong {
   color: var(--accent-fg);
 }
 .dock-picker-button[aria-expanded="true"],
 .tab-active .run-tab-count,
-:is(.collab-live-run-card, .collab-researcher-chip, .dock-picker-button, .dock-starter, .eval-bench-card):hover,
+:is(.dock-picker-button, .dock-starter, .eval-bench-card):hover,
 :is(.dock-composer, .search-field, .select-field):focus-within,
 :is(.eval-preset-card, .eval-source-card, .log-repeat-pill, .preset-card, .status-chip-active):hover,
-:is(.topology-node, .tracking-inspect-btn, .wf-pill-clickable):hover,
+:is(.tracking-inspect-btn, .wf-pill-clickable):hover,
 :is(.dock-history-rename input, .field select, .field textarea):focus,
 .tracking-table-row:hover .tracking-inspect-btn,
 :is(.project-pill, .project-pill-active):hover:not(:disabled) {
@@ -1867,7 +1755,6 @@ textarea {
 .page-title h1,
 .run-kv dt,
 .storage-card-head h3,
-.table-progress small,
 .wf-node-line em,
 .tracking-item-list button small,
 .dock-send:disabled,
@@ -1877,7 +1764,6 @@ textarea {
 .switch-control > span:nth-child(2) {
   position: absolute;
 }
-.completion-card-toggle,
 .drawer-scrim,
 .modal-scrim,
 .parsed-inline-link,
@@ -1912,7 +1798,6 @@ textarea {
 }
 .sidebar,
 .assistant-dock,
-.budget-cell,
 .cell-card,
 .compare-metric-cell,
 .dock-message,
@@ -1938,7 +1823,6 @@ textarea {
 .wf-diff-rows,
 .wf-modal-studio-wrap,
 .wf-node-lines,
-.wf-stage-popover,
 .workload-primary {
   display: flex;
   flex-direction: column;
@@ -1952,7 +1836,7 @@ textarea {
 .row-expanded,
 .wf-issue-path,
 .wf-pill,
-:is(.activity-row, .cell-card, .collab-live-run-card, .dock-history-item, .histogram-group-toggle):hover,
+:is(.activity-row, .cell-card, .dock-history-item, .histogram-group-toggle):hover,
 :is(.log-line, .metric-group-toggle, .profile-button, .reclaim-overview-row, .status-chip):hover,
 :is(.parsed-problem-content .md, .parsed-prose .md) code,
 :is(.timeline-list li, .tracking-item-list button):hover,
@@ -1970,7 +1854,7 @@ textarea {
 .status-chip,
 .wf-modal-tab,
 .dock-thinking > button,
-:is(.segmented, .tabs, .wf-stage-popover) button,
+:is(.segmented, .tabs) button,
 .tracking-live-state::before,
 .collab-notes-panel:has(.collab-notes-toggle) .panel-header {
   background: transparent;
@@ -2069,11 +1953,8 @@ textarea {
 .tracker-empty,
 .u-select,
 .wf-lineage-selection-pill,
-.wf-origin-banner,
-.completion-matrix-row-open td,
-:is(.collab-researcher-chip, .compact-workload, .histogram-show-more, .log-jump-bottom):hover,
-:is(.log-toggle-chip-active, .metric-subgroup-pill-active, .preset-card, .topology-node):hover,
-.wf-stage-popover button:hover,
+:is(.compact-workload, .histogram-show-more, .log-jump-bottom):hover,
+:is(.log-toggle-chip-active, .metric-subgroup-pill-active, .preset-card):hover,
 .data-table tbody tr.row-clickable:hover,
 .data-table.tracking-table tbody tr.tracking-table-row-active {
   background: var(--accent-soft);
@@ -2092,8 +1973,7 @@ textarea {
 .storage-check-verdict,
 .tracking-row-field-pre,
 .wf-code-editor,
-.wf-code-preview,
-.wf-origin-banner {
+.wf-code-preview {
   font-size: var(--text-xs);
   padding: 10px 12px;
 }
@@ -2133,7 +2013,6 @@ textarea {
 .run-tags,
 .search-field,
 .select-field,
-.stage-ticks,
 .wf-item-card-actions,
 .stage-node .stage-icon {
   align-items: center;
@@ -2147,11 +2026,10 @@ textarea {
   flex: 1;
 }
 .rollout-controls input,
-:is(.stage-ticks, .submission-acknowledgement) > span {
+:is(.submission-acknowledgement) > span {
   flex: 1;
 }
-.nav-item > span:first-of-type,
-.stage-notable > span:nth-child(2) {
+.nav-item > span:first-of-type {
   flex: 1;
 }
 .bar-values,
@@ -2169,8 +2047,7 @@ textarea {
 .segmented,
 .stage-bar,
 .tabs,
-.timeline-rail,
-.budget-cell > .budget-figure {
+.timeline-rail {
   display: flex;
 }
 .brand-name,
@@ -2217,7 +2094,6 @@ textarea {
 .budget-card-list,
 .cell-card-heading,
 .collab-form-row,
-.collab-live-runs-row,
 .eval-bench-grid,
 .eval-metrics-grid,
 .eval-preset-grid,
@@ -2228,13 +2104,10 @@ textarea {
 .inf-env-row,
 .inf-grid-2,
 .inf-grid-3,
-.inf-grid-4,
 .wf-param-row,
 .log-expanded-item,
 .metric-grid,
-.mini-progress,
 .parsed-tools-catalog,
-.topology-node,
 .tracking-row-meta-grid,
 .priority-band-list li,
 :is(.research-card-facts, .storage-kv) > div {
@@ -2291,7 +2164,6 @@ textarea {
 .completion-workspace .completion-groups {
   overflow-y: auto;
 }
-.collab-live-runs-row,
 .completion-groups,
 .eval-bench-grid,
 .eval-preset-grid,
@@ -2314,7 +2186,6 @@ textarea {
 .inf-section,
 .inf-topbar,
 .parsed-prompt-card,
-.quota-empty-compact,
 .run-index-errors,
 .run-panel-empty,
 .tracking-row-dialog-body,
@@ -2328,7 +2199,6 @@ textarea {
   align-items: flex-start;
 }
 .cell-card-footer,
-.completion-card-preview,
 .detail-heading,
 .exp-detail-header-top,
 .fleet-init-meta,
@@ -2346,7 +2216,6 @@ textarea {
 .experiment-card-target,
 .log-jump-bottom,
 .parsed-tool-param-bar,
-.topology-region,
 .tracking-row-field-pre,
 .wf-graph-toolbar,
 .wf-inline-composer,
@@ -2392,7 +2261,6 @@ textarea {
 }
 .budget-card-meta,
 .compare-run-chips,
-.completion-card-rewards,
 .exp-researcher-stats,
 .governance-compact-row,
 .reward-pills,
@@ -2425,7 +2293,6 @@ textarea {
 .quota-honesty-note,
 .wf-aux-row,
 .wf-bound-hooks-note,
-.wf-card-actions,
 .wf-hook-inputs-grid {
   border-top: 1px solid var(--hairline);
 }
@@ -2434,12 +2301,10 @@ textarea {
 .eval-kickoff-footer,
 .experiment-card-footer,
 .wf-bound-hooks-note,
-.wf-card-actions,
 .wf-schema-builder {
   padding-top: 8px;
 }
 .allocation-grid,
-.audit-detail,
 .cell-grid,
 .eval-raw-grid,
 .form-grid-inline-action,
@@ -2452,11 +2317,9 @@ textarea {
 .research-meters,
 .rollout-layout,
 .run-chart-grid,
-.run-panels,
 .run-stats,
 .stage-pipeline,
 .storage-grid,
-.topology-regions,
 .run-kv > div,
 .timeline-list li,
 :is(.cell-stat-row, .submission-acknowledgement) > span,
@@ -2471,7 +2334,6 @@ textarea {
 .inf-charts-grid,
 .inf-grid-2,
 .run-chart-grid,
-.run-panels,
 .storage-grid,
 .wf-diff-body,
 .wf-dual-input {
@@ -2507,7 +2369,6 @@ textarea {
 .policy-callout,
 .sidebar-footer,
 .stage-bar-note,
-.stage-notables,
 .wf-code-preview,
 .wf-schema-builder,
 .research-notes li {
@@ -2536,7 +2397,6 @@ textarea {
   background: var(--bg);
   border: 1px solid var(--border);
 }
-.completion-card-head,
 .metric-group-pagination,
 .parsed-tool-head,
 .preset-card,
@@ -2563,20 +2423,15 @@ textarea {
 .allocation-grid,
 .cell-grid,
 .rollout-layout,
-.run-chart-grid,
-.run-panels,
-.stage-ticks > span {
+.run-chart-grid {
   background: var(--border);
 }
-.collab-researcher-chips,
 .compare-group-chips,
 .error-card-badges,
 .experiments-subject-bar,
 .inf-endpoint-meta,
 .inf-spec-strip,
 .parsed-tool-kv-row,
-.wf-card-actions,
-.wf-card-meta,
 .wf-chip-row,
 .wf-mode-strip,
 .runtime-list dd {
@@ -2593,10 +2448,7 @@ textarea {
 .histogram-heatmap,
 .stage-bar-legend,
 .stage-bar-note,
-.stage-notables,
-.stage-now,
 .timeline-marker,
-.topology-cell-row,
 .tracking-item-list,
 .tracking-media,
 .wf-preview-panel,
@@ -2612,7 +2464,6 @@ textarea {
 .line-chart-hover,
 .log-jump-bottom,
 .wf-lineage-selection-pill,
-.wf-origin-banner,
 .wf-preview-panel,
 .wf-save-panel {
   border: 1px solid var(--accent-line);
@@ -2642,7 +2493,6 @@ textarea {
 }
 .budget-card-footer,
 .budget-card-meta,
-.cell-card-error-wrap,
 .dock-starters,
 .error-card-details-body,
 .form-note,
@@ -2675,10 +2525,9 @@ textarea {
 }
 .cell-card-badges,
 .collab-sharing-actions,
-.completion-card-toggle,
 .log-progress-inline,
 .tracking-row-field-actions,
-:is(.eval-kickoff-banner, .wf-origin-banner) > span {
+:is(.eval-kickoff-banner) > span {
   align-items: center;
   display: inline-flex;
   flex-wrap: wrap;
@@ -2753,23 +2602,20 @@ textarea {
   gap: 4px;
 }
 .alert-count,
-.completion-adv-pill,
-.completion-reward-pill,
 .error-card-badge,
 .parsed-tool-kv-chip,
 .policy-ban-badge,
 .pool-credential-pill,
 .reclaim-policy-chip,
 .wf-issue-path,
-.wf-origin-chip,
-.detail-wait-banner > .detail-wait-age {
+.wf-origin-chip {
   font-size: var(--text-2xs);
   padding: 2px 6px;
 }
 .reclaim-policy-requeue {
   color: var(--ok);
 }
-:is(.stage-now-done, .submission-acknowledgement) strong {
+:is(.submission-acknowledgement) strong {
   color: var(--ok);
 }
 .reclaim-policy-inline.reclaim-policy-requeue {
@@ -2808,7 +2654,6 @@ textarea {
   font-size: var(--text-3xs);
   padding: 2px 6px;
 }
-.completion-card-index,
 .eval-flow-num,
 .eval-metric-score,
 .eval-step-badge,
@@ -2900,7 +2745,7 @@ textarea {
 .wf-health-pill,
 .fleet-init-yaml h3,
 .storage-card-head h3,
-:is(.allocation-item, .resource-cell, .storage-command-meta, .system-health, .topology-node) strong,
+:is(.allocation-item, .resource-cell, .storage-command-meta, .system-health) strong,
 .stage-node .stage-label {
   font-size: var(--text-xs);
   font-weight: 600;
@@ -2918,7 +2763,6 @@ textarea {
   color: var(--amber);
   padding: 2px 6px;
 }
-.cell-card-error,
 .compare-diff-pill,
 .detail-wait-banner,
 .eval-harbor-box,
@@ -2931,7 +2775,7 @@ textarea {
 .reclaim-policy-chip,
 .chart-cell-heading h4,
 .tracking-row-dialog-title h2,
-:is(.cell-card-error, .discovered-scope) strong,
+:is(.discovered-scope) strong,
 .tabs .tab-active {
   color: var(--text);
   font-weight: 600;
@@ -2976,8 +2820,6 @@ textarea {
 .metric-figure,
 .resource-row-detail,
 .resource-row-heading,
-.stage-notable,
-.stage-now,
 .timeline-heading,
 :is(.panel-header, .section-toolbar) > div {
   align-items: baseline;
@@ -2988,8 +2830,7 @@ textarea {
 .histogram-show-more,
 .metric-group-toggle,
 .parsed-block-toggle,
-.parsed-turn-head,
-.topology-node {
+.parsed-turn-head {
   padding: 8px 10px;
   text-align: left;
   width: 100%;
@@ -3005,14 +2846,9 @@ textarea {
 .metric-dot,
 .status-dot,
 .step-picker-dot,
-.topology-node-state,
-:is(.log-follow-state, .tracking-live-state)::before,
-.stage-notable > span:first-child {
+:is(.log-follow-state, .tracking-live-state)::before {
   height: 6px;
   width: 6px;
-}
-.stage-notable > span:first-child {
-  background: var(--text-soft);
 }
 .usage-bar-guarantee-mark,
 .advantage-bar::before {
@@ -3054,8 +2890,7 @@ textarea {
   height: 7px;
   width: 7px;
 }
-.eval-progress,
-.stage-ticks > span {
+.eval-progress {
   height: 4px;
 }
 .allocation-ready {
@@ -3072,7 +2907,6 @@ textarea {
 }
 .error-card-summary,
 .policy-ban-banner-detail,
-.audit-detail p,
 .dock-thinking > p,
 .data-table.tracking-table td.tracking-cell-medium {
   line-height: 1.5;
@@ -3122,7 +2956,6 @@ textarea {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.code-block,
 .error-card-raw,
 .parsed-code-pre,
 .research-job-spec-pre,
@@ -3205,7 +3038,6 @@ textarea {
   resize: vertical;
   width: 100%;
 }
-.completion-card-preview-text,
 .parsed-problem-content,
 .parsed-prose,
 .parsed-system-text,
@@ -3228,8 +3060,6 @@ textarea {
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
-.completion-card-preview-text,
-.completion-card-toggle,
 .log-progress-inline,
 .parsed-block-preview,
 .parsed-tool-resp-toggle,
@@ -3268,7 +3098,6 @@ textarea {
 }
 .attachment-snippet,
 .collab-sharing-bar,
-.quota-source-meta,
 .reclaim-overview-row,
 .reclaim-strip-row,
 .storage-command-row,
@@ -3281,8 +3110,7 @@ textarea {
 .provider-row-main,
 .reclaim-strip-identity,
 .storage-command-meta,
-.wf-lineage-node-btn,
-.topology-node span:last-child {
+.wf-lineage-node-btn {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3298,7 +3126,6 @@ textarea {
   min-width: 0;
 }
 .stage-bar-wrap,
-.stage-ledger,
 .stage-pipeline {
   padding: 16px 14px 15px;
 }
@@ -3306,10 +3133,9 @@ textarea {
 .allocation-item,
 .md-hr,
 .metric-group-toggle,
-.topology-region,
 .dock-thinking > button,
 .modal fieldset,
-:is(.segmented, .tabs, .wf-stage-popover) button,
+:is(.segmented, .tabs) button,
 .metric-group-body > .run-chart-grid {
   border: 0;
 }
@@ -3318,8 +3144,7 @@ textarea {
   min-width: 0;
   padding: 3px 7px;
 }
-.allocation-item,
-.topology-node {
+.allocation-item {
   grid-template-columns: 8px minmax(0, 1fr);
 }
 .inline-error,
@@ -3431,8 +3256,7 @@ textarea {
 }
 .dock-send,
 .wf-inspector-icon,
-.topbar-actions > .icon-button,
-.audit-table th:first-child {
+.topbar-actions > .icon-button {
   width: 28px;
 }
 :is(.empty-state, .page-state) span {
@@ -3476,12 +3300,8 @@ textarea {
 .run-stats dd {
   width: fit-content;
 }
-.collab-step-field input,
-.audit-table th:nth-child(6) {
+.collab-step-field input {
   width: 96px;
-}
-.audit-table th:nth-child(3) {
-  width: 250px;
 }
 :is(.panel-header > .filter-group, .section-toolbar > .filter-group) .search-field {
   width: 210px;
@@ -3628,16 +3448,14 @@ textarea {
 .step-picker-empty {
   grid-column: 1 / -1;
 }
-.step-picker-range,
-.table-progress {
+.step-picker-range {
   width: 110px;
 }
 .rail-toggle,
 .step-picker-arrow {
   width: 24px;
 }
-.episode-return,
-.inf-span-2 {
+.episode-return {
   grid-column: span 2;
 }
 .budget-card-list,
@@ -3648,8 +3466,7 @@ textarea {
 .histogram-browser-search {
   padding: 8px;
 }
-.stage-bar-note,
-.stage-notables {
+.stage-bar-note {
   padding-top: 11px;
 }
 .dock-empty,
@@ -3831,94 +3648,6 @@ textarea {
 .attachment-steps {
   padding-left: 24px;
 }
-.audit-detail {
-  gap: 12px 20px;
-  grid-template-columns: minmax(180px, 1.4fr) minmax(240px, 1.8fr) minmax(110px, 0.7fr) minmax(180px, 1.1fr);
-  padding: 6px 8px 10px 4px;
-}
-.audit-detail > div {
-  display: grid;
-  align-content: start;
-  gap: 4px;
-}
-@container (max-width: 980px) {
-  .data-table.audit-table,
-  .audit-table tbody,
-  .audit-table .audit-detail-row,
-  .audit-table .audit-detail-row td:last-child {
-    height: auto;
-    display: block;
-    min-width: 0;
-    width: 100%;
-    max-width: none;
-  }
-  .audit-table thead,
-  .audit-table .audit-detail-row td:first-child {
-    display: none;
-  }
-  .audit-table .clickable-row {
-    display: grid;
-    grid-template-columns: 28px minmax(0, 1fr) auto;
-    gap: 6px;
-    padding: 12px;
-    border-bottom: 1px solid var(--border);
-  }
-  .audit-table .clickable-row td:nth-child(n) {
-    border: 0;
-    padding: 0;
-    max-width: none;
-    min-width: 0;
-    white-space: normal;
-    height: auto;
-    text-align: left;
-    overflow-wrap: anywhere;
-  }
-  .audit-table .clickable-row td:first-child {
-    grid-column: 1;
-    grid-row: 1/3;
-  }
-  .audit-table .clickable-row td:nth-child(3) {
-    grid-column: 2/-1;
-    grid-row: 1;
-  }
-  .audit-table .clickable-row td:nth-child(2) {
-    grid-column: 2;
-    grid-row: 2;
-  }
-  .audit-table .clickable-row td:nth-child(7) {
-    grid-column: 3;
-    grid-row: 2;
-  }
-  .audit-table .clickable-row td:nth-child(n + 4):nth-child(-n + 6) {
-    grid-column: 2/-1;
-  }
-  .audit-table td[data-label]::before {
-    content: attr(data-label) " ";
-    color: var(--text-muted);
-    font-family: var(--sans);
-  }
-  .audit-table .audit-target-cell .text-button {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .audit-detail {
-    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .audit-detail > div:first-child {
-    grid-column: 1 / -1;
-  }
-}
-.audit-table td:first-child {
-  padding-right: 0;
-}
-.audit-table th:nth-child(2) {
-  width: 126px;
-}
-.audit-table th:nth-child(4) {
-  width: 145px;
-}
 .auth-divider {
   display: flex;
   align-items: center;
@@ -3960,9 +3689,6 @@ textarea {
 }
 .brand-row {
   padding: 0 12px 0 14px;
-}
-.budget-cell {
-  width: 132px;
 }
 .budget-list-section .budget-card-list {
   display: flex;
@@ -4041,15 +3767,8 @@ textarea {
 .checkbox-field {
   min-height: 46px;
 }
-.code-block {
-  margin: 4px 14px 12px;
-  padding: 11px 44px 11px 12px;
-}
 .collab-metric-ref-badge {
   border: 1px solid var(--blue-line);
-}
-.collab-researcher-chip {
-  padding: 3px 8px;
 }
 .compact-workload {
   grid-template-columns: minmax(180px, 1.4fr) 130px minmax(100px, 0.7fr) 18px;
@@ -4166,15 +3885,21 @@ textarea {
   padding: 10px;
 }
 .environment-switcher label {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
   color: var(--text-muted);
 }
+/* The icon sits in the select's padding, so its border, focus ring and click area include it. */
+.environment-switcher label > svg {
+  position: absolute;
+  left: 8px;
+  pointer-events: none;
+}
 .environment-switcher select {
-  padding: 0 24px 0 8px;
+  padding: 0 24px 0 31px;
   min-width: 0;
-  max-width: min(28vw, 320px);
+  max-width: calc(min(28vw, 320px) + 21px);
   width: auto;
   height: var(--control);
   font-size: var(--text-sm);
@@ -4299,9 +4024,6 @@ textarea {
 }
 .metric-grid {
   grid-template-columns: repeat(5, minmax(0, 1fr));
-}
-.mini-progress {
-  grid-template-columns: 1fr 30px;
 }
 .modal legend {
   padding: 0 0 8px;
@@ -4463,9 +4185,6 @@ textarea {
   min-width: 120px;
   padding: 0 26px 0 9px;
 }
-.settings-section-anchor {
-  scroll-margin-top: calc(var(--topbar) + 52px);
-}
 .sidebar-nav {
   padding: var(--space-1) var(--space-3) var(--space-3);
 }
@@ -4579,9 +4298,6 @@ textarea {
 .stage-pipeline {
   grid-template-columns: repeat(8, minmax(0, 1fr));
 }
-.stage-ticks > .stage-tick-active {
-  animation: blip 1.4s ease-in-out infinite;
-}
 .status-chip-dot {
   flex: 0 0 5px;
   width: 5px;
@@ -4657,12 +4373,6 @@ textarea {
   padding: 0 var(--space-4) 0 var(--space-5);
   z-index: 20;
 }
-.topology-region {
-  padding: 12px 14px 13px;
-}
-.topology-regions {
-  grid-template-columns: repeat(3, minmax(min(240px, 100%), 1fr));
-}
 .tracking-banner {
   border: 1px solid var(--amber);
 }
@@ -4709,7 +4419,6 @@ textarea {
 }
 .button-secondary,
 .collab-vis-private,
-.completion-card-expanded,
 .run-tag-overflow {
   border-color: var(--border-strong);
 }
@@ -4761,7 +4470,6 @@ textarea {
 }
 .dock-picker-popover,
 .timeline-panel,
-.completion-card-body.completion-response,
 [aria-label="Why cost is not reported"] .panel-note,
 .data-table.tracking-table td {
   max-width: none;
@@ -4775,7 +4483,6 @@ textarea {
 .data-table .numeric,
 .data-table .align-right,
 .data-table :is(td.numeric, th.numeric),
-:is(.audit-table td, .audit-table th):last-child,
 .data-table.tracking-table td.tracking-cell-numeric {
   text-align: right;
 }
@@ -4804,8 +4511,7 @@ textarea {
   min-width: 108px;
   padding: 0 24px 0 8px;
 }
-.advantage-bar,
-.audit-table th:last-child {
+.advantage-bar {
   width: 84px;
 }
 .eval-bench-card-selected,
@@ -4817,7 +4523,6 @@ textarea {
   border-color: var(--ok-line);
 }
 .badge-tag-ok,
-.completion-adv-pos,
 .eval-check-dot-active,
 .log-level-prog,
 .parsed-exit-ok,
@@ -4843,9 +4548,6 @@ textarea {
 .fleet-init-yaml ul {
   margin: 6px 0 0;
   padding-left: 18px;
-}
-.collab-live-run-card {
-  border-left: 2px solid var(--ok);
 }
 .log-level-empty {
   padding-left: 16px;
@@ -4884,8 +4586,7 @@ textarea {
   padding: var(--space-1) var(--space-3);
 }
 .activity-row,
-.data-table td,
-.wf-stage-popover button {
+.data-table td {
   border-bottom: 1px solid var(--hairline);
 }
 .field input {
@@ -4909,9 +4610,6 @@ textarea {
 .data-table th,
 .modal-footer .button {
   padding: 0 12px;
-}
-.completion-matrix-table {
-  min-width: 680px;
 }
 .dock-card,
 .dock-history-item-active,
@@ -4946,7 +4644,6 @@ textarea {
   min-width: 112px;
 }
 .allocation-grid,
-.inf-grid-4,
 .metric-grid-four,
 .step-picker-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -5094,12 +4791,6 @@ textarea {
   margin-top: 3px;
   color: var(--text-muted);
   font-size: var(--text-2xs);
-}
-.workloads-table :is(.table-progress, .budget-cell, .budget-figure) {
-  width: 100%;
-  min-width: 0;
-  max-width: 150px;
-  flex-wrap: wrap;
 }
 .workloads-table .reclaim-badge,
 .workloads-table .policy-ban-badge {
@@ -5289,7 +4980,6 @@ textarea {
   border: 1px solid var(--border);
 }
 .button-danger-outline,
-.completion-adv-neg,
 .detail-wait-banner-bad,
 .error-card-danger,
 .inf-button-danger-quiet,

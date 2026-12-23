@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import typing as tp
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime
+from functools import lru_cache
 
 from eyvan._internal.compat import UTC
 from eyvan._internal.json_types import JsonObject, JsonValue, is_json_object
@@ -29,6 +32,7 @@ from eyvan.capacity.drivers.base import (
 )
 from eyvan.capacity.fleet_state import FleetCellRecord, FleetStateSchemaError, FleetStateStore
 from eyvan.capacity.providers.gcp.native_worker_ingress import (
+    GcloudNativeWorkerPublicIngress,
     ensure_public_ingress_ports,
     normalize_public_ingress_ports,
     public_ingress_ports_from_metadata,
@@ -36,7 +40,9 @@ from eyvan.capacity.providers.gcp.native_worker_ingress import (
 from eyvan.capacity.providers.gcp.tpu_nodes import (
     ATTACH_CAPACITY_BACKEND,
     ENDPOINT_MODES,
+    GCLOUD_ACCOUNT_PATTERN,
     OPTION_ENDPOINT_MODE,
+    OPTION_GCLOUD_ACCOUNT,
     OPTION_NODE_ID,
     OPTION_NODE_NAME,
     OPTION_SSH_ENTRY,
@@ -59,6 +65,17 @@ logger = logging.getLogger(__name__)
 _PROVISIONING = frozenset({"CREATING", "STARTING", "RESTARTING", "REPAIRING", "REIMAGING", "UNHIDING"})
 _TERMINAL = frozenset({"STOPPED", "STOPPING", "TERMINATED", "DELETING", "HIDING", "HIDDEN"})
 _MAX_SSH_READERS = 128
+
+
+def _gcloud_account(options: tp.Mapping[str, JsonValue]) -> str | None:
+    if OPTION_GCLOUD_ACCOUNT not in options:
+        return None
+    account = options[OPTION_GCLOUD_ACCOUNT]
+    if not isinstance(account, str) or not re.fullmatch(GCLOUD_ACCOUNT_PATTERN, account):
+        raise ValueError("gcp-attach gcloud_account must be a valid email address")
+    if options.get(OPTION_SSH_ENTRY) is not None:
+        raise ValueError("gcp-attach gcloud_account cannot be used with ssh_entry")
+    return account
 
 
 class TpuNodeReader(tp.Protocol):
@@ -89,6 +106,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             raise ValueError("native_worker_port must be a TCP port between 1 and 65535")
         super().__init__(state)
         self.api = api or TpuNodeApi()
+        # Reuse each login's in-memory bearer cache without changing the default reader.
+        self._account_api = lru_cache(maxsize=128)(TpuNodeApi.for_account)
         self.supports_exec = EyvanSettings.from_env().capacity_supports_exec if supports_exec is None else supports_exec
         self.native_worker_port = native_worker_port
         self.ssh_reader_factory = ssh_reader_factory or (lambda entry: SshTpuNodeReader(entry))
@@ -113,6 +132,8 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
     @staticmethod
     def _access_options(options: tp.Mapping[str, JsonValue], mode: str) -> JsonObject:
         access: JsonObject = {}
+        if (account := _gcloud_account(options)) is not None:
+            access[OPTION_GCLOUD_ACCOUNT] = account
         if (entry := options.get(OPTION_SSH_ENTRY)) is not None:
             if not isinstance(entry, str):
                 raise ValueError("gcp-attach ssh_entry must be an SSH destination string")
@@ -167,9 +188,9 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
                 raise ValueError(f"gcp-attach supports a single TPU slice only ({field_name}=1)")
         return project, zone, accelerator, capacity_class, name, node_id, mode
 
-    def _reader(self, entry: str | None) -> TpuNodeReader:
+    def _reader(self, entry: str | None, account: str | None) -> TpuNodeReader:
         if entry is None:
-            return self.api
+            return self.api if account is None else self._account_api(account)
         if (reader := self._ssh_readers.get(entry)) is not None:
             self._ssh_readers.move_to_end(entry)
             return reader
@@ -178,9 +199,12 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             self._ssh_readers.popitem(last=False)
         return reader
 
-    def _node(self, project: str, zone: str, name: str, entry: str | None = None) -> TpuNode | None:
+    def _node(self, project: str, zone: str, name: str, access: tp.Mapping[str, JsonValue]) -> TpuNode | None:
+        entry = access.get(OPTION_SSH_ENTRY)
+        if entry is not None and not isinstance(entry, str):
+            raise FleetStateSchemaError("attached cell has an invalid ssh_entry")
         try:
-            return self._reader(entry).get_node(project, zone, name)
+            return self._reader(entry, _gcloud_account(access)).get_node(project, zone, name)
         except TpuApiError as exc:
             diag = (
                 "could not read attached TPU node"
@@ -205,7 +229,7 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             str(record.project),
             str(record.zone),
             str(record.metadata[OPTION_NODE_NAME]),
-            tp.cast("str | None", record.metadata.get(OPTION_SSH_ENTRY)),
+            record.metadata,
         )
 
     @staticmethod
@@ -244,6 +268,7 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             "tpu_config": {"node_count": 1, "accelerator_type": record.accelerator_type},
             "native_worker_endpoints": [],
         }
+        metadata.pop(OPTION_GCLOUD_ACCOUNT, None)
         attach_accelerator_metadata(metadata, record.accelerator_type)
         return metadata
 
@@ -359,6 +384,9 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
         if ingress is None or not isinstance(tag, str) or tag not in node.tags or not self._is_public_api_claim(record):
             return
         try:
+            if isinstance(ingress, GcloudNativeWorkerPublicIngress) and (account := _gcloud_account(record.metadata)):
+                runner = ingress.runner
+                ingress = replace(ingress, runner=lambda args: runner((*args, f"--account={account}")))
             ensure_public_ingress_ports(ingress, project=str(record.project), network=node.network, ports=ports)
         except (CapacityProviderError, OSError, ValueError) as exc:
             logger.warning("attached cell %s %s ingress could not be ensured: %s", record.name, label, exc)
@@ -443,7 +471,7 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
             if (existing := self.state.get(cell_id)) is not None:
                 self._accept_mutation(existing, context)
             self._check_tombstone_fence(cell_id, context)
-        node = self._node(project, zone, name, tp.cast("str | None", access.get(OPTION_SSH_ENTRY)))
+        node = self._node(project, zone, name, access)
         if (
             mismatch := self._node_mismatch(
                 node,
@@ -483,7 +511,7 @@ class GcpAttachCapacityDriver(FencedCapacityDriverBase):
                         OPTION_ENDPOINT_MODE: mode,
                     }
                 )
-                for key in (OPTION_SSH_ENTRY, OPTION_TUNNEL_PORTS, OPTION_WORKER_PORT):
+                for key in (OPTION_GCLOUD_ACCOUNT, OPTION_SSH_ENTRY, OPTION_TUNNEL_PORTS, OPTION_WORKER_PORT):
                     if key in access:
                         record.metadata[key] = access[key]
                     else:

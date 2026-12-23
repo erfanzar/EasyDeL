@@ -271,9 +271,11 @@ describe("Audited RunsPage, RunCompletions, and RunRollouts edge cases", () => {
     const view = render(<RunsPage loadRuns={loadRuns} onOpenRun={() => {}} refreshRevision={0} />);
 
     expect(await screen.findByRole("button", { name: "agentflow-crashed" })).toBeDefined();
-    fireEvent.change(screen.getByRole("combobox", { name: "Run status" }), { target: { value: "crashed" } });
+    fireEvent.change(screen.getByRole("combobox", { name: "Run status" }), { target: { value: "failed" } });
     expect(screen.queryByRole("button", { name: base.name })).toBeNull();
-    expect(screen.getByRole("button", { name: "agentflow-crashed" })).toBeDefined();
+    // "Failed" covers crashed runs, and the row still shows the exact status.
+    const crashedRow = screen.getByRole("button", { name: "agentflow-crashed" }).closest("tr")!;
+    expect(within(crashedRow).getByText("Crashed")).toBeDefined();
 
     // Background refresh failure keeps the existing table visible with an inline warning!
     view.rerender(<RunsPage loadRuns={loadRuns} onOpenRun={() => {}} refreshRevision={1} />);

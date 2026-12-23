@@ -548,7 +548,7 @@ def test_bounded_caches_and_locks_do_not_leak_under_churn(tmp_path: Path, monkey
     # 4. GcpAttachCapacityDriver SSH reader pool is bounded.
     attach = GcpAttachCapacityDriver(FleetStateStore(LocalBackend(tmp_path / "attach.json")))
     for i in range(_MAX_SSH_READERS + 40):
-        attach._reader(f"user{i}@192.0.2.{(i % 250) + 1}")
+        attach._reader(f"user{i}@192.0.2.{(i % 250) + 1}", account=None)
     assert len(attach._ssh_readers) <= _MAX_SSH_READERS
 
     # 5. KubernetesCapacityDriver TTL caches are bounded.

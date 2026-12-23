@@ -6,7 +6,7 @@
 import * as Ic from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 
-import { groupShapeOffers, zonesForOffer } from "../lib/format";
+import { groupShapeOffers, podsHint, zonesForOffer } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { formatHookJson, JsonTextarea, parseHookJson } from "./easydel/hookJson";
@@ -203,10 +203,10 @@ export function WorkflowRerunDrawer({
       onClose={onClose}
       busy={launchAct.busy}
       testId="workflow-rerun-drawer"
-      scrimLabel="Close rerun drawer"
-      closeLabel="Close rerun dialog"
+      scrimLabel="Close launch drawer"
+      closeLabel="Close launch dialog"
       title={`Launch ${workflow.name}`}
-      subtitle="Launches under your project quota and policy with an automatic Idempotency-Key. Tweak hardware or custom Python hook inputs without creating a new revision."
+      subtitle="Changes here apply to this launch only. They do not create a new revision."
       onSubmit={(e) => void handleSubmit(e)}
       footer={
         <>
@@ -241,31 +241,32 @@ export function WorkflowRerunDrawer({
             ph: `${workflow.name}-v${version}`,
           })}
           {U.fieldSel("Hardware shape", f.offer, (offer) => patchF({ offer, zone: "" }), offerOpts, {
-            aria: "Rerun hardware shape",
+            aria: "Launch hardware shape",
             empty: "Choose hardware",
             required: true,
           })}
           {U.inp("Pods", f.pods, (v) => patchF({ pods: Math.max(1, Number(v) || 1) }), {
             cls: "field field-short",
-            aria: "Rerun pods",
+            aria: "Launch pods",
             type: "number",
             min: 1,
             max: 256,
+            hint: podsHint(f.offer.split("/", 2)[1], f.pods),
           })}
           {U.fieldSel(
             "Zone",
             f.zone,
             (zone) => patchF({ zone }),
             zones.map((z) => [z, `Pin to ${z}`]),
-            { aria: "Rerun zone", empty: "Wherever there is capacity", cls: "field field-short" },
+            { aria: "Launch zone", empty: "Wherever there is capacity", cls: "field field-short" },
           )}
-          {U.fieldSel("Priority band", f.priority, (v) => patchF({ priority: v as T.PriorityBand }), PRIORITIES, {
-            aria: "Rerun priority",
+          {U.fieldSel("Priority", f.priority, (v) => patchF({ priority: v as T.PriorityBand }), PRIORITIES, {
+            aria: "Launch priority",
             cls: "field field-short",
           })}
           {U.inp("Estimated duration (hours)", f.hours, (v) => patchF({ hours: Number(v) || 1 }), {
             cls: "field field-short",
-            aria: "Rerun estimated hours",
+            aria: "Launch estimated hours",
             type: "number",
             min: 0.25,
             step: 0.25,

@@ -237,9 +237,9 @@ describe("accepting an invite", () => {
   });
 });
 
-describe("the Settings route", () => {
-  it("serves team accounts under Settings and keeps old #/users links working", () => {
+describe("the Team route", () => {
+  it("serves team accounts under Team and keeps old #/users links working", () => {
     expect(parseRoute("#/settings")).toEqual({ section: "settings" });
-    expect(parseRoute("#/users")).toEqual({ section: "settings" });
+    expect(parseRoute("#/users")).toEqual({ section: "team" });
   });
 });

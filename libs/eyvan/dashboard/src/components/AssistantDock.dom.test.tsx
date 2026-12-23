@@ -228,6 +228,17 @@ afterEach(() => {
   localStorage.clear();
 });
 
+describe("before a provider exists", () => {
+  it("offers setup only, with no chat controls that cannot work", async () => {
+    renderDock(mockClient(undefined, []), { canAdminister: true, onOpenSettings: () => undefined });
+
+    expect(await screen.findByRole("button", { name: "Set up a provider" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Chat history" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Close assistant" })).toBeDefined();
+  });
+});
+
 describe("AssistantDock", () => {
   it("is a labelled region, hidden when closed, and reads providers only once opened", async () => {
     const client = mockClient();
@@ -783,8 +794,16 @@ describe("AssistantDock", () => {
   it("renders with the real API client class in demo mode", async () => {
     renderDock(new EyvanApiClient("/api/v1", true), { canAdminister: true, onOpenSettings: () => undefined });
     await screen.findByText("No assistant provider is configured yet.");
-    fireEvent.click(screen.getByRole("button", { name: "Chat history" }));
-    await screen.findByText("No saved chats yet.");
+    expect(screen.queryByRole("button", { name: "Chat history" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says so when a configured assistant has no saved chats", async () => {
+    const client = mockClient();
+    client.listAssistantConversations.mockResolvedValue([]);
+    renderDock(client);
+    fireEvent.click(await screen.findByRole("button", { name: "Chat history" }));
+    expect(await screen.findByText("No saved chats yet.")).toBeDefined();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

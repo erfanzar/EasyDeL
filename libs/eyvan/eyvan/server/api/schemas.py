@@ -306,6 +306,11 @@ class WebhookCreateRequest(ScopedApiModel):
     actions: tuple[str, ...] = ()
 
 
+class WebhookTestResponse(ApiModel):
+    delivered: bool
+    error: str | None = None
+
+
 class FleetApplyRequest(ApiModel):
     pools: tuple[CapacityPoolUpsertRequest, ...] = Field(min_length=1)
 
@@ -968,6 +973,80 @@ class StorageStatusResponse(ApiModel):
     monitoring: StorageMonitoringBucketResponse | None = None
     regional: dict[str, StorageRegionalBucketResponse] = Field(default_factory=dict)
     context: StorageContextResponse
+
+
+class StorageMonitoringUpdateRequest(ApiModel):
+    bucket: str | None = Field(
+        default=None,
+        description="GCS bucket name without gs:// (required when no monitoring bucket is configured yet).",
+    )
+    location: str | None = Field(
+        default=None,
+        description="GCS bucket location, e.g. 'asia-northeast1', 'europe-west4', 'us-central1', or 'us'/'eu'.",
+    )
+    prefix: str | None = Field(
+        default=None,
+        description="Relative object prefix inside the monitoring bucket (e.g. 'eyvan-tracking' or '').",
+    )
+
+    @model_validator(mode="after")
+    def _require_non_empty(self) -> tp.Self:
+        if self.bucket is None and self.location is None and self.prefix is None:
+            raise ValueError("monitoring must specify at least one of bucket, location, or prefix")
+        return self
+
+
+class StorageConfigUpdateRequest(ApiModel):
+    project: str | None = Field(
+        default=None,
+        description="Default GCP project ID (6-30 lowercase chars), or null to clear back to auto-detection.",
+    )
+    clear_project: bool = Field(
+        default=False,
+        description="Clear the configured default GCP project ID back to auto-detection.",
+    )
+    auto_create: bool | None = Field(
+        default=None,
+        description="Whether non-interactive runs may auto-create missing regional GCS buckets.",
+    )
+    monitoring: StorageMonitoringUpdateRequest | None = Field(
+        default=None,
+        description="Update monitoring bucket/location/prefix, or pass null to clear monitoring configuration.",
+    )
+    clear_monitoring: bool = Field(
+        default=False,
+        description="Clear the configured monitoring bucket.",
+    )
+    regional: dict[str, str] | None = Field(
+        default=None,
+        description="Map of GCP region to GCS bucket name (without gs://) to add or update.",
+    )
+    remove_regions: list[str] | None = Field(
+        default=None,
+        description="GCP region names to remove from regional storage bucket mappings.",
+    )
+    replace_regional: bool = Field(
+        default=False,
+        description="Replace the entire regional bucket map with `regional` instead of merging.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_consistency(self) -> tp.Self:
+        if not self.model_fields_set:
+            raise ValueError("specify at least one storage setting to update")
+        if self.clear_project and self.project is not None:
+            raise ValueError("cannot specify both project and clear_project=true")
+        if self.clear_monitoring and self.monitoring is not None:
+            raise ValueError("cannot specify both monitoring and clear_monitoring=true")
+        if self.replace_regional and self.regional is None:
+            raise ValueError("replace_regional=true requires regional to be provided (use {} to clear all)")
+        if self.replace_regional and self.remove_regions:
+            raise ValueError("cannot combine replace_regional=true with remove_regions")
+        if self.regional is not None and len(self.regional) > 64:
+            raise ValueError("regional cannot contain more than 64 entries in one request")
+        if self.remove_regions is not None and len(self.remove_regions) > 64:
+            raise ValueError("remove_regions cannot contain more than 64 entries in one request")
+        return self
 
 
 class GovernanceSummaryUser(ApiModel):

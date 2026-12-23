@@ -34,7 +34,7 @@ describe("ReclaimBanner and ReclaimBadge", () => {
     render(<ReclaimBanner deadlineAt={deadlineAt} requestedBy="bob" policy="requeue" graceSeconds={600} />);
 
     const banner = screen.getByTestId("reclaim-banner");
-    expect(banner.textContent).toContain("Reclaiming · 8m 42s remaining");
+    expect(banner.textContent).toContain("Reclaiming, 8m 42s left");
     expect(banner.textContent).toContain("bob");
     expect(banner.textContent).toContain("Auto-resume elsewhere");
     const bar = screen.getByRole("progressbar", { name: "Reclaim checkpoint window remaining" });
@@ -43,12 +43,12 @@ describe("ReclaimBanner and ReclaimBadge", () => {
     act(() => {
       vi.advanceTimersByTime(1_000);
     });
-    expect(banner.textContent).toContain("Reclaiming · 8m 41s remaining");
+    expect(banner.textContent).toContain("Reclaiming, 8m 41s left");
 
     act(() => {
       vi.advanceTimersByTime(2_000);
     });
-    expect(banner.textContent).toContain("Reclaiming · 8m 39s remaining");
+    expect(banner.textContent).toContain("Reclaiming, 8m 39s left");
   });
 
   it("renders stop-after-checkpoint policy, switches to urgent under 60s, and stops cleanly at expiry", () => {
@@ -61,13 +61,13 @@ describe("ReclaimBanner and ReclaimBadge", () => {
 
     const banner = screen.getByTestId("reclaim-banner");
     expect(banner.className).toContain("reclaim-banner-urgent");
-    expect(banner.textContent).toContain("Reclaiming · 3s remaining");
+    expect(banner.textContent).toContain("Reclaiming, 3s left");
     expect(banner.textContent).toContain("Stop after checkpoint");
 
     act(() => {
       vi.advanceTimersByTime(3_000);
     });
-    expect(banner.textContent).toContain("Reclaim deadline reached · finalizing release");
+    expect(banner.textContent).toContain("Reclaim deadline reached, releasing the machine");
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
   });
 
@@ -88,7 +88,7 @@ describe("ReclaimBanner and ReclaimBadge", () => {
 
     const banner = screen.getByTestId("reclaim-banner");
     expect(banner.className).toContain("reclaim-banner-waiting");
-    expect(banner.textContent).toContain("Reclaiming borrowed capacity · 2m 05s remaining");
+    expect(banner.textContent).toContain("Reclaiming borrowed capacity, 2m 05s left");
     expect(banner.textContent).toContain("Reclaiming borrowed capacity from alice");
   });
 
@@ -101,13 +101,13 @@ describe("ReclaimBanner and ReclaimBadge", () => {
     render(<ReclaimBadge deadlineAt={deadlineAt} requestedBy="bob" policy="requeue" showPolicy />);
 
     const badge = screen.getByTestId("reclaim-badge");
-    expect(badge.textContent).toContain("Reclaiming · 1m 35s");
+    expect(badge.textContent).toContain("Reclaiming, 1m 35s");
     expect(badge.getAttribute("title")).toContain("Requested by bob");
     expect(screen.getByText("Auto-resume elsewhere")).toBeTruthy();
 
     act(() => {
       vi.advanceTimersByTime(5_000);
     });
-    expect(badge.textContent).toContain("Reclaiming · 1m 30s");
+    expect(badge.textContent).toContain("Reclaiming, 1m 30s");
   });
 });

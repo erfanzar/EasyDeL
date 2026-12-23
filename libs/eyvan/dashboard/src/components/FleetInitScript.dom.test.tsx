@@ -289,6 +289,7 @@ describe("init script on the fleet page", () => {
 
   it("is never offered to a session that cannot manage the fleet", async () => {
     render(<FleetPage {...base} />);
+    fireEvent.click(screen.getByRole("tab", { name: /^Fleets/ }));
     const region = await screen.findByRole("region", { name: "Applied fleets" });
     await waitFor(() => expect(within(region).getByText("research")).toBeTruthy());
     expect(screen.queryByRole("button", { name: /Init script/ })).toBeNull();
@@ -300,6 +301,7 @@ describe("init script on the fleet page", () => {
       setFleetInitScript: vi.fn(),
     };
     render(<FleetPage {...base} initScriptClient={client} />);
+    fireEvent.click(screen.getByRole("tab", { name: /^Fleets/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Init script for research" }));
 
     const panel = await screen.findByRole("region", { name: "Init script for research" });

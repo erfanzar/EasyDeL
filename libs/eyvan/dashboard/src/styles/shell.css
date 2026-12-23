@@ -151,6 +151,13 @@
 .health-indicator-pending {
   background: var(--amber);
 }
+.health-indicator-down {
+  background: var(--danger);
+}
+.sidebar-nav .nav-item .nav-count {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
 .avatar {
   width: 22px;
 }
@@ -264,7 +271,7 @@
     display: none;
   }
   .page-title .environment-switcher select {
-    padding-left: 0;
+    padding-left: 6px;
     max-width: 100%;
   }
   .page-content {

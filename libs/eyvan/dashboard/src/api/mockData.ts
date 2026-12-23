@@ -133,10 +133,10 @@ export function createMockAttachment(input: T.AttachmentInput): T.AttachmentJob 
 
 export const mockWorkloads: T.WorkloadSummary[] = fromTbl(
   "id|name|project|user|status|priority|_|_|_|_|_|_|submittedAt@|startedAt@?|cell?|progress#?|budgetSpent#|budgetLimit#|queueReason?",
-  `wrk-9f31 | llama-70b-sft-v4     | foundation-models | maya.chen   | running   | batch       | 192 | 1536 | TPU v5p | 64 | 8  | 8x NVLink / same region | 0:05:42:00 | 0:06:01:00 | iad-gpu-02 | 68  | 4820 | 9200 |
-   wrk-a284 | reward-model-sweep   | alignment         | samir.patel | queued    | batch       | 96  | 768  | TPU v6e | 32 | 4  | same zone               | 0:07:15:00 |            |            |     | 0    | 2800 | Waiting for 4 contiguous TPU v6e hosts in us-east
-   wrk-1bd0 | nightly-tokenization | data-platform     | alex.kim    | completed | batch       | 512 | 2048 |         |    | 64 |                         | 9:23:00:00 | 9:23:04:00 | ord-cpu-03 | 100 | 184  | 500  |
-   wrk-57ee | serve-canary-bench   | inference         | liam.jones  | failed    | interactive | 32  | 256  | TPU v5p | 4  | 4  |                         | 0:06:56:00 | 0:06:59:00 | iad-gpu-01 | 24  | 38   | 400  |`,
+  `wrk-9f31 | llama-70b-sft-v4     | foundation-models | maya.chen   | running   | batch       | 24  | 192  | TPU v5p | 8  | 8  | 8x NVLink / same region | 0:05:42:00 | 0:06:01:00 | iad-gpu-02 | 68  | 4820 | 9200 |
+   wrk-a284 | reward-model-sweep   | alignment         | samir.patel | queued    | batch       | 24  | 192  | TPU v6e | 8  | 4  | same zone               | 0:07:15:00 |            |            |     | 0    | 2800 | Waiting for 4 contiguous TPU v6e hosts in us-east
+   wrk-1bd0 | nightly-tokenization | data-platform     | alex.kim    | completed | batch       | 8   | 32   |         |    | 64 |                         | 9:23:00:00 | 9:23:04:00 | ord-cpu-03 | 100 | 184  | 500  |
+   wrk-57ee | serve-canary-bench   | inference         | liam.jones  | failed    | interactive | 8   | 64   | TPU v5p | 1  | 4  |                         | 0:06:56:00 | 0:06:59:00 | iad-gpu-01 | 24  | 38   | 400  |`,
   { org: "demo" },
   (r, c) => {
     r.resources = {
@@ -173,10 +173,28 @@ function detailFor(workload: T.WorkloadSummary): T.WorkloadDetail {
     checkpointUri: "gs://eyvan-checkpoints/llama-70b-sft-v4/step-4800",
     leaseId: workload.cell ? `lse-${workload.id.slice(4)}` : undefined,
     labels: { environment: "production", cost_center: workload.project, checkpointable: "true" },
+    resubmit: {
+      poolIds: workload.resources.accelerator
+        ? ["research-v6e-8-us-east5-a", "research-v6e-8-us-east5-b"]
+        : ["research-cpu-16"],
+      form: {
+        name: workload.name,
+        command: "python -m easydel.scripts.elarge --config configs/llama_70b_sft.yaml",
+        pods: workload.resources.replicas,
+        priority: workload.priority,
+        estimatedDurationSeconds: 28_800,
+        checkpointable: true,
+        checkpointHook: "python scripts/checkpoint.py",
+        checkpointUri: "gs://eyvan-checkpoints/llama-70b-sft-v4",
+        environment: { WANDB_PROJECT: workload.project, JAX_PLATFORMS: "tpu,cpu" },
+        labels: { environment: "production", cost_center: workload.project },
+      },
+      hidden: { maxRetries: 3 },
+    },
     allocation: Array.from({ length: count }, (_, i) => ({
       host: `${workload.cell ?? "pending"}-worker-${String(i + 1).padStart(2, "0")}`,
       rack: `rack-${Math.floor(i / 4) + 3}`,
-      resource: `${Math.max(1, Math.floor((workload.resources.acceleratorCount ?? 0) / count))}x ${acc}`,
+      resource: `${workload.resources.acceleratorCount ?? 1}x ${acc}`,
       state: workload.status === "provisioning" && i > 4 ? "starting" : "ready",
     })),
     timeline: sharedTimeline.map((e) => ({ ...e, id: `${workload.id}-${e.id}` })),
@@ -187,8 +205,8 @@ function detailFor(workload: T.WorkloadSummary): T.WorkloadDetail {
 export const mockCells: T.Cell[] = fromTbl(
   "id|name|backend|region|zone|status|utilization#|activeWorkloads#|queuedWorkloads#|topology|_|lastHeartbeat@",
   `cell-iad-gpu-01 | iad-gpu-01 | AWS EC2    | us-east    | iad-a | healthy     | 86 | 12 | 3 | 8 racks / EFA fabric | TPU v5p:112:128,TPU v6e:40:64,CPU:1830:2304 | 0:08:36:18
-   cell-fra-gpu-01 | fra-gpu-01 | Kubernetes | eu-central | fra-b | degraded    | 63 | 6  | 2 | 6 racks / RoCE       | TPU v5e:54:96,CPU:620:1024                  | 0:08:36:02
-   cell-ord-cpu-03 | ord-cpu-03 | Bare metal | us-central | ord-2 | maintenance | 46 | 11 | 0 | 12 racks / 100GbE    | CPU:2040:4608,RAM TB:18:36                  | 0:08:35:58`,
+   cell-fra-gpu-01 | fra-gpu-01 | Kubernetes | eu-central | fra-b | unavailable | 63 | 6  | 2 | 6 racks / RoCE       | TPU v5e:54:96,CPU:620:1024                  | 0:08:36:02
+   cell-ord-cpu-03 | ord-cpu-03 | Bare metal | us-central | ord-2 | draining    | 46 | 11 | 0 | 12 racks / 100GbE    | CPU:2040:4608,RAM TB:18:36                  | 0:08:35:58`,
   {},
   (r, c) => {
     r.resources = c[10].split(",").map((s) => {
@@ -216,7 +234,7 @@ export const mockBudgets: T.Budget[] = fromTbl(
 export const mockPolicies: T.SchedulingPolicy[] = fromTbl(
   "id|name|scope|type|summary|crossRegionTransferPolicy|crossRegionAllowedBuckets,|updatedAt@",
   `pol-priority | Production priority bands   | all cells          | priority   | production > interactive > batch; aging after 4 hours          | allow |                         | 2026-07-08T13:40:00Z
-   pol-preempt  | Whole-gang preemption       | TPU pools          | preemption | Checkpoint grace 180s; max 2 preemptions per workload per hour | warn  |                         | 9:17:12:00
+   pol-preempt  | Checkpoint all workers      | TPU pools          | preemption | Checkpoint grace 180s; max 2 preemptions per workload per hour | warn  |                         | 9:17:12:00
    pol-locality | Dataset locality preference | training workloads | placement  | Prefer cached shards when transfer delta exceeds 90 seconds    | ban   | example-shared-datasets | 2026-07-06T11:04:00Z`,
   { preemptionEnabled: true, crossRegionAllowMultiregion: true },
 );
@@ -225,6 +243,7 @@ export const mockAuditEvents: T.AuditEvent[] = fromTbl(
   "id|timestamp@|action|actor|target|category|severity|detail|requestId",
   `aud-7712 | 0:08:35:12 | lease.renewed               | cell-scheduler/iad-gpu-02 | lse-9f31          | capacity | info     | Lease generation advanced from 11 to 12 for 64 TPU v5p accelerators.       | req-e8d12c
    aud-7711 | 0:08:31:40 | workload.preemption_started | global-scheduler          | wrk-7c92          | workload | warning  | Batch gang selected as a complete victim for production workload wrk-2ae1. | req-f9a203
+   aud-7709 | 0:08:22:10 | policy.updated              | maya.chen                 | foundation-models | policy   | info     | Cross-region transfer changed from allow to warn.                          | req-1a94be
    aud-7706 | 0:08:12:55 | cell.degraded               | health-controller         | fra-gpu-01        | system   | critical | Provision success for TPU v5e fell below 70% over the last 15 minutes.     | req-6cd18b
    aud-7704 | 0:07:58:20 | budget.threshold_crossed    | budget-controller         | foundation-models | budget   | warning  | Monthly forecast reached 108% of the hard project budget.                  | req-52c137`,
 );
@@ -280,7 +299,8 @@ export const getMockWorkloadExplanation = (id: string): T.WorkloadExplanation | 
     cells: pending
       ? mockCells.map((c) => ({
           cell_id: c.name,
-          reason: c.status === "healthy" ? "Not enough free accelerators" : `Cell is ${c.status}`,
+          code: c.status === "healthy" ? "insufficient_capacity" : "hard_constraint",
+          message: c.status === "healthy" ? "Not enough free accelerators" : `Cell is ${c.status}`,
         }))
       : [],
     considered_cell_count: mockCells.length,
@@ -305,7 +325,9 @@ export const getMockWorkloadSpend = (id: string): T.WorkloadSpend | undefined =>
     reserved: active ? spent : 0,
     priced: true,
     acceleratorHours: acc && hours > 0 ? { [acc]: hours } : {},
-    ...(acc ? { shape: `${acc}-${w.resources.acceleratorCount ?? 1}`, capacityClass: "on-demand" } : {}),
+    ...(acc
+      ? { shape: `${acc}-${(w.resources.acceleratorCount ?? 1) * w.resources.replicas}`, capacityClass: "on-demand" }
+      : {}),
     ...(acc ? { onDemandHourly: 6.1 } : {}),
     onDemandSource: "list price",
   };
@@ -318,6 +340,19 @@ export const mockAvailableShapes: T.AvailableShape[] = fromTbl(
    research-cpu-16           | cpu-16 | on_demand | us-east5-a`,
   { fleet: "research", region: "us-east5" },
 );
+
+export const mockCapacityAvailability: T.CapacityAvailability = {
+  observed_at: isoNow(),
+  pools: [
+    { pool: "research-v6e-8-us-east5-a", free_cells: { 1: 2 } },
+    { pool: "research-v6e-8-us-east5-b", free_cells: {} },
+    { pool: "research-cpu-16", free_cells: { 1: 1 } },
+  ],
+  waiting: [
+    { fleet: "research", accelerator_type: "cpu-16", workloads: 0 },
+    { fleet: "research", accelerator_type: "v6e-8", workloads: 3 },
+  ],
+};
 
 export function createMockWorkload(input: T.SubmitWorkloadInput): T.WorkloadDetail {
   const workload: T.WorkloadSummary = {
@@ -1290,7 +1325,7 @@ export const demoSessionAuthority = (s: AuthScope): T.SessionAuthority => ({
   ],
 });
 
-export const demoStorageStatus = (): T.StorageStatus => ({
+let mockStorageState: T.StorageStatus = {
   configured: true,
   auto_create: false,
   config_path: "~/.eyvan/storage.json",
@@ -1310,7 +1345,53 @@ export const demoStorageStatus = (): T.StorageStatus => ({
     accelerator_type: null,
     source: "demo",
   },
-});
+};
+
+export const demoStorageStatus = (): T.StorageStatus => cloneMock(mockStorageState);
+
+export function updateMockStorageConfig(input: T.StorageConfigUpdateInput): T.StorageStatus {
+  const next = cloneMock(mockStorageState);
+  if (input.clear_project || input.project === null) {
+    next.project = null;
+  } else if (input.project !== undefined) {
+    next.project = input.project.trim().toLowerCase();
+  }
+  if (input.auto_create !== undefined) {
+    next.auto_create = Boolean(input.auto_create);
+  }
+  if (input.clear_monitoring || input.monitoring === null) {
+    next.monitoring = null;
+  } else if (input.monitoring !== undefined) {
+    const bucket = (input.monitoring.bucket ?? next.monitoring?.bucket ?? "").trim().toLowerCase();
+    const location = (input.monitoring.location ?? next.monitoring?.location ?? "us-central1").trim().toLowerCase();
+    const rawPrefix = (input.monitoring.prefix ?? next.monitoring?.prefix ?? "tracking").trim();
+    const prefix = rawPrefix.replace(/^\/+/, "").replace(/\/+$/, "");
+    next.monitoring = {
+      bucket,
+      location,
+      prefix,
+      uri: prefix ? `gs://${bucket}/${prefix}` : `gs://${bucket}`,
+    };
+  }
+  const regional = input.replace_regional ? {} : { ...next.regional };
+  for (const r of input.remove_regions ?? []) {
+    delete regional[r.trim().toLowerCase()];
+  }
+  for (const [rawRegion, rawBucket] of Object.entries(input.regional ?? {})) {
+    const region = rawRegion.trim().toLowerCase();
+    const bucket = rawBucket.trim().toLowerCase();
+    regional[region] = { bucket, location: region, uri: `gs://${bucket}` };
+  }
+  next.regional = regional;
+  next.configured = true;
+  next.context = {
+    ...next.context,
+    project: next.project ?? "demo-project",
+    source: next.project ? "storage-config" : "demo",
+  };
+  mockStorageState = next;
+  return cloneMock(next);
+}
 
 export function putMockBudget(input: T.BudgetPutInput): T.Budget {
   const id = `${input.orgId}/${input.projectId}`;

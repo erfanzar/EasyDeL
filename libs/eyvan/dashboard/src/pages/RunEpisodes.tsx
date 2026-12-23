@@ -40,12 +40,16 @@ function EpisodeChart({ curve, dots }: { curve: T.EpisodeCurveResponse; dots?: A
   );
   return (
     <>
+      {curve.nonfinite > 0 && (
+        <p className="chart-warning">{U.plural(curve.nonfinite, "non-finite value")} logged and not drawn.</p>
+      )}
       <LazyLineChart series={series} percentiles={curve.buckets} dots={dots} x={curve.x} smoothing={0} />
       <div className="chart-readout">
-        <span>p5–p95 · p25–p75 · median</span>
-        {dots && <span className="eval-legend">● eval</span>}
-        <span>{curve.total.toLocaleString()} episodes</span>
-        <span>Non-finite {curve.nonfinite}</span>
+        <span>{U.plural(curve.total, "episode")}</span>
+        <span>Line: median</span>
+        <span>Inner band: p25 to p75</span>
+        <span>Outer band: p5 to p95</span>
+        {dots && <span className="eval-legend">● Eval</span>}
       </div>
     </>
   );
@@ -88,7 +92,7 @@ const BASE_EP_COLS: U.DataColumn<T.RunEpisode>[] = [
   U.col("ret", "Return", (e) => (typeof e.ret === "number" ? fmt(e.ret) : e.ret), "numeric"),
   U.col("len", "Length", (e) => fmt(e.length, 0), "numeric"),
   U.col("ok", "Success", (e) => (e.success === null ? "unknown" : e.success ? "yes" : "no")),
-  U.col("att", "Attempt / rank", (e) => `a.${e.attempt} / r.${e.rank}`),
+  U.col("att", "Attempt / rank", (e) => `${e.attempt} / ${e.rank}`),
   U.col("rep", "Replay", (e) => (e.replayed ? "replayed" : "-")),
 ];
 
@@ -206,7 +210,6 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
         },
       )}
       {U.sel("X axis", st.x, (x) => patch({ x }), axes, { aria: "Episode X axis" })}
-      <span>Train actors · eval workers · percentile bands</span>
     </div>
   );
 
@@ -247,7 +250,7 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
           </div>
           <div className="run-chart-grid episode-grid">
             {U.chartCell(
-              "e.01",
+              "",
               "episode/return",
               st.kind,
               <>
@@ -268,11 +271,14 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
               { cls: "episode-return" },
             )}
             {U.chartCell(
-              "e.02",
-              "Actors · last 200 episodes each",
-              "colour = return",
+              "",
+              "Actors",
+              "Last 200 episodes each",
               <>
-                <p className="episode-note">{st.kind} · all environments</p>
+                <p className="episode-note">
+                  {st.kind === "eval" ? "Eval" : "Train"} episodes, all environments. A stronger colour means a higher
+                  return.
+                </p>
                 {breakdown.actors.length ? (
                   <div className="actor-tiles">
                     {breakdown.actors.map((a) => {
@@ -283,7 +289,7 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
                           : high === low
                             ? 45
                             : 10 + ((a.mean_return - low) / (high - low)) * 60;
-                      const title = `Actor ${a.actor ?? "unknown"} · return ${fmt(a.mean_return)} · lag ${fmt(a.mean_lag)} · length ${fmt(a.mean_length)} · ${a.window} episodes · success ${pct(a.success_rate)}${warn ? " · low-return outlier" : ""}`;
+                      const title = `Actor ${a.actor ?? "unknown"}, return ${fmt(a.mean_return)}, lag ${fmt(a.mean_lag)}, length ${fmt(a.mean_length)}, ${a.window} episodes, success ${pct(a.success_rate)}${warn ? ", unusually low return" : ""}`;
                       return (
                         <div
                           key={a.actor ?? "null"}
@@ -308,21 +314,22 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
                   <p className="run-panel-empty">No actor statistics.</p>
                 )}
                 {outliers.map((a) => (
-                  <p className="episode-note actor-warning" key={a.actor ?? "null"}>
-                    Actor {a.actor ?? "unknown"} · return {fmt(a.mean_return)} · lag {fmt(a.mean_lag)} · low-return
-                    outlier
-                  </p>
+                  <div className="chart-readout actor-warning" key={a.actor ?? "null"}>
+                    <strong>Actor {a.actor ?? "unknown"}: unusually low return</strong>
+                    <span>Return {fmt(a.mean_return)}</span>
+                    <span>Lag {fmt(a.mean_lag)}</span>
+                  </div>
                 ))}
               </>,
               { aria: "Actors" },
             )}
-            {U.chartCell("e.03", "episode/length", "steps / turns", <EpisodeChart curve={lengths} />)}
+            {U.chartCell("", "episode/length", "steps / turns", <EpisodeChart curve={lengths} />)}
             {histKey &&
               loadHistograms &&
               U.chartCell(
-                "e.04",
-                `${histKey} · histogram over time`,
-                "distribution",
+                "",
+                histKey,
+                "Distribution over time",
                 <RunHistogram
                   runId={run.run_id}
                   metricKey={histKey}
@@ -333,9 +340,9 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
                 />,
               )}
             {U.chartCell(
-              "e.05",
+              "",
               "Actor lag",
-              "learner − policy version",
+              "Learner version minus policy version",
               <>
                 {breakdown.lag.count ? (
                   <>
@@ -363,21 +370,23 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
                     <div className="chart-readout">
                       <span className="actor-warning">≥16: {breakdown.lag.over}</span>
                       <span>Negative: {breakdown.lag.negative}</span>
-                      <span>
-                        p50 {fmt(breakdown.lag.p50)} · p95 {fmt(breakdown.lag.p95)} · max {fmt(breakdown.lag.max)}
-                      </span>
+                      <span>p50 {fmt(breakdown.lag.p50)}</span>
+                      <span>p95 {fmt(breakdown.lag.p95)}</span>
+                      <span>max {fmt(breakdown.lag.max)}</span>
                     </div>
                   </>
                 ) : (
                   <p className="run-panel-empty">No paired policy / learner versions logged.</p>
                 )}
-                <p className="episode-note">Train · all environments · warning at ≥4 versions</p>
+                <p className="episode-note">
+                  Train episodes, all environments. Marked as a warning at 4 or more versions behind.
+                </p>
               </>,
             )}
             {U.chartCell(
-              "e.06",
-              "Eval · by checkpoint",
-              "all environments",
+              "",
+              "Eval by checkpoint",
+              "All environments",
               breakdown.evals.length ? (
                 U.tbl(breakdown.evals, EVAL_COLS, (e, i) => `${e.checkpoint}-${e.policy_version}-${e.step}-${i}`, {
                   rowCls: (e) => (e.best ? "eval-best" : undefined),
@@ -420,8 +429,8 @@ export function RunEpisodes(p: EpisodeLoaders & U.RunSubProps & { loadHistograms
             <p className="episode-note episode-list-count">
               {rows.length
                 ? `Showing ${(st.offset + 1).toLocaleString()}–${(st.offset + rows.length).toLocaleString()} of ${list.total.toLocaleString()}`
-                : `0 of ${list.total.toLocaleString()}`}{" "}
-              · {st.replayed ? "including replayed" : "replayed rows hidden"}
+                : `0 of ${list.total.toLocaleString()}`}
+              {st.replayed ? ", including replayed episodes" : ", replayed episodes hidden"}
             </p>
             {list.total > PAGE &&
               U.pager(st.offset, PAGE, list.total, (offset) => patch({ offset }), {

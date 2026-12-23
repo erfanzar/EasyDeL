@@ -3,12 +3,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { AlertCircle, AlertTriangle, CheckCircle2, Layers, Plus, Sparkles } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlertTriangle, Layers, Plus, Sparkles } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { formatMesh } from "../../lib/format";
 import type * as T from "../../types";
+import { ActionMenu } from "../ActionMenu";
 import * as U from "../ui";
-import { asObj, NODE_ICONS, plural, rows } from "./inspectorFields";
+import { asObj, groupBy, NODE_ICONS, plural, rows } from "./inspectorFields";
 
 export type WorkflowNodeId = "code" | "hooks" | "model" | "data" | "train" | "stage2" | "infra";
 
@@ -43,16 +45,9 @@ export function nodeIdForIssuePath(path: string): WorkflowNodeId {
   return ISSUE_RULES.find(([, keys]) => keys.some((k) => s.includes(k)))?.[0] ?? "train";
 }
 
-const AXES = ["pp", "dp", "fsdp", "ep", "tp", "sp"];
 const shortRef = (ref?: string | null, res?: string | null) =>
   res ? `@${res.slice(0, 7)}` : !ref ? "@main" : ref.length > 14 ? `@${ref.slice(0, 10)}…` : `@${ref}`;
 const sv = (v: unknown, fb = "") => String(v ?? fb);
-
-function formatAxisDims(dims: unknown) {
-  if (!Array.isArray(dims) || !dims.length) return "Auto";
-  const parts = dims.slice(0, 6).flatMap((v, i) => (String(v).endsWith("1") ? [] : [`${AXES[i]}=${v}`]));
-  return parts.length ? parts.join(", ") : "Single device";
-}
 
 /**
  * id | sentence-case title | edge colour family. Placement lives in CSS
@@ -89,6 +84,8 @@ type CanvasLayout = { w: number; h: number; boxes: Partial<Record<WorkflowNodeId
 /** A label/value pair shown on a node; `hl` tints the value with the edge colour it feeds. */
 type Fact = [label: string, value: string, hl?: EdgeKind];
 type CardData = { facts: Fact[]; empty?: string; inactive?: boolean };
+/** A problem mark on a node. A node without one simply has nothing to report. */
+type Mark = { tone: "error" | "warn"; text: string; count?: number };
 
 /**
  * Bezier between two measured boxes: bottom to top when the target sits below the source (labelled when
@@ -148,7 +145,7 @@ function useCanvasLayout() {
 }
 
 function buildGraphModel(p: EasyDeLPipelineGraphProps) {
-  const { config: cfg, runtime: rt, hardware: hw, tracking, secretMounts } = p;
+  const { config: cfg, runtime: rt, hardware: hw, tracking, secretMounts, readOnly = false } = p;
   const actions = (Array.isArray(cfg.actions) ? cfg.actions : []).flatMap((it) => {
     if (typeof it === "string") return [{ name: it, params: undefined as Record<string, unknown> | undefined }];
     const first = Object.entries(asObj(it))[0];
@@ -236,7 +233,7 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
       facts: [
         ["Model", sv(model.name_or_path, "Not set"), "model"],
         ["Dtype", sv(loader.dtype, "bf16")],
-        ["Mesh", formatAxisDims(sharding.axis_dims)],
+        ["Mesh", formatMesh(sharding.axis_dims, sharding.axis_names)],
         ["Attention", sv(asObj(asObj(cfg.base_config).values).attn_mechanism, "Auto")],
         ...(quant.apply_quantization || quant.method || quant.model || quant.kv_cache || quant.training
           ? ([["Quantization", "Requested", "model"]] as Fact[])
@@ -245,7 +242,11 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
     },
     data: {
       inactive: !hasTrain,
-      empty: hasTrain ? "No dataset yet. Select to add one." : "Not used by eval or serve runs.",
+      empty: !hasTrain
+        ? "Not used by evaluation or serving."
+        : readOnly
+          ? "No dataset."
+          : "No dataset yet. Select to add one.",
       facts: [
         ...(informs.length
           ? ([
@@ -268,7 +269,7 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
     },
     train: {
       inactive: !hasTrain,
-      empty: "No training stage. Select to add one.",
+      empty: readOnly ? "No training stage." : "No training stage. Select to add one.",
       facts: hasTrain
         ? [
             ["Trainer", tr.base_trainer_type ? `${tType} (${sv(tr.base_trainer_type)})` : tType, "flow"],
@@ -280,7 +281,7 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
     },
     stage2: {
       inactive: !hasStage2,
-      empty: "Optional. Add an eval, a server or a custom step.",
+      empty: readOnly ? "No evaluation or serving stage." : "Optional. Add an evaluation, a server or a custom step.",
       facts: [
         ...(serveAct
           ? ([
@@ -313,15 +314,9 @@ function buildGraphModel(p: EasyDeLPipelineGraphProps) {
   return { cards, edges };
 }
 
-function renderNode(node: NodeRow, data: CardData, health: [number, number], selected: boolean, onSelect: () => void) {
+function renderNode(node: NodeRow, data: CardData, mark: Mark | undefined, selected: boolean, onSelect: () => void) {
   const [id, title, accent] = node;
-  const [e, w] = health;
   const Icon = NODE_ICONS[id];
-  const [hCls, hText, HIcon, hCount] = e
-    ? ["error", plural(e, "error"), AlertCircle, e]
-    : w
-      ? ["warn", plural(w, "warning"), AlertTriangle, w]
-      : ["ok", "Ready", CheckCircle2, null];
   const className = U.cx("wf-node-card", accent, selected && "wf-node-selected", data.inactive && "wf-node-inactive");
   const bp = {
     "data-testid": `wf-node-${id}`,
@@ -335,11 +330,13 @@ function renderNode(node: NodeRow, data: CardData, health: [number, number], sel
       <span className="wf-node-head">
         <Icon size={14} aria-hidden="true" className="wf-node-icon" />
         <strong className="wf-node-title">{title}</strong>
-        <span className={`wf-node-health wf-health-${hCls}`} title={hText}>
-          <HIcon size={13} aria-hidden="true" />
-          {hCount}
-          <span className="sr-only">{hText}</span>
-        </span>
+        {mark && (
+          <span className={`wf-node-health wf-health-${mark.tone}`} title={mark.text}>
+            {U.ico(mark.tone === "error" ? AlertCircle : AlertTriangle, 13)}
+            {mark.count}
+            <span className="sr-only">{mark.text}</span>
+          </span>
+        )}
       </span>
       {data.facts.length ? (
         <span className="wf-node-facts">
@@ -360,32 +357,24 @@ function renderNode(node: NodeRow, data: CardData, health: [number, number], sel
 }
 
 export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
-  const { selectedNode, onSelectNode, errors = [], warnings = [], readOnly = false } = props;
-  const [stageMenuOpen, setStageMenuOpen] = useState(false);
+  const { selectedNode, onSelectNode, errors = [], warnings = [], hardware, readOnly = false } = props;
+  const { onQuickAddStage } = props;
+  const needsHardware = !readOnly && !(hardware.fleet && hardware.shape);
   const { cards, edges } = useMemo(() => buildGraphModel(props), [props]);
   const [canvasRef, layout] = useCanvasLayout();
 
-  const healthByNode = useMemo(() => {
-    const map = Object.fromEntries(NODES.map(([k]) => [k, [0, 0]])) as Record<WorkflowNodeId, [number, number]>;
-    for (const e of errors) map[nodeIdForIssuePath(e.path)][0] += 1;
-    for (const w of warnings) map[nodeIdForIssuePath(w.path)][1] += 1;
-    return map;
-  }, [errors, warnings]);
-
-  const pickStage = (kind: "eval" | "serve" | "custom_step") => {
-    setStageMenuOpen(false);
-    props.onQuickAddStage?.(kind);
-  };
-  const menuRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!stageMenuOpen) return;
-    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
-    const dismiss = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setStageMenuOpen(false);
+  const marks = useMemo(() => {
+    const map: Partial<Record<WorkflowNodeId, Mark>> = needsHardware
+      ? { infra: { tone: "warn", text: "Choose hardware" } }
+      : {};
+    const tally = (issues: T.EasyDeLValidationIssue[], tone: Mark["tone"], noun: string) => {
+      for (const [node, found] of groupBy(issues, (i) => nodeIdForIssuePath(i.path)))
+        map[node] = { tone, text: plural(found.length, noun), count: found.length };
     };
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
-  }, [stageMenuOpen]);
+    tally(warnings, "warn", "warning");
+    tally(errors, "error", "error");
+    return map;
+  }, [errors, needsHardware, warnings]);
   const ghost = { v: "g" as const, cls: "wf-quick-btn", size: 14 };
 
   return (
@@ -395,53 +384,19 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
           <li key={k}>{label}</li>
         ))}
       </ul>
-      {!readOnly && (props.onQuickAddPackage || props.onQuickAddHook || props.onQuickAddStage) && (
+      {!readOnly && (props.onQuickAddPackage || props.onQuickAddHook || onQuickAddStage) && (
         <div className="wf-graph-toolbar">
           {props.onQuickAddPackage && U.btn("Add repo / library", props.onQuickAddPackage, { ...ghost, icon: Plus })}
           {props.onQuickAddHook &&
             U.btn("Add Python import or function", props.onQuickAddHook, { ...ghost, icon: Sparkles })}
-          {props.onQuickAddStage && (
-            <div
-              className="wf-stage-menu-wrap"
-              ref={menuRef}
-              onBlur={(event) => {
-                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setStageMenuOpen(false);
-              }}
-              onKeyDown={(event) => {
-                if (!stageMenuOpen) return;
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setStageMenuOpen(false);
-                  menuRef.current?.querySelector("button")?.focus();
-                }
-                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                  event.preventDefault();
-                  const items = Array.from(
-                    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
-                  );
-                  const index = items.indexOf(event.target as HTMLButtonElement);
-                  const next = event.key === "ArrowDown" ? index + 1 : Math.max(index, 0) - 1;
-                  items[(next + items.length) % items.length]?.focus();
-                }
-              }}
-            >
-              {U.btn("Add stage", () => setStageMenuOpen((o) => !o), {
-                ...ghost,
-                icon: Layers,
-                aria: "Add Stage",
-                expanded: stageMenuOpen,
-              })}
-              {stageMenuOpen && (
-                <div className="wf-stage-popover" role="menu">
-                  {STAGE_MENU.map(([kind, label]) => (
-                    <button key={kind} type="button" role="menuitem" onClick={() => pickStage(kind)}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+          {onQuickAddStage && (
+            <ActionMenu
+              label="Add Stage"
+              text="Add stage"
+              icon={Layers}
+              triggerClass="button button-ghost wf-quick-btn"
+              items={STAGE_MENU.map(([kind, label]) => ({ label, onSelect: () => onQuickAddStage(kind) }))}
+            />
           )}
         </div>
       )}
@@ -481,9 +436,7 @@ export function EasyDeLPipelineGraph(props: EasyDeLPipelineGraphProps) {
               );
             })}
           </svg>
-          {NODES.map((n) =>
-            renderNode(n, cards[n[0]], healthByNode[n[0]], selectedNode === n[0], () => onSelectNode(n[0])),
-          )}
+          {NODES.map((n) => renderNode(n, cards[n[0]], marks[n[0]], selectedNode === n[0], () => onSelectNode(n[0])))}
         </div>
       </div>
     </div>

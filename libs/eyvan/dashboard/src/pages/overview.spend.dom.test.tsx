@@ -76,7 +76,7 @@ describe("the overview spend card", () => {
     expect(screen.getByText(/40% of/)).toBeDefined();
   });
 
-  it("is labelled as budgeted spend, not total spend", () => {
+  it("is labelled as budget used, not total spend", () => {
     render(
       <OverviewPage
         overview={snapshot({ monthlySpend: 40, monthlyBudget: 100 })}
@@ -87,6 +87,6 @@ describe("the overview spend card", () => {
       />,
     );
 
-    expect(screen.getByText("Budgeted spend")).toBeDefined();
+    expect(screen.getByText("Budget used")).toBeDefined();
   });
 });

@@ -7,7 +7,7 @@ import { GitCompareArrows, Star } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { ApiError } from "../api/client";
-import { RunStatus, runStatusLabel, VisIcon } from "../components/TrackingMeta";
+import { RUN_STATUS_GROUPS, RunStatus, runStatusGroup, runStatusLabel, VisIcon } from "../components/TrackingMeta";
 import * as U from "../components/ui";
 import { formatDateTime, formatRelativeTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
@@ -15,16 +15,22 @@ import { navigate } from "../routing";
 import type * as T from "../types";
 
 interface RunsPageProps {
+  /** Loads the most recent runs, up to the server's default of 200. */
   loadRuns: (signal: AbortSignal) => Promise<T.RunSummary[]>;
+  /** Loads the most recent `limit` runs. Without it the list stops at 200 and offers no "Load older". */
+  loadRunsUpTo?: (limit: number, signal: AbortSignal) => Promise<T.RunSummary[]>;
+  /** Project shown in the "log a first run" snippet. */
+  projectId?: string;
   onOpenRun: (runId: string) => void;
   onCompareRuns?: (runIds: string[]) => void;
-  loadFeed?: (signal: AbortSignal) => Promise<T.CollaborationFeedResponse>;
   onOpenExperiment?: (experimentId: string) => void;
   currentSubject?: string | null;
   refreshRevision?: number;
 }
 
-const STD_STATUS = "running finished failed crashed cancelled killed aborted unknown".split(" ");
+/** Default page size of GET /tracking/runs, and the most it accepts. */
+const RUNS_PAGE = 200;
+const RUNS_MAX = 1000;
 const PRIO_TOKENS =
   "val/loss eval/loss train/loss loss/policy loss reward/mean mean_reward reward pass_rate accuracy eval return tokens_per_sec sps".split(
     " ",
@@ -55,11 +61,6 @@ const keyPrio = (k: string) => {
   const i = PRIO_TOKENS.findIndex((t) => k.toLowerCase().includes(t));
   return i >= 0 ? i : PRIO_TOKENS.length + 1;
 };
-const compactKey = (k: string) => {
-  if (k.length <= 24) return k;
-  const t = k.split("/").pop() ?? k;
-  return k.includes("/") ? `…/${t.length <= 22 ? t : t.slice(-20)}` : `${k.slice(0, 22)}…`;
-};
 function pickTopMetrics(runs: T.RunSummary[], byRun: Map<string, Record<string, number>>): string[] {
   const counts = new Map<string, number>();
   for (const r of runs) for (const k of Object.keys(byRun.get(r.run_id) ?? {})) counts.set(k, (counts.get(k) ?? 0) + 1);
@@ -76,30 +77,55 @@ function pickTopMetrics(runs: T.RunSummary[], byRun: Map<string, Record<string, 
     .slice(0, 2)
     .map(([k]) => k);
 }
-const topMetric = (run: T.RunSummary): [string, number] | null => {
-  const e = Object.entries(numericMetrics(run));
-  return e.length ? e.sort(([a], [b]) => keyPrio(a) - keyPrio(b) || a.localeCompare(b))[0] : null;
-};
+
+function FirstRunGuide({ projectId }: { projectId?: string }) {
+  const snippet = [
+    "import eyvan.track",
+    "",
+    `run = eyvan.track.start("my-first-run", project=${JSON.stringify(projectId ?? "my-project")})`,
+    "for step in range(100):",
+    '    run.log({"train/loss": 1 / (step + 1)}, step=step)',
+    "run.finish()",
+  ].join("\n");
+  return (
+    <U.Panel
+      title="No runs yet"
+      className="runs-first"
+      actions={<U.CopyBtn text={snippet} label="Copy snippet" aria="Copy Python snippet" btn />}
+    >
+      <p>
+        Log your first run by running this where the eyvan Python package is installed.
+        {!projectId && " Replace my-project with the ID of this project."}
+      </p>
+      <pre className="runs-first-code">
+        <code>{snippet}</code>
+      </pre>
+      <p>
+        The run appears here on its own. If it does not, set <code>EYVAN_TRACKING_URI</code> to the tracking store this
+        server reads, ending in your organization and project IDs, then run it again.
+      </p>
+    </U.Panel>
+  );
+}
 
 export function RunsPage(p: RunsPageProps) {
-  const { loadRuns, onOpenRun, onCompareRuns, loadFeed, onOpenExperiment, currentSubject, refreshRevision = 0 } = p;
+  const { loadRuns, loadRunsUpTo, onOpenRun, onCompareRuns, onOpenExperiment, currentSubject, refreshRevision = 0 } = p;
   const [f, patchF] = U.usePatch({ q: "", status: "all", researcher: "all", visibility: "all", group: "all" });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const sort = U.useTableSort<string>("updated", "desc");
 
-  const runsRes = U.useQuery((s) => loadRuns(s), [loadRuns], { rev: refreshRevision, pollMs: 10_000 });
-  const feedRes = U.useQuery((s) => loadFeed!(s), [loadFeed], {
-    enabled: Boolean(loadFeed),
-    rev: refreshRevision,
-    pollMs: 10_000,
-  });
-  const runs = runsRes.data,
-    feed = feedRes.error ? null : (feedRes.data ?? null);
+  const [limit, setLimit] = useState(RUNS_PAGE);
+  const runsRes = U.useQuery(
+    async (s) => ({ limit, runs: await (loadRunsUpTo ? loadRunsUpTo(limit, s) : loadRuns(s)) }),
+    [loadRuns, loadRunsUpTo, limit],
+    { rev: refreshRevision, pollMs: 10_000 },
+  );
+  const runs = runsRes.data?.runs;
 
   const meta = useMemo(() => {
     const sorted = runs ? [...runs].sort((a, b) => fin(b.updated_at, 0) - fin(a.updated_at, 0)) : [];
     const byRun = new Map<string, Record<string, number>>(),
-      statuses = new Set(STD_STATUS),
+      otherStatuses = new Set<string>(),
       owners = new Set<string>(),
       groups = new Set<string>();
     let unassigned = false,
@@ -107,7 +133,8 @@ export function RunsPage(p: RunsPageProps) {
       running = 0;
     for (const r of sorted) {
       byRun.set(r.run_id, numericMetrics(r));
-      statuses.add(r.status);
+      const group = runStatusGroup(r.status);
+      if (!RUN_STATUS_GROUPS.some(([id]) => id === group)) otherStatuses.add(group);
       if (r.owner) {
         owners.add(r.owner);
         hasOwner = true;
@@ -121,7 +148,10 @@ export function RunsPage(p: RunsPageProps) {
     return {
       sorted,
       byRun,
-      statusOpts: [...statuses].map((s) => [s, runStatusLabel(s)] as const),
+      statusOpts: [
+        ...RUN_STATUS_GROUPS.map(([id, label]) => [id, label] as const),
+        ...[...otherStatuses].map((s) => [s, runStatusLabel(s)] as const),
+      ],
       ownerOpts,
       groupOpts: [...groups].sort((a, b) => a.localeCompare(b)),
       hasOwner,
@@ -133,7 +163,7 @@ export function RunsPage(p: RunsPageProps) {
   const visible = useMemo(() => {
     const list = meta.sorted.filter(
       (r) =>
-        (f.status === "all" || r.status === f.status) &&
+        (f.status === "all" || runStatusGroup(r.status) === f.status) &&
         (f.researcher === "all" || (r.owner || "unassigned") === f.researcher) &&
         (f.visibility === "mine"
           ? Boolean(currentSubject && r.owner === currentSubject)
@@ -264,6 +294,19 @@ export function RunsPage(p: RunsPageProps) {
   if (err && (!runs || (err instanceof ApiError && err.status !== undefined && [401, 403, 503].includes(err.status))))
     return <U.TrackingState error={err} onRetry={runsRes.reload} />;
   if (!runs) return <U.LoadingState label="Loading runs" />;
+  const refreshFailed =
+    err && U.refreshWarn(`Refresh failed; showing last loaded runs. ${err.message}`, err, runsRes.reload);
+  if (!runs.length)
+    return (
+      <div className="page-stack runs-index">
+        <U.PageHeading title="Runs" description="Metrics logged from training and evaluation." />
+        {refreshFailed}
+        <FirstRunGuide projectId={p.projectId} />
+      </div>
+    );
+  const loadedLimit = runsRes.data?.limit ?? RUNS_PAGE,
+    atLimit = runs.length >= loadedLimit,
+    loadingOlder = loadedLimit < limit && !err;
 
   const visOpts: U.SelectOpt[] = [
     ["all", "All visibility"],
@@ -280,66 +323,11 @@ export function RunsPage(p: RunsPageProps) {
         description={
           <>
             Select two or more runs to compare.{" "}
-            {meta.running > 0 && <span className="live-summary">{meta.running} running, updates every 10s</span>}
+            {!err && <span className="live-summary">Updates every 10 seconds.</span>}
           </>
         }
       />
-      {feed &&
-        (feed.active_runs.length > 0 || feed.researchers.length > 0) &&
-        U.region(
-          { aria: "Live team activity", cls: "collab-activity-strip" },
-          <>
-            <div className="collab-activity-head">
-              <span className="collab-activity-label">Live team activity</span>
-              {feed.researchers.length > 0 && (
-                <div className="collab-researcher-chips" role="group" aria-label="Filter by researcher">
-                  {feed.researchers.map((e) => {
-                    const act = f.researcher === e.owner;
-                    return U.rb(
-                      <>
-                        <span className="collab-researcher-name">{e.owner}</span>
-                        <span className="collab-researcher-stat">{e.total_runs}</span>
-                        {e.running_runs > 0 && <span className="collab-researcher-live">{e.running_runs} live</span>}
-                      </>,
-                      () => patchF({ researcher: act ? "all" : e.owner }),
-                      `collab-researcher-chip${act ? " collab-researcher-chip-active" : ""}`,
-                      { key: e.owner, pressed: act },
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-            {feed.active_runs.length > 0 && (
-              <div className="collab-live-runs-row">
-                {feed.active_runs.slice(0, 6).map((live) => {
-                  const top = topMetric(live);
-                  return U.rb(
-                    <>
-                      <span className="collab-live-run-top">
-                        <span className="status-dot collab-live-dot" aria-hidden="true" />
-                        <strong>{live.name}</strong>
-                      </span>
-                      <span className="collab-live-run-meta">
-                        {live.owner && <span>{live.owner}</span>}
-                        {live.last_step !== null && <span>Step {live.last_step.toLocaleString()}</span>}
-                        {top && (
-                          <span className="collab-live-metric" title={`${top[0]}: ${top[1]}`}>
-                            {compactKey(top[0])} {formatChartValue(top[1], true)}
-                          </span>
-                        )}
-                      </span>
-                    </>,
-                    () => onOpenRun(live.run_id),
-                    "collab-live-run-card",
-                    { key: live.run_id, aria: `Inspect live run ${live.name}` },
-                  );
-                })}
-              </div>
-            )}
-          </>,
-        )}
-
-      {err && U.refreshWarn(`Refresh failed; showing last loaded runs. ${err.message}`, err, runsRes.reload)}
+      {refreshFailed}
 
       {selectedIds.length >= 2 && (
         <div className="collab-compare-bar" role="region" aria-label="Compare selection">
@@ -362,6 +350,12 @@ export function RunsPage(p: RunsPageProps) {
           visible.length,
           runs.length,
           <>
+            {(meta.running > 0 || f.status === "running") &&
+              U.btn(
+                `Running (${meta.running.toLocaleString()})`,
+                () => patchF({ status: f.status === "running" ? "all" : "running" }),
+                { pressed: f.status === "running", cls: f.status === "running" ? "dock-toggle-active" : undefined },
+              )}
             {U.srSel("Run status", f.status, (status) => patchF({ status }), [
               ["all", "All statuses"],
               ...meta.statusOpts,
@@ -384,10 +378,26 @@ export function RunsPage(p: RunsPageProps) {
           rowCls: (r) => (selectedSet.has(r.run_id) ? "run-row-selected" : undefined),
           sort,
           cls: "runs-table",
-          empty: runs.length
-            ? ["No runs match", "Change the filters to find another run."]
-            : ["No runs yet", "Log your first run with eyvan.track.start() from a training or evaluation process."],
+          empty: ["No runs match", "Change the filters to find another run."],
         })}
+        {atLimit && (
+          <div className="runs-limit-note" role="status">
+            <span>
+              Showing the {runs.length.toLocaleString()} most recent runs. Filters and sorting cover only these.
+            </span>
+            {loadRunsUpTo &&
+              loadedLimit < RUNS_MAX &&
+              U.btn(
+                loadingOlder ? "Loading older runs…" : "Load older",
+                () => {
+                  const next = Math.min(RUNS_MAX, loadedLimit + RUNS_PAGE);
+                  if (next === limit) runsRes.reload();
+                  else setLimit(next);
+                },
+                { dis: loadingOlder },
+              )}
+          </div>
+        )}
       </U.Panel>
     </div>
   );

@@ -84,7 +84,12 @@ _Page1000 = tp.Annotated[tuple[int, int, bool], Depends(_page_1000)]
 
 
 def create_tracker_app(
-    store: TrackingStore, index: TrackingIndex, *, token: _OptStr = None, scan_interval_s: float = 5.0
+    store: TrackingStore,
+    index: TrackingIndex,
+    *,
+    token: _OptStr = None,
+    scan_interval_s: float = 5.0,
+    blocking_initial_scan: bool = True,
 ) -> FastAPI:
     """Create the JSON query and raw-media tracker with optional bearer auth."""
     if not math.isfinite(scan_interval_s) or scan_interval_s <= 0:
@@ -98,10 +103,13 @@ def create_tracker_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> tp.AsyncIterator[None]:
-        await _scan()
+        if blocking_initial_scan:
+            await _scan()
         stop = asyncio.Event()
 
         async def loop() -> None:
+            if not blocking_initial_scan:
+                await _scan()
             while not stop.is_set():
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), timeout=scan_interval_s)

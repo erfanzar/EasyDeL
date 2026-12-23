@@ -23,7 +23,7 @@ from eyvan._internal.ssh import SshDestination
 from eyvan._internal.subprocess_env import provider_cli_env
 from eyvan._internal.workspace import create_private_directory
 from eyvan.capacity.fleet_config import validate_fleet_name
-from eyvan.capacity.providers.gcp.tpu_nodes import validate_node_name
+from eyvan.capacity.providers.gcp.tpu_nodes import GCLOUD_ACCOUNT_PATTERN, validate_node_name
 from eyvan.server.local.daemon import require_owned_directory
 from eyvan.server.local.profile import owner_only_store
 
@@ -40,6 +40,7 @@ class AttachmentRequest(BaseModel):
     fleet: str | None = Field(default=None, max_length=63)
     project: str | None = Field(default=None, max_length=63)
     zone: str | None = Field(default=None, max_length=63)
+    account: str | None = Field(default=None, max_length=320, pattern=GCLOUD_ACCOUNT_PATTERN)
 
     @model_validator(mode="after")
     def validate_options(self) -> AttachmentRequest:
@@ -54,6 +55,13 @@ class AttachmentRequest(BaseModel):
                 raise ValueError("invalid TPU name") from None
         if self.fleet is not None:
             validate_fleet_name(self.fleet)
+        if self.account is not None:
+            if self.kind != "tpu" or self.project is None:
+                raise ValueError("account requires a TPU attachment with an explicit project")
+            local, domain = self.account.split("@")
+            bad_domain = any(not 1 <= len(label) <= 63 or label != label.strip("-") for label in domain.split("."))
+            if local.endswith(".") or ".." in local or bad_domain:
+                raise ValueError("invalid GCP account email")
         for val, pat, msg in (
             (self.project, r"[a-z][a-z0-9-]{4,28}[a-z0-9]", "invalid GCP project ID"),
             (self.zone, r"[a-z]+[0-9]?-[a-z]+[0-9]+-[a-z][a-z0-9]*", "invalid GCP zone"),
@@ -100,7 +108,7 @@ def cli_argv(payload: dict[str, tp.Any], *, dry_run: bool = False) -> list[str]:
     req = AttachmentRequest.model_validate(payload["request"])
     argv = [sys.executable, "-m", "eyvan.sdk.cli", "--url", payload["url"], "--user", payload["user"]]
     argv += ["--role", "fleet_admin", "gcp", "connect", f"--{req.kind}", req.target]
-    for opt in ("fleet", "project", "zone"):
+    for opt in ("fleet", "project", "zone", "account"):
         if (val := getattr(req, opt)) is not None:
             argv += [f"--{opt}", val]
     return [*argv, "--json", *(("--dry-run",) if dry_run else ())]

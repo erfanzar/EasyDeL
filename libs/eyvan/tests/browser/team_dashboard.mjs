@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Real Chromium against a disposable team-mode plane (started by
-// tests/test_team_dashboard_browser.py): accept-invite -> Settings -> invite and
+// tests/test_team_dashboard_browser.py): accept-invite -> Team invite -> personal
 // token -> sign out / wrong password / sign in -> a second non-admin user ->
 // disabling that user signs them out. Exit 77 when no browser can launch.
 import { readFile } from "node:fs/promises";
@@ -49,7 +49,7 @@ try {
   // An invite link opened in the already-open tab changes only the fragment.
   await a.goto(adminInvite);
   await a.getByRole("heading", { name: "Join Eyvan" }).waitFor({ timeout: 15000 });
-  if (a.url().includes("accept-invite")) fail(`invite token still in the address bar: ${a.url()}`);
+  if (a.url().includes("accept-invite")) fail("invite token still in the address bar");
   else ok("the invite token is stripped from the address bar");
   await a.getByLabel("Password", { exact: true }).fill(ADMIN_PW);
   await a.getByLabel("Confirm password").fill(ADMIN_PW);
@@ -64,30 +64,38 @@ try {
     if (new URL(request.url()).pathname.startsWith("/api/v1/attachments")) attachmentRequests++;
   });
   await a.getByRole("button", { name: /^Fleet\b/ }).click();
+  await a.getByRole("tab", { name: /^Fleets\b/ }).click();
   await a.getByRole("heading", { name: "Applied fleets" }).waitFor();
   await a.getByRole("button", { name: /refresh.*fleet|refresh.*inventory/i }).click();
   await a.getByText(/reloaded from Eyvan/i).waitFor();
-  if (attachmentRequests || (await a.getByRole("button", { name: "Add TPU" }).count()))
+  if (
+    attachmentRequests ||
+    (await a.getByRole("button", { name: "Add TPU" }).count()) ||
+    (await a.getByRole("tab", { name: /^Cloud TPUs/ }).count())
+  )
     fail(`team Fleet offered local attachments or made discovery calls (requests: ${attachmentRequests})`);
   else ok("team admin can view and refresh fleet data without invoking local TPU attachments");
 
-  await settings.click();
-  await a.getByRole("heading", { name: "Settings" }).waitFor({ timeout: 10000 });
-  if (!a.url().endsWith("#/settings")) fail(`Settings navigated to ${a.url()}`);
-  else ok("Settings opens #/settings");
-
+  const team = a.getByRole("button", { name: "Team", exact: true });
+  const users = a.getByRole("region", { name: "Users", exact: true });
+  await team.click();
+  await users.getByText("admin@example.com").waitFor({ timeout: 10000 });
+  ok("Team lists the admin account");
+  await a.getByRole("tab", { name: "Invites" }).click();
   const invitePanel = a.getByRole("region", { name: "Invite a user" });
   await invitePanel.waitFor({ timeout: 15000 });
-  await a.getByRole("region", { name: "Users" }).getByText("admin@example.com").waitFor({ timeout: 10000 });
-  ok("Settings lists the admin account");
   await invitePanel.getByLabel("Email").fill("bob@example.com");
   await invitePanel.getByRole("button", { name: "Create invite" }).click();
   const link = (await invitePanel.getByTestId("secret-once").innerText({ timeout: 10000 })).trim();
-  if (!link.startsWith(`${base}/#/accept-invite/`)) fail(`invite link has an unexpected shape: ${link.slice(0, 60)}`);
-  else ok("Create invite shows a one-time link");
+  if (!link.startsWith(`${base}/#/accept-invite/`)) throw new Error("invite link has an unexpected shape");
+  ok("Create invite shows a one-time link");
   await a.getByRole("region", { name: "Invites" }).getByText("bob@example.com").waitFor({ timeout: 10000 });
   ok("the Invites table lists bob");
 
+  await settings.click();
+  await a.getByRole("heading", { name: "Settings" }).waitFor({ timeout: 10000 });
+  if (!a.url().endsWith("#/settings")) fail("Settings did not open #/settings");
+  else ok("Settings opens #/settings");
   const tokens = a.getByRole("region", { name: "My API tokens" });
   await tokens.getByLabel("Token name").fill("ci");
   await tokens.getByRole("button", { name: "Create token" }).click();
@@ -99,8 +107,8 @@ try {
 
   await a.evaluate(() => (window.location.hash = "#/users"));
   await a.waitForFunction(() => window.location.hash === "#/users");
-  await a.getByRole("region", { name: "My API tokens" }).waitFor({ timeout: 10000 });
-  ok("an old #/users link still shows the accounts page");
+  await users.getByText("admin@example.com").waitFor({ timeout: 10000 });
+  ok("an old #/users link still shows the accounts page for admins");
 
   await a.getByRole("button", { name: /^Sign out/ }).click();
   await a.getByRole("form", { name: "Sign in" }).waitFor({ timeout: 15000 });
@@ -128,13 +136,21 @@ try {
   await b.getByRole("button", { name: "Create account" }).click();
   await b.getByRole("button", { name: /^Settings/ }).click({ timeout: 15000 });
   await b.getByRole("region", { name: "My API tokens" }).waitFor({ timeout: 15000 });
-  if (await b.getByRole("region", { name: "Invite a user" }).count()) fail("a non-admin sees the invite form");
-  else ok("a non-admin sees only their own tokens");
+  if (await b.getByRole("button", { name: "Team", exact: true }).count()) fail("a non-admin sees Team navigation");
+  for (const hash of ["#/users", "#/team/invites"]) {
+    await b.goto(`${base}/${hash}`);
+    // Load the link from scratch so the previous Settings page cannot satisfy the wait.
+    await b.reload();
+    await b.getByRole("region", { name: "My API tokens" }).waitFor({ timeout: 15000 });
+    if (await b.getByRole("region", { name: "Invite a user" }).count()) fail(`a non-admin sees invites at ${hash}`);
+    else ok(`a non-admin sees personal tokens rather than team invites at ${hash}`);
+  }
 
-  await a.getByRole("button", { name: /^Settings/ }).click();
-  const bobRow = a.getByRole("region", { name: "Users" }).locator("tr", { hasText: "bob@example.com" });
+  await team.click();
+  const bobRow = users.getByRole("row").filter({ hasText: "bob@example.com" });
   await bobRow.getByRole("button", { name: "Disable" }).click({ timeout: 15000 });
-  await bobRow.getByText("disabled").waitFor({ timeout: 10000 });
+  await a.getByRole("dialog", { name: "Disable bob?" }).getByRole("button", { name: "Disable user" }).click();
+  await bobRow.getByText("Disabled", { exact: true }).waitFor({ timeout: 10000 });
   await b.reload();
   await b.getByRole("form", { name: "Sign in" }).waitFor({ timeout: 15000 });
   ok("disabling a user signs their browser out");

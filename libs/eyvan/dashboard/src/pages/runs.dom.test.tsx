@@ -56,18 +56,14 @@ describe("RunDetailPage", () => {
   it("renders charts grouped by prefix, metadata and dropped stats; reloads series on axis change", async () => {
     const loadSeries = vi.fn(async (_id, options) => getMockRunSeries(run, options.keys, options.x, options.points));
     const onOpenWorkload = vi.fn();
-    render(
-      <RunDetailPage
-        runId={run.run_id}
-        loadRun={async () => run}
-        loadSeries={loadSeries}
-        onBack={() => {}}
-        onOpenWorkload={onOpenWorkload}
-      />,
-    );
+    const props = { runId: run.run_id, loadRun: async () => run, loadSeries, onBack: () => {}, onOpenWorkload };
+    const view = render(<RunDetailPage {...props} />);
     for (const key of run.keys) expect(await screen.findByRole("img", { name: `${key} chart` })).toBeDefined();
-    expect(screen.getByRole("heading", { name: "Config" })).toBeDefined();
     expect(screen.getByRole("heading", { name: "Summary" })).toBeDefined();
+    expect(screen.queryByRole("heading", { name: "Config" })).toBeNull();
+    view.rerender(<RunDetailPage {...props} tab="config" />);
+    expect(screen.getByRole("heading", { name: "Config" })).toBeDefined();
+    view.rerender(<RunDetailPage {...props} tab="charts" />);
     const stats = within(screen.getByRole("region", { name: "Logging statistics" }));
     expect(stats.getByText("Dropped (rate)")).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: run.workload_id! }));

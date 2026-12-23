@@ -10,7 +10,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { EyvanApiClient } from "../api/client";
 import type { GovernanceSummary, TeamInvite, TeamToken, TeamUser } from "../types";
-import { inviteLoginCommand, UsersPage, type TeamClient } from "./UsersPage";
+import { TeamPage, type TeamPageClient } from "./TeamPage";
+import { PersonalTokens, inviteLoginCommand, type PersonalTokenClient } from "./UsersPage";
 
 const USER: TeamUser = {
   subject: "alice",
@@ -41,7 +42,7 @@ const INVITE: TeamInvite = {
   revoked: false,
 };
 
-function mockClient(): TeamClient {
+function mockClient(): TeamPageClient & PersonalTokenClient {
   return {
     listTeamUsers: vi.fn(async () => [USER]),
     setTeamUserDisabled: vi.fn(async () => ({ ...USER, disabled: true })),
@@ -67,13 +68,16 @@ afterEach(() => {
 const ruleFacts = (el: HTMLElement) =>
   [...el.querySelectorAll("dt")].map((dt) => [dt.textContent, dt.nextElementSibling?.textContent]);
 
-describe("Settings → Users & tokens", () => {
+const openTab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
+
+describe("Team page", () => {
   it("lets a fleet admin see users and invites, invite someone and copy the link once", async () => {
     const client = mockClient();
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     const users = await screen.findByRole("region", { name: "Users" });
     await within(users).findByText("alice@example.com");
+    openTab("Invites");
     await within(screen.getByRole("region", { name: "Invites" })).findByText("carol@example.com");
 
     const invite = screen.getByRole("region", { name: "Invite a user" });
@@ -96,7 +100,8 @@ describe("Settings → Users & tokens", () => {
 
   it("invites with a tier, or with a custom role under Advanced, never both", async () => {
     const client = mockClient();
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    openTab("Invites");
     const invite = await screen.findByRole("region", { name: "Invite a user" });
     fireEvent.change(within(invite).getByLabelText("Email"), { target: { value: "ann@example.com" } });
     fireEvent.change(within(invite).getByLabelText("Tier"), { target: { value: "admin" } });
@@ -129,7 +134,7 @@ describe("Settings → Users & tokens", () => {
     const client = mockClient();
     vi.mocked(client.listTeamUsers).mockResolvedValue([{ ...USER, tier: "user" }]);
     client.setTeamUserTier = vi.fn(async () => ({ ...USER, tier: "trusted" as const }));
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     const select = await screen.findByLabelText("Tier for alice");
     fireEvent.change(select, { target: { value: "trusted" } });
     await waitFor(() => expect(client.setTeamUserTier).toHaveBeenCalledWith("alice", "trusted", "acme", "r"));
@@ -139,7 +144,7 @@ describe("Settings → Users & tokens", () => {
     const client = mockClient();
     vi.mocked(client.listTeamUsers).mockResolvedValue([{ ...USER, tier: "user" }]);
     client.setTeamUserTier = vi.fn(async () => ({ ...USER, tier: "admin" as const }));
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     const select = (await screen.findByLabelText("Tier for alice")) as HTMLSelectElement;
 
     fireEvent.change(select, { target: { value: "admin" } });
@@ -171,7 +176,7 @@ describe("Settings → Users & tokens", () => {
     };
     vi.mocked(client.listTeamUsers).mockResolvedValue([withCap]);
     client.setTeamUserRules = vi.fn(async () => withCap);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     const users = await screen.findByRole("region", { name: "Users" });
     await waitFor(() =>
       expect(ruleFacts(within(users).getByTestId("rules-alice"))).toEqual([
@@ -214,7 +219,7 @@ describe("Settings → Users & tokens", () => {
     };
     vi.mocked(client.listTeamUsers).mockResolvedValue([account]);
     client.setTeamUserRules = vi.fn(async () => account);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     fireEvent.click(await screen.findByRole("button", { name: "Rules" }));
     const form = within(await screen.findByRole("form", { name: "Rules for alice" }));
     const checkbox = form.getByRole("checkbox", { name: "Deny all fleets" }) as HTMLInputElement;
@@ -227,20 +232,28 @@ describe("Settings → Users & tokens", () => {
 
   it("disables a user and revokes an open invite", async () => {
     const client = mockClient();
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     const users = await screen.findByRole("region", { name: "Users" });
     fireEvent.click(await within(users).findByRole("button", { name: "Disable" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(client.setTeamUserDisabled).not.toHaveBeenCalled();
+
+    fireEvent.click(within(users).getByRole("button", { name: "Disable" }));
+    const dialog = screen.getByRole("dialog", { name: "Disable alice?" });
+    expect(dialog.textContent).toContain("API tokens are revoked");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Disable user" }));
     await waitFor(() => expect(client.setTeamUserDisabled).toHaveBeenCalledWith("alice", true));
 
+    openTab("Invites");
     const invites = screen.getByRole("region", { name: "Invites" });
     fireEvent.click(await within(invites).findByRole("button", { name: "Revoke" }));
     await waitFor(() => expect(client.revokeTeamInvite).toHaveBeenCalledWith("inv_1"));
   });
 
-  it("shows a non-admin only their own tokens, and a new token exactly once", async () => {
+  it("shows personal tokens without reading any team data, and a new token exactly once", async () => {
     const client = mockClient();
-    render(<UsersPage client={client} canAdminister={false} defaultOrg="acme" defaultProject="r" />);
+    render(<PersonalTokens client={client} />);
 
     const tokens = await screen.findByRole("region", { name: "My API tokens" });
     await within(tokens).findByText("laptop");
@@ -261,9 +274,11 @@ describe("Settings → Users & tokens", () => {
   it("surfaces a refused read instead of an empty page", async () => {
     const client = mockClient();
     vi.mocked(client.listTeamUsers).mockRejectedValueOnce(new Error("Eyvan API request failed with 403"));
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("403"));
+    expect(screen.getByText("The accounts could not be loaded.")).toBeTruthy();
+    expect(screen.queryByText(/No accounts yet/)).toBeNull();
   });
 
   it("shows each user's rules and lets an admin replace them", async () => {
@@ -281,7 +296,7 @@ describe("Settings → Users & tokens", () => {
     };
     vi.mocked(client.listTeamUsers).mockResolvedValue([withRules]);
     client.setTeamUserRules = vi.fn(async () => withRules);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     const users = await screen.findByRole("region", { name: "Users" });
     await waitFor(() =>
@@ -308,7 +323,7 @@ describe("Settings → Users & tokens", () => {
   it("refuses a non-number rule without calling the plane", async () => {
     const client = mockClient();
     client.setTeamUserRules = vi.fn(async () => USER);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     const users = await screen.findByRole("region", { name: "Users" });
     fireEvent.click(await within(users).findByRole("button", { name: "Rules" }));
@@ -322,10 +337,11 @@ describe("Settings → Users & tokens", () => {
 
   it("renders with the real API client class (methods are called on the client, not detached)", async () => {
     const client = new EyvanApiClient("/api/v1", true);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
-    await screen.findByText("No accounts yet. Invite someone above.");
-    expect(screen.getByText("No personal tokens.")).toBeTruthy();
+    await screen.findByText("No accounts yet. Invite someone from the Invites tab.");
+    render(<PersonalTokens client={client} />);
+    expect(await screen.findByText("No personal tokens.")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -421,7 +437,7 @@ describe("Settings → Users & tokens", () => {
     vi.mocked(client.listTeamUsers).mockResolvedValue([admin, alice, bob]);
     client.getGovernanceSummary = vi.fn(async () => summary);
 
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     const kpis = await screen.findByRole("region", { name: "Team quota and borrowing summary" });
     expect(within(kpis).getByText("Guaranteed TPUs")).toBeTruthy();
@@ -463,7 +479,7 @@ describe("Settings → Users & tokens", () => {
   it("degrades gracefully when governance summary returns null (404-safe older plane)", async () => {
     const client = mockClient();
     client.getGovernanceSummary = vi.fn(async () => null);
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
 
     await screen.findByRole("region", { name: "Users" });
     expect(screen.queryByRole("region", { name: "Team quota and borrowing summary" })).toBeNull();
@@ -491,7 +507,7 @@ describe("Settings → Users & tokens", () => {
       rules: { ...userWithTier.rules!, can_borrow: true },
     }));
 
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" />);
     const users = await screen.findByRole("region", { name: "Users" });
     fireEvent.click(within(users).getByRole("button", { name: "Rules" }));
     const form = await within(users).findByRole("form", { name: "Rules for alice" });
@@ -512,7 +528,8 @@ describe("Settings → Users & tokens", () => {
     });
     const onNotify = vi.fn();
 
-    render(<UsersPage client={client} canAdminister defaultOrg="acme" defaultProject="r" onNotify={onNotify} />);
+    render(<TeamPage client={client} canAdminister defaultOrg="acme" defaultProject="r" onNotify={onNotify} />);
+    openTab("Invites");
     const invite = await screen.findByRole("region", { name: "Invite a user" });
     fireEvent.change(within(invite).getByLabelText("Email"), { target: { value: "bob@example.com" } });
     fireEvent.click(within(invite).getByRole("button", { name: /Create invite/ }));
@@ -528,5 +545,44 @@ describe("Settings → Users & tokens", () => {
     expect(inviteLoginCommand("https://tpu.example.com/eyvan/#/accept-invite/tok_1", "tok_1")).toBe(
       "eyvan login https://tpu.example.com/eyvan --invite tok_1",
     );
+  });
+
+  it("reads nothing and offers no tabs to someone who cannot administer the team", () => {
+    const client = mockClient();
+    render(<TeamPage client={client} canAdminister={false} defaultOrg="acme" defaultProject="r" />);
+    expect(screen.getByText(/Only fleet admins can manage the team/)).toBeTruthy();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(client.listTeamUsers).not.toHaveBeenCalled();
+    expect(client.listTeamInvites).not.toHaveBeenCalled();
+  });
+
+  it("follows the tab it is given, reports a change, and lists only the tabs this plane supports", async () => {
+    const onTabChange = vi.fn();
+    render(
+      <TeamPage
+        client={mockClient()}
+        canAdminister
+        defaultOrg="acme"
+        defaultProject="r"
+        tab="invites"
+        onTabChange={onTabChange}
+      />,
+    );
+    await screen.findByRole("region", { name: "Invites" });
+    expect(screen.getAllByRole("tab").map((t) => t.textContent)).toEqual(["Users", "Invites"]);
+    openTab("Users");
+    expect(onTabChange).toHaveBeenCalledWith("users");
+    expect(screen.getByRole("tab", { name: "Invites" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("keeps a one-time invite link when another tab is opened", async () => {
+    render(<TeamPage client={mockClient()} canAdminister defaultOrg="acme" defaultProject="r" />);
+    openTab("Invites");
+    fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "bob@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create invite" }));
+    await screen.findByTestId("secret-once");
+    openTab("Users");
+    openTab("Invites");
+    expect(screen.getByTestId("secret-once").textContent).toContain("secret-link");
   });
 });

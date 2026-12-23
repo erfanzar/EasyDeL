@@ -33,8 +33,9 @@ territory.
 | `eyvan capacity launch-latency` | per-pool handover seconds the plane itself recorded |
 | `eyvan capacity warmth` / `queue-trend` / `billing` / `usage` / `carbon` / `builds` / `orphans` / `invariants` | the capacity reports |
 | `eyvan capacity pool list/get`, `eyvan capacity cell get`, `eyvan capacity ingress list/release` | pool/cell/ingress detail |
-| `eyvan gcp browse [--project P] [--json]` | list existing TPU VMs and unreachable locations; a terminal can pick and confirm attachment, while JSON/non-TTY use only lists |
-| `eyvan gcp connect --tpu NAME [--project P] [--zone Z] --dry-run` | preview attaching an existing TPU without creating, stopping or deleting it |
+| `eyvan gcp sync [--account EMAIL] [--project P] [--json]` | refresh the local TPU index; by default, scan all enabled gcloud logins |
+| `eyvan gcp browse [--account EMAIL] [--project P] [--json]` | list existing TPU VMs and unreachable locations; a terminal can pick and confirm attachment, while JSON/non-TTY use only lists |
+| `eyvan gcp connect --tpu NAME [--account EMAIL] [--project P] [--zone Z] --dry-run` | preview attaching an existing TPU without creating, stopping or deleting it |
 | `eyvan gcp connect --ssh user@host --dry-run` | discover a TPU slice or preview a prepared CPU native-worker host; CPU/memory overrides are optional |
 | `eyvan race tpu TYPE --project P [--zone Z] [--keep-first] [--account EMAIL] [--json]` | request one TPU shape in every zone that offers it, report who grants it, then delete everything |
 | `eyvan race sweep RUN_ID [--project P]` | delete whatever a race left behind and confirm its zones are clean |
@@ -66,6 +67,20 @@ reported as unknown, not clean. Ctrl-C stops the race but not the cleanup. The
 receipt is written to `~/.eyvan/races/<run id>.json` (or `--receipt`), and
 `eyvan race sweep` reads it. Without `--yes` the command asks before creating
 anything and refuses to run unattended.
+
+### Use more than one Google Cloud account
+
+On a loopback development plane, fleet admins can open
+**Fleet → Cloud TPUs → Discovery accounts** to see local `gcloud auth list` logins. Select the accounts to scan and click
+**Apply accounts**. This changes Eyvan's discovery preferences, not the gcloud
+default. A TPU visible to two accounts appears once. Filter by account before
+clicking **Connect** to choose which login to use for that TPU. Disabling discovery
+does not disconnect an existing attachment or change its saved login.
+
+In **Capacity**, choose a **GCP account** and project for a detailed quota read,
+or select **All accounts** to compare one project per login. Two logins with
+access to the same project share its quota. An incomplete scan is not evidence
+that a project has no TPUs.
 
 ### Attach existing hardware
 
@@ -166,13 +181,14 @@ candidate cells, provisioning cell ids, and delivery state/error.
 | `eyvan cells` | every cell and its stage |
 | `eyvan cell-drain` / `cell-delete` | drain/delete a cell by id |
 | `eyvan leases` | active leases |
+| `eyvan capacity availability` | free cells per pool, and how many of this project's workloads wait for each shape |
 | `eyvan events --org ORG --project PROJECT` | the scoped audit event feed; both scope flags are required |
 | `eyvan preemption-force-finalize` / `workload-force-finalize` | the stuck-case escape hatches (a cancel that raced a dispatch pass) |
 
 ## Governance, tenancy, federation
 
 - `eyvan quota list/get/set/delete`, `eyvan budget list/get/status/set/roll`,
-  `eyvan policy list/get/set`, `eyvan webhook list/add/remove`,
+  `eyvan policy list/get/set`, `eyvan webhook list/add/remove/test`,
   `eyvan system-reconcile` - policy surfaces
 - `eyvan org list/get/create`, `eyvan project list/create`,
   `eyvan grant list/add/revoke` - tenancy and role grants

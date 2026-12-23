@@ -20,6 +20,7 @@ import typing as tp
 import weakref
 import zlib
 from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ _MAX_LATEST = 256
 _MAX_I64 = 2**63 - 1
 _SCAN_BATCH_SEGMENTS = 256
 _SCAN_BATCH_SCALARS = 250_000
+_REMOTE_FETCH_WORKERS = 4
 _BULK_ROWS = 512 if sqlite3.sqlite_version_info >= (3, 32, 0) else 128
 _FLOAT_TYPE_SET = frozenset((float,))
 _RECORD_STATS_TABLES = ("scalar_records", "histogram_records", "episode_records", "content_records")
@@ -80,9 +82,10 @@ _LATEST_PRI = (
 )
 
 
-def _latest_metrics_sql(*, single_run: bool) -> str:
+def _latest_metrics_sql(*, single_run: bool, run_filter: str = "") -> str:
     # Reserve the best score per (run, benchmark) before filling slots with extras.
-    run_filter = "AND run=?" if single_run else ""
+    if single_run:
+        run_filter = "AND run=?"
     columns = "metric, value" if single_run else "run, metric, value"
     return f"""
         WITH ranked AS (
@@ -593,33 +596,73 @@ class TrackingIndex(phase3._RichQueryMixin):
 
     def scan(self, store: TrackingStore) -> ScanResult:
         """Ingest unseen segment keys in batched transactions, isolating corrupt segments."""
+        from eyvan.track._gcs import GcsTrackingStore, _urllib_transport
+
         ingested = 0
         errors = 0
         vm = set()
         with self._scan_lock:
             with self._read_connection() as db:
                 seen = {r[0] for r in db.execute("SELECT segment FROM segments")}
-            batch = _IngestBatch()
+            pending: list[tuple[str, _SegIdent]] = []
             for key in sorted(store.list()):
                 if key in seen or (ident := _segment_identity(key)) is None:
                     continue
-                org, project, run, stream, name = ident
+                pending.append((key, ident))
+
+            def _priority(item: tuple[str, _SegIdent]) -> int:
+                # Initial run starts, then remaining metadata, then scalar/rich-media backfills.
+                _, _, _, stream, name = item[1]
+                return (0 if name.seq == 0 else 1) if stream == "meta" else 2
+
+            pending.sort(key=_priority)
+
+            def _fetch_one(item: tuple[str, _SegIdent]) -> tuple[str, _SegIdent, bytes | None]:
                 try:
-                    data = store.get(key)
+                    return item[0], item[1], store.get(item[0])
                 except (TrackingStoreError, FileNotFoundError):
-                    continue
-                try:
-                    batch.add_segment(key, ident, decode_segment(data), vm)
-                except (ValueError, TypeError, OverflowError, RecursionError, zlib.error):
-                    nm = name
-                    err = "corrupt or invalid tracking segment"
-                    batch.segments.append((key, org, project, run, stream, nm.attempt, nm.rank, nm.writer, nm.seq, err))
-                    errors += 1
-                seen.add(key)
-                if len(batch.segments) >= _SCAN_BATCH_SEGMENTS or len(batch.scalars) >= _SCAN_BATCH_SCALARS:
-                    with self._connection() as db:
-                        ingested += batch.flush(db)
-                    batch = _IngestBatch()
+                    return item[0], item[1], None
+
+            use_pool = isinstance(store, GcsTrackingStore) and store._transport is _urllib_transport and len(pending) > 1
+            batch = _IngestBatch()
+
+            def _ingest_fetched(fetched: tp.Iterable[tuple[str, _SegIdent, bytes | None]]) -> None:
+                nonlocal ingested, errors, batch
+                for key, ident, data in fetched:
+                    if data is None:
+                        continue
+                    org, project, run, stream, name = ident
+                    try:
+                        batch.add_segment(key, ident, decode_segment(data), vm)
+                    except (ValueError, TypeError, OverflowError, RecursionError, zlib.error):
+                        nm = name
+                        err = "corrupt or invalid tracking segment"
+                        batch.segments.append(
+                            (key, org, project, run, stream, nm.attempt, nm.rank, nm.writer, nm.seq, err)
+                        )
+                        errors += 1
+                    seen.add(key)
+                    if len(batch.segments) >= _SCAN_BATCH_SEGMENTS or len(batch.scalars) >= _SCAN_BATCH_SCALARS:
+                        with self._connection() as db:
+                            ingested += batch.flush(db)
+                        batch = _IngestBatch()
+
+            if use_pool:
+                # Each response can be 256 MiB. Consume ready objects within a priority
+                # class and release their futures before refilling the small window.
+                with ThreadPoolExecutor(max_workers=_REMOTE_FETCH_WORKERS) as pool:
+                    for _, group in itertools.groupby(pending, key=_priority):
+                        inflight = {
+                            pool.submit(_fetch_one, item) for item in itertools.islice(group, _REMOTE_FETCH_WORKERS)
+                        }
+                        while inflight:
+                            done, inflight = wait(inflight, return_when=FIRST_COMPLETED)
+                            _ingest_fetched(future.result() for future in done)
+                            count = len(done)
+                            done.clear()
+                            inflight.update(pool.submit(_fetch_one, item) for item in itertools.islice(group, count))
+            else:
+                _ingest_fetched(_fetch_one(item) for item in pending)
             now = time.time()
             with self._connection() as db:
                 ingested += batch.flush(db)
@@ -750,14 +793,32 @@ class TrackingIndex(phase3._RichQueryMixin):
             if not atts_by_run:
                 return []
             m_by_run, s_by_run = self._fetch_run_meta_stats(cur, scope, single=False)
+            if workload_id is not None:
+                # Only prune impossible matches. _build_summary still resolves the first
+                # logical start, legacy run-id fallback and conflicting writers below.
+                atts_by_run = {
+                    run: atts
+                    for run, atts in atts_by_run.items()
+                    if run == workload_id
+                    or any(
+                        op == "start" and _metadata_object(payload).get("workload_id") == workload_id
+                        for _, _, op, payload, *_ in m_by_run.get(run, ())
+                    )
+                }
+                if not atts_by_run:
+                    return []
             writers = self._scalar_writers(cur, scope)
-            k_cnt = dict(
-                cur.execute("SELECT run, COUNT(*) FROM run_metrics WHERE org=? AND project=? GROUP BY run", scope)
-            )
-            latest_q = _latest_metrics_sql(single_run=False)
+            k_cnt: dict[str, int] = {}
             l_by_run: dict[str, list[tuple[str, float]]] = {}
-            for run, mn, val in cur.execute(latest_q, (*scope, _MAX_LATEST)):
-                l_by_run.setdefault(run, []).append((mn, val))
+            candidates = list(atts_by_run) if workload_id is not None else []
+            for start in range(0, len(candidates) or 1, _BULK_ROWS):
+                ids = candidates[start : start + _BULK_ROWS]
+                run_filter = f"AND run IN ({','.join('?' * len(ids))})" if ids else ""
+                count_q = f"SELECT run, COUNT(*) FROM run_metrics WHERE org=? AND project=? {run_filter} GROUP BY run"
+                k_cnt.update(cur.execute(count_q, (*scope, *ids)))
+                latest_q = _latest_metrics_sql(single_run=False, run_filter=run_filter)
+                for run, mn, val in cur.execute(latest_q, (*scope, *ids, _MAX_LATEST)):
+                    l_by_run.setdefault(run, []).append((mn, val))
         sel = []
         for run, atts in atts_by_run.items():
             args = ((org, project, run), atts, m_by_run.get(run, ()), s_by_run.get(run, ()))

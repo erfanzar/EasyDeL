@@ -328,6 +328,40 @@ def candidate_zone_report(
     )
 
 
+def ready_free_cells(
+    pools: tp.Sequence[CapacityPoolRecord],
+    cells: tp.Sequence[CellRecord],
+    leases: tp.Sequence[LeaseRecord],
+    *,
+    now: datetime,
+) -> dict[str, Counter[int]]:
+    """Count, per pool and cell width, the ready cells that no workload holds or has reserved."""
+    pools_by_id = {p.id: p for p in pools if p.enabled}
+    leased = {ls.cell_id for ls in leases if ls.state in ACTIVE_LEASE_STATES}
+    cache = _PoolTemplateCache()
+    free: dict[str, Counter[int]] = {pid: Counter() for pid in pools_by_id}
+    for cell in cells:
+        if cell.state is not CellState.READY or cell.id in leased or cell.autoscale_request_workload_id is not None:
+            continue
+        pool = pools_by_id.get(cell.pool_id or "")
+        if pool is not None and cache.cell_provides_supply(cell, pool, now):
+            free[pool.id][cell.worker_count] += 1
+    return free
+
+
+def waiting_by_hardware(
+    pools: tp.Sequence[CapacityPoolRecord], workloads: tp.Sequence[WorkloadRecord]
+) -> Counter[tuple[str, str]]:
+    """Count pending workloads per (fleet, hardware) they accept; one that accepts several counts for each."""
+    hardware = {p.id: (p.fleet_name, p.accelerator_type or p.node_type) for p in pools}
+    waiting: Counter[tuple[str, str]] = Counter()
+    for workload in workloads:
+        if workload.state is WorkloadState.PENDING:
+            accepted = (workload.resolved_pool_id,) if workload.resolved_pool_id else _candidate_pool_ids(workload)
+            waiting.update({hardware[pid] for pid in accepted if pid in hardware})
+    return waiting
+
+
 def _recent_failed_acquisition_streak(cells: list[CellRecord], now: datetime) -> int:
     horizon = now.timestamp() - ACQUISITION_FAILURE_MEMORY_S
     recent: list[tuple[datetime, str, CellRecord]] = []

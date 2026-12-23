@@ -6,12 +6,17 @@
 import * as Ic from "lucide-react";
 import { Fragment, useMemo, useState } from "react";
 
+import { EmptyWithAction } from "../components/EmptyWithAction";
 import * as S from "../components/ui";
 import { downloadTextFile, formatDateTime, titleCase } from "../lib/format";
+import { eventLabel, isSystemActor } from "../lib/status";
 import type { Section } from "../routing";
+import "../styles/governance.css";
 import type { AuditEvent } from "../types";
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 25;
+/** `listAuditEvents` asks the plane for this many; fewer means every event is here. */
+const LOAD_LIMIT = 1000;
 const TIME_FMT = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "numeric",
@@ -20,6 +25,12 @@ const TIME_FMT = new Intl.DateTimeFormat("en-US", {
   second: "2-digit",
   hour12: false,
 });
+type ActorFilter = "people" | "controller" | "all";
+const ACTOR_OPTS: ReadonlyArray<readonly [ActorFilter, string]> = [
+  ["people", "People"],
+  ["controller", "Controller"],
+  ["all", "All"],
+];
 const CAT_OPTS: Array<[string, string]> = [
   ["all", "All categories"],
   ...(["workload", "capacity", "policy", "budget", "system"] as const).map((c): [string, string] => [c, titleCase(c)]),
@@ -28,7 +39,6 @@ const SEV_OPTS: Array<[string, string]> = [
   ["all", "All severities"],
   ...(["info", "success", "warning", "critical"] as const).map((s): [string, string] => [s, titleCase(s)]),
 ];
-const HEADERS = ["Time", "Action", "Actor", "Target", "Category", "Severity"] as const;
 const CSV_COLS = [
   "timestamp",
   "action",
@@ -40,11 +50,14 @@ const CSV_COLS = [
   "request_id",
   "detail",
 ];
+const INIT = { search: "", category: "all", severity: "all", actor: "people" as ActorFilter, offset: 0 };
 
 const formatAuditTime = (ts: string) => {
   const d = new Date(ts);
   return Number.isNaN(d.getTime()) ? formatDateTime(ts) : TIME_FMT.format(d);
 };
+const newestFirst = (a: AuditEvent, b: AuditEvent) =>
+  Date.parse(b.timestamp) - Date.parse(a.timestamp) || (b.sequence ?? 0) - (a.sequence ?? 0);
 
 export function AuditPage({
   events,
@@ -57,42 +70,40 @@ export function AuditPage({
   onOpenWorkload?: (id: string) => void;
   onNavigate?: (s: Section) => void;
 }) {
-  const [f, patch] = S.useForm({ search: "", category: "all", severity: "all", limit: PAGE_SIZE });
-  const [expanded, setExpanded] = useState<string | null>(events[0]?.id ?? null);
+  const [f, patch] = S.useForm(INIT);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [copiedKey, copy] = S.useCopied(onAction, 1600);
+  const filterBy = (next: Partial<typeof INIT>) => patch({ ...next, offset: 0 });
 
-  const { latestEvent, latestSequence } = useMemo(() => {
-    let latest: AuditEvent | undefined;
-    let latestMs = -Infinity;
-    let seq = 0;
-    for (const e of events) {
-      const ms = Date.parse(e.timestamp);
-      if (ms > latestMs) {
-        latest = e;
-        latestMs = ms;
-      }
-      if ((e.sequence ?? 0) > seq) seq = e.sequence ?? 0;
-    }
-    return { latestEvent: latest, latestSequence: seq };
-  }, [events]);
-
-  const filtered = useMemo(() => {
+  const sorted = useMemo(() => [...events].sort(newestFirst), [events]);
+  /** Everything the other filters keep, so an empty actor view can say what it is hiding. */
+  const matches = useMemo(() => {
     const q = f.search.trim().toLowerCase();
-    return events.filter(
+    return sorted.filter(
       (e) =>
         (f.category === "all" || e.category === f.category) &&
         (f.severity === "all" || e.severity === f.severity) &&
         (!q ||
-          [e.action, e.actor, e.target, e.detail, e.id, e.requestId ?? "", String(e.sequence ?? "")].some((v) =>
-            v.toLowerCase().includes(q),
-          )),
+          [
+            e.action,
+            eventLabel(e.action),
+            e.actor,
+            e.target,
+            e.detail,
+            e.id,
+            e.requestId ?? "",
+            String(e.sequence ?? ""),
+          ].some((v) => v.toLowerCase().includes(q))),
     );
-  }, [events, f.category, f.search, f.severity]);
-
-  const visible = useMemo(() => filtered.slice(0, f.limit), [filtered, f.limit]);
+  }, [sorted, f.category, f.search, f.severity]);
+  const filtered = useMemo(
+    () => (f.actor === "all" ? matches : matches.filter((e) => isSystemActor(e.actor) === (f.actor === "controller"))),
+    [matches, f.actor],
+  );
+  const offset = Math.min(f.offset, Math.max(0, Math.ceil(filtered.length / PAGE_SIZE) - 1) * PAGE_SIZE);
+  const visible = filtered.slice(offset, offset + PAGE_SIZE);
 
   const exportCsv = () => {
-    if (!filtered.length) return;
     const rows = filtered.map((e) => [
       e.timestamp,
       e.action,
@@ -118,84 +129,87 @@ export function AuditPage({
           ? () => onNavigate("fleet")
           : null;
 
-  const copyMeta = (key: string, heading: string, value: string, label: string) => (
-    <div>
-      <small>{heading}</small>
-      <span className="inline-meta-row">
-        <code>{value}</code>
-        {S.uiBtn(copiedKey === key ? Ic.Check : Ic.Copy, null, () => copy(key, value, `Copied ${label}`), "icon-sm", {
-          aria: `Copy ${label}`,
-          title: `Copy ${label}`,
-        })}
-      </span>
-    </div>
-  );
+  const copyRow = (key: string, heading: string, value: string, label: string): S.KvRow => [
+    heading,
+    <span className="event-copy" key={key}>
+      <code>{value}</code>
+      {S.uiBtn(copiedKey === key ? Ic.Check : Ic.Copy, null, () => copy(key, value, `Copied ${label}`), "icon-sm", {
+        aria: `Copy ${label}`,
+        title: `Copy ${label}`,
+      })}
+    </span>,
+  ];
+
+  const emptyState = () => {
+    if (!events.length)
+      return S.empty(
+        "No audit events recorded yet",
+        "Workload, capacity, policy, and budget actions will appear here as they happen.",
+      );
+    if (matches.length)
+      return (
+        <EmptyWithAction
+          title={f.actor === "people" ? "No events from people" : "No events from the controller"}
+          detail={
+            f.actor === "people"
+              ? `${S.plural(matches.length, "event")} from the controller ${matches.length === 1 ? "is" : "are"} hidden by this filter.`
+              : `${S.plural(matches.length, "event")} from people ${matches.length === 1 ? "is" : "are"} hidden by this filter.`
+          }
+        >
+          {S.uiBtn(null, "Show all events", () => filterBy({ actor: "all" }))}
+        </EmptyWithAction>
+      );
+    return (
+      <EmptyWithAction title="No audit events match" detail="Change or clear the filters to see other events.">
+        {S.uiBtn(null, "Clear filters", () => patch(INIT))}
+      </EmptyWithAction>
+    );
+  };
 
   return (
     <div className="page-stack">
       <S.PageHeading
         title="Audit events"
         description={
-          <>
-            <span>
-              {latestSequence ? `Latest sequence ${latestSequence.toLocaleString()}` : S.plural(events.length, "event")}
-            </span>
-            {latestEvent && (
-              <span className="audit-heading-meta">Last event {formatDateTime(latestEvent.timestamp)}</span>
-            )}
-          </>
+          events.length >= LOAD_LIMIT
+            ? `Latest ${events.length.toLocaleString()} events loaded`
+            : S.plural(events.length, "event")
         }
         actions={S.uiBtn(Ic.Download, "Export CSV", exportCsv, "secondary", !filtered.length)}
       />
       <S.Panel className="data-panel">
         <S.FilterBar>
           <div className="filter-group">
-            {S.searchBox(
-              f.search,
-              (search) => patch({ search, limit: PAGE_SIZE }),
-              "Search audit events",
-              "Search audit events…",
-            )}
-            {S.srSel(
-              "Filter audit category",
-              f.category,
-              (category) => patch({ category, limit: PAGE_SIZE }),
-              CAT_OPTS,
-            )}
-            {S.srSel(
-              "Filter audit severity",
-              f.severity,
-              (severity) => patch({ severity, limit: PAGE_SIZE }),
-              SEV_OPTS,
-            )}
-            {(f.search || f.category !== "all" || f.severity !== "all") &&
+            {S.segmented("Filter by actor", f.actor, (actor) => filterBy({ actor }), ACTOR_OPTS)}
+            {S.searchBox(f.search, (search) => filterBy({ search }), "Search audit events", "Search audit events…")}
+            {S.srSel("Filter audit category", f.category, (category) => filterBy({ category }), CAT_OPTS)}
+            {S.srSel("Filter audit severity", f.severity, (severity) => filterBy({ severity }), SEV_OPTS)}
+            {filtered.length > 0 &&
+              (f.search || f.category !== "all" || f.severity !== "all") &&
               S.uiBtn(
                 Ic.FilterX,
                 "Clear filters",
-                () => patch({ search: "", category: "all", severity: "all", limit: PAGE_SIZE }),
+                () => filterBy({ search: "", category: "all", severity: "all" }),
                 "ghost-sm",
               )}
           </div>
-          <span className="table-count">
-            {filtered.length} of {events.length}
-          </span>
         </S.FilterBar>
 
-        {S.emptyOr(
-          filtered,
-          events.length ? "No audit events match" : "No audit events recorded yet",
-          events.length
-            ? "Change the filters to inspect another part of the decision history."
-            : "Workload, capacity, policy, and budget actions will appear here as they happen.",
-          () => (
-            <div className="table-scroll">
-              <table className="data-table audit-table">
+        {!filtered.length ? (
+          emptyState()
+        ) : (
+          <>
+            <div className="event-list">
+              <table className="data-table event-table">
                 <thead>
                   <tr>
-                    <th aria-label="Expand" />
-                    {HEADERS.map((h) => (
-                      <th key={h}>{h}</th>
-                    ))}
+                    <th className="event-col-toggle" aria-label="Expand" />
+                    <th className="event-col-time">Time</th>
+                    <th>Event</th>
+                    <th className="event-col-actor">Actor</th>
+                    <th>Target</th>
+                    <th className="event-col-category">Category</th>
+                    <th className="event-col-severity">Severity</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -203,18 +217,19 @@ export function AuditPage({
                     const open = expanded === e.id;
                     const toggle = () => setExpanded(open ? null : e.id);
                     const nav = targetAction(e);
+                    const label = eventLabel(e.action);
                     return (
                       <Fragment key={e.id}>
                         <tr
-                          className={S.cx("clickable-row", open && "row-expanded")}
+                          className={S.cx("event-row clickable-row", open && "row-expanded")}
                           onClick={() => !globalThis.getSelection?.()?.toString() && toggle()}
                         >
-                          <td>
+                          <td className="event-toggle">
                             <button
                               className="icon-button icon-button-small"
                               type="button"
                               aria-expanded={open}
-                              aria-label={`${open ? "Collapse" : "Expand"} ${e.action}`}
+                              aria-label={`${open ? "Collapse" : "Expand"} ${label}`}
                               onClick={(ev) => {
                                 ev.stopPropagation();
                                 toggle();
@@ -223,14 +238,16 @@ export function AuditPage({
                               {S.ico(Ic.ChevronRight, 14, S.cx("audit-caret", open && "audit-caret-open"))}
                             </button>
                           </td>
-                          <td className="nowrap numeric" style={{ textAlign: "left" }} title={e.timestamp}>
+                          <td className="event-time" title={e.timestamp}>
                             {formatAuditTime(e.timestamp)}
                           </td>
-                          <td>
-                            <strong className="monospace action-name">{e.action}</strong>
+                          <td className="event-name" title={e.action}>
+                            <strong>{label}</strong>
                           </td>
-                          <td data-label="Actor">{e.actor}</td>
-                          <td data-label="Target" className="monospace audit-target-cell" title={e.target}>
+                          <td className="event-actor" title={e.actor}>
+                            {e.actor}
+                          </td>
+                          <td className="event-target monospace" title={e.target}>
                             {nav ? (
                               <button
                                 type="button"
@@ -243,13 +260,11 @@ export function AuditPage({
                                 {e.target}
                               </button>
                             ) : (
-                              <span className="monospace">{e.target}</span>
+                              e.target
                             )}
                           </td>
-                          <td data-label="Category" className="audit-category">
-                            {titleCase(e.category)}
-                          </td>
-                          <td>
+                          <td className="event-category">{titleCase(e.category)}</td>
+                          <td className="event-severity">
                             <span className={`audit-severity audit-severity-${e.severity}`}>
                               <span className="audit-severity-dot" aria-hidden="true" />
                               {titleCase(e.severity)}
@@ -257,24 +272,21 @@ export function AuditPage({
                           </td>
                         </tr>
                         {open && (
-                          <tr className="audit-detail-row">
-                            <td />
-                            <td colSpan={6}>
-                              <div className="audit-detail">
-                                <div>
-                                  <small>Decision detail</small>
-                                  <p>{e.detail || "No additional detail recorded."}</p>
-                                </div>
-                                {copyMeta(`t-${e.id}`, "Target", e.target, "target")}
-                                {e.sequence !== undefined && (
-                                  <div>
-                                    <small>Event sequence</small>
-                                    <code>{e.sequence}</code>
-                                  </div>
-                                )}
-                                {e.requestId && copyMeta(`r-${e.id}`, "Request ID", e.requestId, "request ID")}
-                                {copyMeta(`e-${e.id}`, "Event ID", e.id, "event ID")}
-                              </div>
+                          <tr className="event-detail-row">
+                            <td colSpan={7}>
+                              {S.kvList(
+                                [
+                                  ["What changed", e.detail || "No additional detail recorded."],
+                                  ["Event name", <code key="action">{e.action}</code>],
+                                  ["Actor", e.actor],
+                                  ["Category", titleCase(e.category)],
+                                  copyRow(`t-${e.id}`, "Target", e.target, "target"),
+                                  e.sequence !== undefined && ["Event sequence", String(e.sequence)],
+                                  !!e.requestId && copyRow(`r-${e.id}`, "Request ID", e.requestId, "request ID"),
+                                  copyRow(`e-${e.id}`, "Event ID", e.id, "event ID"),
+                                ],
+                                "event-detail",
+                              )}
                             </td>
                           </tr>
                         )}
@@ -284,20 +296,16 @@ export function AuditPage({
                 </tbody>
               </table>
             </div>
-          ),
+            <div className="table-footer">
+              <span>
+                {(offset + 1).toLocaleString()}-{(offset + visible.length).toLocaleString()} of{" "}
+                {filtered.length.toLocaleString()}
+              </span>
+              {filtered.length > PAGE_SIZE &&
+                S.pager(offset, PAGE_SIZE, filtered.length, (next) => patch({ offset: next }), { cls: "event-pages" })}
+            </div>
+          </>
         )}
-        <div className="table-footer">
-          <span>
-            Showing {visible.length} of {filtered.length} matching events
-          </span>
-          {visible.length < filtered.length &&
-            S.uiBtn(
-              null,
-              `Show ${Math.min(PAGE_SIZE, filtered.length - visible.length)} more`,
-              () => patch({ limit: f.limit + PAGE_SIZE }),
-              "ghost-sm",
-            )}
-        </div>
       </S.Panel>
     </div>
   );

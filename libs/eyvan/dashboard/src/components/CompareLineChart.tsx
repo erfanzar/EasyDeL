@@ -88,7 +88,7 @@ function CompareLineChartInner({ metricKey, runs, x, smoothing }: CompareLineCha
         const val = alignedSeries[i][idx];
         if (val !== null && Number.isFinite(val)) parts.push(`${activeRuns[i].label}: ${formatChartValue(val)}`);
       }
-      setHoverBadge(hoverRef.current, parts.join(" · "));
+      setHoverBadge(hoverRef.current, parts.join("; "));
     };
 
     return mountResponsiveUPlot(

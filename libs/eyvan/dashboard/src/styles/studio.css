@@ -27,28 +27,23 @@
 .inf-chart-head,
 .inf-fleet-metric-top,
 .inf-fleet-row-head,
-.inf-quiet-empty,
-.inf-section-toolbar {
+.inf-quiet-empty {
   justify-content: space-between;
 }
-.wf-card-top,
 .wf-hook-input-row,
 .wf-lineage-header,
 .wf-lineage-node-actions,
 .wf-node-top,
-.wf-origin-banner,
 .wf-raw-pane-header,
 .wf-section-head-row,
 .wf-studio-topbar {
   justify-content: space-between;
 }
 .wf-graph-canvas,
-.wf-lineage-canvas,
-.wf-stage-menu-wrap {
+.wf-lineage-canvas {
   position: relative;
 }
-.wf-lineage-node,
-.wf-stage-popover {
+.wf-lineage-node {
   position: absolute;
 }
 .wf-item-card-actions,
@@ -140,7 +135,6 @@
 .wf-health-pill-error {
   background: var(--red-soft);
 }
-.wf-health-ok,
 .wf-udiff-add,
 .wf-val-after {
   color: var(--ok);
@@ -218,9 +212,6 @@
 .eval-bench-meta {
   margin-top: auto;
 }
-.wf-card-actions {
-  margin-top: auto;
-}
 .wf-diff-semantic-pane h3,
 .wf-diff-unified-pane h3 {
   margin-bottom: 8px;
@@ -262,7 +253,6 @@
 .eval-source-card-active {
   background: var(--accent-soft);
 }
-.wf-btn-active,
 .wf-modal-tab-active,
 .wf-mode-pill-active {
   background: var(--accent-soft);
@@ -332,19 +322,13 @@
 .wf-use-opt-btn {
   font-size: var(--text-2xs);
 }
-.wf-stage-popover button:hover {
-  color: var(--accent-fg);
-}
 .eval-step-badge {
   width: 22px;
 }
-:is(.mini-progress, .wf-lineage-node-btn) small {
+:is(.wf-lineage-node-btn) small {
   color: var(--text-soft);
 }
 .inf-fieldset legend {
-  font-size: var(--text-xs);
-}
-.wf-stage-popover button {
   font-size: var(--text-xs);
 }
 .wf-hook-input-row input:not([type="checkbox"]) {

@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
 import pytest
-from test_mcp_server import DEV_ALICE, _bearer, _call, _client
+from test_mcp_server import ADMIN, DEV_ALICE, _bearer, _call, _client
 
 SCOPE = {"org_id": "acme", "project_id": "r"}
 EXPERIMENTS = "/api/v1/collaboration/experiments"
@@ -405,6 +406,149 @@ def test_raw_metrics_real_tracker_preserves_duplicate_steps_and_invalidates_late
         index.scan(store)
         failed, stale = _call(http, "get_run_metrics", more, headers=DEV_ALICE)
         assert failed and stale["status"] == 409
+
+
+@pytest.fixture
+def split_projects(tmp_path, monkeypatch):
+    """A job in acme/r whose runs are tracked elsewhere; alice may read only r, lab and vault."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    run = {"run_id": "wl_1", "workload_id": "wl_1", "owner": "bob", "status": "running", "keys": ["loss"]}
+    tracked = {
+        ("acme", "lab"): {**run, "visibility": "team"},
+        ("acme", "vault"): {**run, "visibility": "private"},
+        ("acme", "foreign"): {**run, "visibility": "team"},
+    }
+    seen = []
+
+    def tracker(request: httpx.Request) -> httpx.Response:
+        params = request.url.params
+        scope = params["org_id"], params["project_id"]
+        seen.append(scope)
+        row = tracked.get(scope)
+        path = request.url.path.removeprefix("/api/v1/tracking/runs")
+        if not path:
+            return httpx.Response(200, json={"runs": [row] if row else []})
+        if row is None or path.split("/")[1] != row["run_id"]:
+            return httpx.Response(404, json={"detail": "not-for-agents"})
+        if path.endswith("/series"):
+            return httpx.Response(200, json={"series": [{"key": "loss", "points": [[1, 0.5]], "total": 1}]})
+        return httpx.Response(200, json=row)
+
+    http = _client(tracker_url="http://tracker.test", tracker_token="mock-tracker-credential")
+    http.app.state.tracking_transport = httpx.MockTransport(tracker)
+    alice = _bearer(http, "alice")
+    paths = ["acme", *(f"acme/projects/{name}" for name in ("r", "lab", "vault", "foreign"))]
+    for path in paths:
+        headers = {**ADMIN, "Idempotency-Key": path}
+        made = http.put(f"/api/v1/organizations/{path}", json={"owner": "root"}, headers=headers)
+        assert made.is_success, made.text
+    for name in ("lab", "vault"):
+        grant = {"role": "project_viewer", "org_id": "acme", "project_id": name}
+        headers = {**ADMIN, "Idempotency-Key": f"grant-{name}"}
+        issued = http.post("/api/v1/grants", json={"subject": "alice", "grant": grant}, headers=headers)
+        assert issued.is_success, issued.text
+    return http, alice, seen
+
+
+def test_workload_lookup_names_the_other_project_that_tracks_it(split_projects):
+    http, alice, seen = split_projects
+    args = {**SCOPE, "workload_id": "wl_1"}
+    failed, page = _call(http, "list_runs", args, headers=alice)
+    assert not failed and page["runs"] == []
+    # Neither the inaccessible project nor the one holding only a private run is named.
+    assert page["tracked_in"] == [{"org_id": "acme", "project_id": "lab"}]
+    assert ("acme", "foreign") not in seen
+    failed, found = _call(http, "list_runs", args | page["tracked_in"][0], headers=alice)
+    assert not failed and [r["run_id"] for r in found["runs"]] == ["wl_1"] and "tracked_in" not in found
+    failed, page = _call(http, "list_runs", args, headers=ADMIN)
+    assert not failed and [s["project_id"] for s in page["tracked_in"]] == ["foreign", "lab", "vault"]
+
+
+def test_workload_hint_sees_the_same_older_visible_run_as_direct_listing(split_projects):
+    http, alice, seen = split_projects
+    run = {"workload_id": "wl_1", "owner": "bob", "status": "finished"}
+    private = [{**run, "run_id": f"private{i}", "visibility": "private"} for i in range(200)]
+
+    def tracker(request):
+        params = request.url.params
+        project = params["project_id"]
+        seen.append((params["org_id"], project))
+        rows = []
+        if project == "lab":
+            rows = [*private, {**run, "run_id": "older", "visibility": "team"}]
+        elif project == "vault":
+            rows = [*private, {**run, "run_id": "wrong-scope", "project_id": "lab"}]
+        return httpx.Response(200, json={"runs": rows[: int(params["limit"])]})
+
+    http.app.state.tracking_transport = httpx.MockTransport(tracker)
+    args = {**SCOPE, "workload_id": "wl_1", "limit": 1, "status": "finished"}
+    lab = {"org_id": "acme", "project_id": "lab"}
+    failed, direct = _call(http, "list_runs", args | lab, headers=alice)
+    assert not failed and [row["run_id"] for row in direct["runs"]] == ["older"]
+    failed, page = _call(http, "list_runs", args, headers=alice)
+    assert not failed and page["runs"] == [] and page.get("tracked_in") == [lab]
+    assert ("acme", "foreign") not in seen and "private" not in json.dumps(page)
+
+
+def test_workload_probes_bound_concurrency_without_skipping_projects(split_projects):
+    http, _, _ = split_projects
+    for i in range(6):
+        path = f"acme/projects/extra{i}"
+        headers = {**ADMIN, "Idempotency-Key": path}
+        made = http.put(f"/api/v1/organizations/{path}", json={"owner": "root"}, headers=headers)
+        assert made.is_success, made.text
+    active = peak = 0
+    seen = set()
+
+    async def tracker(request):
+        nonlocal active, peak
+        seen.add(request.url.params["project_id"])
+        active += 1
+        peak = max(active, peak)
+        await asyncio.sleep(0)
+        active -= 1
+        return httpx.Response(200, json={"runs": []})
+
+    http.app.state.tracking_transport = httpx.MockTransport(tracker)
+    failed, page = _call(http, "list_runs", {**SCOPE, "workload_id": "wl_1"}, headers=ADMIN)
+    assert not failed and "tracked_in" not in page
+    assert {f"extra{i}" for i in range(6)} <= seen
+    assert peak <= 4
+
+
+@pytest.mark.parametrize(
+    "tool,args",
+    [
+        ("get_run_metrics", {"run_id": "wl_1"}),
+        ("get_run_metrics", {"run_id": "wl_1", "keys": ["loss"], "raw": True}),
+        ("compare_runs", {"run_ids": ["wl_1"]}),
+        ("run_manifest", {"run_id": "wl_1"}),
+        ("profile_summary", {"run_id": "wl_1", "attempt": 1}),
+    ],
+)
+def test_missing_run_error_names_only_visible_projects(split_projects, tool, args):
+    http, alice, seen = split_projects
+    failed, error = _call(http, tool, {**SCOPE, **args}, headers=alice)
+    assert failed and error["status"] == 404 and "acme/lab" in error["error"]
+    assert not any(word in json.dumps(error) for word in ("foreign", "vault", "not-for-agents"))
+    assert ("acme", "foreign") not in seen
+
+
+def test_metrics_are_readable_in_the_named_project(split_projects):
+    http, alice, _ = split_projects
+    args = {"org_id": "acme", "project_id": "lab", "run_id": "wl_1"}
+    failed, metrics = _call(http, "get_run_metrics", args, headers=alice)
+    assert not failed and metrics["series"][0]["points"] == [[1, 0.5]]
+
+
+def test_absent_runs_and_unfiltered_listings_gain_no_hint(split_projects):
+    http, alice, seen = split_projects
+    failed, page = _call(http, "list_runs", SCOPE, headers=alice)
+    assert not failed and "tracked_in" not in page and set(seen) == {("acme", "r")}
+    failed, page = _call(http, "list_runs", {**SCOPE, "workload_id": "wl_absent"}, headers=alice)
+    assert not failed and page["runs"] == [] and "tracked_in" not in page
+    failed, error = _call(http, "get_run_metrics", {**SCOPE, "run_id": "absent"}, headers=alice)
+    assert failed and error["status"] == 404 and error["error"] == "Tracking request failed"
 
 
 def _experiment(http, **extra):

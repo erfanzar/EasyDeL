@@ -135,6 +135,18 @@ class EvaluationsMixin:
         async with s.read_view(self.repository) as tx:
             visible_workflow = wh.visible_workflow_lookup(tx, self.authorizer, principal, org_id, project_id)
             pools: dict[str, rec.CapacityPoolRecord | None] = {}
+            revisions: dict[tuple[str, int], rec.WorkflowRevisionRecord | None] = {}
+
+            async def revision_of(
+                workflow: rec.WorkflowRecord | None, meta: tp.Mapping[str, str], key: str
+            ) -> rec.WorkflowRevisionRecord | None:
+                """Read the revision a workload ran, only through a workflow this caller can see."""
+                if workflow is None:
+                    return None
+                ref = (workflow.id, wh.metadata_version(meta, key) or workflow.latest_version)
+                if ref not in revisions:
+                    revisions[ref] = await tx.get_workflow_revision(*ref)
+                return revisions[ref]
 
             if workload_id is not None:
                 target = await tx.get_workload(workload_id)
@@ -165,11 +177,13 @@ class EvaluationsMixin:
                 inf_id = meta.get("eyvan.inference_workflow_id") or None
                 source = await visible_workflow(inf_id)
                 benches = tuple(b.strip() for b in meta.get("eyvan.eval_benchmarks", "").split(",") if b.strip())
-                if not benches and linked is not None:
-                    rv = meta.get("eyvan.workflow_version", "")
-                    version = int(rv) if len(rv) <= 18 and rv.isdecimal() else linked.latest_version
-                    if (rev := await tx.get_workflow_revision(linked.id, version)) is not None:
-                        benches = wh.extract_eval_benchmarks_from_config(rev.elarge_config)
+                model = meta.get("eyvan.eval_model") or None
+                if (rev := await revision_of(linked, meta, "eyvan.workflow_version")) is not None:
+                    benches = benches or wh.extract_eval_benchmarks_from_config(rev.elarge_config)
+                    model = model or wh.extract_model_name_from_config(rev.elarge_config)
+                if model is None:
+                    rev = await revision_of(source, meta, "eyvan.inference_workflow_version")
+                    model = wh.extract_model_name_from_config(rev.elarge_config) if rev is not None else None
                 rows.append(
                     wh.build_eval_run_row(
                         wl,
@@ -179,6 +193,7 @@ class EvaluationsMixin:
                         inf_id,
                         source.name if source else None,
                         benches,
+                        model,
                         now,
                     )
                 )

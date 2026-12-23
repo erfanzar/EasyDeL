@@ -6,7 +6,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import App, { SELECTED_SCOPE_STORAGE_KEY } from "./App";
 import { ApiError, type EyvanApiClient } from "./api/client";
@@ -306,6 +306,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+// Let Vite transform these lazy routes before the first DOM query starts its clock.
+// App still mounts the real pages through Suspense and resolves their session and data.
+beforeAll(async () => {
+  await Promise.all([import("./pages/InferencePage"), import("./pages/SettingsPage")]);
+});
+
 afterEach(() => {
   cleanup();
   setTeamState(false, false);
@@ -341,7 +347,7 @@ describe("App composes server session authority", () => {
     client.getWorkflow = vi.fn().mockRejectedValue(new Error("No detail"));
     window.history.replaceState(null, "", "/#/inference");
     const { rerender } = render(<App client={client} />);
-    await screen.findByRole("button", { name: "Launch" });
+    await screen.findByRole("button", { name: "Run one server" });
     fireEvent.click(screen.getByRole("button", { name: "Review MCP approval" }));
     expect(screen.getByText(/Signed in as alice/)).toBeTruthy();
     rerender(<App client={client} identityProvider={() => ({ ...identity(), mode: "development" })} />);
@@ -477,7 +483,7 @@ describe("App composes server session authority", () => {
     calls.listCapacityPools.mockResolvedValue([{ ...pool, enabled: false, maxCells: 0 }]);
     fireEvent.click(screen.getByRole("button", { name: "Refresh inventory" }));
     await screen.findByText("Fleet inventory reloaded from Eyvan.");
-    await screen.findByText("1 pool(s) disabled");
+    await screen.findByText("1 pool disabled");
   });
 
   it("offers sign-out for a server-resolved OIDC identity without browser tokens", async () => {
@@ -503,7 +509,7 @@ describe("App composes server session authority", () => {
     const { client } = fakeClient(authority(role));
     renderApp(client);
 
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Operations overview" })).toBeDefined());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Overview" })).toBeDefined());
     expect(screen.queryByRole("button", { name: "Submit workload" }) !== null).toBe(canSubmit);
     expect(screen.queryByRole("button", { name: "Fleet" }) !== null).toBe(canManageFleet);
 
@@ -514,12 +520,17 @@ describe("App composes server session authority", () => {
       await showPanel("Budgets & policies");
       expect(screen.queryAllByRole("checkbox").length > 0).toBe(canManageProject);
       await showPanel("Audit events");
-      expect(screen.getByText(mockAuditEvents[0].action)).toBeDefined();
+      // The page opens on what people did; this event was written by the controller.
+      expect(screen.queryByText("Lease renewed")).toBeNull();
+      fireEvent.click(
+        within(screen.getByRole("group", { name: "Filter by actor" })).getByRole("button", { name: "All" }),
+      );
+      expect(screen.getByText("Lease renewed")).toBeDefined();
     }
 
     if (canManageFleet) {
       await showPanel("Fleet");
-      expect(screen.getByText("Fleet topology")).toBeDefined();
+      expect(screen.getByText("Scheduling cells")).toBeDefined();
     }
     // Quota is resolved from capacity pool records, so it is gated by the
     // authority that can read them and never offered to anyone else.
@@ -565,6 +576,24 @@ describe("App composes server session authority", () => {
     );
   });
 
+  it("offers Settings for project webhooks only in a scope the user manages", async () => {
+    const admin = effectiveScope("project_admin");
+    const viewer = effectiveScope("project_viewer", { orgId: "other", projectId: "research" });
+    const { client } = fakeClient(authority("project_admin", [admin, viewer]));
+    client.listWebhooks = vi.fn().mockResolvedValue([]);
+    renderApp(client);
+    await showPanel("Settings");
+    await screen.findByRole("region", { name: "Webhook subscriptions" });
+    expect(client.listWebhooks).toHaveBeenCalledWith({ orgId: "acme", projectId: "research" }, expect.any(AbortSignal));
+    fireEvent.change(screen.getByRole("combobox", { name: "Project scope" }), {
+      target: { value: JSON.stringify([viewer.orgId, viewer.projectId]) },
+    });
+    await screen.findByText("other-research-workload");
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Webhook subscriptions" })).toBeNull();
+    expect(client.listWebhooks).toHaveBeenCalledOnce();
+  });
+
   it("keeps a disabled registered project selectable and readable but suppresses every tenant mutation", async () => {
     const disabled = effectiveScope("project_admin", undefined, {
       enabled: false,
@@ -573,7 +602,7 @@ describe("App composes server session authority", () => {
     const { client } = fakeClient(authority("project_admin", [disabled]));
     renderApp(client);
 
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Operations overview" })).toBeDefined());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Overview" })).toBeDefined());
     const selector = screen.getByRole("combobox", { name: "Project scope" }) as HTMLSelectElement;
     expect(selector.options[0].disabled).toBe(false);
     expect(selector.options[0].textContent).toContain("history only");
@@ -712,7 +741,7 @@ describe("App scope and authority race guards", () => {
     });
     const { client } = fakeClient(session, { updatePolicy });
     renderApp(client);
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Operations overview" })).toBeDefined());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Overview" })).toBeDefined());
     await showPanel("Budgets & policies");
 
     fireEvent.click(screen.getAllByRole("checkbox")[0]);
@@ -777,7 +806,7 @@ describe("App scope and authority race guards", () => {
     await waitFor(() => expect(screen.getByText("acme-research-workload")).toBeDefined());
 
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    const aDialog = screen.getByRole("dialog", { name: "Run a job" });
+    const aDialog = screen.getByRole("dialog", { name: "Submit workload" });
     fireEvent.change(within(aDialog).getByLabelText("Name"), { target: { value: "A draft" } });
     expect((within(aDialog).getByLabelText("Project") as HTMLInputElement).value).toBe(a.projectId);
 
@@ -787,11 +816,11 @@ describe("App scope and authority race guards", () => {
         JSON.stringify([b.orgId, b.projectId]),
       ),
     );
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
     expect(calls.submitWorkload).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    const bDialog = screen.getByRole("dialog", { name: "Run a job" });
+    const bDialog = screen.getByRole("dialog", { name: "Submit workload" });
     expect((within(bDialog).getByLabelText("Name") as HTMLInputElement).value).toBe("");
     expect((within(bDialog).getByLabelText("Project") as HTMLInputElement).value).toBe(b.projectId);
     fireEvent.change(within(bDialog).getByLabelText("Name"), { target: { value: "B submission" } });
@@ -800,9 +829,9 @@ describe("App scope and authority race guards", () => {
     // hardware it has not been told about.
     fireEvent.change(within(bDialog).getByLabelText("Command"), { target: { value: "python train.py" } });
     await waitFor(() =>
-      expect((within(bDialog).getByLabelText("Shape") as HTMLSelectElement).value).toBe("research/v6e-8"),
+      expect((within(bDialog).getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/v6e-8"),
     );
-    fireEvent.click(within(bDialog).getByRole("button", { name: "Run" }));
+    fireEvent.click(within(bDialog).getByRole("button", { name: "Submit workload" }));
 
     await waitFor(() => expect(calls.submitWorkload).toHaveBeenCalledTimes(1));
     expect(calls.submitWorkload.mock.calls[0][0]).toEqual(expect.objectContaining({ name: "B submission" }));
@@ -826,13 +855,13 @@ describe("App scope and authority race guards", () => {
     await waitFor(() => expect(screen.getByText("acme-research-workload")).toBeDefined());
 
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    const aDialog = screen.getByRole("dialog", { name: "Run a job" });
+    const aDialog = screen.getByRole("dialog", { name: "Submit workload" });
     fireEvent.change(within(aDialog).getByLabelText("Name"), { target: { value: "A pending" } });
     fireEvent.change(within(aDialog).getByLabelText("Command"), { target: { value: "python train.py" } });
     await waitFor(() =>
-      expect((within(aDialog).getByLabelText("Shape") as HTMLSelectElement).value).toBe("research/v6e-8"),
+      expect((within(aDialog).getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/v6e-8"),
     );
-    fireEvent.click(within(aDialog).getByRole("button", { name: "Run" }));
+    fireEvent.click(within(aDialog).getByRole("button", { name: "Submit workload" }));
     await waitFor(() => expect(calls.submitWorkload).toHaveBeenCalledTimes(1));
     expect(calls.submitWorkload.mock.calls[0][1]).toEqual(a);
 
@@ -842,14 +871,14 @@ describe("App scope and authority race guards", () => {
         JSON.stringify([b.orgId, b.projectId]),
       ),
     );
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    const bDialog = screen.getByRole("dialog", { name: "Run a job" });
+    const bDialog = screen.getByRole("dialog", { name: "Submit workload" });
     fireEvent.change(within(bDialog).getByLabelText("Name"), { target: { value: "B draft" } });
 
     await act(async () => pending.resolve(scopedWorkload(a, "A pending")));
-    const currentDialog = screen.getByRole("dialog", { name: "Run a job" });
+    const currentDialog = screen.getByRole("dialog", { name: "Submit workload" });
     expect((within(currentDialog).getByLabelText("Name") as HTMLInputElement).value).toBe("B draft");
     expect((within(currentDialog).getByLabelText("Project") as HTMLInputElement).value).toBe(b.projectId);
     expect(screen.queryByText(/A pending submitted to/)).toBeNull();
@@ -1045,6 +1074,121 @@ describe("App scope and authority race guards", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull());
   });
 
+  it("finishes a job's first load when a live event arrives before it", async () => {
+    // The event used to abort the load the page was waiting for, and only that
+    // load could take the Loading state down.
+    window.location.hash = "#/workloads/wl-slow";
+    const first = deferred<WorkloadDetail>();
+    const { client, calls, streamCallbacks } = fakeClient(authority("project_operator"), {
+      getWorkload: () => first.promise,
+    });
+    renderApp(client);
+    await waitFor(() => expect(calls.getWorkload).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(streamCallbacks.length).toBeGreaterThan(0));
+    await act(async () => {
+      streamCallbacks.at(-1)!();
+      await new Promise((resolve) => setTimeout(resolve, COALESCE_MS + 50));
+    });
+    expect(calls.getWorkload).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      first.resolve({ ...scopedWorkload({ orgId: "acme", projectId: "research" }), id: "wl-slow" }),
+    );
+    expect(await screen.findByRole("button", { name: "Restart elsewhere" })).toBeDefined();
+  });
+
+  it("opens the submit form filled in from a waiting job", async () => {
+    window.location.hash = "#/workloads/wl-waiting";
+    const { client, calls } = fakeClient(authority("project_operator"), {
+      getWorkload: async (id) => ({
+        ...scopedWorkload({ orgId: "acme", projectId: "research" }, "stuck-job"),
+        id,
+        status: "queued",
+      }),
+    });
+    client.getEasyDeLCatalog = vi.fn();
+    renderApp(client);
+    fireEvent.click(await screen.findByRole("button", { name: "Change and resubmit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Submit workload" });
+    expect(within(dialog).getByRole("tab", { name: "EasyDeL" })).toBeDefined();
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/v6e-8"),
+    );
+    expect((within(dialog).getByLabelText("Command") as HTMLTextAreaElement).value).toContain("elarge --config");
+    expect(calls.submitWorkload).not.toHaveBeenCalled();
+  });
+
+  it("resubmits a job from another project into that job's own project", async () => {
+    window.location.hash = "#/workloads/wl-waiting";
+    const other = { orgId: "acme", projectId: "other" };
+    const research = effectiveScope("project_operator");
+    const initial = authority("project_operator", [research]);
+    const scoped = authority("project_operator", [research, effectiveScope("project_operator", other)]);
+    const { client, calls } = fakeClient(initial, {
+      getSessionAuthority: async (preferred) => (preferred?.projectId === "other" ? scoped : initial),
+      getWorkload: async (id) => ({ ...scopedWorkload(other, "stuck-job"), id, status: "queued" }),
+      submitWorkload: async () => scopedWorkload(other, "stuck-job-again"),
+    });
+    client.getEasyDeLCatalog = vi.fn();
+    renderApp(client);
+    fireEvent.click(await screen.findByRole("button", { name: "Change and resubmit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Submit workload" });
+    expect(within(dialog).queryByRole("tab", { name: "EasyDeL" })).toBeNull();
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/v6e-8"),
+    );
+    expect(calls.listAvailableShapes.mock.calls.at(-1)?.[0]).toEqual(other);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Submit workload" }));
+    await waitFor(() => expect(calls.submitWorkload).toHaveBeenCalledTimes(1));
+    expect(calls.submitWorkload.mock.calls[0]?.[1]).toEqual(other);
+  });
+
+  it.each([
+    ["acme", "research", true],
+    ["acme", "other", false],
+    ["other", "research", false],
+  ] as const)(
+    "only offers run and workflow routes in the selected scope (owner: %s/%s)",
+    async (orgId, projectId, inScope) => {
+      window.history.replaceState(null, "", "/#/workloads/wl-running");
+      const owner = { orgId, projectId };
+      const session = authority("project_operator", [
+        effectiveScope("project_operator"),
+        ...(!inScope ? [effectiveScope("project_operator", owner)] : []),
+      ]);
+      const { client } = fakeClient(session, {
+        getWorkload: async (id) => ({ ...scopedWorkload(owner), id, labels: { "eyvan.workflow_id": "wf" } }),
+      });
+      client.getWorkflow = vi.fn().mockResolvedValue({ workflow: { name: "Training" } });
+      client.getRun = vi.fn().mockResolvedValue({ run_id: "wl-running" });
+      renderApp(client);
+      await screen.findByText("Runs workflow Training");
+      expect(client.getWorkflow).toHaveBeenCalledWith("wf", owner, expect.any(AbortSignal));
+      if (inScope) {
+        await screen.findByRole("button", { name: "Open run" });
+        expect(screen.getByRole("button", { name: "Open workflow" })).toBeDefined();
+      } else {
+        expect(screen.queryByRole("button", { name: "Open workflow" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Open run" })).toBeNull();
+        expect(client.getRun).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("does not offer to resubmit into a project where the user may only read", async () => {
+    window.location.hash = "#/workloads/wl-waiting";
+    const other = { orgId: "acme", projectId: "other" };
+    const research = effectiveScope("project_operator");
+    const initial = authority("project_operator", [research]);
+    const scoped = authority("project_operator", [research, effectiveScope("project_viewer", other)]);
+    const { client } = fakeClient(initial, {
+      getSessionAuthority: async (preferred) => (preferred?.projectId === "other" ? scoped : initial),
+      getWorkload: async (id) => ({ ...scopedWorkload(other, "stuck-job"), id, status: "queued" }),
+    });
+    renderApp(client);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "stuck-job" })).toBeDefined());
+    expect(screen.queryByRole("button", { name: "Change and resubmit" })).toBeNull();
+  });
+
   it("kicks a running attempt without ending the job", async () => {
     // The action a wedged host needs and the dashboard did not have: cancel
     // ends the job, waiting for a timeout keeps the accelerator busy doing
@@ -1055,12 +1199,12 @@ describe("App scope and authority race guards", () => {
     const { client, calls } = fakeClient(operator);
     renderApp(client);
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "Kick" })).toBeDefined());
-    fireEvent.click(screen.getByRole("button", { name: "Kick" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restart elsewhere" })).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: "Restart elsewhere" }));
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     expect(calls.workloadAction).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Kick" }));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Interrupt attempt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restart elsewhere" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Restart elsewhere" }));
 
     await waitFor(() => expect(calls.workloadAction).toHaveBeenCalledTimes(1));
     expect(calls.workloadAction.mock.calls[0]?.[1]).toBe("kick");
@@ -1258,14 +1402,14 @@ describe("App scope and authority race guards", () => {
     renderApp(client);
     await waitFor(() => expect(screen.getByRole("button", { name: "Submit workload" })).toBeDefined());
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    expect(screen.getByRole("dialog", { name: "Run a job" })).toBeDefined();
+    expect(screen.getByRole("dialog", { name: "Submit workload" })).toBeDefined();
 
     act(() => document.dispatchEvent(new Event("visibilitychange")));
     await waitFor(() => expect(calls.getSessionAuthority).toHaveBeenCalledTimes(3));
 
     // /session is still pending: the first typed denial, not its eventual
     // reconciliation result, must remove every stale mutation affordance.
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull();
 
     await act(async () => reconciliation.reject(new ApiError("session unavailable", 503)));
@@ -1295,12 +1439,12 @@ describe("App scope and authority race guards", () => {
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Cancel" })).toBeDefined());
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    expect(screen.getByRole("dialog", { name: "Run a job" })).toBeDefined();
+    expect(screen.getByRole("dialog", { name: "Submit workload" })).toBeDefined();
 
     await act(async () => streamDenied.resolve());
     await waitFor(() => expect(calls.getSessionAuthority).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull();
 
     await act(async () => reconciliation.reject(new ApiError("session reconciliation failed", 503)));
@@ -1323,7 +1467,7 @@ describe("App scope and authority race guards", () => {
 
     await waitFor(() => expect(screen.getByText("session unavailable")).toBeDefined());
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Operations overview" })).toBeDefined());
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Overview" })).toBeDefined());
     expect(calls.getSessionAuthority).toHaveBeenCalledTimes(2);
   });
 });
@@ -1336,13 +1480,13 @@ describe("submit-only and wildcard deep links", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Submit workload" })).toBeDefined());
 
     fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
-    const dialog = screen.getByRole("dialog", { name: "Run a job" });
+    const dialog = screen.getByRole("dialog", { name: "Submit workload" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "submit-only-job" } });
     fireEvent.change(within(dialog).getByLabelText("Command"), { target: { value: "python train.py" } });
     await waitFor(() =>
-      expect((within(dialog).getByLabelText("Shape") as HTMLSelectElement).value).toBe("research/v6e-8"),
+      expect((within(dialog).getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/v6e-8"),
     );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Run" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Submit workload" }));
 
     await waitFor(() => expect(screen.getByText("Workload submitted")).toBeDefined());
     expect(screen.getByText(/submit-only-job.*cannot read workload detail/)).toBeDefined();

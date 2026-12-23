@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import subprocess
 import threading
@@ -25,6 +26,7 @@ ATTACH_CAPACITY_BACKEND = "gcp-attach"
 OPTION_NODE_NAME = "tpu_node"
 OPTION_NODE_ID = "tpu_node_id"
 OPTION_ENDPOINT_MODE = "endpoint_mode"
+OPTION_GCLOUD_ACCOUNT = "gcloud_account"
 OPTION_SSH_ENTRY = "ssh_entry"
 OPTION_TUNNEL_PORTS = "tunnel_ports"
 OPTION_WORKER_PORT = "worker_port"
@@ -40,6 +42,7 @@ _TPU_NODE = "https://tpu.googleapis.com/v2/projects/{project}/locations/{zone}/n
 _PROJECTS = "https://cloudresourcemanager.googleapis.com/v1/projects"
 _NAME = re.compile(r"^[a-z]([-_a-z0-9]*[a-z0-9])?$")
 _FLEET_NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+GCLOUD_ACCOUNT_PATTERN = r"^[a-zA-Z0-9_][a-zA-Z0-9._%+~-]{0,63}@[a-zA-Z0-9.-]{1,190}\.[a-zA-Z0-9-]{1,63}$"
 
 
 class TpuApiError(RuntimeError):
@@ -202,6 +205,24 @@ def validate_node_name(name: str) -> str:
     return val
 
 
+def gcloud_accounts(timeout_s: float = 15.0) -> dict[str, bool]:
+    """Return local email identities with the active login first, without changing it."""
+    try:
+        res = run_gcloud_subprocess(("auth", "list", "--format=json(account,status)", "--quiet"), timeout_s=timeout_s)
+        rows = json.loads(res.stdout) if res.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        rows = None
+    if not isinstance(rows, list):
+        raise TpuApiError("Could not list local gcloud accounts. Check `gcloud auth list`.", retryable=True)
+    accounts: dict[str, bool] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(email := row.get("account"), str):
+            continue
+        if re.fullmatch(GCLOUD_ACCOUNT_PATTERN, email):
+            accounts[email] = row.get("status") == "ACTIVE" or accounts.get(email, False)
+    return dict(sorted(accounts.items(), key=lambda item: (not item[1], item[0])))
+
+
 def gcloud_active_account(timeout_s: float = 15.0) -> str | None:
     try:
         res = run_gcloud_subprocess(("config", "get-value", "account"), timeout_s=timeout_s)
@@ -219,6 +240,17 @@ class TpuNodeApi:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _forbidden_remint_at: float = field(default=float("-inf"), init=False, repr=False)
     account_source: tp.Callable[[], str | None] | None = None
+
+    @classmethod
+    def for_account(cls, account: str) -> TpuNodeApi:
+        """Keep the bearer cache and every re-mint bound to a single login."""
+        from eyvan.capacity.providers.gcp import accelerator_catalog
+
+        if not re.fullmatch(GCLOUD_ACCOUNT_PATTERN, account):
+            raise ValueError("Invalid gcloud account email")
+        return cls(
+            token_source=lambda: accelerator_catalog.gcloud_access_token(account=account), account_source=lambda: account
+        )
 
     def account(self) -> str | None:
         src = self.account_source or (gcloud_active_account if self.token_source is gcloud_access_token else None)
@@ -324,7 +356,9 @@ class TpuNodeApi:
 __all__ = (
     "ATTACH_CAPACITY_BACKEND",
     "ENDPOINT_MODES",
+    "GCLOUD_ACCOUNT_PATTERN",
     "OPTION_ENDPOINT_MODE",
+    "OPTION_GCLOUD_ACCOUNT",
     "OPTION_NODE_ID",
     "OPTION_NODE_NAME",
     "OPTION_SSH_ENTRY",
@@ -338,6 +372,7 @@ __all__ = (
     "TpuNodeParseError",
     "attach_fleet_name",
     "attach_management_uid",
+    "gcloud_accounts",
     "gcloud_active_account",
     "node_capacity_class",
     "parse_tpu_node",

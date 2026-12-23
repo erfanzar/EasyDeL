@@ -252,6 +252,11 @@ def _norm_opt_str(value: str | None) -> str | None:
     return stripped if isinstance(value, str) and (stripped := value.strip()) else None
 
 
+def _accepts_quota_account(discovery: TpuQuotaDiscovery) -> bool:
+    params = inspect.signature(discovery.discover).parameters
+    return "account" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _read_tpu_quota(
     discovery: TpuQuotaDiscovery,
     *,
@@ -264,10 +269,8 @@ def _read_tpu_quota(
     from eyvan.records import CapacityClass, utcnow
 
     kw: dict[str, tp.Any] = {"project": project, "zones": zones, "preemptible": capacity_class is CapacityClass.SPOT}
-    if account is not None:
-        params = inspect.signature(discovery.discover).parameters
-        if "account" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            kw["account"] = account
+    if account is not None and _accepts_quota_account(discovery):
+        kw["account"] = account
     try:
         return _TpuQuotaReading(capacity_class, utcnow(), rows=tuple(discovery.discover(**kw)))
     except (GcloudQuotaError, OSError, ValueError) as exc:
@@ -1125,6 +1128,7 @@ def create_app(
         ("after_sequence", tp.Annotated[int, Query(ge=0)], 0),
         ("entity_type", str | None, None),
         ("entity_id", str | None, None),
+        ("newest_first", bool, False),
         ("limit", tp.Annotated[int, Query(ge=1, le=1000)], 100),
     )
     _Q_TREND = (
@@ -1246,6 +1250,10 @@ def create_app(
             ]
         )
 
+    async def _test_webhook(p: _rec.Principal, webhook_id: str) -> _sch.WebhookTestResponse:
+        error = await controller.test_webhook(p, webhook_id)
+        return _sch.WebhookTestResponse(delivered=error is None, error=error)
+
     async def _revoke_grant(p: _rec.Principal, subject: str, role: str, org_id: str, project_id: str) -> None:
         if not await service.revoke_role_grant(p, (subject, role, org_id, project_id)):
             raise _err.NotFoundError(f"no grant of {role!r} to {subject!r} in scope {org_id}/{project_id}")
@@ -1295,6 +1303,7 @@ def create_app(
         name="resolve_capacity",
         doc="Preview one exact TPU request without declaring a pool, submitting work or acquiring hardware.",
     )
+    _get("capacity/availability", s.capacity_availability, r.CapacityAvailability, q=_Q_STRICT)
     _get("capacity/carbon", s.carbon_report, r.CarbonReport)
     _get("capacity/launch-latency", s.launch_latency_report, r.LaunchLatencyReport, name="launch_latency")
     _get("capacity/warmth", s.warmth_report, r.WarmthReport)
@@ -1369,6 +1378,13 @@ def create_app(
     _post("webhooks", s.create_webhook, r.WebhookRecord, body=m.WebhookCreateRequest, status=201, extra=_WH_EX)
     _get("webhooks", s.list_webhooks, list[r.WebhookRecord], q=_Q_STRICT)
     _del("webhooks/{webhook_id}", s.delete_webhook, r.WebhookRecord)
+    _post(
+        "webhooks/{webhook_id}/test",
+        _test_webhook,
+        m.WebhookTestResponse,
+        name="test_webhook",
+        doc="Send one signed test event now. It never counts toward pausing the webhook.",
+    )
     _get("policies", s.list_policies, list[r.PolicyRecord], q=_Q_ORG)
     _get("policies/{org_id}/{project_id}", s.get_policy, r.PolicyRecord)
     _act("PUT", "policies/{org_id}/{project_id}", s.put_policy, r.PolicyRecord, body=m.PolicyPutRequest, to_rec=2)
@@ -1498,12 +1514,27 @@ def create_app(
 
     @app.get("/api/v1/capacity/quota", response_model=_sch.TpuQuotaSnapshot, tags=["capacity"])
     async def tpu_quota_snapshot(
+        request: Request,
         principal: _Principal,
         project: tp.Annotated[str | None, Query(min_length=1, max_length=128)] = None,
+        account: tp.Annotated[str | None, Query(min_length=1, max_length=320)] = None,
         zone: tp.Annotated[list[str] | None, Query()] = None,
         refresh: bool = False,
     ) -> Response:
         """Report provider TPU quota, live usage, and free balance per zone and type."""
+        if account is not None:
+            service.authorizer.require(principal, _rec.Permission.MANAGE_FLEET)
+            if not loopback_development:
+                raise HTTPException(status_code=403, detail="Account selection requires a loopback development plane.")
+            account = account.strip()
+            project = (project or "").strip()
+            if not account or not project:
+                raise HTTPException(status_code=422, detail="Quota selection requires a nonempty account and project.")
+            from eyvan.server.api.attachments import require_discovery_account
+
+            # Recheck access even on cache hits: an account may have been disabled.
+            await require_discovery_account(request, account, project)
+
         pools = await service.list_capacity_pools(principal)
         gcp = [p for p in pools if p.provider == "gcp" and p.provider_project and p.provider_project.strip()]
         projects = sorted({p.provider_project for p in gcp})
@@ -1523,10 +1554,12 @@ def create_app(
                 )
             )
         zones = tuple(sorted({v.strip() for v in (zone or []) if v.strip()}))
-        acct = next(
+        acct = account or next(
             (a for p in gcp if p.provider_project == selected and (a := _norm_opt_str(p.provider_account))), None
         )
         disc = resolve_quota_discovery(account=acct)
+        if account is not None and not _accepts_quota_account(disc):
+            raise HTTPException(status_code=503, detail="The quota provider does not support account selection.")
         readings = list(
             await asyncio.gather(
                 *(
@@ -1574,6 +1607,17 @@ def create_app(
         payload = await asyncio.to_thread(
             storage_status, config_path=getattr(request.app.state, "storage_config_path", None)
         )
+        return _model_resp(_sch.StorageStatusResponse.model_validate(payload))
+
+    @app.patch("/api/v1/storage/config", response_model=_sch.StorageStatusResponse, tags=["storage"])
+    async def update_storage_config(
+        request: Request, body: _sch.StorageConfigUpdateRequest, principal: _Principal
+    ) -> Response:
+        """Update Eyvan storage configuration (default GCP project, auto-create, monitoring, regional buckets)."""
+        from eyvan.server.api.mcp_storage import apply_storage_config_update
+
+        service.authorizer.require(principal, _rec.Permission.MANAGE_FLEET)
+        payload = await apply_storage_config_update(request.app, body)
         return _model_resp(_sch.StorageStatusResponse.model_validate(payload))
 
     # ── Artifact transfer & capability routes ──────────────────────────────
@@ -2477,9 +2521,11 @@ def main() -> None:
     if args.runtime_profile is not None:
         from eyvan.capacity.providers.gcp.tpu_discovery import PeriodicDiscovery
 
-        PeriodicDiscovery(
+        discovery = PeriodicDiscovery(
             on_error=lambda exc: logger.warning("Eyvan TPU discovery refresh failed; keeping the last list: %s", exc)
-        ).start()
+        )
+        application.state.discovery_index = discovery.index
+        discovery.start()
     _start_background_mother_bucket_bootstrap(application)
     _run_uvicorn(application, EyvanSettings.from_env())
 

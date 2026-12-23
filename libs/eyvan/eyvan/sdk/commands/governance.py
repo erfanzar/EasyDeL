@@ -234,6 +234,14 @@ def remove_webhook(session: CliSession, webhook_id: str) -> None:
     common.emit_json(session.client.request("DELETE", f"/api/v1/webhooks/{webhook_id}"))
 
 
+@webhook.command("test")
+@click.argument("webhook_id")
+@click.pass_obj
+def test_webhook(session: CliSession, webhook_id: str) -> None:
+    """Send one signed test event to a subscription and report the outcome."""
+    common.emit_json(session.client.request("POST", f"/api/v1/webhooks/{webhook_id}/test"))
+
+
 def register_governance_commands(main: click.Group) -> None:
     """Attach the governance command groups to the CLI root."""
     common.register_all(main, quota, budget, policy, webhook, system_reconcile)

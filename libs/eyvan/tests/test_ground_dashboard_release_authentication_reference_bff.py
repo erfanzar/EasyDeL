@@ -23,7 +23,17 @@ def test_dashboard_reference_does_not_describe_the_removed_browser_oidc_flow() -
 
     # Source comparison, not a claim about an executed browser or security exploit.
     assert "globalThis.location.assign(LOGIN_PATH)" in client
-    assert ".then(() => serverIdentity())" in gate
+    # The gate can update loading state before probing the session. Check the
+    # documented order and the actual probe, not the shape of the callback.
+    probe = gate.index("serverIdentity()")
+    assert gate.index("Oidc.loadRuntimeOidcConfig()") < probe
+    assert gate.index("Oidc.loadTeamState()") < probe
+    identity = client.split("export async function serverIdentity(", 1)[1].split("\n}", 1)[0]
+    assert 'fetchImpl("/api/v1/session",' in identity
+    assert "headers: apiAuthHeaders()" in identity
+    assert "auth.subject" in identity
+    headers = client.split("export function apiAuthHeaders()", 1)[1].split("\n}", 1)[0]
+    assert not re.search(r"\b(?:Authorization|Bearer|access_token|id_token)\b", headers + identity, re.IGNORECASE)
     assert "attempts OIDC PKCE completion" not in reference
     assert "Tokens, PKCE state/verifier/nonce, and expiry are held in session storage" not in reference
     assert "OIDC discovery is performed from the configured issuer" not in reference

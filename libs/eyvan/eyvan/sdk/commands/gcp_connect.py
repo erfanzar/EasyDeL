@@ -26,6 +26,9 @@ from pathlib import Path
 
 from eyvan.sdk.commands.common import JsonRenderer
 
+if tp.TYPE_CHECKING:
+    from eyvan.capacity.providers.gcp.tpu_nodes import TpuNode, TpuNodeApi
+
 _imp = importlib.import_module
 _GCP = "eyvan.capacity.providers.gcp"
 _SSH = "eyvan._internal.ssh"
@@ -246,7 +249,7 @@ class GcpConnector:
     """Plan and execute operator-owned GCP TPU and SSH host attachments."""
 
     session: tp.Any
-    api: tp.Any = None
+    api: TpuNodeApi | None = None
     runner: tp.Any = None
     attached_dir: Path = field(default_factory=lambda: Path("~/.eyvan/attached").expanduser())
     port: int = field(default_factory=lambda: _imp("eyvan.config").EyvanSettings.from_env().native_worker_port)
@@ -279,7 +282,13 @@ class GcpConnector:
     def _gcloud_runner(self) -> tp.Any:
         return self.runner or (functools.partial(_run_gcloud, account=self.account) if self.account else _run_gcloud)
 
-    def resolve(self, *, project: str, name: str, zone: str | None) -> tp.Any:
+    def _node_api(self) -> TpuNodeApi:
+        if self.api is not None:
+            return self.api
+        cls = _imp(_TPU).TpuNodeApi
+        return cls() if self.account is None else cls.for_account(self.account)
+
+    def resolve(self, *, project: str, name: str, zone: str | None) -> TpuNode:
         """Resolve an exact TPU node incarnation, refusing ambiguous names."""
         try:
             _imp(_TPU).validate_node_name(name)
@@ -287,7 +296,7 @@ class GcpConnector:
                 raise ValueError("--project must be a valid GCP project id")
             if zone is not None and not _ZONE.fullmatch(zone):
                 raise ValueError("--zone must be a valid GCP zone")
-            api = self.api if self.api is not None else _imp(_TPU).TpuNodeApi()
+            api = self._node_api()
             if zone:
                 node = api.get_node(project, zone, name)
             else:
@@ -356,6 +365,8 @@ class GcpConnector:
         tports: tuple[int, ...] = ()
         if ssh_entry is not None:
             opts |= {tpu.OPTION_SSH_ENTRY: ssh_entry.target, tpu.OPTION_WORKER_PORT: self.port}
+        elif self.account is not None:
+            opts[tpu.OPTION_GCLOUD_ACCOUNT] = self.account
         if em == "tunnel":
             tports = ha.tunnel_ports_for(path, len(ips))
             opts[tpu.OPTION_TUNNEL_PORTS] = [*tports]
@@ -399,7 +410,7 @@ class GcpConnector:
 
     def find_tpu_by_address(
         self, host: str, *, project: str | None = None, zone: str | None = None
-    ) -> tuple[tp.Any | None, str, tuple[str, ...]]:
+    ) -> tuple[TpuNode | None, str, tuple[str, ...]]:
         """Look up the TPU VM owning an IP literal, returning ``(node, mode, notes)``."""
         tpu = _imp(_TPU)
         tpu_err = (tpu.TpuApiError, tpu.TpuNodeParseError)
@@ -407,13 +418,13 @@ class GcpConnector:
             addr = str(ipaddress.ip_address(host.rsplit("@", 1)[-1].strip("[]")))
         except ValueError:
             return None, "public", ()
-        api = self.api if self.api is not None else tpu.TpuNodeApi()
+        api = self._node_api()
         notes = []
         try:
             projects = (project,) if project else tuple(p.project_id for p in api.list_projects())
         except tpu_err as exc:
             return None, "public", (f"could not list GCP projects to check whether {addr} is a TPU VM: {exc}",)
-        found: dict[tuple[str, str, str], tuple[tp.Any, str]] = {}
+        found: dict[tuple[str, str, str], tuple[TpuNode, str]] = {}
         for pid in projects:
             try:
                 nodes, unreach = api.list_nodes(pid, zone=zone or "-")
@@ -523,8 +534,16 @@ class GcpConnector:
         self._step("fleet_apply", lambda: svc.require_apply_endpoint(plan.fleet))
         self._step("fleet_write", lambda: self._check_fleet_path(plan))
         token: str | None = None
-        if (n := plan.node) is not None:
+        n = plan.node
+        if n is not None:
             self._ensure_runtime_supports_attach(require_current=plan.ssh_entry is not None)
+        self._step("fleet_apply", lambda: svc.ensure_local_runtime(cfg))
+        if n is not None:
+            # Applying the fleet is privileged. Check before changing ingress or installing workers.
+            identity = self._step("fleet_apply", lambda: self.session.client.request("GET", "/api/v1/session"))
+            permissions = identity.get("global_permissions") if isinstance(identity, dict) else None
+            if not isinstance(permissions, list) or "manage_fleet" not in permissions:
+                raise AttachError("fleet_apply", "attaching a TPU requires manage_fleet permission")
             with self.progress(f"Checking TPU {n.name} is still READY"):
                 self._recheck_tpu(plan)
             _, prof = self._step("credential", lambda: _runtime_profile(self.session.base_url, missing_error=True))
@@ -556,7 +575,6 @@ class GcpConnector:
         akw: tp.Any = dict.fromkeys(("generated_payload", "selected", "autoscale_cache_dir", "idempotency_key"))
         akw |= {"dry_run": False, "as_json": True}
         with self.progress(f"Applying fleet {plan.fleet}"):
-            self._step("fleet_apply", lambda: svc.ensure_local_runtime(cfg))
             self._step("fleet_apply", lambda: svc.apply(cfg, **akw))
         with self.progress("Waiting for the fleet to become ready") as phase:
             try:

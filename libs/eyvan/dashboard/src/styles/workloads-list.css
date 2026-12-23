@@ -1,0 +1,74 @@
+/* Workloads list. Loaded by WorkloadsPage after the shared table rules. */
+/* The cell column, when there is one, takes the width that is left. */
+.workloads-page .data-table.workloads-table th:is(:first-child, .wl-status) {
+  width: 21%;
+}
+.workloads-page .data-table.workloads-table th:is(.wl-duration, .wl-hardware, :last-child) {
+  width: 11%;
+}
+.workloads-page .data-table.workloads-table th.workload-owner {
+  width: 10%;
+}
+
+/* A long reason is one line until opened, then the same text in full. */
+.workloads-page .workload-reason summary {
+  overflow: hidden;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workloads-page .workload-reason summary:hover {
+  color: var(--text-1);
+}
+.workloads-page .workload-reason summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-1);
+}
+.workloads-page .workload-reason[open] summary {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Phone: name and status, reason, then hardware and age. The rest is one tap away. */
+@container (max-width: 600px) {
+  .workloads-page .data-table.workloads-table tbody tr {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-3);
+  }
+  .workloads-page .data-table.workloads-table tbody tr td.wl-name {
+    grid-area: 1 / 1;
+  }
+  .workloads-page .data-table.workloads-table tbody tr td.wl-status {
+    display: contents;
+  }
+  .workloads-page .wl-status > .status-badge {
+    grid-area: 1 / 2;
+    align-self: start;
+  }
+  .workloads-page .wl-status > :not(.status-badge) {
+    grid-column: 1 / -1;
+    min-width: 0;
+    margin-top: 0;
+  }
+  .workloads-page .data-table.workloads-table tbody tr td:is(.wl-duration, .workload-cell, .workload-owner),
+  .workloads-page .wl-name .workload-meta {
+    display: none;
+  }
+  .workloads-page .data-table.workloads-table tbody tr td.wl-hardware {
+    grid-column: 1;
+  }
+  .workloads-page .data-table.workloads-table tbody tr td.wl-submitted {
+    grid-column: 2;
+    text-align: right;
+  }
+  .workloads-page .data-table.workloads-table tbody td:is(.wl-hardware, .wl-submitted)::before {
+    content: none;
+  }
+  .workloads-page .wl-hardware .resource-cell {
+    flex-flow: row wrap;
+    align-items: baseline;
+    gap: 0 var(--space-2);
+  }
+}

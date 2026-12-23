@@ -8,7 +8,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 
 import type { AuthIdentity } from "../auth/oidc";
 import type { Route, Section, SectionAvailability } from "../routing";
-import type { ControlPlaneHealth, EffectiveProjectScope } from "../types";
+import type { ControlPlaneFault, ControlPlaneHealth, EffectiveProjectScope } from "../types";
 import * as U from "./ui";
 
 const RAIL_STORAGE_KEY = "eyvan.rail.collapsed";
@@ -21,9 +21,11 @@ interface ShellProps {
   onNavigate: (section: Section) => void;
   onSubmit: () => void;
   onRefresh?: () => void;
+  /** Problems per section, never totals: a badge means something there needs a person. */
   counts?: Partial<Record<Section, number>>;
   sectionAvailability: SectionAvailability;
   health?: ControlPlaneHealth;
+  fault?: ControlPlaneFault;
   live?: boolean;
   identity?: AuthIdentity;
   scopes: EffectiveProjectScope[];
@@ -56,7 +58,7 @@ const NAVIGATION: ReadonlyArray<{
     links: [
       ["runs", "Runs", Ic.ChartNoAxesCombined],
       ["experiments", "Experiments", Ic.Trophy],
-      ["research", "Research", Ic.FlaskConical],
+      ["research", "Research plans", Ic.FlaskConical],
     ],
   },
   {
@@ -72,13 +74,13 @@ const NAVIGATION: ReadonlyArray<{
       ["billing", "Billing", Ic.Receipt],
       ["budgets", "Budgets & policies", Ic.CircleDollarSign],
       ["audit", "Audit events", Ic.Activity],
+      ["team", "Team", Ic.Users],
       ["settings", "Settings", Ic.Settings],
     ],
   },
 ];
 const SECTION_TITLES: Record<Section, string> = {
   ...Object.fromEntries(NAVIGATION.flatMap(({ links }) => links.map(([s, l]) => [s, l]))),
-  overview: "Operations overview",
   assistant: "Assistant",
 } as Record<Section, string>;
 const DETAIL_TITLES: Partial<Record<Section, string>> = {
@@ -98,6 +100,30 @@ const storage = (key: string, value?: string): string | null => {
   }
 };
 const scopeKey = (s: EffectiveProjectScope) => JSON.stringify([s.orgId, s.projectId]);
+function connectionState(health?: ControlPlaneHealth, fault?: ControlPlaneFault, live?: boolean) {
+  if (fault === "unreachable")
+    return {
+      label: "Can't reach control plane",
+      detail: "The last refresh got no answer",
+      dot: "health-indicator-down",
+    };
+  if (fault === "degraded")
+    return {
+      label: "Degraded",
+      detail: "The control plane answered the last refresh with an error",
+      dot: "health-indicator-pending",
+    };
+  if (!health) return { label: "Connecting", detail: "Awaiting health response", dot: "health-indicator-pending" };
+  if (health.status === "demo")
+    return { label: "Demo mode", detail: "Showing sample data", dot: "health-indicator-pending" };
+  if (health.status !== "ok")
+    return {
+      label: "Degraded",
+      detail: `${health.service} reported ${health.status}`,
+      dot: "health-indicator-pending",
+    };
+  return { label: "Connected", detail: live ? "Live updates enabled" : "Refreshes every 30 seconds", dot: undefined };
+}
 const scopeLabel = (s: EffectiveProjectScope) => s.displayName || `${s.orgId}/${s.projectId}`;
 const routeDetailId = (r: Route): string | undefined =>
   "workloadId" in r
@@ -126,6 +152,7 @@ export function Shell({
   counts,
   sectionAvailability,
   health,
+  fault,
   live,
   identity,
   scopes,
@@ -179,12 +206,7 @@ export function Shell({
       ? "Compare runs"
       : (DETAIL_TITLES[route.section] ?? "Workload detail")
     : SECTION_TITLES[route.section];
-  const connected = health?.status === "ok";
-  const healthDetail = live
-    ? "Live updates enabled"
-    : health
-      ? `${health.service} reported ${health.status}`
-      : "Awaiting health response";
+  const connection = connectionState(health, fault, live);
   const initials =
     identity?.displayName
       .split(/\s+/)
@@ -283,14 +305,14 @@ export function Shell({
               <div key={group} role="group" aria-label={group}>
                 <span className="nav-label">{group}</span>
                 {visible.map(([section, label, Icon]) => {
-                  const count = counts?.[section],
+                  const count = counts?.[section] ?? 0,
                     active = route.section === section;
                   return (
                     <button
                       key={section}
                       className={U.cx("nav-item", active && "nav-item-active")}
                       type="button"
-                      title={label}
+                      title={count > 0 ? `${label}: ${U.plural(count, "problem")}` : label}
                       aria-current={active ? "page" : undefined}
                       onClick={() => {
                         onNavigate(section);
@@ -299,7 +321,7 @@ export function Shell({
                     >
                       <Icon size={17} strokeWidth={1.7} aria-hidden="true" />
                       <span className="rail-label">{label}</span>
-                      {count !== undefined && count > 0 && (
+                      {count > 0 && (
                         <span className="nav-count rail-label" aria-hidden="true">
                           {count}
                         </span>
@@ -313,16 +335,10 @@ export function Shell({
         </nav>
 
         <div className="sidebar-footer">
-          <div className="system-health" title={healthDetail}>
-            <span className={U.cx("health-indicator", !connected && "health-indicator-pending")} aria-hidden="true" />
+          <div className="system-health" title={connection.detail}>
+            <span className={U.cx("health-indicator", connection.dot)} aria-hidden="true" />
             <span className="rail-label">
-              <strong>
-                {connected
-                  ? "Control plane connected"
-                  : health?.status === "demo"
-                    ? "Demo mode"
-                    : "Checking control plane"}
-              </strong>
+              <strong>{connection.label}</strong>
             </span>
           </div>
           {onLogout ? (

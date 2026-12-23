@@ -10,7 +10,7 @@ from math import isfinite
 from urllib.parse import urlsplit
 
 from eyvan.server.service._control_plane import shared as s
-from eyvan.server.service.webhooks import WebhookTargetRefused
+from eyvan.server.service.webhooks import TEST_REQUESTED, WebhookTargetRefused
 
 
 class WebhooksMixin:
@@ -70,6 +70,17 @@ class WebhooksMixin:
             sc = (webhook.org_id, webhook.project_id)
             await self._audit_scoped(tx, principal, "webhook", webhook_id, "webhook.deleted", scope=sc)
         return webhook.redacted()
+
+    async def webhook_for_test(self, principal: s.Principal, webhook_id: str) -> s.rec.WebhookRecord:
+        """Authorize one test delivery. The record keeps its signing secret, so it must never reach a caller."""
+        async with self.repository.transaction() as tx:
+            webhook = s.require_record(await tx.get_webhook(webhook_id), "webhook", webhook_id)
+            scope = (webhook.org_id, webhook.project_id)
+            self._auth(principal, s.Permission.MANAGE_PROJECT, *scope)
+            if webhook.watch_subject is not None:
+                raise s.InputError("A personal receiver gets workload alerts, not project events; it has no test event")
+            await self._audit_scoped(tx, principal, "webhook", webhook_id, TEST_REQUESTED, scope=scope)
+        return webhook
 
     async def workload_cost(
         self, principal: s.Principal, workload_id: str, *, on_demand_hourly: float | None = None

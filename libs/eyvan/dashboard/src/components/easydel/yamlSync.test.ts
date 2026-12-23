@@ -8,7 +8,6 @@ import { describe, expect, it } from "vitest";
 import {
   deleteYamlPath,
   formatYamlScalar,
-  inferShapeChips,
   parseYamlDocument,
   scanClientSecrets,
   serializeYaml,
@@ -281,12 +280,5 @@ describe("client-side secret scanner and chip inference", () => {
     expect(paths).toContain("environment.HF_TOKEN");
     expect(paths).not.toContain("environment.SAFE_VAR");
     expect(paths).toContain("runtime.extra_packages[0].repo");
-  });
-
-  it("infers total chips correctly for v5p vs v6e and GPU shapes", () => {
-    expect(inferShapeChips("v5p-128", 1)).toBe(64);
-    expect(inferShapeChips("v5p-128", 2)).toBe(128);
-    expect(inferShapeChips("v6e-8", 2)).toBe(16);
-    expect(inferShapeChips("h100-8", 1)).toBe(8);
   });
 });

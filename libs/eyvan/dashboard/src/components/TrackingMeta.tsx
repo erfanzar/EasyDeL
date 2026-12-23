@@ -24,6 +24,18 @@ const NOT_REPORTING_TIP = "No final status and nothing logged for over 5 minutes
 export const runStatusLabel = (status: string) =>
   !status || status === "unknown" ? "Not reporting" : status[0].toUpperCase() + status.slice(1).replace(/_/g, " ");
 
+/** Filter groups for run statuses: [id, label, statuses covered]. Rows still show the exact status. */
+export const RUN_STATUS_GROUPS: ReadonlyArray<readonly [string, string, readonly string[]]> = [
+  ["running", "Running", ["running"]],
+  ["finished", "Finished", ["finished"]],
+  ["failed", "Failed", ["failed", "crashed"]],
+  ["stopped", "Stopped", ["cancelled", "killed", "aborted"]],
+  ["unknown", "Not reporting", ["unknown"]],
+];
+/** Filter group for a status. A status this dashboard does not know keeps its own group. */
+export const runStatusGroup = (status: string) =>
+  RUN_STATUS_GROUPS.find(([, , statuses]) => statuses.includes(status || "unknown"))?.[0] ?? status;
+
 type DotTone = "live" | "bad" | "warn" | "idle";
 const dotTone = (status: string): DotTone =>
   status === "running"

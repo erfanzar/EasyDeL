@@ -17,7 +17,7 @@ import {
   type AssistantSettingsClient,
 } from "./AssistantProvidersSettings";
 import { SettingsPage, assistantHashNotice } from "./SettingsPage";
-import type { TeamClient } from "./UsersPage";
+import type { PersonalTokenClient } from "./UsersPage";
 
 const OPENAI: AssistantPreset = {
   id: "openai",
@@ -452,12 +452,7 @@ describe("Assistant providers settings", () => {
 });
 
 describe("Settings page", () => {
-  const teamClient = (): TeamClient => ({
-    listTeamUsers: vi.fn(async () => []),
-    setTeamUserDisabled: vi.fn(),
-    listTeamInvites: vi.fn(async () => []),
-    createTeamInvite: vi.fn(),
-    revokeTeamInvite: vi.fn(),
+  const teamClient = (): PersonalTokenClient => ({
     listTeamTokens: vi.fn(async () => []),
     createTeamToken: vi.fn(),
     revokeTeamToken: vi.fn(),

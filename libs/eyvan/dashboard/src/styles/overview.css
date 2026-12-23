@@ -1,4 +1,4 @@
-/* Operations overview */
+/* Overview */
 .operations {
   container-type: inline-size;
   font-variant-numeric: tabular-nums;
@@ -39,6 +39,7 @@
 }
 .ops-split {
   grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  align-items: start;
 }
 .ops-resources .panel {
   display: flex;
@@ -122,6 +123,9 @@
 .chip-preempted {
   background: var(--neutral-tone);
 }
+.chip-starting {
+  background: var(--info);
+}
 .chip-failed {
   background: var(--danger);
 }
@@ -158,6 +162,30 @@
 }
 .chip-legend .chip {
   --chip: 10px;
+}
+.chip-leaving h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+}
+.chip-leaving ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chip-leaving .chip-cell-name {
+  overflow-wrap: anywhere;
+}
+.chip-leaving p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
 }
 
 /* One quiet line of totals: label/value spans, not cards. */
@@ -211,7 +239,7 @@
 }
 .ops-attention-item {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) max-content;
+  grid-template-columns: 16px minmax(0, 1fr) auto auto;
   align-items: baseline;
   gap: var(--space-3);
   padding: var(--space-3) 0;
@@ -245,8 +273,12 @@
   color: var(--text-2);
 }
 .ops-attention-item time {
+  grid-column: 3;
   color: var(--text-2);
   font-size: var(--fs-1);
+}
+.ops-attention-action {
+  grid-column: 4;
 }
 .ops-reclaim-meta {
   display: flex;
@@ -257,7 +289,6 @@
 /* ---- Queue ---- */
 .ops-table {
   border-collapse: collapse;
-  flex: auto;
   width: 100%;
   font-size: var(--fs-3);
 }
@@ -312,7 +343,7 @@
   justify-content: start;
 }
 
-/* ---- Running now ---- */
+/* ---- Active workloads ---- */
 .operations .compact-workload,
 .ops-workload-labels {
   display: grid;
@@ -364,13 +395,20 @@
 .ops-owner {
   color: var(--text-2);
 }
-.operations .mini-progress {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  justify-content: start;
+.ops-placement {
+  white-space: normal;
+}
+.ops-placement small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--fs-1) / var(--lh-tight) var(--mono);
+}
+.ops-reason {
+  grid-column: 1 / -1;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 
 /* ---- Recent activity ---- */
@@ -485,9 +523,12 @@
   .operations .compact-workload > svg {
     display: none;
   }
-  .operations .compact-workload .mini-progress {
+  .operations .compact-workload .ops-status {
     grid-area: 1/2;
-    justify-content: end;
+    justify-self: end;
+  }
+  .operations .compact-workload .ops-reason {
+    grid-area: 4/1/5/3;
   }
   .operations .compact-workload .ops-owner {
     grid-area: 2/1;
@@ -527,8 +568,9 @@
   .ops-attention-item {
     grid-template-columns: 16px minmax(0, 1fr);
   }
-  .ops-attention-item time {
+  .ops-attention-item :is(time, .ops-attention-action) {
     grid-column: 2;
+    justify-self: start;
   }
   .operations .panel-header,
   .operations .activity-row,

@@ -7,13 +7,13 @@ import { ArrowLeft, Edit3, GitCompareArrows, Star, StarOff, Trash2, Trophy } fro
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
-import { MetaItem, RunAlertDot, VisIcon } from "../components/TrackingMeta";
+import { MetaItem, RunAlertDot, VisIcon, runStatusLabel } from "../components/TrackingMeta";
 import * as U from "../components/ui";
-import { formatDurationSeconds } from "../lib/format";
-import { formatChartValue, isTerminalRunStatus } from "../lib/metricGrouping";
+import { formatChartValue } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { ExperimentFormModal } from "./ExperimentsPage";
+import { ExperimentFormModal, formatTargetTime } from "./ExperimentsPage";
+import "../styles/analysis.css";
 
 export interface ExperimentDetailPageProps {
   experimentId: string;
@@ -85,31 +85,23 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
 
   const columns = useMemo<U.DataColumn<T.ExperimentLeaderboardEntry>[]>(() => {
     if (!board) return [];
-    const targetCell = (e: T.ExperimentLeaderboardEntry) => {
-      if (board.target_value === null) return U.DASH;
-      if (e.reached_target) {
-        const t =
-          e.time_to_target_s === null
-            ? ""
-            : e.time_to_target_s >= 600
-              ? ` in ${formatDurationSeconds(e.time_to_target_s)}`
-              : ` in ${Math.round(e.time_to_target_s)}s`;
+    const timeCell = (e: T.ExperimentLeaderboardEntry) => {
+      const seconds = e.time_to_target_s;
+      if (e.reached_target)
         return (
           <span
             className="leaderboard-target-hit"
-            title={e.time_to_target_s !== null ? formatDurationSeconds(e.time_to_target_s) : undefined}
+            title={seconds !== null ? `${Math.round(seconds).toLocaleString()} seconds` : undefined}
           >
-            Reached{t}
-            {e.steps_to_target !== null ? ` / ${e.steps_to_target.toLocaleString()} steps` : ""}
+            {seconds !== null ? formatTargetTime(seconds) : "Reached, time not recorded"}
           </span>
         );
-      }
-      return isTerminalRunStatus(e.status) ? (
+      if (e.status === "running") return <span className="leaderboard-target-pending">In progress</span>;
+      const ended = e.status === "finished" || e.status === "completed";
+      return (
         <span className="muted">
-          {e.status === "finished" || e.status === "completed" ? "Missed target" : "Stopped"}
+          {ended ? "Not reached" : `Not reached, ${runStatusLabel(e.status).toLowerCase()}`}
         </span>
-      ) : (
-        <span className="leaderboard-target-pending">In progress</span>
       );
     };
     return [
@@ -158,6 +150,17 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
         "run-name-cell",
       ),
       U.col("owner", "Researcher", (e) => e.owner || U.DASH),
+      ...(board.target_value !== null
+        ? [
+            U.col<T.ExperimentLeaderboardEntry>("target", "Time to target", timeCell),
+            U.col<T.ExperimentLeaderboardEntry>(
+              "steps",
+              "Steps",
+              (e) => (e.reached_target && e.steps_to_target !== null ? e.steps_to_target.toLocaleString() : U.DASH),
+              "R:numeric",
+            ),
+          ]
+        : []),
       U.col("best", "Best", (e) => <strong>{formatChartValue(e.best_value)}</strong>, "R:numeric leaderboard-best"),
       U.col(
         "delta",
@@ -174,7 +177,6 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
         },
         "R:numeric",
       ),
-      U.col("target", "Reached in", targetCell),
       ...(canEdit
         ? [
             U.col<T.ExperimentLeaderboardEntry>(
@@ -211,7 +213,9 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
 
   const { experiment: exp } = board,
     goalOp = board.goal === "min" ? "≤" : "≥",
-    topIds = board.entries.slice(0, 4).map((e) => e.run_id);
+    topIds = board.entries.slice(0, 4).map((e) => e.run_id),
+    boardTitle = exp.kind === "speedrun" ? "Speedrun leaderboard" : "Experiment runs",
+    baselineName = board.entries.find((e) => e.run_id === board.baseline_run_id)?.name;
 
   return (
     <div className="page-stack">
@@ -260,7 +264,12 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
               {U.tagList(exp.tag_filter)}
               {board.baseline_run_id && (
                 <span>
-                  Baseline {U.tb(board.baseline_run_id, () => p.onOpenRun(board.baseline_run_id!), "monospace")}
+                  Baseline{" "}
+                  {U.tb(
+                    baselineName ?? board.baseline_run_id,
+                    () => p.onOpenRun(board.baseline_run_id!),
+                    baselineName ? undefined : "monospace",
+                  )}
                   {board.baseline_value !== null ? ` (${formatChartValue(board.baseline_value)})` : ""}
                 </span>
               )}
@@ -326,13 +335,13 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
                   <span>
                     <strong>{i.run_count}</strong> {i.run_count === 1 ? "run" : "runs"}
                   </span>
-                  {i.running_count > 0 && <span className="collab-researcher-live">{i.running_count} live</span>}
+                  {i.running_count > 0 && <span className="collab-researcher-live">{i.running_count} running</span>}
                   <span>
                     Best <strong className="monospace">{formatChartValue(i.best_value)}</strong>
                   </span>
                   {board.target_value !== null && (
                     <span>
-                      <strong>{i.reached_target_count}</strong> hit target
+                      <strong>{i.reached_target_count}</strong> reached target
                     </span>
                   )}
                 </li>
@@ -343,12 +352,12 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
 
       {U.region(
         {
-          aria: "Speedrun leaderboard",
+          aria: boardTitle,
           cls: "data-panel",
-          title: exp.kind === "speedrun" ? "Speedrun leaderboard" : "Experiment runs",
+          title: boardTitle,
           sub: board.metric_key
-            ? `Ranked by ${board.target_value !== null ? `time to reach ${board.metric_key} ${goalOp} ${board.target_value}, then ` : ""}${board.goal}(${board.metric_key})`
-            : "Matched runs sorted by recency",
+            ? `Ranked by ${board.target_value !== null ? `time to reach ${board.metric_key} ${goalOp} ${board.target_value}, then by ` : ""}${board.goal === "min" ? "lowest" : "highest"} ${board.metric_key}`
+            : "No metric set, so the newest runs come first",
           actions:
             selectedIds.length >= 2 &&
             U.pb(`Compare selected (${selectedIds.length})`, () => p.onCompareRuns(selectedIds), {
@@ -361,7 +370,7 @@ export function ExperimentDetailPage(p: ExperimentDetailPageProps) {
           cls: "leaderboard-table",
           empty: [
             "No matching runs yet",
-            "Link runs to this experiment from Run Detail, or tag/group runs to match its filter.",
+            "Open a run and add it to this experiment, or give runs a group or tags that match its filters.",
           ],
         }),
       )}

@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiClient, type EyvanApiClient } from "../api/client";
 import * as U from "../components/ui";
+import { formatDateTime, titleCase } from "../lib/format";
 import type { DeviceObservation, WorkloadDeviceMetrics } from "../types";
 
 const quantity = (n: number | null, unit: string) => (n === null ? "Unknown" : `${n}${unit}`);
@@ -17,9 +18,21 @@ const memory = (bytes: number | null) => {
   return `${Number((bytes / (gib ? 2 ** 30 : 2 ** 20)).toFixed(2))} ${gib ? "GiB" : "MiB"}`;
 };
 
+const sampleTime = (at: string | null) => (at ? formatDateTime(at) : "Unknown");
+const FIELD_LABELS: Record<string, string> = {
+  available: "Available",
+  duty_cycle_percent: "Duty cycle",
+  hbm_used_bytes: "HBM used",
+  hbm_total_bytes: "HBM total",
+  power_watts: "Power",
+  temperature_celsius: "Temperature",
+  throttled: "Throttled",
+  errors: "Errors",
+};
+
 type Bucket = DeviceObservation["series"][number];
 const bucketColumns = [
-  U.col<Bucket>("bucket", "Bucket", (_, i) => i + 1),
+  U.col<Bucket>("bucket", "Interval", (_, i) => i + 1),
   U.col<Bucket>("samples", "Samples", (point) => point?.samples ?? "Gap"),
   U.col<Bucket>("duty", "Duty cycle", (point) => (point ? quantity(point.duty_cycle_percent, "%") : "-")),
   U.col<Bucket>("memory", "HBM used", (point) => (point ? memory(point.hbm_used_bytes) : "-")),
@@ -28,14 +41,24 @@ const bucketColumns = [
 function DeviceReadings({ device }: { device: DeviceObservation }) {
   const { latest, series, reasons } = device;
   return (
-    <article>
+    <article className="device-readings">
       <h3>
-        {device.cell_id} · {device.host_id} · {device.platform} {device.device_id}
+        {device.platform.toUpperCase()} {device.device_id}
       </h3>
-      <p className="panel-note">
-        Source: {device.source} · Last sample: {device.latest_at ?? "Unknown"}
-        {device.stale && <strong> · Stale - last reading may no longer reflect device activity</strong>}
-      </p>
+      {U.kvList(
+        [
+          ["Cell", device.cell_id, true],
+          ["Host", device.host_id, true],
+          ["Source", device.source],
+          ["Last sample", sampleTime(device.latest_at)],
+        ],
+        "definition-grid",
+      )}
+      {device.stale && (
+        <p className="panel-note">
+          <strong>Stale. The device may have changed since this reading.</strong>
+        </p>
+      )}
       {U.kvGrid("run-stats", [
         ["Available", flag(latest.available)],
         ["Duty cycle", quantity(latest.duty_cycle_percent, "%")],
@@ -47,12 +70,12 @@ function DeviceReadings({ device }: { device: DeviceObservation }) {
       ])}
       {Object.entries(reasons).map(([field, reason]) => (
         <p key={field} className="panel-note">
-          {field.replaceAll("_", " ")}: {reason}
+          {FIELD_LABELS[field] ?? titleCase(field)}: {reason}
         </p>
       ))}
       {series.length > 0 && (
         <details>
-          <summary>Bucket history · {U.plural(series.filter((point) => point === null).length, "gap")}</summary>
+          <summary>History, {U.plural(series.filter((point) => point === null).length, "gap")}</summary>
           {U.tbl(series, bucketColumns, (_, i) => String(i))}
         </details>
       )}
@@ -101,28 +124,42 @@ export function DeviceMetricsPanel({
     <U.RegionPanel
       title="Device metrics"
       ariaLabel="Device metrics"
-      subtitle={`Archived worker observations for ${attempt === undefined ? "the current attempt" : `attempt ${attempt}`}. Scheduler allocation is not measured activity.`}
+      subtitle={`What the workers measured on ${attempt === undefined ? "the current attempt" : `attempt ${attempt}`}`}
       actions={U.btn(`${page ? "Refresh" : result === "failed" ? "Retry" : "Load"} device metrics`, () => void load(), {
         dis: result === "loading",
       })}
     >
-      {result === "loading" && <p role="status">Loading device metrics…</p>}
-      {result === "failed" && <p role="alert">Could not read device metrics. Check access and retry.</p>}
+      {result === "loading" && (
+        <p className="panel-note" role="status">
+          Loading device metrics…
+        </p>
+      )}
+      {result === "failed" && (
+        <p className="panel-note" role="alert">
+          Could not read device metrics. Check access and retry.
+        </p>
+      )}
       {page && (
         <>
-          <p role="status">
-            <strong>{page.state}</strong> · Attempt {page.attempt} · As of {page.as_of} · Latest sample:{" "}
-            {page.latest_at ?? "Unknown"}
-          </p>
+          <div role="status">
+            {U.kvList(
+              [
+                ["Data", titleCase(page.state)],
+                ["Attempt", page.attempt],
+                ["As of", sampleTime(page.as_of)],
+                ["Latest sample", sampleTime(page.latest_at)],
+              ],
+              "definition-grid",
+            )}
+          </div>
           {page.reason && <p className="panel-note">{page.reason}</p>}
           {page.devices.length === 0 ? (
             U.note("No device samples in this window.")
           ) : (
             <>
               <p className="panel-note">
-                {page.window_s}s window · {page.bucket_s}s buckets. A gap means no samples. Unknown means a value was
-                not reported, not zero. Unsupported fields cannot be measured by this source. Host ranks are cell-local,
-                not global.
+                Covers {page.window_s} seconds in {page.bucket_s}-second intervals. A gap means no samples. Unknown
+                means the value was not reported; it does not mean zero. Host ranks are cell-local, not global.
               </p>
               {page.devices.map((device) => (
                 <DeviceReadings

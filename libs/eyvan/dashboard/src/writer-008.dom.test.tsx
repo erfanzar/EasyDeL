@@ -36,12 +36,12 @@ async function renderForm() {
       }}
     />,
   );
-  await waitFor(() => expect((screen.getByLabelText("Shape") as HTMLSelectElement).value).toBe("research/cpu-16"));
+  await waitFor(() => expect((screen.getByLabelText("Hardware") as HTMLSelectElement).value).toBe("research/cpu-16"));
   fireEvent.change(screen.getByLabelText("Command"), { target: { value: "python train.py" } });
   return submitted;
 }
 
-const run = () => fireEvent.click(screen.getByRole("button", { name: "Run" }));
+const run = () => fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
 
 describe("submission pair values", () => {
   it("preserves everything after the first equals sign in environment and labels", async () => {

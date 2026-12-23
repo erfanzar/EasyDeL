@@ -17,10 +17,24 @@ export interface AttachmentClient {
   getAttachment: (id: string, signal?: AbortSignal) => Promise<AttachmentJob>;
   listAttachments: (signal?: AbortSignal) => Promise<AttachmentJob[]>;
   listDiscoveredTpus?: (signal?: AbortSignal) => Promise<DiscoveredTpus>;
+  setDiscoveryAccounts?: (accounts: string[]) => Promise<void>;
 }
 
 const ATTACH_FALLBACK = "Unable to attach this machine.";
-const EMPTY_FIELDS = { target: "", fleet: "", advanced: false, project: "", zone: "" };
+const EMPTY_FIELDS = {
+  kind: null as AttachmentInput["kind"] | null,
+  target: "",
+  fleet: "",
+  project: "",
+  zone: "",
+  account: "",
+};
+const KINDS = [
+  ["tpu", "Google Cloud TPU", "A TPU VM that already exists in one of your projects"],
+  ["ssh", "Machine over SSH", "Any host you can reach with SSH"],
+] as const;
+const JOB_STATUS = { running: "Connecting", succeeded: "Connected", failed: "Failed" } as const;
+const JOB_HEADING = { running: "Connecting to", succeeded: "Connected to", failed: "Could not connect to" } as const;
 
 export function AddTpuModal({
   open,
@@ -28,12 +42,15 @@ export function AddTpuModal({
   onClose,
   onConnected,
   initial = null,
+  accounts,
 }: {
   open: boolean;
   client: AttachmentClient;
   onClose: () => void;
   onConnected: () => Promise<void>;
   initial?: AttachmentInput | null;
+  /** Undefined for legacy discovery; an empty list means all identities are disabled. */
+  accounts?: string[];
 }) {
   const connectedRef = useRef(onConnected);
   connectedRef.current = onConnected;
@@ -48,14 +65,26 @@ export function AddTpuModal({
   });
   const { copiedKey, copy, reset: resetCopy } = useCopyFeedback(1800);
   const progressLogRef = useRef<HTMLPreElement | null>(null);
+  const previewRef = useRef<HTMLElement | null>(null);
 
   const running = st.job?.status === "running";
+  const isTpu = f.kind === "tpu";
+  const invalidAccount = isTpu && accounts !== undefined && !accounts.includes(f.account);
+  const needsProject = isTpu && Boolean(f.account);
+  const canSubmit =
+    !st.busy &&
+    f.kind !== null &&
+    Boolean(f.target.trim()) &&
+    !invalidAccount &&
+    (!needsProject || Boolean(f.project.trim()));
+  const initialAllowed = initial?.kind !== "tpu" || accounts === undefined || accounts.includes(initial.account ?? "");
   const input: AttachmentInput = {
     target: f.target.trim(),
-    kind: f.advanced ? "tpu" : "ssh",
+    kind: f.kind ?? "ssh",
     fleet: f.fleet.trim() || null,
-    project: f.advanced ? f.project.trim() || null : null,
-    zone: f.advanced ? f.zone.trim() || null : null,
+    project: isTpu ? f.project.trim() || null : null,
+    zone: isTpu ? f.zone.trim() || null : null,
+    ...(isTpu && f.account ? { account: f.account } : {}),
   };
 
   useEffect(() => {
@@ -65,11 +94,13 @@ export function AddTpuModal({
       return resetCopy();
     }
     if (!initial) return;
+    if (!initialAllowed) return patch({ plan: null });
     setF({
       target: initial.target,
-      advanced: initial.kind === "tpu",
+      kind: initial.kind,
       project: initial.project ?? "",
       zone: initial.zone ?? "",
+      account: initial.account ?? "",
       fleet: initial.fleet ?? "",
     });
     const ctrl = new AbortController();
@@ -83,7 +114,7 @@ export function AddTpuModal({
       ctrl.abort();
       patch({ busy: false });
     };
-  }, [client, initial, open, patch, resetCopy, setF]);
+  }, [client, initial, initialAllowed, open, patch, resetCopy, setF]);
 
   useEffect(() => {
     if (!open) return;
@@ -104,6 +135,11 @@ export function AddTpuModal({
   useEffect(() => {
     if (progressLogRef.current) progressLogRef.current.scrollTop = progressLogRef.current.scrollHeight;
   }, [st.job?.progress.length]);
+
+  // Checking replaces the button that had focus. Land on the list of changes, never on Connect.
+  useEffect(() => {
+    if (st.plan) previewRef.current?.focus();
+  }, [st.plan]);
 
   useEffect(() => {
     if (!st.job || st.job.status !== "running") return;
@@ -135,12 +171,13 @@ export function AddTpuModal({
     };
   }, [client, patch, st.job?.id, st.job?.status]);
 
-  const setField = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => {
-    patchF({ [k]: v });
+  const change = (next: Partial<typeof f>) => {
+    patchF(next);
     patch({ plan: null, error: null });
   };
   const preview = async (e: FormEvent) => {
     e.preventDefault();
+    if (!canSubmit) return;
     patch({ busy: true, error: null, plan: null });
     try {
       patch({ plan: await client.planAttachment(input) });
@@ -151,6 +188,7 @@ export function AddTpuModal({
     }
   };
   const connect = async () => {
+    if (!canSubmit || !st.plan) return;
     patch({ busy: true, error: null });
     try {
       const next = await client.startAttachment(input);
@@ -190,22 +228,19 @@ export function AddTpuModal({
       scrimLabel="Close Add TPU dialog"
       closeLabel="Close dialog"
       title="Add TPU"
-      subtitle="Attach an existing TPU VM or SSH host from your local plane. No hardware is created."
+      subtitle="Connect a machine that already exists. No hardware is created."
       onSubmit={(e) => void preview(e)}
       footer={
         <>
           {U.btn("Close", onClose, { dis: busy })}
-          {!job && (
-            <>
-              {U.submitBtn("Preview", busy, "Preview", {
-                kind: "secondary",
-                busyIcon: LoaderCircle,
-                sz: 14,
-                disabled: busy || !f.target.trim(),
-              })}
-              {U.pb("Connect", () => void connect(), { dis: busy || !f.target.trim() })}
-            </>
-          )}
+          {!job &&
+            (plan && !invalidAccount
+              ? U.pb("Connect", () => void connect(), { dis: !canSubmit, key: "connect" })
+              : U.submitBtn("Check connection", busy, "Checking", {
+                  busyIcon: LoaderCircle,
+                  sz: 14,
+                  disabled: !canSubmit,
+                }))}
           {job &&
             !running &&
             U.btn("Attach another", () => {
@@ -216,39 +251,68 @@ export function AddTpuModal({
       }
     >
       <p className="muted">
-        Requires a local loopback development plane and fleet-admin access. Connect may install workers, open tunnels
-        and restart the local plane/agent.
+        This works only when the Eyvan control plane runs on this machine, and it needs fleet admin access. Connecting
+        can install workers, open tunnels, and restart the local control plane and agent.
       </p>
       <U.FormError error={error} />
       {!job && (
         <div className="form-stack">
-          {U.inp(f.advanced ? "TPU name" : "SSH host or IP", f.target, (v) => setField("target", v), {
-            ph: f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20",
-            required: true,
-            disabled: busy,
-            autoComplete: "off",
-            spellCheck: false,
-          })}
-          {U.inp("Fleet name (optional)", f.fleet, (v) => setField("fleet", v), {
-            ph: "Chosen automatically when empty",
-            disabled: busy,
-          })}
-          {U.check("Advanced: TPU name + project + zone", f.advanced, (v) => setField("advanced", v), {
-            cls: "attachment-advanced",
-            disabled: busy,
-          })}
-          {f.advanced && (
+          <fieldset className="attachment-kinds" disabled={busy}>
+            <legend>What do you want to add?</legend>
+            {KINDS.map(([kind, label, detail]) => (
+              <label key={kind}>
+                <input
+                  type="radio"
+                  name="attachment-kind"
+                  aria-label={label}
+                  checked={f.kind === kind}
+                  onChange={() => change({ kind, target: "" })}
+                />
+                <span>
+                  <strong>{label}</strong>
+                  <small>{detail}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          {f.kind &&
+            U.inp(isTpu ? "TPU name" : "SSH host or IP", f.target, (target) => change({ target }), {
+              ph: isTpu ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20",
+              required: true,
+              disabled: busy,
+              autoComplete: "off",
+              spellCheck: false,
+            })}
+          {isTpu && (
             <>
-              {U.inp("GCP project", f.project, (v) => setField("project", v), { disabled: busy })}
-              {U.inp("Zone", f.zone, (v) => setField("zone", v), { ph: "us-east5-a", disabled: busy })}
+              {accounts &&
+                U.fieldSel("GCP account", invalidAccount ? "" : f.account, (v) => change({ account: v }), accounts, {
+                  empty: accounts.length ? "Choose an enabled account" : "No enabled accounts",
+                  disabled: busy || !accounts.length,
+                  aria: "GCP account",
+                  required: true,
+                  hint: !accounts.length ? "Enable a discovery account to attach a TPU." : undefined,
+                })}
+              {U.inp("GCP project", f.project, (v) => change({ project: v }), {
+                disabled: busy,
+                required: needsProject,
+              })}
+              {U.inp("Zone", f.zone, (zone) => change({ zone }), { ph: "us-east5-a", disabled: busy })}
             </>
           )}
+          {f.kind &&
+            U.inp("Fleet name (optional)", f.fleet, (fleet) => change({ fleet }), {
+              ph: "Chosen automatically when empty",
+              disabled: busy,
+            })}
         </div>
       )}
-      {plan && !job && (
-        <section className="attachment-preview" aria-label="Attachment preview">
-          <h3>{plan.fleet}</h3>
+      {plan && !job && !invalidAccount && (
+        <section className="attachment-preview" aria-label="Attachment preview" ref={previewRef} tabIndex={-1}>
+          <h3>What Connect will do</h3>
           {U.kvGrid("attachment-facts", [
+            ["Fleet", plan.fleet],
+            ...(input.account ? [["Account", input.account] as const] : []),
             ["Shape", plan.summary.shape ?? "Unknown"],
             ["Hosts", String(plan.summary.hosts)],
             ["Capacity class", plan.summary.capacity_class ?? "Unknown"],
@@ -259,7 +323,7 @@ export function AddTpuModal({
               <li key={`${i}-${a.step}`}>
                 <span className="monospace">{a.step}</span>
                 <span>{a.summary}</span>
-                <small>{a.mutates ? "change" : "read"}</small>
+                <small>{a.mutates ? "Makes a change" : "Reads only"}</small>
               </li>
             ))}
           </ol>
@@ -273,7 +337,7 @@ export function AddTpuModal({
       {job && (
         <section aria-label="Attachment progress">
           <p role="status">
-            {running ? "Connecting" : job.status === "succeeded" ? "Connected" : "Connection failed"} · {job.target}
+            {JOB_HEADING[job.status]} {job.target}
           </p>
           <pre
             ref={progressLogRef}
@@ -315,14 +379,22 @@ export function AddTpuModal({
       {!job && recent.length > 0 && (
         <section aria-label="Recent attachments">
           <h3>Recent attachments</h3>
-          {recent.map((c) => U.btn(`${c.target} · ${c.status}`, () => patch({ job: c }), { v: "g", key: c.id }))}
+          {recent.map((c) =>
+            U.btn(
+              <>
+                {c.target} <span className="muted">{JOB_STATUS[c.status]}</span>
+              </>,
+              () => patch({ job: c }),
+              { v: "g", key: c.id },
+            ),
+          )}
         </section>
       )}
       {!job && !plan && !error && (
         <p className="muted" role="note">
           {busy
-            ? "Loading the read-only preview…"
-            : "Preview is optional: it lists what Connect will change without changing anything."}
+            ? "Checking the connection. Nothing is changed…"
+            : "Check connection lists what will change, without changing anything. You can connect after that."}
         </p>
       )}
     </U.ModalShell>

@@ -1,0 +1,75 @@
+/* Evaluations only (EvaluationsPage). Loaded after evals-inference.css, which holds the shared ei-* rules. */
+
+/* Run list: the panel already insets it, so cards add no second inset. */
+.ev-runs > .ei-run:first-child {
+  padding-top: 0;
+}
+.ev-runs > .ei-run:last-child {
+  padding-bottom: 0;
+}
+.ev-runs > .ei-run > :is(.ei-run-head, .ei-pairs, .ei-raw-wrap, .ei-run-note) {
+  padding-inline: 0;
+}
+.ev-runs > .ei-run > .ei-table-wrap {
+  margin-inline: 0;
+}
+
+/* Short workload ID that copies the full one */
+.ev-id {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 24px;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-radius: var(--radius-1);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-1);
+  cursor: pointer;
+}
+.ev-id:hover {
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+
+/* The suite's benchmarks are chosen but its settings were changed */
+.ev-suite-modified {
+  border-style: dashed;
+  border-color: var(--accent-border);
+}
+
+/* Results stack into labelled lines, so scores never sit off screen */
+@media (max-width: 760px) {
+  .ev-results thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .ev-results,
+  .ev-results tbody,
+  .ev-results tr {
+    display: block;
+  }
+  .ev-results tr {
+    padding: var(--space-3);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .ev-results tr:last-child {
+    border-bottom: 0;
+  }
+  .ev-results td {
+    display: grid;
+    grid-template-columns: 88px minmax(0, 1fr);
+    gap: var(--space-2);
+    padding: var(--space-1) 0;
+    border-bottom: 0;
+  }
+  .ev-results td::before {
+    content: attr(data-label);
+    color: var(--text-2);
+    font-size: var(--fs-1);
+  }
+}

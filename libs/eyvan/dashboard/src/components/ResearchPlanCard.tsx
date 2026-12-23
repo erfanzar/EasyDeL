@@ -62,21 +62,21 @@ export function ResearchStopNotice({ receipt, dock = false }: { receipt: Researc
       className={dock ? "dock-card dock-card-plan" : undefined}
       data-testid={dock ? "assistant-plan" : undefined}
     >
-      Stop receipt · <bdi>{receipt.id}</bdi> <ResearchStateBadge state={receipt.state} /> · Plan details unavailable.
+      Stop receipt for <bdi>{receipt.id}</bdi> <ResearchStateBadge state={receipt.state} /> Plan details unavailable.
     </div>
   );
 }
 
-export const budgetSummary = (budget: ResearchBudget): string =>
-  [
-    U.plural(budget.max_jobs, "job"),
-    formatChipHours(budget.max_chip_hours),
-    formatDurationSeconds(budget.max_wall_seconds),
-    budget.max_rounds == null
-      ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
-      : U.plural(budget.max_rounds, "round"),
-    ...(budget.max_cost_usd == null ? [] : [`$${budget.max_cost_usd} USD ceiling`]),
-  ].join(" · ");
+export const budgetLimits = (budget: ResearchBudget): string[] => [
+  U.plural(budget.max_jobs, "job"),
+  formatChipHours(budget.max_chip_hours),
+  formatDurationSeconds(budget.max_wall_seconds),
+  budget.max_rounds == null
+    ? `up to ${DEFAULT_MAX_RESEARCH_ROUNDS} rounds (default)`
+    : U.plural(budget.max_rounds, "round"),
+  ...(budget.max_cost_usd == null ? [] : [`$${budget.max_cost_usd} USD ceiling`]),
+];
+export const budgetSummary = (budget: ResearchBudget): string => budgetLimits(budget).join(" · ");
 
 type ActionKind = "approve" | "stop" | "withdraw";
 type ActionStatus = "idle" | `confirm-${ActionKind}` | `pending-${ActionKind}`;

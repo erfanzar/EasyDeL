@@ -37,7 +37,7 @@ const fleetLoaders = {
   loadLaunchLatency: (signal: AbortSignal) => apiClient.getLaunchLatency(apiClient.getScope(), signal),
 };
 
-describe("the placement verdict panel", () => {
+describe("why a workload is waiting", () => {
   it("shows the per-cell detail behind the flat reason", async () => {
     vi.spyOn(apiClient, "explainWorkload").mockResolvedValue({
       workload_id: "wl-1",
@@ -46,7 +46,7 @@ describe("the placement verdict panel", () => {
       placement_cell_id: null,
       code: "no_matching_cell",
       message: "no cell satisfies all hard workload constraints",
-      cells: [{ cell_id: "cell-a", reason: "insufficient tpu" }],
+      cells: [{ cell_id: "cell-a", code: "insufficient_capacity", message: "insufficient tpu" }],
       considered_cell_count: 7,
       provisioning_cell_ids: ["cell-b"],
       scheduling_reason: "waiting for capacity",
@@ -54,7 +54,7 @@ describe("the placement verdict panel", () => {
 
     render(
       <WorkloadDetailPage
-        workload={workload()}
+        workload={{ ...workload(), status: "queued", cell: undefined }}
         onBack={() => {}}
         onAction={async () => {}}
         canOperate
@@ -63,12 +63,13 @@ describe("the placement verdict panel", () => {
       />,
     );
 
-    await waitFor(() => expect(screen.getByText("Placement verdict")).toBeDefined());
+    await waitFor(() => expect(screen.getByText("Why it can't run here")).toBeDefined());
     expect(screen.getByText("no cell satisfies all hard workload constraints")).toBeDefined();
     expect(screen.getByText("cell-a")).toBeDefined();
+    expect(screen.getByText("insufficient tpu")).toBeDefined();
     // The number that separates "waiting for capacity" from "can never be
     // placed" -- both report the same code, and only one is a problem.
-    expect(screen.getByText("Being provisioned")).toBeDefined();
+    expect(screen.getByText("Cells being created").nextElementSibling?.textContent).toBe("cell-b");
   });
 
   it("reports a failure rather than rendering an empty panel", async () => {
@@ -111,11 +112,13 @@ describe("why a workload is on the attempt it is on", () => {
       />,
     );
 
-    const runtime = screen.getByText("Reclaimed").closest("dl");
+    const runtime = screen.getByText("Times preempted").closest("dl");
     expect(runtime).not.toBeNull();
     expect(within(runtime as HTMLElement).getByText("Attempt").nextElementSibling?.textContent).toBe("3");
-    expect(within(runtime as HTMLElement).getByText("Reclaimed").nextElementSibling?.textContent).toBe("2");
-    expect(within(runtime as HTMLElement).getByText("Capacity lost").nextElementSibling?.textContent).toBe("0");
+    expect(within(runtime as HTMLElement).getByText("Times preempted").nextElementSibling?.textContent).toBe("2");
+    expect(within(runtime as HTMLElement).getByText("Times capacity was lost").nextElementSibling?.textContent).toBe(
+      "0",
+    );
   });
 
   it("says unknown for a plane that does not report the counts", async () => {
@@ -134,9 +137,9 @@ describe("why a workload is on the attempt it is on", () => {
       />,
     );
 
-    const runtime = screen.getByText("Reclaimed").closest("dl") as HTMLElement;
-    expect(within(runtime).getByText("Reclaimed").nextElementSibling?.textContent).toBe("Unknown");
-    expect(within(runtime).getByText("Capacity lost").nextElementSibling?.textContent).toBe("Unknown");
+    const runtime = screen.getByText("Times preempted").closest("dl") as HTMLElement;
+    expect(within(runtime).getByText("Times preempted").nextElementSibling?.textContent).toBe("Unknown");
+    expect(within(runtime).getByText("Times capacity was lost").nextElementSibling?.textContent).toBe("Unknown");
   });
 });
 
@@ -265,7 +268,8 @@ describe("the launch latency panel", () => {
 
     render(<FleetPage cells={cells} leases={leases} onRefresh={async () => {}} {...fleetLoaders} />);
 
-    await waitFor(() => expect(screen.getByText("never provisioned - no measurement")).toBeDefined());
+    await waitFor(() => expect(screen.getByText("No start times measured for 1 pool.")).toBeDefined());
+    expect(screen.queryByText(/p95/)).toBeNull();
   });
 
   it("names a cooldown, because a pool nobody asks looks fast", async () => {
@@ -300,7 +304,7 @@ describe("the launch latency panel", () => {
   });
 });
 
-describe("what this run cost", () => {
+describe("what a workload cost", () => {
   const spend = (overrides: Partial<WorkloadSpend> = {}): WorkloadSpend => ({
     workloadId: "wl-1",
     state: "succeeded",
@@ -316,10 +320,10 @@ describe("what this run cost", () => {
     ...overrides,
   });
 
-  const renderCost = (value: WorkloadSpend | Error) =>
+  const renderCost = (value: WorkloadSpend | Error, status: WorkloadDetail["status"] = "completed") =>
     render(
       <WorkloadDetailPage
-        workload={workload()}
+        workload={{ ...workload(), status }}
         onBack={() => {}}
         onAction={() => {}}
         canOperate
@@ -343,7 +347,7 @@ describe("what this run cost", () => {
     // against.
     renderCost(spend({ priced: false, settled: 0 }));
 
-    expect(await screen.findByText(/no pool this run used declares a unit price/)).toBeTruthy();
+    expect(await screen.findByText("No price set")).toBeTruthy();
     expect(screen.queryByText("$0.00")).toBeNull();
   });
 
@@ -351,14 +355,30 @@ describe("what this run cost", () => {
     // Subtracting a real price from an unknown one produces a fictional saving.
     renderCost(spend({ priced: false, settled: 0 }));
 
-    await screen.findByText(/no pool this run used declares a unit price/);
+    await screen.findByText("No price set");
     expect(screen.queryByText(/% less/)).toBeNull();
+  });
+
+  it("claims no saving while the workload is still running", async () => {
+    // Nothing is settled yet, so the unfinished bill reads as $0 and the whole on-demand price as saved.
+    renderCost(spend({ state: "running", settled: 0, reserved: 12.5 }), "running");
+
+    expect((await screen.findByText("Reserved so far")).nextElementSibling?.textContent).toBe("$12.50");
+    expect(screen.queryByText("Saved")).toBeNull();
+    expect(screen.queryByText("On demand")).toBeNull();
+  });
+
+  it("does not show an unpriced reservation as $0", async () => {
+    renderCost(spend({ state: "running", settled: 0, priced: false }), "running");
+
+    expect((await screen.findByText("Reserved so far")).nextElementSibling?.textContent).toBe("No price set");
+    expect(screen.queryByText("$0.00")).toBeNull();
   });
 
   it("says why there is no comparison instead of leaving it blank", async () => {
     renderCost(spend({ onDemandHourly: undefined, onDemandSource: "no on-demand pool for v5p-8 declares a price" }));
 
-    expect(await screen.findByText(/Unknown - no on-demand pool for v5p-8 declares a price/)).toBeTruthy();
+    expect(await screen.findByText(/Unknown: no on-demand pool for v5p-8 declares a price/)).toBeTruthy();
   });
 
   it("distinguishes a run that never held a lease from one that cost nothing", async () => {

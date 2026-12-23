@@ -8,8 +8,8 @@
 import { memo } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getMockCompareRuns, mockRuns } from "./api/mockData";
-import { RunComparePage } from "./pages/RunComparePage";
+import { getMockCompareRuns, mockExperiments, mockRuns } from "./api/mockData";
+import { RunComparePage, type RunComparePageProps } from "./pages/RunComparePage";
 
 const chartRenderCounts = new Map<string, number>();
 
@@ -81,8 +81,8 @@ describe("RunComparePage", () => {
       "ppo-atari/pong-s3",
     );
 
-    // Metrics breakdown summary table displays every selected metric.
-    const summarySection = screen.getByRole("region", { name: "Metrics breakdown and delta" });
+    // The results table displays every selected metric.
+    const summarySection = screen.getByRole("region", { name: "Results" });
     expect(within(summarySection).getByText("loss/policy")).toBeDefined();
     expect(within(summarySection).getByText("reward/mean")).toBeDefined();
 
@@ -151,5 +151,110 @@ describe("RunComparePage", () => {
     });
     // Theme flip in RunComparePage also does not recreate CompareLineChart props.
     expect(chartRenderCounts.get("loss/policy")).toBe(initialRenders);
+  });
+
+  const renderPong = (loadExperiments?: RunComparePageProps["loadExperiments"]) =>
+    render(
+      <RunComparePage
+        runIds={["pong-seed-3", "pong-seed-1"]}
+        onChangeRunIds={() => {}}
+        compareRuns={async (input) => getMockCompareRuns(input, "acme", "research")}
+        loadRuns={async () => mockRuns}
+        loadExperiments={loadExperiments}
+        onBack={() => {}}
+        onOpenRun={() => {}}
+      />,
+    );
+  const resultRow = (key: string) =>
+    within(screen.getByRole("region", { name: "Results" }))
+      .getByText(key)
+      .closest("tr") as HTMLElement;
+
+  it("takes direction and baseline from the shared experiment and colours only its metric", async () => {
+    const { container } = renderPong(async () => [
+      { ...mockExperiments[0], pinned_baseline_run_id: "pong-seed-1" },
+      mockExperiments[1],
+    ]);
+    expect(await screen.findByText(/For reward\/mean, higher is better.*Atari Pong Speedrun/)).toBeDefined();
+    expect(screen.getByText("Baseline: ppo-atari/pong-s1, set in Atari Pong Speedrun.")).toBeDefined();
+    expect(Array.from(container.querySelectorAll("h2"), (h) => h.textContent)).toEqual([
+      "Runs",
+      "Results",
+      "Config",
+      "Charts",
+    ]);
+
+    const reward = resultRow("reward/mean");
+    expect(reward.querySelector(".compare-delta-good")?.textContent).toMatch(/^\+/);
+    expect(within(reward).getByText("Best latest value").closest("td")).toBe(reward.children[1]);
+    expect(reward.textContent).toMatch(/min -?[\d.]+, max [\d.]+/);
+
+    // A name that looks like a loss is not enough to call one value better.
+    const loss = resultRow("loss/policy");
+    expect(loss.querySelector(".compare-delta")).not.toBeNull();
+    expect(loss.querySelector(".compare-delta-good, .compare-delta-bad, .compare-cell-winner")).toBeNull();
+  });
+
+  it("follows a goal that prefers lower values", async () => {
+    renderPong(async () => [{ ...mockExperiments[0], goal: "min" }]);
+    await screen.findByText(/For reward\/mean, lower is better/);
+    expect(within(resultRow("reward/mean")).getByText("Best latest value").closest("td")).toBe(
+      resultRow("reward/mean").children[2],
+    );
+  });
+
+  it("leaves every metric uncoloured without a goal and lets any run become the baseline", async () => {
+    const { container } = renderPong();
+    expect(await screen.findByText(/no value is marked as better/)).toBeDefined();
+    expect(container.querySelector(".compare-delta-good, .compare-delta-bad, .compare-cell-winner")).toBeNull();
+    expect(screen.getByText("Baseline: ppo-atari/pong-s3, the first run listed.")).toBeDefined();
+    expect(resultRow("reward/mean").children[1].querySelector(".compare-delta")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Use ppo-atari/pong-s1 as baseline" }));
+    expect(screen.getByText("Baseline: ppo-atari/pong-s1, chosen on this page.")).toBeDefined();
+    expect(resultRow("reward/mean").children[1].querySelector(".compare-delta")).not.toBeNull();
+    expect(resultRow("reward/mean").children[2].querySelector(".compare-delta")).toBeNull();
+  });
+
+  it("reads the goal metric separately when the plane left it out, and says when it was never logged", async () => {
+    const page = (goalKey: string) => {
+      const compareRuns = vi.fn<RunComparePageProps["compareRuns"]>(async (input) =>
+        getMockCompareRuns({ ...input, keys: input.keys ?? ["loss/policy"] }, "acme", "research"),
+      );
+      render(
+        <RunComparePage
+          runIds={["pong-seed-3", "pong-seed-1"]}
+          onChangeRunIds={() => {}}
+          compareRuns={compareRuns}
+          loadRuns={async () => mockRuns}
+          loadExperiments={async () => [{ ...mockExperiments[0], metric_key: goalKey }]}
+          onBack={() => {}}
+          onOpenRun={() => {}}
+        />,
+      );
+      return compareRuns;
+    };
+    const compareRuns = page("reward/mean");
+    expect(await screen.findByText("Best latest value")).toBeDefined();
+    expect(resultRow("reward/mean").nextElementSibling).toBe(resultRow("loss/policy"));
+    expect(screen.getByRole("img", { name: "reward/mean comparison chart" })).toBeDefined();
+    expect(compareRuns).toHaveBeenCalledTimes(2);
+    cleanup();
+
+    const unlogged = page("val/none");
+    expect(await screen.findByText(/These runs have not logged val\/none/)).toBeDefined();
+    expect(unlogged).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not pick a goal when several experiments could apply, and says when goals fail to load", async () => {
+    const group = { ...mockExperiments[0], group_filter: "sweep-3" };
+    renderPong(async () => [
+      { ...group, id: "exp-a", name: "A" },
+      { ...group, id: "exp-b", name: "B", goal: "min" },
+    ]);
+    expect(await screen.findByText(/No experiment goal covers all of these runs/)).toBeDefined();
+    cleanup();
+    renderPong(async () => Promise.reject(new Error("offline")));
+    expect(await screen.findByText(/experiment goal could not be loaded/)).toBeDefined();
   });
 });

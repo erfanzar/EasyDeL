@@ -78,11 +78,14 @@ def client(*, local: bool = True, development: bool = True) -> TestClient:
         ("get", "/api/v1/attachments"),
         ("get", "/api/v1/attachments/" + "a" * 32),
         ("get", "/api/v1/attachments/discovered"),
+        ("put", "/api/v1/attachments/discovery-accounts"),
     ],
 )
 def test_auth_required(method: str, path: str) -> None:
     http = client()
     kwargs = {"json": BODY} if method == "post" else {}
+    if method == "put":
+        kwargs = {"json": {"enabled_accounts": []}}
     assert http.request(method, path, **kwargs).status_code == 401
     headers = {
         "X-Eyvan-User": "bob",
@@ -116,6 +119,12 @@ def test_nonlocal_or_nondev_refused(local: bool) -> None:
     response = http.post("/api/v1/attachments/plan", json=BODY, headers={"Authorization": "Bearer test"})
     assert response.status_code == 403
     assert "local loopback development plane" in response.json()["detail"]
+    headers = {"Authorization": "Bearer test"}
+    assert http.get("/api/v1/attachments/discovered", headers=headers).status_code == 403
+    assert (
+        http.put("/api/v1/attachments/discovery-accounts", json={"enabled_accounts": []}, headers=headers).status_code
+        == 403
+    )
 
 
 @pytest.mark.parametrize(
@@ -303,3 +312,60 @@ def test_discovered_tpus_mark_connected_fleets_and_keep_skips(tmp_path: Path) ->
 def test_missing_job_and_path_traversal() -> None:
     assert client().get("/api/v1/attachments/" + "b" * 32, headers=ADMIN).status_code == 404
     assert client().get("/api/v1/attachments/not-an-id", headers=ADMIN).status_code == 422
+
+
+def _account_client(tmp_path):
+    from eyvan.capacity.providers.gcp.tpu_discovery import DiscoveryAccount, DiscoverySnapshot
+
+    return _discovery_client(
+        tmp_path,
+        DiscoverySnapshot(
+            discovered_at=1000.0,
+            account="active@example.org",
+            accounts=(
+                DiscoveryAccount("active@example.org", active=True, projects=("active-project",)),
+                DiscoveryAccount("lab@example.org", projects=("lab-project",)),
+            ),
+        ),
+    )
+
+
+def test_fleet_admin_can_select_only_known_accounts_and_changes_take_effect_immediately(tmp_path):
+    http = _account_client(tmp_path)
+    url = "/api/v1/attachments/discovery-accounts"
+    for names in (["unknown@example.org"], ["lab@example.org", "lab@example.org"]):
+        assert http.put(url, headers=ADMIN, json={"enabled_accounts": names}).status_code == 422
+    for names in (["lab@example.org"], [], ["active@example.org", "lab@example.org"]):
+        selection = {"enabled_accounts": names}
+        result = http.put(url, headers=ADMIN, json=selection)
+        assert result.status_code == 200 and result.json() == selection
+        data = http.get("/api/v1/attachments/discovered", headers=ADMIN).json()
+        assert [a["account"] for a in data["accounts"] if a["enabled"]] == names
+        assert all(not a["projects"] for a in data["accounts"] if not a["enabled"])
+
+
+@pytest.mark.parametrize("suffix", ["/plan", ""])
+def test_attachment_identity_must_be_enabled_and_have_discovered_the_project(tmp_path, monkeypatch, suffix):
+    http = _account_client(tmp_path)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(PLAN), "")
+
+    def spawn(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(pid=os.getpid())
+
+    monkeypatch.setattr(attach_job.subprocess, "run", run)
+    monkeypatch.setattr(attach_job.subprocess, "Popen", spawn)
+    url = "/api/v1/attachments" + suffix
+    body = {"kind": "tpu", "target": "trainer", "project": "lab-project", "account": "lab@example.org"}
+    for account in ("unlisted@example.org", "active@example.org"):
+        assert http.post(url, json={**body, "account": account}, headers=ADMIN).status_code == 403
+    assert not calls
+    assert http.post(url, json=body, headers=ADMIN).is_success
+    assert len(calls) == 1
+    http.app.state.discovery_index.set_enabled_accounts(["active@example.org"])
+    assert http.post(url, json=body, headers=ADMIN).status_code == 403
+    assert len(calls) == 1

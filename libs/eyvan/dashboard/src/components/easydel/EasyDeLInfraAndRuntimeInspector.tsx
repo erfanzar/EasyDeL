@@ -6,6 +6,7 @@
 import { KeyRound } from "lucide-react";
 import { useMemo, useState } from "react";
 
+import { inferShapeChips, podsHint } from "../../lib/format";
 import type * as T from "../../types";
 import * as F from "./inspectorFields";
 import * as Y from "./yamlSync";
@@ -59,7 +60,7 @@ const TRACKING_FIELDS = F.fields(`
   s | run_visibility        | Run visibility ~ Tracking run visibility | | null | =Same as workflow;private=Private;shared=Shared;team=Team
 `);
 const CKPT_FIELDS = F.fields(
-  `t | checkpoint_hook | Checkpoint hook (required) ~ Workflow checkpoint hook | python scripts/checkpoint.py | wide req null | Command executed on the cell before reclamation stops the workload.
+  `t | checkpoint_hook | Checkpoint hook (required) ~ Workflow checkpoint hook | python scripts/checkpoint.py | wide req null | Runs on the cell before the job is stopped.
 t | checkpoint_output_uri | Checkpoint output URI (required) ~ Workflow checkpoint output URI | gs://my-bucket/checkpoints/run | req null | Durable storage path the hook writes checkpoints to.
 n | checkpoint_grace_seconds | Checkpoint grace window (seconds, optional) ~ Workflow checkpoint grace seconds | 0 | 0.. | Seconds allowed for the hook before termination (0 = pool default).`,
   { checkpoint_grace_seconds: { parse: (v) => Math.max(0, Number.parseInt(v, 10) || 0) } },
@@ -68,9 +69,9 @@ const HW_TABLE = `
   s | fleet                      | Fleet / Hardware shape ~ Workflow hardware shape | | wide
   n | pods                       | Pods (slices) ~ Workflow pods                    | | 1..256
   s | zone                       | Zone ~ Workflow zone                             | | null
-  s | priority_band              | Priority band ~ Workflow priority band           | | | production=Production;interactive=Interactive;batch=Batch
+  s | priority_band              | Priority ~ Workflow priority band           | | | production=Production;interactive=Interactive;batch=Batch
   n | estimated_duration_seconds | Estimated duration (hours) ~ Workflow estimated hours | | 0.25../0.25
-  b | checkpointable             | Spot checkpointing enabled | | wide | Preserve progress across Spot reclamations.
+  b | checkpointable             | Spot checkpointing enabled | | wide | Lets the job resume instead of starting over when it is interrupted.
 `;
 
 const parserOpts = (entries?: Array<string | { id?: string; name?: string; summary?: string }>): F.Opt[] => [
@@ -101,7 +102,7 @@ function Stage2Section(p: EasyDeLInfraAndRuntimeInspectorProps) {
       : onSetPath(["actions"], [...actions, { eval: { tasks: next, use_eyvan_track: true } }]);
   const addCustom = (raw: string) => {
     const c = raw.trim();
-    if (!c || readOnly) return false;
+    if (!c) return false;
     if (!taskSet.has(c)) setTasks([...tasks, c]);
     return true;
   };
@@ -132,10 +133,10 @@ function Stage2Section(p: EasyDeLInfraAndRuntimeInspectorProps) {
   const benchBtn = (b: T.EasyDeLBenchmarkSpec) => {
     const on = taskSet.has(b.id);
     const cls = `wf-pill wf-pill-clickable${on ? " wf-pill-hook" : ""}`;
-    const toggle = () => !readOnly && setTasks(on ? tasks.filter((t) => t !== b.id) : [...tasks, b.id]);
+    const toggle = () => setTasks(on ? tasks.filter((t) => t !== b.id) : [...tasks, b.id]);
     const title = `${b.display_name}: ${b.description}`;
     return (
-      <button key={b.id} type="button" disabled={readOnly} className={cls} title={title} onClick={toggle}>
+      <button key={b.id} type="button" className={cls} title={title} onClick={toggle}>
         {`${on ? "✓ " : "+ "}${b.display_name}`}
       </button>
     );
@@ -154,11 +155,17 @@ function Stage2Section(p: EasyDeLInfraAndRuntimeInspectorProps) {
       )}
       <F.Card title="eSurge engine and parsers" readOnly={readOnly} bind={esBind} specs={esurgeSpecs} />
       <F.Card title={`Evaluation benchmarks (${tasks.length} selected)`}>
-        <div className="wf-chip-row">{EVAL_CATS.map(catBtn)}</div>
-        <div className="wf-chip-row" aria-label="Official EasyDeL benchmarks">
-          {visible.map(benchBtn)}
-        </div>
-        {!readOnly && <F.InlineAdd {...taskAdd} onAdd={addCustom} small />}
+        {readOnly ? (
+          <F.ReadOnlyFields rows={[["Benchmarks", tasks.join(", ")]]} />
+        ) : (
+          <>
+            <div className="wf-chip-row">{EVAL_CATS.map(catBtn)}</div>
+            <div className="wf-chip-row" aria-label="Official EasyDeL benchmarks">
+              {visible.map(benchBtn)}
+            </div>
+            <F.InlineAdd {...taskAdd} onAdd={addCustom} small />
+          </>
+        )}
         <F.FieldGrid specs={EVAL_FIELDS} bind={evBind} readOnly={readOnly} />
       </F.Card>
       <F.Card title={`Pipeline actions, in order (${actions.length})`}>
@@ -177,7 +184,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
   const selKey = hw.fleet && hw.shape ? `${hw.fleet}/${hw.shape}` : "";
   const selPools = offers.find(([k]) => k === selKey)?.[1] ?? [];
   const zones = [...new Set(selPools.flatMap((s) => (s.zone ? [s.zone] : [])))].sort();
-  const chips = Y.inferShapeChips(hw.shape, hw.pods);
+  const chips = inferShapeChips(hw.shape, hw.pods);
   const rawDims = Y.getAtPath(config, ["sharding", "axis_dims"]);
   const dims = Array.isArray(rawDims) ? (rawDims as number[]) : null;
   const mismatch = useMemo(() => {
@@ -195,7 +202,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
   const patchHw = (u: Partial<T.WorkflowHardwareTemplate>) => p.onChangeHardware({ ...hw, ...u });
   const hwBind = F.objBinding(hw, patchHw);
   const offerOpts: F.Opt[] = [
-    ["", "Choose hardware (or set at launch time)"],
+    ["", readOnly ? "Not chosen" : "Choose hardware (or set at launch time)"],
     ...offers.map(([k, pools]): F.Opt => [k, `${k} (${F.plural(pools.length, "pool")})`]),
     ...(selKey && !offers.some(([k]) => k === selKey) ? [[selKey, selKey] as const] : []),
   ];
@@ -208,7 +215,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
         patchHw({ fleet: fleet || null, shape: shape || null, zone: null });
       },
     },
-    pods: { parse: (v) => Math.max(1, Number(v) || 1) },
+    pods: { parse: (v) => Math.max(1, Number(v) || 1), hint: podsHint(hw.shape ?? undefined, hw.pods) },
     zone: { options: [["", "Wherever there is capacity"], ...zones.map((z): F.Opt => [z, `Pin to ${z}`])] },
     estimated_duration_seconds: {
       format: (v) => String(Math.round((Number(v) / 3600) * 100) / 100),
@@ -245,7 +252,7 @@ function InfraSection(p: EasyDeLInfraAndRuntimeInspectorProps) {
       {mismatch && <F.Alert>{mismatch}</F.Alert>}
       <F.Card title="Hardware and scheduling" bind={hwBind} readOnly={readOnly} specs={hwSpecs} after={ckptAfter} />
       <F.Card title="Run tracking" specs={TRACKING_FIELDS} bind={trBind} readOnly={readOnly} />
-      <F.Card title={secretTitle} hint={secretHint}>
+      <F.Card title={secretTitle} hint={readOnly ? undefined : secretHint}>
         <F.KvMapEditor
           values={secretMounts}
           onChange={p.onChangeSecretMounts}

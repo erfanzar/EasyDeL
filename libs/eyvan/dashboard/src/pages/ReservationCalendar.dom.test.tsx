@@ -8,7 +8,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import { EyvanApiClient } from "../api/client";
 import { setTeamState } from "../auth/oidc";
-import { UsersPage } from "./UsersPage";
+import type { ReservationChoices } from "./ReservationCalendar";
+import { TeamPage } from "./TeamPage";
 
 const path = "/api/v1/team/reservations";
 const scope = { org_id: "lab", project_id: "train" };
@@ -33,7 +34,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setTeamState(false, false);
 });
-function setup(admin = true) {
+function setup(admin = true, loadReservationChoices?: () => Promise<ReservationChoices>) {
   setTeamState(true, true);
   const client = new EyvanApiClient("/api/v1", false, { orgId: "lab", projectId: "train" });
   const state = {
@@ -49,8 +50,11 @@ function setup(admin = true) {
   const calls: RequestInit[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/users")) return Response.json({ users: [] });
-    if (url.endsWith("/tokens")) return Response.json({ tokens: [] });
-    if (url.endsWith("/invites")) return Response.json({ invites: [] });
+    if (url.startsWith("/api/v1/capacity-pools"))
+      return Response.json([
+        { id: "p1", accelerator_type: "v6e-8", zone: "z1", max_cells: 2, enabled: true },
+        { id: "off", max_cells: 2, enabled: false },
+      ]);
     if (!url.startsWith(path) && !url.startsWith("/api/v1/session")) return Response.json(null);
     calls.push(init);
     if (url.startsWith("/api/v1/session"))
@@ -77,16 +81,26 @@ function setup(admin = true) {
       replayed: true,
     });
   });
-  render(<UsersPage client={client} canAdminister={admin} defaultOrg="lab" defaultProject="train" />);
+  render(
+    <TeamPage
+      client={client}
+      canAdminister={admin}
+      defaultOrg="lab"
+      defaultProject="train"
+      tab="reservations"
+      loadReservationChoices={loadReservationChoices}
+    />,
+  );
   return { state, writes, previews, calls };
 }
 async function fill() {
   await click("Load reservations");
   await screen.findByLabelText("Workload ID");
+  await screen.findByRole("option", { name: "p1, v6e-8, z1" });
   for (const [label, value] of Object.entries({
     "Workload ID": "w1",
-    "Expected generation": "2",
-    "Pool ID": "p1",
+    "Workload generation": "2",
+    Pool: "p1",
     "Cell IDs (comma-separated)": "a, b",
     "Start (UTC)": "2099-01-01T10:00",
     "End (UTC)": "2099-01-01T11:00",
@@ -123,6 +137,44 @@ it("requires human review, binds identity and fingerprint, and reuses the retry 
     expect(call).toMatchObject({ credentials: "same-origin", mode: "same-origin", redirect: "error" });
     expect(new Headers(call.headers).has("Authorization")).toBe(false);
   }
+});
+it("books from pickers and sends the generation of the chosen workload", async () => {
+  const load = vi.fn(async () => ({
+    workloads: [
+      { id: "w0", name: "other", generation: 9 },
+      { id: "w1", name: "train", generation: 2 },
+    ],
+    cells: [
+      { id: "a", poolId: "p1" },
+      { id: "b", poolId: "p1" },
+      { id: "c", poolId: "p2" },
+    ],
+  }));
+  const { previews } = setup(true, load);
+  await click("Load reservations");
+  await screen.findByRole("option", { name: "train (w1)" });
+  await screen.findByRole("option", { name: "p1, v6e-8, z1" });
+  expect(screen.queryByRole("option", { name: /^off/ })).toBeNull();
+  expect(screen.queryByLabelText(/generation/i)).toBeNull();
+  for (const [label, value] of Object.entries({
+    Workload: "w1",
+    Pool: "p1",
+    "Start (UTC)": "2099-01-01T10:00",
+    "End (UTC)": "2099-01-01T11:00",
+    "Deadline (UTC)": "2099-01-01T10:05",
+    "Grace seconds": "30",
+    "Reservation reason": spec.reason,
+  }))
+    change(label, value);
+  expect(screen.queryByLabelText("c")).toBeNull();
+  await click("Preview reservation");
+  await screen.findByText("Choose at least one cell.");
+  expect(previews).toHaveLength(0);
+  fireEvent.click(screen.getByLabelText("a"));
+  fireEvent.click(screen.getByLabelText("b"));
+  await click("Preview reservation");
+  await screen.findByRole("button", { name: "Confirm reservation" });
+  expect(JSON.parse(String(previews[0].body))).toEqual(spec);
 });
 it.each([false, true])("retries only the same booking after review expiry (edit=%s)", async (edit) => {
   const { state, writes } = setup();
@@ -200,7 +252,7 @@ it.each([true, false])("only offers cancellation for eligible rows when enabled=
     reservation_id: status,
   }));
   await click("Load reservations");
-  await screen.findByText(/unknown · revision/);
+  await screen.findByText("unknown", { selector: "strong" });
   expect(screen.queryAllByRole("button", { name: /^Cancel / }).map((button) => button.textContent)).toEqual(
     eligible.map((id) => `Cancel ${id}`),
   );
@@ -252,7 +304,7 @@ it("rechecks the reviewing admin before cancelling with bookings disabled", asyn
 });
 it("hides the panel for non-admins", async () => {
   setup(false);
-  await screen.findByRole("region", { name: "My API tokens" });
+  await screen.findByText(/Only fleet admins can manage the team/);
   expect(screen.queryByText("Load reservations")).toBeNull();
 });
 it("checks fleet permissions before reading the calendar", async () => {

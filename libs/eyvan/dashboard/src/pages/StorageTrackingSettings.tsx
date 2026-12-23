@@ -4,17 +4,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { useCallback, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ApiError } from "../api/client";
 import type { AuthScope } from "../auth/oidc";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import * as S from "../components/ui";
 import { formatDateTime } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
+import { CopyableCode, TerminalCommands } from "./TerminalCommands";
 
 export interface StorageSettingsClient {
   getStorageStatus?: (signal?: AbortSignal) => Promise<T.StorageStatus | null>;
+  updateStorageConfig?: (input: T.StorageConfigUpdateInput, signal?: AbortSignal) => Promise<T.StorageStatus>;
   listRuns?: (options?: { limit?: number }, scope?: AuthScope, signal?: AbortSignal) => Promise<T.RunSummary[]>;
   checkStorageRegion?: (input: T.StorageRegionCheckInput, signal?: AbortSignal) => Promise<T.StorageRegionCheckResult>;
   listManagedArtifacts?: (scope?: AuthScope, signal?: AbortSignal) => Promise<T.ManagedArtifact[]>;
@@ -37,25 +40,45 @@ type TrackerHealth =
   | { state: "ok"; runCount: number }
   | { state: "error"; detail: string };
 
+type StorageConfigDraft = {
+  project: string;
+  autoCreate: boolean;
+  monitoringBucket: string;
+  monitoringLocation: string;
+  monitoringPrefix: string;
+};
+
+const EMPTY_DRAFT: StorageConfigDraft = {
+  project: "",
+  autoCreate: false,
+  monitoringBucket: "",
+  monitoringLocation: "",
+  monitoringPrefix: "",
+};
+
+/** Takes the newly saved value for a field, unless the person has edited that field since. */
+const keepEdit = <V,>(edited: V, before: V, after: V): V => (edited === before ? after : edited);
+
+function draftFromStatus(status: T.StorageStatus): StorageConfigDraft {
+  return {
+    project: status.project ?? "",
+    autoCreate: status.auto_create,
+    monitoringBucket: status.monitoring?.bucket ?? "",
+    monitoringLocation: status.monitoring?.location ?? "",
+    monitoringPrefix: status.monitoring?.prefix ?? "",
+  };
+}
+
+function normalizePrefixInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "/") return "";
+  return trimmed.startsWith("/") && !trimmed.startsWith("//") ? trimmed.slice(1) : trimmed;
+}
+
 const CLI_COMMANDS = [
-  [
-    "storage-init",
-    "Initialize storage",
-    "Create or link regional (eyvan_<region>) and monitoring GCS buckets",
-    "eyvan storage init",
-  ],
-  [
-    "track-pull",
-    "Live-tail remote runs",
-    "Sync GCS tracking segments into ~/.eyvan/tracking every 5s",
-    "eyvan track pull --watch 5",
-  ],
-  [
-    "track-up",
-    "Local tracker",
-    "Run the local experiment tracker bound to ~/.eyvan/tracking",
-    "eyvan track up --local",
-  ],
+  ["Initialize storage", "Create or link regional (eyvan_<region>) and monitoring GCS buckets", "eyvan storage init"],
+  ["Live-tail remote runs", "Sync GCS tracking segments into ~/.eyvan/tracking every 5s", "eyvan track pull --watch 5"],
+  ["Local tracker", "Run the local experiment tracker bound to ~/.eyvan/tracking", "eyvan track up --local"],
 ] as const;
 
 const TRACKER_BADGES = {
@@ -111,7 +134,14 @@ export function StorageTrackingSettings({
   onNotify?: (message: string) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [copiedId, copy] = S.useCopied(onNotify, 2000);
+  const [configForm, patchConfigForm, , setConfigForm] = S.useForm<StorageConfigDraft>(EMPTY_DRAFT);
+  const savedDraft = useRef(EMPTY_DRAFT);
+  const [regionalForm, patchRegionalForm] = S.useForm({ region: "", bucket: "" });
+  const [editingRegion, setEditingRegion] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<{ region: string; bucket: string } | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const configAction = useAsyncAction();
+  const regionalAction = useAsyncAction();
   const [check, patchCheckState] = S.useForm({ uri: "", region: "", strict: false });
   const [checkResult, setCheckResult] = useState<T.StorageRegionCheckResult | null>(null);
   const checkAction = useAsyncAction();
@@ -142,22 +172,163 @@ export function StorageTrackingSettings({
     rev: revision,
   });
 
+  const status = mainRes.data?.status ?? null;
+  const canEdit = Boolean(client.updateStorageConfig);
+
+  useEffect(() => {
+    if (!status) return;
+    const before = savedDraft.current;
+    const after = draftFromStatus(status);
+    savedDraft.current = after;
+    setConfigForm((form) => ({
+      project: keepEdit(form.project, before.project, after.project),
+      autoCreate: keepEdit(form.autoCreate, before.autoCreate, after.autoCreate),
+      monitoringBucket: keepEdit(form.monitoringBucket, before.monitoringBucket, after.monitoringBucket),
+      monitoringLocation: keepEdit(form.monitoringLocation, before.monitoringLocation, after.monitoringLocation),
+      monitoringPrefix: keepEdit(form.monitoringPrefix, before.monitoringPrefix, after.monitoringPrefix),
+    }));
+  }, [status, setConfigForm]);
+
+  const applyUpdatedStatus = useCallback(
+    (updated: T.StorageStatus) => {
+      mainRes.setData((prev) => ({
+        status: updated,
+        tracker: prev?.tracker ?? { state: "idle" },
+      }));
+    },
+    [mainRes],
+  );
+
   const reloadAll = useCallback(() => {
     mainRes.setError(null);
+    configAction.clearError();
+    regionalAction.clearError();
     setRevision((v) => v + 1);
-  }, [mainRes]);
+  }, [configAction, mainRes, regionalAction]);
 
-  /** Ghost icon-only copy button; the icon turns into a check for 2s after copying. */
-  const copyBtn = useCallback(
-    (id: string, val: string, msg: string, aria: string) => {
-      const copied = copiedId === id;
-      return S.uiBtn(copied ? Ic.Check : Ic.Copy, null, () => copy(id, val, msg), "icon-sm", {
-        aria,
-        title: copied ? "Copied" : "Copy",
-        cls: "storage-copy-btn",
-      });
+  const configDirty = useMemo(() => {
+    if (!status) return false;
+    const base = draftFromStatus(status);
+    return (
+      configForm.project.trim() !== base.project ||
+      configForm.autoCreate !== base.autoCreate ||
+      configForm.monitoringBucket.trim() !== base.monitoringBucket ||
+      configForm.monitoringLocation.trim() !== base.monitoringLocation ||
+      normalizePrefixInput(configForm.monitoringPrefix) !== base.monitoringPrefix
+    );
+  }, [configForm, status]);
+
+  const handleSaveConfig = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!client.updateStorageConfig || !status) return;
+    configAction.clearError();
+    const base = draftFromStatus(status);
+    const nextProject = configForm.project.trim();
+    const nextMonBucket = configForm.monitoringBucket.trim();
+    const nextMonLocation = configForm.monitoringLocation.trim();
+    const nextMonPrefix = normalizePrefixInput(configForm.monitoringPrefix);
+
+    const payload: T.StorageConfigUpdateInput = {};
+    if (nextProject !== base.project) {
+      if (nextProject) payload.project = nextProject;
+      else payload.clear_project = true;
+    }
+    if (configForm.autoCreate !== base.autoCreate) {
+      payload.auto_create = configForm.autoCreate;
+    }
+
+    const monChanged =
+      nextMonBucket !== base.monitoringBucket ||
+      nextMonLocation !== base.monitoringLocation ||
+      nextMonPrefix !== base.monitoringPrefix;
+    if (monChanged) {
+      if (!nextMonBucket) {
+        if (status.monitoring) {
+          payload.clear_monitoring = true;
+        } else {
+          return configAction.setError("Enter a monitoring bucket name (without gs://) to configure monitoring.");
+        }
+      } else {
+        const monitoring: T.StorageMonitoringUpdateInput = { bucket: nextMonBucket };
+        if (nextMonLocation) monitoring.location = nextMonLocation;
+        if (nextMonPrefix !== base.monitoringPrefix || !status.monitoring) {
+          monitoring.prefix = nextMonPrefix;
+        }
+        payload.monitoring = monitoring;
+      }
+    }
+
+    if (!Object.keys(payload).length) return;
+    const updated = await configAction.run(
+      () => client.updateStorageConfig!(payload),
+      "Unable to save storage configuration",
+    );
+    if (updated) {
+      applyUpdatedStatus(updated);
+      setConfigForm(draftFromStatus(updated));
+      onNotify?.("Storage configuration saved");
+    }
+  };
+
+  const handleClearMonitoring = async () => {
+    if (!client.updateStorageConfig || !status?.monitoring) return;
+    configAction.clearError();
+    const updated = await configAction.run(
+      () => client.updateStorageConfig!({ clear_monitoring: true }),
+      "Unable to clear monitoring bucket",
+    );
+    setClearing(false);
+    if (updated) {
+      applyUpdatedStatus(updated);
+      onNotify?.("Monitoring bucket cleared");
+    }
+  };
+
+  const handleSaveRegional = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!client.updateStorageConfig) return;
+    regionalAction.clearError();
+    const region = regionalForm.region.trim();
+    const bucket = regionalForm.bucket.trim();
+    if (!region || !bucket) {
+      return regionalAction.setError("Both GCP region and bucket name (without gs://) are required.");
+    }
+    const updated = await regionalAction.run(
+      () => client.updateStorageConfig!({ regional: { [region]: bucket } }),
+      "Unable to save regional bucket mapping",
+    );
+    if (updated) {
+      applyUpdatedStatus(updated);
+      patchRegionalForm({ region: "", bucket: "" });
+      setEditingRegion(null);
+      onNotify?.(`Saved regional bucket for ${region}`);
+    }
+  };
+
+  const handleRemoveRegional = async (region: string) => {
+    if (!client.updateStorageConfig) return;
+    regionalAction.clearError();
+    const updated = await regionalAction.run(
+      () => client.updateStorageConfig!({ remove_regions: [region] }),
+      `Unable to remove regional bucket for ${region}`,
+    );
+    setRemoving(null);
+    if (!updated) return;
+    applyUpdatedStatus(updated);
+    if (editingRegion === region) {
+      setEditingRegion(null);
+      patchRegionalForm({ region: "", bucket: "" });
+    }
+    onNotify?.(`Removed regional bucket for ${region}`);
+  };
+
+  const handleEditRegional = useCallback(
+    (region: string, bucket: string) => {
+      regionalAction.clearError();
+      setEditingRegion(region);
+      patchRegionalForm({ region, bucket });
     },
-    [copiedId, copy],
+    [patchRegionalForm, regionalAction],
   );
 
   const handleCheckRegion = async (e: FormEvent) => {
@@ -184,7 +355,6 @@ export function StorageTrackingSettings({
     checkAction.clearError();
   };
 
-  const status = mainRes.data?.status ?? null;
   const tracker: TrackerHealth = !client.listRuns
     ? { state: "idle" }
     : mainRes.loading && !mainRes.data
@@ -195,24 +365,41 @@ export function StorageTrackingSettings({
     () => Object.entries(status?.regional ?? {}).sort(([a], [b]) => a.localeCompare(b)),
     [status?.regional],
   );
-  const regionalColumns = useMemo(
-    () =>
-      S.cols<[string, { bucket: string; uri: string }]>([
-        ["region", "Region", ([r]) => r, "monospace"],
-        ["bucket", "Bucket", ([, e]) => e.bucket, "monospace"],
-        [
-          "uri",
-          "URI",
-          ([r, e]) => (
-            <span className="storage-copy-value">
-              <code className="monospace">{e.uri}</code>
-              {copyBtn(`reg-${r}`, e.uri, `Copied ${e.uri}`, `Copy ${r} bucket URI`)}
-            </span>
-          ),
-        ],
-      ]),
-    [copyBtn],
-  );
+  const regionalColumns = S.cols<[string, T.StorageRegionalBucket]>([
+    ["region", "Region", ([r]) => r, "monospace"],
+    [
+      "bucket",
+      "Bucket",
+      ([r, e]) => (
+        <CopyableCode
+          text={e.bucket}
+          value={e.uri}
+          aria={`Copy ${r} bucket URI`}
+          copiedMessage={`Copied ${e.uri}`}
+          onNotify={onNotify}
+        />
+      ),
+    ],
+    canEdit && [
+      "actions",
+      S.sr("Actions"),
+      ([r, e]) => (
+        <span className="storage-row-actions">
+          {S.uiBtn(Ic.Pencil, null, () => handleEditRegional(r, e.bucket), "icon-sm", {
+            disabled: regionalAction.busy,
+            aria: `Edit ${r} regional bucket`,
+            title: "Edit",
+          })}
+          {S.uiBtn(Ic.Trash2, null, () => setRemoving({ region: r, bucket: e.bucket }), "icon-sm", {
+            disabled: regionalAction.busy,
+            aria: `Remove ${r} regional bucket`,
+            title: "Remove",
+          })}
+        </span>
+      ),
+      "numeric",
+    ],
+  ]);
 
   return (
     <S.RegionPanel
@@ -274,17 +461,14 @@ export function StorageTrackingSettings({
                 [
                   "Monitoring bucket",
                   status.monitoring ? (
-                    <span className="storage-copy-value">
-                      <code className="monospace">{status.monitoring.uri}</code>
-                      {copyBtn(
-                        "mon-uri",
-                        status.monitoring.uri,
-                        "Monitoring URI copied to clipboard",
-                        "Copy monitoring bucket URI",
-                      )}
-                    </span>
+                    <CopyableCode
+                      text={status.monitoring.uri}
+                      aria="Copy monitoring bucket URI"
+                      copiedMessage="Monitoring URI copied to clipboard"
+                      onNotify={onNotify}
+                    />
                   ) : (
-                    <span className="muted">Not configured - run eyvan storage init</span>
+                    <span className="muted">Not configured - set below or run eyvan storage init</span>
                   ),
                 ],
                 status.monitoring && ["Location", status.monitoring.location, true],
@@ -294,15 +478,179 @@ export function StorageTrackingSettings({
             </div>
           </div>
 
+          {canEdit && (
+            <div className="storage-config-section" aria-label="Configure storage and monitoring">
+              {S.subhead(Ic.SlidersHorizontal, "Configure storage and monitoring")}
+              <form className="storage-config-form form-stack" onSubmit={(e) => void handleSaveConfig(e)}>
+                <S.FormError error={configAction.error} />
+                <div className="storage-config-grid">
+                  {S.inp(
+                    "Default GCP project",
+                    configForm.project,
+                    (project) => {
+                      configAction.clearError();
+                      patchConfigForm({ project });
+                    },
+                    {
+                      type: "text",
+                      aria: "Default GCP project",
+                      ph: status.context.project ?? "e.g. example-project",
+                      hint: "Leave blank and save to fall back to detected GCP context.",
+                      disabled: configAction.busy,
+                    },
+                  )}
+                  {S.inp(
+                    "Monitoring bucket",
+                    configForm.monitoringBucket,
+                    (monitoringBucket) => {
+                      configAction.clearError();
+                      patchConfigForm({ monitoringBucket });
+                    },
+                    {
+                      type: "text",
+                      aria: "Monitoring bucket",
+                      ph: "e.g. eyvan-monitoring",
+                      hint: "GCS bucket name without gs://",
+                      disabled: configAction.busy,
+                    },
+                  )}
+                  {S.inp(
+                    "Monitoring location",
+                    configForm.monitoringLocation,
+                    (monitoringLocation) => {
+                      configAction.clearError();
+                      patchConfigForm({ monitoringLocation });
+                    },
+                    {
+                      type: "text",
+                      aria: "Monitoring location",
+                      ph: status.context.region ?? "us-central1",
+                      hint: "Region or multi-region (e.g. asia-northeast1, europe-west4, us).",
+                      disabled: configAction.busy,
+                    },
+                  )}
+                  {S.inp(
+                    "Monitoring prefix",
+                    configForm.monitoringPrefix,
+                    (monitoringPrefix) => {
+                      configAction.clearError();
+                      patchConfigForm({ monitoringPrefix });
+                    },
+                    {
+                      type: "text",
+                      aria: "Monitoring prefix",
+                      ph: "tracking",
+                      hint: "Relative path inside the monitoring bucket.",
+                      disabled: configAction.busy,
+                    },
+                  )}
+                </div>
+                {S.check(
+                  "Auto-create missing regional buckets",
+                  configForm.autoCreate,
+                  (autoCreate) => {
+                    configAction.clearError();
+                    patchConfigForm({ autoCreate });
+                  },
+                  {
+                    cls: "collab-checkbox-field",
+                    disabled: configAction.busy,
+                  },
+                )}
+                <div className="form-actions">
+                  {S.submitBtn("Save storage settings", configAction.busy, "Saving…", {
+                    disabled: configAction.busy || !configDirty,
+                  })}
+                  {configDirty &&
+                    S.uiBtn(
+                      null,
+                      "Reset",
+                      () => {
+                        configAction.clearError();
+                        setConfigForm(draftFromStatus(status));
+                      },
+                      "ghost",
+                      { disabled: configAction.busy },
+                    )}
+                  {status.monitoring &&
+                    S.uiBtn(Ic.Trash2, "Clear monitoring", () => setClearing(true), "ghost", {
+                      disabled: configAction.busy,
+                      aria: "Clear monitoring bucket",
+                    })}
+                </div>
+              </form>
+            </div>
+          )}
+
           <div className="storage-regional">
             {S.subhead(Ic.HardDrive, `Regional storage buckets (${regionalEntries.length})`)}
             {!regionalEntries.length ? (
               <p className="panel-note">
-                No regional bucket recorded yet. Run <code>eyvan storage init --region &lt;region&gt;</code> to bind a
-                region-local bucket (<code>eyvan_&lt;region&gt;</code>) for checkpoints and datasets.
+                No regional bucket recorded yet. Add a mapping below or run{" "}
+                <code>eyvan storage init --region &lt;region&gt;</code> to bind a region-local bucket (
+                <code>eyvan_&lt;region&gt;</code>) for checkpoints and datasets.
               </p>
             ) : (
-              S.table(regionalEntries, regionalColumns, ([r]) => r)
+              S.tbl(regionalEntries, regionalColumns, ([r]) => r, { cls: "storage-buckets-table" })
+            )}
+            {canEdit && (
+              <>
+                <form
+                  className="storage-regional-form"
+                  aria-label="Add or update regional storage bucket"
+                  onSubmit={(e) => void handleSaveRegional(e)}
+                >
+                  {S.inp(
+                    "Region",
+                    regionalForm.region,
+                    (region) => {
+                      regionalAction.clearError();
+                      patchRegionalForm({ region });
+                    },
+                    {
+                      type: "text",
+                      aria: "Regional bucket region",
+                      ph: status.context.region ?? "e.g. europe-west4",
+                      disabled: regionalAction.busy,
+                    },
+                  )}
+                  {S.inp(
+                    "Bucket",
+                    regionalForm.bucket,
+                    (bucket) => {
+                      regionalAction.clearError();
+                      patchRegionalForm({ bucket });
+                    },
+                    {
+                      type: "text",
+                      aria: "Regional bucket name",
+                      ph: "e.g. demo-eu-west4",
+                      disabled: regionalAction.busy,
+                    },
+                  )}
+                  <div className="form-actions">
+                    {S.submitBtn(
+                      editingRegion ? "Update bucket" : "Add bucket",
+                      regionalAction.busy,
+                      "Saving…",
+                      "secondary",
+                    )}
+                    {editingRegion &&
+                      S.uiBtn(
+                        null,
+                        "Cancel",
+                        () => {
+                          regionalAction.clearError();
+                          setEditingRegion(null);
+                          patchRegionalForm({ region: "", bucket: "" });
+                        },
+                        "ghost",
+                        { disabled: regionalAction.busy },
+                      )}
+                  </div>
+                </form>
+                <S.FormError error={regionalAction.error} pad />
+              </>
             )}
           </div>
         </>
@@ -330,7 +678,9 @@ export function StorageTrackingSettings({
               cls: "collab-checkbox-field storage-checker-strict",
               disabled: checkAction.busy,
             })}
-            <div className="form-actions">{S.submitBtn("Check region", checkAction.busy, "Checking…")}</div>
+            <div className="form-actions">
+              {S.submitBtn("Check region", checkAction.busy, "Checking…", "secondary")}
+            </div>
           </form>
           <S.FormError error={checkAction.error} pad />
           {checkResult && (
@@ -395,23 +745,39 @@ export function StorageTrackingSettings({
         </div>
       )}
 
-      <div className="storage-commands">
-        {S.subhead(Ic.Terminal, "CLI commands")}
-        <div className="storage-command-list">
-          {CLI_COMMANDS.map(([id, label, desc, cmd]) => (
-            <div className="storage-command-row" key={id}>
-              <div className="storage-command-meta">
-                <strong>{label}</strong>
-                <small>{desc}</small>
-              </div>
-              <span className="storage-copy-value storage-command-value">
-                <code className="monospace">{cmd}</code>
-                {copyBtn(id, cmd, `Copied "${cmd}"`, `Copy ${cmd}`)}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
+      <TerminalCommands commands={CLI_COMMANDS} onNotify={onNotify} />
+      {removing && (
+        <ConfirmDialog
+          open
+          title={`Remove the ${removing.region} bucket?`}
+          consequence={
+            <p>
+              Eyvan stops using <span className="monospace">{removing.bucket}</span> for {removing.region}. The bucket
+              and its files stay in Google Cloud, and you can add it back at any time.
+            </p>
+          }
+          confirmLabel="Remove bucket"
+          busy={regionalAction.busy}
+          onConfirm={() => void handleRemoveRegional(removing.region)}
+          onCancel={() => setRemoving(null)}
+        />
+      )}
+      {clearing && status?.monitoring && (
+        <ConfirmDialog
+          open
+          title="Clear the monitoring bucket?"
+          consequence={
+            <p>
+              Eyvan forgets <span className="monospace">{status.monitoring.uri}</span> as its monitoring store. The
+              bucket and its files stay in Google Cloud.
+            </p>
+          }
+          confirmLabel="Clear monitoring"
+          busy={configAction.busy}
+          onConfirm={() => void handleClearMonitoring()}
+          onCancel={() => setClearing(false)}
+        />
+      )}
     </S.RegionPanel>
   );
 }

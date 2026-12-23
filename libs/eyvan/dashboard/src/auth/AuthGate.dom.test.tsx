@@ -47,6 +47,36 @@ describe("the sign-in screen", () => {
     window.history.replaceState(null, "", "/");
   });
 
+  it("says it is connecting while a local plane has not answered yet", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    vi.stubGlobal("fetch", () => new Promise<Response>(() => {}));
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+    expect(await screen.findByText("Connecting to Eyvan")).toBeTruthy();
+    expect(screen.queryByText("fleet")).toBeNull();
+  });
+
+  it("says it is completing sign-in while an identity provider's session is checked", async () => {
+    vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
+    vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
+    vi.stubGlobal("fetch", (input: unknown) => {
+      if (String(input).endsWith("/api/v1/session")) return new Promise<Response>(() => {});
+      const config = { issuer: "https://idp.example.com", client_id: "eyvan", development_auth: "disabled" };
+      return Promise.resolve(new Response(JSON.stringify(config), { status: 200 }));
+    });
+    render(
+      <AuthGate>
+        <p>fleet</p>
+      </AuthGate>,
+    );
+    expect(await screen.findByText("Completing secure sign-in")).toBeTruthy();
+    expect(screen.queryByText("fleet")).toBeNull();
+  });
+
   it("renders the fleet directly on a loopback plane that waives the local credential", async () => {
     vi.stubEnv("VITE_EYVAN_OIDC_ISSUER", "");
     vi.stubEnv("VITE_EYVAN_OIDC_CLIENT_ID", "");
