@@ -32,7 +32,6 @@ import jax.numpy as jnp
 import pytest
 from easydel.infra.etils import EasyDeLOptimizers, EasyDeLSchedulers
 from easydel.infra.loss_utils import LossConfig
-from easydel.trainers.metrics import LogWatcher
 from easydel.trainers.pose import PoSEConfig
 from easydel.trainers.randomized_yarn import RandomizedYaRNConfig
 from easydel.trainers.training_configurations import TrainingArguments
@@ -678,29 +677,39 @@ def test_save_load_preserves_grpo_loop_rltt_aux_weight(tmp_path):
 
 
 def test_save_load_preserves_grpo_dynamic_sampling_resample_mode(tmp_path):
-    """``GRPOConfig.dynamic_sampling_resample_mode`` validates values and roundtrips cleanly."""
+    """``GRPOConfig.dynamic_sampling_resample_mode`` and ``dynamic_sampling_min_valid_group_frac`` roundtrip cleanly."""
     from easydel.trainers.group_relative_policy_optimization.grpo_config import GRPOConfig
 
-    assert GRPOConfig().dynamic_sampling_resample_mode == "fresh_prompts"
+    defaults = GRPOConfig()
+    assert defaults.dynamic_sampling_resample_mode == "fresh_prompts"
+    assert defaults.dynamic_sampling_min_valid_group_frac == pytest.approx(1.0)
     grpo_args = GRPOConfig(
         dynamic_sampling=True,
         dynamic_sampling_max_attempts=4,
         dynamic_sampling_resample_mode="SAME_BATCH",
+        dynamic_sampling_min_valid_group_frac=0.75,
         save_directory=str(tmp_path / "grpo_ds"),
     )
     assert grpo_args.dynamic_sampling_resample_mode == "same_batch"
+    assert grpo_args.dynamic_sampling_min_valid_group_frac == pytest.approx(0.75)
     grpo_path = tmp_path / "grpo_ds_args.json"
     grpo_args.save_arguments(grpo_path)
     loaded = TrainingArguments.load_arguments(grpo_path)
     assert isinstance(loaded, GRPOConfig)
     assert loaded.dynamic_sampling_resample_mode == "same_batch"
+    assert loaded.dynamic_sampling_min_valid_group_frac == pytest.approx(0.75)
     assert loaded.to_dict() == grpo_args.to_dict()
-    assert GRPOConfig.from_dict(grpo_args.to_dict()).dynamic_sampling_resample_mode == "same_batch"
+    restored = GRPOConfig.from_dict(grpo_args.to_dict())
+    assert restored.dynamic_sampling_resample_mode == "same_batch"
+    assert restored.dynamic_sampling_min_valid_group_frac == pytest.approx(0.75)
 
     with pytest.raises(ValueError, match="dynamic_sampling_resample_mode"):
         GRPOConfig(dynamic_sampling_resample_mode="invalid_mode")
 
 
-def test_unused_logwatcher_import_is_available():
-    """LogWatcher is importable so future tests can extend watcher coverage."""
-    assert LogWatcher is not None
+@pytest.mark.parametrize("fraction", [-0.1, 0.0, 1.5, float("nan"), float("inf")])
+def test_grpo_rejects_invalid_dynamic_sampling_fraction(fraction):
+    from easydel.trainers.group_relative_policy_optimization.grpo_config import GRPOConfig
+
+    with pytest.raises(ValueError, match="dynamic_sampling_min_valid_group_frac"):
+        GRPOConfig(dynamic_sampling_min_valid_group_frac=fraction)
