@@ -48,6 +48,8 @@ from eyvan.sdk.client.types import QueryParams
 from eyvan.server.api.schemas import (
     CapacityPoolResponse,
     CapacityResolveRequest,
+    StorageConfigUpdateRequest,
+    StorageMonitoringUpdateRequest,
     StorageStatusResponse,
     WorkloadEstimateRequest,
     WorkloadSubmitRequest,
@@ -329,6 +331,53 @@ class EyvanClient:
 
     def get_storage_status(self) -> StorageStatusResponse:
         return self._get_model("GET", "/api/v1/storage/status", StorageStatusResponse)
+
+    def update_storage_config(
+        self,
+        *,
+        project: str | None = None,
+        clear_project: bool = False,
+        auto_create: bool | None = None,
+        monitoring_bucket: str | None = None,
+        monitoring_location: str | None = None,
+        monitoring_prefix: str | None = None,
+        clear_monitoring: bool = False,
+        regional: dict[str, str] | None = None,
+        remove_regions: list[str] | None = None,
+        replace_regional: bool = False,
+    ) -> StorageStatusResponse:
+        fields: dict[str, tp.Any] = {}
+        if project is not None:
+            fields["project"] = project
+        if clear_project:
+            fields["clear_project"] = True
+        if auto_create is not None:
+            fields["auto_create"] = auto_create
+        if clear_monitoring:
+            fields["clear_monitoring"] = True
+        elif any(v is not None for v in (monitoring_bucket, monitoring_location, monitoring_prefix)):
+            mon_fields: dict[str, tp.Any] = {}
+            if monitoring_bucket is not None:
+                mon_fields["bucket"] = monitoring_bucket
+            if monitoring_location is not None:
+                mon_fields["location"] = monitoring_location
+            if monitoring_prefix is not None:
+                mon_fields["prefix"] = monitoring_prefix
+            fields["monitoring"] = StorageMonitoringUpdateRequest.model_validate(mon_fields)
+        if regional is not None:
+            fields["regional"] = dict(regional)
+        if remove_regions is not None:
+            fields["remove_regions"] = list(remove_regions)
+        if replace_regional:
+            fields["replace_regional"] = True
+        body = StorageConfigUpdateRequest.model_validate(fields)
+        return self._mutate_model(
+            "PATCH",
+            "/api/v1/storage/config",
+            StorageStatusResponse,
+            idempotency_key=None,
+            json=body.model_dump(mode="json", exclude_unset=True),
+        )
 
     def close(self) -> None:
         self._transport.close()

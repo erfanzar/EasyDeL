@@ -364,6 +364,25 @@ def _probe_and_create(
     raise last_conflict
 
 
+def _persist_discovery(store: StorageConfigStore, base: StorageConfig, proposed: StorageConfig) -> StorageConfig:
+    """Keep intervening edits while applying results of a slow bucket lookup or creation."""
+    with store.patch_lock():
+        current = store.load()
+        if current != base:
+            regional = dict(current.regional)
+            for key, entry in proposed.regional.items():
+                if current.regional.get(key) == base.regional.get(key):
+                    regional[key] = entry
+            proposed = StorageConfig(
+                proposed.project if current.project == base.project else current.project,
+                proposed.monitoring if current.monitoring == base.monitoring else current.monitoring,
+                regional,
+                proposed.auto_create if current.auto_create == base.auto_create else current.auto_create,
+            )
+        store.save(proposed)
+        return proposed
+
+
 def _resolve_storage(role: tp.Literal["regional", "monitoring"], **opts: tp.Any) -> StorageHandle:
     region = opts.get("region")
     location = opts.get("location")
@@ -415,8 +434,12 @@ def _resolve_storage(role: tp.Literal["regional", "monitoring"], **opts: tp.Any)
                 if (existing := active_backend.get_bucket(explicit_bucket)) is not None:
                     inferred = _naming.validate_region(existing.location)
                     if persist:
-                        config_store.save(
-                            config.with_regional(RegionalBucketConfig(existing.name, inferred), project=resolved_project)
+                        _persist_discovery(
+                            config_store,
+                            config,
+                            config.with_regional(
+                                RegionalBucketConfig(existing.name, inferred), project=resolved_project
+                            ),
                         )
                     return _mk(existing.name, inferred, b=active_backend)
             raise StorageNotConfiguredError(
@@ -462,13 +485,15 @@ def _resolve_storage(role: tp.Literal["regional", "monitoring"], **opts: tp.Any)
     if role == "regional":
         bucket_region = _naming.validate_region(info.location if info.location_type == "region" else target_loc)
         if persist:
-            config_store.save(
-                config.with_regional(RegionalBucketConfig(info.name, bucket_region), project=resolved_project)
+            _persist_discovery(
+                config_store,
+                config,
+                config.with_regional(RegionalBucketConfig(info.name, bucket_region), project=resolved_project),
             )
         return _mk(info.name, bucket_region, created=info.created, b=active_backend)
     mon_entry = MonitoringBucketConfig(info.name, info.location, resolved_prefix)
     if persist:
-        config_store.save(config.with_monitoring(mon_entry, project=resolved_project))
+        _persist_discovery(config_store, config, config.with_monitoring(mon_entry, project=resolved_project))
     return _mk(mon_entry.bucket, mon_entry.location, mon_entry.uri, mon_entry.prefix, info.created, active_backend)
 
 
@@ -522,16 +547,31 @@ def monitoring_path(*parts: str, **kwargs: tp.Any) -> str:
     return get_monitoring_storage(**kwargs).path(*parts)
 
 
+def _normalize_monitoring_prefix(raw_prefix: str) -> str:
+    """Validate a monitoring object prefix, tolerating a single leading display slash."""
+    if not isinstance(raw_prefix, str):
+        raise ValueError("monitoring prefix must be a string")
+    trimmed = raw_prefix.strip().removeprefix("/")
+    if len(trimmed.encode("utf-8")) > 1024:
+        raise ValueError("monitoring prefix exceeds the GCS object name limit of 1024 UTF-8 bytes")
+    return _naming.validate_relative_path(trimmed, allow_empty=True)
+
+
 def configure_storage(
     *,
     project: str | None = None,
+    clear_project: bool = False,
     region: str | None = None,
     zone: str | None = None,
     bucket: str | None = None,
+    regional: tp.Mapping[str, str | RegionalBucketConfig] | None = None,
+    remove_regions: tp.Iterable[str] | None = None,
+    replace_regional: bool = False,
     monitoring_bucket: str | None = None,
     monitoring_location: str | None = None,
     monitoring_region: str | None = None,
     monitoring_prefix: str | None = None,
+    clear_monitoring: bool = False,
     auto_create: bool | None = None,
     create: bool = False,
     config_path: Path | str | None = None,
@@ -542,19 +582,84 @@ def configure_storage(
     gcp_context: GcpContext | None = None,
 ) -> StorageConfig:
     """Persist Eyvan storage settings to ``~/.eyvan/storage.json``."""
+    if clear_project and project is not None:
+        raise ValueError("cannot set both project and clear_project=True")
+    has_mon_update = any(
+        v is not None for v in (monitoring_bucket, monitoring_location, monitoring_region, monitoring_prefix)
+    )
+    if clear_monitoring and has_mon_update:
+        raise ValueError("cannot set monitoring fields alongside clear_monitoring=True")
+    if create and (regional is not None or remove_regions is not None or replace_regional):
+        raise ValueError("batch regional edits (regional, remove_regions, replace_regional) require create=False")
+
     config_store = StorageConfigStore(config_path)
-    config = config_store.load()
     policy = naming or DEFAULT_NAMING_POLICY
-    resolved_project = _naming.validate_project_id(project) if project is not None else config.project
-    resolved_auto_create = config.auto_create if auto_create is None else bool(auto_create)
     resolved_region = (
         _resolve_location_and_zone(region=region, zone=zone, ctx=gcp_context)[0]
         if (zone is not None or region is not None)
         else None
     )
-    updated = StorageConfig(resolved_project, config.monitoring, dict(config.regional), resolved_auto_create)
-    if create:
+    if bucket is not None and resolved_region is None:
+        raise ValueError("region or zone is required when configuring a regional bucket")
+    removed = {_naming.validate_region(r) for r in remove_regions or ()}
+    if resolved_region in removed:
+        raise ValueError(f"region {resolved_region!r} cannot be both updated and removed in one call")
+    entries: dict[str, RegionalBucketConfig] = {}
+    for raw_region, raw_entry in (regional or {}).items():
+        key = _naming.validate_region(raw_region)
+        if key in removed:
+            raise ValueError(f"region {key!r} cannot be both updated and removed in one call")
+        entry = raw_entry if isinstance(raw_entry, RegionalBucketConfig) else RegionalBucketConfig(raw_entry, key)
+        if entry.location != key:
+            raise ValueError(f"regional key {key!r} does not match bucket location {entry.location!r}")
+        entries[key] = entry
+
+    with config_store.patch_lock():
+        config = config_store.load()
+        resolved_project = config.project if project is None and not clear_project else project
+        if resolved_project is not None:
+            resolved_project = _naming.validate_project_id(resolved_project)
+        next_regional = {} if replace_regional else dict(config.regional)
+        for key in removed:
+            next_regional.pop(key, None)
+        next_regional.update(entries)
+        if not create and resolved_region is not None:
+            reg_name = (
+                bucket
+                if bucket is not None
+                else policy.regional_candidates(resolved_region, project=resolved_project)[0]
+            )
+            next_regional[resolved_region] = RegionalBucketConfig(reg_name, resolved_region)
+
+        monitoring = None if clear_monitoring else config.monitoring
+        if has_mon_update:
+            mon_loc = (
+                _resolve_location_and_zone(region=monitoring_region, location=monitoring_location)[0]
+                or (monitoring.location if monitoring else None)
+                or resolved_region
+                or (gcp_context.region if gcp_context else None)
+                or policy.default_monitoring_location
+            )
+            mon_pfx = (
+                _normalize_monitoring_prefix(monitoring_prefix)
+                if monitoring_prefix is not None
+                else (monitoring.prefix if monitoring else policy.default_monitoring_path_prefix)
+            )
+            if not create:
+                mon_name = monitoring_bucket
+                if mon_name is None:
+                    mon_name = (
+                        monitoring.bucket
+                        if monitoring
+                        else policy.monitoring_candidates(project=resolved_project, location=mon_loc)[0]
+                    )
+                monitoring = MonitoringBucketConfig(mon_name, mon_loc, mon_pfx)
+
+        updated = StorageConfig(
+            resolved_project, monitoring, next_regional, config.auto_create if auto_create is None else bool(auto_create)
+        )
         config_store.save(updated)
+        _gcp.clear_gcp_context_cache()
 
     def _provision(role: tp.Literal["regional", "monitoring"], **extra: tp.Any) -> StorageConfig:
         opts: dict[str, tp.Any] = {"project": resolved_project, "create": True, "persist": True}
@@ -562,44 +667,11 @@ def configure_storage(
         _resolve_storage(role, **opts, is_interactive=is_interactive, gcp_context=gcp_context, **extra)
         return config_store.load()
 
-    if any(v is not None for v in (monitoring_bucket, monitoring_location, monitoring_region, monitoring_prefix)):
-        cur_mon = updated.monitoring
-        mon_loc = (
-            _resolve_location_and_zone(region=monitoring_region, location=monitoring_location)[0]
-            or (cur_mon.location if cur_mon else None)
-            or resolved_region
-            or (gcp_context.region if gcp_context else None)
-            or policy.default_monitoring_location
-        )
-        mon_pfx = (
-            _naming.validate_relative_path(monitoring_prefix, allow_empty=True)
-            if monitoring_prefix is not None
-            else (cur_mon.prefix if cur_mon else policy.default_monitoring_path_prefix)
-        )
-        if create:
-            updated = _provision("monitoring", location=mon_loc, bucket=monitoring_bucket, prefix=mon_pfx)
-        else:
-            default_mon = (
-                cur_mon.bucket
-                if cur_mon
-                else policy.monitoring_candidates(project=resolved_project, location=mon_loc)[0]
-            )
-            mon_name = _naming.validate_bucket_name(monitoring_bucket) if monitoring_bucket is not None else default_mon
-            updated = updated.with_monitoring(MonitoringBucketConfig(mon_name, mon_loc, mon_pfx))
-    if resolved_region is not None or bucket is not None:
-        if resolved_region is None:
-            raise ValueError("region or zone is required when configuring a regional bucket")
-        if create:
-            updated = _provision("regional", region=resolved_region, zone=zone, bucket=bucket)
-        else:
-            reg_name = (
-                _naming.validate_bucket_name(bucket)
-                if bucket is not None
-                else policy.regional_candidates(resolved_region, project=resolved_project)[0]
-            )
-            updated = updated.with_regional(RegionalBucketConfig(reg_name, resolved_region))
-    if not create:
-        config_store.save(updated)
+    # Bucket provisioning may involve network access or interactive consent.
+    if create and has_mon_update:
+        updated = _provision("monitoring", location=mon_loc, bucket=monitoring_bucket, prefix=mon_pfx)
+    if create and resolved_region is not None:
+        updated = _provision("regional", region=resolved_region, zone=zone, bucket=bucket)
     return updated
 
 
@@ -704,7 +776,7 @@ def ensure_mother_buckets(
         resolved_project, updated_mon, updated_regional, True if enable_auto_create else config.auto_create
     )
     if persist:
-        config_store.save(final_cfg)
+        final_cfg = _persist_discovery(config_store, config, final_cfg)
     mon_uri = None if final_cfg.monitoring is None else final_cfg.monitoring.uri
     return MotherBucketSyncResult(final_cfg, discovered, created, tuple(dict.fromkeys(labeled)), mon_uri)
 
@@ -771,9 +843,21 @@ def storage_status(
 ) -> dict[str, object]:
     """Return a non-secret JSON-ready snapshot of Eyvan storage configuration and GCP context."""
     store = StorageConfigStore(config_path)
-    config = store.load()
+    return _storage_status_snapshot(
+        store, store.load(), gcp_context=gcp_context, allow_gcloud=allow_gcloud, refresh_context=refresh_context
+    )
+
+
+def _storage_status_snapshot(
+    store: StorageConfigStore,
+    config: StorageConfig,
+    *,
+    gcp_context: GcpContext | None = None,
+    allow_gcloud: bool = True,
+    refresh_context: bool = False,
+) -> dict[str, object]:
     ctx = gcp_context or _gcp.detect_gcp_context(
-        config_path=config_path, allow_gcloud=allow_gcloud, refresh=refresh_context
+        config_path=store.path, allow_gcloud=allow_gcloud, refresh=refresh_context
     )
     return {
         "config_path": str(store.path),

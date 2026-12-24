@@ -26,6 +26,7 @@ rather than a principal -- is exempt *with a stated reason*, not omitted.
 from __future__ import annotations
 
 import asyncio
+import secrets
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -53,6 +54,7 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
     "GET /api/v1/webhooks": "read where another org sends its events",
     "POST /api/v1/webhooks": "send another org's audit trail somewhere of your choosing",
     "DELETE /api/v1/webhooks/{webhook_id}": "silence another org's notifications",
+    "POST /api/v1/webhooks/{webhook_id}/test": "make the plane call another org's receiver",
     "GET /api/v1/workloads/{workload_id}/logs": "read another org's logs",
     "GET /api/v1/workloads/{workload_id}/log-page": "read another org's structured logs",
     "GET /api/v1/workloads/{workload_id}/logs/stream": "follow another org's logs",
@@ -147,6 +149,7 @@ CROSS_TENANT_ROUTES: dict[str, str] = {
     "DELETE /api/v1/artifacts/holds": "release another org's artifact hold",
     "GET /api/v1/fleets": "list fleets runnable in another org's scope",
     "GET /api/v1/capacity/queue-trend": "read another project's submitted and admitted counts",
+    "GET /api/v1/capacity/availability": "read how much work another project has waiting",
     "GET /api/v1/organizations/{org_id}": "read another tenant's registration",
     "GET /api/v1/organizations/{org_id}/projects": "enumerate another tenant's projects",
     "PUT /api/v1/organizations/{org_id}/projects/{project_id}": "create a project in another tenant",
@@ -212,6 +215,7 @@ FLEET_ONLY_ROUTES: dict[str, str] = {
     "POST /api/v1/attachments": "local CLI attachment execution uses the machine owner's credentials",
     "GET /api/v1/attachments": "local attachment jobs are fleet-wide operational state",
     "GET /api/v1/attachments/discovered": "the machine owner's GCP TPU inventory is fleet-wide operational state",
+    "PUT /api/v1/attachments/discovery-accounts": "only a local fleet admin can select the owner's gcloud logins",
     "GET /api/v1/attachments/{attachment_id}": "local attachment progress and results are fleet-wide operational state",
     "GET /api/v1/cells": "fleet capacity inventory",
     "GET /api/v1/cells/{cell_id}": "one cell's provider state",
@@ -379,6 +383,9 @@ FLEET_ONLY_ROUTES.update(
         "DELETE /api/v1/assistant/providers/{provider_id}": "remove a plane-wide assistant provider",
         "GET /api/v1/assistant/claude-code/status": "the plane host's Claude Code sign-in state (no email/org)",
         "POST /api/v1/assistant/claude-code/login": "start a Claude Code sign-in on the plane host",
+        "PATCH /api/v1/storage/config": (
+            "update plane-wide GCS default project, monitoring, and regional bucket settings"
+        ),
     }
 )
 
@@ -572,7 +579,7 @@ def test_a_tenant_cannot_reach_another_tenants_collaboration_or_compare_routes(p
     scope = {"org_id": "acme", "project_id": "research"}
     created_exp = plane.post(
         "/api/v1/collaboration/experiments",
-        json={**scope, "name": "Acme Speedrun", "kind": "speedrun"},
+        json={**scope, "name": "Acme Speedrun", "kind": "speedrun", "metric_key": "val/loss", "target_value": 3.0},
         headers=ACME,
     )
     assert created_exp.status_code == 201, created_exp.text
@@ -754,6 +761,39 @@ def test_a_tenant_cannot_watch_or_acknowledge_another_tenants_workload(plane: Te
     assert acknowledged.status_code == 200 and acknowledged.json()["replayed"] is False
     stopped = plane.delete(stop, params=scope, headers=ACME)
     assert stopped.status_code == 200 and stopped.json()["replayed"] is False
+
+
+def test_a_tenant_cannot_trigger_another_tenants_webhook_or_read_its_queue(
+    plane: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+
+    async def deliver(self, webhook, body, highest, *, expires_at=None) -> int:
+        sent.append(webhook.id)
+        return 204
+
+    monkeypatch.setattr(
+        "eyvan.server.controller.webhook_delivery._ControllerWebhookDelivery._post_signed",
+        deliver,
+    )
+    scope = {"org_id": "acme", "project_id": "research"}
+    secret = secrets.token_urlsafe(24)
+    created = plane.post(
+        "/api/v1/webhooks", json={**scope, "url": "https://93.184.216.34/hook", "secret": secret}, headers=ADMIN
+    )
+    assert created.status_code == 201, created.text
+    path = f"/api/v1/webhooks/{created.json()['id']}/test"
+
+    assert plane.post(path, headers=RIVAL).status_code in {403, 404}
+    assert sent == []
+    delivered = plane.post(path, headers=ADMIN)
+    assert delivered.status_code == 200, delivered.text
+    assert delivered.json() == {"delivered": True, "error": None}
+    assert sent == [created.json()["id"]]
+
+    assert plane.get("/api/v1/capacity/availability", params=scope, headers=RIVAL).status_code == 403
+    own = plane.get("/api/v1/capacity/availability", params=scope, headers=ACME)
+    assert own.status_code == 200, own.text
 
 
 # --------------------------------------------------------------------------- saved workflows

@@ -46,11 +46,14 @@ and retryable error states.
 `dashboard/src/routing.ts` defines the route union and the sections
 `overview`, `workloads`, `workflows`, `inference`, `evaluations`, `runs`,
 `experiments`, `research`, `fleet`, `capacity`, `billing`,
-`budgets`, `audit`, `assistant`, and `settings`. Detail routes include
+`budgets`, `audit`, `assistant`, `team`, and `settings`. Detail routes include
 `#/workloads/<id>`, `#/research/<id>`, and `#/runs/<id>` with optional
 `episodes`, `histograms`, `rollouts`, `completions`, or `media` tabs (charts
 are the default). IDs are decoded on read and encoded on navigation.
-`#/users` is a compatibility alias for Settings. `routeHash`/`navigate` write
+`#/settings/<section>` opens `personal`, `assistant`, `storage`, `webhooks` or
+`access`, and `#/team/<tab>` opens `users`, `invites`, `grants` or
+`reservations`. `#/users` is a compatibility alias for Team, or for Settings
+when the session cannot manage the team. `routeHash`/`navigate` write
 the corresponding hash. Unknown sections fall
 back to Overview. `App` listens for `hashchange`; `accessibleRoute` applies
 server-derived section availability before rendering. Workload IDs are
@@ -214,7 +217,7 @@ shown; it does not silently retry the denied read.
 
 ### Reservation calendar (J03)
 
-Team administrators can open **Users → Reservation calendar → Load reservations**
+Team administrators can open **Team → Reservations → Load reservations**
 for the displayed organization and project. Other project readers can use
 [`eyvan team calendar`](sdk-and-cli.md#read-the-reservation-calendar-j03) or
 `queue_calendar`. `reservations_enabled` defaults to false: the panel shows

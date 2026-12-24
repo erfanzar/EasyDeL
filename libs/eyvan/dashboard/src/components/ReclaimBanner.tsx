@@ -88,11 +88,11 @@ export function ReclaimBanner({
   const headline =
     role === "waiting"
       ? expired
-        ? "Reclaim window elapsed · scheduling shortly"
-        : `Reclaiming borrowed capacity · ${countdown} remaining`
+        ? "Reclaim window over, scheduling shortly"
+        : `Reclaiming borrowed capacity, ${countdown} left`
       : expired
-        ? "Reclaim deadline reached · finalizing release"
-        : `Reclaiming · ${countdown} remaining`;
+        ? "Reclaim deadline reached, releasing the machine"
+        : `Reclaiming, ${countdown} left`;
 
   return (
     <div
@@ -164,8 +164,8 @@ export function ReclaimBadge({
     role === "waiting"
       ? expired
         ? "Reclaim ready"
-        : `Waiting reclaim · ${countdown}`
-      : `Reclaiming · ${expired ? "0s" : countdown}`;
+        : `Waiting for reclaim, ${countdown}`
+      : `Reclaiming, ${expired ? "0s" : countdown}`;
   const tooltip = [
     role === "waiting"
       ? "Waiting for borrowed capacity to checkpoint and release"
@@ -175,7 +175,7 @@ export function ReclaimBadge({
     `Deadline ${formatDateTime(deadlineAt)}`,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(". ");
 
   return (
     <span className="reclaim-badge-group">

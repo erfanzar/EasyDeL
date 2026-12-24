@@ -18,7 +18,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api/client";
+import { ApiError, apiClient, computeOverview, recentFailures, type EyvanApiClient } from "./api/client";
 import * as Oidc from "./auth/oidc";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorCard } from "./components/ErrorCard";
@@ -31,6 +31,7 @@ import {
 } from "./components/SubmitWorkloadModalCore";
 import { useAssistantDockState } from "./components/assistantDockState";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
+import { cellFailed } from "./lib/status";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/usePolledResource";
 import type { AttachEvalsTarget } from "./pages/InferencePage";
@@ -62,6 +63,7 @@ const RunComparePage = lazyPage(() => import("./pages/RunComparePage"), "RunComp
 const RunDetailPage = lazyPage(() => import("./pages/RunDetailPage"), "RunDetailPage");
 const RunsPage = lazyPage(() => import("./pages/RunsPage"), "RunsPage");
 const SettingsPage = lazyPage(() => import("./pages/SettingsPage"), "SettingsPage");
+const TeamPage = lazyPage(() => import("./pages/TeamPage"), "TeamPage");
 const WorkflowDetailPage = lazyPage(() => import("./pages/WorkflowDetailPage"), "WorkflowDetailPage");
 const WorkflowsPage = lazyPage(() => import("./pages/WorkflowsPage"), "WorkflowsPage");
 const WorkloadDetailPage = lazyPage(() => import("./pages/WorkloadDetailPage"), "WorkloadDetailPage");
@@ -145,6 +147,12 @@ export const SELECTED_SCOPE_STORAGE_KEY = "eyvan.selected.scope";
 const scopeKey = (s: Oidc.AuthScope) => JSON.stringify([s.orgId, s.projectId]);
 const scopeSnap = (s: Oidc.AuthScope): Oidc.AuthScope => ({ orgId: s.orgId, projectId: s.projectId });
 const is403 = (err: unknown) => err instanceof ApiError && err.status === 403;
+/** A request with no HTTP status never got an answer; 502 and 504 are a proxy saying the same thing. */
+const planeFaultOf = (err: unknown): T.ControlPlaneFault | null => {
+  if (!(err instanceof ApiError)) return null;
+  if (err.status === undefined || err.status === 502 || err.status === 504) return "unreachable";
+  return err.status >= 500 ? "degraded" : null;
+};
 
 function readSavedScope(): Oidc.AuthScope | undefined {
   try {
@@ -221,11 +229,15 @@ interface DetailFailure {
 }
 interface SubmitInteraction {
   id: number;
+  /** The project the workload is submitted to. */
   scope: Oidc.AuthScope;
+  /** The project selected when the form opened; a resubmitted job can belong to another one. */
+  openedIn: Oidc.AuthScope;
   epoch: number;
   initialTab?: "command" | "easydel";
   initialMode?: T.EasyDeLWorkflowMode;
   editingWorkflow?: EditingWorkflowContext | null;
+  startFrom?: T.ResubmitSource | null;
 }
 export interface AppProps {
   client?: EyvanApiClient;
@@ -251,6 +263,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     mobileNavOpen: false,
     toast: null as { message: string; error?: boolean } | null,
     refreshWarning: null as string | null,
+    planeFault: null as T.ControlPlaneFault | null,
     assistantMounted: dock.open,
   }));
 
@@ -272,6 +285,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const dashAbortRef = useRef<AbortController | null>(null);
   const detailReqRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
+  /** The load a "Loading" page is waiting for. A background refresh must not replace it. */
+  const firstLoadRef = useRef<{ id: string; signal: AbortSignal } | null>(null);
   const scopeEpochRef = useRef(0);
   const scopeOpAbortRef = useRef<AbortController>(new AbortController());
   const detailRouteIdRef = useRef<string | undefined>(undefined);
@@ -405,13 +420,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         if (!session || !selected || !data || !current()) return false;
         desiredScopeRef.current = scopeSnap(selected);
         setSnap({ authority: session, selectedScope: selected, data });
-        patchUi((p) => ({ auxRev: p.auxRev + 1, error: null, refreshWarning: null }));
+        patchUi((p) => ({ auxRev: p.auxRev + 1, error: null, refreshWarning: null, planeFault: null }));
         return true;
       } catch (err) {
         if (!current()) return false;
         const msg = err instanceof Error ? err.message : "Unexpected dashboard error";
         const authFail = saw403 || is403(err);
         if (authFail) fenceAuthority();
+        patchUi({ planeFault: planeFaultOf(err) });
         if (background && snapshotRef.current.data && !authFail) {
           patchUi({ refreshWarning: `Live refresh failed; showing the last successful snapshot. ${msg}` });
         } else {
@@ -465,6 +481,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       const ctrl = (detailAbortRef.current = new AbortController());
       if (!background) {
         detailFailureRef.current = null;
+        firstLoadRef.current = { id, signal: ctrl.signal };
         patchUi({ loadingDetail: true, detailFailure: null });
       }
       const current = () =>
@@ -495,6 +512,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           await refreshDashboard(reqScope, false);
         } else if (!background) setDetailFail(failure);
       } finally {
+        if (firstLoadRef.current?.signal === ctrl.signal) firstLoadRef.current = null;
         if (current() && !background) patchUi({ loadingDetail: false });
       }
     },
@@ -503,6 +521,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   const refreshDetailAuto = useCallback(() => {
     const id = detailRouteIdRef.current;
+    const first = firstLoadRef.current;
+    if (first && first.id === id && !first.signal.aborted) return;
     if (id && detailFailureRef.current?.workloadId !== id) void loadWorkloadDetail(id, true);
   }, [loadWorkloadDetail]);
 
@@ -576,7 +596,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     capacity: capabilities.manageFleet,
     billing: capabilities.manageFleet,
     audit: canRead,
-    settings: Oidc.isTeamMode() || capabilities.manageFleet || (canRead && hasWatches),
+    team: Oidc.isTeamMode() && capabilities.manageFleet,
+    settings:
+      Oidc.isTeamMode() ||
+      capabilities.manageFleet ||
+      (capabilities.manageProject && typeof client.listWebhooks === "function") ||
+      (canRead && hasWatches),
     assistant: false,
   };
   const routed = accessibleRoute(route, sectionAvailability);
@@ -591,6 +616,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     selectedScope && authority
       ? JSON.stringify([scopeKey(selectedScope), authFingerprint(authority)])
       : "authority-pending";
+
+  // Only the Research page needs this. A failed read stays unknown instead of claiming there is no provider.
+  const assistantProviders = U.useQuery((sig) => client.listAssistantProviders(sig), [client, scopeIdentity], {
+    enabled:
+      activeRoute.section === "research" && authority !== null && typeof client.listAssistantProviders === "function",
+    rev: ui.providersRev,
+  }).data?.providers;
+  const assistantConfigured = assistantProviders?.some((p) => p.enabled !== false && p.models.length > 0);
 
   useEffect(() => {
     if (!detailRouteId || ui.error) {
@@ -627,28 +660,37 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   const notify = useCallback((message: string) => patchUi({ toast: { message } }), [patchUi]);
   const goTo = (section: Section) => navigate({ section });
+  const openProviderSettings = () => navigate({ section: "settings", settingsSection: "assistant" });
   const openWorkload = (workloadId: string) => navigate({ section: "workloads", workloadId });
   const openWorkflow = (workflowId: string) => navigate({ section: "workflows", workflowId });
   const openRun = (runId: string) => navigate({ section: "runs", runId });
   const openCompare = (compareIds: string[]) => navigate({ section: "runs", compareIds });
   const openExperiment = (experimentId: string) => navigate({ section: "experiments", experimentId });
 
+  /** The selected project's permissions, or those read with the open workload when it belongs to another project. */
+  const authorityFor = (snap: AppSnapshot, s: Oidc.AuthScope) =>
+    snap.selectedScope && scopeKey(snap.selectedScope) === scopeKey(s) ? snap.authority : ui.detailAuthority;
+
   const openSubmit = (opts?: {
+    scope?: Oidc.AuthScope;
     initialTab?: "command" | "easydel";
     initialMode?: T.EasyDeLWorkflowMode;
     editingWorkflow?: EditingWorkflowContext | null;
+    startFrom?: T.ResubmitSource;
   }) => {
     const cur = snapshotRef.current;
     if (!cur.selectedScope) return;
-    const s = scopeSnap(cur.selectedScope);
-    if (!capsFor(cur.authority, s.orgId, s.projectId).submitWorkloads) return;
+    const s = scopeSnap(opts?.scope ?? cur.selectedScope);
+    if (!capsFor(authorityFor(cur, s), s.orgId, s.projectId).submitWorkloads) return;
     const interaction: SubmitInteraction = {
       id: ++submitSeqRef.current,
       scope: s,
+      openedIn: scopeSnap(cur.selectedScope),
       epoch: scopeEpochRef.current,
       initialTab: opts?.initialTab ?? "command",
       initialMode: opts?.initialMode,
       editingWorkflow: opts?.editingWorkflow ?? null,
+      startFrom: opts?.startFrom ?? null,
     };
     submitRef.current = interaction;
     patchUi({ submit: interaction, shapes: { shapes: [], loading: true, error: null } });
@@ -709,23 +751,27 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   const submitWorkload = async (input: T.SubmitWorkloadInput, interaction: SubmitInteraction) => {
     const cur = snapshotRef.current;
+    const { openedIn } = interaction;
     const s = scopeSnap(interaction.scope);
+    const target = authorityFor(cur, s);
     if (
       submitRef.current?.id !== interaction.id ||
       interaction.epoch !== scopeEpochRef.current ||
       !cur.selectedScope ||
-      scopeKey(cur.selectedScope) !== scopeKey(s)
+      scopeKey(cur.selectedScope) !== scopeKey(openedIn)
     ) {
       throw new ApiError("The project scope changed; reopen the submission form", 409);
     }
-    if (!capsFor(cur.authority, s.orgId, s.projectId).submitWorkloads) {
+    if (!capsFor(target, s.orgId, s.projectId).submitWorkloads) {
       throw new ApiError("This scope does not accept workload submissions", 403);
     }
-    const wl = await runScopedOp(interaction.epoch, s, (sig) => client.submitWorkload(input, s, sig));
-    if (!mutationCurrent(interaction.epoch, s)) return wl;
-    if (permsFor(cur.authority, s.orgId, s.projectId).includes("read")) {
-      patchData((d) => ({ ...d, workloads: [wl, ...d.workloads.filter((i) => i.id !== wl.id)] }));
-      patchUi({ selectedWorkload: wl, detailAuthority: cur.authority, submissionAck: null });
+    const wl = await runScopedOp(interaction.epoch, openedIn, (sig) => client.submitWorkload(input, s, sig));
+    if (!mutationCurrent(interaction.epoch, openedIn)) return wl;
+    if (permsFor(target, s.orgId, s.projectId).includes("read")) {
+      if (scopeKey(s) === scopeKey(openedIn)) {
+        patchData((d) => ({ ...d, workloads: [wl, ...d.workloads.filter((i) => i.id !== wl.id)] }));
+      }
+      patchUi({ selectedWorkload: wl, detailAuthority: target, submissionAck: null });
       openWorkload(wl.id);
     } else {
       patchUi({ submissionAck: { id: wl.id, name: wl.name, orgId: wl.org, projectId: wl.project } });
@@ -898,12 +944,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       loadBilling: gs0(client.getBilling),
       loadLaunchLatency: gs0(client.getLaunchLatency),
       loadFleetLeases: guard(client.listFleetLeases),
-      loadQuota: (sig: AbortSignal, o?: { refresh?: boolean; project?: string }) =>
-        g(() => client.getTpuQuota(s, sig, o)),
+      loadQuota: (sig: AbortSignal, o?: T.QuotaLoadOptions) => g(() => client.getTpuQuota(s, sig, o)),
       loadCapacityEvents: (sig: AbortSignal) => g(() => client.listCapacityEvents(200, sig)),
       loadGovernanceSummary: (sig: AbortSignal) =>
         typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(sig) : Promise.resolve(null),
       loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
+      loadRunsUpTo: (limit: number, sig: AbortSignal) => client.listRuns({ limit }, s, sig),
       loadResearchRuns: (sig: AbortSignal) => client.listRuns({ limit: 200 }, s, sig),
       loadFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
       compareRuns: s1(client.compareRuns),
@@ -961,11 +1007,22 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   const explainOrg = ui.selectedWorkload?.org ?? fleetOrg;
   const explainProject = ui.selectedWorkload?.project ?? fleetProject;
+  const canSubmitTo = (s: Oidc.AuthScope) => capsFor(authorityFor(snapshot, s), s.orgId, s.projectId).submitWorkloads;
   const wlDetailApi = useMemo(() => {
     const s = { orgId: explainOrg, projectId: explainProject };
     return {
       loadExplanation: (id: string, sig: AbortSignal) => withAuthorityRefresh(() => client.explainWorkload(id, s, sig)),
       loadCost: (id: string, sig: AbortSignal) => withAuthorityRefresh(() => client.getWorkloadCost(id, s, sig)),
+      loadWorkflowName: (id: string, sig: AbortSignal) => client.getWorkflow(id, s, sig).then((d) => d.workflow.name),
+      // A workload's run is stored under the workload's own ID (`run_id_for_workload` in eyvan/track/_format.py).
+      findRun: (id: string, sig: AbortSignal) =>
+        client.getRun(id, s, sig).then(
+          (run) => run.run_id,
+          (err: unknown) => {
+            if (err instanceof ApiError && err.status === 404) return null;
+            throw err;
+          },
+        ),
     };
   }, [client, explainOrg, explainProject, withAuthorityRefresh]);
 
@@ -1014,6 +1071,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const canOpenRuns = sectionAvailability.runs !== false;
   const canOpenWorkflows = sectionAvailability.workflows !== false;
   const canAdmin = capabilities.manageProject || capabilities.manageFleet;
+  const attachmentClient =
+    capabilities.manageFleet && (client.forceDemo || Oidc.localAttachmentsAvailable()) ? client : undefined;
   const approvalIdentity =
     (Oidc.isTeamSession() || (identity?.mode === "oidc" && Oidc.isOidcConfigured())) &&
     authority?.subject &&
@@ -1044,6 +1103,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         );
       }
       if (ui.loadingDetail || ui.selectedWorkload?.id !== activeRoute.workloadId) return <U.LoadingState />;
+      // Run and workflow detail routes always read from the selected project, not the workload's owner.
+      const inSelectedProject = explainOrg === fleetOrg && explainProject === fleetProject;
       return (
         <WorkloadDetailPage
           workload={ui.selectedWorkload}
@@ -1052,9 +1113,17 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           onAction={(a) => void operateWorkload(a)}
           canOperate={detailCaps.operateWorkloads}
           {...wlDetailApi}
+          findRun={ifFn("getRun", wlDetailApi.findRun)}
+          loadWorkflowName={ifFn("getWorkflow", wlDetailApi.loadWorkflowName)}
+          onReload={() => void loadWorkloadDetail(activeRoute.workloadId, true)}
           followLogs={followWorkloadLogs}
-          onOpenRun={canOpenRuns ? openRun : undefined}
-          onOpenWorkflow={canOpenWorkflows ? openWorkflow : undefined}
+          onOpenRun={inSelectedProject && canOpenRuns ? openRun : undefined}
+          onChangeAndResubmit={
+            canSubmitTo({ orgId: explainOrg, projectId: explainProject })
+              ? (wl) => openSubmit({ scope: { orgId: wl.org, projectId: wl.project }, startFrom: wl.resubmit })
+              : undefined
+          }
+          onOpenWorkflow={inSelectedProject && canOpenWorkflows ? openWorkflow : undefined}
         />
       );
     }
@@ -1077,6 +1146,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             runIds={activeRoute.compareIds}
             onChangeRunIds={openCompare}
             compareRuns={api.compareRuns}
+            loadExperiments={ifFn("listExperiments", api.loadExperiments)}
             loadRuns={api.loadRuns}
             onBack={() => goTo("runs")}
             onOpenRun={openRun}
@@ -1107,7 +1177,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         ) : (
           <RunsPage
             loadRuns={api.loadRuns}
-            loadFeed={ifFn("getCollaborationFeed", api.loadFeed)}
+            loadRunsUpTo={api.loadRunsUpTo}
+            projectId={fleetProject}
             onOpenRun={openRun}
             onCompareRuns={openCompare}
             onOpenExperiment={openExperiment}
@@ -1136,6 +1207,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           <ExperimentsPage
             loadExperiments={api.loadExperiments}
             loadFeed={ifFn("getCollaborationFeed", api.loadFeed)}
+            loadLeaderboard={ifFn("getExperimentLeaderboard", api.loadLeaderboard)}
             onCreateExperiment={api.createExperiment}
             onOpenExperiment={openExperiment}
             onOpenRun={openRun}
@@ -1173,6 +1245,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           <ResearchPage
             loadPlans={api.loadResearchPlans}
             onPlanWithAssistant={dock.open ? undefined : () => dock.setOpen(true)}
+            assistantConfigured={assistantConfigured}
+            onSetUpProvider={capabilities.manageFleet ? openProviderSettings : undefined}
             onOpenPlan={(planId) => navigate({ section: "research", planId })}
             refreshRevision={ui.auxRev}
           />
@@ -1203,6 +1277,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             {...api.wfCommon}
             {...wfNav}
             onForkWorkflow={api.forkWorkflow}
+            onDeleteWorkflow={api.wfDetail.onDeleteWorkflow}
+            onPatchWorkflow={api.wfDetail.onPatchWorkflow}
             onCreateWorkflow={() => openSubmit({ initialTab: "easydel" })}
             onEditWorkflow={editWorkflow}
           />
@@ -1289,9 +1365,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onDrainCell={fleetOp((id: string) => (s) => client.drainCell(id, s))}
             onDeleteCell={fleetOp((id: string, opts?: { force?: boolean }) => (s) => client.deleteCell(id, s, opts))}
             onStopFleet={fleetOp((n: string) => (s) => client.disableFleet(n, s))}
-            attachmentClient={
-              capabilities.manageFleet && (client.forceDemo || Oidc.localAttachmentsAvailable()) ? client : undefined
-            }
+            attachmentClient={attachmentClient}
             initScriptClient={capabilities.manageFleet ? client : undefined}
             loadPools={api.loadPools}
             refreshRevision={ui.auxRev}
@@ -1301,6 +1375,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         return (
           <CapacityPage
             loadQuota={api.loadQuota}
+            listDiscoveredTpus={attachmentClient?.listDiscoveredTpus}
             cells={data.cells}
             loadCapacityEvents={capabilities.manageFleet ? api.loadCapacityEvents : undefined}
             onNotify={notify}
@@ -1326,10 +1401,27 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         return (
           <AuditPage events={data.auditEvents} onAction={notify} onOpenWorkload={openWorkload} onNavigate={goTo} />
         );
+      case "team":
+        return (
+          <TeamPage
+            client={client}
+            canAdminister={capabilities.manageFleet}
+            defaultOrg={fleetOrg}
+            defaultProject={fleetProject}
+            tab={"teamTab" in activeRoute ? activeRoute.teamTab : undefined}
+            onTabChange={(teamTab) => navigate({ section: "team", teamTab })}
+            loadReservationChoices={
+              client.reservations && ((sig) => withAuthorityRefresh(() => client.reservations.choices(fleetScope, sig)))
+            }
+            onNotify={notify}
+          />
+        );
       case "settings":
         return (
           <SettingsPage
             client={client}
+            section={"settingsSection" in activeRoute ? activeRoute.settingsSection : undefined}
+            onSectionChange={(settingsSection) => navigate({ section: "settings", settingsSection })}
             capacityAccess={
               Oidc.isTeamSession() &&
               authority?.subject &&
@@ -1348,6 +1440,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onOpenWorkload={openWorkload}
             teamMode={Oidc.isTeamMode()}
             canManageFleet={capabilities.manageFleet}
+            canManageProject={capabilities.manageProject}
             defaultOrg={fleetOrg}
             defaultProject={fleetProject}
             onProvidersChanged={bumpProviders}
@@ -1360,12 +1453,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             overview={data.overview}
             workloads={data.workloads}
             cells={data.access.fleetInventory ? data.cells : undefined}
+            leases={data.leases}
             auditEvents={data.auditEvents}
             loadGovernanceSummary={ifFn("getGovernanceSummary", api.loadGovernanceSummary, capabilities.manageFleet)}
             refreshRevision={ui.auxRev}
             onOpenWorkload={openWorkload}
             onShowWorkloads={() => goTo("workloads")}
             onShowFleet={sectionAvailability.fleet ? () => goTo("fleet") : undefined}
+            onShowBudgets={sectionAvailability.budgets === false ? undefined : () => goTo("budgets")}
             onShowAudit={sectionAvailability.audit === false ? undefined : () => goTo("audit")}
             fleetAvailable={data.access.fleetInventory}
           />
@@ -1398,7 +1493,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           onClose={() => dock.setOpen(false)}
           canAdminister={capabilities.manageFleet}
           teamMode={Oidc.isTeamMode()}
-          onOpenSettings={sectionAvailability.settings ? () => goTo("settings") : undefined}
+          onOpenSettings={sectionAvailability.settings ? openProviderSettings : undefined}
           onOpenWorkload={openWorkload}
           providersRevision={ui.providersRev}
           currentSubject={authority?.subject}
@@ -1418,15 +1513,15 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         counts={
           data
             ? {
-                workloads: data.workloads.length,
-                fleet: data.access.fleetInventory ? data.cells.length : undefined,
-                audit: data.auditEvents.length,
-                budgets: data.budgets.length,
+                workloads: recentFailures(data.workloads).length,
+                fleet: data.access.fleetInventory ? data.cells.filter(cellFailed).length : undefined,
+                budgets: data.budgets.filter((b) => b.spent > b.limit).length,
               }
             : undefined
         }
         sectionAvailability={sectionAvailability}
         health={data?.health}
+        fault={ui.planeFault ?? undefined}
         live={canRead ? live : undefined}
         identity={identity}
         scopes={selectableScopes(authority?.scopes ?? [], selectedScope)}
@@ -1480,9 +1575,9 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         </Fragment>
       </Shell>
       {ui.submit &&
-        capabilities.submitWorkloads &&
+        canSubmitTo(ui.submit.scope) &&
         selectedScope &&
-        scopeKey(selectedScope) === scopeKey(ui.submit.scope) && (
+        scopeKey(selectedScope) === scopeKey(ui.submit.openedIn) && (
           <SubmitWorkloadModalCore
             key={`${scopeKey(ui.submit.scope)}:${ui.submit.id}`}
             StudioComponent={EasyDeLSubmitStudio}
@@ -1491,12 +1586,17 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             shapes={ui.shapes.shapes}
             loadingShapes={ui.shapes.loading}
             shapesError={ui.shapes.error}
+            loadAvailability={ifFn("getCapacityAvailability", (sig: AbortSignal) =>
+              client.getCapacityAvailability(ui.submit!.scope, sig),
+            )}
             onClose={() => closeSubmit(ui.submit!.id)}
             onSubmit={(input) => submitWorkload(input, ui.submit!)}
-            easydelBridge={api.easydelBridge}
+            // The studio saves and launches in the selected project, so it is only offered there.
+            easydelBridge={scopeKey(ui.submit.scope) === scopeKey(ui.submit.openedIn) ? api.easydelBridge : undefined}
             initialTab={ui.submit.initialTab}
             initialMode={ui.submit.initialMode}
             editingWorkflow={ui.submit.editingWorkflow}
+            startFrom={ui.submit.startFrom}
             onWorkflowSaved={(saved, launched) => {
               patchUi((p) => ({ auxRev: p.auxRev + 1 }));
               notify(

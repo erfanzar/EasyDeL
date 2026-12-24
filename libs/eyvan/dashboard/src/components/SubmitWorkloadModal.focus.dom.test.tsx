@@ -39,9 +39,8 @@ describe("submit dialog focus ownership", () => {
       <SubmitWorkloadModal open project="research" shapes={SHAPES} onClose={firstClose} onSubmit={onSubmit} />,
     );
     try {
-      const shape = screen.getByRole("combobox", { name: "Shape" });
-      await waitFor(() => expect(document.activeElement).toBe(shape));
       const command = screen.getByRole("textbox", { name: "Command" }) as HTMLTextAreaElement;
+      await waitFor(() => expect(document.activeElement).toBe(command));
       fireEvent.change(command, { target: { value: "python train.py" } });
       command.focus();
       command.setSelectionRange(7, 12);
@@ -84,7 +83,7 @@ describe("submit dialog focus ownership", () => {
       <SubmitWorkloadModal open project="research" shapes={SHAPES} onClose={() => {}} onSubmit={onSubmit} />,
     );
     try {
-      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Shape" })));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Command" })));
       page.rerender(
         <SubmitWorkloadModal open project="research" shapes={[...SHAPES]} onClose={() => {}} onSubmit={onSubmit} />,
       );
@@ -120,10 +119,10 @@ describe("submit dialog focus ownership", () => {
     render(<SubmitWorkloadModal open project="research" shapes={SHAPES} onClose={onClose} onSubmit={pendingSubmit} />);
 
     await waitFor(() =>
-      expect((screen.getByRole("combobox", { name: "Shape" }) as HTMLSelectElement).value).toBe("research/v6e-8"),
+      expect((screen.getByRole("combobox", { name: "Hardware" }) as HTMLSelectElement).value).toBe("research/v6e-8"),
     );
     fireEvent.change(screen.getByRole("textbox", { name: "Command" }), { target: { value: "python train.py" } });
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit workload" }));
 
     await waitFor(() => expect(pendingSubmit).toHaveBeenCalledTimes(1));
     expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);

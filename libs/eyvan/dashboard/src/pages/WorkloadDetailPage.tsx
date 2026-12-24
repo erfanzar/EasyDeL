@@ -4,40 +4,49 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Icon from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 
 import type { EyvanApiClient } from "../api/client";
 import { AUTH_CHANGED_EVENT, authRevision } from "../auth/oidc";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { LogViewer } from "../components/LogViewer";
 import { ReclaimBanner, reclaimPolicyLabel } from "../components/ReclaimBanner";
-import { StagePipeline, pipelineCaption, type PipelineVariant } from "../components/StagePipeline";
+import { StagePipeline, chronological, pipelineCaption, type PipelineVariant } from "../components/StagePipeline";
 import * as S from "../components/ui";
 import {
   formatCrossRegionBanDetail,
   getCrossRegionTransferBanReason,
   isCrossRegionTransferBanReason,
 } from "../lib/crossRegionPolicy";
-import { formatAcceleratorRequest, formatDateTime, formatMoney, formatSpend, percent } from "../lib/format";
+import { formatDateTime, formatHardware, formatMoney, formatSpend, percent, titleCase } from "../lib/format";
+import { eventLabel, isSystemLabel } from "../lib/status";
 import { errorMessageOf, useKeyedQuery } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { DeviceMetricsPanel } from "./DeviceMetricsPanel";
 import { PersonalWatches, type WatchAccess } from "./PersonalWatches";
+import { WorkloadCommand } from "./WorkloadCommand";
+import { WorkloadWaiting, deliveryProblem } from "./WorkloadWaiting";
 
 type DetailTab = "overview" | "timeline" | "logs" | "alerts";
 type ActionKind = "cancel" | "checkpoint" | "retry" | "kick";
 type ActionBtn = readonly [string, Icon.LucideIcon, string, () => void, string?];
-type CardSpec = readonly [string, string, ReactNode, boolean?];
 
 const PIPES: ReadonlyArray<readonly [PipelineVariant, string, string]> = [
-  ["rail", "Rail", "Stage rail - status forward"],
-  ["bar", "To scale", "Measured bar - duration proportional"],
-  ["ledger", "Ledger", "Exceptions only - what held the run"],
+  ["rail", "Steps", "Where this workload is"],
+  ["bar", "Durations", "How long each step took"],
 ];
 const HEAVY_GAP_S = 600;
 const FOLLOW_LIMIT = 2_000;
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "completed"]);
-const WAITING = new Set(["queued", "planning", "provisioning", "preempting"]);
+const WAITING = new Set(["queued", "planning", "provisioning"]);
 const ACTIVE = new Set(["running", "provisioning", "checkpointing"]);
 const NO_CANCEL = new Set(["completed", "failed", "cancelled", "preempting"]);
 const HBM_PER_CHIP: Record<string, number> = { v4: 32, v5e: 16, v5p: 95, v5: 95, v6e: 32 };
@@ -67,18 +76,21 @@ interface WorkloadDetailPageProps {
   loadCost: (id: string, signal: AbortSignal) => Promise<T.WorkloadSpend>;
   followLogs?: (handlers: LogFollowHandlers, signal: AbortSignal) => Promise<void>;
   onOpenRun?: (runId: string) => void;
+  /** Find the tracked run this workload logged, or null. "Open run" shows only once a run is known to exist. */
+  findRun?: (workloadId: string, signal: AbortSignal) => Promise<string | null>;
+  loadWorkflowName?: (workflowId: string, signal: AbortSignal) => Promise<string>;
+  /** Open the submit dialog filled in from this workload. */
+  onChangeAndResubmit?: (workload: T.WorkloadDetail) => void;
+  /** Load the workload again after its events or logs failed to load. */
+  onReload?: () => void;
   onOpenWorkflow?: (workflowId: string) => void;
 }
 
-const fmtGap = (seconds: number, full = true) => {
+const fmtGap = (seconds: number) => {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   const r = seconds % 60;
-  return h > 0 ? (full ? `${h}h ${m}m ${r}s` : `${h}h ${m}m`) : m > 0 ? `${m}m ${r}s` : `${r}s`;
-};
-const formatWaited = (iso: string) => {
-  const t = new Date(iso).getTime();
-  return Number.isFinite(t) ? fmtGap(Math.max(0, Math.round((Date.now() - t) / 1000)), false) : "";
+  return h > 0 ? `${h}h ${m}m ${r}s` : m > 0 ? `${m}m ${r}s` : `${r}s`;
 };
 const hbmGb = (accel: string, chips: number | undefined) => {
   const gen = /^v\d+[a-z]*/.exec(accel)?.[0] ?? "";
@@ -93,9 +105,10 @@ function useWorkloadRead<R>(
   fallback: string,
   enabled = true,
 ) {
+  const [tries, setTries] = useState(0);
   const fn = useCallback((s: AbortSignal) => load(w.id, s), [load, w.id]);
-  const res = useKeyedQuery(w.id, fn, fallback, { enabled, deps: [w] });
-  return { data: res.data, error: res.errorMessage };
+  const res = useKeyedQuery(w.id, fn, fallback, { enabled, deps: [w, tries] });
+  return { data: res.data, error: res.errorMessage, retry: () => setTries((n) => n + 1) };
 }
 
 function useLogFollow(workloadId: string, followLogs?: WorkloadDetailPageProps["followLogs"]) {
@@ -135,39 +148,44 @@ function useLogFollow(workloadId: string, followLogs?: WorkloadDetailPageProps["
   return { entries, viewer: { ...rest, onToggleFollow: () => setSt((s) => ({ ...s, following: !s.following })) } };
 }
 
-function renderSpend(spend: T.WorkloadSpend | null, error: string | null) {
-  if (error) return S.errCard(error, "Unable to total this run", { wrap: true });
-  if (!spend) return S.note("Totalling this run…");
-  if (!spend.leases) return S.note("This run has never held a lease, so it has not been charged for capacity.");
+function renderSpend(spend: T.WorkloadSpend | null, error: string | null, ended: boolean, retry: () => void) {
+  if (error) return S.errCard(error, "Couldn't load the cost", { compact: true, retry });
+  if (!spend) return S.note("Adding up the cost…");
+  if (!spend.leases) return S.note("This workload has never held a lease, so it has not been charged for capacity.");
   const measured = Object.entries(spend.acceleratorHours)
     .filter(([, v]) => v > 0)
     .sort(([a], [b]) => a.localeCompare(b));
-  const alt = spend.onDemandHourly === undefined ? undefined : spend.onDemandHourly * (measured[0]?.[1] ?? 0);
   const used = measured.length
     ? measured.map(([n, v]) => `${v.toFixed(1)} ${n.toUpperCase()}-hours`).join(", ")
-    : "no accelerator hours settled";
-  const cost = !spend.priced
-    ? "Unknown - no pool this run used declares a unit price"
-    : spend.settled === 0 && spend.reserved > 0
-      ? `${formatSpend(spend.reserved)} reserved (active lease)`
-      : formatSpend(spend.settled);
-  const diff = alt !== undefined ? alt - spend.settled : 0;
-  const saved =
-    alt !== undefined && spend.priced
-      ? `${formatSpend(diff)}${alt > 0 ? ` (${Math.round((diff / alt) * 100)}% less)` : ""}`
-      : null;
-  const cap = spend.shape ? (spend.capacityClass ? `${spend.shape}, ${spend.capacityClass}` : spend.shape) : null;
+    : "No accelerator hours recorded yet";
+  const cap = [spend.shape, spend.capacityClass?.replaceAll("_", " ")].filter(Boolean).join(", ");
+  const usage: S.KvRow[] = [
+    ["Used", `${used} across ${S.plural(spend.leases, "lease")}`],
+    Boolean(cap) && ["Capacity", cap],
+  ];
+  // Until every lease is settled the bill is unfinished, so comparing it with on demand invents a saving.
+  if (!ended || spend.reserved > 0)
+    return S.kvList(
+      [
+        ["Reserved so far", spend.priced ? formatSpend(spend.reserved) : "No price set"],
+        spend.priced && spend.settled > 0 && ["Already charged", formatSpend(spend.settled)],
+        ...usage,
+      ],
+      "definition-grid",
+    );
+  const onDemand = spend.onDemandHourly === undefined ? undefined : spend.onDemandHourly * (measured[0]?.[1] ?? 0);
+  const saved = onDemand !== undefined && spend.priced ? onDemand - spend.settled : 0;
+  const source = spend.onDemandSource.replace(/; pass --.*$/, "");
   return S.kvList(
     [
-      ["Used", `${used} across ${S.plural(spend.leases, "lease")}`],
-      ["Cost", cost],
-      spend.reserved > 0 && ["Reserved", `${formatSpend(spend.reserved)} still held by unsettled leases`],
-      [
+      ["Cost", spend.priced ? formatSpend(spend.settled) : "No price set"],
+      (spend.priced || onDemand !== undefined) && [
         "On demand",
-        alt === undefined ? `Unknown - ${spend.onDemandSource}` : `${formatSpend(alt)} (${spend.onDemandSource})`,
+        onDemand === undefined ? `Unknown: ${source}` : `${formatSpend(onDemand)} (${source})`,
       ],
-      Boolean(saved) && ["Saved", saved],
-      Boolean(cap) && ["Capacity", cap],
+      onDemand !== undefined &&
+        saved > 0 && ["Saved", `${formatSpend(saved)} (${Math.round((saved / onDemand) * 100)}% less)`],
+      ...usage,
     ],
     "definition-grid",
   );
@@ -179,7 +197,8 @@ function subscribeAuth(notify: () => void) {
 }
 
 export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
-  const { workload: w, onBack, onAction, canOperate, onOpenRun, onOpenWorkflow } = props;
+  const { workload: w, onBack, onAction, canOperate, onOpenRun, onOpenWorkflow, findRun } = props;
+  const { onChangeAndResubmit, onReload } = props;
   const revision = useSyncExternalStore(subscribeAuth, authRevision, authRevision);
   const [pendingAction, setPendingAction] = useState<"kick" | "cancel" | null>(null);
   const [tab, setTab] = useState<DetailTab>("overview");
@@ -189,95 +208,85 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
   const [copiedKey, copy] = S.useCopied(undefined, 1800);
 
   const isTerminal = TERMINAL.has(w.status);
-  const { data: exp, error: expErr } = useWorkloadRead(
-    w,
-    props.loadExplanation,
-    "Unable to explain this workload",
-    !isTerminal,
+  const waiting = WAITING.has(w.status);
+  const explained = useWorkloadRead(w, props.loadExplanation, "Unable to explain this workload", !isTerminal);
+  const cost = useWorkloadRead(w, props.loadCost, "Unable to total this workload");
+  const loadRun = useCallback(
+    (s: AbortSignal) => (findRun ? findRun(w.id, s) : Promise.resolve(null)),
+    [findRun, w.id],
   );
-  const { data: spend, error: spendErr } = useWorkloadRead(w, props.loadCost, "Unable to total this run");
+  const { data: runId } = useKeyedQuery(w.id, loadRun, "Unable to look for a run", {
+    enabled: Boolean(onOpenRun && findRun) && w.status !== "queued",
+    deps: [isTerminal ? w.status : w],
+  });
   const log = useLogFollow(w.id, props.followLogs);
 
   useEffect(() => setLogsMounted(false), [w.id]);
-  useEffect(() => setPendingAction(null), [w.id, w.status, canOperate]);
-
-  const copyBtn = (key: "id" | "cmd") => {
-    const copied = copiedKey === key;
-    const isId = key === "id";
-    const label = isId ? "Copy workload ID" : "Copy command";
-    return S.btn(null, () => copy(key, isId ? w.id : w.command), {
-      v: "i",
-      cls: isId ? "icon-button-small" : "code-copy",
-      icon: copied ? Icon.Check : Icon.Clipboard,
-      size: isId ? 12 : 15,
-      aria: label,
-      title: isId && copied ? "Copied workload ID" : label,
-    });
-  };
+  // Before paint: a later reset could close a confirmation opened as soon as the page appeared.
+  useLayoutEffect(() => setPendingAction(null), [w.id, w.status, canOperate]);
 
   const timeline = useMemo(() => {
-    const parse = (v: string) => new Date(v).getTime();
-    const sorted = [...w.timeline].sort((a, b) => {
-      const lt = parse(a.timestamp);
-      const rt = parse(b.timestamp);
-      return Number.isFinite(lt) && Number.isFinite(rt) ? lt - rt : 0;
-    });
     let prev: number | null = null;
-    const rows = sorted.map((event) => {
-      const at = parse(event.timestamp);
+    const rows = chronological(w.timeline).map((event) => {
+      const at = Date.parse(event.timestamp);
       const sec = prev === null || !Number.isFinite(at) ? null : Math.round((at - prev) / 1000);
       if (Number.isFinite(at)) prev = at;
       return { event, seconds: sec !== null && sec >= 0 ? sec : null };
     });
-    const first = parse(sorted[0]?.timestamp ?? "");
-    const last = parse(sorted[sorted.length - 1]?.timestamp ?? "");
-    const span =
-      Number.isFinite(first) && Number.isFinite(last) && last >= first
-        ? `${sorted.length} transitions over ${fmtGap(Math.round((last - first) / 1000))}`
-        : `${sorted.length} transitions`;
-    return { rows, span };
+    const first = Date.parse(rows[0]?.event.timestamp ?? "");
+    const last = Date.parse(rows[rows.length - 1]?.event.timestamp ?? "");
+    const count = S.plural(rows.length, "event");
+    return { rows, span: last > first ? `${count} over ${fmtGap(Math.round((last - first) / 1000))}` : count };
   }, [w.timeline]);
 
   const { resources: res } = w;
+  const hardware = formatHardware(res);
   const hbm = hbmGb(res.accelerator ?? "", res.acceleratorCount);
   const sx = res.slices && res.slices > 1 ? ` × ${res.slices}` : "";
-  const budgetTracked = w.budgetSpent !== undefined && w.budgetLimit !== undefined;
-  const budgetPct = budgetTracked ? percent(w.budgetSpent!, w.budgetLimit!) : 0;
   const shownLogs = log.viewer.following ? log.entries : w.logs;
   const banReason = getCrossRegionTransferBanReason(w);
   const hasReclaim = Boolean(w.reclaimDeadlineAt && !isTerminal);
   const policyText = reclaimPolicyLabel(w.reclaimPolicy);
-  const wfId = w.labels["eyvan.workflow_id"];
-  const wfVer = w.labels["eyvan.workflow_version"];
-  const wfMode = w.labels["eyvan.workflow_mode"];
-  const placed = Boolean(
-    exp &&
-      !exp.placeable &&
-      (exp.code === "not_pending" ||
-        exp.state === "running" ||
-        exp.state === "checkpointing" ||
-        (exp.message ?? "").toLowerCase().includes("only pending workloads")),
-  );
   const active = ACTIVE.has(w.status);
+  const openRun = onOpenRun && runId ? () => onOpenRun(runId) : undefined;
+  const workflowId = w.labels["eyvan.workflow_id"];
+  const resubmit = waiting && w.resubmit && onChangeAndResubmit ? () => onChangeAndResubmit(w) : undefined;
+  const changeWorkflow =
+    waiting && workflowId && onChangeAndResubmit && onOpenWorkflow ? () => onOpenWorkflow(workflowId) : undefined;
+  const undelivered = isTerminal ? null : deliveryProblem(explained.data);
   const actions: Array<ActionBtn | false> = [
-    Boolean(onOpenRun) && [
-      "Open run",
-      Icon.LineChart,
-      "button-secondary",
-      () => onOpenRun!(w.id),
-      "Open tracked metrics and completions for this run",
+    resubmit !== undefined && [
+      "Change and resubmit",
+      Icon.Pencil,
+      "button-primary",
+      resubmit,
+      "Open the submit form with this workload's settings",
+    ],
+    changeWorkflow !== undefined && [
+      "Change in workflow",
+      Icon.Pencil,
+      "button-primary",
+      changeWorkflow,
+      "Edit the workflow that launched this workload, then launch it again",
     ],
     canOperate && w.status === "failed" && ["Retry", Icon.RefreshCw, "button-primary", () => onAction("retry")],
-    canOperate && active && ["Checkpoint", Icon.HardDrive, "button-primary", () => onAction("checkpoint")],
+    openRun !== undefined && [
+      "Open run",
+      Icon.LineChart,
+      w.status === "failed" ? "button-secondary" : "button-primary",
+      openRun,
+      "Open the metrics this workload logged",
+    ],
+    canOperate && active && ["Checkpoint", Icon.HardDrive, "button-secondary", () => onAction("checkpoint")],
   ];
   const dangerActions: Array<ActionBtn | false> = [
     canOperate &&
       active && [
-        "Kick",
+        "Restart elsewhere",
         Icon.Zap,
         "button-secondary button-danger-outline",
         () => setPendingAction("kick"),
-        "Interrupt this attempt and let the job reschedule elsewhere",
+        "Stop this attempt and let the job start again on another cell",
       ],
     canOperate &&
       !NO_CANCEL.has(w.status) && [
@@ -287,113 +296,53 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         () => setPendingAction("cancel"),
       ],
   ];
-
-  const reqText = `${formatAcceleratorRequest(res.accelerator, res.acceleratorCount, res.replicas)}${sx && !(res.replicas && res.replicas > 1) ? `${sx} slices` : ""}`;
-  const labelEntries = Object.entries(w.labels);
-  const admissionItems: S.KvRow[] = [
-    ["Request", reqText, true],
-    res.cpu > 0 && ["Host vCPUs", `${res.cpu}${sx}`],
-    res.memoryGb > 0 && ["Host RAM", `${res.memoryGb} GB${sx}`],
-    Boolean(res.accelerator) && ["Accelerator HBM", hbm === undefined ? "Unknown" : `${hbm} GB${sx}`],
-    ["Topology", res.topology ?? "No strict constraint", true],
-    ["Priority", w.priority],
-    ["Submitted", formatDateTime(w.submittedAt)],
-    ["Placement", w.cell ?? (isTerminal ? "Released" : "Pending"), true],
-    ["Progress", w.progress === undefined ? "-" : `${w.progress}%`],
-    ["Capacity lease", w.leaseId ?? "None held", true],
-  ];
-  const explainItems: S.KvRow[] = exp
-    ? [
-        [
-          placed ? "Status" : "Placeable",
-          placed ? "Placed" : exp.placeable ? "Yes" : "No",
-          placed ? "text-positive" : exp.placeable ? "" : "text-critical",
-        ],
-        [
-          "Reason",
-          placed && w.cell
-            ? `Assigned to ${w.cell} (${exp.message ?? "currently active"})`
-            : (exp.message ?? exp.scheduling_reason ?? "None reported"),
-        ],
-        ["Cells considered", exp.considered_cell_count],
-        ["Being provisioned", exp.provisioning_cell_ids.length || "None"],
-        ...exp.cells.slice(0, 4).map((c): S.KvRow => [c.cell_id, c.reason, undefined, "monospace"]),
-      ]
-    : [];
-  const runtimeItems: S.KvRow[] = [
-    ["Checkpoint", w.checkpointUri ?? "No checkpoint", true],
-    ["Attempt", w.attempt ?? "Unknown"],
-    ["Reclaimed", w.preemptionCount ?? "Unknown"],
-    ["Capacity lost", w.capacityLossCount ?? "Unknown"],
-    Boolean(policyText) && ["Reclaim policy", policyText],
-    Boolean(w.failureReason) && ["Failure", w.failureReason, "text-critical"],
-    [
-      "Labels",
-      labelEntries.length === 0 ? (
-        <span className="muted">None</span>
-      ) : (
-        labelEntries.map(([k, v]) => (
-          <span className="label-chip" key={k}>
-            {k}={v}
-          </span>
-        ))
-      ),
-    ],
-  ];
+  const actionGroups = [actions, dangerActions].filter((group) => group.some(Boolean));
 
   const tabs: S.TabItem<DetailTab>[] = [
     { id: "overview", label: "Overview" },
-    { id: "timeline", label: `Timeline (${w.timeline.length})` },
-    { id: "logs", label: `Logs (${shownLogs.length})` },
+    { id: "timeline", label: w.timelineError ? "Timeline" : `Timeline (${w.timeline.length})` },
+    { id: "logs", label: w.logsError && !log.viewer.following ? "Logs" : `Logs (${shownLogs.length})` },
   ];
-  if (props.watchAccess) tabs.push({ id: "alerts", label: "My alerts" });
+  if (props.watchAccess) tabs.push({ id: "alerts", label: "Alerts" });
   const activeTab = tab === "alerts" && !props.watchAccess ? "overview" : tab;
-  const waitBanner = (bad: boolean, role: "alert" | "status", msg: ReactNode, age?: string) => (
-    <div className={S.cx("detail-wait-banner", bad && "detail-wait-banner-bad")} role={role}>
-      {S.ico(bad ? Icon.AlertTriangle : Icon.Loader2, 15, bad ? undefined : "spin")}
+  const banner = (role: "alert" | "status", msg: ReactNode) => (
+    <div className={S.cx("detail-wait-banner", role === "alert" && "detail-wait-banner-bad")} role={role}>
+      {S.ico(role === "alert" ? Icon.AlertTriangle : Icon.Loader2, 15, role === "alert" ? undefined : "spin")}
       <span className="detail-wait-message">{msg}</span>
-      {age && <span className="detail-wait-age">{age}</span>}
     </div>
   );
+  const block = (title: string, body: ReactNode, half = false) => (
+    <section key={title} className={S.cx("detail-block", !half && "detail-block-wide")}>
+      <header className="detail-block-head">
+        <h3>{title}</h3>
+      </header>
+      {body}
+    </section>
+  );
 
-  const cards: Array<CardSpec | false> = [
-    ["Admission envelope", "What this shape occupies on a cell", S.kvList(admissionItems, "definition-grid"), true],
-    !isTerminal && [
-      "Placement verdict",
-      "Why the scheduler did or did not place this",
-      expErr
-        ? S.errCard(expErr, "Unable to explain placement", { wrap: true })
-        : exp
-          ? S.kvList(explainItems, "definition-grid")
-          : S.note("Asking the scheduler…"),
-      true,
-    ],
-    [
-      "What this run cost",
-      "Measured hours, and the on-demand alternative",
-      renderSpend(spend, spendErr),
-      !budgetTracked,
-    ],
-    budgetTracked && [
-      "Budget",
-      "Workload-level spend guardrail",
-      <>
-        <div className="large-budget-value">
-          <strong>{formatMoney(w.budgetSpent!)}</strong>
-          <span>of {formatMoney(w.budgetLimit!)}</span>
-        </div>
-        {S.progress(budgetPct, "Workload budget utilization", budgetPct > 90 ? "red" : "accent")}
-        <div className="resource-row-detail">
-          <span>{budgetPct}% consumed</span>
-          <span>{formatMoney(w.budgetLimit! - w.budgetSpent!)} remaining</span>
-        </div>
-      </>,
-    ],
-    [
-      "Allocation",
-      "Committed hosts and failure domains",
+  const hardwareBlock = block(
+    "Requested hardware",
+    S.kvList(
+      [
+        ["Request", hardware.chips ? `${hardware.label}, ${S.plural(hardware.chips, "chip")}` : hardware.label],
+        w.workersReady && ["Workers ready", `${w.workersReady.ready} of ${w.workersReady.total}`],
+        ["Placement", w.cell ?? (isTerminal ? "Released" : "Not placed yet"), Boolean(w.cell)],
+        res.cpu > 0 && ["Host vCPUs", `${res.cpu}${sx}`],
+        res.memoryGb > 0 && ["Host RAM", `${res.memoryGb} GB${sx}`],
+        Boolean(res.accelerator) && ["Accelerator HBM", hbm === undefined ? "Unknown" : `${hbm} GB${sx}`],
+        Boolean(res.topology) && ["Topology", res.topology],
+        ["Priority", titleCase(w.priority)],
+        ["Submitted", formatDateTime(w.submittedAt)],
+      ],
+      "definition-grid",
+    ),
+  );
+  const hostsBlock =
+    (active || w.allocation.length > 0) &&
+    block(
+      isTerminal ? "Where it ran" : "Where it's running",
       w.allocation.length === 0 ? (
-        <p className="panel-note">No hosts currently allocated.</p>
+        <p className="panel-note">No hosts are reported for this workload.</p>
       ) : (
         <ul className="detail-hosts">
           {w.allocation.map((a, i) => (
@@ -403,45 +352,151 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
               </strong>
               <span>{a.rack}</span>
               <span>{a.resource}</span>
-              {S.badge(a.state, ALLOC_TONE[a.state as keyof typeof ALLOC_TONE] ?? "revoking", false, false)}
+              {!isTerminal &&
+                S.badge(a.state, ALLOC_TONE[a.state as keyof typeof ALLOC_TONE] ?? "revoking", false, false)}
             </li>
           ))}
         </ul>
       ),
-      true,
-    ],
-    [
-      "Runtime",
-      "Entrypoint and durable state",
-      <>
-        <div className="code-block">
-          <code>{w.command}</code>
-          {copyBtn("cmd")}
-        </div>
-        {S.kvList(runtimeItems, "runtime-list")}
-      </>,
-      true,
-    ],
+    );
+  const { budgetSpent, budgetLimit } = w;
+  const hasBudget = budgetSpent !== undefined && budgetLimit !== undefined;
+  const budgetPct = hasBudget ? percent(budgetSpent, budgetLimit) : 0;
+  const costBlocks = [
+    block("Workload cost", renderSpend(cost.data, cost.error, isTerminal, cost.retry), hasBudget),
+    hasBudget &&
+      block(
+        "Budget used",
+        <>
+          <div className="large-budget-value">
+            <strong>{formatMoney(budgetSpent)}</strong>
+            <span>of {formatMoney(budgetLimit)}</span>
+          </div>
+          {S.progress(budgetPct, "Workload budget utilization", budgetPct > 90 ? "red" : "accent")}
+          <div className="resource-row-detail">
+            <span>{budgetPct}% used</span>
+            <span>{formatMoney(budgetLimit - budgetSpent)} left</span>
+          </div>
+        </>,
+        true,
+      ),
   ];
+  const commandBlock = block(
+    "Command",
+    <WorkloadCommand
+      key={w.id}
+      workload={w}
+      loadWorkflowName={props.loadWorkflowName}
+      onOpenWorkflow={onOpenWorkflow}
+    />,
+  );
+  const labels = Object.entries(w.labels);
+  const ownLabels = labels.filter(([k]) => !isSystemLabel(k));
+  const systemLabels = labels.filter(([k]) => isSystemLabel(k));
+  const detailsBlock = block(
+    "Details",
+    <>
+      {S.kvList(
+        [
+          ["Checkpoint", w.checkpointUri ?? "No checkpoint", Boolean(w.checkpointUri)],
+          ["Attempt", w.attempt ?? "Unknown"],
+          ["Times preempted", w.preemptionCount ?? "Unknown"],
+          ["Times capacity was lost", w.capacityLossCount ?? "Unknown"],
+          Boolean(policyText) && ["If reclaimed", policyText],
+          ["Lease", w.leaseId ?? "None held", Boolean(w.leaseId)],
+          w.status !== "failed" && Boolean(w.failureReason) && ["Failure", w.failureReason, "text-critical"],
+          ownLabels.length > 0 && [
+            "Labels",
+            ownLabels.map(([k, v]) => (
+              <span className="label-chip" key={k}>
+                {k}={v}
+              </span>
+            )),
+          ],
+        ],
+        "runtime-list",
+      )}
+      {systemLabels.length > 0 && (
+        <details className="system-labels">
+          <summary>System labels</summary>
+          {S.kvList(
+            systemLabels.map(([k, v]): S.KvRow => [k, v, true, "monospace"]),
+            "runtime-list",
+          )}
+        </details>
+      )}
+    </>,
+  );
+
+  const pipelineSource = { status: w.status, phase: w.phase, timeline: w.timeline, startedAt: w.startedAt };
+  const pipelinePanel = (
+    <S.Panel
+      className="pipeline-panel"
+      title="Dispatch pipeline"
+      subtitle={<p className="pipeline-caption">{pipelineCaption(pipelineSource, Boolean(w.timelineError))}</p>}
+      actions={S.segmented("Pipeline view", pipe, setPipe, PIPES)}
+    >
+      <StagePipeline {...pipelineSource} variant={pipe} />
+    </S.Panel>
+  );
+  const devicePanel = (
+    <DeviceMetricsPanel
+      key={JSON.stringify([revision, props.watchAccess?.subject, w.org, w.project, w.id, w.attempt])}
+      workloadId={w.id}
+      attempt={w.attempt}
+      loadMetrics={props.watchAccess?.client.getWorkloadDeviceMetrics}
+      guard={props.watchAccess?.guard}
+    />
+  );
+  const detailBody = (blocks: ReactNode) => (
+    <S.Panel className="detail-body" ariaLabel="Workload details">
+      {blocks}
+    </S.Panel>
+  );
+  const overview = waiting ? (
+    <>
+      <WorkloadWaiting
+        workload={w}
+        explanation={explained.data}
+        error={explained.error}
+        onRetry={explained.retry}
+        reasonShownAbove={Boolean(banReason || hasReclaim)}
+      />
+      {pipelinePanel}
+      {detailBody([hardwareBlock, commandBlock, costBlocks, detailsBlock])}
+    </>
+  ) : isTerminal ? (
+    <>
+      {pipelinePanel}
+      {detailBody([costBlocks, commandBlock, hostsBlock, hardwareBlock, detailsBlock])}
+      {devicePanel}
+    </>
+  ) : (
+    <>
+      {pipelinePanel}
+      {devicePanel}
+      {detailBody([hostsBlock, costBlocks, commandBlock, hardwareBlock, detailsBlock])}
+    </>
+  );
 
   return (
-    <div className="page-stack">
+    <div className="page-stack workload-detail">
       {pendingAction && canOperate && (
         <ConfirmDialog
           open
-          title={pendingAction === "kick" ? "Interrupt this attempt?" : "Cancel this workload?"}
+          title={pendingAction === "kick" ? "Restart this workload elsewhere?" : "Cancel this workload?"}
           consequence={
             <>
               <strong>{w.name}</strong> <code>{w.id}</code>
               <p>
                 {pendingAction === "kick"
-                  ? "The current attempt will stop. Eyvan can reschedule the workload elsewhere."
+                  ? "The current attempt will stop. Eyvan puts the workload back in the queue to run on another cell."
                   : "Eyvan will stop the workload and remove it from the queue."}
               </p>
             </>
           }
           cancelLabel="Go back"
-          confirmLabel={pendingAction === "kick" ? "Interrupt attempt" : "Cancel workload"}
+          confirmLabel={pendingAction === "kick" ? "Restart elsewhere" : "Cancel workload"}
           onCancel={() => setPendingAction(null)}
           onConfirm={() => {
             setPendingAction(null);
@@ -461,55 +516,39 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
           <div>
             <div className="detail-title-with-status">
               <h2>{w.name}</h2>
-              {S.badge(w.status, w.status, true)}
+              {S.statusPill(w.status, w.phase === "cancelling" ? "Cancelling" : titleCase(w.status), { chip: true })}
             </div>
             <p className="inline-meta-row">
               <span className="monospace">{w.id}</span>
-              {copyBtn("id")}
+              {S.btn(null, () => copy("id", w.id), {
+                v: "i",
+                cls: "icon-button-small",
+                icon: copiedKey === "id" ? Icon.Check : Icon.Clipboard,
+                aria: "Copy workload ID",
+                title: copiedKey === "id" ? "Copied workload ID" : "Copy workload ID",
+              })}
               <span>Project {w.project}</span>
               <span>Submitted by {w.user}</span>
             </p>
           </div>
         </div>
-        {(canOperate || onOpenRun) && (
+        {actionGroups.length > 0 && (
           <div className="detail-actions">
-            {[actions, dangerActions].map((group, gi) =>
-              group.some(Boolean) ? (
-                <div key={gi} className={gi ? "detail-actions-danger" : "detail-actions-main"}>
-                  {group.map(
-                    (a) =>
-                      a &&
-                      S.btn(a[0], a[3], {
-                        v: "r",
-                        cls: `button ${a[2]}`,
-                        icon: a[1],
-                        size: 14,
-                        title: a[4],
-                        key: a[0],
-                      }),
-                  )}
-                </div>
-              ) : null,
-            )}
+            {actionGroups.map((group) => (
+              <div
+                key={group === dangerActions ? "danger" : "main"}
+                className={group === dangerActions ? "detail-actions-danger" : "detail-actions-main"}
+              >
+                {group.map(
+                  (a) =>
+                    a &&
+                    S.btn(a[0], a[3], { v: "r", cls: `button ${a[2]}`, icon: a[1], size: 14, title: a[4], key: a[0] }),
+                )}
+              </div>
+            ))}
           </div>
         )}
       </div>
-
-      {wfId && (
-        <div className="wf-origin-banner" data-testid="workload-workflow-origin">
-          {S.ico(Icon.Workflow, 14)}
-          <span>
-            Launched from EasyDeL Workflow <strong className="monospace">{wfId}</strong>
-            {wfVer && <span className="wf-pill wf-pill-flow">v{wfVer}</span>}
-            {wfMode && <span className="wf-pill wf-pill-model">{wfMode}</span>}
-          </span>
-          {onOpenWorkflow &&
-            S.uiBtn(null, "Inspect or rerun workflow", () => onOpenWorkflow(wfId), "secondary", {
-              cls: "wf-mini-btn",
-              after: Icon.ArrowRight,
-            })}
-        </div>
-      )}
 
       {banReason && (
         <div className="policy-ban-banner" role="alert" data-testid="cross-region-ban-banner">
@@ -547,32 +586,20 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
       {w.status === "failed" &&
         w.failureReason &&
         !banReason &&
-        waitBanner(
-          true,
+        banner(
           "alert",
           <>
             <strong>Failure reason:</strong> {w.failureReason}
           </>,
         )}
-      {w.queueReason &&
-        WAITING.has(w.status) &&
-        !hasReclaim &&
-        !banReason &&
-        waitBanner(
-          w.status === "failed" || w.status === "preempting",
-          "status",
-          /^waiting\b/i.test(w.queueReason) ? w.queueReason : `Waiting: ${w.queueReason}`,
-          w.submittedAt ? `waited ${formatWaited(w.submittedAt)}` : undefined,
-        )}
-
-      <S.Panel
-        className="pipeline-panel"
-        title="Dispatch pipeline"
-        subtitle={<p className="pipeline-caption">{pipelineCaption(w.status, w.phase)}</p>}
-        actions={S.segmented("Pipeline strip treatment", pipe, setPipe, PIPES)}
-      >
-        <StagePipeline status={w.status} phase={w.phase} timeline={w.timeline} variant={pipe} />
-      </S.Panel>
+      {undelivered && banner("alert", undelivered)}
+      {!waiting &&
+        !isTerminal &&
+        S.errCard(explained.error, "Couldn't check whether commands are reaching this workload", {
+          compact: true,
+          retry: explained.retry,
+        })}
+      {w.status === "preempting" && w.queueReason && !hasReclaim && !banReason && banner("status", w.queueReason)}
 
       {S.segTabs(
         "Workload detail sections",
@@ -593,69 +620,50 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
         </div>
       )}
 
-      {activeTab === "overview" && (
-        <S.Panel className="detail-body" ariaLabel="Workload details">
-          {cards.map((c) => {
-            if (!c) return null;
-            const [title, subtitle, body, wide] = c;
-            return (
-              <section key={title} className={S.cx("detail-block", wide && "detail-block-wide")}>
-                <header className="detail-block-head">
-                  <h3>{title}</h3>
-                  <p>{subtitle}</p>
-                </header>
-                {body}
-              </section>
-            );
-          })}
-        </S.Panel>
-      )}
-
-      {activeTab === "overview" && (
-        <DeviceMetricsPanel
-          key={JSON.stringify([revision, props.watchAccess?.subject, w.org, w.project, w.id, w.attempt])}
-          workloadId={w.id}
-          attempt={w.attempt}
-          loadMetrics={props.watchAccess?.client.getWorkloadDeviceMetrics}
-          guard={props.watchAccess?.guard}
-        />
-      )}
+      {activeTab === "overview" && overview}
 
       {tab === "timeline" && (
         <S.Panel
           className="timeline-panel"
-          title="Lifecycle timeline"
-          subtitle="Each row carries the gap since the previous transition"
-          actions={<span className="timeline-span">{timeline.span}</span>}
+          title="Timeline"
+          subtitle="Oldest first, with the time since the event before"
+          actions={w.timelineError ? undefined : <span className="timeline-span">{timeline.span}</span>}
         >
-          {S.emptyOr(
-            timeline.rows,
-            "No lifecycle events yet",
-            "Transitions will appear here as the workload is scheduled, started, and checkpointed.",
-            (rows) => (
-              <ol className="timeline-list">
-                {rows.map(({ event, seconds }) =>
-                  S.timelineItem(
-                    event.id,
-                    event.severity,
-                    event.timestamp,
-                    <>
-                      <span className="timeline-heading">
-                        <strong>{event.title}</strong>
-                        {seconds !== null && seconds > 0 && (
-                          <span className={S.cx("timeline-gap", seconds > HEAVY_GAP_S && "timeline-gap-heavy")}>
-                            +{fmtGap(seconds)}
-                          </span>
-                        )}
-                      </span>
-                      <p>{event.detail}</p>
-                      {event.actor && <small>{event.actor}</small>}
-                    </>,
-                  ),
-                )}
-              </ol>
-            ),
-          )}
+          {S.errCard(w.timelineError, "Couldn't load the timeline", {
+            title: "Couldn't load the timeline",
+            wrap: true,
+            retry: onReload,
+          }) ??
+            S.emptyOr(
+              timeline.rows,
+              "No events yet",
+              "Events appear here as the workload is scheduled, started and checkpointed.",
+              (rows) => (
+                <ol className="timeline-list">
+                  {rows.map(({ event, seconds }) =>
+                    S.timelineItem(
+                      event.id,
+                      event.severity,
+                      event.timestamp,
+                      <>
+                        <span className="timeline-heading">
+                          <strong title={event.title}>
+                            {/^[a-z]+\.[a-z_.]+$/.test(event.title) ? eventLabel(event.title) : event.title}
+                          </strong>
+                          {seconds !== null && seconds > 0 && (
+                            <span className={S.cx("timeline-gap", seconds > HEAVY_GAP_S && "timeline-gap-heavy")}>
+                              +{fmtGap(seconds)}
+                            </span>
+                          )}
+                        </span>
+                        <p>{event.detail}</p>
+                        {event.actor && <small>{event.actor}</small>}
+                      </>,
+                    ),
+                  )}
+                </ol>
+              ),
+            )}
         </S.Panel>
       )}
 
@@ -666,6 +674,8 @@ export function WorkloadDetailPage(props: WorkloadDetailPageProps) {
             workloadId={w.id}
             followAvailable={Boolean(props.followLogs)}
             bufferLimit={FOLLOW_LIMIT}
+            loadError={w.logsError}
+            onRetryLoad={onReload}
             {...log.viewer}
           />
         </div>

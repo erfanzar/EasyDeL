@@ -18,10 +18,11 @@ from test_workflow_service_and_api import _sft_config
 
 from eyvan.artifacts.managed import LocalManagedArtifactStore, result_uri
 from eyvan.capacity.drivers.base import CapacityProviderFailureCode
-from eyvan.records import BudgetRecord, CapacityClass, CellState, LeaseRecord, LeaseState, WorkloadState, utcnow
+from eyvan.records import BudgetRecord, CapacityClass, CellState, LeaseState, WorkloadState, utcnow
 from eyvan.server.controller import EyvanController
 from eyvan.server.service.control_plane import ControlPlaneService
 from eyvan.server.service.errors import ConflictError
+from eyvan.server.service.scheduling import CoreSchedulingService
 
 DIGEST = "b" * 64
 MODEL = f"gs://team-bucket/sealed/{DIGEST}"
@@ -31,6 +32,7 @@ MODEL = f"gs://team-bucket/sealed/{DIGEST}"
 def pipeline(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     client, service, _ = _build_env(tmp_path, ref_resolver=lambda repo, ref: SHA_MAIN)
+    service.scheduler = CoreSchedulingService()
     service.artifact_store = LocalManagedArtifactStore(tmp_path / "outputs")
     source = _training(client)
     launched = _tool(client, "launch_workflow", {**CONFIRMED, "workflow_id": source, "revision": 1})
@@ -271,31 +273,26 @@ def _queued(pipeline):
     return service, args["spec"]["training_output"]["workload_id"], evaluation
 
 
-async def _lease(service, evaluation, *, cost=16, state=LeaseState.ACTIVE):
+async def _lease(service, evaluation, *, tpu_unit_price=None, state=LeaseState.ACTIVE):
     async with service.repository.transaction() as tx:
         (pool,) = await tx.list_capacity_pools()
         wl = await tx.get_workload(evaluation)
         cell = pool.make_cell(f"cell-{wl.generation}").model_copy(update={"state": CellState.READY})
+        if tpu_unit_price is not None:
+            cell = cell.model_copy(update={"unit_prices": {"tpu": tpu_unit_price}})
         await tx.put_cell(cell)
-        lease = LeaseRecord(
-            **SCOPE,
-            id=f"eval-lease-{wl.generation}",
-            workload_id=wl.id,
-            cell_id=cell.id,
-            state=LeaseState.PENDING,
-            resources=wl.spec.gang,
-            generation=wl.generation,
-            fencing_token="test-eval",
-            hourly_cost=cost,
-            reserved_cost=cost,
-            expires_at=utcnow() + timedelta(hours=1),
-        )
-    await service.create_lease(_TestVerifier._PRINCIPALS["fleet_admin"], lease, idempotency_key=lease.id)
+    plan = await service.schedule_once(_TestVerifier._PRINCIPALS["fleet_admin"])
+    assert len(plan.placements) == 1, plan.infeasibilities
+    (placement,) = plan.placements
+    assert placement.workload_id == evaluation and placement.lease.cell_id == cell.id
+    await EyvanController(service.repository, service)._commit_placement(placement)
     # Admission only creates pending leases. Loss and cleanup scenarios start
     # after the worker has acknowledged dispatch, unlike the expiry scenarios.
-    if state is LeaseState.ACTIVE:
-        lease = lease.model_copy(update={"state": LeaseState.ACTIVE})
-        async with service.repository.transaction() as tx:
+    async with service.repository.transaction() as tx:
+        lease = await tx.get_lease(placement.lease.lease_id)
+        assert lease.state is LeaseState.PENDING
+        if state is LeaseState.ACTIVE:
+            lease = lease.model_copy(update={"state": LeaseState.ACTIVE})
             await tx.put_lease(lease)
     return lease, cell
 
@@ -397,8 +394,9 @@ def test_evaluation_expiring_at_submit_never_reaches_worker(pipeline, monkeypatc
 
 def test_lease_price_change_rejected_before_dispatch(pipeline):
     service, _, evaluation = _queued(pipeline)
-    with pytest.raises(ConflictError, match="evaluation"):
-        asyncio.run(_lease(service, evaluation, cost=41))
+    # Eight TPUs at $6 for an hour exceed the $40 approval, not the $100 project budget.
+    with pytest.raises(ConflictError, match="exceed the approved evaluation estimate"):
+        asyncio.run(_lease(service, evaluation, tpu_unit_price=6.0))
 
 
 @pytest.mark.parametrize("leased", [False, True])

@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../lib/errorDiagnostics";
 import { parseCsv } from "../lib/format";
 import type * as T from "../types";
+import { ActionMenu } from "./ActionMenu";
 import type { EasyDeLSubmitBridge, EditingWorkflowContext } from "./SubmitWorkloadModalCore";
 import {
   BUILTIN_EASYDEL_CATALOG,
@@ -20,6 +21,8 @@ import {
   templateForMode,
   type EasyDeLWorkflowDraft,
 } from "./easydel";
+import { ReplacePrompt } from "./easydel/ReplacePrompt";
+import { workflowModeLabel } from "./easydel/workflowModes";
 import * as U from "./ui";
 
 const draftFromRevision = (
@@ -58,6 +61,22 @@ function createInitialDraft(
     labels: {},
   };
 }
+
+const withOffer = (draft: EasyDeLWorkflowDraft, fleet: string, shape: string): EasyDeLWorkflowDraft =>
+  draft.hardware.fleet || draft.hardware.shape ? draft : { ...draft, hardware: { ...draft.hardware, fleet, shape } };
+
+/** Whether loading something else would lose work. A template nobody touched does not count as an edit. */
+function hasEdits(draft: EasyDeLWorkflowDraft, base: EasyDeLWorkflowDraft, catalog: T.EasyDeLCatalogResponse | null) {
+  const rest = (d: EasyDeLWorkflowDraft) =>
+    JSON.stringify([d.runtime, d.hardware, d.tracking, d.environment, d.secretMounts, d.labels]);
+  return (
+    rest(draft) !== rest(base) ||
+    (draft.elargeYaml !== base.elargeYaml &&
+      draft.elargeYaml !== `${serializeYaml(templateForMode(draft.mode, catalog))}\n`)
+  );
+}
+
+const NEEDS_HARDWARE = "Choose hardware before launching. It is in the Hardware and tracking step.";
 
 const VIS_CHOICES: readonly U.SelectOpt[] = [
   ["private", "Private (only me & admins)"],
@@ -99,7 +118,9 @@ export function EasyDeLSubmitStudio({
   const [draft, setDraft] = useState<EasyDeLWorkflowDraft>(() =>
     createInitialDraft(editingWorkflow, singleOffer, initialMode),
   );
+  const [base, setBase] = useState(draft);
   const [st, patch] = U.usePatch({
+    pendingLoad: null as T.WorkflowRecord | null,
     valid: true,
     previewOpen: false,
     previewData: null as T.EasyDeLRenderResponse | null,
@@ -127,7 +148,8 @@ export function EasyDeLSubmitStudio({
   useEffect(() => {
     if (!singleOffer) return;
     const [fleet, shape] = singleOffer.split("/", 2);
-    setDraft((c) => (!c.hardware.fleet && !c.hardware.shape ? { ...c, hardware: { ...c.hardware, fleet, shape } } : c));
+    setDraft((c) => withOffer(c, fleet, shape));
+    setBase((c) => withOffer(c, fleet, shape));
   }, [singleOffer]);
 
   const bridgeRes = U.useQuery(
@@ -169,22 +191,29 @@ export function EasyDeLSubmitStudio({
           warnings: [],
         };
 
-  const loadTemplateOrWorkflow = async (value: string) => {
-    if (!value) return;
+  const loadWorkflow = async (id: string) => {
+    patch({ pendingLoad: null });
     setError(null);
-    if (value.startsWith("mode:")) {
-      const mode = value.slice(5) as T.EasyDeLWorkflowMode;
-      const tpl = templateForMode(mode, catalog);
-      return setDraft((prev) => ({ ...prev, mode, elargeConfig: tpl, elargeYaml: `${serializeYaml(tpl)}\n` }));
+    if (!easydelBridge) return;
+    try {
+      const d = await easydelBridge.getWorkflow(id);
+      const loaded = draftFromRevision(d.workflow.mode, d.latest_revision);
+      setDraft(loaded);
+      setBase(loaded);
+    } catch (err) {
+      setError(errorMessage(err, "Unable to load selected workflow."));
     }
-    if (value.startsWith("wf:") && easydelBridge) {
-      try {
-        const d = await easydelBridge.getWorkflow(value.slice(3));
-        setDraft(draftFromRevision(d.workflow.mode, d.latest_revision));
-      } catch (err) {
-        setError(errorMessage(err, "Unable to load selected workflow."));
-      }
-    }
+  };
+  const chooseWorkflow = (id: string) => {
+    const picked = savedWorkflows.find((wf) => wf.id === id);
+    if (!picked) return;
+    if (hasEdits(draft, base, catalog)) patch({ pendingLoad: picked });
+    else void loadWorkflow(id);
+  };
+  const openSave = (saveAndLaunch: boolean) => {
+    if (saveAndLaunch && !(draft.hardware.fleet && draft.hardware.shape)) return setError(NEEDS_HARDWARE);
+    setError(null);
+    patch({ saveAndLaunch, savePanelOpen: true, previewOpen: false });
   };
 
   const previewFiles = async () => {
@@ -203,8 +232,7 @@ export function EasyDeLSubmitStudio({
   const launchOnce = async () => {
     setError(null);
     const hw = draft.hardware;
-    if (!hw.fleet || !hw.shape)
-      return setError("Select hardware (Fleet / Shape) in the Hardware & Telemetry node before launching.");
+    if (!hw.fleet || !hw.shape) return setError(NEEDS_HARDWARE);
     if (hw.checkpointable && (!hw.checkpoint_hook?.trim() || !hw.checkpoint_output_uri?.trim()))
       return setError("Spot checkpointing requires both a checkpoint hook and a durable checkpoint output URI.");
     if (!st.valid) return setError("Fix the highlighted EasyDeL validation errors before launching.");
@@ -254,8 +282,7 @@ export function EasyDeLSubmitStudio({
     const trimmedName = meta.name.trim();
     if (!trimmedName) return setError("Give this workflow a name before saving.");
     if (!st.valid) return setError("Fix the highlighted EasyDeL validation errors before saving.");
-    if (launchAfter && (!draft.hardware.fleet || !draft.hardware.shape))
-      return setError("Select hardware (Fleet / Shape) in the Hardware & Telemetry node before launching.");
+    if (launchAfter && (!draft.hardware.fleet || !draft.hardware.shape)) return setError(NEEDS_HARDWARE);
     const common = {
       name: trimmedName,
       description: meta.description.trim(),
@@ -325,6 +352,13 @@ export function EasyDeLSubmitStudio({
     <div className="wf-modal-studio-wrap">
       <div className="modal-body wf-modal-body">
         <U.FormError error={error} />
+        {st.pendingLoad && (
+          <ReplacePrompt
+            source={st.pendingLoad.name}
+            onKeep={() => patch({ pendingLoad: null })}
+            onReplace={() => st.pendingLoad && void loadWorkflow(st.pendingLoad.id)}
+          />
+        )}
         <EasyDeLWorkflowEditor
           draft={draft}
           onChangeDraft={setDraft}
@@ -338,20 +372,19 @@ export function EasyDeLSubmitStudio({
             <>
               {savedWorkflows.length > 0 && (
                 <label className="wf-load-saved">
-                  <span className="sr-only">Load a saved workflow</span>
                   <select
-                    aria-label="Load workflow or template"
+                    aria-label="Load a saved workflow"
                     defaultValue=""
                     onChange={(e) => {
                       const val = e.target.value;
                       e.target.value = "";
-                      void loadTemplateOrWorkflow(val);
+                      chooseWorkflow(val);
                     }}
                   >
                     <option value="">Load saved workflow…</option>
                     {savedWorkflows.map((wf) => (
-                      <option key={wf.id} value={`wf:${wf.id}`}>
-                        {wf.name} (v{wf.latest_version}, {wf.mode})
+                      <option key={wf.id} value={wf.id}>
+                        {wf.name} (v{wf.latest_version}, {workflowModeLabel(wf.mode)})
                       </option>
                     ))}
                   </select>
@@ -406,7 +439,7 @@ export function EasyDeLSubmitStudio({
                   ? `Save revision v${editingWorkflow.workflow.latest_version + 1}`
                   : st.saveAndLaunch
                     ? "Save workflow and launch"
-                    : "Save workflow to library"}
+                    : "Save workflow"}
               </strong>
               {U.btn(null, () => patch({ savePanelOpen: false }), {
                 v: "i",
@@ -434,16 +467,11 @@ export function EasyDeLSubmitStudio({
               {mInp("tags", "Tags (comma-separated)", "Workflow tags", "muon, gspo, qwen3")}
               {mInp("changeNote", "Change note", "Revision change note", "Initial config or what changed")}
               {meta.visibility === "shared" &&
-                mInp(
-                  "sharedWith",
-                  "Shared with (comma-separated usernames / subjects)",
-                  "Workflow shared with",
-                  "alice, bob",
-                )}
+                mInp("sharedWith", "Shared with (comma-separated users)", "Workflow shared with", "alice, bob")}
             </div>
             <div className="wf-inline-actions">
               {U.btn("Cancel", () => patch({ savePanelOpen: false }), { dis: submitting })}
-              {U.pb(st.saveAndLaunch ? "Save and launch" : "Save workflow", () => void saveCommit(st.saveAndLaunch), {
+              {U.pb(st.saveAndLaunch ? "Save and launch" : "Save", () => void saveCommit(st.saveAndLaunch), {
                 icon: submitting ? Ic.LoaderCircle : st.saveAndLaunch ? Ic.Rocket : Ic.Save,
                 iconCls: submitting ? "spin" : undefined,
                 dis: submitting || !meta.name.trim(),
@@ -455,19 +483,29 @@ export function EasyDeLSubmitStudio({
       <div className="modal-footer wf-modal-footer">
         <div className="wf-modal-footer-left">{U.btn("Cancel", onClose, { v: "g", dis: submitting })}</div>
         <div className="wf-modal-footer-right">
-          {easydelBridge &&
-            U.btn("Save workflow", () => patch({ saveAndLaunch: false, savePanelOpen: true, previewOpen: false }), {
-              dis: submitting || !st.valid,
-            })}
-          {U.btn("Launch once", () => void launchOnce(), {
-            dis: submitting || !st.valid || !hasOffers,
-          })}
-          {easydelBridge &&
-            U.pb("Save and launch", () => patch({ saveAndLaunch: true, savePanelOpen: true, previewOpen: false }), {
-              icon: submitting ? Ic.LoaderCircle : undefined,
-              iconCls: submitting ? "spin" : undefined,
-              dis: submitting || !st.valid,
-            })}
+          {easydelBridge ? (
+            <>
+              <ActionMenu
+                label="More launch options"
+                disabled={submitting}
+                items={[
+                  {
+                    label: "Launch without saving",
+                    onSelect: () => void launchOnce(),
+                    disabled: !st.valid || !hasOffers,
+                  },
+                ]}
+              />
+              {U.btn("Save", () => openSave(false), { dis: submitting || !st.valid })}
+              {U.pb("Save and launch", () => openSave(true), {
+                icon: submitting ? Ic.LoaderCircle : undefined,
+                iconCls: submitting ? "spin" : undefined,
+                dis: submitting || !st.valid,
+              })}
+            </>
+          ) : (
+            U.pb("Launch without saving", () => void launchOnce(), { dis: submitting || !st.valid || !hasOffers })
+          )}
         </div>
       </div>
     </div>

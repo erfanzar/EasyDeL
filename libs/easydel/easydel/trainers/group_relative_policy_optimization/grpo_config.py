@@ -246,6 +246,12 @@ class GRPOConfig(TrainingArguments):
             candidate groups into remaining zero-variance slots (falling back
             to ``"same_batch"`` when no live training dataloader hook is
             active). ``"same_batch"`` re-rolls the original prompt batch.
+        dynamic_sampling_min_valid_group_frac: Minimum fraction of prompt
+            groups that must have non-zero reward variance before dynamic
+            sampling stops early instead of launching another full rollout
+            attempt. Must be in ``(0.0, 1.0]``; defaults to ``1.0`` (keep
+            resampling until every group is informative or
+            ``dynamic_sampling_max_attempts`` is reached).
         loop_rltt_aux_weight: RLTT (Rewarding Latent Thought Trajectories,
             arXiv:2602.10520) auxiliary policy-loss weight for looped models
             (``config.is_looped=True`` with ``num_loop_iterations > 1``). When
@@ -690,6 +696,15 @@ class GRPOConfig(TrainingArguments):
             )
         },
     )
+    dynamic_sampling_min_valid_group_frac: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Minimum fraction of informative (non-zero reward variance) prompt groups required before "
+                "dynamic sampling stops early instead of running additional attempts. Must be in (0.0, 1.0]."
+            )
+        },
+    )
     log_completions: bool = field(
         default=False,
         metadata={"help": "Whether to log sampled prompt/completion pairs during GRPO preprocessing."},
@@ -947,6 +962,12 @@ class GRPOConfig(TrainingArguments):
             raise ValueError(
                 "`dynamic_sampling_resample_mode` must be 'fresh_prompts' or 'same_batch'; "
                 f"got {self.dynamic_sampling_resample_mode!r}."
+            )
+        self.dynamic_sampling_min_valid_group_frac = float(self.dynamic_sampling_min_valid_group_frac)
+        if not (0.0 < self.dynamic_sampling_min_valid_group_frac <= 1.0):
+            raise ValueError(
+                "`dynamic_sampling_min_valid_group_frac` must be in (0.0, 1.0]; "
+                f"got {self.dynamic_sampling_min_valid_group_frac}."
             )
         if self.dynamic_sampling and int(self.num_generations or 0) < 2:
             raise ValueError("`dynamic_sampling=True` requires `num_generations >= 2` so group variance is defined.")

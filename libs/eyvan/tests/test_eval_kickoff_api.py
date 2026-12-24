@@ -561,6 +561,7 @@ def test_list_evaluations_enriches_live_tracker_metrics_and_redacts_private_inf_
     assert item["pods"] == 1
     assert item["inference_workflow_id"] == inf_wf_id
     assert item["inference_workflow_name"] == "secret-frontier-serve"
+    assert item["model"] == "Qwen/Qwen3-32B"
     assert item["benchmarks"] == ["aime25", "deep_swe_1_1"]
     assert item["tracker_run_id"] == wl_id
     assert item["tracker_run_status"] == "finished"
@@ -593,4 +594,5 @@ def test_list_evaluations_enriches_live_tracker_metrics_and_redacts_private_inf_
     assert carol_resp.status_code == 200
     carol_item = carol_resp.json()["items"][0]
     assert carol_item["inference_workflow_name"] is None
+    assert carol_item["model"] is None
     assert carol_item["live_metrics"]["aime25"]["score"] == pytest.approx(0.833)

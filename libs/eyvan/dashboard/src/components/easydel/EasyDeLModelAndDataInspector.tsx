@@ -5,6 +5,7 @@
 
 import { Plus } from "lucide-react";
 
+import { formatMesh } from "../../lib/format";
 import type { EasyDeLCatalogResponse, EasyDeLRuntimeSpec } from "../../types";
 import * as F from "./inspectorFields";
 import { quantizationControls } from "./quantization";
@@ -58,7 +59,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
 
   if (focusSection === "model") {
     const model = F.asObj(config.model);
-    const rawDims = F.asObj(config.sharding).axis_dims;
+    const { axis_dims: rawDims, axis_names: axisNames } = F.asObj(config.sharding);
     const dims = Array.isArray(rawDims)
       ? [...(rawDims as number[]).slice(0, 6), 1, 1, 1, 1, 1, 1].slice(0, 6)
       : [1, 1, -1, 1, 1, 1];
@@ -93,9 +94,9 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
               <strong>{label}</strong>
               <small className="field-hint">{hint}</small>
             </div>
-            {!readOnly && <F.Btn v="mini" onClick={toggle} label={on ? "Remove" : "Attach"} />}
+            <F.Btn v="mini" onClick={toggle} label={on ? "Remove" : "Attach"} />
           </div>
-          {on && <F.FieldGrid specs={spec} bind={bind} readOnly={readOnly} />}
+          {on && <F.FieldGrid specs={spec} bind={bind} />}
         </div>
       );
     };
@@ -104,14 +105,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
       return (
         <label key={axis} className="wf-axis-cell">
           <span>{axis}</span>
-          <input
-            aria-label={`Sharding axis ${axis}`}
-            type="number"
-            min={-1}
-            disabled={readOnly}
-            value={dims[idx]}
-            onChange={onCh}
-          />
+          <input aria-label={`Sharding axis ${axis}`} type="number" min={-1} value={dims[idx]} onChange={onCh} />
         </label>
       );
     };
@@ -138,10 +132,34 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
       else onDeletePath(path);
     };
 
+    if (readOnly)
+      return (
+        <div className="wf-inspector-stack">
+          <F.Header kind="model" />
+          <F.Card title="Model and precision" specs={primaryFields} bind={bind} readOnly />
+          <F.Card title="Sharding mesh">
+            <F.ReadOnlyFields rows={[["Mesh", formatMesh(rawDims, axisNames)]]} />
+          </F.Card>
+          <F.Card title="Auxiliary models">
+            <F.ReadOnlyFields
+              rows={AUX_ROLES.map(([key, label]) => [label, F.strVal(F.asObj(config[key]).name_or_path)] as const)}
+            />
+          </F.Card>
+          <F.Card title="Quantization">
+            <F.ReadOnlyFields
+              rows={controls.map(
+                ({ label, custom, value }) =>
+                  [label, custom ? `Custom settings${value ? ` (${value})` : ""}, see the YAML` : value] as const,
+              )}
+            />
+          </F.Card>
+        </div>
+      );
+
     return (
       <div className="wf-inspector-stack">
         <F.Header kind="model" />
-        <F.Card title="Model and precision" specs={primaryFields} bind={bind} readOnly={readOnly} />
+        <F.Card title="Model and precision" specs={primaryFields} bind={bind} />
         <F.Card title="Sharding mesh" hint="Use -1 on one axis to fill all remaining visible chips.">
           <div className="wf-axis-grid">{AXIS_NAMES.map(axisCell)}</div>
         </F.Card>
@@ -162,11 +180,11 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
                 </span>
                 <select
                   aria-label={label}
-                  disabled={readOnly || custom || (unavailable && !value)}
+                  disabled={custom || (unavailable && !value)}
                   value={custom ? "manual" : value}
                   onChange={(e) => changeQuantization(key, e.target.value)}
                 >
-                  {custom && <option value="manual">Manual YAML{value && ` · ${value}`}</option>}
+                  {custom && <option value="manual">Manual YAML{value && ` (${value})`}</option>}
                   <option value="">{unavailable ? "Disabled (incompatible cache)" : "Disabled"}</option>
                   {options.map((dtype) => (
                     <option key={dtype} disabled={unavailable} value={dtype}>
@@ -179,14 +197,7 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
           </div>
         </F.Card>
         {allItems.length > 0 && (
-          <F.ParamDrawer
-            title={drawerTitle}
-            ph={drawerPh}
-            items={allItems}
-            limit={40}
-            bind={bind}
-            readOnly={readOnly}
-          />
+          <F.ParamDrawer title={drawerTitle} ph={drawerPh} items={allItems} limit={40} bind={bind} />
         )}
       </div>
     );
@@ -229,7 +240,9 @@ export function EasyDeLModelAndDataInspector(props: EasyDeLModelAndDataInspector
       <F.Card title={`Dataset sources (${informs.length})`} action={addBtn}>
         {informs.length === 0 ? (
           <p className="field-hint">
-            No dataset sources configured yet. Add a Hugging Face, Parquet, JSON, or CSV source.
+            {readOnly
+              ? "No dataset sources."
+              : "No dataset sources configured yet. Add a Hugging Face, Parquet, JSON, or CSV source."}
           </p>
         ) : (
           <div className="wf-item-list">{informs.map(informRow)}</div>

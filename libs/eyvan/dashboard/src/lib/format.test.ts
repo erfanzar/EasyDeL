@@ -5,7 +5,37 @@
 
 import { describe, expect, it } from "vitest";
 
-import { formatChipHours, formatChipHoursAgainst, knownPercent, summarizeShapes } from "./format";
+import {
+  formatChipHours,
+  formatChipHoursAgainst,
+  inferShapeChips,
+  knownPercent,
+  podsHint,
+  summarizeShapes,
+} from "./format";
+
+describe("inferShapeChips", () => {
+  it("counts chips, not cores, and multiplies by pods", () => {
+    expect(inferShapeChips("v5p-128", 1)).toBe(64);
+    expect(inferShapeChips("v5p-128", 2)).toBe(128);
+    expect(inferShapeChips("v3-8", 1)).toBe(4);
+    expect(inferShapeChips("v6e-8", 2)).toBe(16);
+    expect(inferShapeChips("h100-8", 1)).toBe(8);
+  });
+});
+
+describe("podsHint", () => {
+  it("says that pods multiply the machine", () => {
+    expect(podsHint("v6e-8", 8)).toBe("8 × v6e-8, 64 chips in total. Use 1 for a single v6e-8.");
+    expect(podsHint("v6e-8", 1)).toBe("v6e-8, 8 chips in total.");
+    expect(podsHint("v6e-1", 1)).toBe("v6e-1, 1 chip in total.");
+  });
+
+  it("claims no chip count for a machine whose name does not end in one", () => {
+    expect(podsHint("n2-standard-8", 2)).toBe("2 × n2-standard-8. Use 1 for a single n2-standard-8.");
+    expect(podsHint(undefined, 1)).toBe("How many copies of the hardware to use together.");
+  });
+});
 
 describe("summarizeShapes", () => {
   it("never hides a generation behind a count", () => {

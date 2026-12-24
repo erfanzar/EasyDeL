@@ -1,0 +1,71 @@
+/* Quota & capacity: one toolbar for account, project and refresh. */
+.quota-source-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+}
+.quota-source-bar .quota-refresh {
+  margin-left: auto;
+}
+/* These selects show their label inside the box, so it needs room from the border. */
+:is(.quota-source-bar, .quota-project-bar) > .select-field {
+  padding-left: var(--space-3);
+}
+.quota-project-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.quota-read-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: 0 var(--space-4) var(--space-3);
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+.quota-unread-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+}
+/* Narrow pages: a few short lines per quota instead of one line per column. */
+@container (max-width: 600px) {
+  .responsive-table:is(.quota-table, .zone-table) tbody tr {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+  }
+  .responsive-table.zone-table tbody tr {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .responsive-table.quota-table tbody tr td:nth-child(1) {
+    grid-column: 1 / 4;
+  }
+  .responsive-table.quota-table tbody tr td:nth-child(1) small,
+  .responsive-table.quota-table tbody tr td[data-label]:nth-child(3)::before {
+    display: none;
+  }
+  .responsive-table.quota-table tbody tr td:nth-child(3) {
+    grid-column: 4;
+    grid-row: 1;
+    text-align: right;
+  }
+  .responsive-table.quota-table tbody tr td:is(:nth-child(2), :nth-child(7)) {
+    grid-column: span 2;
+    grid-row: 2;
+  }
+  .responsive-table.quota-table-unknown tbody tr td:nth-child(6) {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 520px) {
+  .quota-source-bar .quota-refresh {
+    margin-left: 0;
+  }
+}

@@ -15,6 +15,7 @@ from eyvan.server.api.mcp_routes import TOOLS, McpScope, _Obj, _opt_str
 from eyvan.server.api.tracking_proxy import require_project_member
 from eyvan.server.local.daemon import LocalDaemonError
 from eyvan.server.local.tracker import LocalTrackerError, read_tracker_record
+from eyvan.server.service._workflow_helpers import has_any_active_permission
 from eyvan.server.service.errors import AuthorizationError, NotFoundError
 
 if tp.TYPE_CHECKING:
@@ -76,6 +77,7 @@ async def get_context(svc: ControlPlaneService, p: Principal, sc: McpScope, args
         "evaluations": "list_benchmarks",
         "operators": "fleet_health",
         "research": "list_research_plans",
+        "storage": "get_storage_status",
         "api": "eyvan_api_operations",
     }
     hints = []
@@ -166,6 +168,7 @@ _ACTIONS: dict[str, tuple[Permission, ...]] = {
     **dict.fromkeys(_RECOVERY_WRITES | {"cancel_workload"}, (Permission.OPERATE,)),
     "list_capacity_pools": (Permission.MANAGE_FLEET,),
     "fleet_health": (Permission.MANAGE_FLEET,),
+    "configure_storage": (Permission.MANAGE_FLEET,),
     "federation_status": (Permission.MANAGE_FLEET, Permission.READ),
 }
 _UNVERIFIED = "Check the target and scope, or sign in again."
@@ -202,10 +205,19 @@ async def explain_access(svc: ControlPlaneService, p: Principal, sc: McpScope, a
     """Evaluate access only; never attempt the action or reveal an inaccessible target."""
     action = (_opt_str(args, "action", req=True) or "").lower()
     target = _opt_str(args, "target")
-    if action in {"get_context", "explain_access"}:
+    if action in {"get_context", "explain_access", "get_storage_status"}:
         if target is not None:
             return {"decision": "unknown", "guidance": _NO_TARGET}
         return {"decision": "allowed", "guidance": "Authenticated callers do not need a selected project for this tool."}
+    if action == "check_storage_region":
+        if target is not None:
+            return {"decision": "unknown", "guidance": _NO_TARGET}
+        if not has_any_active_permission(svc.authorizer, p):
+            return _denied("any_active_permission")
+        return {
+            "decision": "allowed",
+            "guidance": "Any active Eyvan permission allows read-only GCS bucket locality checks.",
+        }
     if action in {"preview_reclaim", "request_reclaim"}:
         if not sc.team_mode or not svc.governance_enabled:
             return {"decision": "denied", "guidance": "Ask an administrator about enabling team governance."}

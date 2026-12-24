@@ -18,6 +18,7 @@ import {
   type AgentClient,
   type AgentConfig,
 } from "./agentConfigs";
+import { TerminalCommands } from "./TerminalCommands";
 
 export interface ConnectAgentClient {
   createTeamToken?: (name: string, expiresInDays: number | null) => Promise<TeamTokenCreated>;
@@ -64,13 +65,7 @@ export function ConnectAgentPanel({
     <S.RegionPanel
       ariaLabel="Connect an agent"
       title="Connect an agent"
-      subtitle={
-        <>
-          Agents act with your permissions. Run <code className="monospace">eyvan mcp doctor</code> to check your CLI
-          connection and scope without creating a token. Choose either CLI install or manual setup, not both. Each
-          creates a separate personal token. Revoke unused tokens above.
-        </>
-      }
+      subtitle="Agents act with your permissions. Create a config here or install from the terminal, not both: each makes its own personal token. Revoke unused tokens above."
     >
       {S.errCard(action.error ? "Check your sign-in and token list before retrying." : null, "Could not create token", {
         wrap: true,
@@ -102,18 +97,25 @@ export function ConnectAgentPanel({
         </div>
         {!shown && (
           <>
-            <p className="panel-note">
-              Signed in to this plane? Install privately with{" "}
-              <code className="monospace">{installCommand(choice, days)}</code>.
-              {days === null && " This token stays valid until revoked."}
-            </p>
+            {days === null && <span className="field-hint">This token stays valid until revoked.</span>}
             <div className="form-actions">
-              <span className="panel-note">Manual setup instead</span>
-              {S.submitBtn(" Create token and show config", action.busy, undefined, { icon: Plug })}
+              {S.submitBtn("Create token and show config", action.busy, undefined, { icon: Plug, kind: "secondary" })}
             </div>
           </>
         )}
       </form>
+      {!shown && (
+        <TerminalCommands
+          commands={[
+            [
+              "Install for this agent",
+              "Creates the token and writes the agent's config file",
+              installCommand(choice, days),
+            ],
+            ["Check the connection", "Tests your sign-in and scope without creating a token", "eyvan mcp doctor"],
+          ]}
+        />
+      )}
       {shown && (
         <>
           <dl className="connect-agent-facts">

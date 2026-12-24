@@ -420,7 +420,11 @@ describe("Reviewed inference lifecycle", () => {
       }, kind !== "non-team");
       await screen.findByTestId("kpi-replicas");
       expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
-      expect(screen.queryByRole("button", { name: /^(Scale|Pause|Resume|Edit|Delete|Drain and replace)$/ })).toBeNull();
+      expect(
+        screen.queryByRole("button", {
+          name: /^(Scale|Pause|Resume|Edit|Delete|More actions|Drain and replace)$/,
+        }),
+      ).toBeNull();
     },
   );
 
@@ -468,7 +472,9 @@ describe("Reviewed inference lifecycle", () => {
   it("does not expose direct changes and drops approval on a new deployment version or identity", async () => {
     const { props, detail, rerender } = page();
     await screen.findByTestId("kpi-replicas");
-    expect(screen.queryByRole("button", { name: /^(Scale|Pause|Edit|Delete|Drain and replace)$/ })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^(Scale|Pause|Edit|Delete|More actions|Drain and replace)$/ }),
+    ).toBeNull();
     expect(screen.getByRole("button", { name: "Reveal" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Rotate" })).toBeTruthy();
     await open();
@@ -536,9 +542,31 @@ describe("Reviewed inference lifecycle", () => {
     });
     await screen.findByTestId("kpi-replicas");
     expect(screen.queryByRole("button", { name: openLabel })).toBeNull();
-    for (const name of ["Scale", "Edit", "Delete"]) expect(screen.getByRole("button", { name })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    const actions = screen.getByRole("button", { name: "Open playground" }).parentElement;
+    if (!actions) throw Error("Missing actions");
+    expect(
+      within(actions)
+        .getAllByRole("button")
+        .map((b) => b.getAttribute("aria-label") ?? b.textContent),
+    ).toEqual(["Open playground", "Scale", "Edit", "More actions"]);
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Pause", "Delete"]);
+
+    // Pause asks first, and cancelling changes nothing.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pause" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect(props.onPause).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pause" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause deployment" }));
     await waitFor(() => expect(props.onPause).toHaveBeenCalledWith("inf_01"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Delete still needs the slug typed.
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(screen.getByRole("button", { name: "Delete deployment" }).matches(":disabled")).toBe(true);
+    expect(props.onDelete).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });
 
@@ -556,6 +584,59 @@ describe("Reviewed inference lifecycle", () => {
     await dialog.findByRole("alert");
     expect(request).toHaveBeenCalledTimes(1);
     expect(dialog.queryByLabelText(argsLabel)).toBeNull();
+  });
+});
+
+describe("Editing a deployment while the page polls", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps typed values when a poll delivers a changed record, and reloads only when asked", async () => {
+    vi.useFakeTimers();
+    const first = sampleDetail();
+    const changed = sampleDetail();
+    changed.deployment.name = "Renamed elsewhere";
+    changed.deployment.revision = 3;
+    changed.deployment.autoscale_policy.max_replicas = 12;
+    const loadDetail = vi.fn().mockResolvedValue(first);
+    render(
+      <InferenceDetailPage
+        deploymentId="inf_01"
+        loadDetail={loadDetail}
+        loadShapes={vi.fn().mockResolvedValue([])}
+        onUpdate={vi.fn()}
+        onScale={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onDelete={vi.fn()}
+        onRevealKey={vi.fn()}
+        onRotateKey={vi.fn()}
+        onDrainReplica={vi.fn()}
+        onBack={vi.fn()}
+        onOpenWorkload={vi.fn()}
+      />,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    const dialog = within(screen.getByRole("dialog"));
+    const name = () => dialog.getByLabelText<HTMLInputElement>("Name").value;
+    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "My unsaved name" } });
+
+    // A poll that returns an equal record must not touch the form either.
+    loadDetail.mockResolvedValue(sampleDetail());
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(name()).toBe("My unsaved name");
+    expect(dialog.queryByRole("button", { name: "Reload values" })).toBeNull();
+
+    loadDetail.mockResolvedValue(changed);
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    expect(loadDetail).toHaveBeenCalledTimes(3);
+    expect(name()).toBe("My unsaved name");
+
+    fireEvent.click(dialog.getByRole("button", { name: "Reload values" }));
+    expect(name()).toBe("Renamed elsewhere");
+    expect(dialog.getByLabelText<HTMLInputElement>("Maximum replicas").value).toBe("12");
+    expect(dialog.queryByRole("button", { name: "Reload values" })).toBeNull();
   });
 });
 

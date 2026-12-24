@@ -18,13 +18,7 @@ export function parseHookJson(raw: string): { value?: unknown; error?: string } 
 
 export const formatHookJson = (v: unknown) => (v == null ? "" : typeof v === "string" ? v : JSON.stringify(v, null, 2));
 
-export function JsonTextarea(p: {
-  label: string;
-  value: string;
-  onChange: (raw: string) => void;
-  disabled?: boolean;
-  error?: string;
-}) {
+export function JsonTextarea(p: { label: string; value: string; onChange: (raw: string) => void; error?: string }) {
   const errId = useId();
   return (
     <>
@@ -35,7 +29,6 @@ export function JsonTextarea(p: {
         aria-label={p.label}
         aria-invalid={p.error ? true : undefined}
         aria-describedby={p.error ? errId : undefined}
-        disabled={p.disabled}
         value={p.value}
         onChange={(e) => p.onChange(e.target.value)}
       />

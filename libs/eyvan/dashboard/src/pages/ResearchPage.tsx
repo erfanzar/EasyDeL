@@ -4,14 +4,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { ArrowLeft, FlaskConical, Sparkles } from "lucide-react";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import {
   ACTIVE_PLAN_REFRESH_MS,
   ACTIVE_PLAN_STATES,
   PlanActions,
   ResearchStateBadge,
   ResearchStopNotice,
-  budgetSummary,
+  budgetLimits,
   stopReasonLabel,
   useLivePlan,
 } from "../components/ResearchPlanCard";
@@ -23,6 +23,7 @@ import { usePolledResource } from "../lib/usePolledResource";
 import { isEvidenceId } from "../routing";
 import type * as T from "../types";
 import { ResearchBudgetCell, ResearchBudgetMeters } from "./researchBudget";
+import "../styles/analysis.css";
 
 export { ACTIVE_PLAN_REFRESH_MS };
 
@@ -66,17 +67,17 @@ const objectiveStops = new Map([
 const trialState = (state: string) => {
   switch (state) {
     case "not_submitted":
-      return "Proposal · not submitted";
+      return "Proposed, not submitted";
     case "pending":
-      return "Submitted · awaiting admission";
-    case "admitted":
-      return "Admitted";
+      return "Queued";
+    case "succeeded":
+      return "Completed";
     case "refused":
       return "Submission refused";
     case "unknown":
       return "Workload state unknown";
     default:
-      return state.replace(/_/g, " ");
+      return state.charAt(0).toUpperCase() + state.slice(1).replace(/_/g, " ");
   }
 };
 
@@ -91,7 +92,7 @@ function trialDataset(spec: T.ResearchPlanJob["spec"]) {
   const revision = datasetLabel(field(dataset, "revision"));
   const split = datasetLabel(field(dataset, "split"));
   if (!variant || !revision || /^(latest|main|head|master)$/i.test(revision)) return "Not recorded";
-  return [variant, revision, split].filter(Boolean).join(" · ");
+  return [variant, revision, split].filter(Boolean).join(", ");
 }
 
 // Match the runner's allowlist. Do not display arbitrary spec fields, env vars or backend options.
@@ -131,9 +132,9 @@ function TrialScore({ job, score }: { job: T.ResearchPlanJob; score: T.ResearchS
         <>
           <strong>{score.value}</strong>
           <small className="run-id">
-            {score.source === "progress_report" ? "Progress report" : "Training log"} · Attempt {score.attempt}
-            {score.step != null && ` · Step ${score.step}`}
-            {score.rank != null && ` · Rank ${score.rank}`}
+            {score.source === "progress_report" ? "Progress report" : "Training log"}, attempt {score.attempt}
+            {score.step != null && `, step ${score.step}`}
+            {score.rank != null && `, rank ${score.rank}`}
           </small>
         </>
       ) : (
@@ -162,11 +163,17 @@ export function ResearchPage({
   loadPlans,
   onOpenPlan,
   onPlanWithAssistant,
+  assistantConfigured,
+  onSetUpProvider,
   refreshRevision = 0,
 }: {
   loadPlans: (s: AbortSignal) => Promise<T.ResearchPlanSummary[]>;
   onOpenPlan: (id: string) => void;
   onPlanWithAssistant?: () => void;
+  /** False when no assistant provider exists. Leave undefined while that is unknown. */
+  assistantConfigured?: boolean;
+  /** Opens provider settings. Pass it only to people who may add a provider. */
+  onSetUpProvider?: () => void;
   refreshRevision?: number;
 }) {
   const [st, patch] = U.usePatch({ state: "all", q: "", active: false });
@@ -234,55 +241,73 @@ export function ResearchPage({
 
   if (res.error && !plans) return <U.ErrorState message={res.error.message} onRetry={res.reload} />;
   if (!plans) return <U.LoadingState label="Loading research plans" />;
+  const needsProvider = assistantConfigured === false;
 
   return (
     <div className="page-stack research-index">
       <U.PageHeading
         title="Research plans"
         description="Review proposed experiments and track jobs against each plan’s budget."
-        actions={onPlanWithAssistant && U.pb("Plan with assistant", onPlanWithAssistant, { icon: Sparkles })}
+        actions={
+          !needsProvider && onPlanWithAssistant && U.pb("Plan with assistant", onPlanWithAssistant, { icon: Sparkles })
+        }
       />
+      {needsProvider && (
+        <U.Panel className="research-setup" ariaLabel="Assistant provider">
+          <div>
+            <h2>Research plans need an assistant provider</h2>
+            <p>
+              Once a model provider is connected, the assistant can plan a sweep or an experiment for you to approve.
+              {!onSetUpProvider && " Ask a fleet admin to add one."}
+            </p>
+          </div>
+          {onSetUpProvider && U.pb("Set up a provider", onSetUpProvider)}
+        </U.Panel>
+      )}
       {res.error &&
         U.refreshWarn(`Refresh failed; showing the last reading. ${res.error.message}`, res.error, res.reload, {
           role: "alert",
         })}
-      <U.Panel className="data-panel">
-        {ordered.length > 0 && (
-          <U.FilterBar>
-            <div className="filter-group">
-              {U.searchBox(st.q, (q) => patch({ q }), "Filter research plans", "Search plans, owners or projects…")}
-              {(stateOpts.length > 1 || st.state !== "all") &&
-                U.srSel("Filter by plan state", st.state, (state) => patch({ state }), [
-                  ["all", "All states"],
-                  ...stateOpts.map((s): [string, string] => [s, s.replace(/_/g, " ")]),
-                ])}
-              {(st.q || st.state !== "all") && U.btn("Clear filters", () => patch({ q: "", state: "all" }), { v: "g" })}
-            </div>
-            <span className="table-count" role="status">
-              <span>
-                {filtered.length === ordered.length
-                  ? U.plural(ordered.length, "plan")
-                  : `${filtered.length} of ${U.plural(ordered.length, "plan")}`}
+      {(ordered.length > 0 || !needsProvider) && (
+        <U.Panel className="data-panel">
+          {ordered.length > 0 && (
+            <U.FilterBar>
+              <div className="filter-group">
+                {U.searchBox(st.q, (q) => patch({ q }), "Filter research plans", "Search plans, owners or projects…")}
+                {(stateOpts.length > 1 || st.state !== "all") &&
+                  U.srSel("Filter by plan state", st.state, (state) => patch({ state }), [
+                    ["all", "All states"],
+                    ...stateOpts.map((s): [string, string] => [s, s.replace(/_/g, " ")]),
+                  ])}
+                {(st.q || st.state !== "all") &&
+                  U.btn("Clear filters", () => patch({ q: "", state: "all" }), { v: "g" })}
+              </div>
+              <span className="table-count" role="status">
+                <span>
+                  {filtered.length === ordered.length
+                    ? U.plural(ordered.length, "plan")
+                    : `${filtered.length} of ${U.plural(ordered.length, "plan")}`}
+                </span>
+                {st.active && `, updates every ${ACTIVE_PLAN_REFRESH_MS / 1000}s`}
               </span>
-              {st.active && `, updates every ${ACTIVE_PLAN_REFRESH_MS / 1000}s`}
-            </span>
-          </U.FilterBar>
-        )}
-        {U.tbl(filtered, columns, (p) => p.id, {
-          cls: "research-table",
-          rowCls: () => "row-clickable",
-          onClick: (plan) => {
-            if (!globalThis.getSelection()?.toString()) onOpenPlan(plan.id);
-          },
-          empty: ordered.length
-            ? ["No matching plans", "Clear the search or state filter to see all research plans."]
-            : [
-                "No research plans yet",
-                "Ask the assistant to plan a sweep or an experiment. Jobs start after the owner approves the plan.",
-                FlaskConical,
-              ],
-        })}
-      </U.Panel>
+            </U.FilterBar>
+          )}
+          {U.tbl(filtered, columns, (p) => p.id, {
+            cls: "research-table",
+            rowCls: () => "row-clickable",
+            onClick: (plan) => {
+              if (!globalThis.getSelection()?.toString()) onOpenPlan(plan.id);
+            },
+            empty: ordered.length
+              ? ["No matching plans", "Clear the search or state filter to see all research plans."]
+              : [
+                  "No research plans yet",
+                  "Ask the assistant to plan a sweep or an experiment. Jobs start after the owner approves the plan.",
+                  FlaskConical,
+                ],
+          })}
+        </U.Panel>
+      )}
     </div>
   );
 }
@@ -323,6 +348,7 @@ export function ResearchPlanPage(
     },
     [setError, show],
   );
+  const reviewRef = useRef<HTMLDivElement>(null);
   const notes = useMemo(() => (plan?.notes ? keyedNotes(plan.notes) : []), [plan?.notes]);
   // Research plans can span projects in the list. Never use another project's
   // tracker or evaluation routes to resolve a workload with the same ID.
@@ -424,6 +450,7 @@ export function ResearchPlanPage(
     ? `${when(plan.approved_at)}${plan.approved_by ? ` by ${plan.approved_by}` : ""}`
     : "No approval recorded";
   const { objective } = plan;
+  const reviewing = owner && plan.state === "proposed";
   const baseline = plan.jobs.find((job) => job.index === 0);
   const visibleRun = (job: T.ResearchPlanJob) => {
     if (!job.workload_id || job.state === "unknown") return undefined;
@@ -504,22 +531,20 @@ export function ResearchPlanPage(
             {plan.title} <ResearchStateBadge state={plan.state} />
           </h2>
           {plan.goal && <p className="research-goal">{plan.goal}</p>}
-          <p className="research-budget-line">
-            <span className="tracking-meta-label">Budget</span> {budgetSummary(plan.budget)}
-          </p>
+          <ul className="research-limits" aria-label="Limits">
+            {budgetLimits(plan.budget).map((limit) => (
+              <li key={limit}>{limit}</li>
+            ))}
+          </ul>
           <p className="research-budget-line">
             Workloads: {plan.payer === "project_workload_budget" ? "project workload budget" : "payer not recorded"}
             {plan.iterate &&
               (plan.iteration_payer === "configured_provider_account"
-                ? " · Iteration calls: configured provider account"
-                : " · Iteration calls: payer not recorded")}
+                ? ". Iteration calls: configured provider account"
+                : ". Iteration calls: payer not recorded")}
           </p>
           <div className="research-actions">
-            {owner && plan.state === "proposed" ? (
-              <ResearchPlanReview key={plan.id} {...actions} approve={p.approve} stale={reading || Boolean(error)} />
-            ) : (
-              <PlanActions {...actions} />
-            )}
+            {reviewing ? U.btn("Go to review", () => reviewRef.current?.focus()) : <PlanActions {...actions} />}
           </div>
         </div>
         <div className="run-heading-meta">
@@ -566,7 +591,8 @@ export function ResearchPlanPage(
           <div className="research-meters">
             {U.kvList(
               [
-                ["Authorization scope", `${plan.org_id}/${plan.project_id} · ${plan.subject}`],
+                ["Project", `${plan.org_id}/${plan.project_id}`],
+                ["Runs as", plan.subject],
                 ["Approved", approval],
                 ["Provider", plan.provider_id || "Not recorded"],
                 ["Model", plan.model || "Not recorded"],
@@ -651,6 +677,18 @@ export function ResearchPlanPage(
             </tbody>
           </table>
         </div>,
+      )}
+
+      {reviewing && (
+        <div
+          className="panel research-review"
+          role="group"
+          aria-label="Review and approve"
+          tabIndex={-1}
+          ref={reviewRef}
+        >
+          <ResearchPlanReview key={plan.id} {...actions} approve={p.approve} stale={reading || Boolean(error)} />
+        </div>
       )}
 
       {U.region(

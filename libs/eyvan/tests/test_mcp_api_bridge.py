@@ -250,6 +250,7 @@ DENIED: tp.Final = (
     ("POST", "/api/v1/attachments"),
     ("POST", "/api/v1/attachments/plan"),
     ("GET", "/api/v1/attachments/discovered"),
+    ("PUT", "/api/v1/attachments/discovery-accounts"),
     ("GET", "/api/v1/attachments/att_x"),
     ("POST", "/api/v1/query"),
     ("POST", "/api/v1/secrets/rotate"),

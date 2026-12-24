@@ -82,16 +82,16 @@ function LineChartInner({ series, x, smoothing, percentiles, dots }: LineChartPr
         const b = byX.get(xVal);
         parts.push(`p50 ${formatChartValue(b?.p50 ?? raw)}`);
         if (b?.p25 != null && b?.p75 != null)
-          parts.push(`iqr ${formatChartValue(b.p25, true)}..${formatChartValue(b.p75, true)}`);
+          parts.push(`p25 ${formatChartValue(b.p25, true)}`, `p75 ${formatChartValue(b.p75, true)}`);
       } else if (smoothing > 0 && raw !== null && smoothed !== null) {
         parts.push(`ema ${formatChartValue(smoothed)}`, `raw ${formatChartValue(raw)}`);
       } else {
         parts.push(`val ${formatChartValue(raw)}`);
       }
       if (series.downsampled && mins[idx] !== null && maxs[idx] !== null && mins[idx] !== maxs[idx]) {
-        parts.push(`[${formatChartValue(mins[idx], true)}..${formatChartValue(maxs[idx], true)}]`);
+        parts.push(`min ${formatChartValue(mins[idx], true)}`, `max ${formatChartValue(maxs[idx], true)}`);
       }
-      setHoverBadge(hoverRef.current, parts.join(" · "));
+      setHoverBadge(hoverRef.current, parts);
     };
 
     return mountResponsiveUPlot(

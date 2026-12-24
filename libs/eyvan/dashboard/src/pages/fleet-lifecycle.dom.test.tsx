@@ -66,6 +66,8 @@ function renderPage(overrides: Partial<Parameters<typeof FleetPage>[0]> = {}) {
 afterEach(cleanup);
 
 function appliedFleets(): HTMLElement {
+  const tab = screen.getByRole("tab", { name: /^Fleets/ });
+  if (tab.getAttribute("aria-selected") !== "true") fireEvent.click(tab);
   return screen.getByRole("region", { name: "Applied fleets" });
 }
 
@@ -73,7 +75,7 @@ describe("applied fleets", () => {
   it("lists what is registered even when nothing is running", async () => {
     renderPage();
 
-    await waitFor(() => expect(appliedFleets()).toBeTruthy());
+    await within(appliedFleets()).findByText("laptop");
     const rows = within(appliedFleets()).getAllByRole("row").slice(1);
 
     expect(rows).toHaveLength(2);
@@ -160,7 +162,7 @@ describe("applied fleets", () => {
     });
 
     expect(screen.getByRole("alert").textContent).toContain("DELETE was rejected; fleet still enabled");
-    expect(within(appliedFleets()).queryByText(/pool\(s\) disabled/)).toBeNull();
+    expect(within(appliedFleets()).queryByText(/pools? disabled/)).toBeNull();
     expect(screen.queryByText(/inventory reloaded/)).toBeNull();
   });
 
@@ -171,14 +173,16 @@ describe("applied fleets", () => {
         cells: [
           {
             ...mockCells[0],
-            status: "degraded",
+            status: "unavailable",
             unavailableReason: reason,
             unavailableDetail: "Quota refused <script>alert(1)</script>",
           },
         ],
       });
       await waitFor(() => expect(screen.getByText(/Quota refused/)).toBeTruthy());
-      expect(document.querySelector(".cell-card-error script")).toBeNull();
+      expect(screen.getByText("The provider reported an error.")).toBeTruthy();
+      expect(screen.getByText(/Quota refused/).closest("details")?.open).toBe(false);
+      expect(document.querySelector(".fleet-cell-state script")).toBeNull();
     },
   );
 
@@ -227,7 +231,83 @@ describe("applied fleets", () => {
     expect(rows).toHaveLength(2);
     const acmeRow = rows.find((row) => row.textContent?.includes("acme-reserved"))!;
     const spotRow = rows.find((row) => row.textContent?.includes("spot-fleet"))!;
-    expect(acmeRow.textContent).toContain("acme-tpus · alice@example.com");
-    expect(spotRow.textContent).toContain("example-project-a · operator@example.com");
+    expect(acmeRow.textContent).toContain("acme-tpus alice@example.com");
+    expect(spotRow.textContent).toContain("example-project-a operator@example.com");
+  });
+
+  it("shows the unbounded ceiling as no limit and a real ceiling as a number", async () => {
+    renderPage();
+    const section = appliedFleets();
+    await within(section).findByText("laptop");
+    const row = (name: string) => within(section).getByText(name).closest("tr")!;
+    expect(row("research").textContent).toContain("No limit set");
+    expect(row("research").textContent).not.toContain("20,000");
+    expect(row("laptop").textContent).toContain("2 cells");
+  });
+
+  it("tells a stopped fleet's owner how to start it instead of offering Stop", async () => {
+    renderPage({
+      onStopFleet: vi.fn(async () => {}),
+      loadPools: async () => [{ ...POOLS[2], enabled: false, maxCells: 0 }],
+    });
+    const section = appliedFleets();
+    await within(section).findByText("How to start again");
+    expect(within(section).getByText("eyvan up --select laptop")).toBeTruthy();
+    expect(within(section).queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+});
+
+describe("fleet tabs", () => {
+  it("moves with the arrow, Home and End keys and links each tab to its panel", () => {
+    renderPage();
+    const tab = (name: RegExp) => screen.getByRole("tab", { name });
+    fireEvent.keyDown(tab(/^Cells/), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tab(/^Fleets/));
+    expect(tab(/^Fleets/).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tabpanel").id).toBe(tab(/^Fleets/).getAttribute("aria-controls"));
+    fireEvent.keyDown(tab(/^Fleets/), { key: "End" });
+    expect(document.activeElement).toBe(tab(/^Cost and speed/));
+    fireEvent.keyDown(tab(/^Cost and speed/), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(tab(/^Cells/));
+    fireEvent.keyDown(tab(/^Cells/), { key: "ArrowLeft" });
+    fireEvent.keyDown(tab(/^Cost and speed/), { key: "Home" });
+    expect(document.activeElement).toBe(tab(/^Cells/));
+  });
+
+  it("flags a problem on the tab that holds it while another tab is open", async () => {
+    renderPage({
+      loadPools: async () => {
+        throw new Error("pool-list-503");
+      },
+      loadLaunchLatency: async () => {
+        throw new Error("latency-503");
+      },
+    });
+    await screen.findByRole("tab", { name: /Fleets.*could not read capacity pools/ });
+    await screen.findByRole("tab", { name: /Cost and speed.*could not read launch latency/ });
+    expect(screen.getByRole("tab", { name: "Cells (0)" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("groups cells by region and explains a failed one under its state", () => {
+    const raw = "[ops@example.com] does not have permission to access projects instance [lab-1] (or it may not exist)";
+    renderPage({
+      cells: [
+        { ...mockCells[0], region: "us-east" },
+        {
+          ...mockCells[1],
+          region: "eu-west",
+          status: "deleting",
+          state: "deleting",
+          unavailableReason: "provider_error",
+          unavailableDetail: raw,
+        },
+      ],
+    });
+    expect(screen.getByRole("rowheader", { name: "us-east 1 cell" })).toBeTruthy();
+    expect(screen.getByRole("rowheader", { name: "eu-west 1 cell" })).toBeTruthy();
+    const state = screen.getByText("Failed, deleting").closest("td")!;
+    expect(state.textContent).toContain("ops@example.com cannot access lab-1. Grant access or use another account.");
+    expect(within(state).getByText(`provider_error: ${raw}`).closest("details")?.open).toBe(false);
+    expect(screen.getByRole("tab", { name: /Cells \(2\).*1 cell failed/ })).toBeTruthy();
   });
 });

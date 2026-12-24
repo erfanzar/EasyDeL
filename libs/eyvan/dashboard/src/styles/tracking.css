@@ -9,9 +9,7 @@
 }
 .chart-latest-value,
 .chart-mode-tag,
-.compare-run-swatch,
-.completion-card-actions,
-.completion-card-chars {
+.compare-run-swatch {
   flex: none;
 }
 .histogram-group-count {
@@ -24,7 +22,6 @@
   flex: none;
 }
 .charts-toolbar,
-.collab-activity-head,
 .collab-compare-bar,
 .collab-note-form-footer,
 .compare-top-row,
@@ -67,9 +64,6 @@
 .step-picker-popover {
   position: absolute;
 }
-.completion-card-rewards {
-  gap: 4px;
-}
 .research-card-facts,
 .reward-pills,
 .run-tags {
@@ -77,9 +71,6 @@
 }
 .experiments-feed-link {
   gap: 6px;
-}
-.completion-card-preview {
-  align-items: baseline;
 }
 .run-section-header {
   align-items: baseline;
@@ -137,8 +128,7 @@
 .tracking-item-list {
   gap: 1px;
 }
-.research-meters,
-.run-panels {
+.research-meters {
   gap: 16px;
 }
 .run-tab-panel:not([hidden]) {
@@ -147,14 +137,10 @@
 .media-caption {
   margin-top: 8px;
 }
-.completion-adv-neg {
-  color: var(--red);
-}
 .research-job-error {
   color: var(--red);
 }
 .collab-researcher-live,
-.completion-adv-pos,
 .completion-pass-badge,
 .completion-reward-pos,
 .experiment-live-count,
@@ -202,8 +188,7 @@
   background: var(--amber-soft);
 }
 .collab-checkbox-field,
-.compare-diff-toggle,
-.completion-matrix-row {
+.compare-diff-toggle {
   cursor: pointer;
 }
 .step-picker-range {
@@ -221,9 +206,6 @@
 .run-tab-count,
 .tracking-clear-inline {
   margin-left: 6px;
-}
-.experiments-feed-link .collab-live-dot {
-  margin-top: 6px;
 }
 .step-picker-dot-ok {
   background: var(--ok);
@@ -255,9 +237,6 @@
 }
 .research-card-link {
   align-self: flex-start;
-}
-.completion-card-body.completion-response {
-  user-select: text;
 }
 .tracking-table-pagination {
   gap: 10px 14px;
@@ -311,9 +290,6 @@
 }
 .tracking-row-dialog-title {
   gap: 8px 10px;
-}
-.collab-activity-head {
-  gap: 8px 12px;
 }
 .tracking-row-field-header {
   gap: 8px 12px;
@@ -381,9 +357,6 @@
 .tracking-toolbar {
   gap: 14px 20px;
 }
-.collab-researcher-chip-active {
-  background: var(--accent-soft);
-}
 .step-picker-chip-active,
 .step-picker-mode-active,
 .step-picker-quick-active {
@@ -391,9 +364,6 @@
 }
 .experiments-feed-link {
   font-weight: 600;
-}
-.collab-researcher-chip-active {
-  color: var(--text);
 }
 .experiments-feed-link {
   align-items: flex-start;
@@ -467,17 +437,11 @@
 .compare-delta-good {
   color: var(--ok);
 }
-.collab-live-dot {
-  background: var(--ok);
-}
 .experiment-card-title {
   font-size: var(--text-md);
 }
 .run-stats dd {
   font-size: var(--text-xl);
-}
-.completion-matrix-wrap {
-  background: var(--surface);
 }
 .rollout-pagination {
   gap: 8px;
@@ -564,13 +528,9 @@
   height: 16px;
   min-width: 18px;
 }
-.collab-live-dot {
-  flex: none;
-}
 .run-tag-overflow {
   flex: none;
 }
-.run-panels,
 .run-chart-grid {
   background: transparent;
 }
@@ -778,6 +738,30 @@
 }
 .run-stats dt {
   order: 2;
+}
+.panel > .run-stats {
+  padding: var(--space-4);
+}
+
+/* Config and summary values: each value starts next to its name, in line with the panel title */
+.run-json-panel .run-kv,
+.run-json-panel .run-kv-filter {
+  padding: var(--space-3) var(--space-4);
+}
+.run-json-panel .run-kv > div {
+  grid-template-columns: minmax(0, min(40%, 22rem)) minmax(0, 1fr);
+}
+.run-json-panel .run-kv dd {
+  text-align: left;
+}
+/* Panel headers use 10px side padding at this width */
+@media (max-width: 820px) {
+  .panel > .run-stats,
+  .run-json-panel .run-kv,
+  .run-json-panel .run-kv-filter,
+  .run-json-panel .run-panel-empty {
+    padding-inline: 10px;
+  }
 }
 
 /* Chart grid: one region, cells separated by spacing, title + latest value on one line */
@@ -1077,13 +1061,11 @@
 
 /* Tables in tracking routes size to their region instead of a fixed 920-980px floor */
 .data-table:is(.runs-table, .experiments-table, .leaderboard-table, .compare-summary-table, .compare-config-table),
-.run-tab-panel .data-table,
-.data-table.completion-matrix-table {
+.run-tab-panel .data-table {
   min-width: 0;
   width: 100%;
 }
 :is(.runs-table, .experiments-table, .leaderboard-table, .compare-summary-table, .compare-config-table) td,
-.completion-matrix-table td,
 .run-tab-panel .data-table td {
   max-width: none;
   overflow-wrap: anywhere;
@@ -1105,37 +1087,8 @@
 .compare-config-table td {
   word-break: break-word;
 }
-.completion-matrix-table .reward-pills {
-  flex-wrap: wrap;
-}
-.completion-matrix-table th,
-.completion-matrix-table td.numeric {
-  white-space: normal;
-}
-.completion-matrix-table th {
-  line-height: var(--lh-tight);
-}
 .run-name-cell .run-name-row {
   flex-wrap: wrap;
-}
-.completion-card-preview .completion-card-preview-text {
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  display: -webkit-box;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  text-overflow: clip;
-  white-space: normal;
-}
-
-/* Live runs strip: plain text, no pills */
-.collab-live-run-meta {
-  color: var(--text-3);
-  font-size: var(--fs-1);
-  gap: var(--space-3);
-}
-.collab-live-metric {
-  font-family: var(--sans);
 }
 
 /* Leaderboard */
@@ -1263,4 +1216,202 @@
   align-items: center;
   display: inline-flex;
   gap: var(--space-1);
+}
+
+/* Runs list: first-run guide and the "most recent" limit note */
+.runs-first > p {
+  color: var(--text-2);
+  line-height: var(--lh-body);
+  margin: 0;
+  max-width: 72ch;
+  padding: var(--space-3) var(--space-4);
+}
+.runs-first-code {
+  background: var(--surface-inset);
+  border-radius: var(--radius-2);
+  color: var(--text-1);
+  font-family: var(--mono);
+  font-size: var(--fs-2);
+  line-height: var(--lh-body);
+  margin: 0 var(--space-4);
+  overflow-x: auto;
+  padding: var(--space-3) var(--space-4);
+}
+.runs-limit-note {
+  align-items: center;
+  color: var(--text-2);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-2);
+  gap: var(--space-2) var(--space-4);
+  justify-content: space-between;
+  padding: var(--space-3) var(--space-4);
+}
+
+/* Run header: main metric first, experiment shown once with a way to change it */
+.run-facts .run-main-metric dd {
+  font-size: var(--fs-5);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+}
+.run-experiment {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+}
+.run-experiment .run-experiment-change {
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.run-experiment .run-experiment-change:hover {
+  color: var(--accent);
+}
+.run-config .run-kv-scroll {
+  max-height: none;
+}
+
+/* Data loss: stated above the data it affects */
+.run-dropped-banner {
+  align-items: baseline;
+  border-radius: var(--radius-2);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-2);
+  gap: var(--space-1) var(--space-4);
+}
+.chart-warning {
+  color: var(--warning);
+  font-size: var(--fs-1);
+  margin: 0 0 var(--space-2);
+}
+.line-chart-hover > span + span {
+  margin-left: var(--space-2);
+}
+
+/* Rollout list rows */
+.rollout-item-list button {
+  align-items: stretch;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+.rollout-item-facts {
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-2);
+  gap: 2px var(--space-3);
+}
+.rollout-item-source {
+  color: var(--text-3);
+  font-size: var(--fs-1);
+}
+
+/* Responses: one table, each row opens to the full text */
+.completion-table-wrap {
+  container-type: inline-size;
+}
+.completion-table .completion-row {
+  cursor: pointer;
+}
+.completion-table .completion-row-open td {
+  background: var(--surface-2);
+  border-bottom-color: transparent;
+}
+.completion-toggle {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-1);
+  color: var(--text-1);
+  cursor: pointer;
+  display: inline-flex;
+  font: inherit;
+  gap: var(--space-1);
+  padding: 2px var(--space-1);
+}
+.completion-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.completion-preview {
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-1);
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.completion-row-facts {
+  align-items: center;
+  color: var(--text-3);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-1);
+  gap: 2px var(--space-3);
+  margin-top: 2px;
+}
+.completion-table .reward-pills {
+  flex-wrap: wrap;
+}
+.completion-table :is(th, td.numeric) {
+  line-height: var(--lh-tight);
+  white-space: normal;
+}
+.completion-table .completion-detail-row > td {
+  background: var(--surface-2);
+  cursor: auto;
+  padding: 0 var(--space-4) var(--space-4);
+  white-space: normal;
+}
+.completion-detail-actions {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: flex-end;
+  padding-bottom: var(--space-2);
+}
+.completion-detail-row .completion-response {
+  max-width: none;
+  min-width: 0;
+  user-select: text;
+}
+@container (max-width: 640px) {
+  .completion-table,
+  .completion-table tbody,
+  .completion-table .completion-detail-row,
+  .completion-table .completion-detail-row > td {
+    display: block;
+  }
+  .completion-table thead {
+    display: none;
+  }
+  .completion-table .completion-row {
+    border-bottom: 1px solid var(--border-subtle);
+    display: grid;
+    gap: var(--space-2) var(--space-3);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: var(--space-3);
+  }
+  .completion-table .completion-row > td {
+    border: 0;
+    height: auto;
+    padding: 0;
+    text-align: left;
+  }
+  .completion-table .completion-row > td:nth-child(-n + 3) {
+    grid-column: 1 / -1;
+  }
+  .completion-table .completion-row > td:nth-child(n + 3)::before {
+    color: var(--text-3);
+    content: attr(data-label);
+    display: block;
+    font-family: var(--sans);
+    font-size: var(--fs-1);
+  }
+  .completion-table .completion-row-open,
+  .completion-table .completion-row-open > td {
+    background: var(--surface-2);
+  }
 }

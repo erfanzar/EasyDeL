@@ -6,6 +6,7 @@
 import { AlertCircle, AlertTriangle, CheckCircle2, Code2, Columns2, GitFork, LoaderCircle } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
+import { inferShapeChips } from "../../lib/format";
 import type * as T from "../../types";
 import * as U from "../ui";
 import { EasyDeLExtensionsInspector } from "./EasyDeLExtensionsInspector";
@@ -15,6 +16,8 @@ import { EasyDeLPipelineGraph, nodeIdForIssuePath, type WorkflowNodeId } from ".
 import { EasyDeLTrainerInspector } from "./EasyDeLTrainerInspector";
 import { Alert, pairs, type Path, plural } from "./inspectorFields";
 import { quantizationControls } from "./quantization";
+import { ReplacePrompt } from "./ReplacePrompt";
+import { WORKFLOW_MODES, workflowModeLabel } from "./workflowModes";
 import * as Y from "./yamlSync";
 
 export type StudioViewMode = "graph" | "split" | "raw";
@@ -46,9 +49,6 @@ export interface EasyDeLWorkflowEditorProps {
   actions?: ReactNode;
 }
 
-const MODES = pairs(
-  "sft=SFT|preference=Preference|online_rl=Online RL|agent_flow=AgentFlow|distillation=Distillation|reward=Reward|eval=Eval|serve=eSurge Serve|custom=Custom",
-) as Array<[T.EasyDeLWorkflowMode, string]>;
 const VIEWS = [
   ["graph", "Graph", undefined, GitFork],
   ["split", "Split", undefined, Columns2],
@@ -115,14 +115,18 @@ function collectErrors(
   return list;
 }
 
+/** Whether the server has checked the config that is on screen. `idle` means there is no server to ask. */
+type CheckState = "idle" | "pending" | "done" | "failed";
+
 function computeHealth(
+  check: CheckState,
   sizing: T.EasyDeLValidateResponse["sizing"] | undefined,
   hardware: T.WorkflowHardwareTemplate,
   errN: number,
   warnN: number,
 ) {
   const hw = sizing?.selected_hardware;
-  const chips = hw?.chips ?? sizing?.total_chips ?? Y.inferShapeChips(hardware.shape, hardware.pods);
+  const chips = hw?.chips ?? sizing?.total_chips ?? inferShapeChips(hardware.shape, hardware.pods);
   const est = sizing?.estimate?.total_gib ?? sizing?.estimated_hbm_gib;
   const avail = hw?.total_hbm_gib ?? sizing?.available_hbm_gib;
   const fits = hw ? hw.fits : typeof sizing?.fits === "boolean" ? sizing.fits : undefined;
@@ -130,14 +134,14 @@ function computeHealth(
     typeof est !== "number"
       ? ""
       : `, est. ${Math.round(est)}${typeof avail === "number" ? ` / ${Math.round(avail)}` : ""} GiB HBM${typeof avail === "number" && fits === false ? " (exceeds HBM)" : ""}`;
-  const [cls, Icon] = errN
-    ? ["wf-health-pill-error", AlertCircle]
-    : warnN || fits === false
-      ? ["wf-health-pill-warn", AlertTriangle]
-      : ["wf-health-pill-ok", CheckCircle2];
   const tail = `${chips ? `, ${chips} chips` : ""}${hbm}`;
-  const text = errN ? plural(errN, "error") : warnN ? `${plural(warnN, "warning")}${tail}` : `Ready${tail}`;
-  return { cls, Icon, text };
+  if (errN) return { cls: "wf-health-pill-error", Icon: AlertCircle, text: plural(errN, "error") };
+  const warn = (text: string) => ({ cls: "wf-health-pill-warn", Icon: AlertTriangle, text });
+  if (warnN) return warn(`${plural(warnN, "warning")}${tail}`);
+  if (check === "pending") return { cls: "", Icon: LoaderCircle, text: "Checking the config" };
+  if (check === "failed") return warn("Couldn't check this config");
+  if (fits === false) return warn(`May not fit${tail}`);
+  return { cls: "wf-health-pill-ok", Icon: CheckCircle2, text: `Ready${tail}` };
 }
 
 export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
@@ -150,10 +154,15 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   const [quickAdd, setQuickAdd] = useState<{ kind: "package" | "hook"; n: number } | null>(null);
   const [rawText, setRawText] = useState(yaml);
   const [parseErr, setParseErr] = useState<Y.YamlParseError | null>(null);
-  const [serverVal, setServerVal] = useState<T.EasyDeLValidateResponse | null>(null);
-  const [validating, setValidating] = useState(false);
+  const [checked, setChecked] = useState<{
+    request: T.EasyDeLValidateRequest;
+    response: T.EasyDeLValidateResponse | null;
+  } | null>(null);
   const [showIssues, setShowIssues] = useState(false);
   const [jsonInvalid, setJsonInvalid] = useState(false);
+  // The YAML as it was opened, loaded or last filled in by a template: anything else is the user's own work.
+  const [baseYaml, setBaseYaml] = useState(yaml);
+  const [pendingMode, setPendingMode] = useState<T.EasyDeLWorkflowMode | null>(null);
 
   const lastYamlRef = useRef(yaml);
   useEffect(() => {
@@ -161,25 +170,37 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
     lastYamlRef.current = yaml;
     setRawText(yaml);
     setParseErr(null);
+    setBaseYaml(yaml);
+    setPendingMode(null);
   }, [yaml]);
 
   const secrets = useMemo(() => Y.scanClientSecrets(cfg, env, rt), [cfg, env, rt]);
+  // Only the result for this exact input can supply issues or sizing, even during the debounce.
+  const request = useMemo(
+    () =>
+      validateWorkflow && !parseErr
+        ? { elarge_yaml: yaml, runtime: rt, hardware: hw, environment: env, secret_mounts: draft.secretMounts }
+        : null,
+    [draft.secretMounts, env, hw, parseErr, rt, validateWorkflow, yaml],
+  );
+  const serverVal = checked?.request === request ? checked.response : undefined;
+  const check: CheckState = !request ? "idle" : serverVal === undefined ? "pending" : serverVal ? "done" : "failed";
   useEffect(() => {
-    if (!validateWorkflow || parseErr) return;
+    if (!validateWorkflow || !request) return;
     const ctrl = new AbortController();
-    const timer = globalThis.setTimeout(() => {
-      setValidating(true);
-      const req = { elarge_yaml: yaml, runtime: rt, hardware: hw, environment: env, secret_mounts: draft.secretMounts };
-      validateWorkflow(req, ctrl.signal)
-        .then((r) => !ctrl.signal.aborted && setServerVal(r))
-        .catch(() => {})
-        .finally(() => !ctrl.signal.aborted && setValidating(false));
+    const timer = globalThis.setTimeout(async () => {
+      try {
+        const response = await validateWorkflow(request, ctrl.signal);
+        if (!ctrl.signal.aborted) setChecked({ request, response });
+      } catch {
+        if (!ctrl.signal.aborted) setChecked({ request, response: null });
+      }
     }, 400);
     return () => {
       globalThis.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [draft.secretMounts, env, hw, parseErr, rt, validateWorkflow, yaml]);
+  }, [request, validateWorkflow]);
 
   const errs = useMemo(() => {
     const { issues } = quantizationControls(cfg, catalog);
@@ -219,10 +240,14 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   };
   const delPath = (p: Path) => commit(Y.deleteAtPath(cfg, p), Y.deleteYamlPath(yaml, p));
   const applyMode = (nextMode: T.EasyDeLWorkflowMode) => {
-    if (readOnly) return;
     const tpl = Y.templateForMode(nextMode, catalog);
-    commit(tpl, `${Y.serializeYaml(tpl)}\n`, { mode: nextMode });
+    const text = `${Y.serializeYaml(tpl)}\n`;
+    commit(tpl, text, { mode: nextMode });
+    setBaseYaml(text);
+    setPendingMode(null);
   };
+  const chooseMode = (nextMode: T.EasyDeLWorkflowMode) =>
+    yaml !== baseYaml || parseErr ? setPendingMode(nextMode) : applyMode(nextMode);
   const onRawChange = (nextText: string) => {
     setRawText(nextText);
     // Debounce server validation, not the source of truth for split-view edits.
@@ -251,6 +276,10 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
       }
     });
   };
+  const showNode = (node: WorkflowNodeId) => {
+    if (viewMode === "raw") setViewMode("graph");
+    selectNode(node);
+  };
   const openQuick = (node: WorkflowNodeId, kind: "package" | "hook") => {
     selectNode(node);
     setQuickAdd((p) => ({ kind, n: (p?.n ?? 0) + 1 }));
@@ -262,8 +291,9 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   };
 
   const launcher = props.previewLauncherPython ?? buildLocalLauncherPreview(rt);
-  const health = computeHealth(serverVal?.sizing, hw, errs.length, warns.length);
-  const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly: readOnly || !!parseErr };
+  const health = computeHealth(check, serverVal?.sizing, hw, errs.length, warns.length);
+  const needsHardware = !errs.length && !(hw.fleet && hw.shape);
+  const shared = { config: cfg, catalog, onSetPath: setPath, onDeletePath: delPath, readOnly };
   const infra = { hardware: hw, tracking: draft.tracking, secretMounts: draft.secretMounts };
   const rawTabs: Array<[RawCodeTab, string]> = [
     ["yaml", "eLarge YAML"],
@@ -272,7 +302,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
   ];
   const healthContent = (
     <>
-      {U.ico(validating ? LoaderCircle : health.Icon, 12, validating ? "spin" : undefined)}
+      {U.ico(check === "pending" ? LoaderCircle : health.Icon, 12, check === "pending" ? "spin" : undefined)}
       {health.text}
     </>
   );
@@ -285,12 +315,23 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
     <div className="wf-studio" data-testid="easydel-workflow-editor">
       <div className="wf-studio-topbar">
         {!readOnly &&
-          U.sel("Template", mode, (value) => applyMode(value as T.EasyDeLWorkflowMode), MODES, {
+          U.sel("Template", mode, (value) => chooseMode(value as T.EasyDeLWorkflowMode), WORKFLOW_MODES, {
             aria: "Workflow preset",
             cls: "wf-template-select",
           })}
         <div className="wf-studio-controls">
           {U.segmented("Editor view mode", viewMode, setViewMode, VIEWS)}
+          {needsHardware && (
+            <button
+              type="button"
+              data-testid="wf-needs-hardware"
+              className="wf-health-pill wf-health-pill-warn"
+              onClick={() => showNode("infra")}
+            >
+              {U.ico(AlertTriangle, 12)}
+              Choose hardware to launch
+            </button>
+          )}
           {warns.length > 0 ? (
             <button
               type="button"
@@ -301,7 +342,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
             >
               {healthContent}
             </button>
-          ) : (
+          ) : needsHardware ? null : (
             <span role="status" data-testid="wf-health-pill" className={`wf-health-pill ${health.cls}`}>
               {healthContent}
             </span>
@@ -309,6 +350,14 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
           {props.actions}
         </div>
       </div>
+
+      {pendingMode && (
+        <ReplacePrompt
+          source={`the ${workflowModeLabel(pendingMode)} template`}
+          onKeep={() => setPendingMode(null)}
+          onReplace={() => applyMode(pendingMode)}
+        />
+      )}
 
       {(showIssues || errs.length > 0) && (errs.length > 0 || warns.length > 0) && (
         <div className="wf-issues-banner" role="region" aria-label="Validation findings">
@@ -318,10 +367,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 <code className="wf-issue-path">{i.path}</code>
                 <span>{i.message}</span>
               </>,
-              () => {
-                if (viewMode === "raw") setViewMode("graph");
-                selectNode(nodeIdForIssuePath(i.path));
-              },
+              () => showNode(nodeIdForIssuePath(i.path)),
               `wf-issue-row wf-issue-${kind}`,
               { key: `${kind}-${idx}`, icon: kind === "error" ? AlertCircle : AlertTriangle, size: 13 },
             ),
@@ -353,7 +399,7 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 <span className="wf-raw-hint">
                   {rawTab === "python"
                     ? "Auto-generated Python launcher (read-only)"
-                    : "Lossless two-way sync · preserves YAML comments & unknown keys"}
+                    : "Edits sync both ways. Comments and unknown keys are kept."}
                 </span>
               </div>
               {parseErr && rawTab !== "python" && (
@@ -393,25 +439,28 @@ export function EasyDeLWorkflowEditor(props: EasyDeLWorkflowEditorProps) {
                 onJsonInvalidChange={setJsonInvalid}
               />
             )}
-            {(selectedNode === "model" || selectedNode === "data") && (
-              <EasyDeLModelAndDataInspector focusSection={selectedNode} runtime={rt} {...shared} />
-            )}
-            {selectedNode === "train" && (
-              <EasyDeLTrainerInspector runtime={rt} loadTrainerSchema={props.loadTrainerSchema} {...shared} />
-            )}
-            {(selectedNode === "stage2" || selectedNode === "infra") && (
-              <EasyDeLInfraAndRuntimeInspector
-                focusSection={selectedNode}
-                shapes={props.shapes ?? []}
-                environment={env}
-                {...infra}
-                {...shared}
-                onChangeHardware={(hardware) => patch({ hardware })}
-                onChangeTracking={(tracking) => patch({ tracking })}
-                onChangeEnvironment={(environment) => patch({ environment })}
-                onChangeSecretMounts={(secretMounts) => patch({ secretMounts })}
-              />
-            )}
+            {/* These fields write into the YAML, so they are locked while it does not parse. */}
+            <fieldset className="wf-inspector-lock" disabled={parseErr !== null}>
+              {(selectedNode === "model" || selectedNode === "data") && (
+                <EasyDeLModelAndDataInspector focusSection={selectedNode} runtime={rt} {...shared} />
+              )}
+              {selectedNode === "train" && (
+                <EasyDeLTrainerInspector runtime={rt} loadTrainerSchema={props.loadTrainerSchema} {...shared} />
+              )}
+              {(selectedNode === "stage2" || selectedNode === "infra") && (
+                <EasyDeLInfraAndRuntimeInspector
+                  focusSection={selectedNode}
+                  shapes={props.shapes ?? []}
+                  environment={env}
+                  {...infra}
+                  {...shared}
+                  onChangeHardware={(hardware) => patch({ hardware })}
+                  onChangeTracking={(tracking) => patch({ tracking })}
+                  onChangeEnvironment={(environment) => patch({ environment })}
+                  onChangeSecretMounts={(secretMounts) => patch({ secretMounts })}
+                />
+              )}
+            </fieldset>
           </aside>
         )}
       </div>

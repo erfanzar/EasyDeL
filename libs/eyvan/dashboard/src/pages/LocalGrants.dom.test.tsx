@@ -8,7 +8,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, expect, it, vi } from "vitest";
 import { EyvanApiClient } from "../api/client";
 import { setTeamState } from "../auth/oidc";
-import { UsersPage } from "./UsersPage";
+import { TeamPage } from "./TeamPage";
 
 const path = "/api/v1/team/local-grants";
 const spec = {
@@ -53,10 +53,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
   setTeamState(false, false);
 });
-function setup(admin = true) {
+function setup(admin = true, shapesError = false) {
   setTeamState(true, true);
   const client = new EyvanApiClient("/api/v1", false, { orgId: "lab", projectId: "train" });
   const state = {
+    shapesError,
     actor: "root",
     fail: false,
     previewError: false,
@@ -68,8 +69,12 @@ function setup(admin = true) {
   const calls: RequestInit[] = [];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     if (url.endsWith("/users")) return Response.json({ users: [{ subject: "alice" }] });
-    if (url.endsWith("/tokens")) return Response.json({ tokens: [] });
-    if (url.endsWith("/invites")) return Response.json({ invites: [] });
+    if (url.startsWith("/api/v1/capacity?"))
+      return state.shapesError
+        ? Response.json({ detail: "down" }, { status: 503 })
+        : Response.json({
+            pools: [{ enabled: true, fleet: "east", pool: "p1", accelerator_type: "v5", region: "r1" }],
+          });
     if (!url.startsWith(path) && !url.startsWith("/api/v1/session")) return Response.json(null);
     calls.push(init);
     if (url.startsWith("/api/v1/session"))
@@ -90,21 +95,23 @@ function setup(admin = true) {
       replayed: true,
     });
   });
-  render(<UsersPage client={client} canAdminister={admin} defaultOrg="lab" defaultProject="train" />);
+  render(<TeamPage client={client} canAdminister={admin} defaultOrg="lab" defaultProject="train" tab="grants" />);
   return { state, previews, writes, calls };
 }
-async function select() {
+async function select(shapesError = false) {
   await screen.findByRole("option", { name: "alice" });
-  change("Grant subject", "alice");
-  await screen.findByText(/g1 · revision/);
+  change("User", "alice");
+  await screen.findByText("g1");
+  if (!shapesError) await screen.findByRole("option", { name: "east" });
 }
-async function fill() {
-  await select();
+async function fill(shapesError = false) {
+  await select(shapesError);
+  if (shapesError) await waitFor(() => expect(screen.getByLabelText("Fleet").tagName).toBe("INPUT"));
   for (const [field, value] of Object.entries({
     Fleet: "east",
     Shape: "v5",
     Reason: "deadline",
-    "TPU quota delta": "8",
+    "Extra TPU units": "8",
     "Priority ceiling": "0",
     "Starts (UTC)": "2099-01-01T00:00",
     "Expires (UTC)": "2099-01-08T00:00",
@@ -120,6 +127,19 @@ it("shows projected limits and unchanged checks", async () => {
     expect(screen.getByRole("rowheader", { name: label })).toBeTruthy();
   expect(screen.getByText(/Unchanged checks: submit/)).toBeTruthy();
   expect(screen.getByText(/Effective at:/)).toBeTruthy();
+});
+it("offers only shapes from the chosen fleet, and typed fields when the list cannot be read", async () => {
+  setup();
+  await select();
+  expect(screen.queryByRole("option", { name: "v5" })).toBeNull();
+  change("Fleet", "east");
+  expect(screen.getByRole("option", { name: "v5" })).toBeTruthy();
+  cleanup();
+  const { previews } = setup(true, true);
+  await fill(true);
+  await click("Review grant");
+  await screen.findByRole("button", { name: "Issue grant" });
+  expect(previews).toEqual([spec]);
 });
 it.each([
   { ...preview(), vetoes: ["Fleet is not allowed for this account"] },
@@ -225,7 +245,7 @@ it("keeps uncertain writes separate by admin when reselecting a grant subject", 
     await click("Review grant");
     await click("Issue grant");
     await screen.findByRole("alert");
-    change("Grant subject", "");
+    change("User", "");
   }
   checkRetry([writes[0], writes[2]]);
   const keys = writes.map((w) => new Headers(w.headers).get("Idempotency-Key"));
@@ -233,8 +253,8 @@ it("keeps uncertain writes separate by admin when reselecting a grant subject", 
 });
 it("hides grants from non-admins", async () => {
   const { calls } = setup(false);
-  await screen.findByRole("region", { name: "My API tokens" });
-  expect(screen.queryByLabelText("Grant subject")).toBeNull();
+  await screen.findByText(/Only fleet admins can manage the team/);
+  expect(screen.queryByLabelText("User")).toBeNull();
   expect(calls).toHaveLength(0);
 });
 it("reviews the exact spec, resets edits, retries with the same cookie-only key", async () => {
@@ -273,10 +293,10 @@ it("requires a reason and a benefit but accepts a priority-only grant", async ()
   await click("Review grant");
   await screen.findByText(/reason are required/);
   change("Reason", "deadline");
-  change("TPU quota delta", "");
+  change("Extra TPU units", "");
   change("Priority ceiling", "");
   await click("Review grant");
-  await screen.findByText(/positive whole TPU/);
+  await screen.findByText(/positive whole number of extra TPU units/);
   expect(previews).toHaveLength(0);
   change("Priority ceiling", "1000");
   await click("Review grant");

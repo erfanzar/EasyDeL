@@ -39,6 +39,9 @@ export interface LogViewerProps {
   attemptNotice: string | null;
   droppedCount: number;
   bufferLimit: number;
+  /** Set when the snapshot request failed, so an outage does not look like a quiet job. */
+  loadError?: string;
+  onRetryLoad?: () => void;
 }
 
 function AnsiMessage({ text }: { text: string }) {
@@ -101,6 +104,8 @@ export function LogViewer({
   attemptNotice,
   droppedCount,
   bufferLimit,
+  loadError,
+  onRetryLoad,
 }: LogViewerProps) {
   const [st, patch] = U.usePatch({
     q: "",
@@ -281,6 +286,8 @@ export function LogViewer({
         </div>
       </div>
 
+      {!following &&
+        U.errCard(loadError, "Couldn't load logs", { title: "Couldn't load logs", wrap: true, retry: onRetryLoad })}
       {U.errCard(followError, "Log stream interrupted", { wrap: true })}
       {attemptNotice && (
         <div className="log-notice">
@@ -400,7 +407,9 @@ export function LogViewer({
                   ? "Following. This attempt has not printed anything yet."
                   : "Connecting to the log stream…"
                 : entries.length === 0
-                  ? "No log output captured yet."
+                  ? loadError
+                    ? "Logs are unavailable until they load."
+                    : "No log output captured yet."
                   : "No log entries match this filter."}
               {hasActiveFilters &&
                 entries.length > 0 &&
@@ -434,7 +443,7 @@ export function LogViewer({
         </span>
         {following ? (
           <span>Buffer holds the last {bufferLimit.toLocaleString()} lines of this attempt</span>
-        ) : followAvailable ? (
+        ) : followAvailable && !loadError ? (
           <span>Showing the snapshot from page load. Choose Follow to stream live output.</span>
         ) : null}
       </div>

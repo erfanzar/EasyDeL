@@ -213,7 +213,7 @@ def _run_identity(run: dict[str, tp.Any] | None) -> tuple[str | None, str | None
 
 _EVAL_COPY_FIELDS = tuple(
     "workload_id name state submitted_by fleet shape pods spend_usd duration_seconds "
-    "inference_workflow_id inference_workflow_name workflow_id".split()
+    "inference_workflow_id inference_workflow_name workflow_id model".split()
 )
 _LAUNCH_COPY_FIELDS = ("workload_state", "workload_spend_usd", "workload_duration_seconds", "workload_cell_id")
 _SUMMARY_COPY_FIELDS = (

@@ -721,6 +721,8 @@ export function AssistantDock({
   const loading = providers === null,
     unconfigured = !loading && available.length === 0,
     showingHistory = st.view === "history" && st.tab === "chat",
+    // Without a provider there is nothing to chat with, so only an open conversation keeps these controls.
+    chatControls = current !== null || items.length > 0 || showingHistory,
     chatTitle = st.title?.trim() || (items.length ? "Untitled chat" : "New conversation");
 
   return (
@@ -759,42 +761,45 @@ export function AssistantDock({
         <div className="dock-header-row">
           <h2 className="dock-title">Assistant</h2>
           <span className="dock-header-actions">
-            {U.btn(
-              "New chat",
-              () => {
-                resetConversation();
-                patch({ input: "", tab: "chat", view: "chat" });
-                textareaRef.current?.focus();
-              },
-              { v: "g", cls: "dock-action", icon: Ic.SquarePen, size: 14, title: "Start a new chat" },
-            )}
+            {chatControls &&
+              U.btn(
+                "New chat",
+                () => {
+                  resetConversation();
+                  patch({ input: "", tab: "chat", view: "chat" });
+                  textareaRef.current?.focus();
+                },
+                { v: "g", cls: "dock-action", icon: Ic.SquarePen, size: 14, title: "Start a new chat" },
+              )}
             {U.btn(null, close, { v: "i", icon: Ic.X, size: 16, aria: "Close assistant", title: "Close (Esc)" })}
           </span>
         </div>
-        <div className="dock-header-row dock-header-tools">
-          <button
-            type="button"
-            className="dock-conv-button"
-            aria-label="Chat history"
-            aria-pressed={showingHistory}
-            title={showingHistory ? "Back to the conversation" : `${chatTitle}: open saved chats`}
-            onClick={() => patch({ tab: "chat", view: showingHistory ? "chat" : "history" })}
-          >
-            {U.ico(Ic.History, 14)}
-            <span className="dock-conv-title">{showingHistory ? "Saved chats" : chatTitle}</span>
-            {U.ico(showingHistory ? Ic.ChevronUp : Ic.ChevronDown, 12)}
-          </button>
-          {current && (
-            <ModelPicker
-              providers={available}
-              current={current}
-              onChoose={(c) => {
-                setSelection(c);
-                safeStore(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(c)), undefined);
-              }}
-            />
-          )}
-        </div>
+        {chatControls && (
+          <div className="dock-header-row dock-header-tools">
+            <button
+              type="button"
+              className="dock-conv-button"
+              aria-label="Chat history"
+              aria-pressed={showingHistory}
+              title={showingHistory ? "Back to the conversation" : `${chatTitle}: open saved chats`}
+              onClick={() => patch({ tab: "chat", view: showingHistory ? "chat" : "history" })}
+            >
+              {U.ico(Ic.History, 14)}
+              <span className="dock-conv-title">{showingHistory ? "Saved chats" : chatTitle}</span>
+              {U.ico(showingHistory ? Ic.ChevronUp : Ic.ChevronDown, 12)}
+            </button>
+            {current && (
+              <ModelPicker
+                providers={available}
+                current={current}
+                onChoose={(c) => {
+                  setSelection(c);
+                  safeStore(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(c)), undefined);
+                }}
+              />
+            )}
+          </div>
+        )}
       </header>
       {teamMode &&
         U.segTabs("Assistant views", st.tab, (tab) => patch({ tab }), DOCK_TABS, "tabs dock-tabs", "tab-active")}

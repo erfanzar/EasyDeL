@@ -8,10 +8,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api/client";
 import { VisIcon } from "../components/TrackingMeta";
 import * as U from "../components/ui";
-import { formatRelativeTime } from "../lib/format";
+import { formatDurationSeconds, formatRelativeTime } from "../lib/format";
 import { formatChartValue } from "../lib/metricGrouping";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
+import "../styles/analysis.css";
+
+/** Time to target. Short times keep their seconds, because speedruns are ranked on them. */
+export const formatTargetTime = (seconds: number) =>
+  seconds < 600 ? `${Math.round(seconds)} s` : formatDurationSeconds(seconds);
 
 export interface ExperimentFormModalProps {
   open: boolean;
@@ -23,7 +28,7 @@ export interface ExperimentFormModalProps {
 const initForm = (i?: T.ExperimentRecord | null) => ({
   name: i?.name ?? "",
   subject: i?.subject ?? "",
-  kind: (i?.kind ?? "speedrun") as T.ExperimentKind,
+  kind: (i?.kind ?? "experiment") as T.ExperimentKind,
   metricKey: i?.metric_key ?? "",
   goal: (i?.goal ?? "min") as T.ExperimentGoal,
   targetValue: i?.target_value != null ? String(i.target_value) : "",
@@ -35,12 +40,12 @@ const initForm = (i?: T.ExperimentRecord | null) => ({
 });
 
 const KIND_OPTS = [
-  ["speedrun", "Speedrun (timed target leaderboard)"],
-  ["experiment", "Experiment (collaborative sweep)"],
+  ["experiment", "Best value"],
+  ["speedrun", "Time to reach a target (speedrun)"],
 ] as const;
 const GOAL_OPTS = [
-  ["min", "Minimize (lower is better)"],
-  ["max", "Maximize (higher is better)"],
+  ["min", "Lower is better"],
+  ["max", "Higher is better"],
 ] as const;
 const MODAL_VIS_OPTS = [
   ["team", "Team (all project members)"],
@@ -71,7 +76,7 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
     label: string,
     key: keyof typeof form,
     ph: string,
-    extra?: { required?: boolean; inputMode?: "decimal" },
+    extra?: { required?: boolean; inputMode?: "decimal"; hint?: string },
   ) =>
     U.inp(label, form[key], (v) => patch({ [key]: v } as Partial<typeof form>), {
       type: "text",
@@ -82,22 +87,28 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
   const sel = <K extends "kind" | "goal" | "visibility">(label: string, key: K, opts: readonly U.SelectOpt[]) =>
     U.fieldSel(label, form[key], (v) => patch({ [key]: v } as Partial<typeof form>), opts, { disabled: save.busy });
 
+  const speedrun = form.kind === "speedrun";
+  // The plane ranks by time whenever a target is stored, so a saved target stays visible and editable.
+  const showTarget = speedrun || initial?.target_value != null;
+
   const submit = async () => {
     const name = form.name.trim();
     if (!name) return save.setError("Name is required.");
-    let target_value: number | null = null;
-    if (form.targetValue.trim()) {
-      const n = Number(form.targetValue.trim());
-      if (!Number.isFinite(n)) return save.setError("Target value must be a finite number.");
-      target_value = n;
-    }
+    const metric_key = form.metricKey.trim() || null;
+    const rawTarget = showTarget ? form.targetValue.trim() : "";
+    const target_value = rawTarget ? Number(rawTarget) : null;
+    if (target_value !== null && !Number.isFinite(target_value))
+      return save.setError("Target value must be a finite number.");
+    if (speedrun && !metric_key) return save.setError("A speedrun needs a metric. Enter the metric runs must reach.");
+    if (speedrun && target_value === null)
+      return save.setError("A speedrun needs a target value. Enter the value runs race to reach.");
     const ok = await save.run(async () => {
       await onSubmit({
         name,
         subject: form.subject.trim(),
         kind: form.kind,
         description: form.description.trim(),
-        metric_key: form.metricKey.trim() || null,
+        metric_key,
         goal: form.goal,
         target_value,
         group_filter: form.groupFilter.trim() || null,
@@ -113,8 +124,8 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
   return (
     <U.ModalShell
       open={open}
-      title={initial ? "Edit experiment" : "New experiment / speedrun"}
-      subtitle="Track shared runs, speedrun targets, leaderboards, and team breakdowns"
+      title={initial ? "Edit experiment" : "New experiment"}
+      subtitle="Group your team's runs and rank them on one metric"
       onClose={onClose}
       busy={save.busy}
       closeLabel="Close experiment dialog"
@@ -122,7 +133,9 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
       footer={
         <>
           {U.btn("Cancel", onClose, { dis: save.busy })}
-          {U.pb(save.busy ? "Saving…" : initial ? "Save changes" : "Create", () => void submit(), { dis: save.busy })}
+          {U.pb(save.busy ? "Saving…" : initial ? "Save changes" : "Create experiment", () => void submit(), {
+            dis: save.busy,
+          })}
         </>
       }
     >
@@ -135,23 +148,29 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
       >
         <U.FormError error={save.error} />
         <div className="collab-form-row">
-          {txt("Name", "name", "e.g. NanoGPT Val Loss Speedrun", { required: true })}
-          {sel("Kind", "kind", KIND_OPTS)}
+          {txt("Name", "name", "e.g. NanoGPT validation loss", { required: true })}
+          {txt("Track", "subject", "e.g. pretraining, alignment")}
         </div>
-        <div className="collab-form-row">
-          {txt("Subject / track", "subject", "e.g. pretraining, rl-speedrun, alignment")}
-          {txt("Run group filter", "groupFilter", "optional run.group match")}
-        </div>
-        <div className="collab-form-row collab-form-row-three">
-          {txt("Primary metric key", "metricKey", "e.g. val/loss or reward/mean")}
+        {sel("Rank runs by", "kind", KIND_OPTS)}
+        <div className={U.cx("collab-form-row", showTarget && "collab-form-row-three")}>
+          {txt("Metric", "metricKey", "e.g. val/loss or reward/mean", {
+            required: speedrun,
+            hint: speedrun ? undefined : "Without a metric, the newest runs come first.",
+          })}
           {sel("Goal", "goal", GOAL_OPTS)}
-          {txt("Target value", "targetValue", "e.g. 3.28", { inputMode: "decimal" })}
+          {showTarget &&
+            txt("Target value", "targetValue", "e.g. 3.28", {
+              inputMode: "decimal",
+              required: speedrun,
+              hint: speedrun ? undefined : "Runs that reach it rank first, by time. Clear it to rank by best value.",
+            })}
         </div>
         <div className="collab-form-row">
-          {sel("Visibility", "visibility", MODAL_VIS_OPTS)}
+          {txt("Run group filter", "groupFilter", "optional, matches a run's group")}
           {txt("Tag filter (comma-separated)", "tagFilter", "optional tags, e.g. muon, fp8")}
         </div>
-        {form.visibility === "shared" && txt("Shared with (comma-separated subjects)", "sharedWith", "alice, bob")}
+        {sel("Visibility", "visibility", MODAL_VIS_OPTS)}
+        {form.visibility === "shared" && txt("Shared with (comma-separated users)", "sharedWith", "alice, bob")}
         <U.Field label="Description">
           <textarea
             rows={3}
@@ -169,6 +188,8 @@ export function ExperimentFormModal({ open, initial, onClose, onSubmit }: Experi
 export interface ExperimentsPageProps {
   loadExperiments: (signal: AbortSignal) => Promise<T.ExperimentRecord[]>;
   loadFeed?: (signal: AbortSignal) => Promise<T.CollaborationFeedResponse>;
+  /** Gives speedruns their fastest run. The experiment list itself only carries the best metric value. */
+  loadLeaderboard?: (experimentId: string, signal: AbortSignal) => Promise<T.ExperimentLeaderboardResponse>;
   onCreateExperiment: (input: T.ExperimentCreateInput) => Promise<T.ExperimentRecord>;
   onOpenExperiment: (experimentId: string) => void;
   onOpenRun: (runId: string) => void;
@@ -176,7 +197,8 @@ export interface ExperimentsPageProps {
 }
 
 export function ExperimentsPage(p: ExperimentsPageProps) {
-  const { loadExperiments, loadFeed, onCreateExperiment, onOpenExperiment, onOpenRun, refreshRevision = 0 } = p;
+  const { loadExperiments, loadFeed, loadLeaderboard, onCreateExperiment, onOpenExperiment, onOpenRun } = p;
+  const refreshRevision = p.refreshRevision ?? 0;
   const [f, patchF] = U.usePatch({ kind: "all" as "all" | T.ExperimentKind, subject: "all", vis: "all", q: "" });
   const [creating, setCreating] = useState(false);
 
@@ -184,6 +206,26 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
   const feedRes = U.useQuery((s) => loadFeed!(s), [loadFeed], { enabled: Boolean(loadFeed), rev: refreshRevision });
   const experiments = expRes.data,
     feed = feedRes.error ? null : (feedRes.data ?? null);
+  const speedrunIds = (experiments ?? [])
+    .filter((e) => e.kind === "speedrun" && e.metric_key && e.target_value !== null)
+    .map((e) => e.id);
+  // One board at a time: each one makes the plane read every matching run's series.
+  const fastest = U.useQuery(
+    async (signal) => {
+      const leaders = new Map<string, T.ExperimentLeaderboardEntry | null>();
+      for (const id of speedrunIds) {
+        try {
+          const board = await loadLeaderboard!(id, signal);
+          if (board.tracker_available) leaders.set(id, board.entries.find((e) => e.reached_target) ?? null);
+        } catch (error) {
+          if (signal.aborted) throw error;
+        }
+      }
+      return leaders;
+    },
+    [loadLeaderboard, speedrunIds.join(",")],
+    { enabled: Boolean(loadLeaderboard && speedrunIds.length), rev: refreshRevision, keep: true },
+  ).data;
 
   const { enriched, subjects, speedruns } = useMemo(() => {
     if (!experiments) return { enriched: [] as T.ExperimentRecord[], subjects: [] as string[], speedruns: 0 };
@@ -236,7 +278,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
         ),
         "run-name-cell",
       ),
-      U.col("metric", "Target", (exp) =>
+      U.col("metric", "Goal", (exp) =>
         exp.metric_key ? (
           <span className="experiment-row-target">
             {exp.metric_key}{" "}
@@ -250,18 +292,28 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
           <span className="muted">No metric set</span>
         ),
       ),
-      U.col("leader", "Leader", (exp) =>
-        exp.leader_value != null ? (
+      U.col("leader", "Leader", (exp) => {
+        const leader = (value: string, owner?: string | null, runId?: string | null, label?: string) => (
           <span className="experiment-row-leader">
-            <strong>{formatChartValue(exp.leader_value)}</strong>
-            {exp.leader_run_id
-              ? U.tb(exp.leader_owner ?? exp.leader_run_id, () => onOpenRun(exp.leader_run_id!), "run-sub-link")
-              : (exp.leader_owner ?? "unassigned")}
+            {label && <span className="muted">{label}</span>}
+            <strong>{value}</strong>
+            {runId ? U.tb(owner ?? runId, () => onOpenRun(runId), "run-sub-link") : (owner ?? "unassigned")}
           </span>
-        ) : (
-          U.DASH
-        ),
-      ),
+        );
+        const first = exp.kind === "speedrun" ? fastest?.get(exp.id) : undefined;
+        if (first === null) return <span className="muted">Target not reached yet</span>;
+        if (first) {
+          const time = first.time_to_target_s;
+          return leader(time === null ? "Time not recorded" : formatTargetTime(time), first.owner, first.run_id);
+        }
+        if (exp.leader_value == null) return U.DASH;
+        return leader(
+          formatChartValue(exp.leader_value),
+          exp.leader_owner,
+          exp.leader_run_id,
+          exp.kind === "speedrun" ? "Best value" : undefined,
+        );
+      }),
       U.col(
         "runs",
         "Runs",
@@ -271,7 +323,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
       ),
       U.col("owner", "Owner", (exp) => exp.owner || U.DASH),
     ],
-    [onOpenExperiment, onOpenRun],
+    [onOpenExperiment, onOpenRun, fastest],
   );
 
   if (expRes.error && !experiments) {
@@ -299,7 +351,7 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
       <U.PageHeading
         title="Experiments"
         description={`${U.plural(enriched.length - speedruns, "experiment")} and ${U.plural(speedruns, "speedrun")}`}
-        actions={U.pb("New experiment / speedrun", () => setCreating(true), { icon: Plus })}
+        actions={U.pb("New experiment", () => setCreating(true), { icon: Plus })}
       />
       <U.Panel className="data-panel">
         {U.filterBar(
@@ -317,20 +369,20 @@ export function ExperimentsPage(p: ExperimentsPageProps) {
         )}
         {subjects.length > 0 &&
           U.segmented(
-            "Subject filters",
+            "Track filters",
             f.subject,
             (v) => patchF((prev) => ({ subject: v !== "all" && prev.subject === v ? "all" : v })),
-            [["all", "All subjects"], ...subjects.map((s) => [s, s] as const)],
+            [["all", "All tracks"], ...subjects.map((s) => [s, s] as const)],
             { cls: "experiments-subject-bar", itemCls: "metric-subgroup-pill", act: "metric-subgroup-pill-active" },
           )}
 
         {U.tbl(visible, columns, (e) => e.id, {
           cls: "experiments-table",
           empty: enriched.length
-            ? ["No experiments match", "Change the kind, subject, visibility, or search filter."]
+            ? ["No experiments match", "Change the kind, track, visibility, or search filter."]
             : [
-                "No experiments or speedruns yet",
-                "Create an experiment or speedrun to group team runs and rank them on one metric.",
+                "No experiments yet",
+                "Create one to group team runs and rank them by best value, or by time to reach a target.",
               ],
         })}
       </U.Panel>

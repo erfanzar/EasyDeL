@@ -42,8 +42,8 @@ export const numStr = (v: unknown) => (typeof v === "number" && Number.isFinite(
 export const rows = (s: string) => s.split("\n").flatMap((l) => (l.trim() ? [l.trim().split("|")] : []));
 export const pairs = (s: string) => s.split("|").map((x) => x.split("=") as [string, string]);
 export const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9_]+/g, "_");
-export const groupBy = <T,>(items: ReadonlyArray<T>, key: (x: T) => string) => {
-  const m = new Map<string, T[]>();
+export const groupBy = <T, K extends string>(items: ReadonlyArray<T>, key: (x: T) => K) => {
+  const m = new Map<K, T[]>();
   for (const x of items) m.set(key(x), [...(m.get(key(x)) ?? []), x]);
   return [...m.entries()];
 };
@@ -124,7 +124,32 @@ function readVal(s: FieldDef, cur: unknown, numText: boolean): string {
 const optEl = (o: string | { id: string; label?: string }) =>
   typeof o === "string" ? <option key={o} value={o} /> : <option key={o.id} value={o.id} label={o.label} />;
 
-function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
+/** Label and value text for views that cannot be edited. Fields without a value are named once, at the end. */
+export function ReadOnlyFields({ rows: all }: { rows: ReadonlyArray<readonly [string, string]> }) {
+  const unset = all.filter(([, value]) => !value).map(([label]) => label);
+  return (
+    <>
+      {unset.length < all.length &&
+        U.kvList(
+          all.filter(([, value]) => value),
+          "wf-ro-fields",
+        )}
+      {unset.length > 0 && <p className="field-hint">Not set: {unset.join(", ")}</p>}
+    </>
+  );
+}
+
+function readOnlyRow(s: FieldDef, cur: unknown): readonly [string, string] {
+  const label =
+    typeof s.label === "string"
+      ? s.label.replace(/\s*\((?:required|optional|comma-separated)[^)]*\)/, "").trim()
+      : s.path.join(".");
+  if (s.kind === "b") return [label, cur == null ? "" : cur ? "Yes" : "No"];
+  const raw = s.format ? s.format(cur) : Array.isArray(cur) ? cur.join(", ") : strVal(cur);
+  return [label, parseOpts(s.options).find(([value]) => value === raw)?.[1] ?? raw];
+}
+
+function renderField(s: FieldDef, bind: FieldBinding) {
   const toks = (s.flags ?? "").split(" ").filter(Boolean);
   const has = (t: string) => toks.includes(t);
   const [bounds = "", step] = (toks.find((t) => t.includes("..") || t.startsWith("/")) ?? "").split("/");
@@ -145,7 +170,7 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
     const chk = has("on") ? cur !== false : Boolean(cur);
     return (
       <label key={key} className="checkbox-field">
-        <input type="checkbox" disabled={readOnly} checked={chk} onChange={(e) => onC(e.target.checked)} />
+        <input type="checkbox" checked={chk} onChange={(e) => onC(e.target.checked)} />
         <span>
           <strong>{s.label}</strong>
           <small>{s.desc}</small>
@@ -167,7 +192,6 @@ function renderField(s: FieldDef, bind: FieldBinding, readOnly?: boolean) {
   };
   const base = {
     "aria-label": s.aria ?? key,
-    disabled: readOnly,
     value: readVal(s, cur, numText),
     onChange: (e: Ch) => write(e.target.value),
   };
@@ -200,9 +224,16 @@ export const FieldGrid = (p: {
   readOnly?: boolean;
   bare?: boolean;
 }) => {
+  if (p.readOnly)
+    return (
+      <>
+        <ReadOnlyFields rows={p.specs.map((s) => readOnlyRow(s, p.bind.get(s.path)))} />
+        {p.after}
+      </>
+    );
   const body = (
     <>
-      {p.specs.map((s) => renderField(s, p.bind, p.readOnly))}
+      {p.specs.map((s) => renderField(s, p.bind))}
       {p.after}
     </>
   );
@@ -370,7 +401,16 @@ export function KvMapEditor(p: {
     set(key, p.defaultVal ? vDraft.trim() || p.defaultVal(key) : vDraft);
     if (!preset) setDraft(["", ""]);
   };
-  const chips = !p.readOnly && p.presets ? p.presets.filter((n) => !(n in p.values)) : [];
+  if (p.readOnly)
+    return entries.length ? (
+      U.kvList(
+        entries.map(([k, v]) => [k, v, true] as const),
+        "wf-ro-fields",
+      )
+    ) : (
+      <p className="field-hint">None</p>
+    );
+  const chips = p.presets?.filter((n) => !(n in p.values)) ?? [];
   return (
     <>
       {chips.length > 0 && (
@@ -385,29 +425,22 @@ export function KvMapEditor(p: {
           {entries.map(([k, v]) => (
             <div key={k} className="wf-kv-row">
               <code className="wf-kv-key">{k}</code>
-              <input
-                aria-label={vTpl.replace("{}", k)}
-                disabled={p.readOnly}
-                value={v}
-                onChange={(e) => set(k, e.target.value)}
-              />
-              {!p.readOnly && <RemoveBtn size={12} label={rmTpl.replace("{}", k)} onClick={() => rm(k)} />}
+              <input aria-label={vTpl.replace("{}", k)} value={v} onChange={(e) => set(k, e.target.value)} />
+              <RemoveBtn size={12} label={rmTpl.replace("{}", k)} onClick={() => rm(k)} />
             </div>
           ))}
         </div>
       )}
-      {!p.readOnly && (
-        <div className="wf-inline-add-row">
-          <input aria-label={kA} placeholder={kP} value={kDraft} onChange={(e) => setDraft([e.target.value, vDraft])} />
-          <input aria-label={vA} placeholder={vP} value={vDraft} onChange={(e) => setDraft([kDraft, e.target.value])} />
-          <Btn icon={Ic.Plus} size={12} onClick={() => add()} label={addBtn} />
-        </div>
-      )}
+      <div className="wf-inline-add-row">
+        <input aria-label={kA} placeholder={kP} value={kDraft} onChange={(e) => setDraft([e.target.value, vDraft])} />
+        <input aria-label={vA} placeholder={vP} value={vDraft} onChange={(e) => setDraft([kDraft, e.target.value])} />
+        <Btn icon={Ic.Plus} size={12} onClick={() => add()} label={addBtn} />
+      </div>
     </>
   );
 }
 
-function renderParamCtrl(it: ParamRowItem, bind: FieldBinding, readOnly?: boolean) {
+function renderParamCtrl(it: ParamRowItem, bind: FieldBinding) {
   const val = bind.get(it.path);
   const set = (v: unknown) => bind.set(it.path, v);
   const ty = it.type ?? "";
@@ -419,12 +452,11 @@ function renderParamCtrl(it: ParamRowItem, bind: FieldBinding, readOnly?: boolea
   };
   if (it.typed && ty.toLowerCase().includes("bool")) {
     const chk = val === undefined ? Boolean(it.defaultVal) : Boolean(val);
-    return <input type="checkbox" disabled={readOnly} checked={chk} onChange={(e) => set(e.target.checked)} />;
+    return <input type="checkbox" checked={chk} onChange={(e) => set(e.target.checked)} />;
   }
   if (it.choices?.length && !it.choicesAllowList) {
     return (
       <select
-        disabled={readOnly}
         value={val === undefined ? "" : String(val)}
         onChange={(e) => (e.target.value ? set(e.target.value) : bind.del(it.path))}
       >
@@ -436,7 +468,6 @@ function renderParamCtrl(it: ParamRowItem, bind: FieldBinding, readOnly?: boolea
   const txtVal = val === undefined ? "" : typeof val === "string" ? val : JSON.stringify(val);
   return (
     <input
-      disabled={readOnly}
       value={txtVal}
       placeholder={it.defaultVal !== undefined ? String(it.defaultVal) : "unset"}
       onChange={(e) => setRaw(e.target.value)}
@@ -454,7 +485,6 @@ export function ParamDrawer(p: {
   emptyHint?: (q: string) => ReactNode;
   beforeList?: ReactNode;
   testId?: string;
-  readOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -490,7 +520,7 @@ export function ParamDrawer(p: {
                     {it.type && <small className="wf-param-type">{it.type}</small>}
                     {it.help && <div className="wf-param-help">{it.help}</div>}
                   </div>
-                  {renderParamCtrl(it, p.bind, p.readOnly)}
+                  {renderParamCtrl(it, p.bind)}
                 </div>
               ))}
               {vis.length === 0 && p.emptyHint?.(q)}

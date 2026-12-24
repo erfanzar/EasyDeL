@@ -134,21 +134,41 @@ export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
   const drawerTitle = `All trainer arguments ${schema ? `(${schema.total_fields})` : "(searchable)"}`;
   const emptyHint = (q: string) => <p className="field-hint">No trainer arguments match &ldquo;{q}&rdquo;.</p>;
 
+  const hasTraining =
+    Object.keys(trainer).length > 0 || (Array.isArray(config.actions) && config.actions.includes("train"));
+  if (readOnly && !hasTraining)
+    return (
+      <div className="wf-inspector-stack">
+        <F.Header kind="train" desc="This workflow has no training stage." />
+      </div>
+    );
+
   return (
     <div className="wf-inspector-stack">
-      <F.Header kind="train" desc={`The essentials for ${tType}. Every other EasyDeL argument is searchable below.`} />
+      <F.Header
+        kind="train"
+        desc={
+          readOnly
+            ? `The essentials for ${tType}. Every other argument is in the YAML.`
+            : `The essentials for ${tType}. Every other EasyDeL argument is searchable below.`
+        }
+      />
       <F.Card title="Core training settings">
         <div className="form-col">
-          <label className="field">
-            <span>Trainer algorithm</span>
-            <select aria-label="Trainer algorithm" disabled={readOnly} value={tType} onChange={onType}>
-              {byFam.map(([fam, items]) => (
-                <optgroup key={fam} label={fam.charAt(0).toUpperCase() + fam.slice(1).replaceAll("_", " ")}>
-                  {items.map((it) => F.opt(it.id, `${it.id} - ${it.summary.slice(0, 42)}`))}
-                </optgroup>
-              ))}
-            </select>
-          </label>
+          {readOnly ? (
+            <F.ReadOnlyFields rows={[["Trainer algorithm", tType]]} />
+          ) : (
+            <label className="field">
+              <span>Trainer algorithm</span>
+              <select aria-label="Trainer algorithm" value={tType} onChange={onType}>
+                {byFam.map(([fam, items]) => (
+                  <optgroup key={fam} label={fam.charAt(0).toUpperCase() + fam.slice(1).replaceAll("_", " ")}>
+                    {items.map((it) => F.opt(it.id, `${it.id} - ${it.summary.slice(0, 42)}`))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+          )}
           <F.FieldGrid bare specs={[optField, ...CORE_TOP]} bind={bind} readOnly={readOnly} />
           <F.FieldGrid bare specs={STEP_FIELDS} bind={bind} readOnly={readOnly} />
           <F.FieldGrid bare specs={CORE_SAVE} bind={bind} readOnly={readOnly} />
@@ -178,18 +198,19 @@ export function EasyDeLTrainerInspector(props: EasyDeLTrainerInspectorProps) {
         <F.Card title="Distillation" specs={DISTILL_FIELDS} bind={bind} readOnly={readOnly} />
       )}
 
-      <F.ParamDrawer
-        title={drawerTitle}
-        ph={`Search all ${tType} arguments…`}
-        testId="all-trainer-params-drawer"
-        items={drawerItems}
-        limit={60}
-        bind={bind}
-        readOnly={readOnly}
-        onOpen={() => setOpened(true)}
-        emptyHint={emptyHint}
-        beforeList={beforeList}
-      />
+      {!readOnly && (
+        <F.ParamDrawer
+          title={drawerTitle}
+          ph={`Search all ${tType} arguments…`}
+          testId="all-trainer-params-drawer"
+          items={drawerItems}
+          limit={60}
+          bind={bind}
+          onOpen={() => setOpened(true)}
+          emptyHint={emptyHint}
+          beforeList={beforeList}
+        />
+      )}
     </div>
   );
 }

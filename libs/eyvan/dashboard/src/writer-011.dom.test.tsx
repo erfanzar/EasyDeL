@@ -83,7 +83,7 @@ describe("writer-011: supplemental reads follow successful detail snapshots", ()
     );
     const view = render(page(detail));
     await screen.findByText("original capacity rejection");
-    await screen.findByText(/This run has never held a lease/);
+    await screen.findByText(/This workload has never held a lease/);
 
     // An unrelated render is not a successful new detail snapshot.
     view.rerender(page(detail));
@@ -98,8 +98,8 @@ describe("writer-011: supplemental reads follow successful detail snapshots", ()
     loadCost.mockResolvedValue(spend(1));
     view.rerender(page({ ...detail, status: "completed", attempt: 2 }));
     await screen.findByText(/across 1 lease/);
-    expect(screen.queryByText(/This run has never held a lease/)).toBeNull();
-    expect(screen.queryByText("Placement verdict")).toBeNull();
+    expect(screen.queryByText(/This workload has never held a lease/)).toBeNull();
+    expect(screen.queryByText("Why it's waiting")).toBeNull();
     expect(loadCost).toHaveBeenCalledTimes(3);
   });
 
@@ -131,7 +131,7 @@ describe("writer-011: supplemental reads follow successful detail snapshots", ()
       oldSpend.resolve(spend(0));
     });
     expect(screen.queryByText("obsolete capacity")).toBeNull();
-    expect(screen.queryByText(/This run has never held a lease/)).toBeNull();
+    expect(screen.queryByText(/This workload has never held a lease/)).toBeNull();
   });
 
   it("refreshes panels through the real App background event path without changing workload id", async () => {
@@ -190,7 +190,7 @@ describe("writer-011: supplemental reads follow successful detail snapshots", ()
       />,
     );
     await screen.findByText("initial App capacity");
-    await screen.findByText(/This run has never held a lease/);
+    await screen.findByText(/This workload has never held a lease/);
     await waitFor(() => expect(notify).toBeDefined());
 
     currentExplanation = explanation("refreshed App capacity");
@@ -200,8 +200,8 @@ describe("writer-011: supplemental reads follow successful detail snapshots", ()
     currentSpend = spend(1);
     act(() => notify?.());
     await screen.findByText(/across 1 lease/, {}, { timeout: 3000 });
-    expect(screen.queryByText(/This run has never held a lease/)).toBeNull();
-    expect(screen.queryByText("Placement verdict")).toBeNull();
+    expect(screen.queryByText(/This workload has never held a lease/)).toBeNull();
+    expect(screen.queryByText("Why it's waiting")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });
 });
@@ -283,7 +283,7 @@ describe("writer-011: settled placement labels follow normalized public statuses
     ["succeeded", undefined, "Released"],
     ["failed", undefined, "Released"],
     ["cancelled", undefined, "Released"],
-    ["pending", undefined, "Pending"],
+    ["pending", undefined, "Not placed yet"],
     ["succeeded", "assigned-cell", "assigned-cell"],
   ])("labels %s with cell %s as %s", (state, cell, expected) => {
     const status = workloadStatus(state);

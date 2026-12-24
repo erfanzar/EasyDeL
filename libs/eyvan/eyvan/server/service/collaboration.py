@@ -257,6 +257,11 @@ def _resolve_fields(
     return out
 
 
+def _require_speedrun_target(fields: tp.Mapping[str, tp.Any]) -> None:
+    if fields["kind"] == "speedrun" and (fields["metric_key"] is None or fields["target_value"] is None):
+        raise InputError("a speedrun ranks runs by time to reach a target, so it needs metric_key and target_value")
+
+
 class CollaborationStore:
     """Thread-safe SQLite store with bounded read pooling for runs, experiments, speedruns, and team notes."""
 
@@ -513,6 +518,7 @@ class CollaborationStore:
             json_keys=("tag_filter", "shared_with"),
             strict_label="experiment",
         )
+        _require_speedrun_target(resolved)
         params = {
             **resolved,
             "id": f"exp_{uuid.uuid4().hex[:12]}",
@@ -563,6 +569,9 @@ class CollaborationStore:
                 json_keys=("tag_filter", "shared_with"),
                 strict_label="experiment",
             )
+            # Speedruns saved before this rule can still be renamed or shared.
+            if fields.keys() & {"kind", "metric_key", "target_value"}:
+                _require_speedrun_target(resolved)
             params = {**resolved, "updated_at": _utcnow_iso(), "id": exp, "org_id": org, "project_id": proj}
             row = db.execute(
                 f"UPDATE experiments SET {_EXP_UPDATE_SQL} "

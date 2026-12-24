@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
 import * as U from "../components/ui";
@@ -207,13 +208,16 @@ function RolloutPlayer({
       }}
     >
       <div className="chart-cell-heading">
-        <span className="cell-index">r.02</span>
-        <h4 title={rollout.episode_id}>Per-step tracks · {rollout.episode_id}</h4>
-        <span>click to seek · space plays</span>
+        <h4 title={rollout.episode_id}>{rollout.episode_id}</h4>
+        <span className="chart-mode-tag">Click the tracks to seek, press space to play</span>
       </div>
       <div className="rollout-video">
         {!rollout.video || rollout.video.available === false ? (
-          <p className="rollout-video-empty">Video not uploaded · no video in demo or this sampled trajectory.</p>
+          <p className="rollout-video-empty">
+            {rollout.video
+              ? "The video for this episode was logged but not uploaded."
+              : "No video logged for this episode."}
+          </p>
         ) : media?.error ? (
           <U.TrackingState
             error={media.error}
@@ -249,7 +253,9 @@ function RolloutPlayer({
       </div>
       <RolloutTracks rollout={rollout} position={pos} seek={seek} />
       <div className="rollout-controls">
-        {U.btn(pb.playing ? "Ⅱ pause" : "▶ play", toggle, {
+        {U.btn(pb.playing ? "Pause" : "Play", toggle, {
+          icon: pb.playing ? Pause : Play,
+          size: 13,
           dis: pending,
           aria: pb.playing ? "Pause rollout" : "Play rollout",
         })}
@@ -270,7 +276,11 @@ function RolloutPlayer({
           <span>
             action{" "}
             <strong>
-              {curAct == null ? "unknown" : (rollout.action_names?.[curAct] ?? `action ${curAct}`)} · {fmt(curAct)}
+              {curAct == null
+                ? "unknown"
+                : rollout.action_names?.[curAct]
+                  ? `${rollout.action_names[curAct]} (${curAct})`
+                  : curAct}
             </strong>
           </span>
         )}
@@ -346,7 +356,7 @@ export function RunRollouts(p: RolloutLoaders & U.RunSubProps) {
           </div>
           <div className="rollout-layout">
             {U.chartCell(
-              "r.01",
+              "",
               "Sampled episodes",
               undefined,
               <>
@@ -357,17 +367,20 @@ export function RunRollouts(p: RolloutLoaders & U.RunSubProps) {
                         <span className="rollout-item-id" title={item.episode_id}>
                           {item.episode_id}
                         </span>
-                        <small>
-                          {item.kind} ·{" "}
-                          {item.actor
-                            ? /^actor\b/i.test(item.actor)
-                              ? item.actor
-                              : `actor ${item.actor}`
-                            : "actor unknown"}{" "}
-                          · v{item.policy_version ?? "?"}
-                        </small>
-                        <span>
-                          return {fmt(item.ret)} · {item.length} steps
+                        <span className="rollout-item-facts">
+                          <span>Return {fmt(item.ret)}</span>
+                          <span>{U.plural(item.length, "step")}</span>
+                        </span>
+                        <span className="rollout-item-facts rollout-item-source">
+                          <span>{item.kind === "eval" ? "Eval" : "Train"}</span>
+                          <span>
+                            {item.actor
+                              ? /^actor\b/i.test(item.actor)
+                                ? item.actor
+                                : `Actor ${item.actor}`
+                              : "Actor unknown"}
+                          </span>
+                          <span>Policy version {item.policy_version ?? "unknown"}</span>
                         </span>
                       </>,
                       () => patch({ sel: item.id }),
@@ -376,9 +389,10 @@ export function RunRollouts(p: RolloutLoaders & U.RunSubProps) {
                     ),
                   )}
                 </div>
-                {U.pager(st.offset, 50, total, (offset) => patch({ offset }), {
-                  cls: "tracking-toolbar rollout-pagination",
-                })}
+                {total > 50 &&
+                  U.pager(st.offset, 50, total, (offset) => patch({ offset }), {
+                    cls: "tracking-toolbar rollout-pagination",
+                  })}
               </>,
               { cls: "rollout-sidebar", aria: "Sampled episodes", as: "section" },
             )}

@@ -121,6 +121,69 @@ export function formatAcceleratorRequest(
   return chips ? `${accelerator} (${chips} chips)` : accelerator;
 }
 
+/**
+ * The whole hardware request, for example `8 × v6e-8` and 64 chips. `acceleratorCount` is per replica per
+ * slice, so a list that prints the accelerator alone understates a multi-slice request.
+ */
+export function formatHardware(r: {
+  accelerator?: string;
+  acceleratorCount?: number;
+  replicas?: number;
+  slices?: number;
+  cpu?: number;
+}): { label: string; chips?: number } {
+  const units = Math.max(1, r.replicas ?? 1) * Math.max(1, r.slices ?? 1);
+  const chips = r.acceleratorCount ? r.acceleratorCount * units : undefined;
+  if (!r.accelerator) return { label: chips ? `${chips} chips` : `${(r.cpu ?? 0) * units} CPU` };
+  return { label: units > 1 ? `${units} × ${r.accelerator}` : r.accelerator, ...(chips ? { chips } : {}) };
+}
+
+/** `8 × v6e-8` for several copies of a shape. The shape alone reads as one machine. */
+export const formatShape = (shape: string, copies = 1): string => (copies > 1 ? `${copies} × ${shape}` : shape);
+
+/** Estimate total chips for a shape like `v5p-128`, `v6e-8`, `h100-8`, `a100-4`. */
+export function inferShapeChips(shape: string | null | undefined, pods = 1): number | null {
+  if (!shape) return null;
+  const match = /-(\d+)$/.exec(shape.trim());
+  const perSlice = match ? Number(match[1]) : 0;
+  if (!Number.isFinite(perSlice) || perSlice <= 0) return null;
+  const chipsPerSlice = /^(?:v[234]|v5p)-/i.test(shape.trim()) ? Math.max(1, Math.floor(perSlice / 2)) : perSlice;
+  return chipsPerSlice * Math.max(1, pods);
+}
+
+/** What a "Pods" field asks for: each pod is another whole copy of the shape, not a part of it. */
+export function podsHint(shape: string | undefined, pods: number): string {
+  if (!shape) return "How many copies of the hardware to use together.";
+  // Only a TPU name is sure to end in its size; `n2-standard-8` ends in a CPU count.
+  const chips = /^v\d+[a-z]*-\d+$/i.test(shape) ? inferShapeChips(shape, pods) : null;
+  const size = chips === null ? "" : `, ${chips.toLocaleString()} ${chips === 1 ? "chip" : "chips"} in total`;
+  return `${formatShape(shape, pods)}${size}.${pods > 1 ? ` Use 1 for a single ${shape}.` : ""}`;
+}
+
+const MESH_AXES = ["pp", "dp", "fsdp", "ep", "tp", "sp"];
+const MESH_AXIS_LABELS: Record<string, string> = {
+  pp: "Pipeline parallel",
+  dp: "Data parallel",
+  fsdp: "Sharded data parallel",
+  ep: "Expert parallel",
+  tp: "Tensor parallel",
+  sp: "Sequence parallel",
+};
+
+/** Describe `sharding.axis_dims` in words. `-1` means "all remaining chips", the opposite of one device. */
+export function formatMesh(dims: unknown, names?: unknown): string {
+  if (!Array.isArray(dims) || !dims.length) return "Auto";
+  const axes = Array.isArray(names) && names.length === dims.length ? names.map(String) : MESH_AXES;
+  const used = dims.flatMap((raw, i) => {
+    const size = Number(raw);
+    const label = MESH_AXIS_LABELS[axes[i]] ?? axes[i];
+    return size === 1 || !label ? [] : [{ label, size }];
+  });
+  if (!used.length) return "Single device";
+  if (used.length === 1 && used[0].size === -1) return `${used[0].label} across all chips`;
+  return used.map(({ label, size }) => `${label} ${size === -1 ? "across remaining chips" : size}`).join(", ");
+}
+
 /** Upper bound the control plane accepts for eval `max_tokens` (eyvan/server/api/workflow_routes.py). */
 export const MAX_TOKENS_LIMIT = 2_097_152;
 

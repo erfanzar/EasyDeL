@@ -29,6 +29,7 @@ from eyvan.server.api.mcp_priority import PreviewPriorityTool, ReprioritizeTool
 from eyvan.server.api.mcp_results import MAX_RESULT_CHARS as MAX_RESULT_CHARS
 from eyvan.server.api.mcp_results import bounded_text, list_page, page_redactions, workload_lookup
 from eyvan.server.api.mcp_results import redact_secrets as redact_secrets
+from eyvan.server.api.schemas import StorageConfigUpdateRequest
 from eyvan.server.local.auth import LOCAL_DEVELOPMENT_CREDENTIAL_HEADER
 from eyvan.server.service import errors as svc_err
 from eyvan.server.service._control_plane.receipts import RECEIPT_OPERATIONS
@@ -114,7 +115,7 @@ class McpTool:
 
 TOOLS: dict[str, McpTool] = {}
 _ANN_KEYS = ("readOnlyHint", "openWorldHint", "destructiveHint", "idempotentHint")
-_ANN_SPEC = "ro:TF ro_idemp:TFFT w_closed:FFF w_open:FTFF d_open:FTTF d_idemp:FTTT"
+_ANN_SPEC = "ro:TF ro_idemp:TFFT w_closed:FFF w_idemp:FFFT w_open:FTFF d_open:FTTF d_idemp:FTTT"
 _ANNS = {
     k: dict(zip(_ANN_KEYS, (c == "T" for c in f), strict=False)) for k, f in (t.split(":") for t in _ANN_SPEC.split())
 }
@@ -652,7 +653,8 @@ _register_family(
     "tracking",
     """
 list_runs;;1;;ro;;workload_id:s status:s limit:i cursor:s;;\
-Page visible runs. Supply workload_id to find explicitly linked runs before the tracker's 1000-record cutoff.
+Page visible runs. Supply workload_id to find explicitly linked runs before the tracker's 1000-record cutoff. \
+If none match here, tracked_in names your other projects that have them.
 get_run_metrics;;1;;ro;;*run_id:s keys:[s] points:i x:s raw:b limit:i cursor:s;;\
 Display series (default 50 points), or raw=true with one key in keys for unbucketed samples. Page raw with limit/cursor.
 run_manifest;;1;;ro;;*run_id:s;;Read run provenance, reproducibility evidence and missing inputs, subject to visibility.
@@ -678,6 +680,20 @@ start_evaluation;;1;;w_open;;*spec:o *idempotency_key:s *confirm:b;;\
 Submit an evaluation NOW. Pin spec.inference_version for saved workflows. Requires confirm=true and a stable key.
 """,
     schemas={"preview_evaluation": _schema("*spec:o", extra={"precision": PrecisionTarget.model_json_schema()})},
+)
+_register_family(
+    "storage",
+    """
+get_storage_status;;0;;ro;;refresh_context:b;;\
+Read non-secret Eyvan storage settings (default GCP project, auto-create, monitoring bucket, regional buckets) \
+and detected GCP context.
+configure_storage;;0;;w_idemp;;;;\
+Update Eyvan storage configuration NOW (default GCP project, auto-create, monitoring bucket/location/prefix, \
+regional bucket mappings). Fleet admins only; updates local storage.json without creating or deleting GCS buckets.
+check_storage_region;;0;;ro;;*uri:s region:s strict:b allowed_buckets:[s];;\
+Check whether a gs:// URI or GCS URL is local to the active or specified GCP/TPU region.
+""",
+    schemas={"configure_storage": StorageConfigUpdateRequest.model_json_schema()},
 )
 
 

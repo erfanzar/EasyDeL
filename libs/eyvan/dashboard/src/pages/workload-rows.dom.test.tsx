@@ -82,7 +82,8 @@ describe("the workloads table", () => {
     renderPage(opened, [WORKLOAD, { ...WORKLOAD, id, status: "failed", failureReason }]);
     fireEvent.change(screen.getByLabelText("Search workloads"), { target: { value: id } });
     expect(screen.getByRole("status").textContent).toBe("1 of 2 workloads");
-    const summary = screen.getByText("Failure details");
+    const summary = screen.getByText(failureReason.trim());
+    expect(summary.closest("details")?.open).toBe(false);
     fireEvent.click(summary);
     expect(summary.closest("details")?.open).toBe(true);
     expect(summary.closest("details")?.textContent).toContain(failureReason);
@@ -92,14 +93,22 @@ describe("the workloads table", () => {
     expect(opened).not.toHaveBeenCalled();
   });
 
-  it("omits empty columns but keeps zero progress and stable columns while filtering", () => {
+  it("omits an empty cell column and keeps columns stable while filtering", () => {
     const page = renderPage(vi.fn());
-    expect(screen.queryByRole("columnheader", { name: /Cell|Progress|Budget/ })).toBeNull();
+    expect(screen.queryByRole("columnheader", { name: "Cell" })).toBeNull();
     page.unmount();
-    renderPage(vi.fn(), [WORKLOAD, { ...WORKLOAD, id: "wl_2", status: "queued", cell: "west", progress: 0 }]);
-    expect(screen.getByText("0%")).toBeTruthy();
+    renderPage(vi.fn(), [WORKLOAD, { ...WORKLOAD, id: "wl_2", status: "queued", cell: "west" }]);
+    expect(screen.getAllByRole("columnheader").map((th) => th.textContent)).toEqual([
+      "Workload",
+      "Status",
+      "Waited or ran",
+      "Hardware",
+      "Cell",
+      "Owner",
+      "Submitted",
+    ]);
     fireEvent.click(screen.getByRole("button", { name: /Running 1/ }));
-    expect(screen.getByRole("columnheader", { name: "Progress" })).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Cell" })).toBeTruthy();
     expect(screen.getByText("Unassigned")).toBeTruthy();
     expect(screen.queryByText("west")).toBeNull();
   });
@@ -108,10 +117,52 @@ describe("the workloads table", () => {
     const newer = "2026-08-18T00:01:00Z";
     const { container } = renderPage(vi.fn(), [WORKLOAD, { ...WORKLOAD, id: "wl_2", submittedAt: newer }]);
     const submitted = screen.getByRole("columnheader", { name: "Submitted" });
+    fireEvent.click(screen.getByRole("button", { name: "Submitted" }));
     expect(submitted.getAttribute("aria-sort")).toBe("descending");
     expect(container.querySelector("time")?.dateTime).toBe(newer);
     fireEvent.click(screen.getByRole("button", { name: "Submitted" }));
     expect(submitted.getAttribute("aria-sort")).toBe("ascending");
     expect(container.querySelector("time")?.dateTime).toBe(WORKLOAD.submittedAt);
+  });
+
+  it("lists active workloads before newer finished ones until the reader sorts, and Clear restores that", () => {
+    const at = (day: string) => `2026-08-${day}T00:00:00Z`;
+    renderPage(vi.fn(), [
+      { ...WORKLOAD, id: "done", name: "done", status: "completed", submittedAt: at("20") },
+      { ...WORKLOAD, id: "old-wait", name: "old-wait", status: "queued", submittedAt: at("10") },
+      { ...WORKLOAD, id: "new-run", name: "new-run", submittedAt: at("12") },
+    ]);
+    const names = () => screen.getAllByRole("link").map((link) => link.textContent);
+    expect(names()).toEqual(["new-run", "old-wait", "done"]);
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Submitted" }));
+    expect(names()).toEqual(["done", "new-run", "old-wait"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(names()).toEqual(["new-run", "old-wait", "done"]);
+  });
+
+  it("says how long each workload waited or ran, and shows the whole hardware request", () => {
+    vi.useFakeTimers({ now: new Date("2026-08-18T05:00:00Z"), toFake: ["Date"] });
+    try {
+      renderPage(vi.fn(), [
+        { ...WORKLOAD, id: "run", startedAt: "2026-08-18T03:00:00Z" },
+        {
+          ...WORKLOAD,
+          id: "wait",
+          status: "queued",
+          resources: { cpu: 1, memoryGb: 1, accelerator: "v6e-8", acceleratorCount: 8, replicas: 1, slices: 8 },
+        },
+        { ...WORKLOAD, id: "retry", status: "queued", attempt: 2 },
+        { ...WORKLOAD, id: "done", status: "completed", updatedAt: "2026-08-18T00:30:00Z" },
+      ]);
+      expect(screen.getByText("Running at least 2 h")).toBeTruthy();
+      expect(screen.getByText("Attempt 2, 5 h since submission")).toBeTruthy();
+      expect(screen.getByText("Waiting 5 h")).toBeTruthy();
+      expect(screen.getByText("30 min in total")).toBeTruthy();
+      expect(screen.getByText("8 × v6e-8")).toBeTruthy();
+      expect(screen.getByText("64 chips")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

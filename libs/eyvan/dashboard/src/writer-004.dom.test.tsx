@@ -118,6 +118,7 @@ async function triggerRequest(kind: RequestKind) {
   fireEvent.click(await screen.findByRole("button", { name: panel }));
   await screen.findByRole("heading", { name: panel });
   if (kind === "stop") {
+    fireEvent.click(await screen.findByRole("tab", { name: /^Fleets/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
     fireEvent.click(screen.getByRole("button", { name: "Stop fleet" }));
   } else if (kind === "drain") {
@@ -159,10 +160,11 @@ describe("typed denial boundaries for fleet actions and auxiliary reads", () => 
       await Promise.resolve();
     });
     expect(calls.getSessionAuthority).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Submit workload" })).toBeDefined();
+    // The open dialog has a "Submit workload" button of its own.
+    expect(screen.getAllByRole("button", { name: "Submit workload" })).toHaveLength(kind === "shapes" ? 2 : 1);
     expect(screen.getByRole("button", { name: "Fleet" })).toBeDefined();
     if (kind !== "pools") await screen.findAllByText("request unavailable");
-    if (kind === "shapes") expect(screen.getByRole("dialog", { name: "Run a job" })).toBeDefined();
+    if (kind === "shapes") expect(screen.getByRole("dialog", { name: "Submit workload" })).toBeDefined();
     if (kind === "drain") expect(screen.getByRole("dialog", { name: `Drain ${mockCells[0].name}` })).toBeDefined();
   });
 
@@ -195,7 +197,7 @@ describe("authoritative session changes before dashboard data", () => {
     const { client, calls } = fakeClient();
     renderApp(client);
     fireEvent.click(await screen.findByRole("button", { name: "Submit workload" }));
-    await screen.findByRole("dialog", { name: "Run a job" });
+    await screen.findByRole("dialog", { name: "Submit workload" });
 
     const pending = deferred<WorkloadSummary[]>();
     calls.getSessionAuthority.mockResolvedValue(authority(["read"], enabled));
@@ -204,14 +206,14 @@ describe("authoritative session changes before dashboard data", () => {
     await waitFor(() => expect(calls.getSessionAuthority).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(calls.listWorkloads).toHaveBeenCalledTimes(2));
     // The session response, not the later data response, removes contradicted authority.
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Fleet" })).toBeNull();
 
     await act(async () => pending.reject(new ApiError("data temporarily unavailable", 503)));
     await screen.findByText(/Live refresh failed; showing the last successful snapshot/);
     expect(screen.queryByRole("button", { name: "Submit workload" })).toBeNull();
-    expect(screen.queryByRole("dialog", { name: "Run a job" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit workload" })).toBeNull();
 
     fireEvent(document, new Event("visibilitychange"));
     await waitFor(() => expect(calls.getSessionAuthority).toHaveBeenCalledTimes(3));

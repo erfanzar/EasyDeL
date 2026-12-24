@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import copy
+import subprocess
 from contextlib import contextmanager
+from ipaddress import IPv4Address
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -28,6 +31,7 @@ from eyvan.capacity.drivers.gcp_attach import GcpAttachCapacityDriver
 from eyvan.capacity.drivers.registry import DEFAULT_CAPACITY_BACKENDS
 from eyvan.capacity.fleet_config import EyvanFleetConfig
 from eyvan.capacity.fleet_state import FleetStateStore, LocalBackend
+from eyvan.capacity.providers.gcp.native_worker_ingress import GcloudNativeWorkerPublicIngress
 from eyvan.capacity.providers.gcp.runtime.supervisor import requires_native_gcp_runtime
 from eyvan.capacity.providers.gcp.tpu_nodes import TpuNodeApi, attach_management_uid
 from eyvan.config import EyvanSettings
@@ -97,6 +101,88 @@ def _driver(tmp_path, substrate):
     return GcpAttachCapacityDriver(
         FleetStateStore(LocalBackend(tmp_path / "fleet.json")), api=substrate.api, native_worker_port=8111
     )
+
+
+@pytest.fixture
+def account_substrates(monkeypatch):
+    accounts = {email: Substrate() for email in ("alice@example.com", "bob@example.com")}
+    monkeypatch.setattr(TpuNodeApi, "for_account", staticmethod(lambda email: accounts[email].api))
+    return accounts
+
+
+def test_gcloud_account_is_private_and_scopes_each_claim_across_restart(tmp_path, account_substrates):
+    default = Substrate()
+    driver = _driver(tmp_path, default)
+    claims = {"public": "alice@example.com", "internal": "bob@example.com"}
+    for cell, email in claims.items():
+        account_substrates[email].api.token_source = lambda: "fake-scoped-bearer"
+        desired = _desired()
+        desired["provider_options"].update(endpoint_mode=cell, gcloud_account=email)
+        applied = driver.apply_capacity(cell, desired, _context())
+        assert len(account_substrates[email].requests) == 1
+        assert "gcloud_account" not in applied.metadata
+        assert driver.state.get(cell).metadata["gcloud_account"] == email
+
+    restarted = _driver(tmp_path, default)
+    for cell, email in reversed(claims.items()):
+        observed = restarted.observe(cell)
+        reconciled = restarted.reconcile(cell, _context("reconcile"))
+        assert observed.state is reconciled.state is CapacityStatus.HEALTHY
+        assert len(account_substrates[email].requests) == 3
+        assert "fake-scoped-bearer" not in (tmp_path / "fleet.json").read_text()
+        released = restarted.release(cell, _context("release", generation=2))
+        for result in (observed, reconciled, released):
+            assert "gcloud_account" not in result.metadata
+            assert email not in repr(result)
+    assert not default.requests
+
+
+def test_gcloud_account_denial_never_uses_default_login(tmp_path, account_substrates):
+    default = Substrate()
+    driver = _driver(tmp_path, default)
+    desired = _desired()
+    desired["provider_options"]["gcloud_account"] = "alice@example.com"
+    driver.apply_capacity("cell", desired, _context())
+    account_substrates["alice@example.com"].status = 403
+    assert driver.observe("cell").state is CapacityStatus.UNAVAILABLE
+    with pytest.raises(CapacityProviderError, match="HTTP 403"):
+        driver.apply_capacity("other", desired, _context())
+    assert not default.requests
+
+
+def test_gcloud_account_scopes_worker_and_workload_ingress_without_mutating_runner(tmp_path, account_substrates):
+    default = Substrate()
+    email = "alice@example.com"
+    for substrate in (default, account_substrates[email]):
+        substrate.document["tags"] = ["eyvan-nw-profile"]
+    calls = []
+
+    def runner(args):
+        calls.append(args)
+        if args[2] == "describe":
+            return subprocess.CompletedProcess(args, 1, "", "NOT_FOUND")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    resolver = Mock()
+    resolver.resolve.return_value = IPv4Address("192.0.2.1")
+    ingress = GcloudNativeWorkerPublicIngress("eyvan-nw-profile", public_ipv4_resolver=resolver, runner=runner)
+    desired = _desired()
+    desired["provider_options"]["gcloud_account"] = email
+    _driver(tmp_path, default).apply_capacity("cell", desired, _context())
+    restarted = GcpAttachCapacityDriver(
+        FleetStateStore(LocalBackend(tmp_path / "fleet.json")), api=default.api, native_worker_public_ingress=ingress
+    )
+    assert restarted.ensure_cell_public_ingress_ports("cell", (8001,)) == (8001,)
+    restarted.reconcile("cell", _context("reconcile"))
+    assert [args[2] for args in calls] == ["describe", "create"] * 4
+    assert all(f"--account={email}" in args for args in calls)
+    assert not default.requests
+
+    calls.clear()
+    restarted.apply_capacity("cell", _desired(), _context("reapply", generation=2))
+    restarted.reconcile("cell", _context("refresh", generation=2))
+    assert calls and not any(arg.startswith("--account") for args in calls for arg in args)
+    assert len(default.requests) == 2
 
 
 class AttachHarness(ProviderConformanceHarness):
@@ -404,7 +490,15 @@ def test_invalid_desired_document_is_refused_before_http(tmp_path, field, value)
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("tpu_node", "../other"), ("tpu_node_id", ""), ("endpoint_mode", "other"), ("node_count", 2)],
+    [
+        ("tpu_node", "../other"),
+        ("tpu_node_id", ""),
+        ("endpoint_mode", "other"),
+        ("node_count", 2),
+        ("gcloud_account", ""),
+        ("gcloud_account", "--bad@example.com"),
+        ("gcloud_account", 42),
+    ],
 )
 def test_invalid_provider_options_are_refused_before_http(tmp_path, field, value):
     substrate = Substrate()
@@ -954,6 +1048,7 @@ def test_release_stops_the_tunnel_and_never_reads_the_node(tmp_path):
         {"tunnel_ports": [4100, 4100]},
         {"tunnel_ports": [0]},
         {"ssh_entry": "-oProxyCommand=x"},
+        {"gcloud_account": "alice@example.com"},
         {"worker_port": 70000},
     ],
 )

@@ -26,6 +26,9 @@ export interface WorkflowDiffViewProps {
   onChangeSelection: (next: LineageSelection) => void;
 }
 
+/** The "From" choice that compares against the workflow this one was forked from. */
+const PARENT = "parent";
+
 const fmtVal = (val: unknown) => (val === undefined ? "-" : U.fmtJson(val));
 
 const repoSpec = (rec: Record<string, unknown> | null | undefined, fallback: string) =>
@@ -154,29 +157,22 @@ export function WorkflowDiffView({
           <GitCompareArrows size={15} aria-hidden="true" />
           <div>
             <h2>What changed</h2>
-            <p>
-              {diff
-                ? `${diff.left_label} → ${diff.right_label}`
-                : "Select two revisions or compare against fork parent"}
-            </p>
+            <p>{diff ? `${diff.left_label} → ${diff.right_label}` : "Select two revisions to compare"}</p>
           </div>
         </div>
         <div className="wf-diff-selectors">
-          {hasForkParent &&
-            U.btn("Compare with fork parent", () => onChangeSelection({ against: "fork_parent" }), {
-              cls: selection.against === "fork_parent" ? "wf-btn-active" : undefined,
-            })}
           {sorted.length > 0 && (
             <>
               {U.sel(
                 "From",
-                selection.against === "fork_parent" ? "" : String(selection.fromVersion ?? firstVer),
-                (raw) => {
-                  const v = Number(raw);
-                  if (Number.isFinite(v))
-                    onChangeSelection({ fromVersion: v, toVersion: selection.toVersion ?? lastVer });
-                },
-                [...(selection.against === "fork_parent" ? [["", "Fork parent"] as const] : []), ...revOpts],
+                selection.against === "fork_parent" ? PARENT : String(selection.fromVersion ?? firstVer),
+                (raw) =>
+                  onChangeSelection(
+                    raw === PARENT
+                      ? { against: "fork_parent" }
+                      : { fromVersion: Number(raw), toVersion: selection.toVersion ?? lastVer },
+                  ),
+                [...(hasForkParent ? [[PARENT, "Parent"] as const] : []), ...revOpts],
                 { aria: "Diff from version", cls: "wf-diff-select" },
               )}
               {U.sel(
@@ -209,10 +205,10 @@ export function WorkflowDiffView({
       {!loading && !error && diff && (
         <div className="wf-diff-body">
           <div className="wf-diff-semantic-pane">
-            <h3>Semantic changes ({totalSemantic})</h3>
+            <h3>Settings changed ({totalSemantic})</h3>
             {totalSemantic === 0 ? (
               <p className="field-hint">
-                No semantic differences between {diff.left_label} and {diff.right_label}.
+                No settings differ between {diff.left_label} and {diff.right_label}.
               </p>
             ) : (
               <>

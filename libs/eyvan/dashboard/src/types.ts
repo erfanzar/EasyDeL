@@ -96,6 +96,8 @@ export interface AuditEvent {
 }
 
 export type ControlPlaneHealth = { status: string; service: string };
+/** What the last refresh showed: the plane answered with a server error, or did not answer at all. */
+export type ControlPlaneFault = "degraded" | "unreachable";
 export type StorageRegionalBucket = { bucket: string; uri: string; location: string };
 export type StorageMonitoringBucket = StorageRegionalBucket & { prefix: string };
 export type StorageGcpContext = { on_gcp: boolean; source: string } & Record<
@@ -110,6 +112,21 @@ export interface StorageStatus {
   monitoring: StorageMonitoringBucket | null;
   regional: Record<string, StorageRegionalBucket>;
   context: StorageGcpContext;
+}
+export interface StorageMonitoringUpdateInput {
+  bucket?: string;
+  location?: string;
+  prefix?: string;
+}
+export interface StorageConfigUpdateInput {
+  project?: string | null;
+  clear_project?: boolean;
+  auto_create?: boolean;
+  monitoring?: StorageMonitoringUpdateInput | null;
+  clear_monitoring?: boolean;
+  regional?: Record<string, string>;
+  remove_regions?: string[];
+  replace_regional?: boolean;
 }
 export type StorageRegionCheckInput = { uri: string; region?: string; strict?: boolean; allowed_buckets?: string[] };
 export interface StorageRegionCheckResult {
@@ -131,6 +148,13 @@ export interface WebhookSubscription extends OrgScope, Partial<Timestamps> {
   entity_types: string[];
   actions: string[];
   enabled?: boolean;
+}
+export type WebhookTestResult = { delivered: boolean; error: string | null };
+/** `free_cells` is keyed by workers per cell. `waiting` covers this project only, and is null without read access. */
+export interface CapacityAvailability {
+  observed_at: string;
+  pools: Array<{ pool: string; free_cells: Record<number, number> }>;
+  waiting: Array<{ fleet: string; accelerator_type: string; workloads: number }> | null;
 }
 export interface ManagedArtifact extends OrgScope, Timestamps {
   uri: string;
@@ -386,7 +410,7 @@ export interface BillingReport
 
 // ---- Fleet & Capacity ----
 
-export type AttachmentInput = { target: string; kind: "ssh" | "tpu" } & Record<
+export type AttachmentInput = { target: string; kind: "ssh" | "tpu"; account?: string | null } & Record<
   "fleet" | "project" | "zone",
   string | null
 >;
@@ -417,13 +441,23 @@ export interface DiscoveredTpu
   > {
   hosts: number;
   connected: boolean;
+  accounts?: string[];
   cell_state?: "ready" | "connecting" | "failing" | "waiting" | null;
   last_error?: string | null;
   next_attempt_at?: string | null;
 }
+export interface DiscoveryAccount {
+  account: string;
+  active: boolean;
+  enabled: boolean;
+  projects: string[];
+  skipped: Record<string, string>;
+  error: string | null;
+}
 export interface DiscoveredTpus {
   discovered_at: number | null;
   account?: string | null;
+  accounts?: DiscoveryAccount[];
   projects: string[];
   tpus: DiscoveredTpu[];
   skipped: Record<string, string>;
@@ -434,8 +468,10 @@ export interface Cell
     Partial<
       Record<"providerAccount" | "state" | "acceleratorType" | "unavailableReason" | "unavailableDetail", string>
     > {
-  status: "healthy" | "starting" | "degraded" | "maintenance";
+  status: "healthy" | "starting" | "unavailable" | "draining" | "deleting" | "unknown";
   capacityClass?: CapacityClass;
+  /** How many whole machines of `acceleratorType` this one cell holds. */
+  workers?: number;
   observedHosts?: number;
   utilization: number;
   activeWorkloads: number;
@@ -515,6 +551,11 @@ export interface FleetInitScriptDocument {
   pools: string[];
   max_bytes: number;
 }
+export interface QuotaLoadOptions {
+  refresh?: boolean;
+  project?: string;
+  account?: string;
+}
 export interface TpuQuotaSnapshot {
   observed_at: string;
   provider: string;
@@ -566,6 +607,8 @@ export interface WorkloadSummary
   priority: PriorityBand;
   resources: ResourceRequest;
   submittedAt: string;
+  /** Last state change the plane recorded; for a finished workload this is when it ended. */
+  updatedAt?: string;
   reclaimPolicy?: ReclaimPolicy | null;
   labels?: Record<string, string>;
 }
@@ -604,19 +647,36 @@ export interface WorkloadDetail extends WorkloadSummary {
   timeline: TimelineEvent[];
   logs: LogEntry[];
   labels: Record<string, string>;
+  /** Workers that have connected, which is not how far the job has got. */
+  workersReady?: { ready: number; total: number };
+  /** Set when the request failed, so an outage is not mistaken for a quiet workload. */
+  timelineError?: string;
+  logsError?: string;
+  /** What a new submission can start from. Absent when the submit form cannot recreate this workload. */
+  resubmit?: ResubmitSource;
 }
 
+/** `timestamp` is when the problem began; it is absent when the plane does not record that. */
+export type OverviewAlert = Omit<TimelineEvent, "actor" | "timestamp"> & {
+  timestamp?: string;
+  link?: { section: "fleet" | "budgets" | "workloads"; workloadId?: string };
+};
 export interface OverviewData
   extends Record<"queued" | "running" | "fleetUtilization" | "monthlySpend" | "monthlyBudget", number> {
+  /** Completed out of completed plus failed. Cancelled workloads are counted separately. */
   successRate?: number;
+  outcomes?: Record<"completed" | "failed" | "cancelled", number>;
   queueTrend: Array<{ label: string; submitted: number; admitted: number }>;
   priorityQueue: Array<{ priority: PriorityBand; count: number; oldestMinutes: number }>;
   fleetBreakdown: Array<{ resource: string; used: number; total: number; pending: number }>;
-  alerts: Array<Omit<TimelineEvent, "actor">>;
+  alerts: OverviewAlert[];
 }
 export interface SubmitWorkloadInput
   extends Partial<
-      Record<"maxRetries" | "maxFailureRetries" | "maxPreemptionRetries" | "checkpointGraceSeconds", number>
+      Record<
+        "maxRetries" | "maxFailureRetries" | "maxPreemptionRetries" | "checkpointGraceSeconds" | "intraBandPriority",
+        number
+      >
     >,
     Partial<Record<"zone" | "name" | "checkpointHook" | "checkpointUri", string>> {
   fleet: string;
@@ -636,6 +696,25 @@ export interface SubmitWorkloadInput
   tpuChips?: Record<string, unknown> | null;
   crossRegionTransferPolicy?: string | null;
   workspace?: Record<string, unknown> | null;
+  canSubmitChildren?: boolean;
+}
+type SubmitFormFields =
+  | "name"
+  | "command"
+  | "pods"
+  | "priority"
+  | "estimatedDurationSeconds"
+  | "checkpointable"
+  | "checkpointHook"
+  | "checkpointUri"
+  | "environment"
+  | "labels";
+export interface ResubmitSource {
+  /** Every pool the workload may run in. They identify its hardware and zones. */
+  poolIds: string[];
+  form: Pick<SubmitWorkloadInput, SubmitFormFields>;
+  /** Stored settings the submit form has no field for. */
+  hidden: Omit<SubmitWorkloadInput, SubmitFormFields | "fleet" | "shape" | "zone">;
 }
 export interface DashboardData {
   health: ControlPlaneHealth;
@@ -649,7 +728,13 @@ export interface DashboardData {
   access: { fleetInventory: boolean; fleetAudit: boolean };
 }
 
-export type CellRejection = { cell_id: string; reason: string };
+export type CellRejection = { cell_id: string; code: string; message: string };
+export interface CandidateZone
+  extends Record<"free_owned_cells" | "free_shared_cells" | "cooling_cells" | "consecutive_failures", number> {
+  pool_id: string;
+  zone: string | null;
+  preferred: boolean;
+}
 export interface WorkloadExplanation
   extends Record<"placement_cell_id" | "code" | "message" | "scheduling_reason", string | null> {
   workload_id: string;
@@ -658,6 +743,7 @@ export interface WorkloadExplanation
   cells: CellRejection[];
   considered_cell_count: number;
   provisioning_cell_ids: string[];
+  candidate_zones?: CandidateZone[];
 }
 export interface WorkloadProcessStatus {
   remote_id?: string | null;
@@ -1676,6 +1762,8 @@ export interface EvaluationRunSummary
   extends Record<"workload_id" | "name" | "state" | "submitted_by" | "created_at", string>,
     Record<"fleet" | "shape" | "inference_workflow_id" | "inference_workflow_name", string | null>,
     Record<"workflow_id" | "tracker_run_id" | "tracker_run_status", string | null> {
+  /** Null when the caller cannot see the workflow that names it. */
+  model?: string | null;
   pods: number;
   spend_usd: number | null;
   duration_seconds: number | null;

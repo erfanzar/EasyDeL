@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { Fragment, useId, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useId, useMemo, useState } from "react";
 
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { EmptyWithAction } from "../components/EmptyWithAction";
 import * as S from "../components/ui";
 import { normalizeCrossRegionTransferPolicy } from "../lib/crossRegionPolicy";
 import { formatDateTime, formatMoney, percent, titleCase } from "../lib/format";
 import { useAsyncAction } from "../lib/usePolledResource";
+import "../styles/governance.css";
 import type * as T from "../types";
 
 interface BudgetsPageProps {
@@ -57,11 +60,30 @@ const PERIOD_OPTS: OptList = [
   ["daily", "Daily"],
 ];
 const CR_DESC: Record<T.CrossRegionTransferPolicy, string> = {
-  ban: "Refuses cross-region GCS URIs at dispatch and immediately kills running workloads (exit 95, non-retryable) if they read or write a bucket outside their TPU's region.",
+  ban: "Refuses to start a workload that names a GCS bucket outside its TPU's region, and kills one (exit 95, non-retryable) as soon as it reads or writes such a bucket.",
   warn: "Logs a warning when a workload reads or writes a GCS bucket outside its TPU's region without blocking execution.",
   allow: "Workloads may read and write GCS buckets in any region.",
 };
-const CR_ALLOW_NEXT = "Set a policy above to Warn or Block and kill to keep data next to its TPUs.";
+const CR_ALLOW_NEXT = "Set a policy to Warn or Block and kill to keep data next to its TPUs.";
+const BAN_TITLE = "Block and kill cross-region transfers?";
+
+/** What "Block and kill" stops. The rule reaches a workload when it starts, so running ones keep their old rule. */
+const banConsequence = (scope: string) => (
+  <>
+    <p>
+      For workloads in <strong>{scope}</strong>, buckets outside the TPU's region will be off limits, except the ones
+      this policy allows.
+    </p>
+    <ul className="ban-effects">
+      <li>A workload that names such a bucket will not start.</li>
+      <li>
+        A workload started after this change is killed as soon as it reads or writes one. It fails with exit code 95 and
+        is not retried.
+      </li>
+      <li>Workloads already running keep the rule they started with.</li>
+    </ul>
+  </>
+);
 
 const join = (a?: string[]) => (a ?? []).join(", ");
 const fmtHours = (m?: Record<string, number>) =>
@@ -117,7 +139,12 @@ function parseBudget(orgId: string, projectId: string, f: FormDict): T.BudgetPut
   };
 }
 
-function parsePolicy(orgId: string, projectId: string, target: T.SchedulingPolicy | null, f: FormDict) {
+function parsePolicy(
+  orgId: string,
+  projectId: string,
+  target: T.SchedulingPolicy | null,
+  f: FormDict,
+): [T.SchedulingPolicy, T.PolicyUpdatePatch] | string {
   const raw = String(f.maxPriority).trim();
   const maxPriority = Number(raw);
   if (!raw || !Number.isInteger(maxPriority) || maxPriority < 0 || maxPriority > 1000)
@@ -145,7 +172,7 @@ function parsePolicy(orgId: string, projectId: string, target: T.SchedulingPolic
     updatedAt: new Date().toISOString(),
     configuration: { ...cfg, allowedSecretReferences: [] },
   };
-  return [resolved, { ...cfg, ...cr }] as [T.SchedulingPolicy, T.PolicyUpdatePatch];
+  return [resolved, { ...cfg, ...cr }];
 }
 
 function modalFields(modal: ModalState): readonly FieldGroup[] {
@@ -267,20 +294,37 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
   const groups = useMemo(() => modalFields(p.modal), [p.modal]);
   const [f, setF] = useState<FormDict>(() => Object.fromEntries(groups.flat(2).map((s) => [s.k, s.init] as const)));
   const set = (k: string, v: string | boolean) => setF((s) => ({ ...s, [k]: v }));
+  const [confirmingBan, setConfirmingBan] = useState(false);
   const isB = p.modal.kind === "budget";
   const busy = op.busy;
+  const turnsOnBan =
+    p.modal.kind === "policy" &&
+    f.crPolicy === "ban" &&
+    normalizeCrossRegionTransferPolicy(p.modal.target?.crossRegionTransferPolicy) !== "ban";
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const res =
-      p.modal.kind === "budget" ? parseBudget(orgId, projectId, f) : parsePolicy(orgId, projectId, p.modal.target, f);
-    if (typeof res === "string") return op.setError(res);
-    const save = () =>
-      (isB
-        ? onSaveBudget!(res as T.BudgetPutInput)
-        : onPolicyUpdate!(...(res as [T.SchedulingPolicy, T.PolicyUpdatePatch]))
-      ).then(() => true);
-    if (await op.run(save, isB ? "Unable to save budget" : "Unable to save scheduling policy")) p.onClose();
+  /** The save this form describes, or what is wrong with it. */
+  const prepare = (): (() => Promise<unknown>) | string => {
+    if (p.modal.kind === "budget") {
+      const input = parseBudget(orgId, projectId, f);
+      return typeof input === "string" ? input : () => onSaveBudget!(input);
+    }
+    const update = parsePolicy(orgId, projectId, p.modal.target, f);
+    return typeof update === "string" ? update : () => onPolicyUpdate!(...update);
+  };
+
+  const submit = async (confirmed: boolean) => {
+    const save = prepare();
+    if (typeof save === "string") return op.setError(save);
+    if (turnsOnBan && !confirmed) {
+      op.clearError();
+      return setConfirmingBan(true);
+    }
+    setConfirmingBan(false);
+    const saved = await op.run(
+      () => save().then(() => true),
+      isB ? "Unable to save budget" : "Unable to save scheduling policy",
+    );
+    if (saved) p.onClose();
   };
 
   const renderField = ({ k, label, kind, extra }: FieldSpec) =>
@@ -302,10 +346,22 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
     p.modal.kind === "budget"
       ? p.modal.target
         ? `Edit budget (${p.modal.target.owner})`
-        : "Configure project budget"
+        : "Create project budget"
       : p.modal.target
         ? `Edit ${p.modal.target.name}`
-        : "Configure project scheduling policy";
+        : "Create project scheduling policy";
+
+  if (confirmingBan)
+    return (
+      <ConfirmDialog
+        open
+        title={BAN_TITLE}
+        consequence={banConsequence(p.modal.target?.scope ?? projectId)}
+        confirmLabel="Block and kill"
+        onConfirm={() => void submit(true)}
+        onCancel={() => setConfirmingBan(false)}
+      />
+    );
 
   return (
     <S.ModalShell
@@ -327,7 +383,14 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
         </>
       }
     >
-      <form id={formId} className="form-groups" onSubmit={(e) => void handleSubmit(e)}>
+      <form
+        id={formId}
+        className="form-groups"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit(false);
+        }}
+      >
         <S.FormError error={op.error} />
         {groups.map((g, gi) => (
           <div className="form-stack" key={gi}>
@@ -348,6 +411,8 @@ function ConfigModal(p: { modal: ModalState; page: BudgetsPageProps; onClose: ()
 }
 
 type BudgetState = readonly [string, "ok" | "warning" | "critical"];
+const BAR_TONE = { ok: "accent", warning: "amber", critical: "red" } as const;
+/** One set of thresholds: the bar takes its colour from this state. */
 function budgetState(b: T.Budget, rawPct: number): BudgetState {
   if (rawPct >= 100) return ["Over limit", "critical"];
   if (b.forecast !== undefined && b.forecast > b.limit) return ["Forecast over limit", "warning"];
@@ -390,11 +455,7 @@ function renderBudgetRow(b: T.Budget, canEdit: boolean, onEdit: () => void) {
           <span>of {formatMoney(b.limit)}</span>
         </span>
         <div className="dual-progress" title={`${rawPct}% of the limit used`}>
-          {S.progress(
-            percent(b.spent, b.limit),
-            `${b.owner} current budget usage`,
-            rawPct > 90 ? "red" : rawPct > 75 ? "amber" : "accent",
-          )}
+          {S.progress(percent(b.spent, b.limit), `${b.owner} current budget usage`, BAR_TONE[stateTone])}
           {fPct !== undefined && (
             <span className="forecast-marker" style={{ left: `${Math.min(fPct, 100)}%` }} title={`Forecast ${fPct}%`} />
           )}
@@ -433,6 +494,7 @@ export function BudgetsPage(props: BudgetsPageProps) {
   const [pendingId, setPendingId] = useState<string | null>(null);
   const policyOp = useAsyncAction();
   const [modal, setModal] = useState<ModalState | null>(null);
+  const [banTarget, setBanTarget] = useState<T.SchedulingPolicy | null>(null);
 
   const canEditBudget = props.canManageProject && Boolean(onSaveBudget);
   const canEditFull = props.canManageProject && Boolean(onPolicyUpdate);
@@ -446,6 +508,9 @@ export function BudgetsPage(props: BudgetsPageProps) {
       setPendingId(null);
     }
   };
+
+  const setCrossRegion = (p: T.SchedulingPolicy, mode: T.CrossRegionTransferPolicy) =>
+    void mutatePolicy(p, () => (onCr ? onCr(p, mode) : onPolicyUpdate!(p, { crossRegionTransferPolicy: mode })));
 
   const effectiveCr = useMemo<T.CrossRegionTransferPolicy>(() => {
     const modes = policies.map((p) => normalizeCrossRegionTransferPolicy(p.crossRegionTransferPolicy));
@@ -489,11 +554,10 @@ export function BudgetsPage(props: BudgetsPageProps) {
                   aria,
                   mode,
                   (v) => {
-                    const next = v as T.CrossRegionTransferPolicy;
-                    if (next !== mode)
-                      void mutatePolicy(p, () =>
-                        onCr ? onCr(p, next) : onPolicyUpdate!(p, { crossRegionTransferPolicy: next }),
-                      );
+                    const next = CR_MODES.find((m) => m === v);
+                    if (!next || next === mode) return;
+                    if (next === "ban") setBanTarget(p);
+                    else setCrossRegion(p, next);
                   },
                   CR_OPTS,
                   { aria, disabled: busy, cls: "cr-select" },
@@ -543,8 +607,6 @@ export function BudgetsPage(props: BudgetsPageProps) {
     ],
   ]);
 
-  const cfgBtn = (has: boolean, noun: string, style: "primary" | "secondary", onClick: () => void) =>
-    S.uiBtn(has ? Ic.Edit3 : Ic.Plus, has ? `Edit ${noun}` : `Configure ${noun}`, onClick, style);
   const modalOpen = modal && (modal.kind === "budget" ? canEditBudget : canEditFull) ? modal : null;
 
   return (
@@ -555,18 +617,19 @@ export function BudgetsPage(props: BudgetsPageProps) {
         subtitle="Spend against each limit this period. A hard limit stops new work from being admitted once it is reached."
         actions={
           canEditBudget &&
-          cfgBtn(budgets.length > 0, "budget", "primary", () =>
-            setModal({ kind: "budget", target: budgets[0] ?? null }),
-          )
+          budgets.length > 0 &&
+          S.uiBtn(Ic.Edit3, "Edit budget", () => setModal({ kind: "budget", target: budgets[0] }), "primary")
         }
       >
         {budgets.length === 0 ? (
-          S.empty(
-            "No budgets configured for this scope",
-            canEditBudget
-              ? "Configure a budget to cap spend and get alerts before the limit."
-              : "Ask a project admin to configure a budget for this project.",
-          )
+          <EmptyWithAction
+            title="No budget for this project"
+            detail={`No project spending limit applies. ${canEditBudget ? "Create a budget to cap spend and get alerts before the limit." : "Ask a project admin to create a budget."}`}
+            icon={Ic.Wallet}
+          >
+            {canEditBudget &&
+              S.uiBtn(Ic.Plus, "Create budget", () => setModal({ kind: "budget", target: null }), "primary")}
+          </EmptyWithAction>
         ) : (
           <div className="budgets-table-wrap">
             <table className="data-table budgets-table" aria-label="Budgets">
@@ -593,46 +656,64 @@ export function BudgetsPage(props: BudgetsPageProps) {
         subtitle="Versioned rules applied by admission and placement"
         actions={
           canEditFull &&
-          cfgBtn(policies.length > 0, "policy", "secondary", () =>
-            setModal({ kind: "policy", target: policies[0] ?? null }),
-          )
+          policies.length > 0 &&
+          S.uiBtn(Ic.Edit3, "Edit policy", () => setModal({ kind: "policy", target: policies[0] }))
         }
       >
         {S.errCard(policyOp.error, "Policy update failed", { wrap: true, onDismiss: policyOp.clearError })}
-        {S.table(
-          policies,
-          policyCols,
-          (p) => p.id,
-          "No scheduling policies configured",
-          "Default admission and placement rules apply until a project policy is created.",
-          "data-table policies-table",
+        {policies.length === 0 ? (
+          <EmptyWithAction
+            title="No policy for this project"
+            detail="Defaults in effect: preemption on, cross-region transfer allowed, any region."
+            icon={Ic.SlidersHorizontal}
+          >
+            {canEditFull && S.uiBtn(Ic.Plus, "Create policy", () => setModal({ kind: "policy", target: null }))}
+          </EmptyWithAction>
+        ) : (
+          S.table(policies, policyCols, (p) => p.id, undefined, undefined, "data-table policies-table")
         )}
       </S.Panel>
 
-      <section className="policy-rules" aria-label="How admission works">
-        <div className="policy-rule">
-          <h2>Priority bands</h2>
-          <p>Admission and preemption follow these bands, highest first.</p>
-          <ol className="band-list">
-            {BANDS.map(([rank, name, desc, label]) => (
-              <li key={name}>
-                <span className="band-list-rank">{rank}</span>
-                <span className="band-list-name">{name}</span>
-                <span className="band-list-desc">{desc}</span>
-                <span className="band-list-label">{label}</span>
-              </li>
-            ))}
-          </ol>
-        </div>
-        <div className="policy-rule">
-          <h2>Whole-gang preemption</h2>
-          <p>When enabled, victims checkpoint together before capacity is reassigned.</p>
-        </div>
-        <div className={S.cx("policy-rule", effectiveCr === "ban" && "policy-rule-critical")}>
-          <h2>{`Cross-region transfer: ${CR_LABEL[effectiveCr]}`}</h2>
-          <p>{effectiveCr === "allow" ? `${CR_DESC.allow} ${CR_ALLOW_NEXT}` : CR_DESC[effectiveCr]}</p>
-        </div>
-      </section>
+      <details className="policy-help">
+        <summary>How priority works</summary>
+        <section className="policy-rules" aria-label="How priority works">
+          <div className="policy-rule">
+            <h2>Priority bands</h2>
+            <p>Admission and preemption follow these bands, highest first.</p>
+            <ol className="band-list">
+              {BANDS.map(([rank, name, desc, label]) => (
+                <li key={name}>
+                  <span className="band-list-rank">{rank}</span>
+                  <span className="band-list-name">{name}</span>
+                  <span className="band-list-desc">{desc}</span>
+                  <span className="band-list-label">{label}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+          <div className="policy-rule">
+            <h2>Preemption</h2>
+            <p>All workers of a preempted job checkpoint together before its machines go to the higher-priority job.</p>
+          </div>
+          <div className={S.cx("policy-rule", effectiveCr === "ban" && "policy-rule-critical")}>
+            <h2>{`Cross-region transfer: ${CR_LABEL[effectiveCr]}`}</h2>
+            <p>{effectiveCr === "allow" ? `${CR_DESC.allow} ${CR_ALLOW_NEXT}` : CR_DESC[effectiveCr]}</p>
+          </div>
+        </section>
+      </details>
+      {banTarget && (
+        <ConfirmDialog
+          open
+          title={BAN_TITLE}
+          consequence={banConsequence(banTarget.scope)}
+          confirmLabel="Block and kill"
+          onConfirm={() => {
+            setBanTarget(null);
+            setCrossRegion(banTarget, "ban");
+          }}
+          onCancel={() => setBanTarget(null)}
+        />
+      )}
       {modalOpen && (
         <ConfigModal
           key={`${modalOpen.kind}-${modalOpen.target?.id ?? "new"}`}

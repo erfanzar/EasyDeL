@@ -95,7 +95,7 @@ it("renders real tracking canvases, switches axes/themes, and retains sidebar na
         await page.getByText(/Finite rewards have near-zero variance/).waitFor();
         await expect.poll(() => page.locator(".uplot canvas").count()).toBe(3);
         await page.getByRole("button", { name: "Expand response 1", exact: true }).click();
-        expect(await page.locator(".completion-card-expanded .completion-response").first().textContent()).toContain(
+        expect(await page.locator(".completion-detail-row .completion-response").first().textContent()).toContain(
           "<b>x</b>",
         );
         expect(await page.locator(".completion-response b").count()).toBe(0);
@@ -149,19 +149,27 @@ it("keeps mobile dialogs above navigation and closes the stage menu before the e
         viewport: { width: 390, height: 844 },
       },
       async (page) => {
-        const expanded = page.locator(".audit-detail-row");
+        await page
+          .getByRole("group", { name: "Filter by actor" })
+          .getByRole("button", { name: "All", exact: true })
+          .click();
+        await page
+          .getByRole("button", { name: /^Expand / })
+          .first()
+          .click();
+        const expanded = page.locator(".event-detail-row");
         await expanded.waitFor();
         expect(
           await expanded.evaluate((row) => {
             const next = row.nextElementSibling;
-            const detail = row.querySelector(".audit-detail");
+            const detail = row.querySelector(".event-detail");
             return next && detail && detail.getBoundingClientRect().bottom <= next.getBoundingClientRect().top;
           }),
         ).toBe(true);
         await page.evaluate(() => {
           location.hash = "#/experiments";
         });
-        await page.getByRole("button", { name: "New experiment / speedrun" }).click();
+        await page.getByRole("button", { name: "New experiment", exact: true }).click();
         const dialog = page.getByRole("dialog");
         const close = dialog.locator(".modal-header .icon-button").first();
         expect(

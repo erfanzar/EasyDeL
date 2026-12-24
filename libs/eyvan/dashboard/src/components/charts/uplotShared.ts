@@ -126,10 +126,18 @@ export const arrEq = <T>(
   eq: (x: T, y: T) => boolean = (x, y) => x === y,
 ): boolean => a === b || (Boolean(a && b) && a!.length === b!.length && a!.every((v, i) => eq(v, b![i])));
 
-export function setHoverBadge(badge: HTMLDivElement | null, text: string | null) {
+/** Show text, or separate values each in its own span, in a chart's hover badge. `null` hides it. */
+export function setHoverBadge(badge: HTMLDivElement | null, content: string | readonly string[] | null) {
   if (!badge) return;
-  badge.textContent = text ?? "";
-  badge.hidden = text === null;
+  const parts = content === null ? [] : typeof content === "string" ? [content] : content;
+  badge.replaceChildren(
+    ...parts.flatMap((part, i) => {
+      const span = document.createElement("span");
+      span.textContent = part;
+      return i ? [" ", span] : [span];
+    }),
+  );
+  badge.hidden = content === null;
 }
 
 export const uplotBaseOpts = (

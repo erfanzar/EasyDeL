@@ -113,7 +113,7 @@ export function FleetInitScript({ fleet, client, onClose }: FleetInitScriptProps
     <U.Panel
       className="data-panel fleet-init-script"
       ariaLabel={`Init script for ${fleet}`}
-      title={`Init script · ${fleet}`}
+      title={`Init script for ${fleet}`}
       subtitle="Bash run as root on every new host of this fleet, before its worker starts"
       actions={
         <>

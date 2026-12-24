@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { EyvanApiClient } from "../api/client";
 import * as S from "../components/ui";
 import { formatDateTime } from "../lib/format";
+import { eventLabel } from "../lib/status";
 import { usePolledResource } from "../lib/usePolledResource";
 import type { CamelScope, WatchDeliveryAction, WorkloadWatch } from "../types";
 import "../styles/personal-watches.css";
@@ -64,6 +65,11 @@ function useInboxPage<T>(load: (signal: AbortSignal) => Promise<T>, guard: Watch
 }
 
 const date = (value: string) => (Number.isFinite(Date.parse(value)) ? formatDateTime(value) : "Unknown");
+/** Only well-formed workload signals are shown; anything else reads as a plain workload event. */
+function signalNames(signals: string[]): string[] {
+  const known = [...new Set(signals.filter((s) => /^workload\.[a-z][a-z0-9_.-]{0,80}$/.test(s)))];
+  return known.length ? known : ["Workload event"];
+}
 const deliveryTone = {
   inbox: "healthy",
   ready: "healthy",
@@ -125,9 +131,9 @@ function WatchList(props: WatchProps) {
 
   return (
     <S.Panel
-      title="My watches"
+      title="Alerts"
       icon={S.ico(Bell, 16)}
-      subtitle={`${orgId} / ${projectId} · Only your active watches. Stopping a watch does not stop the workload.`}
+      subtitle={`Your active watches in ${orgId}/${projectId}. Stopping a watch does not stop the workload.`}
       actions={S.uiBtn(RefreshCw, "Refresh watches", refresh, "ghost-sm", busy)}
     >
       {data && workloadId && canWrite && (
@@ -266,11 +272,13 @@ function Alerts({ client, guard, canWrite, orgId, projectId, watchId, workloadId
         <div className="personal-watch-row" key={a.alert_id}>
           <div className="personal-watch-details">
             <time>{date(a.timestamp)}</time>
-            <strong>
-              {a.signals.filter((s) => /^workload\.[a-z][a-z0-9_.-]{0,80}$/.test(s)).join(" · ") || "Workload event"}
-            </strong>
+            {signalNames(a.signals).map((name) => (
+              <strong key={name} title={name}>
+                {eventLabel(name)}
+              </strong>
+            ))}
             {a.attempt !== null && <span>Attempt {a.attempt}</span>}
-            {a.signals.includes("workload.resumed") && <span>Execution resumed · restore not verified</span>}
+            {a.signals.includes("workload.resumed") && <span>Execution resumed, restore not verified</span>}
           </div>
           {a.acknowledged ? (
             <span>Acknowledged</span>

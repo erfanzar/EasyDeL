@@ -43,6 +43,23 @@ function latestFiniteValue(series: RunSeries | undefined): number | null {
   return bestVal;
 }
 
+/** Put groups that only ever hold one chart into one shared grid, at the position of the first of them. */
+export function mergeSingleChartGroups(groups: readonly MetricGroup[], all: readonly MetricGroup[]): MetricGroup[] {
+  const singleIds = new Set(all.filter((g) => g.keys.length === 1 && !g.noisy).map((g) => g.id));
+  if (singleIds.size < 2) return [...groups];
+  const singles = groups.filter((g) => singleIds.has(g.id));
+  if (!singles.length) return [...groups];
+  const merged: MetricGroup = {
+    ...singles[0],
+    id: "single-charts",
+    label: all.some((g) => g.id === "metrics" && !singleIds.has(g.id)) ? "Other metrics" : "Metrics",
+    defaultExpanded: true,
+    keys: singles.flatMap((g) => g.keys),
+    subgroups: [],
+  };
+  return groups.flatMap((g) => (g === singles[0] ? [merged] : singleIds.has(g.id) ? [] : [g]));
+}
+
 export function resolveVisibleGroupKeys(
   group: MetricGroup,
   activeSubgroup: string,
@@ -88,7 +105,7 @@ export function MetricGroupSection({
   return (
     <section
       className={`run-chart-group${group.noisy ? " run-chart-group-noisy" : ""}`}
-      aria-label={`${group.label} metrics`}
+      aria-label={/metrics$/i.test(group.label) ? group.label : `${group.label} metrics`}
       data-group-id={group.id}
     >
       <div className="run-section-header run-section-accordion">
@@ -140,21 +157,23 @@ export function MetricGroupSection({
                         <span className="chart-key-leaf">{leaf}</span>
                       </h4>
                       {latest !== null && (
-                        <span className="chart-latest-value" title={`Latest: ${latest}`}>
+                        <span className="chart-latest-value" title={`Latest finite value: ${latest}`}>
                           {formatChartValue(latest)}
                         </span>
                       )}
-                      {data && <span className="chart-mode-tag">{data.downsampled ? "aggregated" : "raw"}</span>}
                     </div>
                     {data ? (
                       <>
+                        {data.nonfinite > 0 && (
+                          <p className="chart-warning">
+                            {U.plural(data.nonfinite, "non-finite value")} logged and not drawn.
+                          </p>
+                        )}
                         <LazyLineChart series={data} x={x} smoothing={smoothing} />
                         <div className="chart-readout">
-                          <span>Rank {data.rank}</span>
                           <span>{data.total.toLocaleString()} points</span>
-                          <span className={data.nonfinite > 0 ? "run-dropped" : undefined}>
-                            Non-finite {data.nonfinite}
-                          </span>
+                          {data.downsampled && <span>Downsampled, band shows min to max</span>}
+                          {data.rank !== 0 && <span>Rank {data.rank}</span>}
                         </div>
                       </>
                     ) : isPending ? (

@@ -527,6 +527,19 @@
         "additionalProperties": false,
         "description": "Closed, credential-free inputs accepted by the attachment CLI.",
         "properties": {
+          "account": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9._%+~-]{0,63}@[a-zA-Z0-9.-]{1,190}\\.[a-zA-Z0-9-]{1,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account"
+          },
           "fleet": {
             "anyOf": [
               {
@@ -1456,6 +1469,43 @@
           "pool_id"
         ],
         "title": "CandidateZone",
+        "type": "object"
+      },
+      "CapacityAvailability": {
+        "additionalProperties": false,
+        "properties": {
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "pools": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PoolFreeCells"
+            },
+            "title": "Pools",
+            "type": "array"
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/WaitingHardware"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting"
+          }
+        },
+        "required": [
+          "observed_at"
+        ],
+        "title": "CapacityAvailability",
         "type": "object"
       },
       "CapacityBeliefState": {
@@ -3982,6 +4032,25 @@
           }
         },
         "title": "DiscoverBody",
+        "type": "object"
+      },
+      "DiscoverySelection": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled_accounts": {
+            "items": {
+              "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9._%+~-]{0,63}@[a-zA-Z0-9.-]{1,190}\\.[a-zA-Z0-9-]{1,63}$",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "title": "Enabled Accounts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled_accounts"
+        ],
+        "title": "DiscoverySelection",
         "type": "object"
       },
       "EasyDeLRenderRequest": {
@@ -9999,6 +10068,27 @@
         "title": "PoolEstimate",
         "type": "object"
       },
+      "PoolFreeCells": {
+        "additionalProperties": false,
+        "properties": {
+          "free_cells": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Free Cells",
+            "type": "object"
+          },
+          "pool": {
+            "title": "Pool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pool"
+        ],
+        "title": "PoolFreeCells",
+        "type": "object"
+      },
       "PoolLaunchLatency": {
         "additionalProperties": false,
         "properties": {
@@ -13117,6 +13207,96 @@
         "title": "StorageCheckRegionRequest",
         "type": "object"
       },
+      "StorageConfigUpdateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_create": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether non-interactive runs may auto-create missing regional GCS buckets.",
+            "title": "Auto Create"
+          },
+          "clear_monitoring": {
+            "default": false,
+            "description": "Clear the configured monitoring bucket.",
+            "title": "Clear Monitoring",
+            "type": "boolean"
+          },
+          "clear_project": {
+            "default": false,
+            "description": "Clear the configured default GCP project ID back to auto-detection.",
+            "title": "Clear Project",
+            "type": "boolean"
+          },
+          "monitoring": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageMonitoringUpdateRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Update monitoring bucket/location/prefix, or pass null to clear monitoring configuration."
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Default GCP project ID (6-30 lowercase chars), or null to clear back to auto-detection.",
+            "title": "Project"
+          },
+          "regional": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Map of GCP region to GCS bucket name (without gs://) to add or update.",
+            "title": "Regional"
+          },
+          "remove_regions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "GCP region names to remove from regional storage bucket mappings.",
+            "title": "Remove Regions"
+          },
+          "replace_regional": {
+            "default": false,
+            "description": "Replace the entire regional bucket map with `regional` instead of merging.",
+            "title": "Replace Regional",
+            "type": "boolean"
+          }
+        },
+        "title": "StorageConfigUpdateRequest",
+        "type": "object"
+      },
       "StorageContextResponse": {
         "additionalProperties": false,
         "properties": {
@@ -13205,6 +13385,49 @@
           "location"
         ],
         "title": "StorageMonitoringBucketResponse",
+        "type": "object"
+      },
+      "StorageMonitoringUpdateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "bucket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "GCS bucket name without gs:// (required when no monitoring bucket is configured yet).",
+            "title": "Bucket"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "GCS bucket location, e.g. 'asia-northeast1', 'europe-west4', 'us-central1', or 'us'/'eu'.",
+            "title": "Location"
+          },
+          "prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Relative object prefix inside the monitoring bucket (e.g. 'eyvan-tracking' or '').",
+            "title": "Prefix"
+          }
+        },
+        "title": "StorageMonitoringUpdateRequest",
         "type": "object"
       },
       "StorageRegionalBucketResponse": {
@@ -14124,6 +14347,31 @@
         "title": "VerifiedTrainingOutput",
         "type": "object"
       },
+      "WaitingHardware": {
+        "additionalProperties": false,
+        "properties": {
+          "accelerator_type": {
+            "title": "Accelerator Type",
+            "type": "string"
+          },
+          "fleet": {
+            "title": "Fleet",
+            "type": "string"
+          },
+          "workloads": {
+            "minimum": 0.0,
+            "title": "Workloads",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fleet",
+          "accelerator_type",
+          "workloads"
+        ],
+        "title": "WaitingHardware",
+        "type": "object"
+      },
       "WarmWindow": {
         "additionalProperties": false,
         "properties": {
@@ -14418,6 +14666,31 @@
           "created_by"
         ],
         "title": "WebhookRecord",
+        "type": "object"
+      },
+      "WebhookTestResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "delivered": {
+            "title": "Delivered",
+            "type": "boolean"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          }
+        },
+        "required": [
+          "delivered"
+        ],
+        "title": "WebhookTestResponse",
         "type": "object"
       },
       "WorkerResourceScope": {
@@ -19080,6 +19353,48 @@
         ]
       }
     },
+    "/api/v1/attachments/discovery-accounts": {
+      "put": {
+        "description": "Choose which signed-in accounts Eyvan scans, without changing gcloud's active account.",
+        "operationId": "select_discovery_accounts_api_v1_attachments_discovery_accounts_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscoverySelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoverySelection"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Select Discovery Accounts",
+        "tags": [
+          "attachments"
+        ]
+      }
+    },
     "/api/v1/attachments/plan": {
       "post": {
         "description": "Preview an existing TPU/SSH attachment without mutating the host or fleet.",
@@ -19815,6 +20130,62 @@
         ]
       }
     },
+    "/api/v1/capacity/availability": {
+      "get": {
+        "description": "Report free cells in each pool this project can use, and the project's own waiting workloads.",
+        "operationId": "capacity_availability_api_v1_capacity_availability_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Org Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapacityAvailability"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Capacity Availability",
+        "tags": [
+          "capacity"
+        ]
+      }
+    },
     "/api/v1/capacity/billing": {
       "get": {
         "operationId": "cell_billing_report_api_v1_capacity_billing_get",
@@ -20041,6 +20412,24 @@
                 }
               ],
               "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 320,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
             }
           },
           {
@@ -21618,6 +22007,16 @@
           },
           {
             "in": "query",
+            "name": "newest_first",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Newest First",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
             "name": "limit",
             "required": false,
             "schema": {
@@ -22217,6 +22616,16 @@
                 }
               ],
               "title": "Entity Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "newest_first",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Newest First",
+              "type": "boolean"
             }
           },
           {
@@ -25086,6 +25495,48 @@
           }
         },
         "summary": "Check Storage Region",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/api/v1/storage/config": {
+      "patch": {
+        "description": "Update Eyvan storage configuration (default GCP project, auto-create, monitoring, regional buckets).",
+        "operationId": "update_storage_config_api_v1_storage_config_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StorageConfigUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Storage Config",
         "tags": [
           "storage"
         ]
@@ -28435,6 +28886,49 @@
           }
         },
         "summary": "Delete Webhook",
+        "tags": [
+          "governance"
+        ]
+      }
+    },
+    "/api/v1/webhooks/{webhook_id}/test": {
+      "post": {
+        "description": "Send one signed test event now. It never counts toward pausing the webhook.",
+        "operationId": "test_webhook_api_v1_webhooks__webhook_id__test_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "webhook_id",
+            "required": true,
+            "schema": {
+              "title": "Webhook Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Webhook",
         "tags": [
           "governance"
         ]

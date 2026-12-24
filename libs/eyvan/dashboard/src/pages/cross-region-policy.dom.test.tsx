@@ -120,8 +120,9 @@ describe("cross-region GCS transfer policy UI and client", () => {
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByRole("checkbox")).toBeNull();
 
-    // Side-panel callout explains enforcement semantics.
-    const rules = within(screen.getByRole("region", { name: "How admission works" }));
+    // The explanation sits behind a disclosure and spells out enforcement.
+    fireEvent.click(screen.getByText("How priority works"));
+    const rules = within(screen.getByRole("region", { name: "How priority works" }));
     expect(rules.getByText("Cross-region transfer: Block and kill")).toBeDefined();
     expect(rules.getByText(/exit 95, non-retryable/i)).toBeDefined();
   });
@@ -181,7 +182,18 @@ describe("cross-region GCS transfer policy UI and client", () => {
     expect(select.value).toBe("allow");
     expect(select.disabled).toBe(false);
 
+    // Cancelling keeps the saved value and sends nothing.
     fireEvent.change(select, { target: { value: "ban" } });
+    const question = screen.getByRole("dialog", { name: "Block and kill cross-region transfers?" });
+    expect(question.textContent).toContain("is killed as soon as it reads or writes one");
+    expect(question.textContent).toContain("Workloads already running keep the rule they started with.");
+    fireEvent.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(select.value).toBe("allow");
+    expect(onCrossRegionPolicyChange).not.toHaveBeenCalled();
+
+    fireEvent.change(select, { target: { value: "ban" } });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Block and kill" }));
 
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     expect(select.disabled).toBe(true);
@@ -251,6 +263,7 @@ describe("cross-region GCS transfer policy UI and client", () => {
       name: "Cross-region transfer policy for Placement policy (research)",
     });
     fireEvent.change(select, { target: { value: "ban" } });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Block and kill" }));
 
     await waitFor(() => expect(screen.getByText(/policy store unavailable/i)).toBeDefined());
   });

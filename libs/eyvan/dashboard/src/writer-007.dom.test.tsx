@@ -13,38 +13,39 @@ import { StagePipeline } from "./components/StagePipeline";
 
 afterEach(cleanup);
 
-describe("ledger pipeline terminal progress", () => {
-  it.each(["succeeded", "failed", "cancelled"])(
-    "renders adapted %s as the final stage despite a stale acquisition phase",
-    (raw) => {
-      const { container } = render(
-        <StagePipeline status={workloadStatus(raw)} phase="provisioning" timeline={[]} variant="ledger" />,
-      );
+describe("pipeline terminal progress", () => {
+  it.each(["succeeded", "raw succeeded"])("completes every step of a %s workload despite a stale phase", (raw) => {
+    const status = raw === "succeeded" ? workloadStatus(raw) : "succeeded";
+    const { container } = render(<StagePipeline status={status} phase="provisioning" timeline={[]} />);
 
-      expect(screen.getByText("Settled").tagName).toBe("STRONG");
-      expect(screen.getByText("stage 8 of 8")).toBeTruthy();
-      expect(screen.queryByText("Submitted")).toBeNull();
-      expect(screen.queryByText("stage 0 of 8")).toBeNull();
-      expect(container.querySelectorAll(".stage-tick-done, .stage-tick-failed")).toHaveLength(8);
-      expect(container.querySelector(".stage-now-done, .stage-now-failed")).not.toBeNull();
-    },
-  );
+    expect(screen.getByText("Finished")).toBeTruthy();
+    expect(container.querySelectorAll(".stage-done")).toHaveLength(8);
+    expect(container.querySelector(".stage-active")).toBeNull();
+  });
 
-  it("retains raw succeeded compatibility", () => {
-    render(<StagePipeline status="succeeded" phase="provisioning" timeline={[]} variant="ledger" />);
+  it.each([
+    ["failed", "Failed"],
+    ["cancelled", "Cancelled"],
+  ])("ends a %s workload without completing steps nobody recorded", (raw, label) => {
+    const { container } = render(<StagePipeline status={workloadStatus(raw)} phase="provisioning" timeline={[]} />);
 
-    expect(screen.getByText("Settled")).toBeTruthy();
-    expect(screen.getByText("stage 8 of 8")).toBeTruthy();
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(container.querySelectorAll(".stage-done")).toHaveLength(1);
+    expect(container.querySelector(".stage-active")).toBeNull();
   });
 
   it("keeps live workloads at their current phase", () => {
     const { container } = render(
-      <StagePipeline status={workloadStatus("running")} phase="provisioning" timeline={[]} variant="ledger" />,
+      <StagePipeline status={workloadStatus("running")} phase="provisioning" timeline={[]} />,
     );
 
-    expect(screen.getByText("Provisioning")).toBeTruthy();
-    expect(screen.getByText("stage 4 of 8")).toBeTruthy();
-    expect(container.querySelector(".stage-now-done")).toBeNull();
-    expect(container.querySelectorAll(".stage-tick-active")).toHaveLength(1);
+    expect(container.querySelectorAll(".stage-active")).toHaveLength(1);
+    expect(container.querySelector(".stage-active")?.textContent).toContain("Provisioning");
+    expect(container.querySelectorAll(".stage-done")).toHaveLength(2);
+  });
+
+  it("says so when no step times were recorded", () => {
+    render(<StagePipeline status="succeeded" timeline={[]} variant="bar" />);
+    expect(screen.getByText("No step times were recorded for this workload.")).toBeTruthy();
   });
 });

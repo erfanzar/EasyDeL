@@ -23,6 +23,7 @@ class EventsMixin:
         after_sequence: int = 0,
         entity_type: str | None = None,
         entity_id: str | None = None,
+        newest_first: bool = False,
         limit: int = 100,
     ) -> list[s.AuditEvent]:
         self._auth(principal, s.Permission.READ, org_id, project_id)
@@ -33,6 +34,7 @@ class EventsMixin:
                 project_id=project_id,
                 entity_type=entity_type,
                 entity_id=entity_id,
+                newest_first=newest_first,
                 limit=limit,
             )
 
@@ -43,12 +45,17 @@ class EventsMixin:
         after_sequence: int = 0,
         entity_type: str | None = None,
         entity_id: str | None = None,
+        newest_first: bool = False,
         limit: int = 100,
     ) -> list[s.AuditEvent]:
         self._auth(principal, s.Permission.MANAGE_FLEET)
         async with self._read_session() as tx:
             return await tx.list_events(
-                after_sequence=after_sequence, entity_type=entity_type, entity_id=entity_id, limit=limit
+                after_sequence=after_sequence,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                newest_first=newest_first,
+                limit=limit,
             )
 
     async def wait_for_events(

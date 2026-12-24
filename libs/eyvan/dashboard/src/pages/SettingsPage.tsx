@@ -7,20 +7,26 @@ import * as Ic from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { ErrorCard } from "../components/ErrorCard";
-import { AssistantProvidersSettings, type AssistantSettingsClient } from "./AssistantProvidersSettings";
-import { GovernanceSettingsCard, type GovernanceSettingsClient } from "./GovernanceSettingsCard";
 import * as S from "../components/ui";
+import { AssistantProvidersSettings, type AssistantSettingsClient } from "./AssistantProvidersSettings";
+import { ProjectAccessSettings, WebhookSettings, type GovernanceSettingsClient } from "./GovernanceSettingsCard";
 import { PersonalWatches, type WatchAccess } from "./PersonalWatches";
 import { StorageTrackingSettings, type StorageSettingsClient } from "./StorageTrackingSettings";
 import { TeamCapacity, type CapacityAccess } from "./TeamCapacity";
-import { UsersPage, type TeamClient } from "./UsersPage";
+import { PersonalTokens, type PersonalTokenClient } from "./UsersPage";
 
-interface SettingsPageProps {
-  client: TeamClient & AssistantSettingsClient & StorageSettingsClient & GovernanceSettingsClient;
+export type SettingsSection = "personal" | "assistant" | "storage" | "webhooks" | "access";
+
+export interface SettingsPageProps {
+  client: PersonalTokenClient & AssistantSettingsClient & StorageSettingsClient & GovernanceSettingsClient;
   teamMode: boolean;
   canManageFleet: boolean;
+  canManageProject?: boolean;
   defaultOrg: string;
   defaultProject: string;
+  /** The open section. Without `onSectionChange` the page keeps track of it by itself. */
+  section?: SettingsSection;
+  onSectionChange?: (section: SettingsSection) => void;
   capacityAccess?: CapacityAccess;
   watchAccess?: WatchAccess;
   onOpenWorkload?: (id: string) => void;
@@ -49,8 +55,11 @@ export function assistantHashNotice(hash: string): SettingsNotice | null {
 
 export function SettingsPage(p: SettingsPageProps) {
   const [notice, setNotice] = useState<SettingsNotice | null>(null);
+  const [localSection, setLocalSection] = useState<SettingsSection>();
+  const [visited, setVisited] = useState<SettingsSection[]>([]);
   const { client, teamMode, canManageFleet, defaultOrg, defaultProject, onProvidersChanged, onNotify, assignLocation } =
     p;
+  const openSection = p.onSectionChange ?? setLocalSection;
 
   useEffect(() => {
     const loc = globalThis.location;
@@ -58,52 +67,66 @@ export function SettingsPage(p: SettingsPageProps) {
     if (!found) return;
     setNotice(found);
     globalThis.history?.replaceState(globalThis.history.state, "", `${loc.pathname}${loc.search}#/settings`);
+    openSection("assistant");
     if (found.tone === "ok") onProvidersChanged?.();
-  }, [onProvidersChanged]);
+  }, [onProvidersChanged, openSection]);
 
   const shared = { client, defaultOrg, defaultProject, onNotify };
-  const sections = (
+  const capacity = teamMode && p.capacityAccess?.subject && !p.capacityAccess.client.forceDemo && (
+    <TeamCapacity
+      key={JSON.stringify([p.capacityAccess.subject, defaultOrg, defaultProject, p.capacityAccess.authorityKey])}
+      {...p.capacityAccess}
+    />
+  );
+  const watches = p.watchAccess && (
+    <PersonalWatches
+      {...p.watchAccess}
+      orgId={defaultOrg}
+      projectId={defaultProject}
+      onOpenWorkload={p.onOpenWorkload}
+    />
+  );
+  const candidates: Array<[SettingsSection, string, ReactNode]> = [
     [
-      teamMode &&
-        p.capacityAccess?.subject &&
-        !p.capacityAccess.client.forceDemo && [
-          "settings-capacity",
-          "My TPU capacity",
-          <TeamCapacity
-            key={JSON.stringify([p.capacityAccess.subject, defaultOrg, defaultProject, p.capacityAccess.authorityKey])}
-            {...p.capacityAccess}
-          />,
-        ],
-      p.watchAccess && [
-        "settings-watches",
-        "My watches",
-        <PersonalWatches
-          {...p.watchAccess}
-          orgId={defaultOrg}
-          projectId={defaultProject}
-          onOpenWorkload={p.onOpenWorkload}
-        />,
-      ],
-      canManageFleet &&
-        client.getStorageStatus && [
-          "settings-storage",
-          "Storage and tracking",
-          <StorageTrackingSettings {...shared} />,
-        ],
-      canManageFleet && [
-        "settings-assistant",
-        "Assistant providers",
-        <AssistantProvidersSettings client={client} onChanged={onProvidersChanged} assignLocation={assignLocation} />,
-      ],
-      canManageFleet &&
-        (client.listWebhooks || client.listProjects || client.listRoleGrants) && [
-          "settings-governance",
-          "Governance and webhooks",
-          <GovernanceSettingsCard {...shared} />,
-        ],
-      teamMode && ["settings-team", "Team and tokens", <UsersPage {...shared} canAdminister={canManageFleet} />],
-    ] as Array<false | undefined | [string, string, ReactNode]>
-  ).filter((x): x is [string, string, ReactNode] => Boolean(x));
+      "personal",
+      "Personal",
+      (capacity || watches || teamMode) && (
+        <div className="page-stack">
+          {capacity}
+          {watches}
+          {teamMode && <PersonalTokens client={client} />}
+        </div>
+      ),
+    ],
+    [
+      "assistant",
+      "Assistant",
+      canManageFleet && (
+        <AssistantProvidersSettings client={client} onChanged={onProvidersChanged} assignLocation={assignLocation} />
+      ),
+    ],
+    ["storage", "Storage", canManageFleet && client.getStorageStatus && <StorageTrackingSettings {...shared} />],
+    [
+      "webhooks",
+      "Webhooks",
+      (p.canManageProject ?? canManageFleet) && client.listWebhooks && (
+        <WebhookSettings key={JSON.stringify([defaultOrg, defaultProject])} {...shared} />
+      ),
+    ],
+    [
+      "access",
+      "Projects and access",
+      canManageFleet && (client.listProjects || client.listRoleGrants) && <ProjectAccessSettings {...shared} />,
+    ],
+  ];
+  const sections = candidates.filter(([, , node]) => Boolean(node));
+  const wanted = p.section ?? localSection;
+  const active = sections.some(([id]) => id === wanted) ? wanted : sections[0]?.[0];
+
+  // A section stays mounted once opened, so moving between sections never discards a half-filled form.
+  useEffect(() => {
+    if (active) setVisited((prev) => (prev.includes(active) ? prev : [...prev, active]));
+  }, [active]);
 
   const clear = () => setNotice(null);
 
@@ -111,15 +134,17 @@ export function SettingsPage(p: SettingsPageProps) {
     <div className={S.cx("settings-layout", sections.length > 1 && "settings-layout-nav")}>
       {sections.length > 1 && (
         <nav className="settings-nav" aria-label="Settings sections">
-          {sections.map(([id, label]) =>
-            S.uiBtn(
-              null,
-              label,
-              () => document.getElementById(id)?.scrollIntoView?.({ behavior: "smooth", block: "start" }),
-              "ghost",
-              { key: id, cls: "settings-nav-item" },
-            ),
-          )}
+          {sections.map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className="button button-ghost settings-nav-item"
+              aria-current={id === active ? "page" : undefined}
+              onClick={() => openSection(id)}
+            >
+              {label}
+            </button>
+          ))}
         </nav>
       )}
       <div className="settings-main">
@@ -140,12 +165,14 @@ export function SettingsPage(p: SettingsPageProps) {
               onCopied={onNotify}
             />
           ))}
-        {sections.map(([id, label, node]) => (
-          <div key={id} id={id} className="settings-section settings-section-anchor">
-            {id !== "settings-assistant" && <h2 className="settings-section-title">{label}</h2>}
-            {node}
-          </div>
-        ))}
+        {sections.map(
+          ([id, , node]) =>
+            (id === active || visited.includes(id)) && (
+              <div key={id} className="settings-section" hidden={id !== active}>
+                {node}
+              </div>
+            ),
+        )}
         {!sections.length && (
           <p className="panel-note">Nothing here is configurable with your role. Ask a fleet admin for access.</p>
         )}

@@ -3,17 +3,17 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import "../styles/workloads-list.css";
 import * as Ic from "lucide-react";
 import { Fragment, useMemo } from "react";
 
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import * as S from "../components/ui";
 import { getCrossRegionTransferBanReason } from "../lib/crossRegionPolicy";
-import { formatDateTime, formatMoney, formatRelativeTime, percent, titleCase } from "../lib/format";
+import { formatDateTime, formatDurationSeconds, formatHardware, formatRelativeTime, titleCase } from "../lib/format";
 import { routeHash } from "../routing";
 import type { WorkloadStatus, WorkloadSummary } from "../types";
 
-const PRIORITY_RANK: Record<string, number> = { production: 0, interactive: 1, batch: 2 };
 const STATUS_ORDER: WorkloadStatus[] = [
   "running",
   "queued",
@@ -34,13 +34,46 @@ const PRIORITY_OPTS: Array<[string, string]> = [
   ["batch", "Batch"],
 ];
 const parseTs = (s: string) => (Number.isFinite(Date.parse(s)) ? Date.parse(s) : 0);
+/** The default order: active workloads first in either direction, then by submission time. */
+const ACTIVE_FIRST = "active";
 const COMPARATORS: Record<string, (a: WorkloadSummary, b: WorkloadSummary) => number> = {
   name: (a, b) => a.name.localeCompare(b.name),
   status: (a, b) => (STATUS_RANK.get(a.status) ?? 99) - (STATUS_RANK.get(b.status) ?? 99),
-  priority: (a, b) => (PRIORITY_RANK[a.priority] ?? 9) - (PRIORITY_RANK[b.priority] ?? 9),
-  progress: (a, b) => (a.progress ?? -1) - (b.progress ?? -1),
   submitted: (a, b) => parseTs(a.submittedAt) - parseTs(b.submittedAt),
 };
+
+/** Reasons longer than this are cut to one line until opened. */
+const SHORT_REASON = 60;
+
+function renderReason(text: string) {
+  if (text.length <= SHORT_REASON) return <small className="workload-reason">{text}</small>;
+  return (
+    <details className="workload-reason" onClick={(event) => event.stopPropagation()}>
+      <summary>{text}</summary>
+    </details>
+  );
+}
+
+/**
+ * Say only what the plane's timestamps support. A retry keeps the first submission time, so it has not been waiting
+ * since then; a running workload's time restarts on some updates, so it is a minimum; a finished one has no start.
+ */
+function renderDuration(w: WorkloadSummary) {
+  const between = (from: string, to: number) => formatDurationSeconds((to - Date.parse(from)) / 1000);
+  if (w.status === "queued" || w.status === "planning" || w.status === "provisioning")
+    return (w.attempt ?? 1) > 1
+      ? `Attempt ${w.attempt}, ${between(w.submittedAt, Date.now())} since submission`
+      : `Waiting ${between(w.submittedAt, Date.now())}`;
+  if (TERMINAL.has(w.status))
+    return w.updatedAt ? (
+      <span title="From submission to finish, including any wait">
+        {between(w.submittedAt, Date.parse(w.updatedAt))} in total
+      </span>
+    ) : (
+      S.DASH
+    );
+  return w.startedAt ? `Running at least ${between(w.startedAt, Date.now())}` : S.DASH;
+}
 
 function renderState(w: WorkloadSummary) {
   const ban = getCrossRegionTransferBanReason(w);
@@ -67,30 +100,8 @@ function renderState(w: WorkloadSummary) {
           />
         </div>
       )}
-      {note &&
-        (note.length > 100 ? (
-          <details className="workload-reason" onClick={(event) => event.stopPropagation()}>
-            <summary>{w.status === "failed" ? "Failure details" : "Queue details"}</summary>
-            {note}
-          </details>
-        ) : (
-          <small className="workload-reason">{note}</small>
-        ))}
+      {note && renderReason(note)}
     </>
-  );
-}
-
-function renderBudget(w: WorkloadSummary) {
-  if (w.budgetSpent === undefined || w.budgetLimit === undefined) return <span className="muted">Not tracked</span>;
-  const pct = percent(w.budgetSpent, w.budgetLimit);
-  return (
-    <span className="budget-cell">
-      <span className="budget-figure">
-        <strong>{formatMoney(w.budgetSpent)}</strong>
-        <small>of {formatMoney(w.budgetLimit)}</small>
-      </span>
-      {S.progress(pct, `${w.name} budget utilization`, pct > 90 ? "red" : "accent")}
-    </span>
   );
 }
 
@@ -106,23 +117,17 @@ export function WorkloadsPage({
   canSubmit: boolean;
 }) {
   const [f, patch] = S.useForm({ search: "", status: "all", priority: "all" });
-  const sort = S.useTableSort<string>("submitted", "desc");
+  const sort = S.useTableSort<string>(ACTIVE_FIRST, "desc");
 
-  const { counts, hasAnyBudget, hasProgress, hasCell, chips } = useMemo(() => {
+  const { counts, hasCell, chips } = useMemo(() => {
     const counts: Partial<Record<WorkloadStatus, number>> = {};
-    let hasAnyBudget = false,
-      hasProgress = false,
-      hasCell = false;
+    let hasCell = false;
     for (const w of workloads) {
       counts[w.status] = (counts[w.status] ?? 0) + 1;
-      if (w.progress !== undefined) hasProgress = true;
       if (w.cell) hasCell = true;
-      if (w.budgetSpent !== undefined && w.budgetLimit !== undefined) hasAnyBudget = true;
     }
     return {
       counts,
-      hasAnyBudget,
-      hasProgress,
       hasCell,
       chips: STATUS_ORDER.filter((v) => (counts[v] ?? 0) > 0 || f.status === v),
     };
@@ -142,7 +147,11 @@ export function WorkloadsPage({
               (x) => (x ?? "").toLowerCase().includes(q),
             )),
       )
-      .sort((a, b) => cmp(a, b) * dir);
+      .sort(
+        (a, b) =>
+          (sort.key === ACTIVE_FIRST ? Number(TERMINAL.has(a.status)) - Number(TERMINAL.has(b.status)) : 0) ||
+          cmp(a, b) * dir,
+      );
   }, [f.priority, f.search, f.status, sort.dir, sort.key, workloads]);
 
   const columns = useMemo<S.DataColumn<WorkloadSummary>[]>(
@@ -183,49 +192,38 @@ export function WorkloadsPage({
             </div>
           </>
         ),
-        "A:",
+        "A:wl-name",
         true,
       ),
-      S.col("status", "Status", renderState, "A:", true),
-      S.col("owner", "Owner", (w) => S.resCell(w.user, w.project), "workload-owner"),
-      S.col("shape", "Accelerator", ({ resources: r }) =>
-        r.accelerator
-          ? S.resCell(
-              r.replicas > 1 ? `${r.replicas} x ${r.accelerator}` : r.accelerator,
-              r.acceleratorCount ? S.plural(r.acceleratorCount, "chip") : undefined,
-            )
-          : S.resCell(`${r.cpu} CPU`, r.memoryGb > 0 ? `${r.memoryGb} GB memory` : undefined),
+      { ...S.col("status", "Status", renderState, "A:wl-status", true), headerClassName: "wl-status" },
+      S.col("duration", "Waited or ran", renderDuration, "H:wl-duration"),
+      S.col(
+        "hardware",
+        "Hardware",
+        ({ resources: r }) => {
+          const { label, chips } = formatHardware(r);
+          return S.resCell(label, r.accelerator && chips ? S.plural(chips, "chip") : undefined);
+        },
+        "H:wl-hardware",
       ),
       ...(hasCell
         ? [
             S.col<WorkloadSummary>(
               "cell",
               "Cell",
-              (w) => (w.cell ? <span title={w.cell}>{w.cell}</span> : <span className="muted">Unassigned</span>),
+              (w) =>
+                w.cell ? (
+                  <span title={w.cell}>{w.cell}</span>
+                ) : TERMINAL.has(w.status) ? (
+                  S.DASH
+                ) : (
+                  <span className="muted">Unassigned</span>
+                ),
               "workload-cell",
             ),
           ]
         : []),
-      ...(hasProgress
-        ? [
-            S.col<WorkloadSummary>(
-              "progress",
-              "Progress",
-              (w) =>
-                w.progress === undefined ? (
-                  S.DASH
-                ) : (
-                  <span className="table-progress">
-                    {S.progress(w.progress, `${w.name} progress`, w.status === "completed" ? "green" : "accent")}
-                    <small>{w.progress}%</small>
-                  </span>
-                ),
-              undefined,
-              true,
-            ),
-          ]
-        : []),
-      S.col("priority", "Priority", (w) => titleCase(w.priority), "A:workload-priority", true),
+      S.col("owner", "Owner", (w) => S.resCell(w.user, w.project), "H:workload-owner"),
       S.col(
         "submitted",
         "Submitted",
@@ -234,13 +232,18 @@ export function WorkloadsPage({
             {formatRelativeTime(w.submittedAt)}
           </time>
         ),
-        undefined,
+        "wl-submitted",
         true,
       ),
-      ...(hasAnyBudget ? [S.col("budget", "Spend", renderBudget)] : []),
     ],
-    [hasAnyBudget, hasCell, hasProgress, onOpenWorkload],
+    [hasCell, onOpenWorkload],
   );
+
+  const reordered = sort.key !== ACTIVE_FIRST || sort.dir !== "desc";
+  const clear = () => {
+    patch({ search: "", status: "all", priority: "all" });
+    if (reordered) sort.toggle(ACTIVE_FIRST);
+  };
 
   const chipItems: Array<[string, string, number]> = [
     ["all", "All", workloads.length],
@@ -276,9 +279,13 @@ export function WorkloadsPage({
             <div className="filter-group">
               {S.searchBox(f.search, (search) => patch({ search }), "Search workloads", "Search workloads…")}
               {S.srSel("Filter by priority", f.priority, (priority) => patch({ priority }), PRIORITY_OPTS)}
-              <S.CompactSort label="Sort workloads by" columns={columns} sort={sort} />
-              {(f.search || f.status !== "all" || f.priority !== "all") &&
-                S.uiBtn(Ic.FilterX, "Clear", () => patch({ search: "", status: "all", priority: "all" }), "ghost-sm")}
+              <S.CompactSort
+                label="Sort workloads by"
+                columns={[{ label: "Active first", sortKey: ACTIVE_FIRST }, ...columns]}
+                sort={sort}
+              />
+              {(f.search || f.status !== "all" || f.priority !== "all" || reordered) &&
+                S.uiBtn(Ic.FilterX, "Clear", clear, "ghost-sm", { title: "Clear filters and sorting" })}
             </div>
             <span className="table-count" role="status">
               {filtered.length === workloads.length

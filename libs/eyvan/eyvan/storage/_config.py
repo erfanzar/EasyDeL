@@ -8,21 +8,25 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import stat
+import threading
 import typing as tp
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from eyvan._internal.owner_only_store import atomic_write_text
+from eyvan._internal.workspace import create_private_directory
 from eyvan.storage import _naming
 
 DEFAULT_STORAGE_CONFIG_PATH = Path("~/.eyvan/storage.json")
 STORAGE_CONFIG_SCHEMA = "eyvan.storage-config"
 STORAGE_CONFIG_VERSION = 1
 _MAX_CONFIG_BYTES = 256 * 1024
+_PATCH_LOCKS = threading.local()
 
 
 class StorageError(RuntimeError):
@@ -31,6 +35,10 @@ class StorageError(RuntimeError):
 
 class StorageConfigError(StorageError, ValueError):
     """Raised when ``~/.eyvan/storage.json`` is malformed, unsafe, or cannot be written."""
+
+
+class StorageConfigTooLargeError(StorageConfigError):
+    """A proposed update would exceed the storage config reader's size limit."""
 
 
 class StorageNotConfiguredError(StorageError):
@@ -215,10 +223,17 @@ class StorageConfig:
     ) -> StorageConfig:
         return self._with(project, auto_create, regional={**self.regional, entry.location: entry})
 
+    def without_regional(
+        self, region: str, *, project: str | None = None, auto_create: bool | None = None
+    ) -> StorageConfig:
+        norm_region = _naming.validate_region(region)
+        remaining = {k: v for k, v in self.regional.items() if k != norm_region}
+        return self._with(project, auto_create, regional=remaining)
+
     def with_monitoring(
         self, entry: MonitoringBucketConfig | None, *, project: str | None = None, auto_create: bool | None = None
     ) -> StorageConfig:
-        return self._with(project, auto_create, monitoring=entry, regional=dict(self.regional))
+        return self._with(project, auto_create, monitoring=entry)
 
     def as_document(self) -> dict[str, object]:
         return {
@@ -259,6 +274,36 @@ class StorageConfigStore:
     def path(self) -> Path:
         return self._explicit_path if self._explicit_path is not None else DEFAULT_STORAGE_CONFIG_PATH.expanduser()
 
+    @contextmanager
+    def patch_lock(self) -> tp.Iterator[None]:
+        """Serialize patches across threads and processes, including nested API updates."""
+        # Lock a stable sibling: atomic replacement changes the config inode.
+        path = self.path.absolute()
+        held: set[Path] = getattr(_PATCH_LOCKS, "held", set())
+        if path in held:
+            yield
+            return
+        try:
+            create_private_directory(path.parent)
+            fd = os.open(path.with_name(path.name + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise StorageConfigError(f"could not open storage config lock for {path}: {exc}") from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise StorageConfigError("storage config lock must be a regular file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise StorageConfigError(f"could not lock storage config {path}: {exc}") from None
+            _PATCH_LOCKS.held = held
+            held.add(path)
+            try:
+                yield
+            finally:
+                held.remove(path)
+        finally:
+            os.close(fd)
+
     def load_if_exists(self) -> StorageConfig | None:
         target = self.path
         if (payload := _read_regular_file_bounded(target, _MAX_CONFIG_BYTES)) is None:
@@ -280,6 +325,8 @@ class StorageConfigStore:
         if target.is_symlink():
             raise StorageConfigError(f"storage config {target} must not be a symlink")
         text = json.dumps(config.as_document(), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        if len(text.encode("utf-8")) > _MAX_CONFIG_BYTES:
+            raise StorageConfigTooLargeError(f"updated storage config exceeds {_MAX_CONFIG_BYTES} bytes")
         try:
             atomic_write_text(target, text, mode=0o600, private_parent=True)
         except OSError as exc:

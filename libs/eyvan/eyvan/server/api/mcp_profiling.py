@@ -118,13 +118,13 @@ async def profile_summary(svc: ControlPlaneService, p: Principal, sc: McpScope, 
     require_project_member(svc, p, org_id=org, project_id=project)
     rid, attempt = _selection(args)
     baseline = _selection(args, "baseline_") if {"baseline_run_id", "baseline_attempt"} & args.keys() else None
-    run = await _run_detail(sc, rid)
+    run = await _run_detail(svc, p, sc, rid)
     current, ids = _project(run, attempt)
     result = {"schema_version": 1, "source": "producer_summary", **current, "baseline": None, "comparison": None}
     if baseline is None:
         return result
     # Each detail GET independently enforces tracker visibility, including for a private baseline.
-    other_run = await _run_detail(sc, baseline[0])
+    other_run = await _run_detail(svc, p, sc, baseline[0])
     other, other_ids = _project(other_run, baseline[1])
     result["baseline"] = other
     if not current["available"] or not other["available"]:

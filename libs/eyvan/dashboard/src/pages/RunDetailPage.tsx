@@ -15,12 +15,13 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ApiError } from "../api/client";
-import { MetricGroupSection, resolveVisibleGroupKeys } from "../components/MetricGroupSection";
+import { MetricGroupSection, mergeSingleChartGroups, resolveVisibleGroupKeys } from "../components/MetricGroupSection";
 import { TeamNotesPanel } from "../components/TeamNotesPanel";
 import { MetaItem, RunStatus } from "../components/TrackingMeta";
 import * as U from "../components/ui";
 import {
   filterMetricGroups,
+  formatChartValue,
   groupMetricKeys,
   INITIAL_GROUP_PAGE_SIZE,
   isTerminalRunStatus,
@@ -67,12 +68,50 @@ const COLS_OPTS = [
   [3, Columns3],
 ] as const;
 const SUB_TABS = ["episodes", "histograms", "rollouts", "completions", "media"] as const;
-const ATTEMPT_COLS = [
-  U.col<T.RunDetail["attempt_list"][number]>("a", "Attempt", (a) => `a.${String(a.attempt).padStart(2, "0")}`),
-  U.col<T.RunDetail["attempt_list"][number]>("first", "First step", (a) => a.first_step ?? U.DASH, "R:numeric"),
-  U.col<T.RunDetail["attempt_list"][number]>("last", "Last step", (a) => a.last_step ?? U.DASH, "R:numeric"),
-  U.col<T.RunDetail["attempt_list"][number]>("status", "Status", (a) => <RunStatus status={a.status ?? "unknown"} />),
-];
+type Attempt = T.RunDetail["attempt_list"][number];
+/** The tracker derives the run's status from its latest attempt, so an unfinished latest attempt has that status. */
+const attemptCols = (run: T.RunDetail) => {
+  const latest = Math.max(...run.attempt_list.map((a) => a.attempt));
+  return [
+    U.col<Attempt>("a", "Attempt", (a) => a.attempt),
+    U.col<Attempt>("first", "First step", (a) => a.first_step ?? U.DASH, "R:numeric"),
+    U.col<Attempt>("last", "Last step", (a) => a.last_step ?? U.DASH, "R:numeric"),
+    U.col<Attempt>("status", "Status", (a) => (
+      <RunStatus status={a.status ?? (a.attempt === latest ? run.status : "unknown")} />
+    )),
+  ];
+};
+const DROP_REASONS: Partial<Record<string, string>> = {
+  rate: "logged too fast",
+  keys: "too many metric names",
+  invalid: "invalid values",
+  queue: "upload queue full",
+};
+
+function DroppedWarning({ dropped }: { dropped: T.RunDetail["stats"]["dropped"] }) {
+  const reasons = Object.entries(dropped).flatMap(([key, count]) =>
+    count > 0 ? [{ reason: DROP_REASONS[key] ?? key, count }] : [],
+  );
+  if (!reasons.length) return null;
+  const total = reasons.reduce((sum, r) => sum + r.count, 0);
+  return (
+    <div className="tracking-banner run-dropped-banner" role="note">
+      <strong>{U.plural(total, "record")} dropped. Charts may have gaps.</strong>
+      {reasons.map((r) => (
+        <span key={r.reason}>
+          {r.count.toLocaleString()} {r.reason}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** The experiment's own metric, if it names one and this run recorded it. Never guessed from metric names. */
+function mainMetric(run: T.RunDetail, experiments: T.ExperimentRecord[]): { key: string; value: number } | null {
+  const key = experiments.find((e) => e.id === run.experiment_id)?.metric_key;
+  const value = key ? (run.latest_metrics?.[key] ?? run.summary[key]) : undefined;
+  return key && typeof value === "number" && Number.isFinite(value) ? { key, value } : null;
+}
 const runFingerprint = (v: T.RunDetail) =>
   `${v.run_id}|${v.status}|${v.last_step}|${v.stats?.records ?? 0}|${v.attempts}|${v.completion_groups ?? 0}|${v.rollouts ?? 0}|${v.episodes?.train ?? 0}|${v.episodes?.eval ?? 0}|${v.keys.length}|${v.hist_keys?.length ?? 0}|${v.table_keys?.length ?? 0}|${v.media_keys?.length ?? 0}`;
 const fact = (label: string, value: ReactNode, o: { mono?: boolean; testId?: string } = {}) => (
@@ -89,7 +128,11 @@ const INIT_UI = {
   subgroups: {} as Record<string, string>,
   limits: {} as Record<string, number>,
   isTerminal: false,
+  loadedAt: 0,
+  changingExperiment: false,
 };
+const clockTime = (ms: number) =>
+  new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 
 const profileCategories = new Set(["compute", "communication", "input", "compilation", "memory", "idle"]);
 const isStep = (value: unknown): value is number =>
@@ -132,7 +175,7 @@ function attemptProfiles(run: T.RunDetail) {
   });
 }
 
-function JsonPanel({ title, values }: { title: string; values: Record<string, unknown> }) {
+function JsonPanel({ title, subtitle, values }: { title: string; subtitle?: string; values: Record<string, unknown> }) {
   const [filter, setFilter] = useState("");
   const entries = useMemo(() => Object.entries(values).sort(([a], [b]) => naturalCompare(a, b)), [values]);
   const q = filter.trim().toLowerCase(),
@@ -145,6 +188,7 @@ function JsonPanel({ title, values }: { title: string; values: Record<string, un
   return (
     <U.Panel
       title={title}
+      subtitle={subtitle}
       className="run-json-panel"
       actions={
         <span className="panel-header-count">
@@ -204,6 +248,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
         lastFp.current = fp;
         patchUi({
           isTerminal: isTerminalRunStatus(val.status),
+          loadedAt: Date.now(),
           ...(sharedDirty.current ? {} : { sharedInput: (val.shared_with ?? []).join(", ") }),
         });
       }
@@ -231,7 +276,10 @@ export function RunDetailPage(p: RunDetailPageProps) {
   }, [ui.search, setUi]);
 
   const allGroups = useMemo(() => (activeRun ? groupMetricKeys(activeRun.keys) : []), [activeRun]);
-  const filteredGroups = useMemo(() => filterMetricGroups(allGroups, ui.search), [allGroups, ui.search]);
+  const filteredGroups = useMemo(
+    () => mergeSingleChartGroups(filterMetricGroups(allGroups, ui.search), allGroups),
+    [allGroups, ui.search],
+  );
   const searchActive = ui.search.trim().length > 0;
   const isExpanded = useCallback(
     (id: string, def: boolean) =>
@@ -318,14 +366,17 @@ export function RunDetailPage(p: RunDetailPageProps) {
 
   const tabs: RunTab[] = [
     "charts",
+    "config",
     "episodes",
     ...(activeRun.hist_keys?.length || tab === "histograms" ? (["histograms"] as const) : []),
     ...(activeRun.rollouts || tab === "rollouts" ? (["rollouts"] as const) : []),
     ...(activeRun.completion_groups || tab === "completions" ? (["completions"] as const) : []),
     ...(activeRun.table_keys?.length || activeRun.media_keys?.length || tab === "media" ? (["media"] as const) : []),
   ];
-  const changeTab = (next: RunTab) =>
-    p.onTabChange ? p.onTabChange(next) : navigate({ section: "runs", runId, tab: next });
+  const changeTab = (next: RunTab) => {
+    if (p.onTabChange) p.onTabChange(next);
+    else navigate({ section: "runs", runId, tab: next });
+  };
   const canManage = Boolean(
     p.onUpdateRunSharing &&
       (p.canAdminister || !activeRun.owner || !p.currentSubject || activeRun.owner === p.currentSubject),
@@ -368,6 +419,8 @@ export function RunDetailPage(p: RunDetailPageProps) {
   const hardSeriesErr =
     activeSeriesErr &&
     (activeSeries.size === 0 || (activeSeriesErr instanceof ApiError && activeSeriesErr.status === 503));
+  const metric = mainMetric(activeRun, experiments),
+    canLinkExperiment = canManage && experiments.length > 0;
   const tabCounts: Partial<Record<RunTab, number>> = {
     charts: activeRun.keys_count,
     episodes: (activeRun.episodes?.train ?? 0) + (activeRun.episodes?.eval ?? 0),
@@ -467,11 +520,17 @@ export function RunDetailPage(p: RunDetailPageProps) {
         <MetaItem label="Project" mono>
           {activeRun.org_id}/{activeRun.project_id}
         </MetaItem>
-        <span className={`tracking-live-state${ui.isTerminal ? "" : " tracking-live-active"}`}>
-          {ui.isTerminal ? `Not refreshing: run is ${activeRun.status}` : "Live, refreshes every 10s"}
-        </span>
+        {!runRes.error && (
+          <span className={`tracking-live-state${ui.isTerminal ? "" : " tracking-live-active"}`}>
+            {ui.isTerminal ? `Not refreshing: run is ${activeRun.status}` : "Live, refreshes every 10s"}
+          </span>
+        )}
         {U.refreshBtn("Refresh run", retry, "Refresh run data now")}
       </div>
+      {runRes.error &&
+        U.refreshWarn(`Showing data from ${clockTime(ui.loadedAt)}. ${runRes.error.message}`, runRes.error, retry, {
+          title: "Couldn't refresh",
+        })}
 
       <section className="run-heading">
         <div className="run-heading-main">
@@ -482,17 +541,52 @@ export function RunDetailPage(p: RunDetailPageProps) {
           {U.tagList(activeRun.tags)}
         </div>
         <dl className="run-facts">
-          {fact("Owner", activeRun.owner || "Unassigned")}
+          {metric && (
+            <div className="run-main-metric" data-testid="run-main-metric">
+              <dt title="Latest value of the metric this run's experiment is ranked by">{metric.key}</dt>
+              <dd>{formatChartValue(metric.value, true)}</dd>
+            </div>
+          )}
+          {fact("Researcher", activeRun.owner || "Unassigned")}
           {fact("Duration", U.fmtDur(activeRun.duration_s))}
           {fact("Last step", activeRun.last_step?.toLocaleString() ?? "None yet")}
           {fact("Attempts", activeRun.attempts)}
           {activeRun.group && fact("Group", activeRun.group)}
-          {activeRun.experiment &&
+          {(activeRun.experiment || canLinkExperiment) &&
             fact(
               "Experiment",
-              activeRun.experiment_id && p.onOpenExperiment
-                ? U.tb(activeRun.experiment, () => p.onOpenExperiment!(activeRun.experiment_id!), "run-fact-link")
-                : activeRun.experiment,
+              <span className="run-experiment">
+                {canLinkExperiment && ui.changingExperiment
+                  ? U.srSel(
+                      "Linked experiment",
+                      activeRun.experiment_id ?? "",
+                      (v) =>
+                        patchRun(
+                          { experiment_id: v || null },
+                          (u) => {
+                            const e = experiments.find((i) => i.id === u.experiment_id);
+                            return e ? `Linked to ${e.name}` : "Unlinked from experiment";
+                          },
+                          "Unable to link experiment",
+                          (u) => ({ experiment: experiments.find((i) => i.id === u.experiment_id)?.name ?? null }),
+                        ),
+                      [["", "None"], ...experiments.map((e) => [e.id, e.name] as const)],
+                      { cls: "collab-compact-select", disabled: sharing.busy },
+                    )
+                  : activeRun.experiment_id && activeRun.experiment && p.onOpenExperiment
+                    ? U.tb(activeRun.experiment, () => p.onOpenExperiment!(activeRun.experiment_id!), "run-fact-link")
+                    : (activeRun.experiment ?? "None")}
+                {canLinkExperiment &&
+                  U.tb(
+                    ui.changingExperiment ? "Done" : "Change",
+                    () => patchUi({ changingExperiment: !ui.changingExperiment }),
+                    "run-experiment-change",
+                    {
+                      expanded: ui.changingExperiment,
+                      aria: ui.changingExperiment ? "Done changing experiment" : "Change experiment",
+                    },
+                  )}
+              </span>,
             )}
           {activeRun.workload_id &&
             !runRes.error &&
@@ -557,7 +651,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
               {activeRun.visibility === "shared" &&
                 canManage &&
                 U.sharedWithForm(
-                  "Shared with subjects",
+                  "Shared with users",
                   ui.sharedInput,
                   (sharedInput) => {
                     sharedDirty.current = true;
@@ -575,27 +669,6 @@ export function RunDetailPage(p: RunDetailPageProps) {
                     ),
                   sharing.busy,
                 )}
-              {canManage && experiments.length > 0 && (
-                <div className="collab-sharing-item">
-                  <span className="collab-sharing-label">Experiment</span>
-                  {U.srSel(
-                    "Linked experiment",
-                    activeRun.experiment_id ?? "",
-                    (v) =>
-                      patchRun(
-                        { experiment_id: v || null },
-                        (u) => {
-                          const e = experiments.find((i) => i.id === u.experiment_id);
-                          return e ? `Linked to ${e.name}` : "Unlinked from experiment";
-                        },
-                        "Unable to link experiment",
-                        (u) => ({ experiment: experiments.find((i) => i.id === u.experiment_id)?.name ?? null }),
-                      ),
-                    [["", "None"], ...experiments.map((e) => [e.id, e.name] as const)],
-                    { cls: "collab-compact-select", disabled: sharing.busy },
-                  )}
-                </div>
-              )}
             </div>
             <div className="collab-sharing-actions">
               {canManage &&
@@ -664,6 +737,19 @@ export function RunDetailPage(p: RunDetailPageProps) {
       >
         {tab === "charts" && (
           <>
+            <DroppedWarning dropped={activeRun.stats.dropped} />
+            {activeRun.errors.length > 0 && (
+              <section className="panel run-index-errors" role="alert">
+                <h2>Some data could not be read</h2>
+                <p>These segments are missing from the charts. Other metrics remain available.</p>
+                {activeRun.errors.map((e) => (
+                  <p key={e.segment} className="run-index-error">
+                    <code>{e.segment}</code>
+                    <span>{e.error}</span>
+                  </p>
+                ))}
+              </section>
+            )}
             <div className="tracking-toolbar charts-toolbar">
               {totalKeys > 0 && (
                 <div className="charts-search-wrap">
@@ -678,7 +764,7 @@ export function RunDetailPage(p: RunDetailPageProps) {
                   <span className="charts-match-count" data-testid="metric-match-count">
                     {searchActive
                       ? `${matchedKeys.toLocaleString()} / ${totalKeys.toLocaleString()} keys`
-                      : `${U.plural(totalKeys, "key")} in ${U.plural(allGroups.length, "group")}`}
+                      : `${U.plural(totalKeys, "key")} in ${U.plural(filteredGroups.length, "group")}`}
                   </span>
                 </div>
               )}
@@ -776,14 +862,12 @@ export function RunDetailPage(p: RunDetailPageProps) {
               attemptProfiles(activeRun).map(({ attempt, first, last, values }) => (
                 <JsonPanel
                   key={attempt}
-                  title={`Attempt ${attempt} · steps ${first}–${last} · producer totals (ms)`}
+                  title={`Attempt ${attempt} profile`}
+                  subtitle={`Steps ${first} to ${last}. Total time in ms, as reported by the run.`}
                   values={values}
                 />
               ))}
-            <div className="run-panels">
-              <JsonPanel title="Config" values={activeRun.config} />
-              <JsonPanel title="Summary" values={summary} />
-            </div>
+            <JsonPanel title="Summary" values={summary} />
             {U.region(
               { aria: "Logging statistics", title: "Logging statistics" },
               U.kvGrid("run-stats", [
@@ -797,20 +881,8 @@ export function RunDetailPage(p: RunDetailPageProps) {
               ]),
             )}
             <U.Panel title="Attempt history" className="data-panel">
-              {U.tbl(activeRun.attempt_list, ATTEMPT_COLS, (a) => String(a.attempt))}
+              {U.tbl(activeRun.attempt_list, attemptCols(activeRun), (a) => String(a.attempt))}
             </U.Panel>
-            {activeRun.errors.length > 0 && (
-              <section className="panel run-index-errors" role="alert">
-                <h2>Indexing errors</h2>
-                <p>These segments could not be read. Other metrics remain available.</p>
-                {activeRun.errors.map((e) => (
-                  <p key={e.segment} className="run-index-error">
-                    <code>{e.segment}</code>
-                    <span>{e.error}</span>
-                  </p>
-                ))}
-              </section>
-            )}
             {p.loadNotes && (
               <TeamNotesPanel
                 targetType="run"
@@ -828,6 +900,16 @@ export function RunDetailPage(p: RunDetailPageProps) {
             )}
           </>
         )}
+      </div>
+
+      <div
+        role="tabpanel"
+        id={`${tabId}-config-panel`}
+        aria-labelledby={`${tabId}-config-tab`}
+        hidden={tab !== "config"}
+        className="run-tab-panel run-config"
+      >
+        {tab === "config" && <JsonPanel title="Config" values={activeRun.config} />}
       </div>
 
       {SUB_TABS.map((id) => (

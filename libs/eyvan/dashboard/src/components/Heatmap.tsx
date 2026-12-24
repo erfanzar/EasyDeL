@@ -158,12 +158,12 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
             <span>
               Std <b>{fmtNum(active.std)}</b>
             </span>
-            <span>Under {fmtNum(active.under)}</span>
-            <span>Over {fmtNum(active.over)}</span>
-            <span>Non-finite {fmtNum(active.nonfinite)}</span>
+            {active.under > 0 && <span>Below range {fmtNum(active.under)}</span>}
+            {active.over > 0 && <span>Above range {fmtNum(active.over)}</span>}
+            {active.nonfinite > 0 && <span className="run-dropped">Non-finite {fmtNum(active.nonfinite)}</span>}
           </>
         ) : (
-          <span>Hover a column or focus the heatmap and use arrow keys · brighter = more mass · gamma 0.6</span>
+          <span>Hover a column, or focus the chart and use the arrow keys. Brighter means more values.</span>
         )}
       </div>
     </>

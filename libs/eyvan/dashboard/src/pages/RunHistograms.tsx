@@ -35,13 +35,19 @@ export function RunHistogram(p: {
   const data = res.data!;
   if (!data.columns.length || data.edges.length < 2)
     return U.empty("No histogram snapshots", "No data for this key and axis. Log distributions with run.histogram().");
+  const nonfinite = data.columns.reduce((sum, column) => sum + column.nonfinite, 0);
   return (
     <>
+      {nonfinite > 0 && (
+        <p className="chart-warning">
+          {U.plural(nonfinite, "non-finite value")} logged in these snapshots and not drawn.
+        </p>
+      )}
       <Heatmap key={`${runId}\0${metricKey}\0${x}`} data={data} />
       <div className="chart-readout">
         <span>{data.total.toLocaleString()} snapshots</span>
-        <span>Rank {data.rank}</span>
-        <span>{data.downsampled ? "Selected columns" : "All columns"}</span>
+        {data.downsampled && <span>Showing {data.columns.length.toLocaleString()} of them</span>}
+        {data.rank !== 0 && <span>Rank {data.rank}</span>}
       </div>
     </>
   );
@@ -114,7 +120,7 @@ export function RunHistograms(p: U.RunSubProps & { loadHistograms: HistogramLoad
             )}
         </div>
         <span>
-          {U.plural(orderedKeys.length, "distribution")} · {U.plural(allGroups.length, "group")}
+          {U.plural(orderedKeys.length, "distribution")} in {U.plural(allGroups.length, "group")}
         </span>
       </div>
 
@@ -186,10 +192,10 @@ export function RunHistograms(p: U.RunSubProps & { loadHistograms: HistogramLoad
 
         <div className="histogram-stage">
           <div className={comparing ? "run-chart-grid" : undefined}>
-            {stageKeys.map((k, idx) =>
+            {stageKeys.map((k) =>
               U.chartCell(
-                `h.${String(idx + 1).padStart(2, "0")}`,
-                comparing ? k : `${k} · histogram over time`,
+                "",
+                k,
                 "64 bins",
                 <RunHistogram
                   runId={run.run_id}

@@ -4,28 +4,50 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Ic from "lucide-react";
-import { Fragment, useMemo, useRef, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { AddTpuModal, type AttachmentClient } from "../components/AddTpuModal";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { ErrorCard } from "../components/ErrorCard";
+import { DiscoveryAccounts } from "../components/DiscoveryAccounts";
 import { FleetInitScript, type FleetInitScriptClient } from "../components/FleetInitScript";
 import * as S from "../components/ui";
-import { diagnoseError } from "../lib/errorDiagnostics";
-import { formatDateTime, formatMoney, formatRelativeTime, percent, summarizeShapes } from "../lib/format";
+import {
+  formatDateTime,
+  formatMoney,
+  formatRelativeTime,
+  formatShape,
+  formatSpend,
+  percent,
+  summarizeShapes,
+} from "../lib/format";
+import { cellFailed, cellFailureSummary, cellStateLabel, cellTone } from "../lib/status";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 
 const ACTIVE_LEASE_STATES = new Set(["active", "activating", "revoking"]);
-const STATUS_OPTIONS = "all:All states|healthy:Healthy|starting:Starting|degraded:Degraded|maintenance:Maintenance"
-  .split("|")
-  .map((s) => s.split(":") as [string, string]);
+const STATUS_OPTIONS =
+  "all:All states|failed:Failed|healthy:Ready|starting:Starting|unavailable:Unavailable|draining:Draining|deleting:Deleting|unknown:Unknown state"
+    .split("|")
+    .map((s) => s.split(":") as [string, string]);
 const CELL_STATE_BADGE = {
   ready: ["Ready", "healthy"],
   connecting: ["Connecting", "starting"],
   failing: ["Failing", "degraded"],
   waiting: ["No cell yet", "maintenance"],
 } as const;
+/** `max_workers: 0` (unbounded) is stored as this ceiling: MAX_POOL_WORKERS in eyvan/capacity/fleet_config.py. */
+const UNBOUNDED_POOL_CELLS = 10_000;
+/** Long lists open with this many rows; the rest are one click away. */
+const FIRST_ROWS = 10;
+/** Definitions follow docs/tutorial/01-what-is-eyvan.md. */
+const WORDS: readonly S.KvRow[] = [
+  ["Fleet", "A named group of pools you can send jobs to."],
+  ["Pool", "One kind of machine, in one zone, with one purchase type."],
+  ["Cell", "One machine allocation Eyvan obtained. This is what costs money."],
+  ["Shape", "The hardware a job asks for."],
+  ["Lease", "A job's hold on a cell."],
+  ["Workload", "Your code plus the shape it asks for. This is what the scheduler runs."],
+];
 
 interface FleetPageProps {
   cells: T.Cell[];
@@ -44,6 +66,8 @@ interface FleetPageProps {
   attachmentClient?: AttachmentClient;
   initScriptClient?: FleetInitScriptClient;
 }
+type FleetTab = "cells" | "fleets" | "leases" | "cloud" | "cost";
+type TabDef = { id: FleetTab; label: string; problem?: string | false | null };
 type Cred = { key: string; project: string | null; account: string | null };
 type FleetGroup = {
   name: string;
@@ -54,40 +78,70 @@ type FleetGroup = {
   disabled: number;
 };
 
+/** Whole dollars, except that a real cost under a dollar must not read as $0. */
+const money = (value: number) => (value > 0 && value < 1 ? formatSpend(value) : formatMoney(value));
+const capital = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+const words = (value: string) => value.toLowerCase().replace(/_/g, " ");
+
 const credLabel = ({ project, account }: { project: string | null; account: string | null }) => (
   <>
-    {project && <strong>{project}</strong>}
-    {project && account && <span className="pool-credential-sep"> · </span>}
-    {account && <span className="pool-credential-account">{account}</span>}
+    {project && <strong>{project}</strong>} {account && <span className="pool-credential-account">{account}</span>}
   </>
 );
 
-const poolDefPanel = (
-  title: string,
-  subtitle: string,
-  Icon: Ic.LucideIcon,
-  error: string | null,
-  errorTitle: string,
-  loading: boolean,
-  loadingText: string,
-  emptyText: string,
-  rows: S.KvRow[] | null,
-  header?: ReactNode,
-) => (
-  <S.RegionPanel ariaLabel={title} title={title} subtitle={subtitle} actions={S.ico(Icon, 15)}>
-    {S.errCard(error, errorTitle, { wrap: true })}
-    {!error && loading && S.note(loadingText)}
-    {header}
-    {rows && (rows.length > 0 ? S.kvList(rows, "definition-grid") : S.note(emptyText))}
+const cellLimit = (fleet: FleetGroup) => {
+  const enabled = fleet.pools.filter((pool) => pool.enabled);
+  return enabled.some((pool) => pool.maxCells >= UNBOUNDED_POOL_CELLS)
+    ? "No limit set"
+    : S.plural(
+        enabled.reduce((n, pool) => n + pool.maxCells, 0),
+        "cell",
+      );
+};
+
+const warmthText = (pool: T.PoolWarmth) =>
+  [
+    pool.warm_cells > pool.floor
+      ? `Ready now: ${pool.warm_cells}, ${pool.floor || "none"} requested`
+      : `Kept ready: ${pool.warm_cells} of ${pool.floor}`,
+    pool.window_active && "window active",
+    pool.warm_idle_cells > 0 && `${pool.warm_idle_cells} idle`,
+    pool.provisioning_cells && `${pool.provisioning_cells} provisioning`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+const poolDefPanel = (o: {
+  title: string;
+  subtitle: string;
+  error: string | null;
+  errorTitle: string;
+  /** Null while the report is still loading. */
+  rows: S.KvRow[] | null;
+  rowsLabel: string;
+  loadingText: string;
+  /** What the rows leave out, or why there are none. */
+  rest?: string | false;
+  header?: ReactNode;
+}) => (
+  <S.RegionPanel ariaLabel={o.title} title={o.title} subtitle={o.subtitle}>
+    {S.errCard(o.error, o.errorTitle, { wrap: true })}
+    {!o.error && !o.rows && S.note(o.loadingText)}
+    {o.header}
+    {o.rows && o.rows.length > 0 && S.kvList(o.rows, "definition-grid", { aria: o.rowsLabel })}
+    {o.rows && o.rest && S.note(o.rest)}
   </S.RegionPanel>
 );
 
 export function FleetPage(p: FleetPageProps) {
   const { cells, leases, refreshRevision = 0, attachmentClient, initScriptClient } = p;
+  const tabId = useId();
   const [ui, patchUi, setU] = S.useForm({
     attach: false as T.AttachmentInput | null | false,
     initScriptFleet: null as string | null,
-    tab: "cells" as "cells" | "leases",
+    tab: "cells" as FleetTab,
+    allLeases: false,
+    allTpus: false,
     stopping: null as string | null,
     confirm: null as null | { kind: "stop"; fleet: string } | { kind: "drain" | "delete"; cell: T.Cell },
   });
@@ -117,10 +171,12 @@ export function FleetPage(p: FleetPageProps) {
     enabled: Boolean(p.loadPools),
     rev: refreshRevision,
   });
+  const [pendingAccounts, setPendingAccounts] = useState<string[] | null>(null);
+  const [fastPoll, setFastPoll] = useState(false);
   const discoveredRes = S.useQuery((sig) => attachmentClient!.listDiscoveredTpus!(sig), [attachmentClient], {
     enabled: hasDiscovery,
     rev: refreshRevision,
-    pollMs: 60_000,
+    pollMs: fastPoll ? 3000 : 60_000,
   });
 
   const fleetLeases = p.loadFleetLeases ? (fleetLeasesRes.data ?? null) : null;
@@ -131,62 +187,128 @@ export function FleetPage(p: FleetPageProps) {
   const billing = costRes.data?.billing ?? null;
   const latency = latencyRes.data ?? null;
   const discovered = discoveredRes.data ?? null;
+  const [scope, setScope] = S.usePatch({ account: "", project: "", zone: "" });
+  const accounts = discovered?.accounts ?? [];
+  const enabled = accounts.filter((a) => a.enabled).map((a) => a.account);
+  // A scan can return no index (null), a provisional selection (0), or the previous snapshot.
+  const awaitingScan =
+    (discovered !== null && !discovered.discovered_at) ||
+    (pendingAccounts !== null &&
+      (enabled.length !== pendingAccounts.length || enabled.some((id) => !pendingAccounts.includes(id))));
+  useEffect(() => {
+    setFastPoll(awaitingScan);
+    if (!awaitingScan) return setPendingAccounts(null);
+    // Fall back to the normal polling cadence if a scan stalls or a signed-in identity changes.
+    const timer = globalThis.setTimeout(() => {
+      setFastPoll(false);
+      setPendingAccounts(null);
+    }, 60_000);
+    return () => globalThis.clearTimeout(timer);
+  }, [awaitingScan, pendingAccounts]);
 
-  const { cellsByRegion, regions, effectiveRegion, visibleCells, activeLeases, visibleLeases, fleetStatRows } =
-    useMemo(() => {
-      const byReg = new Map<string, T.Cell[]>();
-      for (const c of cells) (byReg.get(c.region) ?? byReg.set(c.region, []).get(c.region)!).push(c);
-      const regs = [...byReg.keys()];
-      const effReg = filters.region === "all" || byReg.has(filters.region) ? filters.region : "all";
-      const cq = filters.q.trim().toLowerCase();
-      const lq = filters.lq.trim().toLowerCase();
-      const vCells = cells.filter(
-        (c) =>
-          (effReg === "all" || c.region === effReg) &&
-          (filters.status === "all" || c.status === filters.status) &&
-          (!cq || [c.name, c.zone, c.backend, ...(c.activeProjects ?? [])].some((s) => s.toLowerCase().includes(cq))),
-      );
-      const aLeases = effectiveLeases.filter((l) => ACTIVE_LEASE_STATES.has(l.state));
-      const vLeases = effectiveLeases.filter(
-        (l) =>
-          (!filters.active || ACTIVE_LEASE_STATES.has(l.state)) &&
-          (!lq || [l.id, l.workloadId ?? "", l.owner, l.cell].some((s) => s.toLowerCase().includes(lq))),
-      );
-      const healthy = cells.filter((c) => c.status === "healthy").length;
-      const avgUtil = Math.round(cells.reduce((s, c) => s + c.utilization, 0) / Math.max(cells.length, 1));
-      const spend = aLeases.reduce((s, l) => s + l.spendPerHour, 0);
-      const spotCount = aLeases.filter((l) => l.class === "spot").length;
-      const fStats: S.StatRow[] = [
-        [
-          "Cells online",
-          `${healthy}/${cells.length}`,
-          `${cells.length - healthy} not ready`,
-          healthy === cells.length ? "positive" : "warning",
-        ],
-        [
-          isFleetOccupancy ? "Mean fleet utilization" : "Mean scoped utilization",
-          `${avgUtil}%`,
-          `Scheduler allocation · ${isFleetOccupancy ? "all projects" : "configured project"}, not device activity`,
-          avgUtil > 85 ? "warning" : "positive",
-        ],
-        [
-          "Active leases",
-          String(aLeases.length),
-          `${spotCount} on preemptible capacity${isFleetLeases ? ", across all projects" : ""}`,
-          "accent",
-        ],
-        ["Lease spend", `${formatMoney(spend)}/h`, "active and activating leases", "accent"],
-      ];
-      return {
-        cellsByRegion: byReg,
-        regions: regs,
-        effectiveRegion: effReg,
-        visibleCells: vCells,
-        activeLeases: aLeases,
-        visibleLeases: vLeases,
-        fleetStatRows: fStats,
-      };
-    }, [cells, effectiveLeases, filters, isFleetLeases, isFleetOccupancy]);
+  const applyAccounts = async (ids: string[]) => {
+    if (!attachmentClient?.setDiscoveryAccounts) return;
+    await attachmentClient.setDiscoveryAccounts(ids);
+    setPendingAccounts(ids);
+    setScope({ account: "", project: "", zone: "" });
+    discoveredRes.reload();
+  };
+
+  const account = enabled.includes(scope.account) ? scope.account : "";
+  const attachmentAccounts =
+    accounts.length || pendingAccounts
+      ? enabled.filter((id) => !pendingAccounts || pendingAccounts.includes(id))
+      : undefined;
+  const failingTpus = (discovered?.tpus ?? []).filter((t) => t.cell_state === "failing");
+  const scopedTpus = [...failingTpus, ...(discovered?.tpus ?? []).filter((t) => t.cell_state !== "failing")]
+    .filter((t) => !account || t.accounts?.includes(account))
+    .map((t) =>
+      attachmentAccounts ? { ...t, accounts: t.accounts?.filter((id) => attachmentAccounts.includes(id)) } : t,
+    );
+  const projects = [...new Set(scopedTpus.map((t) => t.project))].sort();
+  const project = projects.includes(scope.project) ? scope.project : "";
+  const projectTpus = scopedTpus.filter((t) => !project || t.project === project);
+  const zones = [...new Set(projectTpus.map((t) => t.zone))].sort();
+  const zone = zones.includes(scope.zone) ? scope.zone : "";
+  const visibleTpus = projectTpus.filter((t) => !zone || t.zone === zone);
+
+  // A lease reports 0 both for "no price" and for a declared price of zero. Only a billing report
+  // that found a price on every cell proves the zero is real.
+  const zeroIsPriced = billing !== null && billing.unpriced_cells === 0;
+  const everyCellUnpriced = billing !== null && billing.cells > 0 && billing.unpriced_cells >= billing.cells;
+
+  const { regions, effectiveRegion, visibleRegions, activeLeases, visibleLeases } = useMemo(() => {
+    const regs = [...new Set(cells.map((c) => c.region))];
+    const effReg = filters.region === "all" || regs.includes(filters.region) ? filters.region : "all";
+    const cq = filters.q.trim().toLowerCase();
+    const lq = filters.lq.trim().toLowerCase();
+    const byRegion = new Map<string, T.Cell[]>();
+    for (const c of cells) {
+      if (effReg !== "all" && c.region !== effReg) continue;
+      if (filters.status === "failed" ? !cellFailed(c) : filters.status !== "all" && c.status !== filters.status)
+        continue;
+      if (cq && ![c.name, c.zone, c.backend, ...(c.activeProjects ?? [])].some((s) => s.toLowerCase().includes(cq)))
+        continue;
+      byRegion.set(c.region, [...(byRegion.get(c.region) ?? []), c]);
+    }
+    const isActive = (l: T.CapacityLease) => ACTIVE_LEASE_STATES.has(l.state);
+    return {
+      regions: regs,
+      effectiveRegion: effReg,
+      visibleRegions: [...byRegion],
+      activeLeases: effectiveLeases.filter(isActive),
+      // Active leases first, so a shortened list never hides one behind history.
+      visibleLeases: effectiveLeases
+        .filter(
+          (l) =>
+            (!filters.active || isActive(l)) &&
+            (!lq || [l.id, l.workloadId ?? "", l.owner, l.cell].some((s) => s.toLowerCase().includes(lq))),
+        )
+        .sort((a, b) => Number(isActive(b)) - Number(isActive(a)) || b.expiresAt.localeCompare(a.expiresAt)),
+    };
+  }, [cells, effectiveLeases, filters]);
+
+  const failedCells = cells.filter(cellFailed).length;
+  const healthyCells = cells.filter((c) => c.status === "healthy").length;
+  const avgUtil = Math.round(cells.reduce((s, c) => s + c.utilization, 0) / Math.max(cells.length, 1));
+  const spotLeases = activeLeases.filter((l) => l.class === "spot").length;
+  const rate = activeLeases.reduce((s, l) => s + l.spendPerHour, 0);
+  const unpricedLeases = zeroIsPriced ? 0 : activeLeases.filter((l) => !l.spendPerHour).length;
+  const rateDetail = !activeLeases.length
+    ? "No active leases"
+    : !unpricedLeases
+      ? "For all active leases"
+      : billing
+        ? `${everyCellUnpriced ? "No price set" : "No price set, or free,"} for ${S.plural(unpricedLeases, "active lease")}`
+        : costRes.errorMessage
+          ? "Could not check prices"
+          : "Checking prices";
+  const statRows: S.StatRow[] = [
+    [
+      "Cells online",
+      `${healthyCells}/${cells.length}`,
+      `${cells.length - healthyCells} not ready${failedCells ? `, ${failedCells} failed` : ""}`,
+      failedCells ? "critical" : healthyCells === cells.length ? "positive" : "warning",
+    ],
+    [
+      "Average utilization",
+      `${avgUtil}%`,
+      `Scheduler allocation ${isFleetOccupancy ? "across all projects" : "for the selected project only"}, not device activity`,
+      avgUtil > 85 ? "warning" : "positive",
+    ],
+    [
+      "Active leases",
+      String(activeLeases.length),
+      `${spotLeases} on preemptible capacity${isFleetLeases ? ", across all projects" : ""}`,
+      "accent",
+    ],
+    [
+      "Current rate",
+      !unpricedLeases ? `${money(rate)}/h` : rate > 0 ? `At least ${money(rate)}/h` : "Unknown",
+      rateDetail,
+      unpricedLeases ? "warning" : "accent",
+    ],
+  ];
 
   const [fleets, poolCredentials] = useMemo(() => {
     const grouped = new Map<
@@ -237,42 +359,26 @@ export function FleetPage(p: FleetPageProps) {
     return [fl, pc] as const;
   }, [poolsRes.data]);
 
-  const [warmRows, latencyRows, warmHourlyCost, discoveredSummary] = useMemo(() => {
-    const wRows: S.KvRow[] | null = warmth
-      ? [...warmth.pools]
-          .sort((a, b) => b.warm_cells - a.warm_cells || b.floor - a.floor || a.pool_id.localeCompare(b.pool_id))
-          .map((pl) => [
-            pl.pool_id,
-            `${pl.warm_cells}/${pl.floor} held${pl.window_active ? ", window active" : ""}${pl.warm_idle_cells ? `, ${pl.warm_idle_cells} idle` : ""}${pl.provisioning_cells ? `, ${pl.provisioning_cells} provisioning` : ""}`,
-            undefined,
-            "monospace",
-          ])
-      : null;
-    const lRows: S.KvRow[] | null = latency
-      ? latency.pools.map((pl) => [
+  const [warmRows, latencyRows] = useMemo(() => {
+    const warm = warmth?.pools
+      .filter((pl) => pl.floor > 0 || pl.warm_cells > 0 || pl.window_active || Boolean(pl.provisioning_cells))
+      .sort((a, b) => b.warm_cells - a.warm_cells || b.floor - a.floor || a.pool_id.localeCompare(b.pool_id))
+      .map((pl): S.KvRow => [pl.pool_id, warmthText(pl), undefined, "monospace"]);
+    const measured = latency?.pools
+      .filter((pl) => pl.samples > 0 || pl.cells_in_cooldown > 0)
+      .map(
+        (pl): S.KvRow => [
           pl.pool_id,
-          `${pl.samples === 0 ? "never provisioned - no measurement" : `p95 ${Math.round(pl.p95_seconds ?? 0)}s over ${S.plural(pl.samples, "provision")}`}${pl.cells_in_cooldown > 0 ? `, ${pl.cells_in_cooldown} in cooldown` : ""}`,
+          `${pl.samples === 0 ? "No start times measured" : `p95 ${Math.round(pl.p95_seconds ?? 0)}s over ${S.plural(pl.samples, "provision")}`}${pl.cells_in_cooldown > 0 ? `, ${pl.cells_in_cooldown} in cooldown` : ""}`,
           undefined,
           "monospace",
-        ])
-      : null;
-    const wCost = (warmth?.pools ?? []).reduce((t, x) => t + x.hourly_cost, 0);
-    let dSum: {
-      counts: Array<{ project: string; count: number }>;
-      withTpus: Array<{ project: string; count: number }>;
-      compact: boolean;
-    } | null = null;
-    if (discovered?.discovered_at && discovered.projects.length > 0) {
-      const byProj = new Map<string, number>();
-      for (const tpu of discovered.tpus) byProj.set(tpu.project, (byProj.get(tpu.project) ?? 0) + 1);
-      const counts = discovered.projects.map((project) => ({ project, count: byProj.get(project) ?? 0 }));
-      dSum = { counts, withTpus: counts.filter((e) => e.count > 0), compact: discovered.projects.length > 6 };
-    }
-    return [wRows, lRows, wCost, dSum] as const;
-  }, [discovered, latency, warmth]);
+        ],
+      );
+    return [warm ?? null, measured ?? null] as const;
+  }, [latency, warmth]);
+  const poolsWithoutWarm = (warmth?.pools.length ?? 0) - (warmRows?.length ?? 0);
+  const poolsWithoutTimes = (latency?.pools.length ?? 0) - (latencyRows?.length ?? 0);
 
-  const unpriced = (billing?.unpriced_cells ?? 0) > 0;
-  const everyCellUnpriced = billing !== null && billing.cells > 0 && billing.unpriced_cells >= billing.cells;
   const refreshInventory = async () => {
     patchNotice({ refreshed: false });
     if (await refreshAct.run(() => p.onRefresh().then(() => true), "Unable to refresh fleet inventory")) {
@@ -296,25 +402,40 @@ export function FleetPage(p: FleetPageProps) {
               l.id,
               l.workloadId && p.onOpenWorkload
                 ? S.uiBtn(null, l.workloadId, () => p.onOpenWorkload!(l.workloadId!), "text", { cls: "monospace" })
-                : (l.workloadId ?? "fleet warm pool"),
+                : (l.workloadId ?? "Cell kept ready, no workload"),
               true,
             ),
         ],
-        ["owner", "Project / Owner", (l) => l.owner, "monospace"],
+        ["owner", "Project", (l) => l.owner, "monospace"],
         ["cell", "Cell", (l) => <span title={l.cell}>{l.cell}</span>, "monospace cell-ellipsis"],
         ["cap", "Capacity", (l) => S.resCell(l.resource, l.amount)],
         ["cls", "Class", (l) => (l.class ? S.badge(l.class, l.class, false, false) : S.DASH)],
         ["state", "State", (l) => S.badge(l.state, l.state)],
-        ["spend", "Spend", (l) => `${formatMoney(l.spendPerHour)}/h`],
+        [
+          "spend",
+          "Rate",
+          (l) =>
+            l.spendPerHour || zeroIsPriced
+              ? `${money(l.spendPerHour)}/h`
+              : everyCellUnpriced
+                ? "No price set"
+                : billing
+                  ? "No price set, or free"
+                  : "Unknown",
+        ],
         ["exp", "Expires", (l) => formatDateTime(l.expiresAt), "nowrap"],
       ]),
-    [p.onOpenWorkload],
+    [billing, everyCellUnpriced, p.onOpenWorkload, zeroIsPriced],
   );
 
   const fleetColumns = useMemo(
     () =>
       S.cols<FleetGroup>([
-        ["fleet", "Fleet", (f) => S.resCell(f.name, f.disabled > 0 ? `${f.disabled} pool(s) disabled` : undefined)],
+        [
+          "fleet",
+          "Fleet",
+          (f) => S.resCell(f.name, f.disabled > 0 ? `${S.plural(f.disabled, "pool")} disabled` : undefined),
+        ],
         [
           "state",
           "State",
@@ -325,19 +446,10 @@ export function FleetPage(p: FleetPageProps) {
                 ? S.badge("partly enabled", "starting")
                 : S.badge("enabled", "healthy"),
         ],
-        [
-          "ceiling",
-          "Ceiling",
-          (f) =>
-            S.plural(
-              f.pools.reduce((n, pl) => n + (pl.enabled ? pl.maxCells : 0), 0),
-              "cell",
-            ),
-          "nowrap",
-        ],
+        ["ceiling", "Cell limit", cellLimit, "nowrap"],
         [
           "cred",
-          "Project & account",
+          "Project and account",
           (f) =>
             f.credentials.length > 0 ? (
               <div className="pool-credential-stack">
@@ -353,12 +465,27 @@ export function FleetPage(p: FleetPageProps) {
         ],
         ["pools", "Pools", (f) => f.pools.length],
         ["shapes", "Shapes", (f) => S.resCell(summarizeShapes(f.shapes))],
-        ["zone", "Zone", (f) => f.zones.join(", ") || "-", "monospace"],
+        [
+          "zone",
+          "Zone",
+          (f) =>
+            f.zones.length > 0 ? (
+              <div className="pool-credential-stack">
+                {f.zones.map((z) => (
+                  <span className="pool-credential-line monospace" key={z}>
+                    {z}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              S.DASH
+            ),
+        ],
         (Boolean(p.onStopFleet) || Boolean(initScriptClient)) && [
           "actions",
           S.sr("Actions"),
           (f) => (
-            <span className="attachment-actions">
+            <div className="attachment-actions fleet-row-actions">
               {initScriptClient &&
                 S.uiBtn(
                   null,
@@ -368,14 +495,24 @@ export function FleetPage(p: FleetPageProps) {
                   { pressed: ui.initScriptFleet === f.name, aria: `Init script for ${f.name}` },
                 )}
               {p.onStopFleet &&
-                S.uiBtn(
-                  null,
-                  ui.stopping === f.name ? "Stopping" : "Stop",
-                  () => patchUi({ confirm: { kind: "stop", fleet: f.name } }),
-                  "danger",
-                  { disabled: ui.stopping === f.name, cls: "fleet-quiet-danger" },
-                )}
-            </span>
+                (f.disabled < f.pools.length ? (
+                  S.uiBtn(
+                    null,
+                    ui.stopping === f.name ? "Stopping" : "Stop",
+                    () => patchUi({ confirm: { kind: "stop", fleet: f.name } }),
+                    "danger",
+                    { disabled: ui.stopping === f.name, cls: "fleet-quiet-danger" },
+                  )
+                ) : (
+                  <details className="fleet-disclosure">
+                    <summary>How to start again</summary>
+                    <p>
+                      If Eyvan generated this fleet, run <code>eyvan up --select {f.name}</code>. If it has its own
+                      config file, run <code>eyvan up</code> with the path to that file.
+                    </p>
+                  </details>
+                ))}
+            </div>
           ),
         ],
       ]),
@@ -384,47 +521,91 @@ export function FleetPage(p: FleetPageProps) {
 
   const discoveredColumns = useMemo(
     () =>
-      S.cols<T.DiscoveredTpus["tpus"][number]>([
-        ["fleet", "Fleet", (t) => t.fleet, "monospace discovered-fleet", (t) => t.fleet],
-        ["project", "Project", (t) => t.project],
-        ["zone", "Zone", (t) => t.zone, "monospace"],
-        ["tpu", "TPU", (t) => t.name],
-        ["type", "Type", (t) => t.accelerator_type],
-        ["cls", "Class", (t) => t.capacity_class.replace("_", "-")],
-        ["state", "State", (t) => t.state],
+      S.cols<T.DiscoveredTpu>([
         [
-          "conn",
-          S.sr("Connection"),
+          "tpu",
+          "TPU",
+          (t) => (
+            <>
+              <strong>{t.name}</strong>
+              <span className="fleet-cell-sub">
+                <span>Fleet</span>
+                <span className="monospace discovered-fleet" title={t.fleet}>
+                  {t.fleet}
+                </span>
+              </span>
+              {t.accounts && t.accounts.length > 0 && (
+                <span className="fleet-cell-sub">
+                  {t.accounts.map((id) => (
+                    <span key={id}>{id}</span>
+                  ))}
+                </span>
+              )}
+            </>
+          ),
+        ],
+        ["type", "Type", (t) => S.resCell(t.accelerator_type, t.capacity_class.replace("_", "-"))],
+        [
+          "zone",
+          "Zone",
+          (t) => (
+            <>
+              <span className="monospace">{t.zone}</span>
+              <span className="fleet-cell-sub">{t.project}</span>
+            </>
+          ),
+        ],
+        [
+          "state",
+          "State",
           (t) => {
-            const b = t.cell_state ? CELL_STATE_BADGE[t.cell_state] : null;
-            if (!t.connected) {
-              return S.uiBtn(
-                null,
-                "Connect",
-                () =>
-                  patchUi({
-                    attach: { target: t.name, kind: "tpu", fleet: t.fleet, project: t.project, zone: t.zone },
-                  }),
-                "secondary",
-                t.state !== "READY",
-              );
-            }
-            if (!b) return S.badge("connected", "healthy");
+            if (!t.connected) return S.statusPill(t.state === "READY" ? "healthy" : "unknown", capital(words(t.state)));
+            const [label, tone] = t.cell_state ? CELL_STATE_BADGE[t.cell_state] : (["Connected", "healthy"] as const);
             return (
-              <div>
-                {S.badge(b[0], b[1])}
+              <>
+                {S.badge(label, tone)}
+                {t.state !== "READY" && <span className="fleet-cell-sub">Google Cloud reports {words(t.state)}</span>}
                 {t.cell_state === "failing" && (
-                  <p className="panel-note">
+                  <p className="fleet-cell-failure">
                     {t.last_error ?? "The last capacity request failed."}
                     {t.next_attempt_at ? ` Retrying automatically after ${formatDateTime(t.next_attempt_at)}.` : ""}
                   </p>
                 )}
-              </div>
+              </>
+            );
+          },
+          "discovered-state",
+        ],
+        [
+          "action",
+          "Action",
+          (t) => {
+            if (t.connected) return <span className="muted">Already added</span>;
+            const identity = account || t.accounts?.[0];
+            return S.uiBtn(
+              null,
+              "Connect",
+              () =>
+                patchUi({
+                  attach: {
+                    target: t.name,
+                    kind: "tpu",
+                    fleet: t.fleet,
+                    project: t.project,
+                    zone: t.zone,
+                    ...(identity ? { account: identity } : {}),
+                  },
+                }),
+              "secondary",
+              {
+                disabled: t.state !== "READY" || awaitingScan || (accounts.length > 0 && !identity),
+                title: t.state !== "READY" ? "Only a ready TPU can be connected" : undefined,
+              },
             );
           },
         ],
       ]),
-    [patchUi],
+    [account, accounts.length, awaitingScan, patchUi],
   );
 
   const runConfirm = async () => {
@@ -474,7 +655,7 @@ export function FleetPage(p: FleetPageProps) {
         busy: ui.stopping === cf.fleet,
         error: stopAct.error,
         consequence:
-          "Every pool in this fleet is disabled and its ceiling set to zero, so the autoscaler releases what is running. The fleet definition survives -- re-applying the same config brings it back.",
+          "Every pool in this fleet is disabled and its ceiling set to zero, so the autoscaler releases what is running. The fleet definition survives. Apply the same config again to bring it back.",
       };
     }
     const c = cf.cell;
@@ -502,26 +683,37 @@ export function FleetPage(p: FleetPageProps) {
         ),
       };
     }
-    const force = c.state === "deleting";
+    if (c.state === "deleting") {
+      return {
+        ...base,
+        title: `Force delete cell ${c.name}?`,
+        confirmLabel: "Force delete",
+        confirmPhrase: c.name,
+        destructive: true,
+        consequence: (
+          <>
+            <p>
+              <strong>The machine may keep running, and billing.</strong> Check your cloud provider and delete the
+              machine there if it still exists.
+            </p>
+            <p>
+              Eyvan removes <strong>{c.name}</strong> from its inventory now, without waiting for the cell agent to
+              confirm release, and stops retrying the release. Use this only when the agent is gone for good or cannot
+              be reached.
+            </p>
+          </>
+        ),
+      };
+    }
     return {
       ...base,
-      title: force ? `Force delete cell ${c.name}?` : `Delete cell ${c.name}?`,
-      confirmLabel: force ? "Force delete" : "Delete cell",
+      title: `Delete cell ${c.name}?`,
+      confirmLabel: "Delete cell",
       destructive: true,
       consequence: (
         <p>
-          {force ? (
-            <>
-              Removes cell <strong>{c.name}</strong> from fleet inventory immediately without waiting for its cell agent
-              to confirm release, and discards pending release retries. Use this only when the agent is permanently gone
-              or unreachable - verify no cloud instance remains billed.
-            </>
-          ) : (
-            <>
-              Permanently marks cell <strong>{c.name}</strong> deleted in fleet inventory. Only drained, maintenance, or
-              degraded cells without active leases can be deleted.
-            </>
-          )}
+          Permanently marks cell <strong>{c.name}</strong> as deleted in the fleet inventory. This works only for an
+          unavailable or draining cell with no active leases.
         </p>
       ),
     };
@@ -530,139 +722,130 @@ export function FleetPage(p: FleetPageProps) {
   const showProjects = cells.some((c) => (c.activeProjects?.length ?? 0) > 0);
   const hasCellActions = Boolean(p.onDrainCell || p.onDeleteCell);
   const cellColCount = 6 + (showProjects ? 1 : 0) + (hasCellActions ? 1 : 0);
+  const workloadsLabel = isFleetOccupancy ? "Fleet workloads" : "Selected-project workloads";
 
-  const renderCellRows = (cell: T.Cell) => {
-    const { name, status, state, activeWorkloads, utilization } = cell;
+  const renderCellRow = (cell: T.Cell) => {
+    const { name, status, state, activeWorkloads, utilization, unavailableReason, unavailableDetail } = cell;
     const multiHost = (cell.observedHosts ?? 1) > 1;
     const force = state === "deleting";
     const hasHb = Number.isFinite(Date.parse(cell.lastHeartbeat)) && Date.parse(cell.lastHeartbeat) > 0;
-    const detail = cell.unavailableDetail ?? "";
-    const longOrNoisy = detail.length > 160 || detail.includes("\n") || /@type|error_info_id/i.test(detail);
-    const hasIssue = Boolean(cell.unavailableReason || cell.unavailableDetail);
-    const shape = cell.acceleratorType || cell.topology;
-    const deletable =
-      Boolean(p.onDeleteCell) &&
-      status !== "healthy" &&
-      status !== "starting" &&
-      (status === "maintenance" || status === "degraded" || state === "draining");
+    // Provider text without a reason code is still a reported error, not "no reason".
+    const failure = cellFailureSummary({
+      ...cell,
+      unavailableReason: unavailableReason || (unavailableDetail ? "provider_error" : undefined),
+    });
+    const raw = [unavailableReason, unavailableDetail].filter(Boolean).join(": ");
+    // "0% allocated" on a dead cell says nothing; its size still does.
+    const dead = cellFailed(cell) && !activeWorkloads;
+    const shape = cell.acceleratorType ? formatShape(cell.acceleratorType, cell.workers) : cell.topology;
+    const leaving = status === "draining" || status === "deleting";
+    const deletable = Boolean(p.onDeleteCell) && status !== "healthy" && status !== "starting";
     return (
-      <Fragment key={cell.id}>
-        <tr className={hasIssue ? "fleet-cell-row fleet-cell-row-issue" : "fleet-cell-row"}>
-          <td className="fleet-cell-name" data-label="Cell">
-            <strong className="monospace" title={name}>
-              {name}
-            </strong>
-            <span className="fleet-cell-sub">
-              <span>{cell.backend}</span>
-              {cell.providerAccount && <span>{cell.providerAccount}</span>}
+      <tr className="fleet-cell-row" key={cell.id}>
+        <td className="fleet-cell-name" data-label="Cell">
+          <strong className="monospace" title={name}>
+            {name}
+          </strong>
+          <span className="fleet-cell-sub">
+            <span>{cell.backend}</span>
+            {cell.providerAccount && <span>{cell.providerAccount}</span>}
+          </span>
+        </td>
+        <td data-label="Shape">
+          <span className="fleet-cell-shape">{shape}</span>
+          <span className="fleet-cell-sub">
+            <span className="monospace" title="Zone">
+              {cell.zone}
             </span>
-          </td>
-          <td data-label="Shape">
-            <span className="fleet-cell-shape">{shape}</span>
-            <span className="fleet-cell-sub">
-              <span className="monospace" title="Zone">
-                {cell.zone}
-              </span>
-              {shape !== cell.topology && <span title="Topology">{cell.topology}</span>}
-              {multiHost && <span>{S.plural(cell.observedHosts ?? 1, "host")}</span>}
-            </span>
-          </td>
-          <td data-label="State">
-            {S.badge(status, status)}
-            {cell.capacityClass && (
-              <span className="fleet-cell-sub">
-                <span>{cell.capacityClass.replace("_", "-")}</span>
-              </span>
+            {shape !== cell.topology && cell.topology !== "Unspecified" && (
+              <span title="Topology">{cell.topology}</span>
             )}
-          </td>
-          <td className="fleet-cell-resources" data-label="Chips and resources">
-            {cell.resources.map((res) => {
-              const util = percent(res.used, res.total);
-              return (
-                <div key={res.name} className="fleet-cell-resource">
-                  <span className="fleet-cell-resource-label">
-                    {res.name}
-                    {multiHost && (res.name === "CPU" || res.name === "Memory GiB") && (
-                      <span className="resource-unit-hint">per host</span>
-                    )}
-                  </span>
-                  <span className="fleet-cell-resource-count">
-                    {res.used.toLocaleString()}/{res.total.toLocaleString()}
-                  </span>
-                  {S.progress(util, `${name} ${res.name} allocated`, util > 85 ? "amber" : "accent")}
-                </div>
-              );
-            })}
-          </td>
-          <td data-label="Workloads">
-            <span>{activeWorkloads} active</span>
+            {multiHost && <span>{S.plural(cell.observedHosts ?? 1, "host")}</span>}
+          </span>
+        </td>
+        <td className="fleet-cell-state" data-label="State">
+          {S.statusPill(cellTone(cell), cellStateLabel(cell))}
+          {cell.capacityClass && (
+            <span className="fleet-cell-sub">
+              <span>{cell.capacityClass.replace("_", "-")}</span>
+            </span>
+          )}
+          {failure && <p className="fleet-cell-failure">{failure}</p>}
+          {raw && (failure || unavailableDetail) && (
+            <details className="fleet-disclosure">
+              <summary>Details</summary>
+              <pre className="fleet-cell-raw">{raw}</pre>
+            </details>
+          )}
+        </td>
+        <td className="fleet-cell-resources" data-label="Chips and resources">
+          {cell.resources.map((res) => {
+            const util = percent(res.used, res.total);
+            return (
+              <div key={res.name} className="fleet-cell-resource">
+                <span className="fleet-cell-resource-label">
+                  {res.name}
+                  {multiHost && (res.name === "CPU" || res.name === "Memory GiB") && (
+                    <span className="resource-unit-hint">per host</span>
+                  )}
+                </span>
+                <span className="fleet-cell-resource-count">
+                  {dead ? res.total.toLocaleString() : `${res.used.toLocaleString()}/${res.total.toLocaleString()}`}
+                </span>
+                {!dead && S.progress(util, `${name} ${res.name} allocated`, util > 85 ? "amber" : "accent")}
+              </div>
+            );
+          })}
+        </td>
+        <td data-label={workloadsLabel}>
+          <span>{activeWorkloads} active</span>
+          {!dead && (
             <span className="fleet-cell-sub">
               <span>{utilization}% allocated</span>
             </span>
-          </td>
-          {showProjects && (
-            <td data-label="In use by">
-              {cell.activeProjects && cell.activeProjects.length > 0 ? (
-                <span className="fleet-cell-projects" title="Projects holding an active lease">
-                  {cell.activeProjects.map((proj) => (
-                    <span key={proj}>{proj}</span>
-                  ))}
-                </span>
-              ) : (
-                S.DASH
-              )}
-            </td>
           )}
-          <td className="nowrap" data-label="Heartbeat" title={hasHb ? formatDateTime(cell.lastHeartbeat) : undefined}>
-            {hasHb ? formatRelativeTime(cell.lastHeartbeat) : <span className="muted">not received</span>}
+        </td>
+        {showProjects && (
+          <td data-label="In use by">
+            {cell.activeProjects && cell.activeProjects.length > 0 ? (
+              <span className="fleet-cell-projects" title="Projects holding an active lease">
+                {cell.activeProjects.map((proj) => (
+                  <span key={proj}>{proj}</span>
+                ))}
+              </span>
+            ) : (
+              S.DASH
+            )}
           </td>
-          {hasCellActions && (
-            <td className="fleet-cell-actions">
-              {p.onDrainCell &&
-                S.uiBtn(
-                  Ic.MinusCircle,
-                  status !== "maintenance" ? "Drain" : force ? "Releasing" : "Draining",
-                  () => openCellConfirm("drain", cell),
-                  "ghost-sm",
-                  status === "maintenance",
-                )}
-              {deletable &&
-                S.uiBtn(
-                  Ic.Trash2,
-                  force ? "Force delete" : "Delete cell",
-                  () => openCellConfirm("delete", cell),
-                  "danger",
-                  { aria: `${force ? "Force delete" : "Delete"} cell ${name}`, cls: "fleet-quiet-danger" },
-                )}
-            </td>
-          )}
-        </tr>
-        {hasIssue && (
-          <tr className="fleet-cell-issue-row">
-            <td colSpan={cellColCount}>
-              {longOrNoisy ? (
-                S.errCard(detail, "Cell unavailable", {
-                  wrapCls: "cell-card-error-wrap",
-                  title: cell.unavailableReason ?? "Cell unavailable",
-                })
-              ) : (
-                <p className="cell-card-error" role="alert">
-                  {S.ico(Ic.AlertTriangle, 14)}
-                  <span>
-                    {cell.unavailableReason && <strong>{cell.unavailableReason}</strong>}
-                    {cell.unavailableReason && cell.unavailableDetail ? ": " : ""}
-                    {cell.unavailableDetail}
-                  </span>
-                </p>
-              )}
-            </td>
-          </tr>
         )}
-      </Fragment>
+        <td className="nowrap" data-label="Heartbeat" title={hasHb ? formatDateTime(cell.lastHeartbeat) : undefined}>
+          {hasHb ? formatRelativeTime(cell.lastHeartbeat) : <span className="muted">not received</span>}
+        </td>
+        {hasCellActions && (
+          <td className="fleet-cell-actions">
+            {p.onDrainCell &&
+              S.uiBtn(
+                Ic.MinusCircle,
+                !leaving ? "Drain" : force ? "Releasing" : "Draining",
+                () => openCellConfirm("drain", cell),
+                "ghost-sm",
+                leaving,
+              )}
+            {deletable &&
+              S.uiBtn(
+                Ic.Trash2,
+                force ? "Force delete" : "Delete cell",
+                () => openCellConfirm("delete", cell),
+                "danger",
+                { aria: `${force ? "Force delete" : "Delete"} cell ${name}`, cls: "fleet-quiet-danger" },
+              )}
+          </td>
+        )}
+      </tr>
     );
   };
 
-  const renderCellTable = (list: readonly T.Cell[]) => (
+  const renderCellTable = (groups: typeof visibleRegions) => (
     <div className="table-scroll fleet-cells-scroll">
       <table className="data-table fleet-cells-table" aria-label="Scheduling cells">
         <thead>
@@ -671,36 +854,91 @@ export function FleetPage(p: FleetPageProps) {
             <th>Shape</th>
             <th>State</th>
             <th>Chips and resources</th>
-            <th>{isFleetOccupancy ? "Fleet workloads" : "Selected-project workloads"}</th>
+            <th>{workloadsLabel}</th>
             {showProjects && <th>In use by</th>}
             <th>Heartbeat</th>
             {hasCellActions && <th>{S.sr("Actions")}</th>}
           </tr>
         </thead>
-        <tbody>{list.map(renderCellRows)}</tbody>
+        {groups.map(([region, list]) => (
+          <tbody key={region}>
+            <tr className="fleet-region-row">
+              <th colSpan={cellColCount} scope="rowgroup">
+                {region} <span>{S.plural(list.length, "cell")}</span>
+              </th>
+            </tr>
+            {list.map(renderCellRow)}
+          </tbody>
+        ))}
       </table>
     </div>
   );
 
-  const fmtProjCounts = (list: Array<{ project: string; count: number }>) =>
-    list.map((e) => `${e.project} (${e.count})`).join(", ");
-  const emptyCount = discoveredSummary ? discoveredSummary.counts.length - discoveredSummary.withTpus.length : 0;
-  const scopeDetail = discoveredSummary
-    ? discoveredSummary.compact
-      ? `${discoveredSummary.withTpus.length > 0 ? `: ${fmtProjCounts(discoveredSummary.withTpus)}` : ""}${emptyCount > 0 ? `${discoveredSummary.withTpus.length > 0 ? " · " : ": "}${S.plural(emptyCount, "empty project")}` : ""}.`
-      : `: ${fmtProjCounts(discoveredSummary.counts)}.`
-    : "";
-  const billSpans = billing
-    ? [
-        everyCellUnpriced
-          ? "Accrued: Not costed"
-          : `${formatMoney(billing.accrued_cost)} accrued${unpriced ? " (priced cells only)" : ""}`,
-        everyCellUnpriced
-          ? "Idle: Not costed"
-          : `${formatMoney(billing.idle_cost)} idle${unpriced ? " (priced cells only)" : ""}`,
-        `${formatMoney(warmHourlyCost)}/h held warm${unpriced ? " (declared prices only)" : ""}`,
-      ]
-    : [];
+  const showAll = (total: number, noun: string, on: () => void) => (
+    <div className="fleet-show-all">{S.uiBtn(null, `Show all ${total} ${noun}`, on, "ghost-sm")}</div>
+  );
+
+  const cost = (value: number, suffix = "") =>
+    `${money(value)}${suffix}${billing && billing.unpriced_cells > 0 ? " (priced cells only)" : ""}`;
+  const warmCells = (warmth?.pools ?? []).reduce((n, pool) => n + pool.warm_cells, 0);
+  const warmHourlyCost = (warmth?.pools ?? []).reduce((t, pool) => t + pool.hourly_cost, 0);
+
+  const tabs = (
+    [
+      {
+        id: "cells",
+        label: `Cells (${cells.length})`,
+        problem: failedCells > 0 && `${S.plural(failedCells, "cell")} failed`,
+      },
+      p.loadPools && {
+        id: "fleets",
+        label: poolsRes.data ? `Fleets (${fleets.length})` : "Fleets",
+        problem:
+          (poolsRes.errorMessage && "could not read capacity pools") || (stopAct.error && "could not stop a fleet"),
+      },
+      { id: "leases", label: `Leases (${effectiveLeases.length})` },
+      hasDiscovery && {
+        id: "cloud",
+        label: discovered?.discovered_at ? `Cloud TPUs (${discovered.tpus.length})` : "Cloud TPUs",
+        problem:
+          (discoveredRes.errorMessage && "could not read discovered TPUs") ||
+          (failingTpus.length > 0 && `${S.plural(failingTpus.length, "TPU")} failing`) ||
+          (accounts.some((a) => a.enabled && a.error) && "an account could not be read"),
+      },
+      {
+        id: "cost",
+        label: "Cost and speed",
+        problem:
+          (costRes.errorMessage && "could not read fleet cost") ||
+          (latencyRes.errorMessage && "could not read launch latency"),
+      },
+    ] satisfies Array<TabDef | false | undefined>
+  ).filter((t): t is Exclude<typeof t, false | undefined> => Boolean(t));
+  const tab = tabs.some((t) => t.id === ui.tab) ? ui.tab : "cells";
+  const onTabKey = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const next: number | undefined = {
+      ArrowRight: (index + 1) % tabs.length,
+      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      Home: 0,
+      End: tabs.length - 1,
+    }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    document.getElementById(`${tabId}-${tabs[next].id}-tab`)?.focus();
+    setU("tab")(tabs[next].id);
+  };
+  // Every panel stays mounted: leaving a tab must not drop an unsaved init script or account choice.
+  const panel = (id: FleetTab, children: ReactNode) => (
+    <div
+      role="tabpanel"
+      id={`${tabId}-${id}-panel`}
+      aria-labelledby={`${tabId}-${id}-tab`}
+      hidden={tab !== id}
+      className="fleet-tab-panel"
+    >
+      {children}
+    </div>
+  );
 
   return (
     <div className="page-stack">
@@ -709,6 +947,7 @@ export function FleetPage(p: FleetPageProps) {
           open={ui.attach !== false}
           client={attachmentClient}
           initial={ui.attach || null}
+          accounts={attachmentAccounts}
           onClose={() => patchUi({ attach: false })}
           onConnected={async () => {
             await p.onRefresh();
@@ -716,128 +955,56 @@ export function FleetPage(p: FleetPageProps) {
           }}
         />
       )}
-      {S.statGrid(fleetStatRows, "metric-grid metric-grid-four")}
+      {S.statGrid(statRows, "metric-grid metric-grid-four")}
+      <details className="fleet-disclosure">
+        <summary>What these words mean</summary>
+        {S.kvList(WORDS, "fleet-words")}
+      </details>
 
-      <S.Panel
-        className="topology-panel"
-        title="Fleet topology"
-        subtitle="Cells grouped by failure region. Select a cell to filter the table below."
-        actions={
-          <div className="attachment-actions">
-            {attachmentClient && S.uiBtn(Ic.Plus, "Add TPU", () => patchUi({ attach: null }), "primary")}
-            {S.spinBtn("Refresh inventory", refreshAct.busy, "Refreshing", () => void refreshInventory(), { sz: 16 })}
-          </div>
-        }
-      >
-        {!attachmentClient && (
-          <p className="panel-note">
-            To attach an existing TPU, run <code>eyvan gcp connect --tpu NAME</code> on the control-plane host, then
-            refresh inventory here to see the registered cells and pools.
-          </p>
-        )}
-        {S.errCard(refreshAct.error, "Unable to refresh fleet inventory", {
-          wrap: true,
-          retry: () => void refreshInventory(),
-          onDismiss: refreshAct.clearError,
-        })}
-        {notices.refreshed && (
-          <div className="inline-status" role="status">
-            Fleet inventory reloaded from Eyvan.
-          </div>
-        )}
-        <div className="topology-regions">
-          {regions.map((regionName) => {
-            const rCells = cellsByRegion.get(regionName) ?? [];
-            return (
-              <div className="topology-region" key={regionName}>
-                <div className="topology-region-label">
-                  {S.ico(Ic.MapPin, 15)}
-                  <strong>{regionName}</strong>
-                  <span>{S.plural(rCells.length, "cell")}</span>
-                </div>
-                <div className="topology-cell-row">
-                  {rCells.map((c) =>
-                    S.rb(
-                      <>
-                        <span className={`topology-node-state topology-${c.status}`} aria-hidden="true" />
-                        <span>
-                          <strong>{c.name}</strong>
-                          <small>
-                            <span>{c.backend}</span>
-                            <span>{c.utilization}% allocated</span>
-                          </small>
-                        </span>
-                      </>,
-                      () => {
-                        setF("region")(regionName);
-                        setU("tab")("cells");
-                      },
-                      "topology-node",
-                      { key: c.id },
-                    ),
-                  )}
-                </div>
-              </div>
-            );
-          })}
+      <div className="fleet-toolbar">
+        <div className="tabs fleet-tabs" role="tablist" aria-label="Fleet views">
+          {tabs.map((t, index) => (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              id={`${tabId}-${t.id}-tab`}
+              aria-controls={`${tabId}-${t.id}-panel`}
+              aria-selected={tab === t.id}
+              tabIndex={tab === t.id ? 0 : -1}
+              className={tab === t.id ? "tab-active" : undefined}
+              title={t.problem ? capital(t.problem) : undefined}
+              onClick={() => setU("tab")(t.id)}
+              onKeyDown={(e) => onTabKey(e, index)}
+            >
+              {t.label}
+              {t.problem && (
+                <>
+                  {S.ico(Ic.AlertTriangle, 14, "fleet-tab-problem")}
+                  {S.sr(`: ${t.problem}`)}
+                </>
+              )}
+            </button>
+          ))}
         </div>
-      </S.Panel>
-
-      {p.loadPools && (
-        <S.RegionPanel
-          ariaLabel="Applied fleets"
-          title="Applied fleets"
-          subtitle="What this project may submit to, whether or not anything is running on it"
-        >
-          {poolsRes.loading && <p className="panel-note">Reading capacity pools…</p>}
-          {!poolsRes.loading && !poolsRes.errorMessage && fleets.length === 0 && (
-            <p className="panel-note">No fleets are applied.</p>
-          )}
-          {poolCredentials.length > 0 && (
-            <div className="pool-credentials-bar" aria-label="Configured GCP projects and accounts">
-              <span className="pool-credentials-label">Cloud projects and accounts</span>
-              <div className="pool-credentials-list">
-                {poolCredentials.map((c) => (
-                  <span className="pool-credential-pill monospace" key={c.key}>
-                    {credLabel(c)}
-                    <span className="pool-credential-count">{S.plural(c.poolCount, "pool")}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {fleets.length > 0 && S.table(fleets, fleetColumns, (f) => f.name)}
-          {S.errCard(poolsRes.errorMessage, "Could not read capacity pools", {
-            wrap: true,
-            retry: poolsRes.reload,
-            retryLabel: "Retry pool listing",
-          })}
-        </S.RegionPanel>
+        <div className="attachment-actions">
+          {S.spinBtn("Refresh inventory", refreshAct.busy, "Refreshing", () => void refreshInventory(), { sz: 16 })}
+          {attachmentClient && S.uiBtn(Ic.Plus, "Add TPU", () => patchUi({ attach: null }), "primary")}
+        </div>
+      </div>
+      {S.errCard(refreshAct.error, "Unable to refresh fleet inventory", {
+        wrap: true,
+        retry: () => void refreshInventory(),
+        onDismiss: refreshAct.clearError,
+      })}
+      {notices.refreshed && (
+        <div className="inline-status" role="status">
+          Fleet inventory reloaded from Eyvan.
+        </div>
       )}
 
-      {initScriptClient && ui.initScriptFleet && (
-        <FleetInitScript
-          key={ui.initScriptFleet}
-          fleet={ui.initScriptFleet}
-          client={initScriptClient}
-          onClose={() => patchUi({ initScriptFleet: null })}
-        />
-      )}
-      {S.errCard(stopAct.error, "Could not stop fleet", { compact: true, onDismiss: stopAct.clearError })}
-
-      {S.segTabs(
-        "Fleet views",
-        ui.tab,
-        setU("tab"),
-        [
-          { id: "cells", label: `Cells (${cells.length})` },
-          { id: "leases", label: `Capacity leases (${effectiveLeases.length})` },
-        ],
-        "tabs fleet-tabs",
-        "tab-active",
-      )}
-
-      {ui.tab === "cells" && (
+      {panel(
+        "cells",
         <S.Panel className="fleet-cells-section">
           <div className="section-toolbar">
             <div>
@@ -846,12 +1013,17 @@ export function FleetPage(p: FleetPageProps) {
             </div>
             <div className="filter-group">
               {cells.length > 2 && S.searchBox(filters.q, setF("q"), "Filter cells", "Search cells…")}
-              {S.srSel("Filter by status", filters.status, setF("status"), STATUS_OPTIONS, {
-                aria: "Filter by status",
-              })}
-              {S.srSel("Filter by region", effectiveRegion, setF("region"), [["all", "All regions"], ...regions])}
+              {S.srSel("Filter by status", filters.status, setF("status"), STATUS_OPTIONS)}
+              {regions.length > 1 &&
+                S.srSel("Filter by region", effectiveRegion, setF("region"), [["all", "All regions"], ...regions])}
             </div>
           </div>
+          {!attachmentClient && (
+            <p className="panel-note">
+              To attach an existing TPU, run <code>eyvan gcp connect --tpu NAME</code> on the control-plane host, then
+              refresh inventory here to see the registered cells and pools.
+            </p>
+          )}
           {notices.drained && (
             <div className="inline-notice" role="status">
               {notices.drained} is draining. It stops accepting work now and releases once its leases end.
@@ -862,26 +1034,70 @@ export function FleetPage(p: FleetPageProps) {
               {notices.deleted} was removed from active fleet inventory.
             </div>
           )}
-          {S.emptyOr(
-            visibleCells,
-            cells.length === 0 ? "No scheduling cells registered" : "No cells match these filters",
-            cells.length === 0
-              ? "Connect a TPU or GPU machine with `eyvan gcp connect` or Add TPU above."
-              : "Adjust the region, status, or search filter to inspect other cells.",
-            renderCellTable,
-          )}
-        </S.Panel>
+          {visibleRegions.length > 0
+            ? renderCellTable(visibleRegions)
+            : S.empty(
+                cells.length === 0 ? "No scheduling cells registered" : "No cells match these filters",
+                cells.length > 0
+                  ? "Adjust the region, status, or search filter to inspect other cells."
+                  : attachmentClient
+                    ? "Use Add TPU to connect a machine. Cells also appear when a fleet starts one for a job."
+                    : "Cells appear when a fleet starts one for a job, or when you attach a machine.",
+              )}
+        </S.Panel>,
       )}
 
-      {ui.tab === "leases" && (
+      {p.loadPools &&
+        panel(
+          "fleets",
+          <>
+            <S.RegionPanel
+              ariaLabel="Applied fleets"
+              title="Applied fleets"
+              subtitle="What this project may submit to, whether or not anything is running on it"
+            >
+              {poolsRes.loading && <p className="panel-note">Reading capacity pools…</p>}
+              {!poolsRes.loading && !poolsRes.errorMessage && fleets.length === 0 && (
+                <p className="panel-note">No fleets are applied.</p>
+              )}
+              {poolCredentials.length > 0 && (
+                <div className="pool-credentials-bar" aria-label="Configured GCP projects and accounts">
+                  <span className="pool-credentials-label">Cloud projects and accounts</span>
+                  <div className="pool-credentials-list">
+                    {poolCredentials.map((c) => (
+                      <span className="pool-credential-pill monospace" key={c.key}>
+                        {credLabel(c)}
+                        <span className="pool-credential-count">{S.plural(c.poolCount, "pool")}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {fleets.length > 0 && S.table(fleets, fleetColumns, (f) => f.name)}
+              {S.errCard(poolsRes.errorMessage, "Could not read capacity pools", {
+                wrap: true,
+                retry: poolsRes.reload,
+                retryLabel: "Retry pool listing",
+              })}
+            </S.RegionPanel>
+            {S.errCard(stopAct.error, "Could not stop fleet", { compact: true, onDismiss: stopAct.clearError })}
+            {initScriptClient && ui.initScriptFleet && (
+              <FleetInitScript
+                key={ui.initScriptFleet}
+                fleet={ui.initScriptFleet}
+                client={initScriptClient}
+                onClose={() => patchUi({ initScriptFleet: null })}
+              />
+            )}
+          </>,
+        )}
+
+      {panel(
+        "leases",
         <S.Panel
           className="data-panel"
-          title="Capacity leases"
-          subtitle={
-            isFleetLeases
-              ? "Fenced workload and warm-pool allocations across all projects"
-              : "Fenced workload and warm-pool allocations"
-          }
+          title="Leases"
+          subtitle={`What holds each cell: a workload, or a pool that keeps cells ready${isFleetLeases ? ". Shows all projects." : "."}`}
         >
           {effectiveLeases.length > 0 &&
             S.filterBar(
@@ -896,7 +1112,7 @@ export function FleetPage(p: FleetPageProps) {
               }),
             )}
           {S.table(
-            visibleLeases,
+            ui.allLeases ? visibleLeases : visibleLeases.slice(0, FIRST_ROWS),
             leaseColumns,
             (l) => l.id,
             effectiveLeases.length === 0 ? "No capacity leases yet" : "No leases match these filters",
@@ -904,124 +1120,145 @@ export function FleetPage(p: FleetPageProps) {
               ? "Leases appear once workloads claim capacity on registered cells."
               : "Uncheck Active only or clear the search filter to inspect historical leases.",
           )}
-        </S.Panel>
+          {!ui.allLeases &&
+            visibleLeases.length > FIRST_ROWS &&
+            showAll(visibleLeases.length, "leases", () => patchUi({ allLeases: true }))}
+        </S.Panel>,
       )}
 
-      {hasDiscovery && (
-        <S.RegionPanel
-          ariaLabel="TPUs in your Google Cloud"
-          title="TPUs in your Google Cloud"
-          subtitle={
-            <>
-              Refreshes every 5 minutes. Use <code>init(fleet=…)</code> to connect a TPU on first use.
-            </>
-          }
-        >
-          {S.errCard(discoveredRes.errorMessage, "Could not read discovered TPUs", {
-            wrap: true,
-            retry: discoveredRes.reload,
-          })}
-          {discovered === null && !discoveredRes.errorMessage && <p className="panel-note">Reading discovered TPUs…</p>}
-          {discovered !== null && discovered.discovered_at === null && (
-            <p className="panel-note">Not listed yet; the local plane is reading your GCP projects.</p>
-          )}
-          {discovered && discoveredSummary && (
-            <div className="discovered-scope-wrap">
-              <p className="panel-note discovered-scope">
-                {discovered.account ? (
-                  <>
-                    Listed as <strong>{discovered.account}</strong> across{" "}
-                  </>
-                ) : (
-                  "Listed across "
-                )}
-                {S.plural(discovered.projects.length, "project")}
-                {scopeDetail}
-              </p>
-              {discoveredSummary.compact && (
-                <details className="discovered-projects-details">
-                  <summary>Show all {discovered.projects.length} scanned projects</summary>
-                  <p className="discovered-projects-list">{fmtProjCounts(discoveredSummary.counts)}</p>
-                </details>
-              )}
-            </div>
-          )}
-          {discovered?.discovered_at && discovered.tpus.length === 0 && (
-            <p className="panel-note">No TPU VMs observed in {discovered.projects.length} project(s).</p>
-          )}
-          {discovered &&
-            discovered.tpus.length > 0 &&
-            S.table(
-              discovered.tpus,
-              discoveredColumns,
-              (t) => t.fleet,
-              undefined,
-              undefined,
-              "data-table discovered-table",
+      {hasDiscovery &&
+        panel(
+          "cloud",
+          <S.RegionPanel
+            ariaLabel="TPUs in your Google Cloud"
+            title="TPUs in your Google Cloud"
+            subtitle={
+              <>
+                Refreshes every 5 minutes. Use <code>init(fleet=…)</code> to connect a TPU on first use.
+              </>
+            }
+          >
+            {S.errCard(discoveredRes.errorMessage, "Could not read discovered TPUs", {
+              wrap: true,
+              retry: discoveredRes.reload,
+            })}
+            {discovered === null && !discoveredRes.errorMessage && (
+              <p className="panel-note">Reading discovered TPUs…</p>
             )}
-          {discovered && Object.keys(discovered.skipped).length > 0 && (
-            <div className="panel-alert-stack">
-              {Object.entries(discovered.skipped).map(([project, reason]) => {
-                const parsed = diagnoseError(reason, { project, fallbackTitle: `${project}: skipped` });
-                return parsed.hasTechnicalDetails ? (
-                  <ErrorCard
-                    key={project}
-                    compact
-                    tone="warning"
-                    role="status"
-                    error={parsed}
-                    title={`${project}: skipped`}
-                  />
-                ) : (
-                  <p className="panel-note" key={project}>
-                    {project}: skipped ({reason})
-                  </p>
-                );
-              })}
-            </div>
-          )}
-        </S.RegionPanel>
-      )}
-
-      {poolDefPanel(
-        "Warm capacity and cost",
-        "Which idle cost you asked for, and which you did not",
-        Ic.Gauge,
-        costRes.errorMessage,
-        "Unable to read fleet cost",
-        !billing,
-        "Reading the billing clock…",
-        "No pool declares a warm floor.",
-        warmRows,
-        billing && (
-          <>
-            <div className="resource-row-detail">
-              {billSpans.map((t, i) => (
-                <span key={i}>{t}</span>
-              ))}
-            </div>
-            {unpriced && (
+            {awaitingScan && (
+              <p role="status" className="panel-note">
+                The local plane is reading your GCP projects…
+              </p>
+            )}
+            {discovered && (
+              <DiscoveryAccounts
+                data={discovered}
+                pending={pendingAccounts}
+                apply={attachmentClient?.setDiscoveryAccounts ? applyAccounts : undefined}
+              />
+            )}
+            {discovered && !awaitingScan && discovered.tpus.length === 0 && (
               <p className="panel-note">
-                {billing.unpriced_cells} of {billing.cells} cell(s) have no declared unit price; their cost is unknown,
-                not free. {(billing.billed_seconds / 3600).toFixed(1)}h billed,{" "}
-                {(billing.idle_seconds / 3600).toFixed(1)}h idle are measured across all cells. Declare{" "}
-                <code>unit_prices</code>, including zero for known-free capacity, to cost them.
+                {accounts.length && !enabled.length
+                  ? "Discovery is disabled for all accounts."
+                  : Object.keys(discovered.skipped).length || accounts.some((a) => a.error)
+                    ? "No TPU VMs observed. Discovery was incomplete."
+                    : `No TPU VMs observed in ${S.plural(discovered.projects.length, "project")}.`}
               </p>
             )}
-          </>
-        ),
+            {discovered && discovered.tpus.length > 0 && (
+              <div className="filter-group discovery-filters">
+                {accounts.length > 0 &&
+                  S.srSel("Filter by account", account, (v) => setScope({ account: v, project: "", zone: "" }), [
+                    ["", "All accounts"],
+                    ...enabled,
+                  ])}
+                {S.srSel("Filter by project", project, (v) => setScope({ project: v, zone: "" }), [
+                  ["", "All projects"],
+                  ...projects,
+                ])}
+                {S.srSel("Filter by zone", zone, (v) => setScope({ zone: v }), [["", "All zones"], ...zones])}
+                <span role="status" className="table-count">
+                  {S.plural(visibleTpus.length, "TPU")}
+                </span>
+              </div>
+            )}
+            {visibleTpus.length > 0 &&
+              S.table(
+                ui.allTpus ? visibleTpus : visibleTpus.slice(0, FIRST_ROWS),
+                discoveredColumns,
+                (t) => t.fleet,
+                undefined,
+                undefined,
+                "data-table discovered-table",
+              )}
+            {!ui.allTpus &&
+              visibleTpus.length > FIRST_ROWS &&
+              showAll(visibleTpus.length, "TPUs", () => patchUi({ allTpus: true }))}
+          </S.RegionPanel>,
+        )}
+
+      {panel(
+        "cost",
+        <>
+          {poolDefPanel({
+            title: "Warm capacity and cost",
+            subtitle: "Which idle cost you asked for, and which you did not",
+            error: costRes.errorMessage,
+            errorTitle: "Unable to read fleet cost",
+            rows: warmRows,
+            rowsLabel: "Cells kept ready",
+            loadingText: "Reading the billing clock…",
+            rest: warmth?.pools.length
+              ? poolsWithoutWarm > 0 &&
+                `${S.plural(poolsWithoutWarm, "pool")} ${poolsWithoutWarm === 1 ? "keeps" : "keep"} no cells ready.`
+              : "No pool declares a warm floor.",
+            header: billing && (
+              <>
+                {S.kvList(
+                  [
+                    ["Fleet cost, all time", everyCellUnpriced ? "No price set" : cost(billing.accrued_cost)],
+                    ["Idle cost, all time", everyCellUnpriced ? "No price set" : cost(billing.idle_cost)],
+                    [
+                      "Current rate for ready cells",
+                      warmCells > 0 && !warmHourlyCost && !zeroIsPriced
+                        ? everyCellUnpriced
+                          ? "No price set"
+                          : "No price set, or free"
+                        : warmCells > 0
+                          ? cost(warmHourlyCost, "/h")
+                          : "$0/h, no cells ready",
+                    ],
+                  ],
+                  "definition-grid",
+                  { aria: "Fleet cost" },
+                )}
+                {billing.unpriced_cells > 0 && (
+                  <p className="panel-note">
+                    No price set for {billing.unpriced_cells} of {S.plural(billing.cells, "cell")}, so that cost is
+                    unknown, not free. Across all cells, {(billing.billed_seconds / 3600).toFixed(1)}h were billed and{" "}
+                    {(billing.idle_seconds / 3600).toFixed(1)}h of that was idle. To see costs, set{" "}
+                    <code>unit_prices</code> in the fleet config. Use zero for capacity you know is free.
+                  </p>
+                )}
+              </>
+            ),
+          })}
+          {poolDefPanel({
+            title: "Launch latency",
+            subtitle: "How long each pool takes to hand over usable capacity",
+            error: latencyRes.errorMessage,
+            errorTitle: "Unable to read launch latency",
+            rows: latencyRows,
+            rowsLabel: "Start times by pool",
+            loadingText: "Reading provisioning history…",
+            rest: latency?.pools.length
+              ? poolsWithoutTimes > 0 && `No start times measured for ${S.plural(poolsWithoutTimes, "pool")}.`
+              : "No capacity pool is configured.",
+          })}
+        </>,
       )}
-      {poolDefPanel(
-        "Launch latency",
-        "How long each pool takes to hand over usable capacity",
-        Ic.Timer,
-        latencyRes.errorMessage,
-        "Unable to read launch latency",
-        !latency,
-        "Reading provisioning history…",
-        "No capacity pool is configured.",
-        latencyRows,
-      )}
+
       {confirmDialogProps && (
         <ConfirmDialog
           open

@@ -276,7 +276,8 @@ describe("device observations", () => {
         })}
       />,
     );
-    expect(await screen.findByText(/Attempt 0 · steps 2–5 · producer totals \(ms\)/)).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Attempt 0 profile" })).toBeTruthy();
+    expect(screen.getByText(/Steps 2 to 5\. Total time in ms/)).toBeTruthy();
     expect(screen.getByText("input")).toBeTruthy();
     expect(screen.getByText("compute")).toBeTruthy();
     expect(screen.getByText("loss")).toBeTruthy();

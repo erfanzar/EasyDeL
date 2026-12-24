@@ -2194,6 +2194,25 @@ class QueueTrend(EyvanModel):
     points: tuple[QueueTrendPoint, ...] = ()
 
 
+class PoolFreeCells(EyvanModel):
+    pool: str
+    # Ready cells nobody holds, keyed by how many workers one cell has.
+    free_cells: dict[int, int] = Field(default_factory=dict)
+
+
+class WaitingHardware(EyvanModel):
+    fleet: str
+    accelerator_type: str
+    workloads: _NonNegInt
+
+
+class CapacityAvailability(EyvanModel):
+    observed_at: datetime
+    pools: tuple[PoolFreeCells, ...] = ()
+    # This project's own queue, or None when the caller may submit to the project but not read it.
+    waiting: tuple[WaitingHardware, ...] | None = None
+
+
 class FederatedBudgetStatus(_PlainScopedModel):
     home_plane_id: str | None = None
     limit: _NonNegFloat

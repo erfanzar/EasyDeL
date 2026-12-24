@@ -198,7 +198,7 @@ describe("writer-013 responsive layout contracts", () => {
 
   it.for([900, 400])("preserves the submission form scroll region at %ipx width", async (width, context) => {
     await withPage(context, "form", { width, height: 300 }, false, async (page) => {
-      await page.getByRole("dialog", { name: "Run a job" }).waitFor();
+      await page.getByRole("dialog", { name: "Submit workload" }).waitFor();
       const sizes = await page
         .locator(".modal-body")
         .evaluate((element) => ({ client: element.clientHeight, scroll: element.scrollHeight }));

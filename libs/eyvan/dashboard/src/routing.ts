@@ -3,6 +3,9 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type { SettingsSection } from "./pages/SettingsPage";
+import type { TeamTab } from "./pages/TeamPage";
+
 export type Section =
   | "overview"
   | "workloads"
@@ -18,9 +21,10 @@ export type Section =
   | "budgets"
   | "audit"
   | "assistant"
+  | "team"
   | "settings";
 
-export type RunTab = "charts" | "episodes" | "histograms" | "rollouts" | "completions" | "media";
+export type RunTab = "charts" | "config" | "episodes" | "histograms" | "rollouts" | "completions" | "media";
 export type WorkflowTab = "graph" | "launches" | "lineage" | "diff" | "config";
 
 export interface WorkflowDiffQuery {
@@ -39,7 +43,9 @@ export type Route =
   | { section: "runs"; compareIds: string[] }
   | { section: "runs"; runId: string; tab?: RunTab }
   | { section: "experiments"; experimentId: string }
-  | { section: "research"; planId: string };
+  | { section: "research"; planId: string }
+  | { section: "team"; teamTab: TeamTab }
+  | { section: "settings"; settingsSection: SettingsSection };
 
 export type SectionAvailability = Partial<Record<Section, boolean>>;
 
@@ -57,10 +63,19 @@ const SECTIONS = new Set<string>([
   "budgets",
   "audit",
   "assistant",
+  "team",
   "settings",
 ]);
-const RUN_TABS = new Set<string>(["episodes", "histograms", "rollouts", "completions", "media"]);
+const RUN_TABS = new Set<string>(["config", "episodes", "histograms", "rollouts", "completions", "media"]);
 const WORKFLOW_TABS = new Set<string>(["launches", "lineage", "diff", "config"]);
+const TEAM_TABS = new Set<string>(["users", "invites", "grants", "reservations"] satisfies TeamTab[]);
+const SETTINGS_SECTIONS = new Set<string>([
+  "personal",
+  "assistant",
+  "storage",
+  "webhooks",
+  "access",
+] satisfies SettingsSection[]);
 
 function tryDecode(value: string): string | null {
   try {
@@ -71,8 +86,11 @@ function tryDecode(value: string): string | null {
   }
 }
 
-export const accessibleRoute = (route: Route, availability: SectionAvailability): Route =>
-  availability[route.section] === false ? { section: "overview" } : route;
+export const accessibleRoute = (route: Route, availability: SectionAvailability): Route => {
+  if (availability[route.section] !== false) return route;
+  // Old #/users links also led people without admin rights to their own tokens, which are in Settings.
+  return { section: route.section === "team" && availability.settings !== false ? "settings" : "overview" };
+};
 
 export const isEvidenceId = (id: unknown): id is string =>
   typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id);
@@ -143,8 +161,10 @@ export function parseRoute(hash = globalThis.location?.hash ?? ""): Route {
     const inferenceWorkflowId = params.get("inference")?.trim() || undefined;
     if (inferenceWorkflowId) return { section, inferenceWorkflowId };
   }
+  if (section === "team" && TEAM_TABS.has(id)) return { section, teamTab: id as TeamTab };
+  if (section === "settings" && SETTINGS_SECTIONS.has(id)) return { section, settingsSection: id as SettingsSection };
   if (SECTIONS.has(section)) return { section: section as Section };
-  return { section: section === "users" ? "settings" : "overview" };
+  return { section: section === "users" ? "team" : "overview" };
 }
 
 export function routeHash(route: Route): string {
@@ -176,6 +196,8 @@ export function routeHash(route: Route): string {
   if ("workloadId" in route) return `#/workloads/${encodeURIComponent(route.workloadId)}`;
   if ("planId" in route) return `#/research/${encodeURIComponent(route.planId)}`;
   if ("deploymentId" in route) return `#/inference/${encodeURIComponent(route.deploymentId)}`;
+  if ("teamTab" in route) return `#/team/${route.teamTab}`;
+  if ("settingsSection" in route) return `#/settings/${route.settingsSection}`;
   return `#/${route.section}`;
 }
 

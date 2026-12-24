@@ -161,6 +161,7 @@ class EvaluationRunRow:
     launch_id: str | None
     inference_version: int | None
     generation: int
+    model: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1467,6 +1468,9 @@ def assemble_eval_kickoff_plan(
         "eyvan.workflow_mode": rec.EasyDeLWorkflowMode.EVAL.value,
         "eyvan.eval_benchmarks": ",".join(norm_b),
     }
+    if live_info:
+        # A one-time run of a live endpoint has no saved config to read the model from later.
+        wl_meta["eyvan.eval_model"] = live_info["served_model"]
     if src_wf and src_rev:
         wl_meta["eyvan.inference_workflow_id"] = src_wf.id
         wl_meta["eyvan.inference_workflow_version"] = str(src_rev.version)
@@ -1546,6 +1550,17 @@ def extract_eval_benchmarks_from_config(elarge_config: Mapping[str, tp.Any]) -> 
     return tuple(ordered)
 
 
+def extract_model_name_from_config(elarge_config: Mapping[str, tp.Any]) -> str | None:
+    model = unwrap_elarge_config(elarge_config).get("model")
+    name = model.get("name_or_path") if isinstance(model, Mapping) else None
+    return (name.strip() or None) if isinstance(name, str) else None
+
+
+def metadata_version(meta: Mapping[str, str], key: str) -> int | None:
+    raw = meta.get(key, "")
+    return int(raw) if len(raw) <= 18 and raw.isdecimal() else None
+
+
 def is_eval_workload(wl: rec.WorkloadRecord, linked_wf: rec.WorkflowRecord | None) -> bool:
     meta = wl.spec.metadata
     return bool(
@@ -1563,10 +1578,10 @@ def build_eval_run_row(
     inf_wf_id: str | None,
     inf_wf_name: str | None,
     benchmarks: tuple[str, ...],
+    model: str | None,
     now: datetime,
 ) -> EvaluationRunRow:
     state, spend, dur, _ = compute_workload_telemetry(wl, leases, now=now)
-    version = wl.spec.metadata.get("eyvan.inference_workflow_version", "")
     # Older automatically generated names embedded the source display name.
     name = wl.spec.name if not inf_wf_id or inf_wf_name is not None else f"eval-{wl.id}"
     return EvaluationRunRow(
@@ -1587,8 +1602,9 @@ def build_eval_run_row(
         wl.spec.metadata.get("eyvan.workflow_id") or None,
         benchmarks,
         launch.id if launch else None,
-        int(version) if len(version) <= 18 and version.isdecimal() else None,
+        metadata_version(wl.spec.metadata, "eyvan.inference_workflow_version"),
         wl.generation,
+        model,
     )
 
 

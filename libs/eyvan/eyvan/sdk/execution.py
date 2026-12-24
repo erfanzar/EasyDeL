@@ -14,12 +14,13 @@ import importlib
 import inspect
 import os
 import re
+import shlex
 import sys
 import threading
 import typing as tp
 import uuid
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from eyvan.sdk.client.jobs import (
@@ -50,13 +51,17 @@ from eyvan.sdk.client.jobs import (
 )
 
 if tp.TYPE_CHECKING:
+    from eyvan._internal.json_types import JsonObject
     from eyvan.artifacts import ArtifactStore
     from eyvan.capacity.intent import CapacityIntent
     from eyvan.capacity.providers.gcp.runtime.profile import GcpNativeRuntimeProfile, GcpNativeRuntimeProfileStore
+    from eyvan.capacity.providers.gcp.tpu_discovery import DiscoveredTpu, DiscoveryIndex, DiscoverySnapshot
     from eyvan.records import CapacityClass, CrossRegionTransferPolicy
     from eyvan.sdk.client.easydel_setup import EasyDeLSetup
     from eyvan.sdk.client.endpoint import ControlPlaneEndpoint
-    from eyvan.sdk.client.transport import EyvanUnavailableError
+    from eyvan.sdk.client.sync import EyvanClient
+    from eyvan.sdk.client.transport import EyvanUnavailableError, SyncApiTransport
+    from eyvan.server.api.schemas import CapacityPoolResponse
 
 P = tp.ParamSpec("P")
 R = tp.TypeVar("R")
@@ -125,6 +130,9 @@ class ExecutionContext(tp.Generic[R_co]):
     submitter: CallableSubmitter[R_co] | None = None
     signing_key: bytes | None = field(default=None, repr=False)
     base_url: str | None = None
+    auto_connect_tpus: bool = field(default=False, repr=False, compare=False)
+    tpu_connector: _ConnectTpu | None = field(default=None, repr=False, compare=False)
+    tpu_discovery_index: DiscoveryIndex | None = field(default=None, repr=False, compare=False)
 
 
 _context: ExecutionContext[tp.NoReturn] | None = None
@@ -191,14 +199,49 @@ def _stderr_note(message: str) -> None:
     print(f"Eyvan: {message}", file=sys.stderr, flush=True)
 
 
-def _fleet_exists(transport: tp.Any, fleet: str) -> bool | None:
+def _fleet_status_doc(transport: SyncApiTransport, fleet: str) -> tuple[bool | None, JsonObject | None]:
     try:
-        transport.request_checked("GET", f"/api/v1/fleets/{fleet}")
+        resp = transport.request_checked("GET", f"/api/v1/fleets/{fleet}")
     except _attr("EyvanHTTPError") as error:
-        return False if error.status_code == 404 else None
+        return (False, None) if error.status_code == 404 else (None, None)
     except _attr("EyvanUnavailableError"):
+        return None, None
+    try:
+        doc = resp.json()
+    except ValueError:
+        return None, None
+    if not isinstance(doc, dict):
+        return None, None
+    if isinstance(pools := doc.get("pools"), list) and pools:
+        if all(isinstance(p, dict) and p.get("enabled") is False for p in pools):
+            return False, doc
+    return True, doc
+
+
+def _attach_node_id(fleet_doc: JsonObject | None) -> str | None:
+    if not isinstance(fleet_doc, dict):
         return None
-    return True
+    pools = fleet_doc.get("pools")
+    if not isinstance(pools, list):
+        return None
+    for pool in pools:
+        if not isinstance(pool, dict) or pool.get("capacity_backend") != "gcp-attach":
+            continue
+        opts = pool.get("provider_options")
+        if isinstance(opts, dict) and isinstance(nid := opts.get("tpu_node_id"), str) and nid.strip():
+            return nid.strip()
+    return None
+
+
+class _ConnectTpu(tp.Protocol):
+    def __call__(self, base_url: str, project: str, zone: str, name: str, /, *, account: str | None = None) -> int: ...
+
+
+def _connect_args(project: str, zone: str, name: str, account: str | None) -> list[str]:
+    args = ["gcp", "connect", "--tpu", name, "--project", project, "--zone", zone]
+    if account is not None:
+        args.extend(["--account", account])
+    return args
 
 
 def _run_connect(
@@ -207,10 +250,12 @@ def _run_connect(
     zone: str,
     name: str,
     *,
+    account: str | None = None,
     org_id: str | None = None,
     project_id: str | None = None,
     token: str | None = None,
     dev_user: str | None = None,
+    dev_roles: tuple[str, ...] = (),
 ) -> int:
     import subprocess
 
@@ -220,60 +265,150 @@ def _run_connect(
     for flag, val in (("--org", org_id), ("--project", project_id), ("--user", dev_user)):
         if val:
             argv.extend([flag, val])
-    argv.extend(["gcp", "connect", "--tpu", name, "--project", project, "--zone", zone])
+    if dev_roles and not token:
+        argv.extend(["--role", ",".join(dev_roles)])
+    argv.extend(_connect_args(project, zone, name, account))
     env = provider_cli_env()
+    if token or dev_roles:
+        for key in ("EYVAN_TOKEN", "EYVAN_DEV_USER", "EYVAN_ROLE"):
+            env.pop(key, None)
     if token:
         env["EYVAN_TOKEN"] = token
     try:
-        stdout: tp.Any = sys.stderr.fileno()
+        stdout: int | None = sys.stderr.fileno()
     except (AttributeError, OSError, ValueError):
         stdout = None
     return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stdout, env=env, check=False).returncode
 
 
-def _connect_discovered_tpu(
-    client: tp.Any,
-    fleet: str | None,
-    base_url: str,
+def _lookup_discovered_tpu(
+    target: str,
     *,
-    index: tp.Any = None,
-    connect: tp.Callable[[str, str, str, str], int] = _run_connect,
+    zone: str | None = None,
+    index: DiscoveryIndex | None = None,
     note: tp.Callable[[str], None] | None = None,
-) -> str | None:
-    transport = getattr(client, "_transport", None) if fleet else None
-    if not fleet or transport is None or _fleet_exists(transport, fleet) is not False:
-        return fleet
-    from eyvan.capacity.providers.gcp.tpu_discovery import DiscoveryIndex
+    force_refresh: bool = False,
+    by_shape: TpuConfig | None = None,
+) -> DiscoveredTpu | None:
+    from eyvan.capacity.providers.gcp.tpu_discovery import DEFAULT_MAX_AGE_S, DiscoveryIndex
+    from eyvan.capacity.providers.gcp.tpu_nodes import TpuApiError
+
+    def candidates(snapshot: DiscoverySnapshot) -> tuple[DiscoveredTpu, ...]:
+        if by_shape is None:
+            return snapshot.candidates(target, zone=zone)
+        return snapshot.resolve_by_shape(
+            target,
+            zone=zone,
+            capacity_class=by_shape.capacity_class.value if by_shape.capacity_class_explicit else None,
+            preferred_project=_preferred_gcp_project(),
+        )
 
     say = note or _stderr_note
     index = index if index is not None else DiscoveryIndex()
-    snapshot = index.load()
-    tpu = snapshot.resolve(fleet) if snapshot is not None else None
-    if tpu is None and not (snapshot is not None and snapshot.ambiguous(fleet)):
+    snapshot = None if force_refresh else index.load()
+    if snapshot is None or snapshot.age_s() > DEFAULT_MAX_AGE_S or not (matches := candidates(snapshot)):
         try:
             snapshot = index.refresh()
-        except Exception as exc:
-            say(f"could not list your GCP TPUs to look up {fleet!r}: {exc}")
-            return fleet
-        tpu = snapshot.resolve(fleet)
-    if tpu is None:
-        if clashes := (snapshot.ambiguous(fleet) if snapshot is not None else ()):
-            names = ", ".join(f"{t.fleet} ({t.project}/{t.zone})" for t in clashes)
-            raise ValueError(f"TPU name {fleet!r} exists in more than one place; use its fleet name: {names}")
-        return fleet
-    if tpu.fleet != fleet and _fleet_exists(transport, tpu.fleet):
-        say(f"{fleet} is TPU {tpu.project}/{tpu.zone}/{tpu.name}; using its fleet {tpu.fleet}")
-        return tpu.fleet
-    say(
-        f"{fleet} is TPU {tpu.project}/{tpu.zone}/{tpu.name} ({tpu.accelerator_type}), not connected yet; "
-        "connecting it now (one time)"
-    )
-    if connect(base_url, tpu.project, tpu.zone, tpu.name) != 0:
+        except (TpuApiError, OSError, ValueError) as exc:
+            say(f"could not list your GCP TPUs to look up {target!r}: {exc}")
+            return None
+        if snapshot.age_s() > DEFAULT_MAX_AGE_S or not (matches := candidates(snapshot)):
+            return None
+    if len(matches) > 1:
+        names = ", ".join(f"{t.fleet} ({t.project}/{t.zone})" for t in matches)
+        raise ValueError(f"TPU {target!r} exists in more than one place; use its fleet name: {names}")
+    node = matches[0]
+    if not node.accounts and snapshot.account:
+        return replace(node, accounts=(snapshot.account,))
+    return node
+
+
+def _connect_tpu_node(
+    base_url: str,
+    tpu: DiscoveredTpu,
+    *,
+    label: str,
+    connect: _ConnectTpu = _run_connect,
+    note: tp.Callable[[str], None] | None = None,
+) -> str:
+    say = note or _stderr_note
+    if tpu.state != "READY":
+        raise ValueError(f"TPU {label!r} is {tpu.state}, not READY; wait for READY before connecting")
+    say(f"{label} is TPU {tpu.project}/{tpu.zone}/{tpu.name} ({tpu.accelerator_type}); connecting it now")
+    account = tpu.accounts[0] if tpu.accounts else None
+    options = {"account": account} if account is not None else {}
+    if connect(base_url, tpu.project, tpu.zone, tpu.name, **options) != 0:
+        retry = shlex.join(_connect_args(tpu.project, tpu.zone, tpu.name, account))
         raise RuntimeError(
             f"could not connect TPU {tpu.project}/{tpu.zone}/{tpu.name} (see the failed step above); "
-            f"retry with: eyvan gcp connect --tpu {tpu.name} --project {tpu.project} --zone {tpu.zone}"
+            f"retry with: eyvan {retry}"
         )
     return tpu.fleet
+
+
+def _connect_discovered_tpu(
+    client: EyvanClient,
+    fleet: str | None,
+    base_url: str,
+    *,
+    zone: str | None = None,
+    index: DiscoveryIndex | None = None,
+    connect: _ConnectTpu = _run_connect,
+    note: tp.Callable[[str], None] | None = None,
+    node: DiscoveredTpu | None = None,
+    config: TpuConfig | None = None,
+    scope: tuple[str, str] | None = None,
+) -> str | None:
+    transport = getattr(client, "_transport", None) if fleet else None
+    if not fleet or transport is None:
+        return fleet
+    exists, fleet_doc = _fleet_status_doc(transport, fleet)
+    if exists is None:
+        return fleet
+    if not exists:
+        node = node or _lookup_discovered_tpu(fleet, zone=zone, index=index, note=note)
+        if node is None:
+            return fleet
+        if node.fleet != fleet:
+            if scope is not None:
+                from eyvan.capacity.providers.gcp.tpu_discovery import tpu_match_rank
+
+                pools = client.list_capacity(org_id=scope[0], project_id=scope[1], legacy_only=True)
+                for pool in pools:
+                    if pool.enabled and pool.fleet != node.fleet and tpu_match_rank(fleet, pool.fleet) is not None:
+                        raise ValueError(f"TPU {fleet!r} is ambiguous between {pool.fleet!r} and {node.fleet!r}")
+            exists, fleet_doc = _fleet_status_doc(transport, node.fleet)
+            if exists is None:
+                return fleet
+    canonical = node.fleet if node else fleet
+    if (node_id := _attach_node_id(fleet_doc)) is not None:
+        cells = fleet_doc.get("cells") if fleet_doc else None
+        live = isinstance(cells, list) and any(
+            isinstance(c, dict) and str(c.get("state")).lower() in {"ready", "starting", "registering"} for c in cells
+        )
+        if live and node is None:
+            from eyvan.capacity.providers.gcp.tpu_discovery import DEFAULT_MAX_AGE_S, DiscoveryIndex
+
+            cached = (index or DiscoveryIndex()).load()
+            if cached is not None and cached.age_s() <= DEFAULT_MAX_AGE_S:
+                node = cached.resolve(canonical, zone=zone)
+        elif not live and (node is None or node.node_id == node_id):
+            node = _lookup_discovered_tpu(canonical, zone=zone, index=index, note=note, force_refresh=True)
+        if node and node.node_id != node_id:
+            raise RuntimeError(
+                f"TPU {node.name!r} was recreated; fleet {canonical!r} belongs to a different node. "
+                "Ask an operator to review the old attachment and run `eyvan gcp connect` with a new --fleet NAME."
+            )
+    if exists or node is None:
+        if canonical != fleet:
+            (note or _stderr_note)(f"{fleet} is already connected; using its fleet {canonical}")
+        return canonical
+    if config is not None and (
+        config.type != node.accelerator_type
+        or (config.capacity_class_explicit and config.capacity_class.value != node.capacity_class)
+    ):
+        raise ValueError(f"TPU {fleet!r} does not match the requested shape or capacity_class")
+    return _connect_tpu_node(base_url, node, label=fleet, connect=connect, note=note)
 
 
 def _validate_native_gcp_artifact_override(artifact_uri: str | None, artifact_store: ArtifactStore | None) -> None:
@@ -401,21 +536,27 @@ def init(
             client, artifact_store, queue_admission_cache=AutoscaleConfigCache(cache_dir)
         )
 
+    auto_connect_tpus = False
+    tpu_connector: _ConnectTpu | None = None
     if client is not None and endpoint.is_loopback and not in_job:
         if runtime_profile is not None:
             from eyvan.capacity.providers.gcp.tpu_discovery import refresh_in_background
 
+            auto_connect_tpus = True
+            tpu_connector = functools.partial(
+                _run_connect,
+                org_id=configured_org,
+                project_id=configured_project,
+                token=identity.token,
+                dev_user=identity.dev_user,
+                dev_roles=identity.dev_roles,
+            )
             configured_fleet = _connect_discovered_tpu(
                 client,
                 configured_fleet,
                 endpoint.url,
-                connect=functools.partial(
-                    _run_connect,
-                    org_id=configured_org,
-                    project_id=configured_project,
-                    token=identity.token,
-                    dev_user=identity.dev_user,
-                ),
+                connect=tpu_connector,
+                scope=(configured_org, configured_project),
             )
             refresh_in_background()
         _ensure_fleet_applied(client, configured_fleet, cache_dir)
@@ -428,6 +569,8 @@ def init(
         submitter=submitter,
         signing_key=configured_key or None,
         base_url=endpoint.url,
+        auto_connect_tpus=auto_connect_tpus,
+        tpu_connector=tpu_connector,
     )
     global _context
     with _context_lock:
@@ -460,7 +603,127 @@ def _callable_workspace_root(fn: tp.Callable[..., tp.Any]) -> Path | None:
     return source.parent if source.is_file() else None
 
 
-def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorConfig) -> str:
+def _match_connected_fleet_pool(
+    pools: tp.Sequence[CapacityPoolResponse], config: TpuConfig, explicit_fleet: str | None
+) -> CapacityPoolResponse | None:
+    from eyvan.capacity.providers.gcp.tpu_discovery import tpu_match_rank
+
+    ranked: dict[int, list[CapacityPoolResponse]] = {}
+    for pool in pools:
+        if not pool.enabled or (config.zone and pool.zone != config.zone):
+            continue
+        if explicit_fleet and tpu_match_rank(explicit_fleet, pool.fleet) is None:
+            continue
+        if (rank := tpu_match_rank(config.type, pool.fleet)) is not None:
+            ranked.setdefault(rank, []).append(pool)
+    if not ranked:
+        return None
+    hits = ranked[min(ranked)]
+    if len({p.fleet for p in hits}) > 1:
+        raise ValueError(f"TPU {config.type!r} matches more than one connected fleet; use its full fleet name")
+    if config.capacity_class_explicit:
+        hits = [p for p in hits if p.capacity_class == config.capacity_class]
+        if not hits:
+            raise ValueError(f"TPU {config.type!r} does not match the requested capacity_class")
+    if len(hits) > 1:
+        raise ValueError(f"TPU fleet {config.type!r} has more than one pool; specify a shape and capacity_class")
+    return hits[0]
+
+
+def _preferred_gcp_project() -> str | None:
+    try:
+        from eyvan.storage import detect_gcp_context
+
+        return detect_gcp_context(allow_gcloud=False).project
+    except Exception:
+        return None
+
+
+def _auto_connect_tpu_for_shape(
+    context: ExecutionContext[R],
+    config: TpuConfig,
+) -> tuple[TpuConfig, str] | None:
+    from eyvan.capacity.hardware_catalog import shape_for
+
+    if config.pods != 1 or not context.auto_connect_tpus or not context.base_url or shape_for(config.type) is None:
+        return None
+    if not isinstance(context.submitter, _attr("EyvanCallableSubmitter")):
+        return None
+    chosen = _lookup_discovered_tpu(config.type, index=context.tpu_discovery_index, by_shape=config)
+    if chosen is None:
+        return None
+    adapted = config.for_target(chosen.accelerator_type, _attr("CapacityClass")(chosen.capacity_class))
+    fleet = _connect_discovered_tpu(
+        context.submitter.client,
+        chosen.fleet,
+        context.base_url,
+        index=context.tpu_discovery_index,
+        connect=context.tpu_connector or _run_connect,
+        node=chosen,
+        config=adapted,
+    )
+    return (adapted, fleet) if fleet else None
+
+
+def _resolve_tpu_target(
+    context: ExecutionContext[R],
+    config: AcceleratorConfig,
+    *,
+    explicit_fleet: str | None,
+    default_fleet: str | None,
+) -> tuple[AcceleratorConfig, str | None]:
+    from eyvan.domain.accelerators import parse_tpu_accelerator_type
+
+    fleet = explicit_fleet or default_fleet
+    if not isinstance(config, TpuConfig) or not isinstance(context.submitter, _attr("EyvanCallableSubmitter")):
+        return config, fleet
+    client = context.submitter.client
+    base_url = context.base_url if context.auto_connect_tpus else None
+    node = None
+    if parse_tpu_accelerator_type(config.type.lower()) is None:
+        from eyvan.capacity.providers.gcp.tpu_discovery import tpu_match_rank
+
+        pools = client.list_capacity(org_id=context.org_id, project_id=context.project_id, legacy_only=True)
+        if any(p.accelerator_type == config.type for p in pools):
+            return config, fleet
+        pool = _match_connected_fleet_pool(pools, config, explicit_fleet)
+        if base_url:
+            node = _lookup_discovered_tpu(config.type, zone=config.zone, index=context.tpu_discovery_index)
+        if pool and node and pool.fleet != node.fleet:
+            raise ValueError(f"TPU {config.type!r} is ambiguous between {pool.fleet!r} and {node.fleet!r}")
+        if node:
+            if config.pods != 1:
+                raise ValueError(f"TPU {config.type!r} is a single node; request a shape for multi-slice placement")
+            if explicit_fleet and tpu_match_rank(explicit_fleet, node.fleet, name=node.name) is None:
+                raise ValueError(f"TPU {config.type!r} does not match fleet {explicit_fleet!r}")
+            fleet = node.fleet
+            config = config.for_target(node.accelerator_type, _attr("CapacityClass")(node.capacity_class))
+        elif pool:
+            fleet = pool.fleet
+            config = config.for_target(pool.accelerator_type, pool.capacity_class)
+        else:
+            raise ValueError(f"Unknown TPU or fleet {config.type!r}; specify a TPU shape or full fleet name")
+
+    # Exact requests are read-only until the plane admits the fingerprinted intent.
+    if fleet and base_url and config.zone is None and config.pods == 1:
+        from eyvan.capacity.hardware_catalog import shape_for
+
+        if shape_for(config.type) is None:
+            return config, fleet
+        fleet = _connect_discovered_tpu(
+            client,
+            fleet,
+            base_url,
+            index=context.tpu_discovery_index,
+            connect=context.tpu_connector or _run_connect,
+            node=node,
+            config=config,
+            scope=(context.org_id, context.project_id),
+        )
+    return config, fleet
+
+
+def _resolve_fleet_from_tpu(context: ExecutionContext[R], tpu: AcceleratorConfig) -> str:
     if not isinstance(context.submitter, _attr("EyvanCallableSubmitter")):
         raise RuntimeError(
             "Auto-resolving a fleet from a TpuConfig requires the default Eyvan callable submitter; "
@@ -492,13 +755,22 @@ def _resolve_fleet_from_tpu(context: ExecutionContext[tp.Any], tpu: AcceleratorC
 
 
 def _callable_placement(
-    context: ExecutionContext[R], config: AcceleratorConfig, *, fleet: str | None, python: str
-) -> tuple[str, CapacityIntent | None, str | None]:
+    context: ExecutionContext[R],
+    config: AcceleratorConfig,
+    *,
+    fleet: str | None,
+    default_fleet: str | None = None,
+    python: str,
+) -> tuple[AcceleratorConfig, str, CapacityIntent | None, str | None]:
     """Keep legacy pool lookup separate from an exact, fingerprinted TPU request."""
+    config, target_fleet = _resolve_tpu_target(context, config, explicit_fleet=fleet, default_fleet=default_fleet)
     if not isinstance(config, TpuConfig) or config.zone is None:
-        return fleet or _resolve_fleet_from_tpu(context, config), None, None
-    if not config.capacity_class_explicit:
-        raise ValueError("An exact TPU zone requires an explicit capacity_class or spot=True")
+        try:
+            return config, target_fleet or _resolve_fleet_from_tpu(context, config), None, None
+        except EyvanPlacementError:
+            if isinstance(config, TpuConfig) and (connected := _auto_connect_tpu_for_shape(context, config)):
+                return *connected, None, None
+            raise
 
     from eyvan.capacity.intent import CapacityIntent
 
@@ -508,12 +780,12 @@ def _callable_placement(
         capacity_class=config.capacity_class,
         pods=config.pods,
         python=python,
-        fleet_name=fleet,
+        fleet_name=target_fleet,
     )
     if not isinstance(context.submitter, _attr("EyvanCallableSubmitter")):
-        if fleet is None:
+        if target_fleet is None:
             raise RuntimeError("An exact TPU request with a custom submitter requires fleet=")
-        return fleet, capacity, None
+        return config, target_fleet, capacity, None
 
     decision = context.submitter.client.resolve_capacity(
         org_id=context.org_id, project_id=context.project_id, capacity=capacity
@@ -526,10 +798,12 @@ def _callable_placement(
     for field_name, expected in capacity.model_dump(exclude_none=True).items():
         if getattr(decision, field_name) != expected:
             raise RuntimeError(f"TPU capacity decision does not match requested {field_name}; refusing to submit")
-    return decision.fleet_name, capacity, decision.fingerprint
+    return config, decision.fleet_name, capacity, decision.fingerprint
 
 
 def _refuse_unplaceable_config(config: AcceleratorConfig) -> None:
+    if isinstance(config, TpuConfig) and config.zone is not None and not config.capacity_class_explicit:
+        raise ValueError("An exact TPU zone requires an explicit capacity_class or spot=True")
     if isinstance(config, GpuConfig) and is_driver_580_unsupported_gpu(config.type) and config.vm_image is None:
         raise NotImplementedError(
             f"Eyvan places a callable on a GPU pool, but the default GPU image installs NVIDIA driver 580, which "
@@ -622,22 +896,26 @@ class Executable(tp.Generic[P, R]):
                 ),
             )
 
+        _refuse_unplaceable_config(self._config)
+        inspect.signature(self._fn).bind(*args, **kwargs)
         context = self._context or get_context()
         if context.submitter is None:
             raise RuntimeError("Eyvan callable execution requires a configured CallableSubmitter")
-        _refuse_unplaceable_config(self._config)
         if os.environ.get("PYTHONPATH"):
             warnings.warn(
                 "PYTHONPATH is set in this process and does not travel to the workers "
                 "running the callable; ship the directories it names with @execute(..., workspace=...) instead",
                 stacklevel=2,
             )
-        inspect.signature(self._fn).bind(*args, **kwargs)
         callable_artifact = _attr("dump_callable")(
             _zero_arg_invocation(self._fn, *args, **kwargs), signing_key=context.signing_key
         )
-        fleet, capacity, fingerprint = _callable_placement(
-            context, self._config, fleet=self._fleet or context.fleet, python=callable_artifact.python
+        resolved_config, fleet, capacity, fingerprint = _callable_placement(
+            context,
+            self._config,
+            fleet=self._fleet,
+            default_fleet=context.fleet,
+            python=callable_artifact.python,
         )
         artifact = context.artifact_store.put(callable_artifact)
         invocation_id = f"call-{uuid.uuid4().hex}"
@@ -656,7 +934,7 @@ class Executable(tp.Generic[P, R]):
                 org_id=context.org_id,
                 project_id=context.project_id,
                 callable_name=f"{self._fn.__module__}.{self._fn.__qualname__}",
-                tpu=self._config,
+                tpu=resolved_config,
                 capacity=capacity,
                 capacity_fingerprint=fingerprint,
                 artifact=artifact,

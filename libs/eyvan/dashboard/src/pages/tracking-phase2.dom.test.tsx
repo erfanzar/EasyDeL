@@ -55,7 +55,7 @@ describe("phase-2 run panels", () => {
     expect(await screen.findByRole("img", { name: "episode/return chart" }, { timeout: 3000 })).toBeDefined();
     expect(screen.getByRole("tab", { name: "Episodes" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getAllByTestId("actor-tile")).toHaveLength(32);
-    expect(screen.getByTitle(/Actor 23 ·/).className).toContain("actor-outlier");
+    expect(screen.getByTitle(/^Actor 23,/).className).toContain("actor-outlier");
     expect(screen.getByText("★ best")).toBeDefined();
     expect(screen.getAllByTestId("lag-bar")).toHaveLength(16);
     expect(screen.getAllByTestId("lag-bar")[4].className).toContain("lag-warning");
@@ -119,9 +119,16 @@ describe("phase-2 run panels", () => {
 
   it("supports arrow/home/end tab navigation and preserves tab/panel linkage", async () => {
     const onTabChange = vi.fn();
-    render(<RunDetailPage {...props()} onTabChange={onTabChange} />);
+    const shared = props();
+    const view = render(<RunDetailPage {...shared} onTabChange={onTabChange} />);
     const charts = await screen.findByRole("tab", { name: "Charts" });
     fireEvent.keyDown(charts, { key: "ArrowRight" });
+    expect(onTabChange).toHaveBeenLastCalledWith("config");
+    const config = screen.getByRole("tab", { name: "Config" });
+    expect(document.activeElement).toBe(config);
+    view.rerender(<RunDetailPage {...shared} onTabChange={onTabChange} tab="config" />);
+    expect(screen.getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(config.id);
+    fireEvent.keyDown(config, { key: "ArrowRight" });
     expect(onTabChange).toHaveBeenLastCalledWith("episodes");
     expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Episodes" }));
     fireEvent.keyDown(document.activeElement!, { key: "End" });
@@ -129,6 +136,7 @@ describe("phase-2 run panels", () => {
     expect(onTabChange).toHaveBeenLastCalledWith("media");
     fireEvent.keyDown(document.activeElement!, { key: "Home" });
     expect(onTabChange).toHaveBeenLastCalledWith("charts");
+    view.rerender(<RunDetailPage {...shared} onTabChange={onTabChange} tab="charts" />);
     expect(screen.getByRole("tabpanel").getAttribute("aria-labelledby")).toBe(charts.id);
   });
 });

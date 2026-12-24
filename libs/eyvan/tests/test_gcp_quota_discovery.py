@@ -431,6 +431,54 @@ def _aging_token_transport(monkeypatch, handler) -> list[str]:
     return sent
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_account_scopes_quota_limits_usage_accelerators_and_cli_fallbacks(monkeypatch, fallback: bool) -> None:
+    import httpx
+
+    limits = {"one@example.com": 8, "two@example.com": 16}
+    accelerators = [{"type": "v5p-8"}]
+
+    def quotas(account: str):
+        return [
+            {
+                "metric": "tpu.googleapis.com/tpu-v5p-preemptible",
+                "dimensionsInfos": [{"dimensions": {"zone": "us-east5-a"}, "details": {"value": limits[account]}}],
+            }
+        ]
+
+    def run(argv, *, env, **kwargs):
+        assert env["CLOUDSDK_CORE_ACCOUNT"] == selected
+        if argv == ["gcloud", "auth", "print-access-token"]:
+            return subprocess.CompletedProcess(argv, 0, selected, "")
+        assert fallback and "--project=demo-project" in argv
+        if argv[1:4] == ["beta", "quotas", "info"]:
+            return _result(quotas(selected))
+        assert argv[1:4] == ["compute", "tpus", "accelerator-types"]
+        return _result(accelerators)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {selected}"
+        assert "/projects/demo-project/" in request.url.path
+        seen.append(request.url.host)
+        if request.url.host == "monitoring.googleapis.com":
+            return httpx.Response(200, json={})
+        if fallback:
+            return httpx.Response(500)
+        if request.url.host == "cloudquotas.googleapis.com":
+            return httpx.Response(200, json={"quotaInfos": quotas(selected)})
+        return httpx.Response(200, json={"acceleratorTypes": accelerators})
+
+    monkeypatch.setattr(subprocess, "run", run)
+    _aging_token_transport(monkeypatch, handler)
+    discovery = GcpTpuQuotaDiscovery()
+    for selected, cached in (("one@example.com", False), ("two@example.com", False), ("one@example.com", True)):
+        seen: list[str] = []
+        rows = discovery.discover(project="demo-project", account=selected)
+        assert [row.quota_tpus for row in rows] == [limits[selected]]
+        assert ("cloudquotas.googleapis.com" not in seen) == cached
+        assert "monitoring.googleapis.com" in seen and "tpu.googleapis.com" in seen
+
+
 def test_accelerator_catalog_re_mints_an_aged_token_and_retries_once(monkeypatch) -> None:
     import httpx
 

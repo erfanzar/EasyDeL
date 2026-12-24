@@ -16,7 +16,7 @@ import {
   Workflow,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
-import { workloadStatus } from "../api/client";
+import { ActionMenu, type ActionMenuItem } from "../components/ActionMenu";
 import { WorkflowDiffView } from "../components/WorkflowDiffView";
 import { WorkflowLineageGraph, type LineageSelection } from "../components/WorkflowLineageGraph";
 import {
@@ -29,12 +29,13 @@ import {
   serializeYaml,
   type WorkflowNodeId,
 } from "../components/easydel";
+import { workflowTypeLabel } from "../components/easydel/workflowModes";
 import * as U from "../components/ui";
 import { downloadTextFile, formatDateTime, formatMoney } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type { WorkflowDiffQuery, WorkflowTab } from "../routing";
 import type * as T from "../types";
-import { WorkflowRerunModal, WorkflowVisibilityPill } from "./WorkflowsPage";
+import { LaunchState, WorkflowRerunModal, WorkflowVisibilityPill } from "./WorkflowsPage";
 
 export interface WorkflowDetailPageProps {
   workflowId: string;
@@ -100,6 +101,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
   const [st, patchSt] = U.usePatch({
     node: "code" as WorkflowNodeId,
     rerunOpen: false,
+    justArchived: false,
     shapes: [] as T.AvailableShape[],
     sharedInput: "",
   });
@@ -192,16 +194,14 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             )
           : null,
       ),
-      U.col("rev", "Revision", ({ launch }) => (
-        <span className="wf-pill wf-pill-flow">v{launch.workflow_version}</span>
-      )),
+      U.col("rev", "Version", ({ launch }) => <span className="wf-pill wf-pill-flow">v{launch.workflow_version}</span>),
       U.col("by", "Launched by", ({ launch }) => launch.launched_by),
       U.col("hw", "Hardware", ({ launch }) => `${launch.fleet}/${launch.shape} × ${launch.pods}`, "monospace"),
       U.col("sha", "Commit", ({ launch }) => launch.resolved_commit?.slice(0, 8) ?? "-", "monospace"),
       U.col("wl", "Workload", (i) => (
         <>
           {U.tb(i.launch.workload_id, () => p.onOpenWorkload(i.launch.workload_id), "monospace")}
-          {i.workload_state && U.badge(i.workload_state, workloadStatus(i.workload_state), true)}
+          {i.workload_state && <LaunchState state={i.workload_state} />}
         </>
       )),
       U.col("run", "Tracked run", (i) =>
@@ -209,8 +209,13 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
           ? U.tb(` ${i.tracker_run_id}`, () => p.onOpenRun!(i.tracker_run_id!), undefined, { icon: LineChart })
           : U.DASH,
       ),
-      U.col("spend", "Spend", (i) =>
-        typeof i.workload_spend_usd === "number" ? formatMoney(i.workload_spend_usd) : "-",
+      // A launch that reached a cell but has no amount ran on hardware nobody priced.
+      U.col("spend", "Cost", (i) =>
+        typeof i.workload_spend_usd === "number"
+          ? formatMoney(i.workload_spend_usd)
+          : i.workload_cell_id
+            ? "No price set"
+            : U.DASH,
       ),
       U.col("when", "When", ({ launch }) => formatDateTime(launch.created_at)),
     ],
@@ -228,12 +233,39 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
       mainRes.setData((prev) => (prev ? { ...prev, detail: { ...prev.detail, workflow: u.workflow } } : prev));
       p.onNotify?.(msg);
     }, err);
+  const archive = () =>
+    runBusy(async () => {
+      await p.onDeleteWorkflow(wf.id, false);
+      mainRes.setData((prev) =>
+        prev ? { ...prev, detail: { ...prev.detail, workflow: { ...prev.detail.workflow, archived: true } } } : prev,
+      );
+      patchSt({ justArchived: true });
+    }, "Unable to archive workflow");
+  const unarchive = () => {
+    patchSt({ justArchived: false });
+    patchMeta({ archived: false }, `Unarchived ${wf.name}`, "Unable to unarchive workflow");
+  };
   const downloadYaml = () =>
     downloadTextFile(
       `${wf.name.replace(/[^a-zA-Z0-9._-]+/g, "-")}-v${wf.latest_version}.yaml`,
       yamlText,
       "text/yaml;charset=utf-8",
     );
+
+  const menu: ActionMenuItem[] = [{ label: "Download YAML", icon: Download, onSelect: downloadYaml }];
+  if (p.canSubmit)
+    menu.unshift({
+      label: "Fork",
+      icon: GitFork,
+      disabled: act.busy,
+      onSelect: () =>
+        runBusy(async () => {
+          const r = await p.onForkWorkflow(wf.id);
+          p.onNotify?.(`Forked to ${r.workflow.name}`);
+          p.onOpenWorkflow(r.workflow.id);
+        }, "Unable to fork workflow"),
+    });
+  if (canManage && !wf.archived) menu.push({ label: "Archive", icon: Archive, disabled: act.busy, onSelect: archive });
 
   return (
     <div className="page-stack" data-testid="workflow-detail-page">
@@ -250,10 +282,10 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             <div className="detail-title-with-status">
               <h2>{wf.name}</h2>
               <span className="wf-pill wf-pill-flow">v{wf.latest_version}</span>
-              <span className="wf-pill wf-pill-model">{wf.mode}</span>
-              {wf.trainer_type && <span className="wf-pill">{wf.trainer_type}</span>}
+              <span className="wf-pill">{workflowTypeLabel(wf)}</span>
               <WorkflowVisibilityPill visibility={wf.visibility} />
             </div>
+            {wf.description && <p className="wf-detail-description">{wf.description}</p>}
             <dl className="wf-row-facts wf-detail-facts">
               <div>
                 <dt>ID</dt>
@@ -273,6 +305,12 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 <dt>Launches</dt>
                 <dd>{wf.launch_count}</dd>
               </div>
+              {wf.tags.length > 0 && (
+                <div>
+                  <dt>Tags</dt>
+                  <dd>{wf.tags.join(", ")}</dd>
+                </div>
+              )}
             </dl>
             {forkParent && (
               <div className="wf-card-lineage">
@@ -302,7 +340,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
           {p.canSubmit &&
             !wf.archived &&
             U.pb(
-              `Rerun (v${wf.latest_version})`,
+              `Launch v${wf.latest_version}`,
               () =>
                 runBusy(
                   async () => patchSt({ shapes: await p.loadShapes(), rerunOpen: true }),
@@ -310,33 +348,19 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 ),
               { icon: Play, dis: act.busy },
             )}
-          {canManage && U.btn("Edit in graph", () => p.onEditInGraph(detail), { icon: Pencil, size: 14 })}
-          {p.canSubmit &&
-            U.btn(
-              "Fork",
-              () =>
-                runBusy(async () => {
-                  const r = await p.onForkWorkflow(wf.id);
-                  p.onNotify?.(`Forked to ${r.workflow.name}`);
-                  p.onOpenWorkflow(r.workflow.id);
-                }, "Unable to fork workflow"),
-              { v: "g", icon: GitFork, dis: act.busy, size: 14 },
-            )}
-          {U.btn("Download YAML", downloadYaml, { v: "g", icon: Download, size: 14 })}
-          {canManage &&
-            !wf.archived &&
-            U.btn(
-              "Archive",
-              () =>
-                runBusy(async () => {
-                  await p.onDeleteWorkflow(wf.id, false);
-                  p.onNotify?.(`Archived ${wf.name}`);
-                  p.onBack();
-                }, "Unable to archive workflow"),
-              { icon: Archive, dis: act.busy, cls: "button-danger-outline", size: 14 },
-            )}
+          {canManage && U.btn("Edit", () => p.onEditInGraph(detail), { icon: Pencil, size: 14 })}
+          <ActionMenu label="More workflow actions" items={menu} />
         </div>
       </div>
+
+      {wf.archived && (
+        <div className="wf-archived-note" role="status">
+          <span>
+            {st.justArchived ? `Archived ${wf.name}.` : "This workflow is archived."} It can&rsquo;t be launched.
+          </span>
+          {canManage && U.btn(st.justArchived ? "Undo" : "Unarchive", unarchive, { dis: act.busy })}
+        </div>
+      )}
 
       {canManage &&
         U.region(
@@ -363,7 +387,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
             </div>
             {wf.visibility === "shared" &&
               U.sharedWithForm(
-                "Workflow shared subjects",
+                "Workflow shared users",
                 st.sharedInput,
                 (sharedInput) => patchSt({ sharedInput }),
                 () =>
@@ -448,7 +472,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
         U.region(
           {
             title: "Launch history and linked runs",
-            sub: "Every launch records the exact revision, resolved commit SHA, workload, and tracked metrics run.",
+            sub: "Every launch records the exact version, commit, workload and tracked run.",
             actions:
               p.onCompareRuns &&
               selectedRuns.length >= 2 &&
@@ -460,7 +484,11 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
           launches.length ? (
             U.table(launches, launchCols, (i) => i.launch.id)
           ) : (
-            <p className="panel-note">No launches yet. Click Rerun to submit this workflow on a fleet pool.</p>
+            <p className="panel-note">
+              {p.canSubmit && !wf.archived
+                ? `Never launched. Choose Launch v${wf.latest_version} to run it on a fleet.`
+                : "Never launched."}
+            </p>
           ),
         )}
 
@@ -509,7 +537,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                 <Workflow size={14} aria-hidden="true" /> easydel-workflow.yaml (v{rev.version})
               </h2>
             }
-            subtitle="Canonical eLarge YAML stored on this revision."
+            subtitle="The exact config this version runs."
             actions={<U.CopyBtn text={yamlText} label="Copy YAML" btn size={13} />}
           >
             <pre className="wf-code-preview">{yamlText}</pre>
@@ -521,7 +549,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
                   <Code2 size={14} aria-hidden="true" /> Generated run_easydel_workflow.py
                 </h2>
               }
-              subtitle="Executes your configured Python imports & callable hooks cleanly before eLarge runs."
+              subtitle="Runs your Python imports and hooks before the eLarge config."
               actions={<U.CopyBtn text={rendered.launcher_python} label="Copy Python" btn size={13} />}
             >
               <pre className="wf-code-preview">{rendered.launcher_python}</pre>
@@ -529,7 +557,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
           )}
           <U.Panel
             title="Runtime setup and secret mounts"
-            subtitle="Secret mount references only - secret values are never persisted or displayed."
+            subtitle="Only the names of secret mounts are shown. Their values are never stored here."
           >
             {U.kvGrid("definition-grid wf-pad-dl", [
               [
@@ -539,7 +567,7 @@ export function WorkflowDetailPage(p: WorkflowDetailPageProps) {
               ],
               ["Extra packages", rev.runtime.extra_packages.length || "None"],
               ["Secret mounts", Object.keys(rev.secret_mounts).join(", ") || "None", "monospace"],
-              ["Content SHA-256", rev.content_sha256.slice(0, 16), "monospace"],
+              ["Config fingerprint", rev.content_sha256.slice(0, 16), "monospace"],
             ])}
           </U.Panel>
         </div>

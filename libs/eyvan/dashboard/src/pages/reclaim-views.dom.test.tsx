@@ -58,14 +58,14 @@ describe("live reclaim visibility across WorkloadDetailPage, WorkloadsPage, and 
     );
 
     const victimBanner = screen.getByTestId("reclaim-banner");
-    expect(victimBanner.textContent).toContain("Reclaiming · 8m 42s remaining");
+    expect(victimBanner.textContent).toContain("Reclaiming, 8m 42s left");
     expect(victimBanner.textContent).toContain("bob");
     expect(victimBanner.textContent).toContain("Auto-resume elsewhere");
 
     act(() => {
       vi.advanceTimersByTime(1_000);
     });
-    expect(victimBanner.textContent).toContain("Reclaiming · 8m 41s remaining");
+    expect(victimBanner.textContent).toContain("Reclaiming, 8m 41s left");
 
     const waitingOwner = sampleDetail({
       id: "wl-bob-owner",
@@ -90,7 +90,7 @@ describe("live reclaim visibility across WorkloadDetailPage, WorkloadsPage, and 
     );
 
     const waitingBanner = screen.getByTestId("reclaim-banner");
-    expect(waitingBanner.textContent).toContain("Reclaiming borrowed capacity · 8m 41s remaining");
+    expect(waitingBanner.textContent).toContain("Reclaiming borrowed capacity, 8m 41s left");
     expect(waitingBanner.textContent).toContain("Reclaiming borrowed capacity from alice");
     expect(waitingBanner.textContent).toContain("Stop after checkpoint");
 
@@ -130,12 +130,12 @@ describe("live reclaim visibility across WorkloadDetailPage, WorkloadsPage, and 
     );
 
     const badge = screen.getByTestId("reclaim-badge");
-    expect(badge.textContent).toContain("Reclaiming · 5m 05s");
+    expect(badge.textContent).toContain("Reclaiming, 5m 05s");
 
     act(() => {
       vi.advanceTimersByTime(2_000);
     });
-    expect(badge.textContent).toContain("Reclaiming · 5m 03s");
+    expect(badge.textContent).toContain("Reclaiming, 5m 03s");
 
     fireEvent.click(badge);
     expect(opened).toHaveBeenCalledWith("wl-reclaim-row");

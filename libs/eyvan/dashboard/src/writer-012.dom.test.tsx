@@ -59,7 +59,7 @@ describe("malformed workload deep links", () => {
     const client = demoClient();
     const getWorkload = vi.spyOn(client, "getWorkload");
     render(<App client={client} identityProvider={noBrowserIdentity} />);
-    expect(await screen.findByRole("heading", { name: "Operations overview" })).toBeDefined();
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeDefined();
 
     const errors: unknown[] = [];
     const onError = (event: ErrorEvent) => {

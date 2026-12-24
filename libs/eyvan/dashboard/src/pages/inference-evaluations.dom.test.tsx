@@ -543,11 +543,17 @@ describe("InferencePage", () => {
     // Shows serving config details from revision
     const card = screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`);
     expect(card.textContent).toContain("Qwen/Qwen3-32B");
-    expect(card.textContent).toContain("dp=1, tp=8");
-    expect(card.textContent).toContain("Context128K");
-    expect(card.textContent).toContain("qwen3_coder");
-    expect(card.textContent).toContain("Reasoning parserqwen3");
-    expect(card.textContent).toContain("main/v5p-16");
+    expect([...card.children].map((td) => td.getAttribute("data-label"))).toEqual([
+      "Workflow",
+      "Model",
+      "Context",
+      "Hardware",
+      "Last launch",
+      null,
+    ]);
+    expect(card.querySelector('[data-label="Context"]')?.textContent).toBe("128K");
+    expect(card.querySelector('[data-label="Hardware"]')?.textContent).toBe("main/v5p-16Tensor parallel 8");
+    expect(within(card).getByRole("button", { name: "Run one server" })).toBeTruthy();
 
     // Shows active serving workload with live endpoint URL
     const liveCard = screen.getByTestId(`serving-workload-${ACTIVE_SERVING_WORKLOAD.id}`);
@@ -561,18 +567,55 @@ describe("InferencePage", () => {
       servedModel: "Qwen/Qwen3-32B",
     });
 
-    // Clicking Evaluate on saved serve workflow passes inferenceWorkflowId
-    fireEvent.click(attachButtons[1]);
+    // Evaluate in a saved serve workflow's menu passes inferenceWorkflowId
+    fireEvent.click(within(card).getByRole("button", { name: `More actions for ${SERVE_WORKFLOW.name}` }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Evaluate" }));
     expect(onAttachEvals).toHaveBeenCalledWith({ inferenceWorkflowId: SERVE_WORKFLOW.id });
 
     // New serve workflow opens studio on serve mode
     fireEvent.click(screen.getByRole("button", { name: /New serve workflow/i }));
     expect(onCreateServeWorkflow).toHaveBeenCalledTimes(1);
 
+    // The parsers left the row, but still find it.
+    fireEvent.change(screen.getByLabelText("Search inference workflows"), { target: { value: "qwen3_coder" } });
+    expect(screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Search inference workflows"), { target: { value: "nonexistent-model" } });
     expect(screen.queryByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(screen.getByTestId(`inference-card-${SERVE_WORKFLOW.id}`)).toBeTruthy();
+  });
+
+  it("promotes a zone-pinned two-pod workflow without changing the hardware per replica", async () => {
+    const rev = SERVE_DETAIL.latest_revision;
+    const hardware = { ...rev.hardware, pods: 2, zone: "us-central1-a" };
+    const create = vi.fn().mockResolvedValue({ deployment: { slug: SERVE_WORKFLOW.name } });
+    render(
+      <InferencePage
+        workloads={[]}
+        loadWorkflows={vi.fn().mockResolvedValue({ items: [SERVE_WORKFLOW], total: 1 })}
+        loadWorkflowDetail={vi.fn().mockResolvedValue({ ...SERVE_DETAIL, latest_revision: { ...rev, hardware } })}
+        onLaunchWorkflow={vi.fn()}
+        loadShapes={vi.fn().mockResolvedValue([{ ...SHAPES[0], capacityClass: "spot" }])}
+        onCreateServeWorkflow={vi.fn()}
+        onEditWorkflow={vi.fn()}
+        onOpenWorkflow={vi.fn()}
+        onOpenWorkload={vi.fn()}
+        onAttachEvals={vi.fn()}
+        onCreateInferenceDeployment={create}
+        canSubmit
+      />,
+    );
+
+    const card = await screen.findByTestId(`inference-card-${SERVE_WORKFLOW.id}`);
+    expect(card.textContent).toContain("main/v5p-16 × 2");
+    fireEvent.click(within(card).getByRole("button", { name: "Deploy with autoscaling" }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Deploy a model" }));
+    fireEvent.click(drawer.getByRole("button", { name: "Deploy model" }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    expect(create.mock.calls[0][0]).toMatchObject({
+      engine_spec: { workflow_id: SERVE_WORKFLOW.id, workflow_version: rev.version },
+      capacity_policy: { fleet: "main", shape: "v5p-16", pods: 2, zones: ["us-central1-a"] },
+    });
   });
 
   it("shows one first-run region when no deployments, serving workloads or serve workflows exist", async () => {
@@ -693,7 +736,7 @@ describe("EvaluationsPage", () => {
     });
     const review = screen.getByRole("region", { name: "Evaluation review" }).textContent;
     for (const text of [
-      "Placeable now: Yes",
+      "Can start now: Yes",
       "2 named assets",
       "1 preferred cell",
       "Cross-region transfers: Ban",
@@ -721,7 +764,7 @@ describe("EvaluationsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
     await screen.findByRole("button", { name: /Start evaluation \(/ });
     const review = screen.getByRole("region", { name: "Evaluation review" }).textContent;
-    expect(review).toContain("Placeable now: Unknown");
+    expect(review).toContain("Can start now: Unknown");
     expect(review).toContain("With 12 retries: Unknown");
     expect(review).toContain("Budget blocked: Unknown");
     expect(review).not.toContain("$0");
@@ -966,7 +1009,7 @@ describe("EvaluationsPage", () => {
     );
     const view = render(page("a"));
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
-    fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value: "wl_previous" } });
+    fireEvent.change(screen.getByLabelText("Search evaluations"), { target: { value: "wl_previous" } });
     fireEvent.click(screen.getByRole("button", { name: "Review evaluation" }));
     fireEvent.click(await screen.findByRole("button", { name: /Start evaluation \(/ }));
     expect(kickoff.mock.calls[0][2].aborted).toBe(false);
@@ -974,7 +1017,7 @@ describe("EvaluationsPage", () => {
     await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
     expect(kickoff.mock.calls[0][2].aborted).toBe(true);
     expect(screen.getByRole("button", { name: "Review evaluation" })).toBeTruthy();
-    expect(screen.getByLabelText<HTMLInputElement>("Evaluation workload ID").value).toBe("");
+    expect(screen.getByLabelText<HTMLInputElement>("Search evaluations").value).toBe("");
     expect(notify).not.toHaveBeenCalled();
   });
 
@@ -983,7 +1026,7 @@ describe("EvaluationsPage", () => {
     const detail = {
       ...LIVE_EVAL_RUN,
       workload_id: id,
-      name: "private-run",
+      name: "checkpoint-4800",
       submitted_by: "private-user",
       inference_workflow_name: "private-source",
       inference_version: 7,
@@ -1003,7 +1046,7 @@ describe("EvaluationsPage", () => {
     render(<EvaluationsPage {...props} canSubmit={false} />);
     await screen.findByTestId(`eval-run-card-${LIVE_EVAL_RUN.workload_id}`);
     const lookup = (value: string) => {
-      fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value } });
+      fireEvent.change(screen.getByLabelText("Search evaluations"), { target: { value } });
       fireEvent.click(screen.getByRole("button", { name: "Look up evaluation" }));
     };
     lookup(` ${id} `);
@@ -1017,6 +1060,7 @@ describe("EvaluationsPage", () => {
     expect(card.textContent).toContain("v7");
     fireEvent.click(within(card).getByRole("button", { name: /Tracker metrics/ }));
     expect(card.textContent).toContain("eval/aime25/completed");
+    expect(card.textContent).toContain("checkpoint-4800");
     expect(card.innerHTML).not.toMatch(/private|https:|secret:/);
     expect(within(card).queryByText("100%")).toBeNull();
     fireEvent.click(within(card).getByRole("button", { name: "Workload" }));
@@ -1070,7 +1114,7 @@ describe("EvaluationsPage", () => {
     const props = evaluationProps();
     const loadEvaluation = vi.fn().mockResolvedValue({ ...LIVE_EVAL_RUN, workload_id: "wl_wrong" });
     render(<EvaluationsPage {...props} loadEvaluation={loadEvaluation} />);
-    fireEvent.change(screen.getByLabelText("Evaluation workload ID"), { target: { value: "wl_requested" } });
+    fireEvent.change(screen.getByLabelText("Search evaluations"), { target: { value: "wl_requested" } });
     fireEvent.click(screen.getByRole("button", { name: "Look up evaluation" }));
     await screen.findByRole("alert");
     expect(screen.queryByTestId("eval-run-card-wl_wrong")).toBeNull();
@@ -1150,9 +1194,11 @@ describe("EvaluationsPage", () => {
     const aimeCard = screen.getByTestId(`eval-metric-${LIVE_EVAL_RUN.workload_id}-aime25`);
     expect(aimeCard.textContent).toContain("24 / 30");
     expect(aimeCard.textContent).toContain("83.3%");
-    expect(aimeCard.textContent).toContain("maj@k 86.7%");
-    expect(aimeCard.textContent).toContain("pass|stop 85.0%");
-    expect(aimeCard.textContent).toContain("trunc 2.5%");
+    expect(aimeCard.textContent).toContain("Average over k samples");
+    expect(aimeCard.textContent).toContain("Majority of k samples 86.7%");
+    expect(aimeCard.textContent).toContain("Any of k samples passes 93.3%");
+    expect(aimeCard.textContent).toContain("Passes among finished answers 85.0%");
+    expect(aimeCard.textContent).toContain("Cut off at token limit 2.5%");
     expect(aimeCard.textContent).toContain("1420.5 tok/s");
 
     const deepsweCard = screen.getByTestId(`eval-metric-${LIVE_EVAL_RUN.workload_id}-deep_swe_1_1`);
@@ -1218,6 +1264,201 @@ describe("EvaluationsPage", () => {
       expect.any(String),
       expect.any(AbortSignal),
     );
+  });
+
+  describe("runs first", () => {
+    const form = () => screen.queryByRole("region", { name: "New evaluation" });
+    const openForm = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "New evaluation" }));
+      await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+    };
+    const plainProps = () => ({ ...evaluationProps(), initialInferenceWorkflowId: undefined });
+    const card = (id = LIVE_EVAL_RUN.workload_id) => screen.findByTestId(`eval-run-card-${id}`);
+
+    it("keeps the form closed when runs exist and keeps typed values through a background refresh", async () => {
+      const props = plainProps();
+      const page = render(<EvaluationsPage {...props} />);
+      await card();
+      expect(form()).toBeNull();
+      await openForm();
+      fireEvent.change(screen.getByLabelText("Max tokens"), { target: { value: "40000" } });
+      fireEvent.click(screen.getByRole("button", { name: "Close form" }));
+      expect(form()).toBeNull();
+      await openForm();
+      page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
+      await waitFor(() => expect(props.loadEvaluations).toHaveBeenCalledTimes(2));
+      await act(async () => {});
+      expect(screen.getByLabelText<HTMLInputElement>("Max tokens").value).toBe("40000");
+    });
+
+    it("opens the form by default only once loading finds no runs, and never closes it when one arrives", async () => {
+      const props = plainProps();
+      let finish = (_: { items: EvaluationRunSummary[]; total: number }) => {};
+      props.loadEvaluations.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+      const page = render(<EvaluationsPage {...props} />);
+      await act(async () => {});
+      expect(form()).toBeNull();
+      await act(async () => finish({ items: [], total: 0 }));
+      expect(form()).toBeTruthy();
+      page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
+      await card();
+      expect(form()).toBeTruthy();
+    });
+
+    it("offers no form to someone who cannot submit", async () => {
+      const props = plainProps();
+      props.loadEvaluations.mockResolvedValue({ items: [], total: 0 });
+      render(<EvaluationsPage {...props} canSubmit={false} />);
+      await screen.findByText("No evaluation runs yet");
+      expect(form()).toBeNull();
+      expect(screen.queryByRole("button", { name: "New evaluation" })).toBeNull();
+    });
+
+    it("titles a card by its run name, or by benchmark when the name is generated, and hides who submitted it", async () => {
+      const props = plainProps();
+      const id = "wl_52b88d07bd824f66846ee6c2a567299b";
+      const queued = {
+        ...LIVE_EVAL_RUN,
+        workload_id: id,
+        name: "eval-wf_103cca1fc603f73cee7a7209-2-benchmarks",
+        model: "Qwen/Qwen4-35B-A3B",
+        submitted_by: "private-user",
+        inference_workflow_name: "private-source",
+        state: "pending",
+        spend_usd: null,
+        duration_seconds: null,
+        live_metrics: {},
+        raw_metrics: {},
+      };
+      const named = { ...queued, workload_id: "wl_named", name: "W8A8 frontier" };
+      props.loadEvaluations.mockResolvedValue({ items: [queued, named, LIVE_EVAL_RUN], total: 3 });
+      render(<EvaluationsPage {...props} />);
+      const el = await card(id);
+      expect(within(el).getByRole("button", { name: "AIME 2025, DeepSWE 1.1" })).toBeTruthy();
+      expect(within(el).getByRole("button", { name: `Copy workload ID ${id}` }).textContent).toBe("wl_52b88d07…");
+      expect(el.textContent).toContain("Queued");
+      expect(el.textContent).toContain("Submitted");
+      expect(el.textContent).not.toContain("Started");
+      expect(el.textContent).toContain("Qwen/Qwen4-35B-A3B");
+      expect(el.innerHTML).not.toMatch(/private|wf_103cca/);
+      const namedCard = await card("wl_named");
+      expect(within(namedCard).getByRole("button", { name: "W8A8 frontier" })).toBeTruthy();
+      expect(namedCard.textContent).toContain("AIME 2025, DeepSWE 1.1");
+      expect((await card()).textContent).toContain("Reserved so far$14.50");
+    });
+
+    it("searches loaded runs by benchmark, state or ID and offers an exact lookup only when none match", async () => {
+      const props = plainProps();
+      const other = {
+        ...LIVE_EVAL_RUN,
+        workload_id: "wl_other",
+        name: "nightly-check",
+        model: "org/tiny-7b",
+        state: "succeeded",
+        benchmarks: ["gpqa_diamond"],
+      };
+      props.loadEvaluations.mockResolvedValue({ items: [LIVE_EVAL_RUN, { ...other, live_metrics: {} }], total: 2 });
+      render(<EvaluationsPage {...props} />);
+      await card();
+      const search = (value: string) =>
+        fireEvent.change(screen.getByLabelText("Search evaluations"), { target: { value } });
+      const shown = () => screen.queryAllByTestId(/^eval-run-card-/).map((el) => el.dataset.testid);
+      for (const text of ["gpqa", "completed", "wl_other", "nightly", "tiny-7b"]) {
+        search(text);
+        expect(shown()).toEqual(["eval-run-card-wl_other"]);
+        expect(screen.queryByRole("button", { name: "Look up evaluation" })).toBeNull();
+      }
+      search("wl_not_loaded");
+      expect(shown()).toEqual([]);
+      expect(screen.getByRole("button", { name: "Look up evaluation" })).toBeTruthy();
+    });
+
+    it("loads older runs with a larger limit and shows no button when everything is loaded", async () => {
+      const props = plainProps();
+      const runs = Array.from({ length: 60 }, (_, i) => ({ ...LIVE_EVAL_RUN, workload_id: `wl_${i}` }));
+      props.loadEvaluations.mockImplementation(async ({ limit }: { limit: number }) => ({
+        items: runs.slice(0, limit),
+        total: runs.length,
+      }));
+      render(<EvaluationsPage {...props} />);
+      await card("wl_0");
+      expect(screen.queryByTestId("eval-run-card-wl_59")).toBeNull();
+      expect(screen.getByText(/Showing the 50 most recent of 60/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Load older" }));
+      expect(screen.getByTestId("eval-run-card-wl_0")).toBeTruthy();
+      await card("wl_59");
+      expect(props.loadEvaluations).toHaveBeenLastCalledWith({ limit: 100 }, expect.any(AbortSignal));
+      expect(screen.queryByRole("button", { name: "Load older" })).toBeNull();
+    });
+
+    it("keeps loaded runs on screen and says so when a refresh fails", async () => {
+      const props = plainProps();
+      const page = render(<EvaluationsPage {...props} />);
+      await card();
+      props.loadEvaluations.mockRejectedValue(new Error("secret://private/error"));
+      page.rerender(<EvaluationsPage {...props} refreshRevision={1} />);
+      expect((await screen.findByRole("alert")).textContent).toContain("Couldn't refresh");
+      expect(document.body.textContent).not.toContain("secret://");
+      await card();
+    });
+
+    it("names a private workflow and adds a short ID only to duplicates", async () => {
+      const props = evaluationProps();
+      const base = { ...SERVE_WORKFLOW, visibility: "private" as const };
+      const items = [
+        { ...base, id: "wf_aaaaaaaaaaaaaaaaaaaa", name: "Twin" },
+        { ...base, id: "wf_bbbbbbbbbbbbbbbbbbbb", name: "Twin" },
+        { ...base, name: "Solo" },
+      ];
+      props.loadWorkflows.mockResolvedValue({ items, total: 3 });
+      render(<EvaluationsPage {...props} />);
+      const text = async (id: string) => (await screen.findByTestId(`eval-source-workflow-${id}`)).textContent;
+      expect(await text(items[0].id)).toContain("Twinwf_aaaaaaaa…");
+      expect(await text(items[1].id)).toContain("Twinwf_bbbbbbbb…");
+      expect(await text(SERVE_WORKFLOW.id)).toContain("Solo");
+      expect(await text(SERVE_WORKFLOW.id)).not.toContain("wf_");
+    });
+
+    it("applies a suite's reasoning effort and marks it modified once a setting differs", async () => {
+      render(<EvaluationsPage {...evaluationProps()} />);
+      await screen.findByTestId(`eval-source-workflow-${SERVE_WORKFLOW.id}`);
+      const effort = (name: string) =>
+        within(screen.getByRole("group", { name: "Reasoning effort" })).getByRole("button", { name });
+      const suite = (id: string) => screen.getByTestId(`eval-preset-${id}`);
+      expect(suite("frontier_262k").getAttribute("aria-pressed")).toBe("true");
+      expect(effort("Extra high").getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(effort("Low"));
+      expect(suite("frontier_262k").getAttribute("aria-pressed")).toBe("false");
+      expect(suite("frontier_262k").textContent).toContain("modified");
+      fireEvent.click(suite("frontier_262k"));
+      expect(effort("Extra high").getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(suite("math_olympiad"));
+      expect(effort("Default").getAttribute("aria-pressed")).toBe("true");
+      expect(suite("math_olympiad").getAttribute("aria-pressed")).toBe("true");
+    });
+
+    it("does not treat a workflow's shape as ready when it is not available", async () => {
+      const props = evaluationProps();
+      props.loadShapes.mockResolvedValue([{ ...SHAPES[0], shape: "v6e-8" }]);
+      render(<EvaluationsPage {...props} />);
+      await screen.findByText("Not available now. Choose another shape.");
+      const review = screen.getByRole<HTMLButtonElement>("button", { name: "Review evaluation" });
+      expect(review.disabled).toBe(true);
+      fireEvent.change(screen.getByLabelText("Evaluation hardware shape"), { target: { value: "main/v6e-8" } });
+      expect(review.disabled).toBe(false);
+    });
+
+    it("says hardware could not load instead of calling the shape unavailable", async () => {
+      const props = evaluationProps();
+      props.loadShapes.mockRejectedValueOnce(new Error("offline"));
+      render(<EvaluationsPage {...props} />);
+      const retry = await screen.findByRole("button", { name: "Retry loading hardware" });
+      expect(screen.queryByText("Not available now. Choose another shape.")).toBeNull();
+      const review = screen.getByRole<HTMLButtonElement>("button", { name: "Review evaluation" });
+      expect(review.disabled).toBe(true);
+      fireEvent.click(retry);
+      await waitFor(() => expect(review.disabled).toBe(false));
+    });
   });
 
   describe("Max tokens field", () => {
@@ -1298,15 +1539,15 @@ describe("EvaluationsPage", () => {
       fireEvent.change(field, { target: { value: "32x" } });
       expect(screen.getByText("Like 40000, 32k or 1M")).toBeTruthy();
       expect(screen.queryByRole("alert")).toBeNull();
-      expect(summary()).toBe("Max tokens needs a whole number, default effort");
+      expect(summary()).toBe("Max tokens needs a whole number, extra high effort");
       fireEvent.change(field, { target: { value: "32k" } });
       expect(screen.getByText("32,768 tokens")).toBeTruthy();
-      expect(summary()).toBe("Max tokens 32,768, default effort");
+      expect(summary()).toBe("Max tokens 32,768, extra high effort");
       fireEvent.change(field, { target: { value: "32kk" } });
       fireEvent.blur(field);
       expect(screen.getByRole("alert").textContent).toBe("Enter a whole number, like 32768 or 32k.");
       expect(screen.queryByText("Like 40000, 32k or 1M")).toBeNull();
-      expect(summary()).toBe("Max tokens needs a whole number, default effort");
+      expect(summary()).toBe("Max tokens needs a whole number, extra high effort");
     });
 
     it("fills the exact number when the 128K preset is clicked", async () => {

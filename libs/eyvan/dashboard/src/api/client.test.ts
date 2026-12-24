@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { cellStatus, computeOverview, EyvanApiClient, workloadStatus } from "./client";
-import type { LogEntry } from "../types";
+import type { LogEntry, WorkloadSummary } from "../types";
 import { configuredScope, consumeSessionNotice } from "../auth/oidc";
 
 /** The scope every unqualified request carries. Read, not restated: the
@@ -161,7 +161,7 @@ describe("EyvanApiClient", () => {
 
     await client.listAuditEvents({ orgId: "other", projectId: "research" });
 
-    expect(fetch.mock.calls[0][0]).toBe("/api/v1/events?limit=1000&org_id=other&project_id=research");
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/events?limit=1000&newest_first=true&org_id=other&project_id=research");
     expect(fetch.mock.calls.some(([url]) => String(url).includes("/fleet/events"))).toBe(false);
   });
 
@@ -422,6 +422,28 @@ describe("EyvanApiClient", () => {
     expect(leases[0].class).toBeUndefined();
   });
 
+  it("counts only outcomes from the last 7 days in the success rate", () => {
+    const ended = (id: string, status: "completed" | "failed", daysAgo: number): WorkloadSummary => ({
+      id,
+      name: id,
+      org: "o",
+      project: "p",
+      user: "alice",
+      status,
+      priority: "batch",
+      submittedAt: "2026-01-01T00:00:00Z",
+      updatedAt: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
+      resources: { cpu: 0, memoryGb: 0, replicas: 1, accelerator: "v6e-8" },
+    });
+    const recent = [ended("a", "completed", 1), ended("b", "failed", 6)];
+    const old = [ended("c", "failed", 8), ended("d", "failed", 30)];
+
+    const overview = computeOverview([...recent, ...old], [], []);
+    expect(overview.outcomes).toEqual({ completed: 1, failed: 1, cancelled: 0 });
+    expect(overview.successRate).toBe(50);
+    expect(computeOverview(old, [], []).successRate).toBeUndefined();
+  });
+
   it("maps durable cell topology instead of substituting the accelerator type", async () => {
     vi.stubGlobal(
       "fetch",
@@ -461,7 +483,9 @@ describe("EyvanApiClient", () => {
 
     const detail = await client.getWorkload("wl-1");
 
-    expect(detail.progress).toBe(63); // round(5 / 8 * 100) = 63
+    // Connected workers are not job progress: a job with all workers up has only just begun.
+    expect(detail.workersReady).toEqual({ ready: 5, total: 8 });
+    expect(detail.progress).toBeUndefined();
   });
 
   it("keeps the detail page usable when the progress endpoint is absent", async () => {
@@ -607,6 +631,7 @@ describe("EyvanApiClient", () => {
                 allocated: { cpu: 0, memory_gib: 0, gpu: 0, tpu: 64, custom: {} },
                 active_workloads: 1,
                 active_projects: ["acme/project-beta"],
+                worker_count: 1,
                 labels: {},
                 topology: {},
                 heartbeat_at: "2026-11-29T12:00:00Z",
@@ -629,6 +654,7 @@ describe("EyvanApiClient", () => {
     expect(cells).toHaveLength(1);
     expect(cells[0]).toMatchObject({
       id: "tpu-v5p-128-0001",
+      workers: 1,
       utilization: 100,
       activeWorkloads: 1,
       activeProjects: ["acme/project-beta"],
@@ -835,13 +861,14 @@ describe("cell status mapping", () => {
     expect(cellStatus("ready")).toBe("healthy");
   });
 
-  it("keeps a genuinely broken cell degraded", () => {
-    expect(cellStatus("unavailable")).toBe("degraded");
+  it("names a broken cell unavailable and an unrecognised state unknown", () => {
+    expect(cellStatus("unavailable")).toBe("unavailable");
+    expect(cellStatus("some-future-state")).toBe("unknown");
   });
 
-  it("treats teardown as maintenance rather than failure", () => {
-    expect(cellStatus("draining")).toBe("maintenance");
-    expect(cellStatus("deleting")).toBe("maintenance");
+  it("keeps draining and deleting apart instead of calling both maintenance", () => {
+    expect(cellStatus("draining")).toBe("draining");
+    expect(cellStatus("deleting")).toBe("deleting");
   });
 });
 
@@ -860,7 +887,7 @@ describe("the panels the dashboard never had", () => {
       placement_cell_id: null,
       code: "no_matching_cell",
       message: "no cell satisfies all hard workload constraints",
-      cells: [{ cell_id: "cell-a", reason: "insufficient tpu" }],
+      cells: [{ cell_id: "cell-a", code: "insufficient_capacity", message: "insufficient tpu" }],
       considered_cell_count: 7,
       provisioning_cell_ids: ["cell-b"],
       scheduling_reason: "waiting for capacity",
@@ -1006,7 +1033,9 @@ describe("the workload detail page under a slow worker", () => {
 
     const detail = await new EyvanApiClient("/api/v1", false).getWorkload("wl-1");
 
-    expect(JSON.stringify(detail.logs)).toContain("logs unavailable");
+    // Reported as an error, not written into the log as if the job had printed it.
+    expect(detail.logsError).toContain("boom");
+    expect(detail.logs).toEqual([]);
   });
 
   it("survives a failed event fetch too", async () => {
@@ -1016,6 +1045,7 @@ describe("the workload detail page under a slow worker", () => {
     const detail = await new EyvanApiClient("/api/v1", false).getWorkload("wl-1");
 
     expect(detail.id).toBe("wl-1");
+    expect(detail.timelineError).toContain("boom");
   });
 
   it("gives the worker-forwarded read a longer, but bounded, budget", async () => {
@@ -1182,6 +1212,35 @@ describe("provider TPU quota", () => {
     await client.getTpuQuota(client.getScope(), undefined, { refresh: true, project: "other-project" });
 
     expect(fetch.mock.calls[0][0]).toBe("/api/v1/capacity/quota?project=other-project&refresh=true");
+  });
+
+  it("sends an explicit account and project together for quota reads", async () => {
+    const fetch = vi.fn().mockResolvedValue(quotaResponse());
+    vi.stubGlobal("fetch", fetch);
+    const client = new EyvanApiClient("/api/v1", false);
+    const account = "a+b@example.test";
+    await client.getTpuQuota(client.getScope(), undefined, { account, project: "shared", refresh: true });
+    const url = new URL(fetch.mock.calls[0][0], "https://example.test");
+    expect(Object.fromEntries(url.searchParams)).toEqual({ account, project: "shared", refresh: "true" });
+    await expect(client.getTpuQuota(client.getScope(), undefined, { account })).rejects.toThrow(/project/i);
+    await expect(client.getTpuQuota(client.getScope(), undefined, { account: " ", project: "shared" })).rejects.toThrow(
+      /account/i,
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces discovery accounts only on a live client", async () => {
+    const accounts = ["a@example.test", "b@example.test"];
+    const body = JSON.stringify({ enabled_accounts: accounts });
+    const fetch = vi.fn().mockResolvedValue(new Response(body, { headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(new EyvanApiClient("/api/v1", false).setDiscoveryAccounts(accounts)).resolves.toBeUndefined();
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/v1/attachments/discovery-accounts",
+      expect.objectContaining({ method: "PUT", body }),
+    );
+    await expect(new EyvanApiClient("/api/v1", true).setDiscoveryAccounts([])).rejects.toThrow(/demo/i);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a missing usage as null rather than decoding it to zero", async () => {
@@ -1536,7 +1595,7 @@ describe("EyvanApiClient loopback credential refusals", () => {
       | undefined;
     expect(logsCall).toBeDefined();
     expect((logsCall![1].headers as Record<string, string>).Accept).toBe("text/plain, */*");
-    expect(detail.logs[0]?.message).toContain(
+    expect(detail.logsError).toContain(
       "Eyvan API request failed with 401: local Eyvan development credential is required",
     );
     expect(consumeSessionNotice()).toMatch(/rejected/i);
@@ -1545,6 +1604,32 @@ describe("EyvanApiClient loopback credential refusals", () => {
 });
 
 describe("EyvanApiClient tracking read budget and clean URLs", () => {
+  it("offers only bookable records to a reservation, with the plane's own generation and pool", async () => {
+    const spec = rawWorkload.spec;
+    const workloads = [
+      { ...rawWorkload, id: "wl-pending", state: "pending", generation: 4, spec: { ...spec, name: "train" } },
+      { ...rawWorkload, id: "wl-running", state: "running", generation: 2 },
+      { ...rawWorkload, id: "wl-future", state: "some-future-state", generation: 1 },
+    ];
+    const cells = [
+      { id: "cell-ready", state: "ready", pool_id: "pool-a" },
+      { id: "cell-poolless", state: "ready", pool_id: null },
+      { id: "cell-draining", state: "draining", pool_id: "pool-a" },
+    ];
+    const fetchMock = vi.fn((url: string) =>
+      Promise.resolve(new Response(JSON.stringify(url.includes("/cells") ? cells : workloads), { status: 200 })),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const choices = await new EyvanApiClient("/api/v1", false).reservations.choices({ orgId: "lab", projectId: "p" });
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toContain("/api/v1/workloads?org_id=lab&project_id=p");
+    expect(choices).toEqual({
+      workloads: [{ id: "wl-pending", name: "train", generation: 4 }],
+      cells: [{ id: "cell-ready", poolId: "pool-a" }],
+    });
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });

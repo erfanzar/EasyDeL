@@ -4,16 +4,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import * as Icon from "lucide-react";
-import { Fragment, useCallback, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useMemo, useState, type FormEvent } from "react";
 
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ReclaimBadge } from "../components/ReclaimBanner";
 import * as S from "../components/ui";
 import { percent } from "../lib/format";
 import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { ConnectAgentPanel } from "./ConnectAgentPanel";
-import { LocalGrants, type LocalGrantClient } from "./LocalGrants";
-import { ReservationCalendar, type ReservationClient } from "./ReservationCalendar";
+import { ROLE_OPTIONS, isProjectRole, roleName } from "./roles";
+import { CopyableCode } from "./TerminalCommands";
 
 type BorrowSetting = "" | "allow" | "deny";
 type RuleNumKey = (typeof RULE_NUM_FIELDS)[number][0];
@@ -24,9 +25,6 @@ const TIERS: ReadonlyArray<readonly [T.TeamTier, string]> = [
   ["trusted", "Trusted"],
   ["user", "User"],
 ];
-const ROLES = "project_submitter project_operator project_viewer project_admin org_admin fleet_admin"
-  .split(" ")
-  .map((r) => [r, r.replace("_", " ")] as const);
 const USER_HEADERS = ["User", "Email", "Status", "Tier and borrowing", "TPU usage", "Rules", "Created"];
 const RULE_NUM_FIELDS = [
   ["approval_tpu_threshold", "Needs approval above (TPU units)", "numeric", "Leave empty to never ask for approval."],
@@ -69,9 +67,7 @@ const BADGE_META: Record<string, readonly [string, "admin" | "borrow" | "own", s
   ],
 };
 
-export interface TeamClient {
-  localGrants?: LocalGrantClient;
-  reservations?: ReservationClient;
+export interface UsersClient {
   listTeamUsers: (signal?: AbortSignal) => Promise<T.TeamUser[]>;
   setTeamUserDisabled: (subject: string, disabled: boolean) => Promise<T.TeamUser>;
   setTeamUserRules?: (subject: string, rules: Partial<T.TeamUserRules>) => Promise<T.TeamUser>;
@@ -82,9 +78,15 @@ export interface TeamClient {
     projectId: string | null,
   ) => Promise<T.TeamUser>;
   getGovernanceSummary?: (signal?: AbortSignal) => Promise<T.GovernanceSummary | null>;
+}
+
+export interface InviteClient {
   listTeamInvites: (signal?: AbortSignal) => Promise<T.TeamInvite[]>;
   createTeamInvite: (input: T.TeamInviteInput) => Promise<T.TeamInviteCreated>;
   revokeTeamInvite: (inviteId: string) => Promise<T.TeamInvite>;
+}
+
+export interface PersonalTokenClient {
   listTeamTokens: (signal?: AbortSignal) => Promise<T.TeamToken[]>;
   createTeamToken: (name: string, expiresInDays: number | null) => Promise<T.TeamTokenCreated>;
   revokeTeamToken: (tokenId: string) => Promise<T.TeamToken>;
@@ -158,6 +160,10 @@ const optionalCount = (value: string, fractional = false): number | null => {
 const when = (v: string | null) => (v ? new Date(v).toLocaleString() : "-");
 const tableOrNote = <R extends { id: string }>(rows: R[], columns: S.DataColumn<R>[], empty: string) =>
   rows.length === 0 ? <p className="panel-note">{empty}</p> : S.table(rows, columns, (r) => r.id);
+
+/** An empty list, a list still loading and a list that failed to load must not read the same. */
+export const listNote = (res: { data: unknown; error: Error | null }, what: string, none: string) =>
+  res.data ? none : res.error ? `The ${what} could not be loaded.` : `Loading ${what}…`;
 
 function renderUsageCell(user: T.TeamUser, summary?: T.GovernanceUserSummary) {
   const guar = summary?.guaranteed_tpu_units ?? user.rules?.guaranteed_tpu_units ?? null;
@@ -277,89 +283,37 @@ function RulesEditor(p: {
   );
 }
 
+/** Runs one account change, then reloads the list it changed. */
+function useTeamAction(onChanged: () => void) {
+  const op = useAsyncAction();
+  const act = async (action: () => Promise<unknown>) => {
+    if (await op.run(() => action().then(() => true), "The change was not applied")) onChanged();
+  };
+  return { op, act };
+}
+
 export function UsersPage({
   client,
-  canAdminister,
+  users,
+  governance,
+  emptyText,
+  onChanged,
   defaultOrg,
   defaultProject,
-  onNotify,
 }: {
-  client: TeamClient;
-  canAdminister: boolean;
+  client: UsersClient;
+  users: T.TeamUser[];
+  governance: T.GovernanceSummary | null;
+  /** What to say in place of the table when there are no rows. */
+  emptyText: string;
+  onChanged: () => void;
   defaultOrg: string;
   defaultProject: string;
-  onNotify?: (message: string) => void;
 }) {
-  const [inv, patchInv, setInv] = S.useForm({ email: "", subject: "", tier: "user" as T.TeamTier, role: "" });
-  const [ui, patchUi, setUi] = S.useForm({
-    createdInvite: null as { url: string; token: string; subject: string } | null,
-    editingRules: null as string | null,
-    confirmAdmin: null as string | null,
-    tokenName: "",
-    newToken: null as string | null,
-  });
-  const [copiedId, copy] = S.useCopied(onNotify, 2000);
-  const op = useAsyncAction();
-
-  const team = S.useQuery(
-    async (signal) => {
-      const [tokens, users, invites, governance] = await Promise.all([
-        client.listTeamTokens(signal),
-        canAdminister ? client.listTeamUsers(signal) : ([] as T.TeamUser[]),
-        canAdminister ? client.listTeamInvites(signal) : ([] as T.TeamInvite[]),
-        canAdminister && typeof client.getGovernanceSummary === "function"
-          ? client.getGovernanceSummary(signal).catch(() => null)
-          : null,
-      ]);
-      return { tokens, users, invites, governance };
-    },
-    [canAdminister, client],
-  );
-  const { users = [], invites = [], tokens = [], governance = null } = team.data ?? {};
+  const [ui, patchUi] = S.useForm({ editingRules: null as string | null, confirmAdmin: null as string | null });
+  const [disabling, setDisabling] = useState<T.TeamUser | null>(null);
+  const { op, act } = useTeamAction(onChanged);
   const govBySubject = useMemo(() => new Map((governance?.users ?? []).map((u) => [u.subject, u])), [governance]);
-
-  const act = useCallback(
-    async (action: () => Promise<unknown>) => {
-      team.setError(null);
-      if (await op.run(() => action().then(() => true), "The change was not applied")) team.reload();
-    },
-    [op, team],
-  );
-
-  const submitInvite = async (e: FormEvent) => {
-    e.preventDefault();
-    team.setError(null);
-    patchUi({ createdInvite: null });
-    const { email, subject, tier, role } = inv;
-    const base = { email: email.trim(), subject: (subject.trim() || email.split("@", 1)[0]).toLowerCase() };
-    const isAdminTier = !role && tier === "admin";
-    const org_id = role === "fleet_admin" || isAdminTier ? null : defaultOrg;
-    const project_id = role
-      ? role.startsWith("project_")
-        ? defaultProject
-        : null
-      : isAdminTier
-        ? null
-        : defaultProject;
-    const payload: T.TeamInviteInput = { ...base, org_id, project_id, ...(role ? { role } : { tier }) };
-    const created = await op.run(() => client.createTeamInvite(payload), "Could not create the invite");
-    if (!created) return;
-    patchUi({
-      createdInvite: { url: created.url, token: created.token, subject: created.invite.subject || base.subject },
-    });
-    patchInv({ email: "", subject: "" });
-    team.reload();
-  };
-
-  const createToken = async (e: FormEvent) => {
-    e.preventDefault();
-    team.setError(null);
-    patchUi({ newToken: null });
-    const created = await op.run(() => client.createTeamToken(ui.tokenName.trim(), null), "Could not create the token");
-    if (!created) return;
-    patchUi({ newToken: created.token, tokenName: "" });
-    team.reload();
-  };
 
   const govStats = useMemo<S.StatRow[]>(() => {
     if (!governance) return [];
@@ -400,42 +354,6 @@ export function UsersPage({
     ];
   }, [governance]);
 
-  const isOpenInvite = (i: T.TeamInvite) => !i.revoked && !i.accepted_at && new Date(i.expires_at) > new Date();
-  const inviteCols = S.cols<T.TeamInvite>([
-    ["email", "Email", (i) => i.email],
-    ["user", "User", (i) => i.subject, "monospace"],
-    ["role", "Role", (i) => i.roles.map((g) => g.role).join(", ") || "-"],
-    [
-      "state",
-      "State",
-      (i) =>
-        i.accepted_at
-          ? "Accepted"
-          : i.revoked
-            ? "Revoked"
-            : isOpenInvite(i)
-              ? `Open until ${when(i.expires_at)}`
-              : "Expired",
-    ],
-    [
-      "actions",
-      S.sr("Actions"),
-      (i) => isOpenInvite(i) && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamInvite(i.id))),
-    ],
-  ]);
-  const tokenCols = S.cols<T.TeamToken>([
-    ["name", "Name", (t) => t.name],
-    ["prefix", "Starts with", (t) => `${t.prefix}…`, "monospace"],
-    ["lastUsed", "Last used", (t) => when(t.last_used_at)],
-    ["state", "State", (t) => (t.revoked_at ? "Revoked" : "Active")],
-    [
-      "actions",
-      S.sr("Actions"),
-      (t) => !t.revoked_at && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamToken(t.id))),
-    ],
-  ]);
-
-  const loginCmd = ui.createdInvite ? inviteLoginCommand(ui.createdInvite.url, ui.createdInvite.token) : null;
   const setUserTier = (subj: string, next: T.TeamTier) =>
     void act(() => client.setTeamUserTier!(subj, next, defaultOrg, defaultProject));
 
@@ -500,10 +418,8 @@ export function UsersPage({
                 )}{" "}
               </>
             )}
-            {S.uiBtn(
-              null,
-              u.disabled ? "Enable" : "Disable",
-              () => void act(() => client.setTeamUserDisabled(u.subject, !u.disabled)),
+            {S.uiBtn(null, u.disabled ? "Enable" : "Disable", () =>
+              u.disabled ? void act(() => client.setTeamUserDisabled(u.subject, false)) : setDisabling(u),
             )}
           </td>
         </tr>
@@ -546,23 +462,12 @@ export function UsersPage({
     );
   };
 
-  const copiedCli = copiedId === "invite-cli";
-
   return (
     <div className="page-stack">
-      {S.errCard(op.error ?? team.errorMessage, "Team action failed", {
-        compact: true,
-        onDismiss: () => {
-          op.clearError();
-          team.setError(null);
-        },
-      })}
+      {S.errCard(op.error, "Team action failed", { compact: true, onDismiss: op.clearError })}
+      {governance && S.statGrid(govStats, "metric-grid metric-grid-four", "Team quota and borrowing summary")}
 
-      {canAdminister &&
-        governance &&
-        S.statGrid(govStats, "metric-grid metric-grid-four", "Team quota and borrowing summary")}
-
-      {canAdminister && governance && governance.active_reclaims.length > 0 && (
+      {governance && governance.active_reclaims.length > 0 && (
         <S.RegionPanel
           ariaLabel="Active team reclaims"
           title="Active reclaims"
@@ -600,113 +505,211 @@ export function UsersPage({
         </S.RegionPanel>
       )}
 
-      {canAdminister && (
-        <S.RegionPanel
-          ariaLabel="Invite a user"
-          title="Invite a user"
-          subtitle={`They open the link, choose a password and are signed in. Project roles apply to ${defaultOrg}/${defaultProject}.`}
-        >
-          <form className="form-stack panel-form" onSubmit={(e) => void submitInvite(e)}>
-            {S.inp("Email", inv.email, setInv("email"), { type: "email", required: true })}
-            {S.inp("User name (optional)", inv.subject, setInv("subject"), { ph: "From the email when empty" })}
-            {S.fieldSel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
-              aria: "Tier",
-              disabled: Boolean(inv.role),
-              hint: "Admin manages the plane; Trusted runs jobs freely and can borrow idle TPUs; User stays within own quota and runs @eyvan.execute once an admin sets a TPU max.",
+      <S.RegionPanel
+        ariaLabel="Users"
+        title="Users"
+        subtitle="Rules limit fleets, hold big jobs for your approval, and set a guarantee. Usage above the guarantee is borrowed and can be reclaimed."
+      >
+        {users.length === 0 ? (
+          <p className="panel-note">{emptyText}</p>
+        ) : (
+          <div className="table-scroll">
+            <table className="data-table responsive-table">
+              <thead>
+                <tr>
+                  {USER_HEADERS.map((h) => (
+                    <th key={h}>{h}</th>
+                  ))}
+                  <th aria-label="Actions" />
+                </tr>
+              </thead>
+              <tbody>{users.map(renderUserRow)}</tbody>
+            </table>
+          </div>
+        )}
+      </S.RegionPanel>
+      {disabling && (
+        <ConfirmDialog
+          open
+          title={`Disable ${disabling.subject}?`}
+          consequence={
+            <p>
+              {disabling.subject} is signed out everywhere and cannot sign in. All of their API tokens are revoked, and
+              enabling the account later does not bring them back.
+            </p>
+          }
+          confirmLabel="Disable user"
+          busy={op.busy}
+          onConfirm={() =>
+            void act(() => client.setTeamUserDisabled(disabling.subject, true)).then(() => setDisabling(null))
+          }
+          onCancel={() => setDisabling(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function InvitesPanel({
+  client,
+  defaultOrg,
+  defaultProject,
+  onNotify,
+}: {
+  client: InviteClient;
+  defaultOrg: string;
+  defaultProject: string;
+  onNotify?: (message: string) => void;
+}) {
+  const [inv, patchInv, setInv] = S.useForm({ email: "", subject: "", tier: "user" as T.TeamTier, role: "" });
+  const [created, setCreated] = useState<{ url: string; token: string; subject: string } | null>(null);
+  const res = S.useQuery((signal) => client.listTeamInvites(signal), [client]);
+  const { op, act } = useTeamAction(res.reload);
+  const invites = res.data ?? [];
+
+  const submitInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    setCreated(null);
+    const { email, subject, tier, role } = inv;
+    const base = { email: email.trim(), subject: (subject.trim() || email.split("@", 1)[0]).toLowerCase() };
+    const isAdminTier = !role && tier === "admin";
+    const org_id = role === "fleet_admin" || isAdminTier ? null : defaultOrg;
+    const project_id = (role ? isProjectRole(role) : !isAdminTier) ? defaultProject : null;
+    const payload: T.TeamInviteInput = { ...base, org_id, project_id, ...(role ? { role } : { tier }) };
+    const result = await op.run(() => client.createTeamInvite(payload), "Could not create the invite");
+    if (!result) return;
+    setCreated({ url: result.url, token: result.token, subject: result.invite.subject || base.subject });
+    patchInv({ email: "", subject: "" });
+    res.reload();
+  };
+
+  const isOpenInvite = (i: T.TeamInvite) => !i.revoked && !i.accepted_at && new Date(i.expires_at) > new Date();
+  const inviteCols = S.cols<T.TeamInvite>([
+    ["email", "Email", (i) => i.email],
+    ["user", "User name", (i) => i.subject, "monospace"],
+    ["role", "Role", (i) => i.roles.map((g) => roleName(g.role)).join(", ") || "-"],
+    [
+      "state",
+      "State",
+      (i) =>
+        i.accepted_at
+          ? "Accepted"
+          : i.revoked
+            ? "Revoked"
+            : isOpenInvite(i)
+              ? `Open until ${when(i.expires_at)}`
+              : "Expired",
+    ],
+    [
+      "actions",
+      S.sr("Actions"),
+      (i) => isOpenInvite(i) && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamInvite(i.id))),
+    ],
+  ]);
+  return (
+    <div className="page-stack">
+      {S.errCard(op.error ?? res.errorMessage, "Team action failed", {
+        compact: true,
+        onDismiss: () => {
+          op.clearError();
+          res.setError(null);
+        },
+      })}
+      <S.RegionPanel
+        ariaLabel="Invite a user"
+        title="Invite a user"
+        subtitle={`They open the link, choose a password and are signed in. Project roles apply to ${defaultOrg}/${defaultProject}.`}
+      >
+        <form className="form-stack panel-form" onSubmit={(e) => void submitInvite(e)}>
+          {S.inp("Email", inv.email, setInv("email"), { type: "email", required: true })}
+          {S.inp("User name (optional)", inv.subject, setInv("subject"), { ph: "From the email when empty" })}
+          {S.fieldSel("Tier", inv.tier, (v) => setInv("tier")(v as T.TeamTier), TIERS, {
+            aria: "Tier",
+            disabled: Boolean(inv.role),
+            hint: "Admin manages the plane. Trusted runs jobs freely and can borrow idle TPUs. User stays within their own quota, and can run @eyvan.execute once an admin sets a TPU maximum.",
+          })}
+          <details className="field">
+            <summary>Use a specific role instead</summary>
+            {S.fieldSel("Role", inv.role, setInv("role"), ROLE_OPTIONS, {
+              aria: "Role",
+              cls: "field role-field",
+              empty: "Use the tier",
             })}
-            <details className="field">
-              <summary>Advanced: custom role</summary>
-              {S.fieldSel("Role", inv.role, setInv("role"), ROLES, { aria: "Role", empty: "Use the tier" })}
-            </details>
-            <div className="form-actions">
-              {S.submitBtn(" Create invite", op.busy, undefined, {
-                icon: Icon.UserPlus,
-                disabled: op.busy || !inv.email.trim(),
-              })}
+          </details>
+          <div className="form-actions">
+            {S.submitBtn("Create invite", op.busy, undefined, {
+              icon: Icon.UserPlus,
+              disabled: op.busy || !inv.email.trim(),
+            })}
+          </div>
+        </form>
+        {created && (
+          <div className="invite-handoff-stack">
+            <S.CopyOnce label="Invite link - send it privately" value={created.url} />
+            <div className="invite-cli-handoff" role="status">
+              <div className="invite-cli-meta">
+                {S.ico(Icon.Terminal, 13)}
+                <span>
+                  Command for <strong className="monospace">{created.subject}</strong> to redeem the invite and sign in
+                </span>
+              </div>
+              <CopyableCode
+                text={inviteLoginCommand(created.url, created.token)}
+                aria="Copy CLI command"
+                copiedMessage="Copied CLI login command"
+                testId="invite-login-command"
+                onNotify={onNotify}
+              />
             </div>
-          </form>
-          {ui.createdInvite && (
-            <div className="invite-handoff-stack">
-              <S.CopyOnce label="Invite link - send it privately" value={ui.createdInvite.url} />
-              {loginCmd && (
-                <div className="invite-cli-handoff" role="status">
-                  <div className="invite-cli-meta">
-                    {S.ico(Icon.Terminal, 13)}
-                    <span>
-                      Command for <strong className="monospace">{ui.createdInvite.subject}</strong> to redeem the invite
-                      and sign in
-                    </span>
-                  </div>
-                  <span className="storage-copy-value">
-                    <code className="monospace" data-testid="invite-login-command">
-                      {loginCmd}
-                    </code>
-                    {S.uiBtn(
-                      copiedCli ? Icon.Check : Icon.Copy,
-                      null,
-                      () => copy("invite-cli", loginCmd, "Copied CLI login command"),
-                      "icon-sm",
-                      { aria: "Copy CLI command", title: copiedCli ? "Copied" : "Copy", cls: "storage-copy-btn" },
-                    )}
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
-        </S.RegionPanel>
-      )}
+          </div>
+        )}
+      </S.RegionPanel>
+      <S.RegionPanel ariaLabel="Invites" title="Invites">
+        {tableOrNote(invites, inviteCols, listNote(res, "invites", "No invites."))}
+      </S.RegionPanel>
+    </div>
+  );
+}
 
-      {canAdminister && (
-        <S.RegionPanel
-          ariaLabel="Users"
-          title="Users"
-          subtitle="Disabling an account signs it out everywhere and revokes its tokens. Rules limit fleets, hold big jobs for your approval, and set a guarantee; usage above it is borrowed and can be reclaimed."
-        >
-          {users.length === 0 ? (
-            <p className="panel-note">No accounts yet. Invite someone above.</p>
-          ) : (
-            <div className="table-scroll">
-              <table className="data-table responsive-table">
-                <thead>
-                  <tr>
-                    {USER_HEADERS.map((h) => (
-                      <th key={h}>{h}</th>
-                    ))}
-                    <th aria-label="Actions" />
-                  </tr>
-                </thead>
-                <tbody>{users.map(renderUserRow)}</tbody>
-              </table>
-            </div>
-          )}
-        </S.RegionPanel>
-      )}
+/** The signed-in person's own API tokens, and the agent configs that mint one. */
+export function PersonalTokens({ client }: { client: PersonalTokenClient }) {
+  const [name, setName] = useState("");
+  const [newToken, setNewToken] = useState<string | null>(null);
+  const res = S.useQuery((signal) => client.listTeamTokens(signal), [client]);
+  const { op, act } = useTeamAction(res.reload);
+  const tokens = res.data ?? [];
 
-      {canAdminister && client.localGrants && (
-        <LocalGrants
-          key={JSON.stringify([defaultOrg, defaultProject])}
-          api={client.localGrants}
-          users={users}
-          org={defaultOrg}
-          project={defaultProject}
-        />
-      )}
+  const createToken = async (e: FormEvent) => {
+    e.preventDefault();
+    setNewToken(null);
+    const created = await op.run(() => client.createTeamToken(name.trim(), null), "Could not create the token");
+    if (!created) return;
+    setNewToken(created.token);
+    setName("");
+    res.reload();
+  };
 
-      {canAdminister && client.reservations && (
-        <ReservationCalendar
-          key={JSON.stringify(["reservations", defaultOrg, defaultProject])}
-          api={client.reservations}
-          org={defaultOrg}
-          project={defaultProject}
-        />
-      )}
+  const tokenCols = S.cols<T.TeamToken>([
+    ["name", "Name", (t) => t.name],
+    ["prefix", "Starts with", (t) => `${t.prefix}…`, "monospace"],
+    ["lastUsed", "Last used", (t) => when(t.last_used_at)],
+    ["state", "State", (t) => (t.revoked_at ? "Revoked" : "Active")],
+    [
+      "actions",
+      S.sr("Actions"),
+      (t) => !t.revoked_at && S.uiBtn(null, "Revoke", () => void act(() => client.revokeTeamToken(t.id))),
+    ],
+  ]);
 
-      {canAdminister && (
-        <S.RegionPanel ariaLabel="Invites" title="Invites">
-          {tableOrNote(invites, inviteCols, "No invites.")}
-        </S.RegionPanel>
-      )}
-
+  return (
+    <>
+      {S.errCard(op.error ?? res.errorMessage, "Token action failed", {
+        compact: true,
+        onDismiss: () => {
+          op.clearError();
+          res.setError(null);
+        },
+      })}
       <S.RegionPanel
         ariaLabel="My API tokens"
         title="My API tokens"
@@ -718,19 +721,18 @@ export function UsersPage({
         }
       >
         <form className="form-stack panel-form" onSubmit={(e) => void createToken(e)}>
-          {S.inp("Token name", ui.tokenName, setUi("tokenName"), { maxLength: 64 })}
+          {S.inp("Token name", name, setName, { maxLength: 64 })}
           <div className="form-actions">
-            {S.submitBtn(" Create token", op.busy, undefined, {
+            {S.submitBtn("Create token", op.busy, undefined, {
               icon: Icon.KeyRound,
-              disabled: op.busy || !ui.tokenName.trim(),
+              disabled: op.busy || !name.trim(),
             })}
           </div>
         </form>
-        {ui.newToken && <S.CopyOnce label="New token" value={ui.newToken} />}
-        {tableOrNote(tokens, tokenCols, "No personal tokens.")}
+        {newToken && <S.CopyOnce label="New token" value={newToken} />}
+        {tableOrNote(tokens, tokenCols, listNote(res, "tokens", "No personal tokens."))}
       </S.RegionPanel>
-
-      <ConnectAgentPanel client={client} onMinted={team.reload} />
-    </div>
+      <ConnectAgentPanel client={client} onMinted={res.reload} />
+    </>
   );
 }

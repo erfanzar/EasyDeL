@@ -14,9 +14,19 @@ from pathlib import Path
 
 import uvicorn
 
-from eyvan.track._store import store_for_uri
+from eyvan.track._store import TrackingStore, store_for_uri
 from eyvan.track.tracker.app import create_tracker_app
 from eyvan.track.tracker.index import TrackingIndex
+
+
+def _open_store(uri: str) -> TrackingStore:
+    """Open a local or GCS tracking store using ambient GCP credentials when needed."""
+    if (value := uri.strip()).startswith("gs://"):
+        from eyvan.storage import default_gcp_token_provider
+        from eyvan.track._gcs import GcsTrackingStore
+
+        return GcsTrackingStore(value, token_provider=default_gcp_token_provider())
+    return store_for_uri(value)
 
 
 def main() -> None:
@@ -34,11 +44,18 @@ def main() -> None:
     if not math.isfinite(args.scan_interval) or args.scan_interval <= 0:
         p.error("--scan-interval must be finite and positive")
     try:
-        store = store_for_uri(args.store)
+        store = _open_store(args.store)
     except ValueError:
         p.error("--store must be a valid gs://, file:// or local tracking root")
     tok = os.environ.get("EYVAN_TRACKER_TOKEN")
-    app = create_tracker_app(store, TrackingIndex(args.db), token=tok, scan_interval_s=args.scan_interval)
+    blocking_initial_scan = not args.store.strip().startswith("gs://")
+    app = create_tracker_app(
+        store,
+        TrackingIndex(args.db),
+        token=tok,
+        scan_interval_s=args.scan_interval,
+        blocking_initial_scan=blocking_initial_scan,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
 
 

@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { ArrowLeft, Eye, EyeOff, GitCompareArrows, Plus, X } from "lucide-react";
+import { ArrowLeft, Eye, EyeOff, GitCompareArrows, X } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import type { CompareChartRun } from "../components/CompareLineChart";
 import { MetaItem, RunStatus } from "../components/TrackingMeta";
@@ -11,29 +11,43 @@ import * as U from "../components/ui";
 import { compareRunColor, formatChartValue, groupMetricKeys, splitMetricKey } from "../lib/metricGrouping";
 import { useThemeMode } from "../lib/useThemeMode";
 import type * as T from "../types";
+import "../styles/analysis.css";
 
 const CompareLineChart = lazy(() =>
   import("../components/CompareLineChart").then((m) => ({ default: m.CompareLineChart })),
 );
 const EMPTY_RUNS: CompareChartRun[] = [];
-const LOWER_BETTER = "loss error kl perplexity ppl latency step_time bpb".split(" ");
-const isLower = (k: string) => {
-  const lo = k.toLowerCase();
-  return LOWER_BETTER.some((t) => lo.includes(t));
-};
+
+/** Same rule the plane uses to put a run in an experiment: explicit link, group, tags, then launch label. */
+const matchesExperiment = (run: T.RunSummary, exp: T.ExperimentRecord) =>
+  run.experiment_id === exp.id ||
+  Boolean(exp.group_filter && run.group === exp.group_filter) ||
+  (exp.tag_filter.length > 0 && exp.tag_filter.every((tag) => run.tags.includes(tag))) ||
+  [exp.id, exp.name].includes(run.experiment?.trim() ?? "");
+
+/** The one experiment every compared run belongs to. Several possible matches give none, not a guess. */
+function sharedExperiment(runs: T.RunSummary[], experiments: T.ExperimentRecord[]) {
+  if (!runs.length) return undefined;
+  const linked = experiments.find((exp) => runs.every((run) => run.experiment_id === exp.id));
+  if (linked) return linked;
+  const matched = experiments.filter((exp) => runs.every((run) => matchesExperiment(run, exp)));
+  return matched.length === 1 ? matched[0] : undefined;
+}
 
 export interface RunComparePageProps {
   runIds: string[];
   onChangeRunIds: (nextIds: string[]) => void;
   compareRuns: (input: T.RunCompareInput, signal: AbortSignal) => Promise<T.RunCompareResponse>;
   loadRuns: (signal: AbortSignal) => Promise<T.RunSummary[]>;
+  /** Supplies the goal and baseline. Without it no metric is marked as better. */
+  loadExperiments?: (signal: AbortSignal) => Promise<T.ExperimentRecord[]>;
   onBack: () => void;
   onOpenRun: (runId: string) => void;
   refreshRevision?: number;
 }
 
 export function RunComparePage(p: RunComparePageProps) {
-  const { runIds, onChangeRunIds, compareRuns, loadRuns, onBack, onOpenRun, refreshRevision = 0 } = p;
+  const { runIds, onChangeRunIds, compareRuns, loadRuns, loadExperiments, onBack, onOpenRun, refreshRevision = 0 } = p;
   const [st, patch] = U.usePatch({
     x: "step",
     smoothing: 0,
@@ -44,6 +58,7 @@ export function RunComparePage(p: RunComparePageProps) {
   });
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
+  const [chosenBaseline, setChosenBaseline] = useState<string | null>(null);
   const theme = useThemeMode();
 
   const idsSig = runIds.join(",");
@@ -53,9 +68,53 @@ export function RunComparePage(p: RunComparePageProps) {
     [idsSig, st.x, compareRuns],
     { enabled: runIds.length > 0, rev: refreshRevision, keep: true },
   );
-  const data = runIds.length > 0 ? cmpRes.data : undefined;
-
-  const comparedRuns = useMemo(() => data?.runs ?? [], [data]);
+  const expRes = U.useQuery((s) => loadExperiments!(s), [loadExperiments], {
+    enabled: Boolean(loadExperiments),
+    rev: refreshRevision,
+    keep: true,
+  });
+  const base = runIds.length > 0 ? cmpRes.data : undefined;
+  const comparedRuns = useMemo(() => base?.runs ?? [], [base]);
+  const experiment = useMemo(() => sharedExperiment(comparedRuns, expRes.data ?? []), [comparedRuns, expRes.data]);
+  const goalKey = experiment?.metric_key ?? null;
+  const lowerIsBetter = experiment?.goal === "min";
+  const goalLogged = Boolean(goalKey && base?.all_keys.includes(goalKey));
+  // The plane picks a limited set of metrics by name, so the goal metric may need its own read.
+  const extraKey = goalLogged && goalKey && !base?.selected_keys.includes(goalKey) ? goalKey : null;
+  const goalRes = U.useQuery(
+    (s) => compareRuns({ runIds: idsSig.split(","), keys: extraKey ? [extraKey] : undefined, x: st.x, points: 300 }, s),
+    [idsSig, st.x, extraKey, compareRuns],
+    { enabled: Boolean(extraKey), rev: refreshRevision, keep: true },
+  );
+  const data = useMemo(() => {
+    const extra = goalRes.data;
+    if (!base || !extraKey || !extra || extra.x !== base.x || !extra.selected_keys.includes(extraKey)) return base;
+    return {
+      ...base,
+      selected_keys: [extraKey, ...base.selected_keys],
+      series_by_key: { ...base.series_by_key, ...extra.series_by_key },
+      metric_summary: [...extra.metric_summary, ...base.metric_summary],
+    };
+  }, [base, extraKey, goalRes.data]);
+  const byId = (id: string | null | undefined) => comparedRuns.find((run) => run.run_id === id);
+  const pinnedBaseline = byId(experiment?.pinned_baseline_run_id);
+  const baseline = byId(chosenBaseline) ?? pinnedBaseline ?? comparedRuns[0];
+  const baselineId = baseline?.run_id;
+  const baselineSource = byId(chosenBaseline)
+    ? "chosen on this page"
+    : pinnedBaseline && experiment
+      ? `set in ${experiment.name}`
+      : "the first run listed";
+  const goalNote =
+    experiment && goalKey && !goalLogged
+      ? `These runs have not logged ${goalKey}, the goal metric of ${experiment.name}, so no value is marked as better.`
+      : experiment && goalKey
+        ? `For ${goalKey}, ${lowerIsBetter ? "lower" : "higher"} is better. This is the goal of ${experiment.name}. Other metrics are not marked as better or worse.`
+        : expRes.error
+          ? "The experiment goal could not be loaded, so no value is marked as better."
+          : loadExperiments && !expRes.data
+            ? null
+            : "No experiment goal covers all of these runs, so no value is marked as better.";
   const chartRunsByKey = useMemo(() => {
     const map = new Map<string, CompareChartRun[]>();
     if (!data) return map;
@@ -99,22 +158,19 @@ export function RunComparePage(p: RunComparePageProps) {
 
   const summaryRows = useMemo(
     () =>
-      (data?.metric_summary ?? []).map((row) => {
-        const lower = isLower(row.key),
-          baseId = comparedRuns[0]?.run_id,
-          baseLatest = baseId ? (row.values[baseId]?.latest ?? null) : null;
-        let winner: string | null = null,
-          best: number | null = null;
-        for (const r of comparedRuns) {
-          const v = row.values[r.run_id]?.latest ?? null;
-          if (v !== null && Number.isFinite(v) && (best === null || (lower ? v < best : v > best))) {
-            best = v;
-            winner = r.run_id;
+      (data?.metric_summary ?? [])
+        .map((row) => {
+          const isGoal = row.key === goalKey,
+            baseLatest = baselineId ? (row.values[baselineId]?.latest ?? null) : null;
+          let best: number | null = null;
+          for (const r of isGoal ? comparedRuns : []) {
+            const v = row.values[r.run_id]?.latest ?? null;
+            if (v !== null && Number.isFinite(v) && (best === null || (lowerIsBetter ? v < best : v > best))) best = v;
           }
-        }
-        return { row, lower, baseLatest, winner };
-      }),
-    [data?.metric_summary, comparedRuns],
+          return { row, isGoal, baseLatest, best };
+        })
+        .sort((a, b) => Number(b.isGoal) - Number(a.isGoal)),
+    [data?.metric_summary, comparedRuns, goalKey, lowerIsBetter, baselineId],
   );
 
   const summaryCols = useMemo<U.DataColumn<(typeof summaryRows)[number]>[]>(
@@ -130,20 +186,31 @@ export function RunComparePage(p: RunComparePageProps) {
               aria-hidden="true"
             />
             {run.name}
+            {run.run_id === baselineId && (
+              <>
+                {" "}
+                <span className="compare-baseline-tag">baseline</span>
+              </>
+            )}
           </>,
-          ({ row, lower, baseLatest, winner }) => {
+          ({ row, isGoal, baseLatest, best }) => {
             const e = row.values[run.run_id],
               latest = e?.latest ?? null,
-              d = idx > 0 && latest !== null && baseLatest !== null ? latest - baseLatest : null;
+              d = run.run_id !== baselineId && latest !== null && baseLatest !== null ? latest - baseLatest : null,
+              won = best !== null && latest === best && comparedRuns.length > 1;
             return (
-              <div
-                className={`compare-metric-cell${winner === run.run_id && comparedRuns.length > 1 ? " compare-cell-winner" : ""}`}
-              >
+              <div className={U.cx("compare-metric-cell", won && "compare-cell-winner")}>
                 <strong>{formatChartValue(latest)}</strong>
-                {d !== null && U.deltaBadge(d, lower, "small")}
+                {won && <span className="compare-best">Best latest value</span>}
+                {d !== null &&
+                  (isGoal ? (
+                    U.deltaBadge(d, lowerIsBetter, "small")
+                  ) : (
+                    <small className="compare-delta">{`${d >= 0 ? "+" : ""}${formatChartValue(d, true)}`}</small>
+                  ))}
                 {e && (e.min !== null || e.max !== null) && (
                   <small className="compare-range">
-                    [{formatChartValue(e.min, true)}..{formatChartValue(e.max, true)}]
+                    {`min ${formatChartValue(e.min, true)}, max ${formatChartValue(e.max, true)}`}
                   </small>
                 )}
               </div>
@@ -153,7 +220,7 @@ export function RunComparePage(p: RunComparePageProps) {
         ),
       ),
     ],
-    [comparedRuns, theme],
+    [comparedRuns, theme, baselineId, lowerIsBetter],
   );
 
   const configCols = useMemo<U.DataColumn<T.RunCompareResponse["config_diff"][number]>[]>(
@@ -191,7 +258,7 @@ export function RunComparePage(p: RunComparePageProps) {
           <GitCompareArrows size={12} aria-hidden="true" /> Comparing {U.plural(runIds.length, "run")}
         </span>
         {data && (
-          <MetaItem label="Shared keys">
+          <MetaItem label="Shared metrics">
             {data.common_keys.length} of {data.all_keys.length}
           </MetaItem>
         )}
@@ -200,7 +267,7 @@ export function RunComparePage(p: RunComparePageProps) {
 
       <U.Panel className="compare-header-panel">
         <div className="compare-top-row">
-          <h2 className="compare-legend-title">Runs in this comparison</h2>
+          <h2 className="compare-legend-title">Runs</h2>
           <div className="compare-add-run">
             {U.srSel(
               "Add run to comparison",
@@ -234,9 +301,15 @@ export function RunComparePage(p: RunComparePageProps) {
                   aria-hidden="true"
                 />
                 {U.tb(run.name, () => onOpenRun(run.run_id), "compare-run-link", { title: `Open ${run.name}` })}
-                {idx === 0 && <span className="compare-baseline-tag">baseline</span>}
                 {run.owner && <span className="compare-run-owner">{run.owner}</span>}
                 <RunStatus status={run.status} />
+                {run.run_id === baselineId ? (
+                  <span className="compare-baseline-tag">baseline</span>
+                ) : (
+                  U.tb("Use as baseline", () => setChosenBaseline(run.run_id), undefined, {
+                    aria: `Use ${run.name} as baseline`,
+                  })
+                )}
                 {U.btn(null, () => setHidden((s) => U.toggleSet(s, run.run_id)), {
                   v: "i",
                   cls: "icon-button-small",
@@ -255,132 +328,34 @@ export function RunComparePage(p: RunComparePageProps) {
               </div>
             );
           })}
-          {!comparedRuns.length && !cmpRes.loading && (
-            <p className="panel-note">
-              <Plus size={12} aria-hidden="true" /> Select at least two runs from the dropdown above or from the Runs
-              table to compare curves, metrics, and hyperparameters.
-            </p>
-          )}
         </div>
+        {baseline && (
+          <div className="compare-basis">
+            <p>{`Baseline: ${baseline.name}, ${baselineSource}.`}</p>
+            {goalNote && <p>{goalNote}</p>}
+          </div>
+        )}
       </U.Panel>
 
       {cmpRes.loading && !data ? (
         <U.LoadingState label="Loading comparison" />
       ) : !runIds.length ? (
         <U.Panel>
-          {U.empty(
-            "No runs selected for comparison",
-            "Pick runs from the dropdown above or check multiple rows on the Runs page.",
-          )}
+          {U.empty("No runs selected for comparison", "Add runs from the list above, or select rows on the Runs page.")}
         </U.Panel>
       ) : (
         data && (
           <>
-            <div className="tracking-toolbar charts-toolbar">
-              <div className="charts-search-wrap">
-                {U.searchBox(
-                  st.q,
-                  (q) => patch({ q }),
-                  "Filter compared metrics",
-                  "Filter metric keys…",
-                  "search-field charts-search-field",
-                )}
-                {U.segmented(
-                  "Metric group filters",
-                  st.grp,
-                  (grp) => patch({ grp }),
-                  [
-                    [
-                      "all",
-                      <>
-                        All <span className="metric-subgroup-count">{data.selected_keys.length}</span>
-                      </>,
-                    ],
-                    ...metricGroups.map(
-                      (g) =>
-                        [
-                          g.id,
-                          <>
-                            {g.label} <span className="metric-subgroup-count">{g.keys.length}</span>
-                          </>,
-                        ] as const,
-                    ),
-                  ],
-                  { cls: "compare-group-chips", itemCls: "metric-subgroup-pill", act: "metric-subgroup-pill-active" },
-                )}
-              </div>
-              <div className="charts-toolbar-controls">
-                {U.sel("X axis", st.x, (x) => patch({ x }), ["step", "time"], { aria: "Comparison X axis" })}
-                {U.emaRange(st.smoothing, (smoothing) => patch({ smoothing }), "Comparison EMA smoothing")}
-              </div>
-            </div>
-
-            {visibleGroups.length ? (
-              <div className="metric-groups-stack">
-                {visibleGroups.map((group) => {
-                  const open = !collapsed[group.id];
-                  return (
-                    <section
-                      key={group.id}
-                      className="run-chart-group"
-                      aria-label={`${group.label} compared metrics`}
-                      data-compare-group={group.id}
-                    >
-                      <div className="run-section-header run-section-accordion">
-                        {U.accordionBtn(open, () => setCollapsed((c) => ({ ...c, [group.id]: open })), group.label, {
-                          count: U.plural(group.keys.length, "key"),
-                        })}
-                      </div>
-                      {open && (
-                        <div className="metric-group-body">
-                          <div className="run-chart-grid">
-                            {group.keys.map((key) => {
-                              const { prefix, leaf } = splitMetricKey(key),
-                                runsForKey = chartRunsByKey.get(key) ?? EMPTY_RUNS;
-                              return U.chartCell(
-                                "",
-                                <>
-                                  {prefix && <span className="chart-key-prefix">{prefix}</span>}
-                                  <span className="chart-key-leaf">{leaf}</span>
-                                </>,
-                                `${runsForKey.length} runs`,
-                                <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
-                                  <CompareLineChart
-                                    metricKey={key}
-                                    runs={runsForKey}
-                                    x={st.x}
-                                    smoothing={st.smoothing}
-                                  />
-                                </Suspense>,
-                                { key, titleAttr: key, metaCls: "chart-mode-tag" },
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </section>
-                  );
-                })}
-              </div>
-            ) : (
-              <U.Panel>
-                {U.empty(
-                  "No matching metrics to overlay",
-                  "Adjust the metric search or group filter to inspect shared series.",
-                )}
-              </U.Panel>
-            )}
-
             {U.region(
               {
-                aria: "Metrics breakdown and delta",
+                aria: "Results",
                 cls: "data-panel",
-                title: "Metrics breakdown and delta",
-                sub: `Latest value, with min and max, compared against ${comparedRuns[0]?.name ?? "the baseline"}`,
+                title: "Results",
+                sub: `Latest value of each metric, with the difference from ${baseline?.name ?? "the baseline"}`,
               },
               U.tbl(summaryRows, summaryCols, ({ row }) => row.key, {
                 cls: "compare-summary-table",
-                empty: ["No scalar summary available", "Selected runs have not logged scalar metrics."],
+                empty: ["No metrics to compare", "These runs have not logged any scalar metrics."],
               }),
             )}
 
@@ -388,8 +363,8 @@ export function RunComparePage(p: RunComparePageProps) {
               {
                 aria: "Hyperparameter and config diff",
                 cls: "data-panel",
-                title: "Config differences",
-                sub: "Flattened config keys side by side for each run",
+                title: "Config",
+                sub: "Config keys side by side for each run",
                 actions: (
                   <label className="compare-diff-toggle">
                     <input
@@ -404,12 +379,109 @@ export function RunComparePage(p: RunComparePageProps) {
               U.tbl(visibleConfig, configCols, (r) => r.key, {
                 rowCls: (r) => (r.differs ? "compare-config-diff-row" : undefined),
                 cls: "compare-config-table",
-                empty:
-                  showOnlyDiffs && data.config_diff.length
-                    ? ["All config keys match", "Uncheck “Only differences” to inspect identical hyperparameters."]
-                    : ["No config logged", "Pass config={...} to eyvan.track.start() to compare hyperparameters."],
+                empty: data.config_diff.length
+                  ? ["All config keys match", "Clear “Only differences” to see them."]
+                  : ["No config logged", "Pass config={...} to eyvan.track.start() to compare settings."],
               }),
             )}
+
+            <section className="compare-charts" aria-label="Charts">
+              <h2>Charts</h2>
+              <div className="tracking-toolbar charts-toolbar">
+                <div className="charts-search-wrap">
+                  {U.searchBox(
+                    st.q,
+                    (q) => patch({ q }),
+                    "Filter compared metrics",
+                    "Filter metric keys…",
+                    "search-field charts-search-field",
+                  )}
+                  {U.segmented(
+                    "Metric group filters",
+                    st.grp,
+                    (grp) => patch({ grp }),
+                    [
+                      [
+                        "all",
+                        <>
+                          All <span className="metric-subgroup-count">{data.selected_keys.length}</span>
+                        </>,
+                      ],
+                      ...metricGroups.map(
+                        (g) =>
+                          [
+                            g.id,
+                            <>
+                              {g.label} <span className="metric-subgroup-count">{g.keys.length}</span>
+                            </>,
+                          ] as const,
+                      ),
+                    ],
+                    { cls: "compare-group-chips", itemCls: "metric-subgroup-pill", act: "metric-subgroup-pill-active" },
+                  )}
+                </div>
+                <div className="charts-toolbar-controls">
+                  {U.sel("X axis", st.x, (x) => patch({ x }), ["step", "time"], { aria: "Comparison X axis" })}
+                  {U.emaRange(st.smoothing, (smoothing) => patch({ smoothing }), "Comparison EMA smoothing")}
+                </div>
+              </div>
+
+              {visibleGroups.length ? (
+                <div className="metric-groups-stack">
+                  {visibleGroups.map((group) => {
+                    const open = !collapsed[group.id];
+                    return (
+                      <section
+                        key={group.id}
+                        className="run-chart-group"
+                        aria-label={`${group.label} compared metrics`}
+                        data-compare-group={group.id}
+                      >
+                        <div className="run-section-header run-section-accordion">
+                          {U.accordionBtn(open, () => setCollapsed((c) => ({ ...c, [group.id]: open })), group.label, {
+                            count: U.plural(group.keys.length, "key"),
+                          })}
+                        </div>
+                        {open && (
+                          <div className="metric-group-body">
+                            <div className="run-chart-grid">
+                              {group.keys.map((key) => {
+                                const { prefix, leaf } = splitMetricKey(key),
+                                  runsForKey = chartRunsByKey.get(key) ?? EMPTY_RUNS;
+                                return U.chartCell(
+                                  "",
+                                  <>
+                                    {prefix && <span className="chart-key-prefix">{prefix}</span>}
+                                    <span className="chart-key-leaf">{leaf}</span>
+                                  </>,
+                                  `${runsForKey.length} runs`,
+                                  <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
+                                    <CompareLineChart
+                                      metricKey={key}
+                                      runs={runsForKey}
+                                      x={st.x}
+                                      smoothing={st.smoothing}
+                                    />
+                                  </Suspense>,
+                                  { key, titleAttr: key, metaCls: "chart-mode-tag" },
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })}
+                </div>
+              ) : (
+                <U.Panel>
+                  {U.empty(
+                    "No matching metrics to overlay",
+                    "Adjust the metric search or group filter to inspect shared series.",
+                  )}
+                </U.Panel>
+              )}
+            </section>
           </>
         )
       )}

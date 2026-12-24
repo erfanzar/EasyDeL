@@ -295,9 +295,7 @@ def test_generator_check_detects_schema_drift_and_passes_clean(tmp_path: Path) -
         ({"CUSTOM_VAR": "eyv_live_token_1234"}, "secret_token_prefix"),
     ],
 )
-def test_secret_scanner_blocks_sensitive_env_names_and_token_prefixes(
-    env: dict[str, str], expected_code: str
-) -> None:
+def test_secret_scanner_blocks_sensitive_env_names_and_token_prefixes(env: dict[str, str], expected_code: str) -> None:
     findings = ak_security.scan_environment_secrets(env)
     assert findings and findings[0]["code"] == expected_code
 
@@ -504,16 +502,12 @@ def test_validate_elarge_document_trainer_constraints_and_rl_satisfaction() -> N
 
     # (d) enabled reward_func hook satisfies; disabled hook does NOT!
     hook_disabled = {
-        "python_hooks": [
-            {"id": "h1", "label": "R", "target": "reward_func", "entrypoint": "my_r:fn", "enabled": False}
-        ]
+        "python_hooks": [{"id": "h1", "label": "R", "target": "reward_func", "entrypoint": "my_r:fn", "enabled": False}]
     }
     assert ak.validate_elarge_document(valid_grpo, runtime=hook_disabled)["valid"] is False
 
     hook_enabled = {
-        "python_hooks": [
-            {"id": "h1", "label": "R", "target": "reward_func", "entrypoint": "my_r:fn", "enabled": True}
-        ]
+        "python_hooks": [{"id": "h1", "label": "R", "target": "reward_func", "entrypoint": "my_r:fn", "enabled": True}]
     }
     assert ak.validate_elarge_document(valid_grpo, runtime=hook_enabled)["valid"] is True
 
@@ -746,9 +740,7 @@ def test_render_elarge_workflow_executes_launcher_with_all_hook_targets(tmp_path
     # Verify AST contains ZERO eval/exec calls!
     tree = ast.parse(launcher_src)
     called_names = {
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert not (called_names & {"eval", "exec", "__import__"})
 
@@ -987,10 +979,10 @@ def test_secret_scanner_covers_hooks_schema_defaults_custom_script_and_extra_dep
     )
     assert any(f["code"] == "secret_token_prefix" and f["path"] == "runtime.custom_setup_script" for f in bad_script_tok)
 
-    bad_script_pem = ak_security.scan_workflow_secrets(
-        runtime={"custom_setup_script": "#!/usr/bin/env bash\ncat <<'K'\n-----BEGIN PRIVATE KEY-----\nabc\nK\n"}
-    )
-    assert any(f["code"] == "secret_token_prefix" and f["path"] == "runtime.custom_setup_script" for f in bad_script_pem)
+    for label in ("PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY"):
+        script = f"#!/usr/bin/env bash\ncat <<'K'\n-----BEGIN {label}-----\nabc\nK\n"
+        findings = ak_security.scan_workflow_secrets(runtime={"custom_setup_script": script})
+        assert any(f["code"] == "secret_token_prefix" and f["path"] == "runtime.custom_setup_script" for f in findings)
 
     benign_script = (
         "#!/usr/bin/env bash\n"

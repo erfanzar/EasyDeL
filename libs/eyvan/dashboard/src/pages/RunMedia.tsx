@@ -114,14 +114,14 @@ function RowFieldCard(p: {
           size: 13,
         })}
         {blob ? (
-          <span className="tracking-row-field-meta">
-            {blob.content_type} · {blob.bytes.toLocaleString()} bytes
-          </span>
+          <div className="tracking-row-field-actions">
+            <span className="tracking-row-field-meta">{blob.content_type}</span>
+            <span className="tracking-row-field-meta">{blob.bytes.toLocaleString()} bytes</span>
+          </div>
         ) : (
           <div className="tracking-row-field-actions">
-            <span className="tracking-row-field-meta">
-              {fmtChars(raw.length)} · {U.plural(raw.split(/\r?\n/).length, "line")}
-            </span>
+            <span className="tracking-row-field-meta">{fmtChars(raw.length)}</span>
+            <span className="tracking-row-field-meta">{U.plural(raw.split(/\r?\n/).length, "line")}</span>
             {isJson &&
               U.rb(
                 <span>{st.rawMode ? "JSON" : "Raw"}</span>,
@@ -141,8 +141,8 @@ function RowFieldCard(p: {
         (blob ? (
           <div className="tracking-row-field-blob">
             {U.rb(
-              `blob · ${blob.content_type}`,
-              () => p.onBlob(blob, `${p.name} · Row #${p.rowNum}`),
+              `Open ${blob.content_type}`,
+              () => p.onBlob(blob, `${p.name}, row #${p.rowNum}`),
               "run-tag blob-chip",
               { aria: `Inspect blob row ${p.rowNum} column ${p.name}` },
             )}
@@ -214,8 +214,9 @@ function RowInspectorDialog(p: {
           <div className="tracking-row-dialog-title">
             <h2>Row #{rowNum}</h2>
             <span className="tracking-row-dialog-badge">Step {table.step ?? "unknown"}</span>
+            <span className="tracking-row-dialog-meta">{p.tableKey}</span>
             <span className="tracking-row-dialog-meta">
-              {p.tableKey} · {pos + 1} / {total.toLocaleString()}
+              {pos + 1} of {total.toLocaleString()}
               {p.filtered ? " matching" : ""}
             </span>
           </div>
@@ -351,7 +352,7 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
       return (
         <td key={j} className="tracking-cell-scalar">
           {U.rb(
-            `blob · ${cell.content_type}`,
+            `Open ${cell.content_type}`,
             (e: MouseEvent) => {
               e.stopPropagation();
               openBlob(cell, "Table blob");
@@ -398,7 +399,7 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
     <div className="page-stack">
       <div className="run-section-header">
         <h3>Tables</h3>
-        <span>Latest immutable snapshot</span>
+        <span>{st.step === "" ? "Latest snapshot" : `Snapshot at step ${st.step}`}</span>
       </div>
       {key ? (
         <section className="run-chart-cell histogram-panel">
@@ -411,10 +412,9 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
               ariaLabel="Table step"
               emptyLabel="Latest"
             />
-            <span>
-              Step {data?.step ?? "unknown"}
-              {data ? ` · ${data.rows.length.toLocaleString()} rows · ${data.columns.length} cols` : ""}
-            </span>
+            <span>Step {data?.step ?? "unknown"}</span>
+            {data && <span>{U.plural(data.rows.length, "row")}</span>}
+            {data && <span>{U.plural(data.columns.length, "column")}</span>}
           </div>
           {tableGate ??
             (data && (
@@ -522,26 +522,30 @@ export function RunMedia(p: MediaLoaders & U.RunSubProps) {
       ) : (
         <>
           <div className="tracking-media-grid">
-            {cards.map(({ item, key: cardKey }, idx) =>
+            {cards.map(({ item, key: cardKey }) =>
               U.chartCell(
-                `m.${String(idx + 1).padStart(2, "0")}`,
+                "",
                 item.key,
-                `step ${item.step ?? "unknown"}`,
+                `Step ${item.step ?? "unknown"}`,
                 <>
                   {U.btn("Open media", () => openBlob(item.blob, item.caption ?? item.key), {
                     aria: `Open media ${item.caption ?? item.key}`,
                   })}
-                  {item.blob.available === false && <p className="run-panel-empty">Media not uploaded · unavailable</p>}
+                  {item.blob.available === false && (
+                    <p className="run-panel-empty">This file was logged but not uploaded.</p>
+                  )}
                   {item.caption && <p className="media-caption">{item.caption}</p>}
-                  <p className="episode-note">
-                    {item.blob.content_type} · {item.blob.bytes.toLocaleString()} bytes
-                  </p>
+                  <div className="chart-readout">
+                    <span>{item.blob.content_type}</span>
+                    <span>{item.blob.bytes.toLocaleString()} bytes</span>
+                  </div>
                 </>,
                 { cls: "histogram-panel", key: cardKey },
               ),
             )}
           </div>
-          {U.pager(st.offset, 100, media.total, (offset) => patch({ offset }), { item: "media", raw: true })}
+          {media.total > 100 &&
+            U.pager(st.offset, 100, media.total, (offset) => patch({ offset }), { item: "media", raw: true })}
         </>
       )}
 

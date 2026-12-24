@@ -13,7 +13,7 @@ import type { StorageStatus } from "../types";
 import { SettingsPage } from "./SettingsPage";
 import { StorageTrackingSettings } from "./StorageTrackingSettings";
 import type { AssistantSettingsClient } from "./AssistantProvidersSettings";
-import type { TeamClient } from "./UsersPage";
+import type { PersonalTokenClient } from "./UsersPage";
 
 afterEach(() => {
   cleanup();
@@ -132,12 +132,7 @@ describe("StorageTrackingSettings", () => {
   });
 
   it("mounts inside SettingsPage for fleet admins", async () => {
-    const teamClient: TeamClient = {
-      listTeamUsers: vi.fn(async () => []),
-      setTeamUserDisabled: vi.fn(),
-      listTeamInvites: vi.fn(async () => []),
-      createTeamInvite: vi.fn(),
-      revokeTeamInvite: vi.fn(),
+    const teamClient: PersonalTokenClient = {
       listTeamTokens: vi.fn(async () => []),
       createTeamToken: vi.fn(),
       revokeTeamToken: vi.fn(),
@@ -166,10 +161,151 @@ describe("StorageTrackingSettings", () => {
         canManageFleet
         defaultOrg="default"
         defaultProject="default"
+        section="storage"
       />,
     );
 
     expect(await screen.findByRole("region", { name: "Storage and experiment tracking" })).toBeDefined();
     expect(await screen.findByText("eyvan_us-central2")).toBeDefined();
+  });
+
+  it("lets fleet admins edit project, auto-create, monitoring, and regional buckets", async () => {
+    const onNotify = vi.fn();
+    let current: StorageStatus = structuredClone(SAMPLE_STORAGE);
+    const updateStorageConfig = vi.fn(async (input) => {
+      const next = structuredClone(current);
+      if (input.clear_project || input.project === null) next.project = null;
+      else if (input.project !== undefined) next.project = input.project;
+      if (input.auto_create !== undefined) next.auto_create = input.auto_create;
+      if (input.clear_monitoring || input.monitoring === null) next.monitoring = null;
+      else if (input.monitoring) {
+        const bucket = input.monitoring.bucket ?? next.monitoring?.bucket ?? "";
+        const location = input.monitoring.location ?? next.monitoring?.location ?? "us-central1";
+        const prefix = (input.monitoring.prefix ?? next.monitoring?.prefix ?? "").replace(/^\/+/, "");
+        next.monitoring = { bucket, location, prefix, uri: prefix ? `gs://${bucket}/${prefix}` : `gs://${bucket}` };
+      }
+      for (const r of input.remove_regions ?? []) delete next.regional[r];
+      for (const [r, b] of Object.entries(input.regional ?? {})) {
+        next.regional[r] = { bucket: String(b), location: r, uri: `gs://${b}` };
+      }
+      next.context = { ...next.context, project: next.project ?? next.context.project };
+      current = next;
+      return structuredClone(current);
+    });
+
+    render(
+      <StorageTrackingSettings
+        client={{
+          getStorageStatus: vi.fn(async () => structuredClone(current)),
+          updateStorageConfig,
+          listRuns: vi.fn(async () => []),
+        }}
+        defaultOrg="default"
+        defaultProject="default"
+        onNotify={onNotify}
+      />,
+    );
+
+    const panel = screen.getByRole("region", { name: "Storage and experiment tracking" });
+    expect(await within(panel).findByDisplayValue("example-project-a")).toBeDefined();
+
+    // Update default project, monitoring settings (including leading slash normalization), and auto-create.
+    fireEvent.change(within(panel).getByLabelText("Default GCP project"), { target: { value: "example-project-b" } });
+    fireEvent.change(within(panel).getByLabelText("Monitoring bucket"), { target: { value: "demo-eu-west4" } });
+    fireEvent.change(within(panel).getByLabelText("Monitoring location"), { target: { value: "europe-west4" } });
+    fireEvent.change(within(panel).getByLabelText("Monitoring prefix"), { target: { value: "/eyvan-tracking" } });
+    fireEvent.click(within(panel).getByLabelText("Auto-create missing regional buckets"));
+    fireEvent.click(within(panel).getByRole("button", { name: "Save storage settings" }));
+
+    await waitFor(() => expect(updateStorageConfig).toHaveBeenCalledTimes(1));
+    expect(updateStorageConfig).toHaveBeenLastCalledWith({
+      project: "example-project-b",
+      auto_create: true,
+      monitoring: { bucket: "demo-eu-west4", location: "europe-west4", prefix: "eyvan-tracking" },
+    });
+    expect(await within(panel).findByText("gs://demo-eu-west4/eyvan-tracking")).toBeDefined();
+    expect(within(panel).getByText("example-project-b")).toBeDefined();
+    expect(within(panel).getByText("Enabled")).toBeDefined();
+
+    // Add a new regional bucket.
+    fireEvent.change(within(panel).getByLabelText("Regional bucket region"), { target: { value: "us-east5" } });
+    fireEvent.change(within(panel).getByLabelText("Regional bucket name"), { target: { value: "demo-east5" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Add bucket" }));
+
+    await waitFor(() => expect(updateStorageConfig).toHaveBeenCalledWith({ regional: { "us-east5": "demo-east5" } }));
+    expect(await within(panel).findByText("demo-east5")).toBeDefined();
+
+    // Edit an existing regional bucket row and save.
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit europe-west4 regional bucket" }));
+    expect((within(panel).getByLabelText("Regional bucket region") as HTMLInputElement).value).toBe("europe-west4");
+    fireEvent.change(within(panel).getByLabelText("Regional bucket name"), { target: { value: "demo-eu-west4" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Update bucket" }));
+    await waitFor(() =>
+      expect(updateStorageConfig).toHaveBeenCalledWith({ regional: { "europe-west4": "demo-eu-west4" } }),
+    );
+    expect(await within(panel).findByText("demo-eu-west4")).toBeDefined();
+
+    // Remove a regional bucket row.
+    fireEvent.click(within(panel).getByRole("button", { name: "Remove us-central2 regional bucket" }));
+    const removal = screen.getByRole("dialog", { name: "Remove the us-central2 bucket?" });
+    expect(removal.textContent).toContain("files stay in Google Cloud");
+    expect(updateStorageConfig).not.toHaveBeenCalledWith({ remove_regions: ["us-central2"] });
+    fireEvent.click(within(removal).getByRole("button", { name: "Remove bucket" }));
+    await waitFor(() => expect(updateStorageConfig).toHaveBeenCalledWith({ remove_regions: ["us-central2"] }));
+    await waitFor(() => expect(within(panel).queryByText("eyvan_us-central2")).toBeNull());
+
+    // Clear monitoring bucket.
+    fireEvent.click(within(panel).getByRole("button", { name: "Clear monitoring bucket" }));
+    const clearing = screen.getByRole("dialog", { name: "Clear the monitoring bucket?" });
+    expect(updateStorageConfig).not.toHaveBeenCalledWith({ clear_monitoring: true });
+    fireEvent.click(within(clearing).getByRole("button", { name: "Clear monitoring" }));
+    await waitFor(() => expect(updateStorageConfig).toHaveBeenCalledWith({ clear_monitoring: true }));
+    expect(await within(panel).findByText(/Not configured/)).toBeDefined();
+    expect(onNotify).toHaveBeenCalledWith("Storage configuration saved");
+  });
+
+  it("keeps unsaved storage settings when a regional bucket is saved", async () => {
+    const next = structuredClone(SAMPLE_STORAGE);
+    next.regional["us-east5"] = { bucket: "new-bucket", uri: "gs://new-bucket", location: "us-east5" };
+    render(
+      <StorageTrackingSettings
+        client={{ getStorageStatus: async () => SAMPLE_STORAGE, updateStorageConfig: async () => next }}
+        defaultOrg="default"
+        defaultProject="default"
+      />,
+    );
+    const project = await screen.findByLabelText<HTMLInputElement>("Default GCP project");
+    await waitFor(() => expect(project.value).toBe("example-project-a"));
+    fireEvent.change(project, { target: { value: "draft-project" } });
+    fireEvent.change(screen.getByLabelText("Regional bucket region"), { target: { value: "us-east5" } });
+    fireEvent.change(screen.getByLabelText("Regional bucket name"), { target: { value: "new-bucket" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add bucket" }));
+    await screen.findByText("new-bucket");
+    expect(project.value).toBe("draft-project");
+  });
+
+  it("surfaces storage config API validation errors without crashing", async () => {
+    const updateStorageConfig = vi.fn(async () => {
+      throw new ApiError("invalid GCP project ID 'BAD!'", 400);
+    });
+
+    render(
+      <StorageTrackingSettings
+        client={{
+          getStorageStatus: vi.fn(async () => SAMPLE_STORAGE),
+          updateStorageConfig,
+          listRuns: vi.fn(async () => []),
+        }}
+        defaultOrg="default"
+        defaultProject="default"
+      />,
+    );
+
+    const panel = screen.getByRole("region", { name: "Storage and experiment tracking" });
+    fireEvent.change(await within(panel).findByLabelText("Default GCP project"), { target: { value: "BAD!" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Save storage settings" }));
+
+    const alert = await within(panel).findByRole("alert");
+    expect(alert.textContent).toContain("invalid GCP project ID");
   });
 });

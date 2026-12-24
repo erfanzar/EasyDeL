@@ -71,6 +71,7 @@ PATCH:inference/deployments/{deployment_id} DELETE:inference/deployments/{deploy
 POST:inference/deployments/{deployment_id}/scale POST:inference/deployments/{deployment_id}/pause \
 POST:inference/deployments/{deployment_id}/resume POST:inference/deployments/{deployment_id}/replicas/{replica_id}/drain
 an operation returning a webhook signing secret or receiver URL ;; webhooks webhooks/{webhook_id}
+an outbound request to a webhook receiver (use dashboard or `eyvan webhook test`) ;; POST:webhooks/{webhook_id}/test
 an interactive browser sign-in ;; \
 assistant/oauth/openrouter/start assistant/oauth/openrouter/callback/{state} assistant/claude-code/login
 a streaming response (use curated tools or JSON routes) ;; \

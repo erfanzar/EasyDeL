@@ -30,6 +30,8 @@ import json
 import pickle
 import typing as tp
 import weakref
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -453,7 +455,9 @@ def _compute_rewards_and_advantages(
         if scale_rewards in ("group", "none"):
             std_rewards = group_std.repeat(generation_factor, axis=0)
         elif scale_rewards == "batch":
-            batch_adv_rewards = jnp.where(row_has_contrast, adv_rewards, jnp.nan) if group_reduction != "sum" else adv_rewards
+            batch_adv_rewards = (
+                jnp.where(row_has_contrast, adv_rewards, jnp.nan) if group_reduction != "sum" else adv_rewards
+            )
             std_rewards = jnp.broadcast_to(jnp.nanstd(batch_adv_rewards), advantages.shape)
         elif scale_rewards == "batch_advantage":
             std_rewards = jnp.broadcast_to(jnp.nanstd(advantages), advantages.shape)
@@ -544,6 +548,17 @@ _COMPLETION_ALIGNED_BATCH_KEYS = (
     "behavior_per_token_logps",
 )
 """GRPO model-batch keys holding one row per completion (swapped row-wise by dynamic sampling)."""
+
+
+@dataclass(slots=True)
+class _SamplingPass:
+    """One set of retries, isolated from evaluation and background rollout workers."""
+
+    trainer: GRPOTrainer
+    holds_runtime: bool = False
+
+
+_SAMPLING_PASS: ContextVar[_SamplingPass | None] = ContextVar("grpo_sampling_pass", default=None)
 
 
 class _ScoredRollout(tp.NamedTuple):
@@ -1327,9 +1342,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 if key == "num_items_in_batch":
                     continue
                 sub[key] = jax.tree_util.tree_map(
-                    lambda leaf, k=key, ps=p_start, pe=p_end, cs=c_start, ce=c_end: _slice_leaf(
-                        k, leaf, ps, pe, cs, ce
-                    ),
+                    lambda leaf, k=key, ps=p_start, pe=p_end, cs=c_start, ce=c_end: _slice_leaf(k, leaf, ps, pe, cs, ce),
                     value,
                 )
             if "completion_mask" in sub:
@@ -2532,7 +2545,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 active_indices = next_active
                 iteration += 1
         finally:
-            if ran_followup_rollout and state is not None:
+            sampling = _SAMPLING_PASS.get()
+            held = sampling is not None and sampling.trainer is self and sampling.holds_runtime
+            if ran_followup_rollout and state is not None and not held:
                 release_runtime = getattr(self, "release_generation_runtime", None)
                 if callable(release_runtime):
                     release_runtime(state=state)
@@ -3414,10 +3429,10 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
 
         1. Calls :meth:`rollout` to draw ``num_generations``
            completions per prompt.
-        2. Computes the reference-model per-token log-probabilities
-           via the compiled :meth:`compute_refmodel_logps`.
-        3. Calls each registered reward function and combines results
-           with the configured weights.
+        2. Scores completions with the registered reward functions and
+           resamples uninformative groups when dynamic sampling is enabled.
+        3. Computes reference and policy log-probabilities, deferring
+           these forwards until after sampling when retries are possible.
         4. Packs prompt/completion ids, masks, advantages, and reward
            breakdown into a JAX-friendly batch.
 
@@ -3437,9 +3452,21 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             if cached is not None:
                 return self._with_behavior_parity_gate(*cached)
 
-        scored = self._generate_and_score_batch(state, batch, is_train)
-        if is_train and bool(getattr(self.arguments, "dynamic_sampling", False)):
-            scored = self._apply_dynamic_sampling(state, batch, scored)
+        dynamic_sampling_enabled = is_train and bool(getattr(self.arguments, "dynamic_sampling", False))
+        sampling = None
+        if dynamic_sampling_enabled and self.arguments.dynamic_sampling_max_attempts > 1:
+            sampling = _SamplingPass(self)
+        token = _SAMPLING_PASS.set(sampling)
+        try:
+            scored = self._generate_and_score_batch(state, batch, is_train)
+            if dynamic_sampling_enabled:
+                scored = self._apply_dynamic_sampling(state, batch, scored)
+        finally:
+            _SAMPLING_PASS.reset(token)
+            if sampling is not None and sampling.holds_runtime:
+                self.release_generation_runtime(state=state)
+        if sampling is not None:
+            scored = self._finalize_deferred_logps(state=state, scored=scored, is_train=is_train)
         if is_train:
             return self._with_behavior_parity_gate(*self._store_buffered_grpo_batch(scored.model_batch, scored.metrics))
         return scored.model_batch, scored.metrics
@@ -3598,15 +3625,17 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         initial_zero = int(zero.sum())
         attempts = 1
         max_attempts = int(self.arguments.dynamic_sampling_max_attempts)
-        completion_key_set = set(_COMPLETION_ALIGNED_BATCH_KEYS)
-        non_swappable_keys = completion_key_set | {
+        min_valid_frac = float(getattr(self.arguments, "dynamic_sampling_min_valid_group_frac", 1.0))
+
+        non_swappable_keys = {
+            *_COMPLETION_ALIGNED_BATCH_KEYS,
             "advantages",
             "num_items_in_batch",
             "behavior_parity_gate",
             "_papo_reward_delta",
         }
 
-        while zero.any() and attempts < max_attempts:
+        while attempts < max_attempts and (num_groups - int(zero.sum())) / num_groups < min_valid_frac:
             check_eyvan_reclaim = getattr(self, "_should_save_eyvan_reclaim_checkpoint", None)
             if callable(check_eyvan_reclaim):
                 raw_step = getattr(state, "step", 0)
@@ -3619,9 +3648,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             candidate_raw_batch = fetch_extra_fn() if use_fresh_prompts else batch
             candidate = self._generate_and_score_batch(state, candidate_raw_batch, True)
             attempts += 1
-            metrics["generation_time"] = float(metrics.get("generation_time", 0.0)) + float(
-                candidate.metrics.get("generation_time", 0.0)
-            )
+            for key in ("generation_time", "rewarding_time", "grouped_comp_time", "filter_time", "preprocessing_time"):
+                if key in candidate.metrics:
+                    metrics[key] = float(metrics.get(key, 0.0)) + float(candidate.metrics[key])
             if (
                 int(candidate.model_batch["completion_ids"].shape[0]) != num_rows
                 or int(candidate.model_batch["prompt_ids"].shape[0]) != num_prompt_groups
@@ -3654,6 +3683,15 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 align_prompts=use_fresh_prompts,
                 sequence_importance_sampling=seq_is_mode,
             )
+            # Never score new completions against a previous attempt's sampling distribution.
+            sampling_logps = aligned_model_batch.get("sampling_per_token_logps")
+            candidate_logps = aligned_cand_batch.get("sampling_per_token_logps")
+            if (sampling_logps is None) != (candidate_logps is None) or (
+                sampling_logps is not None
+                and candidate_logps is not None
+                and sampling_logps.shape != candidate_logps.shape
+            ):
+                continue
             if use_fresh_prompts:
                 prompt_keys_compatible = True
                 prompt_swap_specs: list[tuple[str, int]] = []
@@ -3749,9 +3787,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 advantage_valid_mask=effective_adv_mask,
             )
             if zero.any():
-                keep_rows_bool = match_array_sharding(
-                    advantages, np.repeat(~zero, generation_factor), dtype=jnp.bool_
-                )
+                keep_rows_bool = match_array_sharding(advantages, np.repeat(~zero, generation_factor), dtype=jnp.bool_)
                 advantages = jnp.where(
                     keep_rows_bool.reshape((-1,) + (1,) * (advantages.ndim - 1)),
                     advantages,
@@ -3795,6 +3831,203 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
         metrics["dynamic_sampling/filtered_group_frac"] = int(zero.sum()) / num_groups
         return _ScoredRollout(model_batch, metrics, rewards_per_func, reward_weights)
 
+    def _compute_rollout_logps_and_aux(
+        self,
+        *,
+        state: EasyDeLState,
+        prompt_ids: jax.Array,
+        prompt_mask: jax.Array,
+        completion_ids: jax.Array,
+        completion_mask: jax.Array,
+        completion_attention_mask: jax.Array,
+        scoring_prompt_model_kwargs: dict[str, tp.Any],
+        rollout_logps: jax.Array | None,
+        is_train: bool,
+    ) -> tuple[dict[str, jax.Array], float, float]:
+        """Return completion-aligned scoring tensors and the reference and policy timings."""
+        generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
+        prompt_length = int(prompt_ids.shape[-1])
+        prompt_completion_ids = jnp.concatenate([prompt_ids.repeat(generation_factor, 0), completion_ids], axis=-1)
+        ridmask = prompt_mask.repeat(generation_factor, 0)
+        repeated_prompt_model_kwargs = repeat_prompt_aligned_model_kwargs(
+            scoring_prompt_model_kwargs,
+            generation_factor,
+            prompt_batch_size=prompt_mask.shape[0],
+        )
+        policy_repeated_model_kwargs = normalize_generation_model_kwargs(
+            repeated_prompt_model_kwargs,
+            model_callable=getattr(state.model, "forward", state.model),
+        )
+        prompt_completion_mask = jnp.concatenate([ridmask, completion_attention_mask], -1)
+        old_per_token_logps = None
+
+        with capture_time() as token_logps_time_fn:
+            active_ref_state = state if self._uses_ref_bypass_loop_core() else self.ref_state
+            if active_ref_state is None:
+                # beta == 0: KL term disabled -> skip the reference forward
+                # entirely. The placeholder is never read by the loss.
+                ref_per_token_logps = jnp.zeros(
+                    (completion_ids.shape[0], completion_ids.shape[1]),
+                    dtype=jnp.float32,
+                )
+            else:
+                ref_per_token_logps = self._reference_logps(
+                    active_ref_state,
+                    prompt_completion_ids,
+                    prompt_completion_mask,
+                    repeated_prompt_model_kwargs,
+                    prompt_length,
+                )
+        token_logps_time = token_logps_time_fn()
+        old_token_logps_time = 0.0
+        sampling_topk_indices = None
+        sampling_topk_logps = None
+        sn_bridge_shadow_ids = None
+        sn_bridge_shadow_deltas = None
+        loss_type = getattr(self, "loss_type", getattr(self.arguments, "loss_type", None))
+        needs_sn_bridge = loss_type == "sn_bridge"
+        dppo_divergence_type = getattr(self.arguments, "divergence_type", None) if loss_type == "dppo" else None
+        needs_dppo = dppo_divergence_type is not None
+        needs_dppo_topk = dppo_divergence_type in {"topk_tv", "topk_kl"}
+        needs_esurge_correction = (
+            bool(getattr(self.arguments, "esurge_importance_sampling_correction", False)) and rollout_logps is not None
+        )
+        needs_off_policy_mask = getattr(self.arguments, "off_policy_mask_threshold", None) is not None
+        if needs_sn_bridge:
+            with capture_time() as old_token_logps_time_fn:
+                draw_counter = int(getattr(self, "_sn_bridge_draw_counter", 0))
+                self._sn_bridge_draw_counter = draw_counter + 1
+                seed_val = int(getattr(self.arguments, "seed", 0) or 0)
+                sn_temp = float(
+                    self.arguments.generation_temperature
+                    if getattr(self.arguments, "generation_temperature", None) is not None
+                    else getattr(self.arguments, "temperature", 1.0)
+                )
+                (
+                    old_per_token_logps,
+                    sn_bridge_shadow_ids,
+                    sn_bridge_shadow_deltas,
+                ) = self._call_compute_state_logps_and_sn_bridge_shadows(
+                    state,
+                    prompt_completion_ids,
+                    prompt_completion_mask,
+                    draw_counter,
+                    policy_repeated_model_kwargs,
+                    prompt_length=prompt_length,
+                    num_shadows=int(getattr(self.arguments, "sn_bridge_num_shadows", 8)),
+                    temperature=sn_temp,
+                    seed=seed_val,
+                    logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
+                )
+            old_token_logps_time = old_token_logps_time_fn()
+        elif needs_dppo_topk or self._should_compute_old_per_token_logps(
+            is_train=is_train,
+            needs_dppo=needs_dppo,
+            needs_esurge_correction=needs_esurge_correction,
+            needs_off_policy_mask=needs_off_policy_mask,
+        ):
+            with capture_time() as old_token_logps_time_fn:
+                if needs_dppo_topk:
+                    (
+                        old_per_token_logps,
+                        sampling_topk_indices,
+                        sampling_topk_logps,
+                    ) = self._call_compute_state_logps_and_topk(
+                        state,
+                        prompt_completion_ids,
+                        prompt_completion_mask,
+                        policy_repeated_model_kwargs,
+                        prompt_length=prompt_length,
+                        topk=int(getattr(self.arguments, "divergence_topk", 20)),
+                    )
+                else:
+                    old_per_token_logps = self._call_compute_state_logps(
+                        state,
+                        prompt_completion_ids,
+                        prompt_completion_mask,
+                        policy_repeated_model_kwargs,
+                        prompt_length=prompt_length,
+                        logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
+                    )
+            old_token_logps_time = old_token_logps_time_fn()
+        fields = {"ref_per_token_logps": ref_per_token_logps}
+        if old_per_token_logps is not None:
+            fields["old_per_token_logps"] = old_per_token_logps
+        if sampling_topk_indices is not None and sampling_topk_logps is not None:
+            fields["sampling_topk_indices"] = sampling_topk_indices
+            fields["sampling_topk_logps"] = sampling_topk_logps
+        if sn_bridge_shadow_ids is not None and sn_bridge_shadow_deltas is not None:
+            fields["sn_bridge_shadow_ids"] = sn_bridge_shadow_ids
+            fields["sn_bridge_shadow_deltas"] = sn_bridge_shadow_deltas
+        if is_train and needs_esurge_correction:
+            fields["importance_sampling_ratio"] = self._esurge_importance_sampling_ratio(
+                old_per_token_logps, rollout_logps, completion_mask
+            )
+            if self._accepts_batch_key("behavior_per_token_logps"):
+                fields["behavior_per_token_logps"] = jnp.asarray(rollout_logps, dtype=jnp.float32)
+        return fields, token_logps_time, old_token_logps_time
+
+    @staticmethod
+    def _icepop_metrics(
+        completion_mask: jax.Array | np.ndarray, importance_sampling_ratio: jax.Array | np.ndarray
+    ) -> tuple[dict[str, float], np.ndarray]:
+        """Measure finite ratios over active tokens for both sequence and token correction."""
+        mask = np.asarray(jax.device_get(completion_mask)) > 0
+        ratios = np.asarray(jax.device_get(importance_sampling_ratio), dtype=np.float32)
+        if ratios.ndim == 1 and mask.ndim == 2 and ratios.shape[0] == mask.shape[0]:
+            ratios = ratios[:, None]
+        active = np.broadcast_to(ratios, mask.shape)[mask]
+        active = active[np.isfinite(active)]
+        return {
+            "rl/icepop_ratio_mean": float(np.mean(active)) if active.size else 0.0,
+            "rl/icepop_ratio_max": float(np.max(active)) if active.size else 0.0,
+            "rl/icepop_masked_frac": float(np.mean(active == 0.0)) if active.size else 0.0,
+        }, active
+
+    def _finalize_deferred_logps(
+        self,
+        *,
+        state: EasyDeLState,
+        scored: _ScoredRollout,
+        is_train: bool,
+    ) -> _ScoredRollout:
+        """Compute deferred reference/policy log-probs once on the final dynamic-sampled batch."""
+        model_batch = dict(scored.model_batch)
+        if model_batch.get("ref_per_token_logps") is not None:
+            return scored
+        metrics = dict(scored.metrics)
+        prompt_ids = model_batch["prompt_ids"]
+        prompt_mask = model_batch["prompt_mask"]
+        completion_ids = model_batch["completion_ids"]
+        completion_mask = model_batch["completion_mask"]
+        completion_attention_mask = model_batch.get("completion_attention_mask")
+        if completion_attention_mask is None:
+            completion_attention_mask = self._make_attn_mask(completion_ids)
+        rollout_logps = model_batch.get("sampling_per_token_logps")
+        fields, token_logps_time, old_token_logps_time = self._compute_rollout_logps_and_aux(
+            state=state,
+            prompt_ids=prompt_ids,
+            prompt_mask=prompt_mask,
+            completion_ids=completion_ids,
+            completion_mask=completion_mask,
+            completion_attention_mask=completion_attention_mask,
+            scoring_prompt_model_kwargs=extract_generation_model_kwargs(model_batch),
+            rollout_logps=rollout_logps,
+            is_train=is_train,
+        )
+        model_batch.update({key: self._all_gather(value) for key, value in fields.items()})
+        if rollout_logps is None and "old_per_token_logps" in fields:
+            model_batch["sampling_per_token_logps"] = model_batch["old_per_token_logps"]
+        if "importance_sampling_ratio" in fields:
+            icepop, _ = self._icepop_metrics(completion_mask, model_batch["importance_sampling_ratio"])
+            metrics.update(icepop)
+        metrics["token_logps_time"] = token_logps_time
+        metrics["old_token_logps_time"] = old_token_logps_time
+        metrics["preprocessing_time"] = float(metrics.get("preprocessing_time", 0.0)) + (
+            token_logps_time + old_token_logps_time
+        )
+        return _ScoredRollout(model_batch, metrics, scored.rewards_per_func, scored.reward_weights)
+
     def _generate_and_score_batch(
         self,
         state: EasyDeLState,
@@ -3833,6 +4066,18 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             )
 
             rollout_step = int(jax.device_get(state.step)) if is_train and self._toggle_enabled() else None
+            sampling = _SAMPLING_PASS.get()
+            defer_logps = is_train and sampling is not None and sampling.trainer is self
+            rollout_extra_kwargs = {}
+            if defer_logps and sampling is not None:
+                # Custom rollout implementations may not expose runtime ownership.
+                if not sampling.holds_runtime:
+                    with contextlib.suppress(TypeError, ValueError):
+                        sampling.holds_runtime = (
+                            "release_runtime_after_generation" in inspect.signature(self.rollout).parameters
+                        )
+                if sampling.holds_runtime:
+                    rollout_extra_kwargs["release_runtime_after_generation"] = False
             with capture_time() as generation_time_fn:
                 results = self.rollout(
                     input_ids=prompt_ids,
@@ -3843,6 +4088,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                     shard_inputs=False,  # Already sharded
                     all_gather=False,  # We'll handle gathering ourselves
                     config_overrides=self._generation_config_overrides_for_phase(is_train, step=rollout_step),
+                    **rollout_extra_kwargs,
                 )
                 toggle_constrained = self._toggle_budget_active(rollout_step)
                 if toggle_constrained and not self.supports_dynamic_sequence_buckets():
@@ -3900,8 +4146,6 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 raise ValueError(
                     "Group-relative rewards require at least two completions per prompt. Check num_generations."
                 )
-            prompt_length = int(prompt_ids.shape[-1])
-            prompt_completion_ids = jnp.concatenate([prompt_ids.repeat(generation_factor, 0), completion_ids], axis=-1)
             difficulty_weights = None
             difficulty_key = getattr(self.arguments, "difficulty_key", None)
             if getattr(self.arguments, "difficulty_loss_weight", False) and difficulty_key is not None:
@@ -3911,118 +4155,23 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 if difficulty_values is not None:
                     difficulty_weights = jnp.asarray(difficulty_values, dtype=jnp.float32).reshape(-1)
                     difficulty_weights = difficulty_weights.repeat(generation_factor, axis=0)
-            ridmask = prompt_mask.repeat(generation_factor, 0)
-            repeated_prompt_model_kwargs = repeat_prompt_aligned_model_kwargs(
-                scoring_prompt_model_kwargs,
-                generation_factor,
-                prompt_batch_size=prompt_mask.shape[0],
-            )
-            policy_repeated_model_kwargs = normalize_generation_model_kwargs(
-                repeated_prompt_model_kwargs,
-                model_callable=getattr(state.model, "forward", state.model),
-            )
-            prompt_completion_mask = jnp.concatenate([ridmask, completion_attention_mask], -1)
-            old_per_token_logps = None
-
-            with capture_time() as token_logps_time_fn:
-                active_ref_state = state if self._uses_ref_bypass_loop_core() else self.ref_state
-                if active_ref_state is None:
-                    # beta == 0: KL term disabled -> skip the reference forward
-                    # entirely. The placeholder is never read by the loss.
-                    ref_per_token_logps = jnp.zeros(
-                        (completion_ids.shape[0], completion_ids.shape[1]),
-                        dtype=jnp.float32,
-                    )
-                else:
-                    ref_per_token_logps = self._reference_logps(
-                        active_ref_state,
-                        prompt_completion_ids,
-                        prompt_completion_mask,
-                        repeated_prompt_model_kwargs,
-                        prompt_length,
-                    )
-            token_logps_time = token_logps_time_fn()
-            old_token_logps_time = 0.0
-            sampling_topk_indices = None
-            sampling_topk_logps = None
-            sn_bridge_shadow_ids = None
-            sn_bridge_shadow_deltas = None
-            loss_type = getattr(self, "loss_type", getattr(self.arguments, "loss_type", None))
-            needs_sn_bridge = loss_type == "sn_bridge"
-            dppo_divergence_type = getattr(self.arguments, "divergence_type", None) if loss_type == "dppo" else None
-            needs_dppo = dppo_divergence_type is not None
-            needs_dppo_topk = dppo_divergence_type in {"topk_tv", "topk_kl"}
             rollout_logps = getattr(results, "sampling_per_token_logps", None)
-            needs_esurge_correction = (
-                bool(getattr(self.arguments, "esurge_importance_sampling_correction", False))
-                and rollout_logps is not None
-            )
-            needs_off_policy_mask = getattr(self.arguments, "off_policy_mask_threshold", None) is not None
-            if needs_sn_bridge:
-                with capture_time() as old_token_logps_time_fn:
-                    draw_counter = int(getattr(self, "_sn_bridge_draw_counter", 0))
-                    self._sn_bridge_draw_counter = draw_counter + 1
-                    seed_val = int(getattr(self.arguments, "seed", 0) or 0)
-                    sn_temp = float(
-                        self.arguments.generation_temperature
-                        if getattr(self.arguments, "generation_temperature", None) is not None
-                        else getattr(self.arguments, "temperature", 1.0)
-                    )
-                    (
-                        old_per_token_logps,
-                        sn_bridge_shadow_ids,
-                        sn_bridge_shadow_deltas,
-                    ) = self._call_compute_state_logps_and_sn_bridge_shadows(
-                        state,
-                        prompt_completion_ids,
-                        prompt_completion_mask,
-                        draw_counter,
-                        policy_repeated_model_kwargs,
-                        prompt_length=prompt_length,
-                        num_shadows=int(getattr(self.arguments, "sn_bridge_num_shadows", 8)),
-                        temperature=sn_temp,
-                        seed=seed_val,
-                        logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
-                    )
-                old_token_logps_time = old_token_logps_time_fn()
-            elif needs_dppo_topk or self._should_compute_old_per_token_logps(
-                is_train=is_train,
-                needs_dppo=needs_dppo,
-                needs_esurge_correction=needs_esurge_correction,
-                needs_off_policy_mask=needs_off_policy_mask,
-            ):
-                with capture_time() as old_token_logps_time_fn:
-                    if needs_dppo_topk:
-                        (
-                            old_per_token_logps,
-                            sampling_topk_indices,
-                            sampling_topk_logps,
-                        ) = self._call_compute_state_logps_and_topk(
-                            state,
-                            prompt_completion_ids,
-                            prompt_completion_mask,
-                            policy_repeated_model_kwargs,
-                            prompt_length=prompt_length,
-                            topk=int(getattr(self.arguments, "divergence_topk", 20)),
-                        )
-                    else:
-                        old_per_token_logps = self._call_compute_state_logps(
-                            state,
-                            prompt_completion_ids,
-                            prompt_completion_mask,
-                            policy_repeated_model_kwargs,
-                            prompt_length=prompt_length,
-                            logprob_vocab_chunk_size=self.arguments.logprob_vocab_chunk_size,
-                        )
-                old_token_logps_time = old_token_logps_time_fn()
-            importance_sampling_ratio = None
-            behavior_per_token_logps = None
-            if is_train and needs_esurge_correction:
-                importance_sampling_ratio = self._esurge_importance_sampling_ratio(
-                    old_per_token_logps, rollout_logps, completion_mask
+            if defer_logps:
+                logp_fields = {}
+                token_logps_time = 0.0
+                old_token_logps_time = 0.0
+            else:
+                logp_fields, token_logps_time, old_token_logps_time = self._compute_rollout_logps_and_aux(
+                    state=state,
+                    prompt_ids=prompt_ids,
+                    prompt_mask=prompt_mask,
+                    completion_ids=completion_ids,
+                    completion_mask=completion_mask,
+                    completion_attention_mask=completion_attention_mask,
+                    scoring_prompt_model_kwargs=scoring_prompt_model_kwargs,
+                    rollout_logps=rollout_logps,
+                    is_train=is_train,
                 )
-                # Rollout-engine sampling log-probs feed the off-policy contract and diagnostics.
-                behavior_per_token_logps = jnp.asarray(rollout_logps, dtype=jnp.float32)
 
             raw_completions_text = self._coerce_generation_texts(
                 results.raw_text,
@@ -4205,23 +4354,9 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             completion_ids = self._all_gather(completion_ids)
             completion_mask = self._all_gather(completion_mask)
             completion_attention_mask = self._all_gather(completion_attention_mask)
-            ref_per_token_logps = self._all_gather(ref_per_token_logps)
-            if old_per_token_logps is not None:
-                old_per_token_logps = self._all_gather(old_per_token_logps)
+            logp_fields = {key: self._all_gather(value) for key, value in logp_fields.items()}
             if rollout_logps is not None:
                 rollout_logps = self._all_gather(rollout_logps)
-            if importance_sampling_ratio is not None:
-                importance_sampling_ratio = self._all_gather(importance_sampling_ratio)
-            if behavior_per_token_logps is not None:
-                behavior_per_token_logps = self._all_gather(behavior_per_token_logps)
-            if sampling_topk_indices is not None:
-                sampling_topk_indices = self._all_gather(sampling_topk_indices)
-            if sampling_topk_logps is not None:
-                sampling_topk_logps = self._all_gather(sampling_topk_logps)
-            if sn_bridge_shadow_ids is not None:
-                sn_bridge_shadow_ids = self._all_gather(sn_bridge_shadow_ids)
-            if sn_bridge_shadow_deltas is not None:
-                sn_bridge_shadow_deltas = self._all_gather(sn_bridge_shadow_deltas)
             rewards_per_func = self._all_gather(rewards_per_func)
             if difficulty_weights is not None:
                 difficulty_weights = self._all_gather(difficulty_weights)
@@ -4270,7 +4405,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                         completion_ids = completion_ids[selected_indices]
                         completion_mask = completion_mask[selected_indices]
                         completion_attention_mask = completion_attention_mask[selected_indices]
-                        ref_per_token_logps = ref_per_token_logps[selected_indices]
+                        logp_fields = {key: value[selected_indices] for key, value in logp_fields.items()}
                         rewards_per_func = rewards_per_func[selected_indices]
                         if discarded_rows is not None:
                             discarded_rows = discarded_rows[selected_indices]
@@ -4282,22 +4417,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                                 jnp.nan,
                                 rewards_per_func,
                             )
-                        if old_per_token_logps is not None:
-                            old_per_token_logps = old_per_token_logps[selected_indices]
                         if rollout_logps is not None:
                             rollout_logps = rollout_logps[selected_indices]
-                        if importance_sampling_ratio is not None:
-                            importance_sampling_ratio = importance_sampling_ratio[selected_indices]
-                        if behavior_per_token_logps is not None:
-                            behavior_per_token_logps = behavior_per_token_logps[selected_indices]
-                        if sampling_topk_indices is not None:
-                            sampling_topk_indices = sampling_topk_indices[selected_indices]
-                        if sampling_topk_logps is not None:
-                            sampling_topk_logps = sampling_topk_logps[selected_indices]
-                        if sn_bridge_shadow_ids is not None:
-                            sn_bridge_shadow_ids = sn_bridge_shadow_ids[selected_indices]
-                        if sn_bridge_shadow_deltas is not None:
-                            sn_bridge_shadow_deltas = sn_bridge_shadow_deltas[selected_indices]
                         if difficulty_weights is not None:
                             difficulty_weights = difficulty_weights[selected_indices]
                         generation_factor = completion_ids.shape[0] // max(prompt_mask.shape[0], 1)
@@ -4347,7 +4468,7 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             completion_mask=completion_mask,
             completion_attention_mask=completion_attention_mask,
             finish_reasons=effective_finish_reasons,
-            importance_sampling_ratio=importance_sampling_ratio,
+            importance_sampling_ratio=logp_fields.get("importance_sampling_ratio"),
         )
         metrics_dict: dict[str, float | int | str] = {
             "reward_mean": _host_mean_float(jnp.nanmean(logged_rewards, -1)),
@@ -4381,9 +4502,11 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
                 completion_length=completion_length,
                 completion_mask=completion_mask,
                 ref_per_token_logps=(
-                    ref_per_token_logps if (self.ref_state is not None or self._uses_ref_bypass_loop_core()) else None
+                    logp_fields.get("ref_per_token_logps")
+                    if (self.ref_state is not None or self._uses_ref_bypass_loop_core())
+                    else None
                 ),
-                old_per_token_logps=old_per_token_logps,
+                old_per_token_logps=logp_fields.get("old_per_token_logps"),
                 rollout_logps=rollout_logps,
                 truncated_flags=truncated_flags,
                 generation_factor=generation_factor,
@@ -4413,29 +4536,17 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
             "completion_ids": completion_ids,
             "completion_mask": completion_mask,
             "completion_attention_mask": completion_attention_mask,
-            "ref_per_token_logps": ref_per_token_logps,
             "advantages": advantages,
             "num_items_in_batch": jnp.sum(completion_mask),
             **scoring_prompt_model_kwargs,
+            **logp_fields,
         }
-        if importance_sampling_ratio is not None:
-            model_batch["importance_sampling_ratio"] = importance_sampling_ratio
-        if old_per_token_logps is not None:
-            model_batch["old_per_token_logps"] = old_per_token_logps
         if rollout_logps is not None:
             model_batch["sampling_per_token_logps"] = rollout_logps
-        elif old_per_token_logps is not None:
-            model_batch["sampling_per_token_logps"] = old_per_token_logps
-        if sampling_topk_indices is not None and sampling_topk_logps is not None:
-            model_batch["sampling_topk_indices"] = sampling_topk_indices
-            model_batch["sampling_topk_logps"] = sampling_topk_logps
-        if sn_bridge_shadow_ids is not None and sn_bridge_shadow_deltas is not None:
-            model_batch["sn_bridge_shadow_ids"] = sn_bridge_shadow_ids
-            model_batch["sn_bridge_shadow_deltas"] = sn_bridge_shadow_deltas
+        elif "old_per_token_logps" in logp_fields:
+            model_batch["sampling_per_token_logps"] = logp_fields["old_per_token_logps"]
         if difficulty_weights is not None:
             model_batch["difficulty_weights"] = difficulty_weights
-        if behavior_per_token_logps is not None and self._accepts_batch_key("behavior_per_token_logps"):
-            model_batch["behavior_per_token_logps"] = behavior_per_token_logps
         if discarded_rows is not None:
             model_batch, discard_metrics = _apply_discarded_groups(
                 model_batch,
@@ -4501,23 +4612,8 @@ class GRPOTrainer(AsyncRolloutMixin, Trainer):
 
         active_is_ratios: np.ndarray | None = None
         if importance_sampling_ratio is not None:
-            comp_mask_bool = np.asarray(jax.device_get(completion_mask), dtype=np.float32) > 0
-            ratio_np = np.asarray(jax.device_get(importance_sampling_ratio), dtype=np.float32)
-            if ratio_np.ndim == 1 and comp_mask_bool.ndim == 2 and ratio_np.shape[0] == comp_mask_bool.shape[0]:
-                ratio_np = ratio_np[:, None]
-            if ratio_np.shape != comp_mask_bool.shape:
-                ratio_np = np.broadcast_to(ratio_np, comp_mask_bool.shape)
-            active_vals = ratio_np[comp_mask_bool]
-            finite_active = active_vals[np.isfinite(active_vals)]
-            active_is_ratios = finite_active
-            if finite_active.size > 0:
-                health["rl/icepop_ratio_mean"] = float(np.mean(finite_active))
-                health["rl/icepop_ratio_max"] = float(np.max(finite_active))
-                health["rl/icepop_masked_frac"] = float(np.mean(finite_active == 0.0))
-            else:
-                health["rl/icepop_ratio_mean"] = 0.0
-                health["rl/icepop_ratio_max"] = 0.0
-                health["rl/icepop_masked_frac"] = 0.0
+            icepop, active_is_ratios = self._icepop_metrics(completion_mask, importance_sampling_ratio)
+            health.update(icepop)
 
         return health, truncated_flags, active_is_ratios
 

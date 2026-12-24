@@ -39,9 +39,6 @@
 .log-jump-bottom {
   position: absolute;
 }
-.stage-ticks {
-  gap: 4px;
-}
 .stage-node .stage-link {
   flex: 1;
 }
@@ -118,7 +115,6 @@
 .log-progress-fill {
   background: var(--ok);
 }
-.stage-ticks > .stage-tick-done,
 .timeline-success .timeline-marker {
   background: var(--ok);
 }
@@ -252,21 +248,16 @@
 .log-line time {
   font-size: var(--text-3xs);
 }
-.stage-now strong {
-  font-size: var(--text-md);
-}
 :is(.budget-amount-row, .large-budget-value) strong {
   font-size: var(--text-xl);
 }
 .activity-warning {
   background: var(--amber);
 }
-.timeline-warning .timeline-marker,
-.stage-notable-heavy > span:first-child {
+.timeline-warning .timeline-marker {
   background: var(--amber);
 }
-.activity-info,
-.stage-ticks > .stage-tick-active {
+.activity-info {
   background: var(--accent);
 }
 .log-component-pill {
@@ -364,9 +355,6 @@
   color: var(--accent-fg);
   cursor: pointer;
 }
-.workloads-table .table-progress {
-  align-items: stretch;
-}
 .workloads-table time {
   color: var(--text-muted);
 }
@@ -401,9 +389,6 @@
 .log-notice-error {
   color: var(--red);
 }
-.stage-now-failed strong {
-  color: var(--red);
-}
 .timeline-critical .timeline-heading strong {
   color: var(--red);
 }
@@ -416,12 +401,8 @@
 .activity-critical {
   background: var(--red);
 }
-.stage-ticks > .stage-tick-failed,
 .timeline-critical .timeline-marker {
   background: var(--red);
-}
-.stage-notable > span:nth-child(2) {
-  color: var(--text-muted);
 }
 .log-copy-row {
   width: 22px;
@@ -432,12 +413,8 @@
 .stage-node .stage-duration-heavy > span {
   color: var(--amber);
 }
-.stage-node .stage-duration > span,
-.stage-notable > span:last-child {
+.stage-node .stage-duration > span {
   color: var(--text-soft);
-}
-.stage-notable-heavy > span:last-child {
-  color: var(--amber);
 }
 @media (max-width: 1280px) {
   .stage-node:nth-child(4n) .stage-link {
@@ -493,7 +470,6 @@
 .detail-body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  container-type: inline-size;
 }
 .detail-block {
   display: flex;
@@ -514,11 +490,6 @@
   font-size: var(--fs-4);
   font-weight: var(--fw-semibold);
   color: var(--text-1);
-}
-.detail-block-head p {
-  margin: 2px 0 0;
-  font-size: var(--fs-2);
-  color: var(--text-2);
 }
 .detail-block .definition-grid {
   display: grid;
@@ -554,9 +525,6 @@
   border-bottom: 0;
   padding: var(--space-1) 0;
 }
-.detail-block .code-block {
-  margin: 0;
-}
 .detail-block > .resource-row-detail,
 .detail-block .panel-note {
   padding: 0;
@@ -590,12 +558,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.stage-now {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0 var(--space-2);
-}
 .log-footer-counts {
   display: inline-flex;
   flex-wrap: wrap;
@@ -614,4 +576,106 @@
     padding-left: 0;
     border-left: 0;
   }
+}
+/* The page is the container: an element cannot answer its own container query. */
+.workload-detail {
+  container-type: inline-size;
+}
+.workload-detail .detail-title-row h2 {
+  overflow: visible;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.stage-node .stage-note {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.stage-bar-note-only {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.workload-waiting-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+}
+.workload-waiting-body > :is(.runtime-list, .table-scroll, .error-card) {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.workload-waiting-cause {
+  margin: 0;
+  color: var(--text-1);
+  font-size: var(--fs-4);
+  line-height: var(--lh-body);
+}
+.workload-waiting .sentence {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.workload-waiting .sentence::first-letter {
+  text-transform: uppercase;
+}
+.workload-waiting td {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.workload-command {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.workload-command-summary {
+  margin: 0;
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  overflow-wrap: anywhere;
+}
+.workload-command-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.workload-code {
+  max-height: 360px;
+  margin: 0;
+  padding: var(--space-3);
+  overflow: auto;
+  border-radius: var(--radius-2);
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font-family: var(--mono);
+  font-size: var(--fs-2);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.workload-code:focus-visible,
+.system-labels summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.workload-file {
+  margin: 0;
+}
+.workload-file figcaption {
+  margin-bottom: var(--space-1);
+  color: var(--text-2);
+  font-size: var(--fs-1);
+}
+.system-labels summary {
+  width: fit-content;
+  color: var(--text-2);
+  font-size: var(--fs-2);
+  cursor: pointer;
+}
+.system-labels .runtime-list dt {
+  overflow-wrap: anywhere;
 }

@@ -161,7 +161,7 @@ export function TeamNotesPanel({
             () => setOpen((v) => !v),
             <>
               <MessageSquare size={14} aria-hidden="true" />
-              <span className="metric-group-title">Team notes &amp; breakdowns</span>
+              <span className="metric-group-title">Team notes</span>
             </>,
             { cls: "metric-group-toggle collab-notes-toggle", count },
           )
@@ -169,8 +169,8 @@ export function TeamNotesPanel({
           <div className="collab-notes-heading">
             <MessageSquare size={15} aria-hidden="true" />
             <div>
-              <h2>Team notes &amp; breakdowns</h2>
-              <p>Observations, ablations, and metric references shared with collaborators</p>
+              <h2>Team notes</h2>
+              <p>Observations and metric references shared with collaborators</p>
             </div>
             <span className="panel-header-count">
               {count} {count === 1 ? "note" : "notes"}
@@ -190,7 +190,7 @@ export function TeamNotesPanel({
                 <span className="sr-only">Add team note</span>
                 <textarea
                   rows={2}
-                  placeholder="Log an observation, hypothesis, or breakdown…"
+                  placeholder="What did you see, and at which step?"
                   value={st.body}
                   disabled={st.submitting}
                   onChange={(e) => patch({ body: e.target.value })}
@@ -244,7 +244,7 @@ export function TeamNotesPanel({
               Loading notes…
             </p>
           ) : notes.length === 0 ? (
-            <p className="panel-note">No team notes yet. Share findings or pin a metric checkpoint above.</p>
+            <p className="panel-note">No notes yet.</p>
           ) : (
             <ul className="collab-note-list">
               {notes.map((note) => {

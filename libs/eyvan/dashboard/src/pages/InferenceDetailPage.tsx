@@ -7,16 +7,19 @@ import "../styles/evals-inference.css";
 import * as Ic from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { ActionMenu } from "../components/ActionMenu";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { serializeYaml } from "../components/easydel/yamlSync";
 import { InferenceDeploymentDrawer } from "../components/InferenceDeploymentDrawer";
+import { unwrapElarge, yamlFields } from "../components/inferenceDeploymentForm";
 import { InferenceLifecycleApproval, type LifecycleAccess } from "../components/InferenceLifecycleApproval";
 import { InferencePlaygroundDrawer } from "../components/InferencePlaygroundDrawer";
 import * as S from "../components/ui";
-import { formatDateTime } from "../lib/format";
+import { formatDateTime, formatMesh } from "../lib/format";
+import { eventLabel } from "../lib/status";
 import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
-import { CopyValue, DEPLOY_TONE, fmtCtx, Pairs, type PairItem, unwrapElarge } from "./InferencePage";
+import { capacityLabel, CopyValue, deploymentBadge, fmtCtx, Pairs, type PairItem } from "./InferencePage";
 
 export interface InferenceDetailPageProps {
   deploymentId: string;
@@ -68,7 +71,7 @@ type SparkSpec = [
 const DECISION_COLS = S.cols<T.InferenceDecisionRecord>([
   ["seq", "#", (d) => d.sequence, "numeric"],
   ["time", "Time", (d) => formatDateTime(d.decided_at)],
-  ["kind", "Decision", (d) => <span className="mono">{d.kind}</span>],
+  ["kind", "Decision", (d) => eventLabel(d.kind)],
   ["reps", "Replicas", (d) => `${d.from_replicas} → ${d.to_replicas}`, "tabular"],
   [
     "rep",
@@ -223,6 +226,8 @@ export function InferenceDetailPage(p: InferenceDetailPageProps) {
   );
 }
 
+type ConfirmKind = "rotate" | "pause" | "delete";
+
 function DeploymentView(
   p: InferenceDetailPageProps & {
     detail: T.InferenceDeploymentDetailResponse;
@@ -244,8 +249,7 @@ function DeploymentView(
     busyKey: null as string | null,
     revealed: null as string | null,
     rotated: null as string | null,
-    modal: null as null | "edit" | "playground" | "rotate" | "delete" | { desired: string; min: string; max: string },
-    shapes: [] as T.AvailableShape[],
+    modal: null as null | "edit" | "playground" | ConfirmKind | { desired: string; min: string; max: string },
   });
   const [, copy] = S.useCopied(p.onNotify);
   const pageAct = useAsyncAction();
@@ -262,8 +266,9 @@ function DeploymentView(
   const { engine_spec: ep, capacity_policy: cp, autoscale_policy: ap, drain_policy: dp, router_policy: rp } = dep;
   const telemetry = detail.telemetry_history ?? [];
   const innerE = unwrapElarge(ep.elarge_config);
-  const dims = S.asMap(innerE.sharding).axis_dims;
-  const axisDims = Array.isArray(dims) ? (dims as unknown[]) : null;
+  const { axis_dims: axisDims, axis_names: axisNames } = S.asMap(innerE.sharding);
+  // The eLarge config wins over the stored engine fields when a replica starts.
+  const yaml = yamlFields(ep.elarge_config);
   const bv = S.asMap(S.asMap(innerE.base_config).values);
   const kernelMeta = [bv.attn_mechanism, bv.moe_method].filter((v): v is string => typeof v === "string").join(", ");
   const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:8080";
@@ -272,8 +277,7 @@ function DeploymentView(
   const envEntries = Object.entries(ep.environment);
   const booting = sm.warming_replicas + sm.provisioning_replicas;
   const scaleForm = direct && st.modal && typeof st.modal === "object" ? st.modal : null;
-  const isDelete = st.modal === "delete";
-  const capLabel = `${cp.capacity_class === "on_demand" ? "On-demand" : "Spot"}${cp.spot_strict ? ", strict" : ""}`;
+  const capLabel = capacityLabel(cp);
   const exec = (key: string, fn: () => Promise<unknown>, ok: string, err: string, reload = true, act = pageAct) => {
     patchSt({ busyKey: key });
     void act
@@ -285,7 +289,7 @@ function DeploymentView(
       }, err)
       .finally(() => patchSt({ busyKey: null }));
   };
-  const openConfirm = (kind: "rotate" | "delete") => {
+  const openConfirm = (kind: ConfirmKind) => {
     confirmAct.clearError();
     patchSt({ modal: kind });
   };
@@ -306,9 +310,49 @@ function DeploymentView(
       "Scale request failed",
     );
   };
-  const runConfirm = () =>
-    isDelete
-      ? exec(
+  const confirms = {
+    rotate: {
+      title: `Rotate API key for ${dep.slug}`,
+      consequence:
+        "The current key stops working at /inference/v1 immediately. New replicas get the new key automatically.",
+      confirmLabel: "Rotate key",
+      onConfirm: () =>
+        exec(
+          "rotate",
+          async () => {
+            const { api_key } = await p.onRotateKey(dep.id);
+            if (active.current) patchSt({ revealed: api_key, rotated: api_key, modal: null });
+          },
+          "Rotated the deployment API key",
+          "Key rotation failed",
+          true,
+          confirmAct,
+        ),
+    },
+    pause: {
+      title: `Pause ${dep.slug}`,
+      consequence: `New requests stop and every replica drains. Requests still running after ${dp.drain_timeout_s} seconds may be interrupted. Resume it to serve again.`,
+      confirmLabel: "Pause deployment",
+      onConfirm: () =>
+        exec(
+          "pause",
+          async () => {
+            await p.onPause(dep.id);
+            patchSt({ modal: null });
+          },
+          `Paused ${dep.slug}`,
+          "Could not pause the deployment",
+          true,
+          confirmAct,
+        ),
+    },
+    delete: {
+      title: `Delete ${dep.slug}`,
+      consequence: `This stops every replica and permanently deletes the deployment "${dep.slug}".`,
+      confirmLabel: "Delete deployment",
+      confirmPhrase: dep.slug,
+      onConfirm: () =>
+        exec(
           "delete",
           async () => {
             await p.onDelete(dep.id);
@@ -319,18 +363,13 @@ function DeploymentView(
           "Delete failed",
           false,
           confirmAct,
-        )
-      : exec(
-          "rotate",
-          async () => {
-            const { api_key } = await p.onRotateKey(dep.id);
-            if (active.current) patchSt({ revealed: api_key, rotated: api_key, modal: null });
-          },
-          "Rotated the deployment API key",
-          "Key rotation failed",
-          true,
-          confirmAct,
-        );
+        ),
+    },
+  };
+  const confirm =
+    st.modal === "rotate"
+      ? canManage && confirms.rotate
+      : (st.modal === "pause" || st.modal === "delete") && direct && confirms[st.modal];
 
   const sparkSpecs: SparkSpec[] = [
     ["Throughput", "tok/s", "--accent", (pt) => pt.total_tokens_per_second, (v) => v.toFixed(1)],
@@ -358,19 +397,23 @@ function DeploymentView(
     ["Model", <span className="mono">{ep.model}</span>],
     ep.served_model_name && ["Served as", <span className="mono">{ep.served_model_name}</span>],
     ["Engine", `${ep.engine}, ${ep.dtype}, port ${ep.port}`],
-    ["Context", `${fmtCtx(ep.max_model_len)} tokens`],
-    ["Max sequences", String(ep.max_num_seqs ?? "Auto")],
+    ["Context", `${fmtCtx(yaml.maxModelLen ? Number(yaml.maxModelLen) : ep.max_model_len)} tokens`],
+    ["Max sequences", String(yaml.maxNumSeqs ?? ep.max_num_seqs ?? "Auto")],
     ["Batch tokens", String(ep.max_num_batched_tokens ?? "Auto")],
-    ["HBM utilization", S.pct(ep.hbm_utilization)],
+    ["HBM utilization", S.pct(yaml.hbmUtilization ? Number(yaml.hbmUtilization) : ep.hbm_utilization)],
     ["Prefix caching", ep.enable_prefix_caching ? "On" : "Off"],
     [
       "Sharding",
-      <span className="mono">{axisDims ? `[${axisDims.join(", ")}]` : `tp=${ep.tensor_parallel_size ?? "auto"}`}</span>,
+      Array.isArray(axisDims)
+        ? formatMesh(axisDims, axisNames)
+        : ep.tensor_parallel_size
+          ? `Tensor parallel ${ep.tensor_parallel_size}`
+          : "Auto",
     ],
     ["Kernels", kernelMeta || "Default"],
-    ["Reasoning parser", ep.reasoning_parser ?? "None"],
-    ["Tool parser", ep.tool_parser ?? "None"],
-    ["Shape", `${cp.shape}, ${capLabel}`],
+    ["Reasoning parser", yaml.reasoningParser ?? ep.reasoning_parser ?? "None"],
+    ["Tool parser", yaml.toolParser ?? ep.tool_parser ?? "None"],
+    ["Hardware", `${cp.shape}, ${capLabel}`],
     ["Zones", cp.zones.length > 0 ? cp.zones.join(", ") : "All matching zones"],
     ["Autoscale", `Min ${ap.min_replicas}, target ${dep.desired_replicas}, max ${ap.max_replicas}`],
     [
@@ -400,7 +443,7 @@ function DeploymentView(
         );
       },
     ],
-    ["state", "State", (rep) => S.badge(rep.state, REPLICA_META[rep.state][0])],
+    ["state", "State", (rep) => S.statusPill(REPLICA_META[rep.state][0], eventLabel(rep.state))],
     [
       "zone",
       "Zone",
@@ -476,7 +519,7 @@ function DeploymentView(
       min,
       max: 256,
     });
-  const tableOpts = { cls: "ei-table", rawCls: true, wrapCls: "ei-table-wrap" };
+  const tableOpts = { cls: "ei-table ei-stack", rawCls: true, wrapCls: "ei-table-wrap ei-stack-wrap" };
 
   return (
     <div className="page-stack ei-page">
@@ -485,42 +528,22 @@ function DeploymentView(
         <div className="ei-detail-title">
           <div className="ei-title-row">
             <h1>{dep.name}</h1>
-            {S.badge(dep.state, DEPLOY_TONE[dep.state] ?? "cancelled", true)}
+            {deploymentBadge(dep.state, true)}
           </div>
           <Pairs
             inline
             items={[
               ["Model", <span className="mono">{ep.served_model_name || ep.model}</span>],
-              ["Shape", `${cp.shape}, ${capLabel}`],
-              ["Scope", `${dep.org_id}/${dep.project_id}`],
+              ["Hardware", `${cp.shape}, ${capLabel}`],
+              ["Project", `${dep.org_id}/${dep.project_id}`],
               ["Owner", dep.owner],
             ]}
           />
         </div>
         <div className="ei-actions">
+          {S.uiBtn(Ic.Terminal, "Open playground", () => patchSt({ modal: "playground" }), "primary")}
           {direct && (
             <>
-              {S.uiBtn(Ic.Trash2, "Delete", () => openConfirm("delete"), "danger")}
-              {S.uiBtn(Ic.Pencil, "Edit", () => {
-                void p
-                  .loadShapes()
-                  .then(setSt("shapes"))
-                  .catch(() => {});
-                patchSt({ modal: "edit" });
-              })}
-              {S.uiBtn(
-                dep.state === "paused" ? Ic.Play : Ic.Pause,
-                dep.state === "paused" ? "Resume" : "Pause",
-                () =>
-                  exec(
-                    "pause",
-                    () => (dep.state === "paused" ? p.onResume(dep.id) : p.onPause(dep.id)),
-                    `${dep.state === "paused" ? "Resumed" : "Paused"} ${dep.slug}`,
-                    "Could not change the pause state",
-                  ),
-                "secondary",
-                st.busyKey === "pause",
-              )}
               {S.uiBtn(Ic.SlidersHorizontal, "Scale", () =>
                 patchSt({
                   modal: {
@@ -530,12 +553,32 @@ function DeploymentView(
                   },
                 }),
               )}
+              {S.uiBtn(Ic.Pencil, "Edit", () => patchSt({ modal: "edit" }))}
+              <ActionMenu
+                label="More actions"
+                disabled={st.busyKey === "resume"}
+                items={[
+                  dep.state === "paused"
+                    ? {
+                        label: "Resume",
+                        icon: Ic.Play,
+                        onSelect: () =>
+                          exec(
+                            "resume",
+                            () => p.onResume(dep.id),
+                            `Resumed ${dep.slug}`,
+                            "Could not resume the deployment",
+                          ),
+                      }
+                    : { label: "Pause", icon: Ic.Pause, onSelect: () => openConfirm("pause") },
+                  { label: "Delete", icon: Ic.Trash2, danger: true, onSelect: () => openConfirm("delete") },
+                ]}
+              />
             </>
           )}
           {canManage && dep.reviewed_hourly_limit != null && dep.id === p.deploymentId && p.approvalAccess && (
             <InferenceLifecycleApproval access={p.approvalAccess} detail={detail} />
           )}
-          {S.uiBtn(Ic.Terminal, "Open playground", () => patchSt({ modal: "playground" }), "primary")}
         </div>
       </header>
       {S.errCard(error, "Inference deployment error")}
@@ -738,7 +781,7 @@ function DeploymentView(
       <InferenceDeploymentDrawer
         open={direct && st.modal === "edit"}
         editing={dep}
-        shapes={st.shapes}
+        loadShapes={p.loadShapes}
         onClose={() => patchSt({ modal: null })}
         onCreate={async () => {}}
         onUpdate={async (id, patch) => {
@@ -753,21 +796,15 @@ function DeploymentView(
         revealedApiKey={st.revealed}
         onClose={() => patchSt({ modal: null })}
       />
-      <ConfirmDialog
-        open={(canManage && st.modal === "rotate") || (direct && isDelete)}
-        title={isDelete ? `Delete ${dep.slug}` : `Rotate API key for ${dep.slug}`}
-        consequence={
-          isDelete
-            ? `This stops every replica and permanently deletes the deployment "${dep.slug}".`
-            : "The current key stops working at /inference/v1 immediately. New replicas get the new key automatically."
-        }
-        confirmLabel={isDelete ? "Delete deployment" : "Rotate key"}
-        confirmPhrase={isDelete ? dep.slug : undefined}
-        busy={st.busyKey === st.modal}
-        error={confirmAct.error}
-        onCancel={() => patchSt({ modal: null })}
-        onConfirm={runConfirm}
-      />
+      {confirm && (
+        <ConfirmDialog
+          open
+          {...confirm}
+          busy={st.busyKey === st.modal}
+          error={confirmAct.error}
+          onCancel={() => patchSt({ modal: null })}
+        />
+      )}
     </div>
   );
 }

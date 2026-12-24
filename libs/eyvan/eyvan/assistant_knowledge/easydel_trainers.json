@@ -3832,6 +3832,20 @@
     },
     {
      "fields": [
+      "dynamic_sampling_resample_mode"
+     ],
+     "if": "self.dynamic_sampling_resample_mode not in {'fresh_prompts', 'same_batch'}",
+     "message": "`dynamic_sampling_resample_mode` must be 'fresh_prompts' or 'same_batch'; got {self.dynamic_sampling_resample_mode}."
+    },
+    {
+     "fields": [
+      "dynamic_sampling_min_valid_group_frac"
+     ],
+     "if": "not 0.0 < self.dynamic_sampling_min_valid_group_frac <= 1.0",
+     "message": "`dynamic_sampling_min_valid_group_frac` must be in (0.0, 1.0]; got {self.dynamic_sampling_min_valid_group_frac}."
+    },
+    {
+     "fields": [
       "dynamic_sampling",
       "num_generations"
      ],
@@ -4251,6 +4265,29 @@
      "help_source": "metadata",
      "required": false,
      "type": "int"
+    },
+    "dynamic_sampling_min_valid_group_frac": {
+     "accepts": [
+      "float",
+      "int"
+     ],
+     "default": 1.0,
+     "doc": "Minimum fraction of prompt groups that must have non-zero reward variance before dynamic sampling stops early instead of launching another full rollout attempt. Must be in ``(0.0, 1.0]``; defaults to ``1.0`` (keep resampling until every group is informative or ``dynamic_sampling_max_attempts`` is reached).",
+     "help": "Minimum fraction of informative (non-zero reward variance) prompt groups required before dynamic sampling stops early instead of running additional attempts. Must be in (0.0, 1.0].",
+     "help_source": "metadata",
+     "required": false,
+     "type": "float"
+    },
+    "dynamic_sampling_resample_mode": {
+     "accepts": [
+      "str"
+     ],
+     "default": "fresh_prompts",
+     "doc": "How dynamic sampling draws candidate rollouts on attempts ``2..dynamic_sampling_max_attempts``. ``\"fresh_prompts\"`` (default, DAPO) pulls fresh prompt batches from the training dataloader and slot-packs any informative candidate groups into remaining zero-variance slots (falling back to ``\"same_batch\"`` when no live training dataloader hook is active). ``\"same_batch\"`` re-rolls the original prompt batch.",
+     "help": "Candidate sourcing strategy when dynamic_sampling=True: 'fresh_prompts' (DAPO-style fresh dataloader backfill with slot-packing across candidate groups, falling back to same-batch when no live dataloader is active) or 'same_batch' (re-roll the current prompt batch).",
+     "help_source": "metadata",
+     "required": false,
+     "type": "str"
     },
     "environment_factory": {
      "default": null,
@@ -5071,6 +5108,10 @@
    ],
    "summary": "Configuration class for Group Relative Policy Optimization (GRPO) training.",
    "validated_choices": {
+    "dynamic_sampling_resample_mode": [
+     "fresh_prompts",
+     "same_batch"
+    ],
     "esurge_importance_sampling_mode": [
      "token_truncate",
      "token_mask",
@@ -9008,6 +9049,17 @@
      "required": false,
      "type": "int"
     },
+    "ref_model_sync_steps": {
+     "accepts": [
+      "int",
+      "none"
+     ],
+     "default": null,
+     "help": "Optimizer-step interval between reference/EMA teacher updates. Defaults to 1 when `teacher_regularization='ema'` so the EMA teacher updates every step, and 64 otherwise.",
+     "help_source": "metadata",
+     "required": false,
+     "type": "int | None"
+    },
     "remove_thinking_from_demonstration": {
      "accepts": [
       "bool"
@@ -12812,7 +12864,7 @@
    }
   }
  },
- "easydel_revision": "c60b553a9",
+ "easydel_revision": "bb9ccf414",
  "elarge": {
   "base_defaults": {
    "arrayrecord_assistant_only": null,
@@ -13082,6 +13134,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "episode_reward_weight": 1.0,
     "epsilon": 0.2,
@@ -13178,6 +13232,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment": null,
     "environment_backend": "kiri",
     "environment_endpoints": null,
@@ -13319,7 +13375,6 @@
     "max_compactions": 3,
     "max_completion_length": 10240,
     "max_inflight_rollouts": 32,
-    "max_length": 65536,
     "max_policy_staleness": null,
     "max_prompt_length": 55296,
     "max_summary_tokens": 2048,
@@ -13491,6 +13546,8 @@
     "divergence_type": "binary_tv",
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -13591,6 +13648,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -13675,6 +13734,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "efficiency_weight": 0.5,
     "environment_factory": null,
     "epsilon": 0.2,
@@ -13795,6 +13856,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.4,
     "epsilon_high": 0.4,
@@ -13942,6 +14005,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14026,6 +14091,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14111,6 +14178,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.0003,
     "epsilon_high": 0.0004,
@@ -14195,6 +14264,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.0003,
     "epsilon_high": 0.0004,
@@ -14298,6 +14369,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14387,6 +14460,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14474,6 +14549,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "environment_reward_weight": 1.0,
     "epsilon": 0.2,
@@ -14682,6 +14759,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14782,7 +14861,6 @@
     "logprob_vocab_chunk_size": null,
     "mask_truncated_completions": false,
     "max_completion_length": 256,
-    "max_length": 768,
     "max_prompt_length": 512,
     "micro_batch_size": null,
     "min_p": null,
@@ -14849,6 +14927,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -14948,6 +15028,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -15035,6 +15117,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -15158,7 +15242,6 @@
     "mask_truncated_completions": false,
     "max_completion_length": 256,
     "max_inflight_rollouts": 32,
-    "max_length": 768,
     "max_policy_staleness": null,
     "max_prompt_length": 512,
     "micro_batch_size": null,
@@ -15223,6 +15306,8 @@
     "dont_reprompt_on_self_success": false,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "ema_update_rate": 0.05,
     "environment_factory": null,
     "environment_feedback_only_without_solution": false,
@@ -15273,7 +15358,7 @@
     "ref_bypass_loop_core": false,
     "ref_logps_chunk_size": null,
     "ref_model_mixup_alpha": 0.9,
-    "ref_model_sync_steps": 64,
+    "ref_model_sync_steps": null,
     "remove_thinking_from_demonstration": false,
     "remove_unused_columns": false,
     "repetition_penalty": 1.0,
@@ -15334,6 +15419,8 @@
     "dont_reprompt_on_self_success": false,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "ema_update_rate": 0.05,
     "environment_factory": null,
     "environment_feedback_only_without_solution": false,
@@ -15382,7 +15469,7 @@
     "ref_bypass_loop_core": false,
     "ref_logps_chunk_size": null,
     "ref_model_mixup_alpha": 0.9,
-    "ref_model_sync_steps": 64,
+    "ref_model_sync_steps": null,
     "remove_thinking_from_demonstration": false,
     "remove_unused_columns": false,
     "repetition_penalty": 1.0,
@@ -15557,6 +15644,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,
@@ -15693,7 +15782,6 @@
     "logprob_vocab_chunk_size": null,
     "mask_truncated_completions": false,
     "max_completion_length": 256,
-    "max_length": 768,
     "max_prompt_length": 512,
     "micro_batch_size": null,
     "min_p": null,
@@ -15744,6 +15832,8 @@
     "discard_unscorable_groups": null,
     "dynamic_sampling": false,
     "dynamic_sampling_max_attempts": 3,
+    "dynamic_sampling_min_valid_group_frac": 1.0,
+    "dynamic_sampling_resample_mode": "fresh_prompts",
     "environment_factory": null,
     "epsilon": 0.2,
     "epsilon_high": null,

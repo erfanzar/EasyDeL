@@ -114,6 +114,22 @@ def test_mixed_hardware_config_compiles_deterministic_cells_and_pools() -> None:
     assert len(request.pools) == 3
 
 
+def test_attached_pool_identifies_the_login_used_by_its_cells() -> None:
+    raw = _mixed_fleet()
+    raw["executor"] = "eyvan-native"
+    tpu = raw.pop("node_types")["tpu"]
+    raw["pools"] = {"tpu": tpu}
+    tpu["capacity_backend"] = "gcp-attach"
+    tpu["max_workers"] = 1
+    tpu["provider_options"] = {"tpu_node": "existing-tpu", "tpu_node_id": "123456", "endpoint_mode": "public"}
+    assert "provider_account" not in EyvanFleetConfig.model_validate(raw).pool_payloads()[0]
+    tpu["provider_options"]["gcloud_account"] = "lab@example.org"
+    config = EyvanFleetConfig.model_validate(raw)
+    pool = FleetApplyRequest.model_validate({"pools": config.pool_payloads()}).pools[0].to_record()
+    assert pool.provider_account == "lab@example.org"
+    assert pool.make_cell("existing").provider_options["gcloud_account"] == pool.provider_account
+
+
 def test_fleet_can_defer_agent_selection_to_the_platform() -> None:
     raw = _mixed_fleet()
     raw.pop("agent_endpoint")

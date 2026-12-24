@@ -5,11 +5,10 @@
 
 import {
   Archive,
+  ArchiveRestore,
   Box,
   ChartNoAxesColumn,
-  Code2,
   Cpu,
-  Eye,
   GitFork,
   Globe,
   Lock,
@@ -21,9 +20,11 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { workloadStatus } from "../api/client";
+import { ActionMenu, type ActionMenuItem } from "../components/ActionMenu";
+import { WORKFLOW_MODES, workflowTypeLabel } from "../components/easydel/workflowModes";
 import * as U from "../components/ui";
 import { WorkflowRerunDrawer } from "../components/WorkflowRerunDrawer";
-import { formatDateTime } from "../lib/format";
+import { formatDateTime, titleCase } from "../lib/format";
 import { errorMessageOf } from "../lib/usePolledResource";
 import type * as T from "../types";
 
@@ -38,6 +39,9 @@ export interface WorkflowsPageProps {
   ) => Promise<T.WorkflowRevisionResponse>;
   onForkWorkflow: (workflowId: string) => Promise<T.WorkflowForkResponse>;
   onLaunchWorkflow: (workflowId: string, input: T.WorkflowLaunchRequest) => Promise<T.WorkflowLaunchResponse>;
+  /** Archive and Unarchive appear in the row menu only when both of these are given, so archiving can be undone. */
+  onDeleteWorkflow?: (workflowId: string) => Promise<T.WorkflowDeleteResponse>;
+  onPatchWorkflow?: (workflowId: string, patch: T.WorkflowPatchRequest) => Promise<T.WorkflowPatchResponse>;
   loadShapes: () => Promise<T.AvailableShape[]>;
   onOpenWorkflow: (workflowId: string) => void;
   onCreateWorkflow: () => void;
@@ -48,18 +52,7 @@ export interface WorkflowsPageProps {
   refreshRevision?: number;
 }
 
-const MODES: ReadonlyArray<readonly ["" | T.EasyDeLWorkflowMode, string]> = [
-  ["", "All modes"],
-  ["sft", "SFT"],
-  ["preference", "Preference"],
-  ["online_rl", "Online RL"],
-  ["agent_flow", "AgentFlow"],
-  ["distillation", "Distillation"],
-  ["reward", "Reward / PRM"],
-  ["eval", "Eval"],
-  ["serve", "eSurge Serve"],
-  ["custom", "Custom"],
-];
+const TYPES: ReadonlyArray<readonly ["" | T.EasyDeLWorkflowMode, string]> = [["", "All types"], ...WORKFLOW_MODES];
 const SCOPES = [
   ["all", "All visible"],
   ["mine", "Mine"],
@@ -72,9 +65,15 @@ export function WorkflowVisibilityPill({ visibility }: { visibility: T.WorkflowV
   return (
     <span className={`wf-pill wf-vis-${visibility}`}>
       <Icon size={11} aria-hidden="true" />
-      {visibility}
+      {titleCase(visibility)}
     </span>
   );
+}
+
+/** The workload state a launch reached, in the same words the Workloads pages use. */
+export function LaunchState({ state }: { state: string }) {
+  const status = workloadStatus(state);
+  return U.badge(status, status, true);
 }
 
 export function WorkflowRerunModal(p: {
@@ -136,12 +135,13 @@ function WorkflowExample() {
 }
 
 export function WorkflowsPage(p: WorkflowsPageProps) {
-  const { loadWorkflows, loadWorkflowDetail, canSubmit = false, refreshRevision = 0 } = p;
+  const { loadWorkflows, loadWorkflowDetail, onDeleteWorkflow, onPatchWorkflow, canSubmit = false } = p;
   const [f, update] = U.usePatch({ ...DEFAULT_FILTERS, cursors: [] as string[] });
   const patch = (change: Partial<typeof DEFAULT_FILTERS>) => update({ ...change, cursors: [] });
   const cursor = f.cursors.at(-1);
   const [debouncedQ, setDebouncedQ] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [justArchived, setJustArchived] = useState<T.WorkflowRecord | null>(null);
   const [rerun, setRerun] = useState<{
     target: T.WorkflowDetailResponse;
     revs: T.WorkflowRevisionSummary[];
@@ -174,7 +174,7 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
         s,
       ),
     [cursor, f.archived, loadWorkflows, f.mode, f.scope, debouncedQ, f.tag, f.trainer],
-    { rev: refreshRevision, keep: false },
+    { rev: p.refreshRevision ?? 0, keep: false },
   );
   const items = res.data?.items ?? [];
   const filtered = Boolean(f.q || debouncedQ || f.mode || f.trainer || f.tag || f.scope !== "all");
@@ -190,24 +190,23 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
   });
 
   const { allTags, allTrainers } = useMemo(() => {
-    const tags = new Set<string>(),
-      trainers = new Set<string>();
-    if (f.trainer) trainers.add(f.trainer);
+    const tags = new Set(f.tag ? [f.tag] : []),
+      trainers = new Set(f.trainer ? [f.trainer] : []);
     for (const wf of items) {
       for (const t of wf.tags) tags.add(t);
       if (wf.trainer_type) trainers.add(wf.trainer_type);
     }
     return { allTags: [...tags].sort(), allTrainers: [...trainers].sort() };
-  }, [items, f.trainer]);
+  }, [items, f.tag, f.trainer]);
 
-  const runCard = (id: string, fn: () => Promise<void>, err: string) => {
+  const runRow = (id: string, fn: () => Promise<void>, err: string) => {
     setBusyId(id);
     void fn()
       .catch((e) => p.onNotify?.(errorMessageOf(e, err)))
       .finally(() => setBusyId(null));
   };
-  const openRerun = (id: string) =>
-    runCard(
+  const openLaunch = (id: string) =>
+    runRow(
       id,
       async () => {
         const [target, shapes, revRes] = await Promise.all([
@@ -217,18 +216,128 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
         ]);
         setRerun({ target, shapes, revs: revRes?.revisions ?? [] });
       },
-      "Unable to load workflow for rerun",
+      "Unable to load this workflow",
     );
-  const forkWf = (wf: T.WorkflowListResponse["items"][number]) =>
-    runCard(
+  const forkWf = (wf: T.WorkflowRecord) =>
+    runRow(
       wf.id,
       async () => {
         const fRes = await p.onForkWorkflow(wf.id);
-        p.onNotify?.(`Forked ${wf.name} → ${fRes.workflow.name}`);
+        p.onNotify?.(`Forked ${wf.name} to ${fRes.workflow.name}`);
         p.onOpenWorkflow(fRes.workflow.id);
       },
       "Unable to fork workflow",
     );
+
+  const menuItems = (wf: T.WorkflowRecord): ActionMenuItem[] => {
+    const list: ActionMenuItem[] = [];
+    if (wf.can_manage)
+      list.push({
+        label: "Edit",
+        icon: Pencil,
+        onSelect: () =>
+          runRow(
+            wf.id,
+            async () => p.onEditWorkflow(await loadWorkflowDetail(wf.id)),
+            "Unable to load workflow editor",
+          ),
+      });
+    if (canSubmit) list.push({ label: "Fork", icon: GitFork, onSelect: () => forkWf(wf) });
+    if (wf.can_manage && onDeleteWorkflow && onPatchWorkflow)
+      list.push(
+        wf.archived
+          ? { label: "Unarchive", icon: ArchiveRestore, onSelect: () => unarchive(wf, onPatchWorkflow) }
+          : {
+              label: "Archive",
+              icon: Archive,
+              onSelect: () =>
+                runRow(
+                  wf.id,
+                  async () => {
+                    await onDeleteWorkflow(wf.id);
+                    setJustArchived(wf);
+                    res.reload();
+                  },
+                  "Unable to archive workflow",
+                ),
+            },
+      );
+    return list;
+  };
+  const unarchive = (wf: T.WorkflowRecord, send: NonNullable<typeof onPatchWorkflow>) =>
+    runRow(
+      wf.id,
+      async () => {
+        await send(wf.id, { archived: false });
+        setJustArchived(null);
+        p.onNotify?.(`Unarchived ${wf.name}`);
+        res.reload();
+      },
+      "Unable to unarchive workflow",
+    );
+
+  const columns = U.cols<T.WorkflowRecord>([
+    [
+      "name",
+      "Name",
+      (wf) => (
+        <span className="wf-name-cell">
+          {U.rb(wf.name, () => p.onOpenWorkflow(wf.id), "wf-card-title-btn")}
+          <span className="workflow-version">v{wf.latest_version}</span>
+          <WorkflowVisibilityPill visibility={wf.visibility} />
+          {wf.archived && <span className="wf-pill">{U.ico(Archive, 10)} Archived</span>}
+        </span>
+      ),
+    ],
+    ["type", "Type", workflowTypeLabel],
+    [
+      "model",
+      "Model",
+      (wf) => wf.model_name?.split("/").pop() || U.DASH,
+      undefined,
+      (wf) => wf.model_name ?? undefined,
+    ],
+    [
+      "launch",
+      "Last launch",
+      (wf) =>
+        wf.launch_count === 0 ? (
+          <span className="muted">Never</span>
+        ) : (
+          <span className="wf-last-launch">
+            {wf.last_launched_at && <span>{formatDateTime(wf.last_launched_at)}</span>}
+            {wf.latest_workload_state && <LaunchState state={wf.latest_workload_state} />}
+          </span>
+        ),
+      undefined,
+      (wf) => U.plural(wf.launch_count, "launch", "launches"),
+    ],
+    ["owner", "Owner", (wf) => wf.owner],
+    ["updated", "Updated", (wf) => formatDateTime(wf.updated_at)],
+    [
+      "actions",
+      <span key="actions" className="sr-only">
+        Actions
+      </span>,
+      (wf) => {
+        const menu = menuItems(wf);
+        return (
+          <span className="wf-row-actions">
+            {canSubmit &&
+              !wf.archived &&
+              U.btn("Launch", () => openLaunch(wf.id), {
+                icon: Play,
+                dis: busyId === wf.id,
+                aria: `Launch ${wf.name}`,
+              })}
+            {menu.length > 0 && (
+              <ActionMenu label={`More actions for ${wf.name}`} items={menu} disabled={busyId === wf.id} />
+            )}
+          </span>
+        );
+      },
+    ],
+  ]);
 
   const rerunWfId = rerun?.target.workflow.id;
   const loadRev = useMemo(
@@ -245,37 +354,33 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
         <h1>Workflows</h1>
         {empty ? archived : create}
       </div>
+      {justArchived && onPatchWorkflow && (
+        <div className="wf-archived-note" role="status">
+          <span>Archived {justArchived.name}.</span>
+          {U.btn("Undo", () => unarchive(justArchived, onPatchWorkflow), { dis: busyId === justArchived.id })}
+        </div>
+      )}
       {!empty && (!res.error || res.data || filtered || cursor || f.archived) && (
         <section className="wf-filter-bar" aria-label="Workflow filters">
           {U.segmented("Workflow scope filter", f.scope, (scope) => patch({ scope }), SCOPES, { cls: "scope-tabs" })}
           <div className="wf-filter-inputs">
             {U.searchBox(f.q, (q) => patch({ q }), "Search workflows", "Search workflows, models, or tags")}
-            {U.sel("Filter by mode", f.mode, (v) => patch({ mode: v as "" | T.EasyDeLWorkflowMode }), MODES, {
+            {U.sel("Filter by type", f.mode, (v) => patch({ mode: v as "" | T.EasyDeLWorkflowMode }), TYPES, {
               sr: true,
             })}
-            {U.sel(
-              "Filter by trainer",
-              f.trainer,
-              (trainer) => patch({ trainer }),
-              [["", "All trainers"], ...allTrainers],
-              { sr: true },
-            )}
+            {allTrainers.length > 0 &&
+              U.sel(
+                "Filter by trainer",
+                f.trainer,
+                (trainer) => patch({ trainer }),
+                [["", "All trainers"], ...allTrainers],
+                { sr: true },
+              )}
+            {allTags.length > 0 &&
+              U.sel("Filter by tag", f.tag, (tag) => patch({ tag }), [["", "All tags"], ...allTags], { sr: true })}
             {archived}
+            {items.length > 0 && (filtered || f.archived) && U.tb("Clear filters", clearFilters)}
           </div>
-          {allTags.length > 0 || f.tag || (items.length && (filtered || f.archived)) ? (
-            <div className="wf-chip-row">
-              {f.tag &&
-                U.rb(`#${f.tag} ×`, () => patch({ tag: "" }), "filter-tag", {
-                  pressed: true,
-                  aria: `Remove tag ${f.tag}`,
-                })}
-              {allTags
-                .filter((t) => t !== f.tag)
-                .slice(0, 12)
-                .map((t) => U.rb(`#${t}`, () => patch({ tag: t }), "filter-tag", { key: t }))}
-              {items.length > 0 && (filtered || f.archived) && U.tb("Clear filters", clearFilters)}
-            </div>
-          ) : null}
         </section>
       )}
 
@@ -306,6 +411,11 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
         </section>
       ) : (
         <div className="workflow-list">
+          {U.tbl(items, columns, (wf) => wf.id, {
+            cls: "workflows-table responsive-table",
+            wrapCls: "workflows-table-wrap",
+            rowTestId: (wf) => `workflow-card-${wf.id}`,
+          })}
           <div className="workflow-summary">
             <span aria-live="polite">{U.plural(res.data!.total, "workflow")}</span>
             {(cursor || next) && (
@@ -316,99 +426,6 @@ export function WorkflowsPage(p: WorkflowsPageProps) {
               </div>
             )}
           </div>
-          {items.map((wf) => {
-            const busy = busyId === wf.id;
-            const steps = [
-              wf.model_name ? wf.model_name.split("/").pop()! : "Model",
-              wf.trainer_type || wf.mode,
-              ...wf.actions.filter((a) => a !== "validate" && a !== "train"),
-            ];
-            return (
-              <article key={wf.id} className="workflow-row" data-testid={`workflow-card-${wf.id}`}>
-                <div className="wf-card-top">
-                  <div className="wf-card-title-group">
-                    {U.rb(wf.name, () => p.onOpenWorkflow(wf.id), "wf-card-title-btn")}
-                    <span className="workflow-version">v{wf.latest_version}</span>
-                    <WorkflowVisibilityPill visibility={wf.visibility} />
-                    {wf.archived && (
-                      <span className="wf-pill">
-                        <Archive size={10} aria-hidden="true" /> Archived
-                      </span>
-                    )}
-                  </div>
-                  {wf.latest_workload_state &&
-                    U.badge(wf.latest_workload_state, workloadStatus(wf.latest_workload_state), true)}
-                </div>
-                {wf.description && <p className="wf-card-desc">{wf.description}</p>}
-                <div className="wf-mini-pipeline" aria-label="Pipeline flow summary">
-                  {steps.map((s, i) => (
-                    <span key={`${s}-${i}`} className="wf-mini-stage">
-                      {i > 0 && <span className="wf-mini-arrow">→</span>}
-                      <span className="mono">{s}</span>
-                    </span>
-                  ))}
-                  {(wf.has_extensions || (wf.packages_count ?? 0) > 0 || (wf.hooks_count ?? 0) > 0) && (
-                    <span className="wf-pill wf-pill-hook" title="Includes custom Git repo or Python hooks">
-                      <Code2 size={11} aria-hidden="true" /> Custom Python / Repo
-                    </span>
-                  )}
-                </div>
-                <dl className="wf-card-meta wf-row-facts">
-                  <div>
-                    <dt>Owner</dt>
-                    <dd>{wf.owner}</dd>
-                  </div>
-                  <div>
-                    <dt>Launches</dt>
-                    <dd>{wf.launch_count}</dd>
-                  </div>
-                  <div>
-                    <dt>Forks</dt>
-                    <dd>{wf.fork_count}</dd>
-                  </div>
-                  <div>
-                    <dt>Updated</dt>
-                    <dd>{formatDateTime(wf.updated_at)}</dd>
-                  </div>
-                  {wf.tags.length > 0 && (
-                    <div>
-                      <dt>Tags</dt>
-                      <dd>{wf.tags.map((t) => `#${t}`).join(" ")}</dd>
-                    </div>
-                  )}
-                </dl>
-                {wf.forked_from_id && (
-                  <div className="wf-card-lineage">
-                    <GitFork size={11} aria-hidden="true" />
-                    <span>
-                      Forked from{" "}
-                      {U.tb(`${wf.forked_from_id}@v${wf.forked_from_version ?? 1}`, () =>
-                        p.onOpenWorkflow(wf.forked_from_id!),
-                      )}
-                    </span>
-                  </div>
-                )}
-                <div className="wf-card-actions">
-                  {canSubmit &&
-                    !wf.archived &&
-                    U.btn("Rerun", () => openRerun(wf.id), { icon: Play, dis: busy, size: 12 })}
-                  {canSubmit && U.btn("Fork", () => forkWf(wf), { v: "g", icon: GitFork, dis: busy })}
-                  {wf.can_manage &&
-                    U.btn(
-                      "Edit in Graph",
-                      () =>
-                        runCard(
-                          wf.id,
-                          async () => p.onEditWorkflow(await loadWorkflowDetail(wf.id)),
-                          "Unable to load workflow editor",
-                        ),
-                      { v: "g", icon: Pencil, dis: busy },
-                    )}
-                  {U.btn("Inspect", () => p.onOpenWorkflow(wf.id), { v: "g", icon: Eye })}
-                </div>
-              </article>
-            );
-          })}
         </div>
       )}
 

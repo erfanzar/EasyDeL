@@ -53,7 +53,7 @@ export function EvaluationReview({ report }: { report: EvaluationPreflight }) {
     <div aria-label="Server preflight" role="group">
       <h3>Eligibility</h3>
       <ul className="ei-review-facts">
-        <li>Placeable now: {status(eligibility.placeable_now)}</li>
+        <li>Can start now: {status(eligibility.placeable_now)}</li>
         <li>Approval required: {status(eligibility.approval_required)}</li>
         <li>Requires preemption: {status(eligibility.requires_preemption)}</li>
         <li>Budget blocked: {status(report.budget_blocked)}</li>

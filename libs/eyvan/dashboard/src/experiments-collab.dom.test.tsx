@@ -146,13 +146,23 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     fireEvent.click(screen.getByRole("button", { name: "All" }));
 
     // Create new speedrun via modal.
-    fireEvent.click(screen.getByRole("button", { name: "New experiment / speedrun" }));
-    const dialog = screen.getByRole("dialog", { name: "New experiment / speedrun" });
+    fireEvent.click(screen.getByRole("button", { name: "New experiment" }));
+    const dialog = screen.getByRole("dialog", { name: "New experiment" });
+    const create = () => fireEvent.click(within(dialog).getByRole("button", { name: "Create experiment" }));
+    expect(within(dialog).queryByLabelText("Target value")).toBeNull();
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "NanoGPT 3.28 Speedrun" } });
-    fireEvent.change(within(dialog).getByLabelText("Subject / track"), { target: { value: "pretraining" } });
-    fireEvent.change(within(dialog).getByLabelText("Primary metric key"), { target: { value: "val/loss" } });
+    fireEvent.change(within(dialog).getByLabelText("Track"), { target: { value: "pretraining" } });
+    fireEvent.change(within(dialog).getByLabelText("Rank runs by"), { target: { value: "speedrun" } });
+
+    // A speedrun needs both a metric and a target before anything is sent.
+    create();
+    expect(within(dialog).getByRole("alert").textContent).toContain("needs a metric");
+    fireEvent.change(within(dialog).getByLabelText("Metric"), { target: { value: "val/loss" } });
+    create();
+    expect(within(dialog).getByRole("alert").textContent).toContain("needs a target value");
+    expect(onCreateExperiment).not.toHaveBeenCalled();
     fireEvent.change(within(dialog).getByLabelText("Target value"), { target: { value: "3.28" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    create();
 
     await waitFor(() =>
       expect(onCreateExperiment).toHaveBeenCalledWith(
@@ -167,6 +177,56 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
       ),
     );
     expect(await screen.findByText("NanoGPT 3.28 Speedrun")).toBeDefined();
+  });
+
+  it("shows time to target for speedrun leaders and never passes a best value off as a time", async () => {
+    const board = sampleLeaderboard();
+    const page = (loadLeaderboard?: (id: string) => Promise<ExperimentLeaderboardResponse>) =>
+      render(
+        <ExperimentsPage
+          loadExperiments={async () => mockExperiments}
+          loadLeaderboard={loadLeaderboard}
+          onCreateExperiment={async () => mockExperiments[0]}
+          onOpenExperiment={() => {}}
+          onOpenRun={() => {}}
+        />,
+      );
+    const speedrunRow = async () => (await screen.findByText("Atari Pong Speedrun")).closest("tr") as HTMLElement;
+
+    const loadLeaderboard = vi.fn(async () => board);
+    page(loadLeaderboard);
+    expect(await within(await speedrunRow()).findByText("412 s")).toBeDefined();
+    // Only the speedrun needs a leaderboard read.
+    expect(loadLeaderboard).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    page(async () => ({ ...board, entries: board.entries.slice(1) }));
+    expect(await within(await speedrunRow()).findByText("Target not reached yet")).toBeDefined();
+    cleanup();
+
+    page();
+    expect(within(await speedrunRow()).getByText("Best value")).toBeDefined();
+  });
+
+  it("says why a run did not reach the target", async () => {
+    const board = sampleLeaderboard();
+    board.entries.push({ ...board.entries[1], run_id: "run-failed", name: "broken", status: "failed", rank: 3 });
+    render(
+      <ExperimentDetailPage
+        experimentId={board.experiment.id}
+        loadLeaderboard={async () => board}
+        onUpdateExperiment={async () => board.experiment}
+        onDeleteExperiment={async () => undefined}
+        loadNotes={async () => []}
+        onCreateNote={async () => mockNotes[0]}
+        onDeleteNote={async () => undefined}
+        onBack={() => {}}
+        onOpenRun={() => {}}
+        onCompareRuns={() => {}}
+      />,
+    );
+    expect(await screen.findByText("Not reached, failed")).toBeDefined();
+    expect(screen.getByText("Not reached")).toBeDefined();
   });
 
   it("renders ExperimentDetailPage leaderboard ranking, delta vs baseline, target progress, pin baseline, compare, and notes CRUD", async () => {
@@ -219,7 +279,10 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     expect(within(table).getByRole("img", { name: "Record" }).parentElement!.textContent).toBe("1");
     expect(within(table).getByText("muon-fp8-v2")).toBeDefined();
     expect(within(table).getByText("-0.07")).toBeDefined();
-    expect(within(table).getByText(/Reached in 412s \/ 1,800 steps/)).toBeDefined();
+    expect(within(table).getByRole("columnheader", { name: "Time to target" })).toBeDefined();
+    expect(within(table).getByRole("columnheader", { name: "Steps" })).toBeDefined();
+    expect(within(table).getByText("412 s")).toBeDefined();
+    expect(within(table).getByText("1,800")).toBeDefined();
 
     // Researcher breakdown renders both contributors.
     const breakdown = screen.getByRole("region", { name: "Researcher breakdown" });
@@ -268,14 +331,15 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     render(
       <RunsPage
         loadRuns={async () => mockRuns}
-        loadFeed={async () => getMockCollaborationFeed()}
         onOpenRun={() => {}}
         onCompareRuns={onCompareRuns}
         currentSubject="alice"
       />,
     );
 
-    expect(await screen.findByRole("region", { name: "Live team activity" })).toBeDefined();
+    // The table already lists running runs, so there is no separate live strip.
+    expect(await screen.findByRole("button", { name: "Running (2)" })).toBeDefined();
+    expect(screen.queryByRole("region", { name: "Live team activity" })).toBeNull();
 
     // Filter by researcher dropdown.
     fireEvent.change(screen.getByRole("combobox", { name: "Filter by researcher" }), { target: { value: "bob" } });
@@ -347,7 +411,7 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     fireEvent.change(within(bar).getByRole("combobox", { name: "Run visibility" }), { target: { value: "shared" } });
     await waitFor(() => expect(onUpdateRunSharing).toHaveBeenCalledWith(run.run_id, { visibility: "shared" }));
 
-    fireEvent.change(within(bar).getByRole("textbox", { name: "Shared with subjects" }), {
+    fireEvent.change(within(bar).getByRole("textbox", { name: "Shared with users" }), {
       target: { value: "bob, carol" },
     });
     fireEvent.click(within(bar).getByRole("button", { name: "Save" }));
@@ -362,42 +426,30 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     expect(onCompareWith).toHaveBeenCalledWith([run.run_id]);
   });
 
-  it("filters unowned runs when clicking the 'unassigned' researcher chip and keeps researcher select in sync", async () => {
+  it("filters unowned runs with the 'unassigned' researcher option", async () => {
     const ownedRun = { ...mockRuns[0], run_id: "run-owned", name: "owned-run", owner: "alice" };
     const unownedRunA = { ...mockRuns[1], run_id: "run-anon-1", name: "anon-run-1", owner: null };
     const unownedRunB = { ...mockRuns[2], run_id: "run-anon-2", name: "anon-run-2", owner: undefined };
-    const feed = {
-      ...getMockCollaborationFeed(),
-      active_runs: [],
-      researchers: [
-        { owner: "alice", total_runs: 1, running_runs: 0, shared_runs: 0, last_active_at: 1792630000 },
-        { owner: "unassigned", total_runs: 2, running_runs: 0, shared_runs: 0, last_active_at: 1792629000 },
-      ],
-    };
 
     render(
       <RunsPage
         loadRuns={async () => [ownedRun, unownedRunA, unownedRunB]}
-        loadFeed={async () => feed}
         onOpenRun={() => {}}
         currentSubject="alice"
       />,
     );
 
-    const strip = await screen.findByRole("region", { name: "Live team activity" });
-    const researcherSelect = screen.getByRole("combobox", { name: "Filter by researcher" }) as HTMLSelectElement;
+    const researcherSelect = (await screen.findByRole("combobox", {
+      name: "Filter by researcher",
+    })) as HTMLSelectElement;
     expect(Array.from(researcherSelect.options).map((opt) => opt.value)).toContain("unassigned");
 
-    // Clicking "unassigned" chip shows both unowned runs and syncs the select dropdown.
-    fireEvent.click(within(strip).getByRole("button", { name: /unassigned/i }));
-    expect(researcherSelect.value).toBe("unassigned");
+    fireEvent.change(researcherSelect, { target: { value: "unassigned" } });
     expect(screen.getByRole("button", { name: "anon-run-1" })).toBeDefined();
     expect(screen.getByRole("button", { name: "anon-run-2" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "owned-run" })).toBeNull();
 
-    // Clicking again clears the filter back to all runs.
-    fireEvent.click(within(strip).getByRole("button", { name: /unassigned/i }));
-    expect(researcherSelect.value).toBe("all");
+    fireEvent.change(researcherSelect, { target: { value: "all" } });
     expect(screen.getByRole("button", { name: "owned-run" })).toBeDefined();
   });
 
@@ -446,7 +498,7 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
     );
 
     const bar = await screen.findByRole("region", { name: "Run collaboration and sharing" });
-    const sharedInput = within(bar).getByRole("textbox", { name: "Shared with subjects" }) as HTMLInputElement;
+    const sharedInput = within(bar).getByRole("textbox", { name: "Shared with users" }) as HTMLInputElement;
     expect(sharedInput.value).toBe("bob");
 
     // User edits the input mid-session without saving yet.
@@ -467,14 +519,14 @@ describe("Collaborative Runs, Experiments & Speedruns Hub", () => {
       />,
     );
     await waitFor(() => expect(loadRun).toHaveBeenCalledTimes(2));
-    expect((within(bar).getByRole("textbox", { name: "Shared with subjects" }) as HTMLInputElement).value).toBe(
+    expect((within(bar).getByRole("textbox", { name: "Shared with users" }) as HTMLInputElement).value).toBe(
       "bob, carol, dave",
     );
 
     // Switching visibility to team hides the Shared with row cleanly even when shared_with is non-empty.
     fireEvent.change(within(bar).getByRole("combobox", { name: "Run visibility" }), { target: { value: "team" } });
     await waitFor(() => expect(onUpdateRunSharing).toHaveBeenCalledWith(baseRun.run_id, { visibility: "team" }));
-    expect(within(bar).queryByRole("textbox", { name: "Shared with subjects" })).toBeNull();
+    expect(within(bar).queryByRole("textbox", { name: "Shared with users" })).toBeNull();
   });
 
   it("preserves unsaved edits in ExperimentFormModal when parent refreshes with a new initial object identity", async () => {

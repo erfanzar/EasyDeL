@@ -27,7 +27,7 @@ export interface CompletionLoaders {
   ) => Promise<T.CompletionStatsResponse>;
 }
 
-type RespFilter = "all" | "passed" | "failed" | "truncated";
+type RespFilter = "all" | "positive" | "nonpositive" | "nonfinite" | "truncated";
 type ParsedRow = T.RunCompletion["responses"][number] & { index: number; parsed: ParsedResponse };
 
 const SIGNAL_KEYS = ["mean_reward", "zero_variance_frac", "mean_tokens"] as const;
@@ -45,11 +45,25 @@ const GROUP_SORTS = [
 ] as const;
 
 const numOrNull = (v: T.TrackingValue | null | undefined) => (typeof v === "number" && Number.isFinite(v) ? v : null);
-const rewardTone = (v: T.TrackingValue) => {
-  const n = numOrNull(v);
-  return n === null ? "" : n > 0 ? "completion-reward-pos" : "completion-reward-zero";
-};
+const rewardTone = (v: T.TrackingValue) =>
+  numOrNull(v) === null ? "run-dropped" : Number(v) > 0 ? "completion-reward-pos" : "completion-reward-zero";
 const decodeVal = (v: T.TrackingValue) => (v === "inf" ? Infinity : v === "-inf" ? -Infinity : Number(v));
+const RESP_MATCH: Record<RespFilter, (r: ParsedRow) => boolean> = {
+  all: () => true,
+  positive: (r) => decodeVal(r.reward) > 0,
+  nonpositive: (r) => decodeVal(r.reward) <= 0,
+  nonfinite: (r) => numOrNull(r.reward) === null,
+  truncated: (r) => r.truncated === true,
+};
+const RESP_COLS = [
+  ["#", undefined],
+  ["Response", undefined],
+  ["Reward components", undefined],
+  ["Total reward", "numeric"],
+  ["Advantage", undefined],
+  ["Tokens", "numeric"],
+  ["KL", "numeric"],
+] as const;
 const cmpVal = (a: T.TrackingValue, b: T.TrackingValue) => {
   const l = decodeVal(a),
     r = decodeVal(b);
@@ -78,24 +92,118 @@ const structurePills = (parsed: ParsedResponse) => {
   );
 };
 
-const rewardPills = (rewards: Record<string, T.TrackingValue>, cls: string, empty = false) => {
+const rewardPills = (rewards: Record<string, T.TrackingValue>) => {
   const entries = Object.entries(rewards);
   return entries.length ? (
-    <div className={cls}>
+    <div className="reward-pills">
       {entries.map(([k, v]) => (
         <span key={k} className="run-tag">
           {k} {U.fmtNum(v)}
         </span>
       ))}
     </div>
-  ) : empty ? (
-    <div className={cls}>{U.DASH}</div>
-  ) : null;
+  ) : (
+    U.DASH
+  );
 };
+
+/** One response: a row of numbers with a short preview, and the full text in a second row when open. */
+function ResponseRows(p: {
+  row: ParsedRow;
+  open: boolean;
+  mode: "parsed" | "raw";
+  showThinking: boolean;
+  maxAdvantage: number;
+  onToggle: () => void;
+  onToggleRaw?: () => void;
+}) {
+  const { row, open, mode } = p;
+  const adv = numOrNull(row.advantage),
+    n = row.index + 1;
+  const cells = [
+    U.rb(
+      n,
+      (e) => {
+        e.stopPropagation();
+        p.onToggle();
+      },
+      "completion-toggle",
+      {
+        expanded: open,
+        aria: `${open ? "Collapse" : "Expand"} response ${n}`,
+        icon: open ? ChevronDown : ChevronRight,
+        size: 14,
+      },
+    ),
+    <>
+      {!open && (
+        <span className="completion-preview">
+          {row.parsed.previewText || row.text.slice(0, 220) || "(empty response)"}
+        </span>
+      )}
+      <span className="completion-row-facts">
+        <span>{row.text.length.toLocaleString()} chars</span>
+        {structurePills(row.parsed)}
+      </span>
+    </>,
+    rewardPills(row.rewards),
+    <span className={rewardTone(row.reward)}>{U.fmtNum(row.reward)}</span>,
+    <div className="advantage-cell">
+      <span className="advantage-bar" aria-hidden="true">
+        <i
+          style={{
+            [adv !== null && adv < 0 ? "right" : "left"]: "50%",
+            width: `${adv === null ? 0 : Math.min(50, (Math.abs(adv) / p.maxAdvantage) * 50)}%`,
+            background: adv !== null && adv < 0 ? "var(--danger)" : "var(--success)",
+          }}
+        />
+      </span>
+      <span className="numeric">{U.fmtNum(row.advantage)}</span>
+    </div>,
+    <>
+      {U.fmtNum(row.tokens)} {row.truncated && <span className="truncated-badge">truncated</span>}
+    </>,
+    U.fmtNum(row.kl),
+  ];
+  return (
+    <>
+      <tr
+        className={U.cx("completion-row", open && "completion-row-open")}
+        onClick={() => {
+          if (!globalThis.getSelection()?.toString()) p.onToggle();
+        }}
+      >
+        {cells.map((cell, i) => (
+          <td key={RESP_COLS[i][0]} data-label={RESP_COLS[i][0]} className={RESP_COLS[i][1]}>
+            {cell}
+          </td>
+        ))}
+      </tr>
+      {open && (
+        <tr className="completion-detail-row">
+          <td colSpan={RESP_COLS.length}>
+            <div className="completion-detail-actions">
+              {p.onToggleRaw &&
+                U.rb(<span>{mode === "parsed" ? "Raw" : "Parsed"}</span>, p.onToggleRaw, "parsed-copy-btn", {
+                  icon: mode === "parsed" ? Code2 : FileText,
+                  size: 11,
+                  title: mode === "parsed" ? "Show raw response text" : "Show parsed view",
+                })}
+              <U.CopyBtn text={row.text} aria={`Copy response ${n}`} title="Copy raw response" />
+            </div>
+            <div className="completion-response">
+              <ParsedResponseView parsed={row.parsed} rawText={row.text} mode={mode} showThinking={p.showThinking} />
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
 
 function CompletionDetail({ group }: { group: T.RunCompletion }) {
   const [open, setOpen] = useState<Set<number>>(() => new Set());
-  const [cardRaw, setCardRaw] = useState<Set<number>>(() => new Set());
+  const [rawRows, setRawRows] = useState<Set<number>>(() => new Set());
   const [ui, patch] = U.usePatch({
     sort: "index",
     filter: "all" as RespFilter,
@@ -118,113 +226,36 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
     [group.responses, parsedPrompt.opensThinking],
   );
 
-  const { counts, hasThink } = useMemo(() => {
-    let passed = 0,
-      failed = 0,
-      truncated = 0,
-      think = false;
-    for (const r of parsed) {
-      const n = numOrNull(r.reward);
-      if (n !== null && n > 0) passed += 1;
-      else if (n !== null) failed += 1;
-      if (r.truncated) truncated += 1;
-      if (r.parsed.stats.thinkingCount > 0) think = true;
-    }
-    return { counts: { all: parsed.length, passed, failed, truncated }, hasThink: think };
-  }, [parsed]);
+  const hasThink = parsed.some((r) => r.parsed.stats.thinkingCount > 0);
+  const count = (filter: RespFilter) => parsed.filter(RESP_MATCH[filter]).length;
 
   const rows = useMemo(() => {
-    const list = parsed.filter((r) => {
-      if (ui.filter === "passed") return (numOrNull(r.reward) ?? 0) > 0;
-      if (ui.filter === "failed") {
-        const n = numOrNull(r.reward);
-        return n !== null && n <= 0;
-      }
-      return ui.filter === "truncated" ? r.truncated === true : true;
-    });
-    return [...list].sort((a, b) =>
-      ui.sort === "index"
-        ? a.index - b.index
-        : ui.sort === "tokens"
-          ? (b.tokens ?? -Infinity) - (a.tokens ?? -Infinity)
-          : ui.sort === "tokens_asc"
-            ? (a.tokens ?? Infinity) - (b.tokens ?? Infinity)
-            : cmpVal(
-                a[ui.sort === "reward" ? "reward" : "advantage"],
-                b[ui.sort === "reward" ? "reward" : "advantage"],
-              ) || a.index - b.index,
-    );
+    return parsed
+      .filter(RESP_MATCH[ui.filter])
+      .sort((a, b) =>
+        ui.sort === "index"
+          ? a.index - b.index
+          : ui.sort === "tokens"
+            ? (b.tokens ?? -Infinity) - (a.tokens ?? -Infinity)
+            : ui.sort === "tokens_asc"
+              ? (a.tokens ?? Infinity) - (b.tokens ?? Infinity)
+              : cmpVal(
+                  a[ui.sort === "reward" ? "reward" : "advantage"],
+                  b[ui.sort === "reward" ? "reward" : "advantage"],
+                ) || a.index - b.index,
+      );
   }, [parsed, ui.filter, ui.sort]);
 
   const maxAdv = useMemo(() => rows.reduce((m, r) => Math.max(m, Math.abs(numOrNull(r.advantage) ?? 0)), 2.5), [rows]);
-  const cols = useMemo<U.DataColumn<ParsedRow>[]>(
-    () => [
-      U.col("idx", "#", (r) => r.index + 1, "numeric monospace"),
-      U.col(
-        "struct",
-        "Structure",
-        (r) => (
-          <div className="completion-matrix-preview">
-            {structurePills(r.parsed)}
-            <span className="completion-card-chars">{r.text.length.toLocaleString()} chars</span>
-          </div>
-        ),
-        "completion-matrix-summary",
-      ),
-      U.col("rews", "Reward components", (r) => rewardPills(r.rewards, "reward-pills", true)),
-      U.col(
-        "rew",
-        "Total reward",
-        (r) => <span className={rewardTone(r.reward)}>{U.fmtNum(r.reward)}</span>,
-        "H:numeric monospace",
-      ),
-      U.col("adv", "Advantage", (r) => {
-        const a = numOrNull(r.advantage);
-        return (
-          <div className="advantage-cell">
-            <span className="advantage-bar" aria-hidden="true">
-              <i
-                style={{
-                  [a !== null && a < 0 ? "right" : "left"]: "50%",
-                  width: `${a === null ? 0 : Math.min(50, (Math.abs(a) / maxAdv) * 50)}%`,
-                  background: a !== null && a < 0 ? "var(--red)" : "var(--ok)",
-                }}
-              />
-            </span>
-            <span className="numeric">{U.fmtNum(r.advantage)}</span>
-          </div>
-        );
-      }),
-      U.col(
-        "tok",
-        "Tokens",
-        (r) => (
-          <>
-            {U.fmtNum(r.tokens)} {r.truncated && <span className="truncated-badge">truncated</span>}
-          </>
-        ),
-        "H:numeric monospace",
-      ),
-      U.col("kl", "KL", (r) => U.fmtNum(r.kl), "H:numeric monospace"),
-    ],
-    [maxAdv],
-  );
 
   const allExp = rows.length > 0 && rows.every((r) => open.has(r.index));
   const filterOpts: Array<[RespFilter, string]> = [
-    ["all", `All (${counts.all})`],
-    ["passed", `Pass (${counts.passed})`],
-    ["failed", `Fail (${counts.failed})`],
-    ...(counts.truncated > 0
-      ? ([["truncated", `Truncated (${counts.truncated})`]] as Array<[RespFilter, string]>)
-      : []),
+    ["all", `All (${parsed.length})`],
+    ["positive", `Reward > 0 (${count("positive")})`],
+    ["nonpositive", `Reward ≤ 0 (${count("nonpositive")})`],
   ];
-  const jumpTo = (i: number) => {
-    if (globalThis.getSelection()?.toString()) return;
-    setOpen((p) => new Set(p).add(i));
-    const el = document.getElementById(`completion-card-${group.id}-${i}`);
-    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  };
+  if (count("nonfinite")) filterOpts.push(["nonfinite", `Non-finite (${count("nonfinite")})`]);
+  if (count("truncated")) filterOpts.push(["truncated", `Truncated (${count("truncated")})`]);
 
   return (
     <section className="completion-detail" aria-label="Completion group detail">
@@ -244,7 +275,7 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
         mode={ui.viewMode}
         onModeChange={(viewMode) => {
           patch({ viewMode });
-          setCardRaw(new Set());
+          setRawRows(new Set());
         }}
         promptExpanded={ui.promptExp}
         onToggleExpand={() => patch({ promptExp: !ui.promptExp })}
@@ -253,7 +284,7 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
       {U.kvGrid("run-stats completion-stats", [
         ["Mean reward", U.fmtNum(group.mean_reward)],
         ["Std", U.fmtNum(group.std_reward)],
-        ["Pass rate", U.fmtPct(group.pass_rate)],
+        ["Reward > 0", U.fmtPct(group.pass_rate)],
         ["Mean tokens", U.fmtNum(group.mean_tokens)],
         ["Truncated", U.fmtNum(group.truncated)],
       ])}
@@ -273,98 +304,38 @@ function CompletionDetail({ group }: { group: T.RunCompletion }) {
               setOpen(allExp ? new Set() : new Set(rows.map((r) => r.index))),
             )}
         </div>
-        <span className="completion-safety-note">Shown as plain text. Click a response to inspect it.</span>
       </div>
 
       {rows.length > 0 ? (
-        <>
-          {U.tbl(rows, cols, (r) => `matrix-${r.index}`, {
-            rowCls: (r) => `completion-matrix-row${open.has(r.index) ? " completion-matrix-row-open" : ""}`,
-            onClick: (r) => jumpTo(r.index),
-            cls: "completion-table completion-matrix-table",
-            wrapCls: "table-scroll completion-matrix-wrap",
-          })}
-          <div className="completion-cards-stack">
-            {rows.map((row) => {
-              const exp = open.has(row.index),
-                mode: "parsed" | "raw" = ui.viewMode === "raw" || cardRaw.has(row.index) ? "raw" : "parsed";
-              const adv = numOrNull(row.advantage),
-                advCls =
-                  adv !== null && adv > 0
-                    ? " completion-adv-pos"
-                    : adv !== null && adv < 0
-                      ? " completion-adv-neg"
-                      : "";
-              return (
-                <article
-                  key={`card-${row.index}`}
-                  id={`completion-card-${group.id}-${row.index}`}
-                  className={`completion-card${exp ? " completion-card-expanded" : ""}`}
-                >
-                  <div className="completion-card-head">
-                    {U.rb(
-                      <>
-                        <span className="completion-card-index">Response #{row.index + 1}</span>
-                        <span className={`completion-reward-pill ${rewardTone(row.reward)}`}>
-                          reward {U.fmtNum(row.reward)}
-                        </span>
-                        <span className={`completion-adv-pill${advCls}`}>
-                          adv {adv !== null && adv > 0 ? `+${U.fmtNum(adv)}` : U.fmtNum(row.advantage)}
-                        </span>
-                        {row.tokens !== null && (
-                          <span className="completion-card-stat">{row.tokens.toLocaleString()} tok</span>
-                        )}
-                        {row.kl !== null && <span className="completion-card-stat">kl {U.fmtNum(row.kl)}</span>}
-                        {row.truncated && <span className="truncated-badge">truncated</span>}
-                        {structurePills(row.parsed)}
-                      </>,
-                      () => setOpen((p) => U.toggleSet(p, row.index)),
-                      "completion-card-toggle",
-                      {
-                        expanded: exp,
-                        aria: `${exp ? "Collapse" : "Expand"} response ${row.index + 1}`,
-                        icon: exp ? ChevronDown : ChevronRight,
-                        size: 14,
-                      },
-                    )}
-                    <div className="completion-card-actions">
-                      {exp &&
-                        U.rb(
-                          <span>{mode === "parsed" ? "Raw" : "Parsed"}</span>,
-                          () => setCardRaw((p) => U.toggleSet(p, row.index)),
-                          "parsed-copy-btn",
-                          {
-                            icon: mode === "parsed" ? Code2 : FileText,
-                            size: 11,
-                            title: mode === "parsed" ? "Show raw response text" : "Show parsed view",
-                          },
-                        )}
-                      <U.CopyBtn text={row.text} aria="Copy raw response" title="Copy raw response" />
-                    </div>
-                  </div>
-                  {rewardPills(row.rewards, "completion-card-rewards")}
-                  <div className="completion-response completion-card-body">
-                    {exp ? (
-                      <ParsedResponseView
-                        parsed={row.parsed}
-                        rawText={row.text}
-                        mode={mode}
-                        showThinking={ui.showThink}
-                      />
-                    ) : (
-                      <div className="completion-card-preview">
-                        <span className="completion-card-preview-text">
-                          {row.parsed.previewText || row.text.slice(0, 220)}
-                        </span>
-                        <span className="completion-card-chars">{row.text.length.toLocaleString()} chars</span>
-                      </div>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        </>
+        <div className="table-scroll completion-table-wrap">
+          <table className="data-table completion-table" aria-label="Responses">
+            <thead>
+              <tr>
+                {RESP_COLS.map(([label, cls]) => (
+                  <th key={label} className={cls}>
+                    {label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <ResponseRows
+                  key={row.index}
+                  row={row}
+                  open={open.has(row.index)}
+                  mode={ui.viewMode === "raw" || rawRows.has(row.index) ? "raw" : "parsed"}
+                  showThinking={ui.showThink}
+                  maxAdvantage={maxAdv}
+                  onToggle={() => setOpen((p) => U.toggleSet(p, row.index))}
+                  onToggleRaw={
+                    ui.viewMode === "parsed" ? () => setRawRows((p) => U.toggleSet(p, row.index)) : undefined
+                  }
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : (
         U.empty(
           "No responses match this filter",
@@ -428,7 +399,7 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
           `Step ${item.step}`,
           ...(r !== null ? [`reward ${U.fmtNum(r)}`] : []),
           ...(tok !== null ? [`${Math.round(tok).toLocaleString()} tok`] : []),
-        ].join(" · "),
+        ].join(", "),
         tone: r === null ? undefined : r >= 0.7 ? "ok" : r >= 0.35 ? "warn" : "bad",
       });
     }
@@ -457,11 +428,11 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
       </div>
       {st.charts && (
         <div className="run-chart-grid completion-signal">
-          {signalSeries.map((series, i) =>
+          {signalSeries.map((series) =>
             U.chartCell(
-              `g.0${i + 1}`,
+              "",
               series.key,
-              `${stats.steps.length} steps`,
+              U.plural(stats.steps.length, "step"),
               <LazyLineChart series={series} x="step" smoothing={0} />,
               {
                 key: series.key,
@@ -523,7 +494,7 @@ export function RunCompletions(p: CompletionLoaders & U.RunSubProps) {
                       <span>Step {g.step ?? "?"}</span>
                       <span>k {g.k}</span>
                       <span>Reward {U.fmtNum(g.mean_reward)}</span>
-                      {passPct !== null && <span>Pass {passPct}%</span>}
+                      {passPct !== null && <span>Reward &gt; 0: {passPct}%</span>}
                       {g.mean_tokens !== null && <span>{Math.round(g.mean_tokens).toLocaleString()} tokens</span>}
                     </span>
                     {(g.zero_variance || g.truncated > 0) && (

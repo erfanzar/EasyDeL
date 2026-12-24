@@ -20,7 +20,6 @@
 .table-count {
   flex: none;
 }
-.table-progress small,
 :is(.search-field, .select-field) > svg,
 :is(.button, .dock-note, .dock-tool-head, .form-error, .log-notice, .nav-item, .policy-callout) > svg {
   flex: none;
@@ -63,9 +62,6 @@
 .metric-detail {
   line-height: 1.4;
 }
-.code-block {
-  position: relative;
-}
 .dual-progress {
   position: relative;
 }
@@ -88,9 +84,6 @@
 .tabs button {
   position: relative;
 }
-.code-copy {
-  position: absolute;
-}
 .modal-scrim,
 .progress-fill {
   position: absolute;
@@ -101,13 +94,7 @@
 .bar-values {
   gap: 4px;
 }
-.table-progress .progress-wrap {
-  flex: 1;
-}
 .field-inline {
-  gap: 6px;
-}
-.budget-cell > .budget-figure {
   gap: 6px;
 }
 .bar-values,
@@ -126,11 +113,7 @@
 .error-boundary-shell {
   align-items: center;
 }
-.mini-progress {
-  align-items: center;
-}
-.table-footer,
-.table-progress {
+.table-footer {
   align-items: center;
 }
 .detail-title-row {
@@ -189,14 +172,10 @@
 .toast > svg {
   color: var(--ok);
 }
-.panel-header-warning {
-  color: var(--amber);
-}
 .unknown-value {
   color: var(--amber);
 }
-:is(.log-warn, .tracker-empty) code,
-.detail-wait-banner > .detail-wait-age {
+:is(.log-warn, .tracker-empty) code {
   color: var(--amber);
 }
 .alert-count,
@@ -205,7 +184,6 @@
   color: var(--amber);
   flex: none;
 }
-.cell-card-error svg,
 :is(.detail-wait-banner, .histogram-group-toggle) > svg {
   color: var(--amber);
   flex: none;
@@ -226,7 +204,6 @@
 .alert-icon {
   margin-top: 1px;
 }
-.cell-card-error svg,
 .form-error > svg {
   margin-top: 1px;
 }
@@ -267,6 +244,16 @@
 }
 .resource-row-detail {
   margin-top: 6px;
+}
+/* A message directly in a panel lines up with the panel title, at both header paddings. */
+:is(.panel, .personal-watch-alerts) > :is(.resource-row-detail, .panel-note) {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+}
+@media (max-width: 820px) {
+  .panel > :is(.resource-row-detail, .panel-note) {
+    padding-inline: 10px;
+  }
 }
 .dock-card-spec pre {
   margin-top: 6px;
@@ -323,9 +310,6 @@
 }
 .field-action > .button {
   align-self: flex-start;
-}
-.mini-progress {
-  flex-direction: column;
 }
 .completion-groups button {
   flex-direction: column;
@@ -431,7 +415,8 @@
 .status-failed,
 .status-hard,
 .status-killed,
-.status-production {
+.status-production,
+.status-unavailable {
   --status-soft: var(--red-soft);
 }
 .status-cancelled,
@@ -442,18 +427,13 @@
   --status-soft: var(--blue-soft);
 }
 .status-batch,
+.status-deleting,
 .status-draining,
 .status-maintenance,
 .status-preempting,
 .status-revoking,
 .status-warm {
   --status-soft: var(--violet-soft);
-}
-.stage-now strong {
-  letter-spacing: -0.01em;
-}
-.stage-notable > span:first-child {
-  transform: translateY(-1px);
 }
 :is(.actor-tile, .histogram-heatmap):focus-visible {
   outline: 2px solid var(--amber);
@@ -474,10 +454,6 @@
 }
 .button-danger:hover {
   background: var(--danger-fill-hover);
-}
-.code-copy {
-  right: 5px;
-  top: 5px;
 }
 .detail-title-row h2 {
   letter-spacing: -0.015em;
@@ -540,8 +516,7 @@
   color: var(--text);
 }
 .md,
-.status-badge-chip,
-.audit-detail p {
+.status-badge-chip {
   font-size: var(--text-sm);
 }
 .icon-button {
@@ -723,6 +698,7 @@
   background: var(--danger-fill);
 }
 .status-batch,
+.status-deleting,
 .status-draining,
 .status-maintenance,
 .status-preempting,
@@ -757,9 +733,6 @@
 }
 .workload-results .table-count {
   font-size: var(--text-xs);
-}
-.workloads-table .budget-figure {
-  gap: 2px 6px;
 }
 @container (max-width: 980px) {
   .runs-table .run-name {
@@ -840,10 +813,8 @@
 .status-failed,
 .status-hard,
 .status-killed,
-.status-production {
-  color: var(--red);
-}
-.detail-wait-banner-bad .detail-wait-age {
+.status-production,
+.status-unavailable {
   color: var(--red);
 }
 .policy-select-field.policy-select-warn,
@@ -900,7 +871,6 @@
 .step-picker-chip-active,
 .step-picker-mode-active,
 .step-picker-quick-active,
-.wf-btn-active,
 .wf-modal-tab-active,
 .wf-mode-pill-active,
 :is(.log-toggle-chip-active, .metric-subgroup-pill-active):hover {
@@ -916,7 +886,6 @@
 .icon-button-small {
   flex-basis: 22px;
 }
-.collab-researcher-chip-active,
 .eval-preset-card-active,
 .eval-source-card-active,
 .field input:focus {
@@ -945,8 +914,7 @@
 }
 .dock-card-plan-approved,
 .dock-card-plan-running,
-.dock-card-submitted,
-.collab-live-run-card:hover {
+.dock-card-submitted {
   border-left-color: var(--ok);
 }
 .dock-card-dismissed,
@@ -1012,7 +980,6 @@
 .error-card-dismiss {
   flex: none;
 }
-.detail-wait-banner > .detail-wait-age,
 :is(.panel-header, .section-toolbar) > .filter-group {
   flex: none;
 }
@@ -1062,10 +1029,6 @@
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
-.data-table .action-name {
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
 .tracking-meta {
   align-items: center;
   border: 0;
@@ -1104,7 +1067,6 @@
   .budget-card,
   .metric-card,
   .experiment-card,
-  .collab-live-run-card,
   .settings-jump-nav,
   .tracking-row-dialog,
   .auth-panel,
@@ -1113,7 +1075,6 @@
   .dock-card,
   .reclaim-banner,
   .stage-node,
-  .topology-node,
   .priority-band,
   .policy-callout,
   .collab-compare-bar,
@@ -1334,8 +1295,7 @@
   }
   .completion-workspace,
   .detail-overview-grid,
-  .experiments-hub-layout,
-  .topology-regions {
+  .experiments-hub-layout {
     grid-template-columns: 1fr;
   }
   .completion-workspace .completion-groups {
@@ -1355,8 +1315,7 @@
   .histogram-layout-split,
   .rollout-layout,
   .run-chart-grid,
-  .run-chart-grid-dense,
-  .run-panels {
+  .run-chart-grid-dense {
     grid-template-columns: 1fr;
   }
   .allocation-grid,
@@ -1450,7 +1409,6 @@
     gap: 8px;
   }
   .allocation-grid,
-  .audit-detail,
   .budget-card-list,
   .cell-grid,
   .collab-form-row,

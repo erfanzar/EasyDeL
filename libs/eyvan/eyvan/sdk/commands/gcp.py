@@ -58,10 +58,7 @@ def __getattr__(name: str) -> tp.Any:
 
 def _tpu_node_api(account: str | None) -> tp.Any:
     cls = _attr("TpuNodeApi")
-    if account is None:
-        return cls()
-    tok = _imp(f"{_GCP}.accelerator_catalog").gcloud_access_token
-    return cls(token_source=lambda: tok(account=account), account_source=lambda: account)
+    return cls() if account is None else cls.for_account(account)
 
 
 @contextlib.contextmanager
@@ -169,8 +166,8 @@ def gcp() -> None:
 def browse(session: tp.Any, project_id: str | None, account: str | None, as_json: bool) -> None:
     """List projects and TPU VMs; in a terminal optionally pick one to connect."""
     tpu = _imp(_TPU_MOD)
-    api = _tpu_node_api(account)
     try:
+        api = _tpu_node_api(account)
         projects = (tpu.GcpProject(project_id, None, None),) if project_id else api.list_projects()
         nodes = []
         unreach = {}

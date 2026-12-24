@@ -16,3 +16,7 @@ export function reviewedWrite(
   if (previous?.intent === intent) return previous;
   return { intent, key: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-") };
 }
+
+/** Both reviewed forms take UTC input, so their summaries read back in UTC too. */
+export const utcTime = (value: string): string =>
+  Number.isFinite(Date.parse(value)) ? `${new Date(value).toISOString().slice(0, 16).replace("T", " ")} UTC` : value;

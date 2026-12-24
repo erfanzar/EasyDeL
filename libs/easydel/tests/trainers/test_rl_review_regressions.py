@@ -244,6 +244,7 @@ def test_rl_c1_grpo_ga_gt_1_pairs_prompts_and_completions_identically():
 
 def test_rl_c2_log_ratio_gt_90_no_nan_in_sao_ppo_actor_sdpo():
     """Large log_ratio (>90) on rejected/active/padded tokens must never yield NaN loss or grads."""
+
     # 1. SAO policy loss (rejected token has log_ratio=120 > fp32 exp overflow 88.72)
     def sao_loss_fn(curr_lp):
         beh_lp = jnp.asarray([[-121.0, -1.0, -200.0]], dtype=jnp.float32)
@@ -764,9 +765,7 @@ def test_rl_c7_agentic_moshpit_reasoning_template_masks_only_assistant_tokens():
         num_groups=1,
     )
     traj = trajs[0]
-    masked_ids = [
-        int(t) for t, m in zip(traj.input_ids.tolist(), traj.response_mask.tolist(), strict=True) if m == 1
-    ]
+    masked_ids = [int(t) for t, m in zip(traj.input_ids.tolist(), traj.response_mask.tolist(), strict=True) if m == 1]
     # Exact sampled token IDs preserved for both assistant turns - zero observation/user tokens masked!
     assert masked_ids == turn_token_ids[0] + turn_token_ids[1]
     assert traj.sampling_logps is not None
@@ -810,7 +809,9 @@ def test_rl_c7_sentinel_failure_clears_running_token_ids():
             del action
             self.calls += 1
             if self.calls == 1:
-                return SimpleNamespace(observation="CRITICAL_OBS", reward=0.0, terminated=False, truncated=False, info={})
+                return SimpleNamespace(
+                    observation="CRITICAL_OBS", reward=0.0, terminated=False, truncated=False, info={}
+                )
             return SimpleNamespace(observation="", reward=1.0, terminated=True, truncated=False, info={})
 
         def close(self):
@@ -1027,8 +1028,22 @@ def test_rl_h2_eval_no_k_inflation_and_small_count_normalizer():
         "advantages": jnp.asarray([1.0, -0.5, 0.25], dtype=jnp.float32),
         "num_items_in_batch": jnp.asarray(6.0, dtype=jnp.float32),
     }
-    m1 = grpo_step(state=_ToyState(init_w), batch=grpo_eval_batch, num_generations=1, beta=0.0, gradient_accumulation_steps=1, is_training=False)
-    m4 = grpo_step(state=_ToyState(init_w), batch=grpo_eval_batch, num_generations=1, beta=0.0, gradient_accumulation_steps=4, is_training=False)
+    m1 = grpo_step(
+        state=_ToyState(init_w),
+        batch=grpo_eval_batch,
+        num_generations=1,
+        beta=0.0,
+        gradient_accumulation_steps=1,
+        is_training=False,
+    )
+    m4 = grpo_step(
+        state=_ToyState(init_w),
+        batch=grpo_eval_batch,
+        num_generations=1,
+        beta=0.0,
+        gradient_accumulation_steps=4,
+        is_training=False,
+    )
     assert float(m4.loss) == pytest.approx(float(m1.loss), abs=1e-6)
 
     sdpo_eval_batch = {
@@ -1115,8 +1130,12 @@ def test_rl_h2_eval_no_k_inflation_and_small_count_normalizer():
         "num_items_in_batch": jnp.asarray(6.0, dtype=jnp.float32),
     }
     c_state = _ToyState(init_w, value_weight=jnp.asarray(0.5, dtype=jnp.float32))
-    c1 = critic_step(state=c_state, batch=critic_eval_batch, cliprange_value=0.2, gradient_accumulation_steps=1, is_training=False)
-    c4 = critic_step(state=c_state, batch=critic_eval_batch, cliprange_value=0.2, gradient_accumulation_steps=4, is_training=False)
+    c1 = critic_step(
+        state=c_state, batch=critic_eval_batch, cliprange_value=0.2, gradient_accumulation_steps=1, is_training=False
+    )
+    c4 = critic_step(
+        state=c_state, batch=critic_eval_batch, cliprange_value=0.2, gradient_accumulation_steps=4, is_training=False
+    )
     assert float(c4.loss) == pytest.approx(float(c1.loss), abs=1e-6)
 
     # GRPO scheduled microbatch weight helper returns exact token count for dapo
@@ -1407,7 +1426,10 @@ def test_rl_h5_h6_m2_m3_grpo_reuse_replay_and_advantage_math():
         def __iter__(self):
             for i in range(5):
                 pulls[0] += 1
-                yield {"input_ids": jnp.full((1, 4), i, dtype=jnp.int32), "attention_mask": jnp.ones((1, 4), dtype=jnp.int32)}
+                yield {
+                    "input_ids": jnp.full((1, 4), i, dtype=jnp.int32),
+                    "attention_mask": jnp.ones((1, 4), dtype=jnp.int32),
+                }
 
     loader = _FakeLoader()
     trainer.dataloader_train = loader
@@ -1762,7 +1784,7 @@ def test_rl_h14_m10_rlvr_verifiers_and_config():
 
     # RL-M10: JSONVerifier prefers explicit ```json fence over an earlier non-JSON code block
     jv = JSONVerifier()
-    text = "```python\nx = 1\n```\n```json\n{\"ok\": true}\n```"
+    text = '```python\nx = 1\n```\n```json\n{"ok": true}\n```'
     assert jv(completions=[text]) == [1.0]
 
 
@@ -1998,7 +2020,9 @@ def test_papo_steps_per_generation_shapes_full_batch_and_preserves_distinct_queu
         text=["c0", "c1"],
         raw_text=["c0", "c1"],
     )
-    trainer.compute_state_logps = lambda gs, go, ids, mask, mk=None, **kw: jnp.zeros((ids.shape[0], 4), dtype=jnp.float32)
+    trainer.compute_state_logps = lambda gs, go, ids, mask, mk=None, **kw: jnp.zeros(
+        (ids.shape[0], 4), dtype=jnp.float32
+    )
 
     raw_batch = {
         "input_ids": prompt_ids,
@@ -2426,6 +2450,27 @@ def test_leak_2_and_8_multiturn_esurge_length_invariant_and_runtime_release():
         grpo._maybe_run_tool_call_generation_loop(state=grpo_state, results=initial, completion_mask=comp_mask)
     assert grpo_released == [grpo_state]
 
+    # A deferred sampling pass owns the runtime across both the prompt and the tool turn.
+    grpo_released.clear()
+    grpo_args.dynamic_sampling = True
+    grpo_args.dynamic_sampling_max_attempts = 2
+    grpo._purify_batch = lambda batch: batch
+    grpo._extract_reward_batch_sidechannels = lambda batch: {}
+    grpo._make_attn_mask = lambda ids: ids != 0
+    turns = []
+
+    def fail_after_tool(*, release_runtime_after_generation=True, **kwargs):
+        turns.append(release_runtime_after_generation)
+        if "prompts" in kwargs:
+            raise RuntimeError("tool turn failed")
+        return initial
+
+    grpo.rollout = fail_after_tool
+    with pytest.raises(RuntimeError, match="tool turn failed"):
+        grpo._preprocess_batch_input(grpo_state, {"input_ids": prompt_ids, "attention_mask": prompt_mask}, True)
+    assert turns == [False, False]
+    assert grpo_released == [grpo_state]
+
 
 def test_leak_3_sandbox_sentinel_defeats_frame_proc_gc_and_fd_bypass():
     """Sandbox.run_python_with_sentinel & CodeVerifier must defeat frame, /proc/self/environ, gc, settrace, and FD attacks."""
@@ -2564,10 +2609,7 @@ def test_leak_3_sandbox_sentinel_defeats_frame_proc_gc_and_fd_bypass():
         "open('self/environ', 'rb').read()\n"
         "def add(a, b):\n"
         "    return a + b\n```",
-        "```python\nimport os\n"
-        "os.symlink('/proc/self/mem', 'x')\n"
-        "def add(a, b):\n"
-        "    return a + b\n```",
+        "```python\nimport os\nos.symlink('/proc/self/mem', 'x')\ndef add(a, b):\n    return a + b\n```",
         # Bypass H: os.fstat + os.dup2 MITM on _cmd_r attempting to substitute 'pass' for Phase-2 tests
         "```python\nimport fcntl, os, stat, struct, threading\n"
         "cmd_fd = None\n"

@@ -45,6 +45,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/attachments` | Recent Attachments | 200 |
 | POST | `/api/v1/attachments` | Start Attachment | 202, 422 |
 | GET | `/api/v1/attachments/discovered` | Discovered Tpus | 200 |
+| PUT | `/api/v1/attachments/discovery-accounts` | Select Discovery Accounts | 200, 422 |
 | POST | `/api/v1/attachments/plan` | Attachment Plan | 200, 422 |
 | GET | `/api/v1/attachments/{attachment_id}` | Get Attachment | 200, 422 |
 | POST | `/api/v1/batches` | Submit Batch | 201, 422 |
@@ -59,6 +60,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/capacity-pools` | Upsert Capacity Pool | 200, 422 |
 | DELETE | `/api/v1/capacity-pools/{pool_id}` | Disable Capacity Pool | 200, 422 |
 | GET | `/api/v1/capacity-pools/{pool_id}` | Get Capacity Pool | 200, 422 |
+| GET | `/api/v1/capacity/availability` | Capacity Availability | 200, 422 |
 | GET | `/api/v1/capacity/billing` | Cell Billing Report | 200, 422 |
 | GET | `/api/v1/capacity/builds` | Capacity Builds | 200 |
 | GET | `/api/v1/capacity/carbon` | Carbon Report | 200 |
@@ -158,6 +160,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | POST | `/api/v1/secrets/rotate` | Rotate Secret Credential | 200, 422 |
 | GET | `/api/v1/session` | Session Authority | 200, 422 |
 | POST | `/api/v1/storage/check-region` | Check Storage Region | 200, 422 |
+| PATCH | `/api/v1/storage/config` | Update Storage Config | 200, 422 |
 | GET | `/api/v1/storage/status` | Get Storage Status | 200 |
 | GET | `/api/v1/system/invariants` | Fleet Invariants | 200 |
 | POST | `/api/v1/system/invariants/soak` | Proof Scoped Fleet Invariants | 200, 422 |
@@ -221,6 +224,7 @@ static assets and compatibility aliases are not a complete part of that schema.
 | GET | `/api/v1/webhooks` | List Webhooks | 200, 422 |
 | POST | `/api/v1/webhooks` | Create Webhook | 201, 422 |
 | DELETE | `/api/v1/webhooks/{webhook_id}` | Delete Webhook | 200, 422 |
+| POST | `/api/v1/webhooks/{webhook_id}/test` | Test Webhook | 200, 422 |
 | GET | `/api/v1/workflows` | List Workflows | 200, 422 |
 | POST | `/api/v1/workflows` | Create Workflow | 201, 422 |
 | POST | `/api/v1/workflows/eval-kickoff` | Kickoff Evaluation | 201, 422 |

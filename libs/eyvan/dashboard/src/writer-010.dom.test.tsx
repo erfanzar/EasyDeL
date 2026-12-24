@@ -9,7 +9,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FleetPage } from "./pages/FleetPage";
-import type { BillingReport, CapacityPoolSummary, LaunchLatencyReport, WarmthReport } from "./types";
+import type { BillingReport, CapacityLease, CapacityPoolSummary, LaunchLatencyReport, WarmthReport } from "./types";
 
 const billing = (overrides: Partial<BillingReport> = {}): BillingReport => ({
   observed_at: "2026-10-01T12:00:00Z",
@@ -87,11 +87,17 @@ function deferred<T>() {
 
 afterEach(cleanup);
 
+const openTab = (name: RegExp) => fireEvent.click(screen.getByRole("tab", { name }));
+/** The value beside a label in the "Fleet cost" list. */
+const costOf = async (label: string) => (await screen.findByText(label)).nextElementSibling?.textContent;
+const TOTAL = "Fleet cost, all time";
+const IDLE = "Idle cost, all time";
+
 describe("Fleet report refresh revision", () => {
   it("reloads all reports with stable loaders after a same-scope refresh", async () => {
     const loaders = props();
     const page = render(<FleetPage {...loaders} refreshRevision={0} />);
-    await screen.findByText("$5 accrued");
+    expect(await costOf(TOTAL)).toBe("$5");
     await screen.findByText("p95 30s over 3 provisions");
     await screen.findByText("owned-fleet");
 
@@ -100,9 +106,10 @@ describe("Fleet report refresh revision", () => {
     loaders.loadLaunchLatency.mockResolvedValue(latency(300));
     page.rerender(<FleetPage {...loaders} refreshRevision={1} />);
 
-    await screen.findByText("$99 accrued");
-    expect(screen.getByText("$44 idle")).toBeTruthy();
-    expect(screen.getByText("2/2 held, 2 idle")).toBeTruthy();
+    await screen.findByText("$99");
+    expect(await costOf(TOTAL)).toBe("$99");
+    expect(await costOf(IDLE)).toBe("$44");
+    expect(screen.getByText("Kept ready: 2 of 2, 2 idle")).toBeTruthy();
     expect(screen.getByText("p95 300s over 3 provisions")).toBeTruthy();
     for (const loader of [loaders.loadPools, loaders.loadBilling, loaders.loadWarmth, loaders.loadLaunchLatency]) {
       expect(loader).toHaveBeenCalledTimes(2);
@@ -123,7 +130,7 @@ describe("Fleet report refresh revision", () => {
     loaders.loadWarmth.mockResolvedValue(warmth(2));
     loaders.loadLaunchLatency.mockResolvedValue(latency(300));
     page.rerender(<FleetPage {...loaders} refreshRevision={1} />);
-    await screen.findByText("$99 accrued");
+    await screen.findByText("$99");
     expect(loaders.loadBilling.mock.calls[0][0].aborted).toBe(true);
 
     await act(async () => {
@@ -131,15 +138,16 @@ describe("Fleet report refresh revision", () => {
       oldWarmth.resolve(warmth());
       oldLatency.resolve(latency());
     });
-    expect(screen.queryByText("$5 accrued")).toBeNull();
-    expect(screen.getByText("2/2 held, 2 idle")).toBeTruthy();
+    expect(await costOf(TOTAL)).toBe("$99");
+    expect(screen.queryByText("$5")).toBeNull();
+    expect(screen.getByText("Kept ready: 2 of 2, 2 idle")).toBeTruthy();
     expect(screen.getByText("p95 300s over 3 provisions")).toBeTruthy();
   });
 
   it("reports refresh failures and clears them on a later successful revision", async () => {
     const loaders = props();
     const page = render(<FleetPage {...loaders} refreshRevision={0} />);
-    await screen.findByText("$5 accrued");
+    expect(await costOf(TOTAL)).toBe("$5");
     loaders.loadBilling.mockRejectedValueOnce(new Error("billing-refresh-failed"));
     loaders.loadLaunchLatency.mockRejectedValueOnce(new Error("latency-refresh-failed"));
     page.rerender(<FleetPage {...loaders} refreshRevision={1} />);
@@ -158,7 +166,8 @@ describe("Fleet pool listing states", () => {
     const loaders = props();
     loaders.loadPools.mockRejectedValueOnce(new Error("pool-list-503"));
     const page = render(<FleetPage {...loaders} refreshRevision={0} />);
-    await screen.findByText("$5 accrued");
+    openTab(/^Fleets/);
+    expect(await costOf(TOTAL)).toBe("$5");
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("pool-list-503");
     expect(screen.queryByText("No fleets are applied.")).toBeNull();
@@ -173,6 +182,7 @@ describe("Fleet pool listing states", () => {
     const loaders = props();
     loaders.loadPools.mockReturnValueOnce(pending.promise);
     render(<FleetPage {...loaders} />);
+    openTab(/^Fleets/);
     const region = screen.getByRole("region", { name: "Applied fleets" });
     expect(within(region).getByText("Reading capacity pools…")).toBeTruthy();
     expect(within(region).queryByText("No fleets are applied.")).toBeNull();
@@ -186,6 +196,7 @@ describe("Fleet pool listing states", () => {
     const loaders = props();
     loaders.loadPools.mockRejectedValueOnce(new Error("pool-list-503"));
     render(<FleetPage {...loaders} />);
+    openTab(/^Fleets/);
     await screen.findByRole("alert");
     fireEvent.click(screen.getByRole("button", { name: "Retry pool listing" }));
     await screen.findByText("owned-fleet");
@@ -195,7 +206,7 @@ describe("Fleet pool listing states", () => {
 });
 
 describe("Warm capacity ordering", () => {
-  it("lists pools holding capacity first, most held first, then A-Z", async () => {
+  it("lists pools that keep cells ready, most first, and counts the rest", async () => {
     const loaders = props();
     const row = (pool_id: string, held: number, floor = held) => ({
       pool_id,
@@ -211,44 +222,83 @@ describe("Warm capacity ordering", () => {
       pools: [row("b-zero", 0), row("a-zero", 0), row("z-one", 1), row("m-two", 2), row("c-floor", 0, 1)],
     });
     render(<FleetPage {...loaders} />);
+    openTab(/^Cost and speed/);
     const panel = screen.getByRole("region", { name: "Warm capacity and cost" });
     await within(panel).findByText("m-two");
-    const order = Array.from(panel.querySelectorAll("dt")).map((node) => node.textContent);
-    expect(order).toEqual(["m-two", "z-one", "c-floor", "a-zero", "b-zero"]);
+    const ready = panel.querySelector('[aria-label="Cells kept ready"]')!;
+    const order = Array.from(ready.querySelectorAll("dt")).map((node) => node.textContent);
+    expect(order).toEqual(["m-two", "z-one", "c-floor"]);
+    expect(within(panel).getByText("Kept ready: 0 of 1")).toBeTruthy();
+    expect(within(panel).getByText("2 pools keep no cells ready.")).toBeTruthy();
   });
 });
 
 describe("Fleet unknown-price contract", () => {
-  it("shows fully unpriced capacity as not costed while retaining measured hours", async () => {
+  it("says no price is set for fully unpriced capacity while retaining measured hours", async () => {
     const loaders = props();
     loaders.loadBilling.mockResolvedValue(billing({ unpriced_cells: 1, accrued_cost: 0, idle_cost: 0 }));
     render(<FleetPage {...loaders} />);
+    openTab(/^Cost and speed/);
     const panel = screen.getByRole("region", { name: "Warm capacity and cost" });
-    await within(panel).findByText("Accrued: Not costed");
-    expect(within(panel).getByText("Idle: Not costed")).toBeTruthy();
-    expect(within(panel).queryByText("$0 accrued")).toBeNull();
-    expect(within(panel).queryByText("$0 idle")).toBeNull();
-    expect(within(panel).getByText(/1 of 1 cell\(s\) have no declared unit price/)).toBeTruthy();
-    expect(within(panel).getByText(/1.0h billed, 0.5h idle/)).toBeTruthy();
+    expect(await costOf(TOTAL)).toBe("No price set");
+    expect(await costOf(IDLE)).toBe("No price set");
+    expect(within(panel).queryByText("$0")).toBeNull();
+    expect(within(panel).getByText(/No price set for 1 of 1 cell, so that cost is unknown, not free/)).toBeTruthy();
+    expect(within(panel).getByText(/1.0h were billed and 0.5h of that was idle/)).toBeTruthy();
   });
 
   it("qualifies partial totals instead of presenting them as the whole fleet cost", async () => {
     const loaders = props();
     loaders.loadBilling.mockResolvedValue(billing({ cells: 2, unpriced_cells: 1 }));
     render(<FleetPage {...loaders} />);
+    openTab(/^Cost and speed/);
     const panel = screen.getByRole("region", { name: "Warm capacity and cost" });
-    await within(panel).findByText("$5 accrued (priced cells only)");
-    expect(within(panel).getByText("$2 idle (priced cells only)")).toBeTruthy();
-    expect(within(panel).getByText(/1 of 2 cell\(s\) have no declared unit price/)).toBeTruthy();
+    expect(await costOf(TOTAL)).toBe("$5 (priced cells only)");
+    expect(await costOf(IDLE)).toBe("$2 (priced cells only)");
+    expect(within(panel).getByText(/No price set for 1 of 2 cells/)).toBeTruthy();
   });
 
   it("preserves declared zero prices as known zero cost", async () => {
     const loaders = props();
     loaders.loadBilling.mockResolvedValue(billing({ accrued_cost: 0, idle_cost: 0, unpriced_cells: 0 }));
     render(<FleetPage {...loaders} />);
+    openTab(/^Cost and speed/);
     const panel = screen.getByRole("region", { name: "Warm capacity and cost" });
-    await within(panel).findByText("$0 accrued");
-    expect(within(panel).getByText("$0 idle")).toBeTruthy();
-    expect(within(panel).queryByText(/Not costed|priced cells only|no declared unit price/)).toBeNull();
+    expect(await costOf(TOTAL)).toBe("$0");
+    expect(await costOf(IDLE)).toBe("$0");
+    expect(within(panel).queryByText(/No price set|priced cells only/)).toBeNull();
+  });
+
+  const lease = (id: string, spendPerHour: number): CapacityLease => ({
+    id,
+    owner: "research",
+    cell: "cell-a",
+    resource: "TPU",
+    amount: "1 x 8",
+    state: "active",
+    spendPerHour,
+    expiresAt: "2026-10-02T12:00:00Z",
+  });
+  const rateCard = () => screen.getByText("Current rate").closest("article")!.textContent;
+
+  it.each([
+    ["every cell is unpriced", { cells: 2, unpriced_cells: 2 }, [0], ["Unknown", "No price set for 1 active lease"]],
+    ["the zero could be real", { cells: 2, unpriced_cells: 1 }, [0], ["Unknown", "No price set, or free, for 1"]],
+    ["every cell is priced", { cells: 2, unpriced_cells: 0 }, [0], ["$0/h", "For all active leases"]],
+    ["only some leases are priced", { cells: 2, unpriced_cells: 1 }, [7, 0], ["At least $7/h"]],
+  ])("states the current rate honestly when %s", async (_case, report, rates, expected) => {
+    const loaders = props();
+    loaders.loadBilling.mockResolvedValue(billing(report));
+    render(<FleetPage {...loaders} leases={rates.map((rate, i) => lease(`ls-${i}`, rate))} />);
+    for (const text of expected) await waitFor(() => expect(rateCard()).toContain(text));
+  });
+
+  it("does not call the rate zero while prices are unread", async () => {
+    const loaders = props();
+    loaders.loadBilling.mockRejectedValue(new Error("billing-503"));
+    render(<FleetPage {...loaders} leases={[lease("ls-0", 0)]} />);
+    await waitFor(() => expect(rateCard()).toContain("Could not check prices"));
+    expect(rateCard()).toContain("Unknown");
+    expect(rateCard()).not.toContain("$0");
   });
 });

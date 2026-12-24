@@ -370,7 +370,7 @@ describe("ResearchPlanPage", () => {
     const jobs = await screen.findAllByTestId("research-job");
     expect(jobs).toHaveLength(2);
     expect(jobs[0].textContent).toContain("lr-a");
-    expect(jobs[0].textContent).toContain("running");
+    expect(jobs[0].textContent).toContain("Running");
     expect(jobs[1].textContent).toContain("not submitted");
     fireEvent.click(within(jobs[0]).getByRole("button", { name: "wl_a" }));
     expect(props.onOpenWorkload).toHaveBeenCalledWith("wl_a");
@@ -582,15 +582,15 @@ describe("ResearchPlanPage", () => {
     const jobs = screen.getByRole("region", { name: "Jobs" });
     const [baseline, proposed, admitted, pending] = within(jobs).getAllByTestId("research-job");
     expect(baseline.querySelector('[data-label="Objective score"] strong')?.textContent).toBe("0");
-    expect(baseline.textContent).toContain("Progress report · Attempt 2 · Step 0 · Rank 0");
+    expect(baseline.textContent).toContain("Progress report, attempt 2, step 0, rank 0");
     expect(baseline.textContent).toContain("Baseline (trial 0)");
-    expect(proposed.textContent).toContain("Proposal · not submitted");
+    expect(proposed.textContent).toContain("Proposed, not submitted");
     expect(proposed.textContent).toContain("No score recorded");
-    expect(proposed.textContent).toContain("clean · v2 · validation");
+    expect(proposed.textContent).toContain("clean, v2, validation");
     expect(proposed.textContent).toContain("Learning rate: 0.001 → 0.01");
     expect(proposed.textContent).not.toContain("Seed:");
     expect(admitted.textContent).toContain("Admitted");
-    expect(pending.textContent).toContain("Submitted · awaiting admission");
+    expect(pending.textContent).toContain("Queued");
     expect(within(jobs).queryByRole("button", { name: "Inspect spec" })).toBeNull();
     expect(document.body.innerHTML).not.toMatch(/private\.example\.test|private-token|937241/);
   });
@@ -612,8 +612,8 @@ describe("ResearchPlanPage", () => {
     expect((await screen.findByRole("region", { name: "Objective" })).textContent).toContain("No explicit objective");
     const score = (await screen.findByTestId("research-job")).querySelector('[data-label="Objective score"]');
     expect(score?.textContent).toContain("0.42");
-    expect(score?.textContent).toContain("Training log · Attempt 1");
-    expect(score?.textContent).not.toMatch(/Step|Rank/);
+    expect(score?.textContent).toContain("Training log, attempt 1");
+    expect(score?.textContent).not.toMatch(/step|rank/i);
   });
 
   it("does not imply a proposed iteration was approved or guess a provider or model", async () => {
@@ -1085,6 +1085,100 @@ describe("ResearchPlanPage", () => {
     renderDetail({ loadPlan: async () => ({ ...DOCUMENT, state: "failed" as const, stop_reason: "job lr-a failed" }) });
     const reason = await screen.findByText("job lr-a failed");
     expect(reason.parentElement?.textContent).toBe("Failed job lr-a failed");
+  });
+});
+
+describe("ResearchPlanPage approval layout", () => {
+  const isBefore = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  it("puts the exact payload and approval after the goal, limits and jobs", async () => {
+    renderDetail({ loadPlan: async () => PROPOSED });
+    const payload = await screen.findByRole("region", { name: "Execution review" });
+    const goal = screen.getByText("find the best learning rate");
+    const limits = screen.getByLabelText("Limits");
+    const jobs = screen.getByRole("region", { name: "Jobs" });
+    expect(limits.textContent).toContain("2 jobs");
+    expect(limits.textContent).toContain("up to 20 rounds (default)");
+    expect(isBefore(goal, limits)).toBe(true);
+    expect(isBefore(limits, jobs)).toBe(true);
+    expect(isBefore(jobs, payload)).toBe(true);
+    expect(isBefore(payload, approveButton())).toBe(true);
+    // The payload is on the page as it is, not behind a closed disclosure.
+    expect(payload.textContent).toContain("train one.py");
+    expect(payload.querySelector("details")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Go to review" }));
+    expect(document.activeElement?.contains(payload)).toBe(true);
+  });
+
+  it("lists every specific problem that blocks approval without leaking withheld values", async () => {
+    const props = renderDetail({
+      loadPlan: async () => ({
+        ...PROPOSED,
+        payer: undefined,
+        iterate: true,
+        iteration_payer: null,
+        jobs_planned: 3,
+        budget: { ...PROPOSED.budget, max_chip_hours: 0, max_cost_usd: -1 },
+        jobs: [
+          { ...PROPOSED.jobs[0], spec: { command: ["curl", "--user"], args: ["alice:private-value"] } },
+          { ...PROPOSED.jobs[1], spec: {} },
+        ],
+      }),
+    });
+    const problems = await screen.findByRole("list", { name: "Approval problems" });
+    expect(
+      within(problems)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "The plan lists 2 of its 3 planned jobs.",
+      "Workload payer not recorded.",
+      "Iteration payer not recorded.",
+      "Chip-hour limit is missing or not above zero.",
+      "Dollar limit is not a valid amount.",
+      "Job 0 (lr-a): command can't be shown safely.",
+      "Job 0 (lr-a): args can't be shown safely.",
+      "Job 1 (lr-b): no command or artifact to review.",
+    ]);
+    expect(document.body.innerHTML).not.toContain("private-value");
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(approveButton().hasAttribute("disabled")).toBe(true);
+    expect(props.approve).not.toHaveBeenCalled();
+  });
+
+  it("shows no problem list when nothing blocks approval", async () => {
+    renderDetail({ loadPlan: async () => PROPOSED });
+    await screen.findByRole("region", { name: "Execution review" });
+    expect(screen.queryByRole("list", { name: "Approval problems" })).toBeNull();
+    expect(review()).toBeTruthy();
+  });
+});
+
+describe("ResearchPage without an assistant provider", () => {
+  it("offers provider setup instead of a planning button that leads nowhere", async () => {
+    const onSetUpProvider = vi.fn();
+    const onPlanWithAssistant = vi.fn();
+    render(
+      <ResearchPage
+        loadPlans={async () => []}
+        onOpenPlan={() => undefined}
+        onPlanWithAssistant={onPlanWithAssistant}
+        assistantConfigured={false}
+        onSetUpProvider={onSetUpProvider}
+      />,
+    );
+    expect(await screen.findByText("Research plans need an assistant provider")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Plan with assistant" })).toBeNull();
+    expect(screen.queryByText("No research plans yet")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Set up a provider" }));
+    expect(onSetUpProvider).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps existing plans visible and says who can help when setup is not available", async () => {
+    render(<ResearchPage loadPlans={async () => [SUMMARY]} onOpenPlan={() => undefined} assistantConfigured={false} />);
+    expect(await screen.findByRole("button", { name: "lr sweep" })).toBeTruthy();
+    expect(screen.getByText(/Ask a fleet admin/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Set up a provider" })).toBeNull();
   });
 });
 

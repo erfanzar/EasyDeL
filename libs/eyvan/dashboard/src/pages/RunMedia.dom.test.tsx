@@ -179,7 +179,8 @@ describe("RunMedia tables overhaul", () => {
 
     // Full untruncated 12.4k prompt text (including tail sentinel) is visible in <pre>.
     expect(dialog.textContent).toContain("END_OF_LONG_PROMPT_SENTINEL_1");
-    expect(within(dialog).getByText(/12\.4k chars · 2 lines/)).toBeDefined();
+    expect(within(dialog).getByText("12.4k chars")).toBeDefined();
+    expect(within(dialog).getByText("2 lines")).toBeDefined();
 
     // Valid JSON string renders pretty-printed by default and toggles to raw.
     expect(dialog.textContent).toContain('"cmd": "pytest -q"');

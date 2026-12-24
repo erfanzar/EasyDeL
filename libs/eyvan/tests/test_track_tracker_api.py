@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -188,3 +189,98 @@ def test_module_cli_help_and_store_required() -> None:
     missing = subprocess.run([sys.executable, "-m", "eyvan.track.tracker"], capture_output=True, text=True)
     assert missing.returncode == 2
     assert "--store" in missing.stderr
+
+
+def test_tracker_cli_open_store_uses_default_gcp_token_provider_for_gcs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eyvan import storage
+    from eyvan.track._gcs import GcsTrackingStore
+    from eyvan.track.tracker import cli
+
+    called: list[str] = []
+
+    def _fake_provider() -> str:
+        called.append("token")
+        return "fake-gcloud-token"
+
+    monkeypatch.setattr(storage, "default_gcp_token_provider", lambda: _fake_provider)
+    store = cli._open_store("gs://example-bucket/eyvan-tracking")
+    assert isinstance(store, GcsTrackingStore)
+    assert store.root == "gs://example-bucket/eyvan-tracking"
+    assert store._headers() == {"Authorization": "Bearer fake-gcloud-token"}
+    assert called == ["token"]
+
+
+def test_gcs_scan_bounds_prefetch_and_decodes_past_a_blocked_first_get(tmp_path, monkeypatch):
+    from eyvan.track._gcs import GcsTrackingStore
+    from eyvan.track.tracker import index as tracker_index
+
+    store = GcsTrackingStore("gs://example-bucket/runs")
+    name = SegmentName(1, 0, "aaaaaaaaaaaa", 0).filename
+    starts = [f"org/project/run{i:02}/meta/{name}" for i in range(24)]
+    scalar = f"org/project/run00/scalars/{name}"
+    start_data = encode_segment([{"op": "start", "t": 1}])
+    release = threading.Event()
+    lock = threading.Lock()
+    fetched = decoded = peak = 0
+    decode_segment = tracker_index.decode_segment
+
+    def get(key):
+        nonlocal fetched, peak
+        with lock:
+            fetched += 1
+            peak = max(peak, fetched - decoded)
+            if peak > 4:  # Unblock an eager implementation without waiting for the timeout.
+                release.set()
+        if key == starts[0]:
+            assert release.wait(3), "no progress past the first object"
+        if key == scalar:
+            assert decoded == len(starts)
+            return encode_segment([{"step": 0, "t": 2, "v": {"loss": 1}}])
+        return start_data
+
+    def decode(data):
+        nonlocal decoded
+        with lock:
+            decoded += 1
+            if decoded == 8:
+                release.set()
+        return decode_segment(data)
+
+    monkeypatch.setattr(store, "list", lambda: [scalar, *starts])
+    monkeypatch.setattr(store, "get", get)
+    monkeypatch.setattr(tracker_index, "decode_segment", decode)
+    with TrackingIndex(tmp_path / "index.sqlite3") as index:
+        result = index.scan(store)
+    assert peak <= 4
+    assert result.errors == 0 and result.ingested_segments == len(starts) + 1
+
+
+def test_workload_miss_skips_metric_aggregation(tracker):
+    store, index = tracker
+    index.scan(store)
+    statements = []
+    with index.read_snapshot(), index._read_connection() as db:
+        db.set_trace_callback(statements.append)
+        try:
+            assert index.list_runs("org", "project", workload_id="absent") == []
+        finally:
+            db.set_trace_callback(None)
+    assert not any("latest_scalars" in sql or "run_metrics" in sql for sql in statements)
+
+
+def test_non_blocking_initial_scan_serves_health_and_ingests_in_background(
+    tracker: tuple[LocalTrackingStore, TrackingIndex],
+) -> None:
+    store, index = tracker
+    app = create_tracker_app(store, index, scan_interval_s=3600, blocking_initial_scan=False)
+    with TestClient(app) as client:
+        assert client.get("/api/v1/tracking/health").status_code == 200
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            resp = client.get("/api/v1/tracking/runs", params={"org_id": "org", "project_id": "project"})
+            if resp.status_code == 200 and resp.json()["runs"]:
+                assert resp.json()["runs"][0]["name"] == "PPO"
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("non-blocking initial scan did not populate the index")

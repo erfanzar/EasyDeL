@@ -253,7 +253,7 @@ class _BaseAcceleratorConfig:
 
 @dataclass(frozen=True, slots=True)
 class TpuConfig(_BaseAcceleratorConfig):
-    """TPU shape and purchase class requested by an Eyvan callable."""
+    """TPU shape or fleet name and purchase class requested by an Eyvan callable."""
 
     atomic: bool = False
     chips: int | None = None
@@ -275,6 +275,12 @@ class TpuConfig(_BaseAcceleratorConfig):
                 raise ValueError("TPU zone must be a non-empty string")
             object.__setattr__(self, "zone", self.zone.strip())
         self._validate_chips()
+
+    def for_target(self, accelerator_type: str, capacity_class: CapacityClass) -> TpuConfig:
+        """Bind a named target without relaxing any explicit placement constraint."""
+        if self.capacity_class_explicit and self.capacity_class != capacity_class:
+            raise ValueError(f"TPU {self.type!r} does not match the requested capacity_class")
+        return replace(self, type=accelerator_type, capacity_class=capacity_class)
 
     def _validate_chips(self) -> None:
         indexes = self.chips_indexes

@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import sys
+import time
+from dataclasses import replace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -17,8 +20,10 @@ import eyvan
 import eyvan.sdk.client.transport as transport
 import eyvan.sdk.execution as execution
 from eyvan.artifacts import LocalArtifactStore
+from eyvan.capacity.providers.gcp.tpu_discovery import DiscoveredTpu, DiscoveryIndex, DiscoverySnapshot
 from eyvan.records import CallableExecution, CapacityClass, WorkloadDefinition, WorkloadRecord
 from eyvan.sdk.client.requests import pool_request_json, pool_workload_request
+from eyvan.server.api.schemas import CapacityPoolResponse
 
 _ZONE = "us-east5-a"
 _FINGERPRINT = "e" * 64
@@ -98,6 +103,188 @@ def plane(monkeypatch, tmp_path):
         monkeypatch.setattr(transport.httpx, "Client", lambda **kwargs: raw)
         eyvan.init()
         yield requests, overrides
+
+
+@pytest.fixture
+def native(plane, tmp_path, monkeypatch):
+    tpu = DiscoveredTpu("selected", "demo-tpus", _ZONE, "trainer", "123", "v6e-8", "spot", "READY", 1)
+    index = DiscoveryIndex(tmp_path / "discovered.json")
+    snapshot = DiscoverySnapshot(time.time(), (tpu,))
+    index.save(snapshot)
+    monkeypatch.setattr(index, "refresh", Mock(return_value=snapshot))
+    context = replace(
+        execution.get_context(), auto_connect_tpus=True, tpu_connector=Mock(return_value=0), tpu_discovery_index=index
+    )
+    pools = []
+    monkeypatch.setattr(context.submitter.client, "list_capacity", Mock(return_value=pools))
+    monkeypatch.setattr(execution, "_fleet_status_doc", lambda *a: (False, None))
+    monkeypatch.setattr(execution, "_preferred_gcp_project", lambda: None)
+    return context, pools, tpu
+
+
+def _pool(fleet="selected", shape="v6e-8"):
+    return CapacityPoolResponse(
+        fleet=fleet,
+        pool=shape,
+        accelerator_type=shape,
+        capacity_class="spot",
+        region="us-east5",
+        zone=_ZONE,
+        min_cells=1,
+        max_cells=1,
+        enabled=True,
+    )
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_named_exact_request_keeps_zone_and_reviews_original_intent(plane, native, connected):
+    requests, _ = plane
+    ctx, pools, _ = native
+    if connected:
+        pools.append(_pool())
+    target = "selected" if connected else "trainer"
+    eyvan.execute(target, context=ctx, zone=_ZONE, spot=True, workspace=False)(lambda: None).submit()
+    resolve, upload, submit = requests
+    capacity = json.loads(resolve.content)["capacity"]
+    assert capacity == {
+        **_INTENT,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "fleet_name": "selected",
+    }
+    assert upload.method == "PUT"
+    body = json.loads(submit.content)
+    assert body["capacity"] == capacity and body["capacity_fingerprint"] == _FINGERPRINT
+    ctx.tpu_connector.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "project_policy",
+        "budget_exceeded",
+        "ambiguous_capacity",
+        "invalid_capacity",
+        "automatic_capacity_disabled",
+        "no_matching_pool",
+    ],
+)
+def test_blocked_exact_request_never_attaches_or_retries(plane, native, reason):
+    requests, overrides = plane
+    overrides.update(decision="blocked", blocking_reasons=[reason])
+    ctx, _, _ = native
+    fleet = "selected" if reason == "no_matching_pool" else None
+    with pytest.raises(RuntimeError, match=reason):
+        eyvan.execute("v6e-8", zone=_ZONE, spot=True, context=ctx, fleet=fleet, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert [r.url.path for r in requests] == ["/api/v1/capacity/resolve"]
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [
+        ("trainer", {"zone": _ZONE}),
+        ("trainer", {"capacity_class": "reserved"}),
+        ("v5p-8", {"fleet": "trainer"}),
+        ("v6e-8", {"fleet": "trainer", "capacity_class": "reserved"}),
+        ("v6e-8x2", {}),
+        ("typo", {"fleet": "selected"}),
+    ],
+)
+def test_incompatible_requests_do_not_attach_or_upload(plane, native, name, kwargs):
+    requests, _ = plane
+    ctx, pools, _ = native
+    if name == "typo":
+        pools.append(_pool())
+    with pytest.raises((ValueError, eyvan.EyvanPlacementError)):
+        eyvan.execute(name, context=ctx, workspace=False, **kwargs)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+def test_noncatalog_shape_is_not_an_alias_for_first_pool_in_explicit_fleet(plane, native):
+    requests, _ = plane
+    ctx, pools, _ = native
+    pools.extend([_pool(), _pool(shape="v9e-32")])
+    eyvan.execute("v9e-32", context=ctx, fleet="selected", workspace=False)(lambda: None).submit()
+    assert json.loads(requests[-1].content)["accelerator_type"] == "v9e-32"
+    ctx.tpu_connector.assert_not_called()
+
+
+@pytest.mark.parametrize(("target", "fleet"), [("trainer", None), ("v6e-8", "trainer")])
+def test_connected_alias_cannot_shadow_another_nodes_exact_name(plane, native, target, fleet):
+    requests, _ = plane
+    ctx, pools, _ = native
+    pools.append(_pool("tpu-trainer-deadbeef"))
+    with pytest.raises(ValueError, match=r"ambiguous|more than one"):
+        eyvan.execute(target, fleet=fleet, context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+def test_missing_class_is_rejected_before_lazy_init(monkeypatch):
+    monkeypatch.setattr(execution, "_context", None)
+    init = Mock(side_effect=AssertionError("invalid request must not initialize a fleet"))
+    monkeypatch.setattr(execution, "init", init)
+    with pytest.raises(ValueError, match="capacity_class"):
+        eyvan.execute("trainer", zone=_ZONE, workspace=False)(lambda: None).submit()
+    init.assert_not_called()
+
+
+def test_shape_fallback_requires_a_unique_ready_target(plane, native):
+    requests, _ = plane
+    ctx, _, tpu = native
+    other = replace(tpu, fleet="other", name="second", node_id="456")
+    ctx.tpu_discovery_index.save(DiscoverySnapshot(time.time(), (tpu, other)))
+    with pytest.raises(ValueError, match="more than one"):
+        eyvan.execute("v6e-8", context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+@pytest.mark.parametrize("fleet", ["selected", "trainer"])
+@pytest.mark.parametrize("cells", [[], [{"state": "ready"}]])
+def test_recreated_node_requires_operator_review_even_via_alias(plane, native, monkeypatch, fleet, cells):
+    requests, _ = plane
+    ctx, _, _ = native
+    doc = {"pools": [{"capacity_backend": "gcp-attach", "provider_options": {"tpu_node_id": "old-id"}}], "cells": cells}
+    monkeypatch.setattr(
+        execution, "_fleet_status_doc", lambda _, name: (True, doc) if name == "selected" else (False, None)
+    )
+    with pytest.raises(RuntimeError, match=r"recreated.*--fleet"):
+        eyvan.execute("v6e-8", fleet=fleet, context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+def test_named_single_node_cannot_satisfy_multislice(plane, native):
+    requests, _ = plane
+    ctx, _, _ = native
+    config = eyvan.TpuConfig("trainer", pods=2)
+    with pytest.raises(ValueError, match=r"single|multi"):
+        eyvan.execute(config, context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+def test_same_fleet_with_multiple_shapes_requires_explicit_shape(plane, native):
+    requests, _ = plane
+    ctx, pools, _ = native
+    pools.extend([_pool(), _pool(shape="v5p-8")])
+    ctx.tpu_discovery_index.save(DiscoverySnapshot(time.time()))
+    ctx.tpu_discovery_index.refresh.return_value = DiscoverySnapshot(time.time())
+    with pytest.raises(ValueError, match=r"ambiguous|more than one"):
+        eyvan.execute("selected", context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_connector.assert_not_called()
+    assert not requests
+
+
+@pytest.mark.parametrize("name", ["trainer", "v6e-8"])
+def test_stale_discovery_is_refreshed_before_attachment(plane, native, name):
+    ctx, _, tpu = native
+    ctx.tpu_discovery_index.save(DiscoverySnapshot(0.0, (replace(tpu, project="old-project"),)))
+    eyvan.execute(name, context=ctx, workspace=False)(lambda: None).submit()
+    ctx.tpu_discovery_index.refresh.assert_called_once()
+    assert ctx.tpu_connector.call_args.args[1] == "demo-tpus"
 
 
 def test_callable_does_not_implicitly_upload_home(plane, tmp_path):

@@ -4,40 +4,33 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { FileCode2, LoaderCircle, Plus, Rocket, ShieldCheck, Trash2, Upload } from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 
-import { errorMessageOf, useAsyncAction } from "../lib/usePolledResource";
+import { formatTokenCount, zonesForOffer } from "../lib/format";
+import { useAsyncAction } from "../lib/usePolledResource";
 import type * as T from "../types";
 import { parseYamlDocument, serializeYaml } from "./easydel/yamlSync";
+import {
+  CLASS_LABEL,
+  deploymentRequest,
+  effectiveForm,
+  formFromPrefill,
+  formFromRecord,
+  recordFingerprint,
+  slugify,
+  yamlFields,
+  type DeploymentForm,
+  type InferenceDeploymentDraftPrefill,
+  type TextField,
+} from "./inferenceDeploymentForm";
 import * as U from "./ui";
-
-export interface InferenceDeploymentDraftPrefill {
-  slug?: string;
-  name?: string;
-  description?: string;
-  engine?: T.InferenceEngineKind;
-  model?: string;
-  servedModelName?: string;
-  shape?: string;
-  fleet?: string;
-  maxModelLen?: number;
-  maxNumSeqs?: number;
-  hbmUtilization?: number;
-  reasoningParser?: string;
-  toolParser?: string;
-  workflowId?: string;
-  workflowVersion?: number | null;
-  elargeConfig?: Record<string, unknown> | null;
-  easydelRuntime?: T.EasyDeLRuntimeSpec | null;
-  environment?: Record<string, string>;
-  secretMounts?: Record<string, string>;
-}
 
 export interface InferenceDeploymentDrawerProps {
   open: boolean;
   editing?: T.InferenceDeploymentRecord | null;
   prefill?: InferenceDeploymentDraftPrefill | null;
-  shapes: T.AvailableShape[];
+  loadShapes: () => Promise<T.AvailableShape[]>;
   onClose: () => void;
   onCreate: (input: T.InferenceDeploymentCreateRequest) => Promise<void>;
   onUpdate?: (deploymentId: string, patch: T.InferenceDeploymentUpdateRequest) => Promise<void>;
@@ -58,211 +51,201 @@ const CC_ENV_PRESETS: ReadonlyArray<readonly [string, string]> = [
   ["+ LIBTPU_INIT_ARGS", "LIBTPU_INIT_ARGS="],
   ["+ HF Cache", "HF_HOME=/mnt/hf-cache|HF_HUB_ENABLE_HF_TRANSFER=1"],
 ];
-const ENGINE_OPTS: readonly U.SelectOpt[] = [
-  ["esurge", "EasyDeL eSurge (TPU/GPU)"],
+const ENGINE_OPTS: ReadonlyArray<readonly [T.InferenceEngineKind, string]> = [
+  ["esurge", "EasyDeL eSurge"],
   ["vllm", "vLLM"],
   ["sglang", "SGLang"],
-  ["custom", "Custom HTTP Server"],
+  ["custom", "Custom HTTP server"],
 ];
-const CAP_OPTS: readonly U.SelectOpt[] = [
-  ["spot", "Spot (Preemptible)"],
-  ["on_demand", "On-Demand"],
-];
+const MODEL_PLACEHOLDER = "org/model or gs://bucket/checkpoint";
+const ELARGE_PLACEHOLDER = `config:\n  model:\n    name_or_path: org/model\n  sharding:\n    axis_dims: [1, 1, 1, 1, -1, 1]\n  esurge:\n    runtime:\n      max_model_len: 262144\n      max_num_seqs: 8\n    cache:\n      hbm_utilization: 0.92\nactions:\n  - serve:\n      host: 0.0.0.0\n      port: 8001`;
+/** Select value that switches to typing a shape by hand. */
+const TYPE_SHAPE = "__type__";
+const NOT_BLANK = ".*\\S.*";
 
-const extractModelFromElarge = (doc: Record<string, unknown>): string | null => {
-  const root = U.asMap(doc.config ?? doc.elarge_model ?? doc.elm ?? doc);
-  const raw = U.asMap(root.model).name_or_path;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-};
-const slugify = (raw: string) =>
-  raw
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
-const optNum = (raw: string, int: boolean) => {
-  const t = raw.trim();
-  if (!t) return undefined;
-  const n = int ? Number.parseInt(t, 10) : Number.parseFloat(t);
-  return Number.isFinite(n) ? n : undefined;
-};
-const intOr = (raw: string, fallback: number, min = 0) => Math.max(min, Number.parseInt(raw, 10) || fallback);
+type EnvRow = { id: number; key: string; value: string };
+type FoldId = "engine" | "config" | "environment" | "placement" | "autoscaling" | "endpoint";
 
-const DEFAULT_FORM = {
-  name: "",
-  slug: "",
-  slugEdited: false,
-  description: "",
-  engine: "esurge" as T.InferenceEngineKind,
-  model: "",
-  servedModelName: "",
-  aliasesCsv: "",
-  port: "8001",
-  maxModelLen: "131072",
-  maxNumSeqs: "16",
-  hbmUtilization: "0.92",
-  compilationCacheUri: "",
-  reasoningParser: "",
-  toolParser: "",
-  commandOverride: "",
-  elargeYamlText: "",
-  shape: "v6e-8",
-  fleet: "",
-  zonesCsv: "us-central2-b, us-east5-b, europe-west4-a",
-  capacityClass: "spot" as "spot" | "on_demand",
-  spotStrict: true,
-  raceWidth: "3",
-  autoscaleEnabled: true,
-  minReplicas: "1",
-  targetReplicas: "2",
-  maxReplicas: "8",
-  hotStandby: "0",
-  softOverlapPct: "50",
-  maxSoftOverlapS: "180",
-  drainTimeoutS: "120",
-  queueThreshold: "4",
-  kvScaleUp: "0.80",
-  idleScaleZeroS: "900",
-  customApiKey: "",
-};
-type FormState = typeof DEFAULT_FORM;
+const envRowsFrom = (environment: Record<string, string> | undefined): EnvRow[] =>
+  Object.entries(environment ?? {}).map(([key, value], id) => ({ id, key, value }));
 
-const strOr = (v: number | string | null | undefined, fb = "") => (v ? String(v) : fb);
-
-function buildFormState(
-  editing: T.InferenceDeploymentRecord | null,
-  prefill: InferenceDeploymentDraftPrefill | null,
-  shapes: T.AvailableShape[],
-): FormState {
-  if (editing) {
-    const { engine_spec: e, capacity_policy: c, drain_policy: d, autoscale_policy: a } = editing;
-    return {
-      ...DEFAULT_FORM,
-      name: editing.name,
-      slug: editing.slug,
-      slugEdited: true,
-      description: editing.description,
-      engine: e.engine,
-      model: e.model,
-      servedModelName: e.served_model_name ?? "",
-      aliasesCsv: e.model_aliases.join(", "),
-      port: String(e.port),
-      maxModelLen: strOr(e.max_model_len),
-      maxNumSeqs: strOr(e.max_num_seqs),
-      hbmUtilization: strOr(e.hbm_utilization),
-      compilationCacheUri: e.compilation_cache_uri ?? "",
-      reasoningParser: e.reasoning_parser ?? "",
-      toolParser: e.tool_parser ?? "",
-      commandOverride: e.command_override ?? "",
-      elargeYamlText: e.elarge_config ? serializeYaml(e.elarge_config) : "",
-      shape: c.shape,
-      fleet: c.fleet ?? "",
-      zonesCsv: c.zones.join(", "),
-      capacityClass: c.capacity_class === "on_demand" ? "on_demand" : "spot",
-      spotStrict: c.spot_strict,
-      raceWidth: String(c.multi_zone_race_width),
-      autoscaleEnabled: a.enabled,
-      minReplicas: String(a.min_replicas),
-      targetReplicas: String(editing.desired_replicas),
-      maxReplicas: String(a.max_replicas),
-      hotStandby: String(d.hot_standby_replicas),
-      softOverlapPct: String(Math.round(d.soft_overlap_fraction * 100)),
-      maxSoftOverlapS: String(d.max_soft_overlap_s),
-      drainTimeoutS: String(d.drain_timeout_s),
-      queueThreshold: String(a.scale_up_queue_threshold),
-      kvScaleUp: String(a.scale_up_kv_utilization),
-      idleScaleZeroS: String(a.idle_scale_to_zero_s),
-    };
-  }
-  const name = prefill?.name ?? "";
-  return {
-    ...DEFAULT_FORM,
-    name,
-    slug: prefill?.slug ?? slugify(name),
-    slugEdited: Boolean(prefill?.slug),
-    description: prefill?.description ?? "",
-    engine: prefill?.engine ?? "esurge",
-    model: prefill?.model ?? "",
-    servedModelName: prefill?.servedModelName ?? "",
-    maxModelLen: strOr(prefill?.maxModelLen, "131072"),
-    maxNumSeqs: strOr(prefill?.maxNumSeqs, "16"),
-    hbmUtilization: strOr(prefill?.hbmUtilization, "0.92"),
-    reasoningParser: prefill?.reasoningParser ?? "",
-    toolParser: prefill?.toolParser ?? "",
-    elargeYamlText: prefill?.elargeConfig ? serializeYaml(prefill.elargeConfig) : "",
-    shape: prefill?.shape ?? shapes[0]?.shape ?? "v6e-8",
-    fleet: prefill?.fleet ?? "",
-  };
+/** A closed section. Its fields stay mounted, so the browser still validates them. */
+function Fold(p: {
+  id: FoldId;
+  title: string;
+  summary: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const bodyId = `deploy-${p.id}`;
+  return (
+    <section className="ei-fold" data-fold={p.id}>
+      <div className="ei-fold-head">
+        <h3>
+          {U.accordionBtn(p.open, p.onToggle, <span>{p.title}</span>, {
+            cls: "ei-disclosure ei-disclosure-strong",
+            controls: bodyId,
+          })}
+        </h3>
+        <span className="ei-sub">{p.summary}</span>
+      </div>
+      <div id={bodyId} className="ei-fold-body" hidden={!p.open}>
+        {p.children}
+      </div>
+    </section>
+  );
 }
 
-const ELARGE_PLACEHOLDER = `config:\n  model:\n    name_or_path: huihui-ai/Huihui-Qwen3.8-27B-abliterated\n  sharding:\n    axis_dims: [1, 1, 1, 1, -1, 1]\n  esurge:\n    runtime:\n      max_model_len: 262144\n      max_num_seqs: 8\n    cache:\n      hbm_utilization: 0.92\nactions:\n  - serve:\n      host: 0.0.0.0\n      port: 8001`;
+/** Mounts the form on open, so it is filled exactly once and later polls cannot overwrite typing. */
+export function InferenceDeploymentDrawer({ open, ...form }: InferenceDeploymentDrawerProps) {
+  return open ? <DeploymentFormDialog {...form} /> : null;
+}
 
-export function InferenceDeploymentDrawer({
-  open,
+function DeploymentFormDialog({
   editing = null,
   prefill = null,
-  shapes,
+  loadShapes,
   onClose,
   onCreate,
   onUpdate,
-}: InferenceDeploymentDrawerProps) {
+}: Omit<InferenceDeploymentDrawerProps, "open">) {
   const isEdit = editing !== null;
-  const [f, patchF, setF] = U.usePatch<FormState>(() => buildFormState(editing, prefill, shapes));
-  const [envRows, setEnvRows] = useState<Array<{ id: number; key: string; value: string }>>([]);
-  const save = useAsyncAction();
-  const nextRowIdRef = useRef(1);
-  const yamlFileRef = useRef<HTMLInputElement | null>(null);
-  const allocId = () => nextRowIdRef.current++;
-
-  useEffect(() => {
-    if (!open) return;
-    save.clearError();
-    setF(buildFormState(editing, prefill, shapes));
-    const rec = editing ? editing.engine_spec.environment : prefill?.environment;
-    setEnvRows(rec ? Object.entries(rec).map(([key, value]) => ({ id: allocId(), key, value })) : []);
-  }, [editing, open, prefill, save.clearError, setF, shapes]);
-
-  const uniqueShapes = [...new Set([f.shape, "v6e-8", "v5p-8", "v5e-8", ...shapes.map((s) => s.shape)])].filter(
-    Boolean,
+  // The record the form was filled from. `editing` keeps moving with the page's poll.
+  const [record, setRecord] = useState(editing);
+  const [f, patchF, setF] = U.usePatch<DeploymentForm>(() =>
+    record ? formFromRecord(record) : formFromPrefill(prefill),
   );
-  const parsedElarge =
-    open && f.engine === "esurge" && f.elargeYamlText.trim() ? parseYamlDocument(f.elargeYamlText) : null;
-  const elargeYamlError = parsedElarge?.error ? `Line ${parsedElarge.error.line}: ${parsedElarge.error.message}` : null;
+  const [envRows, setEnvRows] = useState(() =>
+    envRowsFrom(record ? record.engine_spec.environment : prefill?.environment),
+  );
+  const [openFolds, setOpenFolds] = useState<ReadonlySet<string>>(new Set());
+  const [problem, setProblem] = useState<{ name: string; message: string } | null>(null);
+  const save = useAsyncAction();
+  const shapesRes = U.useQuery(() => loadShapes(), [loadShapes]);
+  const nextRowId = useRef(envRows.length);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const yamlFileRef = useRef<HTMLInputElement>(null);
+  const yamlTextRef = useRef<HTMLTextAreaElement>(null);
 
-  const generateStarterElarge = () => {
-    const rp = f.reasoningParser.trim(),
-      tp = f.toolParser.trim();
+  const changedElsewhere = editing && record && recordFingerprint(editing) !== recordFingerprint(record);
+  const reloadValues = () => {
+    if (!editing) return;
+    const rows = envRowsFrom(editing.engine_spec.environment);
+    nextRowId.current = rows.length;
+    setRecord(editing);
+    setF(formFromRecord(editing));
+    setEnvRows(rows);
+    setProblem(null);
+    save.clearError();
+  };
+
+  // ---- eLarge config: its values win over the form, so the form shows them and sends them ----
+  const isEsurge = f.engine === "esurge";
+  const fromWorkflow = Boolean(prefill?.workflowId ?? record?.engine_spec.workflow_id);
+  const startingConfig = prefill?.elargeConfig ?? record?.engine_spec.elarge_config ?? null;
+  const parsed = useMemo(
+    () => (isEsurge && f.elargeYamlText.trim() ? parseYamlDocument(f.elargeYamlText) : null),
+    [f.elargeYamlText, isEsurge],
+  );
+  // The server refills a missing config from the linked workflow, so a cleared editor keeps the starting config.
+  const elargeConfig = !isEsurge ? null : parsed ? parsed.value : fromWorkflow ? startingConfig : null;
+  const yaml = yamlFields(elargeConfig);
+  const eff = effectiveForm(f, yaml);
+  const yamlSource = fromWorkflow ? "workflow config" : "eLarge config";
+  const yamlError = parsed?.error ? `Line ${parsed.error.line}: ${parsed.error.message}` : null;
+
+  // ---- Hardware the project has ----
+  const shapes = shapesRes.data ?? [];
+  const byShape = new Map<string, T.AvailableShape[]>();
+  for (const s of shapes) byShape.set(s.shape, [...(byShape.get(s.shape) ?? []), s]);
+  const offers = byShape.get(f.shape.trim()) ?? [];
+  const usable = offers.filter(
+    (o) =>
+      (!f.fleet.trim() || o.fleet === f.fleet.trim()) &&
+      (o.capacityClass === f.capacityClass ||
+        (f.capacityClass === "spot" && !f.spotStrict && o.capacityClass === "on_demand")),
+  );
+  const classesOf = (list: T.AvailableShape[]) =>
+    [...new Set(list.map((o) => CLASS_LABEL[o.capacityClass]))].sort().join(", ");
+  const shapeOpts: U.SelectOpt[] = [...byShape]
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([shape, list]) => [shape, `${shape} (${classesOf(list)})`] as const);
+  if (f.shape && !f.shapeTyped && !byShape.has(f.shape)) shapeOpts.unshift(f.shape);
+  const typeOnly = !shapesRes.loading && shapes.length === 0;
+  const hardwareNote = shapesRes.errorMessage
+    ? "Could not load this project's hardware. Type the shape instead."
+    : typeOnly
+      ? "This project lists no hardware yet. Type the shape you expect to use."
+      : shapesRes.loading || !f.shape.trim() || usable.length
+        ? null
+        : offers.length
+          ? `${f.shape.trim()} is not listed as ${CLASS_LABEL[f.capacityClass]}${f.fleet.trim() ? ` in ${f.fleet.trim()}` : " here"}. Replicas may not start.`
+          : `${f.shape.trim()} is not listed for this project. Replicas may not start.`;
+  const pickShape = (shape: string) => {
+    const next = byShape.get(shape) ?? [];
+    patchF((cur) => {
+      const fleet = next.some((o) => o.fleet === cur.fleet) ? cur.fleet : "";
+      const inFleet = fleet ? next.filter((o) => o.fleet === fleet) : next;
+      return {
+        shape,
+        shapeTyped: false,
+        fleet,
+        zones: cur.zones.filter((z) => inFleet.some((o) => o.zone === z)),
+        capacityClass: inFleet.some((o) => o.capacityClass === cur.capacityClass)
+          ? cur.capacityClass
+          : (inFleet[0]?.capacityClass ?? cur.capacityClass),
+      };
+    });
+  };
+  const listedZones = zonesForOffer(usable);
+  const zoneOpts = [...listedZones, ...f.zones.filter((z) => !listedZones.includes(z))];
+  const classOpts = (["spot", "on_demand", "reserved"] as const)
+    .filter((c) => c !== "reserved" || f.capacityClass === c || shapes.some((s) => s.capacityClass === c))
+    .map((c) => [c, CLASS_LABEL[c]] as const);
+
+  // ---- Finding the field that needs attention ----
+  const reveal = (el: HTMLElement | null | undefined) => {
+    const fold = el?.closest<HTMLElement>("[data-fold]")?.dataset.fold;
+    if (fold) flushSync(() => setOpenFolds((prev) => new Set(prev).add(fold)));
+    el?.focus();
+  };
+  const reject = (name: string, message: string) => {
+    flushSync(() => setProblem({ name, message }));
+    reveal(bodyRef.current?.querySelector<HTMLElement>(`[name="${name}"]`));
+  };
+
+  const generateStarterElarge = () =>
     patchF({
       elargeYamlText: serializeYaml({
         config: {
-          model: { name_or_path: f.model.trim() || "Qwen/Qwen3-8B" },
+          model: { name_or_path: eff.model.trim() },
           loader: { dtype: "bfloat16", param_dtype: "bfloat16" },
           sharding: { axis_dims: [1, 1, 1, 1, -1, 1], axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"] },
           esurge: {
             runtime: {
-              max_model_len: optNum(f.maxModelLen, true) ?? 131072,
-              max_num_seqs: optNum(f.maxNumSeqs, true) ?? 16,
-              ...(f.servedModelName.trim() ? { esurge_name: f.servedModelName.trim() } : {}),
+              ...(eff.maxModelLen ? { max_model_len: Number(eff.maxModelLen) } : {}),
+              ...(eff.maxNumSeqs ? { max_num_seqs: Number(eff.maxNumSeqs) } : {}),
+              ...(eff.servedModelName.trim() ? { esurge_name: eff.servedModelName.trim() } : {}),
             },
-            cache: { hbm_utilization: optNum(f.hbmUtilization, false) ?? 0.92, enable_prefix_caching: true },
-            ...(rp || tp
-              ? { parsing: { ...(rp ? { reasoning_parser: rp } : {}), ...(tp ? { tool_parser: tp } : {}) } }
-              : {}),
+            cache: {
+              ...(eff.hbmUtilization ? { hbm_utilization: Number(eff.hbmUtilization) } : {}),
+              enable_prefix_caching: true,
+            },
+            parsing: {
+              ...(eff.reasoningParser.trim() ? { reasoning_parser: eff.reasoningParser.trim() } : {}),
+              ...(eff.toolParser.trim() ? { tool_parser: eff.toolParser.trim() } : {}),
+            },
           },
         },
-        actions: [{ serve: { host: "0.0.0.0", port: Number.parseInt(f.port, 10) || 8001 } }],
+        actions: [{ serve: { host: "0.0.0.0", port: Number(eff.port) || 8001 } }],
       }),
     });
-  };
 
   const uploadYaml = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
-    const text = await file.text();
-    const inferred = parseYamlDocument(text).value;
-    const model = inferred ? extractModelFromElarge(inferred) : null;
-    patchF({ elargeYamlText: text, ...(model && !f.model.trim() ? { model } : {}) });
+    if (file) patchF({ elargeYamlText: await file.text() });
   };
 
   const applyEnvPreset = (spec: string) =>
@@ -270,138 +253,103 @@ export function InferenceDeploymentDrawer({
       const existing = new Set(prev.map((r) => r.key.trim()).filter(Boolean));
       const added = spec
         .split("|")
-        .map((pair) => pair.split("=") as [string, string])
-        .filter(([k]) => !existing.has(k))
-        .map(([key, value]) => ({ id: allocId(), key, value }));
+        .map((pair) => {
+          const at = pair.indexOf("=");
+          return { key: pair.slice(0, at), value: pair.slice(at + 1) };
+        })
+        .filter(({ key }) => !existing.has(key))
+        .map((row) => ({ id: nextRowId.current++, ...row }));
       return added.length ? [...prev, ...added] : prev;
     });
+  const setEnv = (id: number, patchRow: Partial<{ key: string; value: string }>) =>
+    setEnvRows((p) => p.map((i) => (i.id === id ? { ...i, ...patchRow } : i)));
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     save.clearError();
-    let elargeConfig: Record<string, unknown> | undefined;
-    if (f.engine === "esurge" && f.elargeYamlText.trim()) {
-      const parsed = parseYamlDocument(f.elargeYamlText);
-      if (parsed.error || !parsed.value) {
-        return save.setError(
-          `Invalid eLarge YAML${parsed.error ? ` (line ${parsed.error.line}): ${parsed.error.message}` : ": must be a mapping"}.`,
-        );
-      }
-      elargeConfig = parsed.value;
-    }
-    const cleanModel = f.model.trim() || (elargeConfig ? extractModelFromElarge(elargeConfig) : null) || "";
-    const cleanName = f.name.trim();
-    const cleanSlug = f.slug.trim().toLowerCase();
-    if (
-      !cleanName ||
-      (!cleanModel && !prefill?.workflowId && !editing?.engine_spec.workflow_id) ||
-      (!isEdit && !cleanSlug)
-    ) {
-      return save.setError("Name, slug, and model ID (or an eLarge config with model.name_or_path) are required.");
-    }
+    setProblem(null);
+    if (parsed?.error || (parsed && !parsed.value)) return reveal(yamlTextRef.current);
     const environment: Record<string, string> = {};
     for (const row of envRows) {
-      const k = row.key.trim();
-      if (!k && !row.value.trim()) continue;
-      if (!ENV_KEY_PATTERN.test(k)) {
-        return save.setError(`Invalid environment variable name "${k}". Use letters, digits and underscores only.`);
-      }
-      environment[k] = row.value;
+      const key = row.key.trim();
+      if (!key && !row.value.trim()) continue;
+      if (!ENV_KEY_PATTERN.test(key))
+        return reject(`env-${row.id}`, "Use letters, digits and underscores, and do not start with a digit.");
+      environment[key] = row.value;
     }
-    const minRep = Number.parseInt(f.minReplicas, 10) || 0;
-    const targetRep = Number.parseInt(f.targetReplicas, 10) || 0;
-    const maxRep = intOr(f.maxReplicas, 1, 1);
-    if (minRep > maxRep || targetRep < minRep || targetRep > maxRep) {
-      return save.setError("Ensure 0 <= min replicas <= target replicas <= max replicas.");
-    }
-    const preservedSecrets = prefill?.secretMounts ?? editing?.engine_spec.secret_mounts;
-    const common = {
-      name: cleanName,
-      description: f.description.trim(),
-      engine_spec: {
-        engine: f.engine,
-        model: cleanModel,
-        served_model_name: f.servedModelName.trim() || undefined,
-        model_aliases: U.csv(f.aliasesCsv),
-        port: Number.parseInt(f.port, 10) || 8001,
-        max_model_len: optNum(f.maxModelLen, true),
-        max_num_seqs: optNum(f.maxNumSeqs, true),
-        hbm_utilization: optNum(f.hbmUtilization, false),
-        compilation_cache_uri: f.compilationCacheUri.trim() || undefined,
-        reasoning_parser: f.reasoningParser.trim() || undefined,
-        tool_parser: f.toolParser.trim() || undefined,
-        command_override: f.commandOverride.trim() || undefined,
-        workflow_id: prefill?.workflowId ?? editing?.engine_spec.workflow_id ?? undefined,
-        workflow_version: prefill?.workflowVersion ?? editing?.engine_spec.workflow_version ?? undefined,
-        elarge_config: elargeConfig ?? null,
-        easydel_runtime:
-          f.engine === "esurge" ? (prefill?.easydelRuntime ?? editing?.engine_spec.easydel_runtime ?? null) : null,
-        environment,
-        ...(preservedSecrets && Object.keys(preservedSecrets).length ? { secret_mounts: preservedSecrets } : {}),
-      },
-      capacity_policy: {
-        fleet: f.fleet.trim() || undefined,
-        shape: f.shape.trim() || "v6e-8",
-        zones: U.csv(f.zonesCsv),
-        capacity_class: f.capacityClass,
-        spot_strict: f.spotStrict,
-        multi_zone_race_width: intOr(f.raceWidth, 3, 1),
-      },
-      drain_policy: {
-        soft_overlap_fraction: Math.min(0.9, Math.max(0, (Number.parseFloat(f.softOverlapPct) || 50) / 100)),
-        max_soft_overlap_s: intOr(f.maxSoftOverlapS, 180, 0),
-        drain_timeout_s: intOr(f.drainTimeoutS, 120, 5),
-        hot_standby_replicas: intOr(f.hotStandby, 0, 0),
-      },
-      autoscale_policy: {
-        enabled: f.autoscaleEnabled,
-        min_replicas: minRep,
-        target_replicas: targetRep,
-        max_replicas: maxRep,
-        scale_up_queue_threshold: intOr(f.queueThreshold, 4, 1),
-        scale_up_kv_utilization: Math.min(0.99, Math.max(0.1, Number.parseFloat(f.kvScaleUp) || 0.8)),
-        idle_scale_to_zero_s: intOr(f.idleScaleZeroS, 900, 30),
-      },
-    };
-    const ok = await save.run(
-      async () => {
-        if (isEdit && editing && onUpdate) await onUpdate(editing.id, common);
-        else
-          await onCreate({
-            slug: cleanSlug,
-            ...common,
-            ...(f.customApiKey.trim() ? { api_key: f.customApiKey.trim() } : {}),
-          });
-        return true;
-      },
-      errorMessageOf(null, "Unable to save managed inference deployment"),
-    );
+    const [min, target, max] = [eff.minReplicas, eff.targetReplicas, eff.maxReplicas].map(Number);
+    if (min > max) return reject("minReplicas", "The minimum cannot be more than the maximum.");
+    if (target < min || target > max) return reject("targetReplicas", `Use a number from ${min} to ${max}.`);
+    const request = deploymentRequest(eff, { editing: record, prefill, elargeConfig, environment });
+    const ok = await save.run(async () => {
+      if (record) await onUpdate?.(record.id, request);
+      else
+        await onCreate({
+          slug: f.slug.trim().toLowerCase(),
+          ...request,
+          ...(f.customApiKey.trim() ? { api_key: f.customApiKey.trim() } : {}),
+        });
+      return true;
+    }, "Could not save the deployment");
     if (ok) onClose();
   };
 
-  const fld = (key: keyof FormState, label: string, o?: Parameters<typeof U.inp>[3]) =>
-    U.inp(label, String(f[key]), (v) => patchF({ [key]: v } as Partial<FormState>), { type: "text", ...o });
-  const num = (key: keyof FormState, label: string, min?: number, max?: number, step?: string) =>
+  const fld = (key: TextField, label: string, o: NonNullable<Parameters<typeof U.inp>[3]> = {}) => {
+    const message = problem?.name === key ? problem.message : null;
+    return U.inp(
+      label,
+      eff[key],
+      (v) => {
+        if (message) setProblem(null);
+        patchF({ [key]: v, ...(key === "targetReplicas" ? { targetEdited: true } : {}) });
+      },
+      {
+        type: "text",
+        ...o,
+        name: key,
+        "aria-invalid": message ? true : undefined,
+        ...(key in yaml ? { readOnly: true, required: false, hint: `Set by the ${yamlSource}` } : {}),
+        ...(message
+          ? {
+              hint: (
+                <span className="ei-field-error" role="alert">
+                  {message}
+                </span>
+              ),
+            }
+          : {}),
+      },
+    );
+  };
+  const optNum = (key: TextField, label: string, min: number, max: number, step?: string) =>
     fld(key, label, { type: "number", min, max, step });
-  const setEnv = (id: number, patchRow: Partial<{ key: string; value: string }>) =>
-    setEnvRows((p) => p.map((i) => (i.id === id ? { ...i, ...patchRow } : i)));
+  // A blank here would be sent as something the form does not show, so these are required.
+  const num = (key: TextField, label: string, min: number, max: number, o?: { step?: string; hint?: string }) =>
+    fld(key, label, { type: "number", min, max, required: true, ...o });
+  const fold = (id: FoldId, title: string, summary: string, children: ReactNode) => (
+    <Fold
+      id={id}
+      title={title}
+      summary={summary}
+      open={openFolds.has(id)}
+      onToggle={() => setOpenFolds((prev) => U.toggleSet(new Set(prev), id))}
+    >
+      {children}
+    </Fold>
+  );
+  const target = Number(eff.targetReplicas);
 
   return (
     <U.ModalShell
-      open={open}
+      open
       onClose={onClose}
       busy={save.busy}
       className="modal inf-drawer ei-drawer"
       ariaLabel={isEdit ? "Edit deployment" : "Deploy a model"}
       scrimLabel="Close deployment drawer"
       closeLabel="Close"
-      title={isEdit ? `Edit ${editing?.name}` : "Deploy a model"}
-      subtitle={
-        <p className="muted">
-          Serve a model from several replicas behind one API key. Replicas on Spot capacity are replaced before they are
-          preempted, and requests are routed by prefix cache.
-        </p>
-      }
+      title={record ? `Edit ${record.name}` : "Deploy a model"}
+      subtitle={isEdit ? undefined : "Replicas share one URL and API key, and scale with load."}
       bodyClassName="modal-body inf-form ei-form"
       onSubmit={(e) => void handleSubmit(e)}
       footer={
@@ -415,210 +363,337 @@ export function InferenceDeploymentDrawer({
         </>
       }
     >
-      {U.errCard(save.error, "Could not save the deployment")}
-
-      <fieldset className="inf-fieldset">
-        <legend>Model and engine</legend>
-        <div className="inf-grid-2">
+      <div
+        ref={bodyRef}
+        className="ei-deploy"
+        onInvalidCapture={(e) => {
+          // Read `validity` rather than match `:invalid`, which may itself fire this event.
+          const fields = bodyRef.current?.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+            "input, select, textarea",
+          );
+          const first = [...(fields ?? [])].find((el) => el.willValidate && !el.validity.valid);
+          if (first && first === e.target) reveal(first);
+        }}
+      >
+        {U.errCard(save.error, "Could not save the deployment")}
+        {changedElsewhere && (
+          <div className="ei-empty-inline" role="status">
+            <p>This deployment changed while you were editing. Saving replaces those changes with the values here.</p>
+            {U.btn("Reload values", reloadValues)}
+          </div>
+        )}
+        <div className="ei-fields">
           {U.inp(
             "Name",
             f.name,
             (v) => patchF((cur) => ({ name: v, slug: !isEdit && !cur.slugEdited ? slugify(v) : cur.slug })),
-            { type: "text", required: true, ph: "Qwen3.8 27B Spot Fleet" },
+            {
+              type: "text",
+              required: true,
+              pattern: NOT_BLANK,
+              ph: "My model",
+              hint: f.slug ? `Served at /inference/${f.slug}/v1` : "Used to make the endpoint path.",
+            },
           )}
-          {U.inp("Slug (endpoint path)", f.slug, (v) => patchF({ slug: v, slugEdited: true }), {
-            type: "text",
-            required: true,
-            disabled: isEdit,
-            ph: "qwen3-27b-spot",
-            hint: <span className="muted mono">/inference/{f.slug || "slug"}/v1</span>,
-          })}
-        </div>
-        <div className="inf-grid-3">
-          {U.fieldSel("Engine", f.engine, (v) => patchF({ engine: v as T.InferenceEngineKind }), ENGINE_OPTS)}
-          {fld("model", "Model ID or checkpoint path", {
-            cls: "field inf-span-2",
-            required: !(f.engine === "esurge" && f.elargeYamlText.trim().length > 0),
-            ph: "huihui-ai/Huihui-Qwen3.8-27B-abliterated (or set inside eLarge YAML)",
-          })}
-        </div>
-        <div className="inf-grid-3">
-          {fld("servedModelName", "Served model name", { ph: "Defaults to model ID" })}
-          {fld("aliasesCsv", "Model aliases (comma-separated)", { ph: "qwen3-27b, fast" })}
-          {num("port", "Replica port", 1024, 65535)}
-        </div>
-        <div className="inf-grid-3">
-          {num("maxModelLen", "Max context length")}
-          {num("maxNumSeqs", "Max concurrent sequences")}
-          {num("hbmUtilization", "HBM utilization", 0.1, 0.98, "0.01")}
-        </div>
-        {fld("compilationCacheUri", "Compilation cache URI (GCS)", { ph: "gs://bucket/jax_cc/model" })}
-        <div className="ei-pair-row ei-pair-short">
-          {fld("reasoningParser", "Reasoning parser", { ph: "qwen3" })}
-          {fld("toolParser", "Tool call parser", { ph: "qwen3_coder" })}
-        </div>
-        {f.engine === "custom" &&
-          fld("commandOverride", "Custom command", {
-            required: true,
-            ph: "python -m my_server --port 8001",
-          })}
-      </fieldset>
-
-      {f.engine === "esurge" && (
-        <fieldset className="inf-fieldset">
-          <legend>EasyDeL eLarge config (optional)</legend>
-          <div className="inf-section-toolbar">
-            <small className="muted">
-              Full control over sharding, quantization and eSurge. Replicas launch with{" "}
-              <code>python -m easydel.scripts.elarge --config ...</code>. Leave blank to generate it from the fields
-              above. <code>serve.port</code>, <code>require_api_key</code> and <code>admin_key</code> are injected at
-              boot.
-            </small>
-            <div className="inf-preset-row">
-              {U.btn("Generate starter YAML", generateStarterElarge, { cls: "button-small", icon: FileCode2 })}
-              {U.btn("Upload YAML", () => yamlFileRef.current?.click(), { cls: "button-small", icon: Upload })}
-              <input
-                ref={yamlFileRef}
-                type="file"
-                accept=".yaml,.yml,.json"
-                style={{ display: "none" }}
-                onChange={(e) => void uploadYaml(e)}
-              />
-            </div>
+          {fld("model", "Model", { required: !fromWorkflow, pattern: NOT_BLANK, ph: MODEL_PLACEHOLDER })}
+          <div className="ei-pair-row">
+            {!typeOnly &&
+              U.fieldSel(
+                "Hardware",
+                f.shapeTyped ? TYPE_SHAPE : f.shape,
+                (v) => (v === TYPE_SHAPE ? patchF({ shape: "", shapeTyped: true, zones: [] }) : pickShape(v)),
+                [...shapeOpts, [TYPE_SHAPE, "Type another shape"]],
+                {
+                  aria: "Hardware",
+                  required: true,
+                  empty: shapesRes.loading ? "Loading hardware" : "Choose hardware",
+                },
+              )}
+            {(typeOnly || f.shapeTyped) &&
+              fld("shape", "Hardware shape", { required: true, pattern: NOT_BLANK, ph: "v6e-8" })}
+            {U.fieldSel(
+              "Spot or on-demand",
+              f.capacityClass,
+              (v) => patchF({ capacityClass: classOpts.find(([c]) => c === v)?.[0] ?? "spot" }),
+              classOpts,
+              { aria: "Spot or on-demand" },
+            )}
           </div>
-          <textarea
-            className="inf-yaml-editor"
-            aria-label="EasyDeL eLarge YAML Config"
-            spellCheck={false}
-            value={f.elargeYamlText}
-            placeholder={ELARGE_PLACEHOLDER}
-            onChange={(e) => patchF({ elargeYamlText: e.target.value })}
-          />
-          {elargeYamlError && <div className="inf-yaml-error">{elargeYamlError}</div>}
-        </fieldset>
-      )}
-
-      <fieldset className="inf-fieldset">
-        <legend>Environment variables</legend>
-        <div className="inf-section-toolbar">
-          <small className="muted">
-            Set on every replica, for example JAX and eJKernel compilation caches, <code>XLA_FLAGS</code>,{" "}
-            <code>LIBTPU_INIT_ARGS</code> or <code>HF_HOME</code>. Values here override the compilation cache URI.
-          </small>
-          {U.btn("Add variable", () => setEnvRows((p) => [...p, { id: allocId(), key: "", value: "" }]), {
-            cls: "button-small",
-            icon: Plus,
-          })}
-        </div>
-        <div className="inf-preset-row">
-          {CC_ENV_PRESETS.map(([label, spec]) =>
-            U.btn(label, () => applyEnvPreset(spec), { key: label, cls: "button-small" }),
+          {hardwareNote && (
+            <p className="ei-note" role="status">
+              {hardwareNote}
+            </p>
           )}
+          <div className="ei-pair-row">
+            {num("minReplicas", "Minimum replicas", 0, 256, { hint: "0 scales to zero when idle." })}
+            {num("maxReplicas", "Maximum replicas", 1, 256, {
+              hint: isEdit ? "Use Scale to change how many run now." : `Starts with ${target}.`,
+            })}
+          </div>
         </div>
-        {envRows.length > 0 && (
-          <div className="inf-env-rows">
-            {envRows.map((row) => (
-              <div key={row.id} className="inf-env-row">
+
+        {fold(
+          "engine",
+          "Engine and limits",
+          `${ENGINE_OPTS.find(([kind]) => kind === f.engine)?.[1]}, ${eff.maxModelLen ? `${formatTokenCount(Number(eff.maxModelLen))} token context` : "default context"}`,
+          <>
+            {Object.keys(yaml).length > 0 && (
+              <p className="ei-note">The {yamlSource} sets some of these. Change them under EasyDeL config.</p>
+            )}
+            {U.fieldSel(
+              "Engine",
+              f.engine,
+              (v) => patchF({ engine: ENGINE_OPTS.find(([kind]) => kind === v)?.[0] ?? "esurge" }),
+              ENGINE_OPTS,
+              { aria: "Engine" },
+            )}
+            {f.engine === "custom" &&
+              fld("commandOverride", "Custom command", {
+                required: true,
+                pattern: NOT_BLANK,
+                ph: "python -m my_server --port 8001",
+              })}
+            <div className="ei-pair-row">
+              {optNum("maxModelLen", "Max context length", 128, 2_097_152)}
+              {optNum("maxNumSeqs", "Max concurrent sequences", 1, 4096)}
+              {optNum("hbmUtilization", "HBM utilization", 0.1, 0.98, "any")}
+            </div>
+            <div className="ei-pair-row ei-pair-short">
+              {fld("reasoningParser", "Reasoning parser", { ph: "qwen3" })}
+              {fld("toolParser", "Tool call parser", { ph: "qwen3_coder" })}
+            </div>
+            {fld("servedModelName", "Served model name", { ph: "Defaults to the model" })}
+            {fld("aliasesCsv", "Model aliases (comma-separated)", { ph: "chat, fast" })}
+            {num("port", "Replica port", 1024, 65535)}
+            {fld("compilationCacheUri", "Compilation cache URI (GCS)", { ph: "gs://bucket/jax_cc/model" })}
+          </>,
+        )}
+
+        {isEsurge &&
+          fold(
+            "config",
+            "EasyDeL config",
+            yamlError
+              ? "Has an error"
+              : !f.elargeYamlText.trim()
+                ? fromWorkflow
+                  ? "From the workflow"
+                  : "Made from this form"
+                : fromWorkflow
+                  ? "From the workflow"
+                  : "Your own YAML",
+            <>
+              <p className="ei-note">
+                Controls sharding, quantization and eSurge. Values set here win over the fields in this form.{" "}
+                {fromWorkflow
+                  ? "Leave it blank to use the config this started with."
+                  : "Leave it blank to make it from this form."}{" "}
+                Eyvan sets the port and API key when a replica starts.
+              </p>
+              <div className="ei-actions">
+                {U.btn("Generate starter YAML", generateStarterElarge, {
+                  cls: "button-small",
+                  icon: FileCode2,
+                  dis: !eff.model.trim(),
+                  title: eff.model.trim() ? undefined : "Enter a model first",
+                })}
+                {U.btn("Upload YAML", () => yamlFileRef.current?.click(), { cls: "button-small", icon: Upload })}
                 <input
-                  type="text"
-                  className="mono"
-                  aria-label="OS Flag Name"
-                  placeholder="JAX_COMPILATION_CACHE_DIR"
-                  value={row.key}
-                  onChange={(e) => setEnv(row.id, { key: e.target.value })}
+                  ref={yamlFileRef}
+                  type="file"
+                  accept=".yaml,.yml,.json"
+                  hidden
+                  aria-label="eLarge YAML file"
+                  onChange={(e) => void uploadYaml(e)}
                 />
-                <input
-                  type="text"
-                  className="mono"
-                  aria-label="OS Flag Value"
-                  placeholder="gs://bucket/jax-cc/model"
-                  value={row.value}
-                  onChange={(e) => setEnv(row.id, { value: e.target.value })}
-                />
-                {U.btn(null, () => setEnvRows((p) => p.filter((i) => i.id !== row.id)), {
-                  v: "i",
-                  icon: Trash2,
-                  size: 13,
-                  aria: `Remove ${row.key || "OS flag"}`,
+              </div>
+              <textarea
+                ref={yamlTextRef}
+                className="inf-yaml-editor"
+                aria-label="EasyDeL eLarge YAML Config"
+                aria-invalid={yamlError ? true : undefined}
+                spellCheck={false}
+                value={f.elargeYamlText}
+                placeholder={ELARGE_PLACEHOLDER}
+                onChange={(e) => patchF({ elargeYamlText: e.target.value })}
+              />
+              {yamlError && (
+                <div className="inf-yaml-error" role="alert">
+                  {yamlError}
+                </div>
+              )}
+            </>,
+          )}
+
+        {fold(
+          "environment",
+          "Environment variables",
+          envRows.length ? U.plural(envRows.length, "variable") : "None",
+          <>
+            <p className="ei-note">
+              Set on every replica, for example <code>XLA_FLAGS</code> or <code>HF_HOME</code>. These override the
+              compilation cache URI.
+            </p>
+            <div className="ei-actions">
+              {U.btn("Add variable", () => setEnvRows((p) => [...p, { id: nextRowId.current++, key: "", value: "" }]), {
+                cls: "button-small",
+                icon: Plus,
+              })}
+              {CC_ENV_PRESETS.map(([label, spec]) =>
+                U.btn(label, () => applyEnvPreset(spec), { key: label, cls: "button-small" }),
+              )}
+            </div>
+            {envRows.length > 0 && (
+              <div className="inf-env-rows">
+                {envRows.map((row) => {
+                  const message = problem?.name === `env-${row.id}` ? problem.message : null;
+                  return (
+                    <div key={row.id}>
+                      <div className="inf-env-row">
+                        <input
+                          type="text"
+                          className="mono"
+                          name={`env-${row.id}`}
+                          aria-label="OS Flag Name"
+                          aria-invalid={message ? true : undefined}
+                          placeholder="JAX_COMPILATION_CACHE_DIR"
+                          value={row.key}
+                          onChange={(e) => {
+                            if (message) setProblem(null);
+                            setEnv(row.id, { key: e.target.value });
+                          }}
+                        />
+                        <input
+                          type="text"
+                          className="mono"
+                          aria-label="OS Flag Value"
+                          placeholder="gs://bucket/jax-cc/model"
+                          value={row.value}
+                          onChange={(e) => setEnv(row.id, { value: e.target.value })}
+                        />
+                        {U.btn(null, () => setEnvRows((p) => p.filter((i) => i.id !== row.id)), {
+                          v: "i",
+                          icon: Trash2,
+                          size: 13,
+                          aria: `Remove ${row.key || "OS flag"}`,
+                        })}
+                      </div>
+                      {message && (
+                        <small className="ei-field-error" role="alert">
+                          {message}
+                        </small>
+                      )}
+                    </div>
+                  );
                 })}
               </div>
-            ))}
-          </div>
+            )}
+          </>,
         )}
-      </fieldset>
 
-      <fieldset className="inf-fieldset">
-        <legend>Capacity and preemption</legend>
-        <div className="inf-grid-3">
-          <U.Field label="Accelerator shape">
-            <input list="eyvan-inf-shapes" value={f.shape} onChange={(e) => patchF({ shape: e.target.value })} />
-            <datalist id="eyvan-inf-shapes">
-              {uniqueShapes.map((s) => (
-                <option key={s} value={s} />
+        {fold(
+          "placement",
+          "Placement and preemption",
+          `${U.plural(Number(f.pods), "pod")} per replica, ${f.fleet.trim() || "any fleet"}, ${f.zones.join(", ") || "any zone"}`,
+          <>
+            <div className="ei-pair-row">
+              {num("pods", "Pods per replica", 1, 256)}
+              {fld("fleet", "Fleet (optional)", { ph: "Any matching fleet", list: "deploy-fleets" })}
+            </div>
+            <datalist id="deploy-fleets">
+              {[...new Set((offers.length ? offers : shapes).map((o) => o.fleet))].map((fleet) => (
+                <option key={fleet} value={fleet} />
               ))}
             </datalist>
-          </U.Field>
-          {U.fieldSel(
-            "Capacity class",
-            f.capacityClass,
-            (v) => patchF({ capacityClass: v === "on_demand" ? "on_demand" : "spot" }),
-            CAP_OPTS,
-          )}
-          {num("raceWidth", "Zones to race", 1, 16)}
-        </div>
-        <div className="inf-grid-2">
-          {fld("zonesCsv", "Candidate zones, in priority order", { ph: "us-central2-b, us-east5-b, europe-west4-a" })}
-          {fld("fleet", "Fleet (optional)", { ph: "Any matching fleet" })}
-        </div>
-        {U.check(
-          "Spot only (never fall back to on-demand capacity)",
-          f.spotStrict,
-          (spotStrict) => patchF({ spotStrict }),
-          { cls: "inf-checkbox" },
+            <div className="ei-option-group" role="group" aria-label="Zones">
+              <span className="ei-option-label">Zones</span>
+              {zoneOpts.map((zone) => (
+                <div key={zone}>
+                  {U.check(
+                    listedZones.includes(zone) ? zone : `${zone} (not listed for this hardware)`,
+                    f.zones.includes(zone),
+                    () => patchF((cur) => ({ zones: U.toggleList(cur.zones, zone) })),
+                    { cls: "inf-checkbox" },
+                  )}
+                </div>
+              ))}
+              <p className="ei-note">
+                {f.zones.length > 1
+                  ? `Tried in this order: ${f.zones.join(", ")}.`
+                  : f.zones.length
+                    ? "Only this zone is used."
+                    : zoneOpts.length
+                      ? "None chosen, so any of these can be used."
+                      : "No zones are listed for this hardware. Any matching zone can be used."}
+              </p>
+            </div>
+            {num("raceWidth", "Zones to try at once", 1, 16)}
+            {f.capacityClass === "spot" &&
+              U.check(
+                "Spot only (never fall back to on-demand capacity)",
+                f.spotStrict,
+                (spotStrict) => patchF({ spotStrict }),
+                { cls: "inf-checkbox" },
+              )}
+            <div className="ei-pair-row">
+              {num("hotStandby", "Hot standby replicas", 0, 16)}
+              {num("softOverlapPct", "Soft overlap (%)", 0, 90)}
+              {num("maxSoftOverlapS", "Max overlap (s)", 0, 3600)}
+              {num("drainTimeoutS", "Drain timeout (s)", 5, 3600)}
+            </div>
+          </>,
         )}
-        <div className="inf-grid-4">
-          {num("hotStandby", "Hot standby replicas", 0, 16)}
-          {num("softOverlapPct", "Soft overlap (%)", 0, 90)}
-          {num("maxSoftOverlapS", "Max overlap (s)", 0, 3600)}
-          {num("drainTimeoutS", "Drain timeout (s)", 5, 3600)}
-        </div>
-      </fieldset>
 
-      <fieldset className="inf-fieldset">
-        <legend>Replicas and autoscaling</legend>
-        {U.check(
-          "Scale automatically on queue depth, in-flight load, KV pressure and idle time",
-          f.autoscaleEnabled,
-          (autoscaleEnabled) => patchF({ autoscaleEnabled }),
-          { cls: "inf-checkbox" },
+        {fold(
+          "autoscaling",
+          "Autoscaling",
+          f.autoscaleEnabled ? "On" : "Off",
+          <>
+            {U.check(
+              "Scale automatically on queue depth, in-flight load, KV pressure and idle time",
+              f.autoscaleEnabled,
+              (autoscaleEnabled) => patchF({ autoscaleEnabled }),
+              { cls: "inf-checkbox" },
+            )}
+            {num("targetReplicas", isEdit ? "Target replicas" : "Starting replicas", 0, 256, {
+              hint: isEdit ? "Use Scale to change how many run now." : "How many replicas to start with.",
+            })}
+            <div className="ei-pair-row">
+              {num("queueThreshold", "Scale-up queue threshold", 1, 4096)}
+              {num("kvScaleUp", "Scale-up KV utilization", 0.1, 0.99, { step: "any" })}
+              {num("idleScaleZeroS", "Scale to zero after idle (s)", 30, 86_400)}
+            </div>
+          </>,
         )}
-        <div className="inf-grid-3">
-          {num("minReplicas", "Minimum replicas (0 scales to zero)", 0, 256)}
-          {num("targetReplicas", "Target replicas", 0, 256)}
-          {num("maxReplicas", "Maximum replicas", 1, 256)}
-        </div>
-        <div className="inf-grid-3">
-          {num("queueThreshold", "Scale-up queue threshold", 1)}
-          {num("kvScaleUp", "Scale-up KV utilization", 0.1, 0.99, "0.05")}
-          {num("idleScaleZeroS", "Scale to zero after idle (s)", 30)}
-        </div>
-      </fieldset>
 
-      {!isEdit && (
-        <fieldset className="inf-fieldset">
-          <legend>API key</legend>
-          {fld("customApiKey", "Custom API key (optional, leave blank to generate one)", {
-            type: "password",
-            ph: "eyv_inf_... (auto-generated and sealed at rest)",
-            hint: (
-              <span className="muted">
-                {U.ico(ShieldCheck, 12)} Encrypted at rest with AES-256-GCM and passed to every replica through its
-                workload token.
-              </span>
-            ),
-          })}
-        </fieldset>
-      )}
+        {fold(
+          "endpoint",
+          isEdit ? "Endpoint" : "Endpoint and API key",
+          isEdit ? f.slug : f.customApiKey.trim() ? "Your own key" : "Key generated for you",
+          <>
+            {U.inp("Slug (endpoint path)", f.slug, (v) => patchF({ slug: v, slugEdited: true }), {
+              type: "text",
+              required: true,
+              pattern: NOT_BLANK,
+              disabled: isEdit,
+              ph: "my-model",
+              hint: isEdit ? "The path cannot change after deploying." : "Made from the name until you change it.",
+            })}
+            {!isEdit &&
+              fld("customApiKey", "Custom API key (optional, leave blank to generate one)", {
+                type: "password",
+                autoComplete: "new-password",
+                ph: "eyv_inf_... (auto-generated and sealed at rest)",
+                hint: (
+                  <>
+                    {U.ico(ShieldCheck, 12)} Encrypted at rest with AES-256-GCM and passed to every replica through its
+                    workload token.
+                  </>
+                ),
+              })}
+          </>,
+        )}
+      </div>
     </U.ModalShell>
   );
 }

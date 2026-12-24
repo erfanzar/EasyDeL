@@ -5,7 +5,7 @@
 
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { WorkflowDiffView } from "../components/WorkflowDiffView";
@@ -22,7 +22,7 @@ import type {
   WorkflowRevisionRecord,
   WorkflowRevisionSummary,
 } from "../types";
-import { WorkflowDetailPage } from "./WorkflowDetailPage";
+import { WorkflowDetailPage, type WorkflowDetailPageProps } from "./WorkflowDetailPage";
 import { WorkflowsPage, type WorkflowsPageProps } from "./WorkflowsPage";
 
 afterEach(cleanup);
@@ -205,7 +205,42 @@ const SHAPES: AvailableShape[] = [
   },
 ];
 
-function renderIndex(loadWorkflows: WorkflowsPageProps["loadWorkflows"], canSubmit = true) {
+const menuLabels = (trigger: HTMLElement) => {
+  fireEvent.click(trigger);
+  return screen.getAllByRole("menuitem").map((item) => item.textContent);
+};
+
+function renderDetail(overrides: Partial<WorkflowDetailPageProps> = {}, detail = SAMPLE_DETAIL) {
+  const props: WorkflowDetailPageProps = {
+    workflowId: "wf_muon_01",
+    onTabChange: vi.fn(),
+    loadDetail: async () => detail,
+    loadRevisions: async () => ({ workflow_id: "wf_muon_01", revisions: SAMPLE_REVISIONS }),
+    loadRevision: async () => ({ workflow_id: "wf_muon_01", revision: detail.latest_revision }),
+    loadLaunches: async () => ({ workflow_id: "wf_muon_01", launches: detail.recent_launches }),
+    loadDiff: async () => SAMPLE_DIFF,
+    renderWorkflow: vi.fn(),
+    onPatchWorkflow: vi.fn(),
+    onDeleteWorkflow: vi.fn(),
+    onForkWorkflow: vi.fn(),
+    onLaunchWorkflow: vi.fn(),
+    loadShapes: async () => SHAPES,
+    onBack: vi.fn(),
+    onOpenWorkflow: vi.fn(),
+    onOpenWorkload: vi.fn(),
+    onEditInGraph: vi.fn(),
+    canSubmit: true,
+    ...overrides,
+  };
+  render(<WorkflowDetailPage {...props} />);
+  return props;
+}
+
+function renderIndex(
+  loadWorkflows: WorkflowsPageProps["loadWorkflows"],
+  canSubmit = true,
+  extra: Partial<WorkflowsPageProps> = {},
+) {
   const create = vi.fn();
   render(
     <WorkflowsPage
@@ -218,6 +253,7 @@ function renderIndex(loadWorkflows: WorkflowsPageProps["loadWorkflows"], canSubm
       onCreateWorkflow={create}
       onEditWorkflow={vi.fn()}
       canSubmit={canSubmit}
+      {...extra}
     />,
   );
   return create;
@@ -234,7 +270,70 @@ describe("Workflow index", () => {
     expect(create).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByLabelText("Include archived"));
     await screen.findByText(SAMPLE_WORKFLOW.name);
-    expect(screen.queryByRole("button", { name: "Rerun" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Launch/ })).toBeNull();
+  });
+
+  it("lists each workflow as one row with a Launch button, even when it was never launched", async () => {
+    const served: WorkflowRecord = {
+      ...SAMPLE_WORKFLOW,
+      mode: "serve",
+      trainer_type: null,
+      actions: ["validate", "serve"],
+      tags: [],
+      launch_count: 0,
+      latest_workload_state: null,
+    };
+    renderIndex(async () => ({ items: [served], total: 1 }));
+    const row = await screen.findByTestId("workflow-card-wf_muon_01");
+    expect(
+      within(row.closest("table")!)
+        .getAllByRole("columnheader")
+        .map((th) => th.textContent),
+    ).toEqual(["Name", "Type", "Model", "Last launch", "Owner", "Updated", "Actions"]);
+    const cells = within(row)
+      .getAllByRole("cell")
+      .map((td) => td.textContent);
+    expect(cells.slice(1, 5)).toEqual(["Serve", "Qwen3-8B", "Never", "alice"]);
+    expect(within(row).getByRole("button", { name: `Launch ${served.name}` }).textContent).toBe("Launch");
+    // Filters with nothing to choose from are not shown.
+    expect(screen.queryByLabelText("Filter by trainer")).toBeNull();
+    expect(screen.queryByLabelText("Filter by tag")).toBeNull();
+    // Without a way to undo it, archiving is not offered.
+    expect(menuLabels(within(row).getByRole("button", { name: /^More actions/ }))).toEqual(["Fork"]);
+  });
+
+  it("archives from the row menu, offers Undo, and unarchives", async () => {
+    let archived = false;
+    const onDeleteWorkflow = vi.fn(async (id: string) => {
+      archived = true;
+      return { workflow_id: id, archived: true, deleted: false };
+    });
+    const onPatchWorkflow = vi.fn(async () => {
+      archived = false;
+      return { workflow: SAMPLE_WORKFLOW, revision: SAMPLE_REVISION, created_new_revision: false };
+    });
+    renderIndex(
+      async ({ include_archived }) => {
+        const items = archived && !include_archived ? [] : [{ ...SAMPLE_WORKFLOW, archived, can_manage: true }];
+        return { items, total: items.length };
+      },
+      true,
+      { onDeleteWorkflow, onPatchWorkflow },
+    );
+    const more = { name: `More actions for ${SAMPLE_WORKFLOW.name}` };
+    expect(menuLabels(await screen.findByRole("button", more))).toEqual(["Edit", "Fork", "Archive"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(onPatchWorkflow).toHaveBeenCalledWith("wf_muon_01", { archived: false }));
+    await screen.findByRole("button", more);
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+
+    archived = true;
+    fireEvent.click(screen.getByLabelText("Include archived"));
+    await screen.findByText("Archived");
+    expect(menuLabels(screen.getByRole("button", more))).toEqual(["Edit", "Fork", "Unarchive"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Unarchive" }));
+    await waitFor(() => expect(onPatchWorkflow).toHaveBeenCalledTimes(2));
   });
 
   it("distinguishes a failed request from a read-only project and supports retry", async () => {
@@ -256,12 +355,13 @@ describe("Workflow index", () => {
     renderIndex(async ({ tag, trainer_type, q }) =>
       (tag && trainer_type) || q ? { items: [], total: 0 } : { items: [SAMPLE_WORKFLOW], total: 1 },
     );
-    fireEvent.click(await screen.findByRole("button", { name: "#muon" }));
+    fireEvent.change(await screen.findByLabelText("Filter by tag"), { target: { value: "muon" } });
     await screen.findByText(SAMPLE_WORKFLOW.name);
     fireEvent.change(screen.getByLabelText("Filter by trainer"), { target: { value: "gspo" } });
     await screen.findByText("No matching workflows");
     expect((screen.getByLabelText("Filter by trainer") as HTMLSelectElement).value).toBe("gspo");
-    fireEvent.click(screen.getByRole("button", { name: "Remove tag muon" }));
+    expect((screen.getByLabelText("Filter by tag") as HTMLSelectElement).value).toBe("muon");
+    fireEvent.change(screen.getByLabelText("Filter by tag"), { target: { value: "" } });
     await screen.findByText(SAMPLE_WORKFLOW.name);
     fireEvent.change(screen.getByLabelText("Search workflows"), { target: { value: "absent" } });
     await screen.findByText("No matching workflows");
@@ -291,8 +391,91 @@ describe("Workflow index", () => {
   });
 });
 
-describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
-  it("renders workflow cards with pipeline pills, custom repo badge, and triggers inspect/fork", async () => {
+describe("Workflow detail", () => {
+  it("shows settings as text in the read-only graph, without inputs or unchecked Ready marks", async () => {
+    const revision: WorkflowRevisionRecord = {
+      ...SAMPLE_REVISION,
+      elarge_config: {
+        ...SAMPLE_REVISION.elarge_config,
+        sharding: { axis_dims: [1, 1, 1, 1, -1, 1], axis_names: ["pp", "dp", "fsdp", "ep", "tp", "sp"] },
+      },
+    };
+    renderDetail({}, { ...SAMPLE_DETAIL, latest_revision: revision });
+    const graph = await screen.findByTestId("easydel-pipeline-graph");
+    expect(graph.textContent).not.toContain("Ready");
+    expect(screen.getByTestId("wf-node-model").textContent).toContain("Tensor parallel across all chips");
+    const inspector = screen.getByLabelText("Read-only node inspector");
+    for (const [node, text] of [
+      ["code", "alice/muon-opt"],
+      ["hooks", "ns_steps"],
+      ["model", "Qwen/Qwen3-8B"],
+      ["data", "No dataset sources."],
+      ["train", "gspo"],
+      ["stage2", "Benchmarks"],
+      ["infra", "research/v6e-8"],
+    ]) {
+      fireEvent.click(screen.getByTestId(`wf-node-${node}`));
+      expect(inspector.textContent).toContain(text);
+      expect(inspector.querySelectorAll("input, select, textarea, button")).toHaveLength(0);
+    }
+  });
+
+  it("has Launch, Edit and a menu, and one parent comparison", async () => {
+    const props = renderDetail({ tab: "lineage" });
+    const launch = await screen.findByRole("button", { name: "Launch v2" });
+    const header = launch.parentElement!;
+    expect(
+      within(header)
+        .getAllByRole("button")
+        .map((b) => b.textContent || b.getAttribute("aria-label")),
+    ).toEqual(["Launch v2", "Edit", "More workflow actions"]);
+    expect(menuLabels(screen.getByRole("button", { name: "More workflow actions" }))).toEqual([
+      "Fork",
+      "Download YAML",
+      "Archive",
+    ]);
+    const compare = screen
+      .getAllByRole("button", { name: /parent/i })
+      .filter((b) => /compare|diff/i.test(b.textContent!));
+    expect(compare).toHaveLength(1);
+    fireEvent.click(compare[0]);
+    expect(props.onTabChange).toHaveBeenCalledWith("diff", { against: "fork_parent" });
+  });
+
+  it("stays on the page after archiving so it can be undone, and keeps Unarchive for later visits", async () => {
+    const onDeleteWorkflow = vi.fn(async (id: string) => ({ workflow_id: id, archived: true, deleted: false }));
+    const onPatchWorkflow = vi.fn(async () => ({
+      workflow: SAMPLE_WORKFLOW,
+      revision: SAMPLE_REVISION,
+      created_new_revision: false,
+    }));
+    const props = renderDetail({ onDeleteWorkflow, onPatchWorkflow });
+    fireEvent.click(await screen.findByRole("button", { name: "More workflow actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Archive" }));
+    const undo = await screen.findByRole("button", { name: "Undo" });
+    expect(onDeleteWorkflow).toHaveBeenCalledWith("wf_muon_01", false);
+    expect(props.onBack).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Launch v2" })).toBeNull();
+    await waitFor(() => expect((undo as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(undo);
+    await screen.findByRole("button", { name: "Launch v2" });
+    expect(onPatchWorkflow).toHaveBeenCalledWith("wf_muon_01", { archived: false });
+
+    cleanup();
+    const archived = { ...SAMPLE_DETAIL, workflow: { ...SAMPLE_WORKFLOW, archived: true } };
+    renderDetail({ onPatchWorkflow }, archived);
+    fireEvent.click(await screen.findByRole("button", { name: "Unarchive" }));
+    await screen.findByRole("button", { name: "Launch v2" });
+
+    cleanup();
+    renderDetail({}, { ...archived, can_manage: false });
+    await screen.findByText(/This workflow is archived/);
+    expect(screen.queryByRole("button", { name: "Unarchive" })).toBeNull();
+  });
+});
+
+describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Launch", () => {
+  it("renders a workflow row and forks it from the row menu", async () => {
     const onOpenWorkflow = vi.fn();
     const onForkWorkflow = vi.fn(async () => ({
       workflow: { ...SAMPLE_WORKFLOW, id: "wf_forked", name: "qwen3-8b-muon-gspo-fork" },
@@ -315,10 +498,11 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
 
     const card = await screen.findByTestId("workflow-card-wf_muon_01");
     expect(card.textContent).toContain("qwen3-8b-muon-gspo");
-    expect(card.textContent).toContain("Custom Python / Repo");
-    expect(card.textContent).toContain("Forked from");
+    expect(card.textContent).toContain("Online RL (gspo)");
+    expect(card.textContent).toContain("Running");
 
-    fireEvent.click(screen.getByRole("button", { name: "Fork" }));
+    fireEvent.click(within(card).getByRole("button", { name: /^More actions/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
     await waitFor(() => expect(onForkWorkflow).toHaveBeenCalledWith("wf_muon_01"));
     expect(onOpenWorkflow).toHaveBeenCalledWith("wf_forked");
   });
@@ -394,7 +578,7 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
     expect(screen.getByTestId("workflow-diff-view").textContent).toContain("Repos and packages");
   });
 
-  it("supports clicking fork parent on WorkflowLineageGraph and renders typed hook overrides in WorkflowRerunDrawer", async () => {
+  it("compares against the parent from the diff's From list and renders typed hook overrides in WorkflowRerunDrawer", async () => {
     const onSelectComparison = vi.fn();
     render(
       <>
@@ -416,8 +600,10 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
       </>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Diff vs parent" }));
-    expect(onSelectComparison).toHaveBeenCalledWith({ against: "fork_parent" });
+    fireEvent.change(screen.getByLabelText("Diff from version"), { target: { value: "parent" } });
+    expect(onSelectComparison).toHaveBeenLastCalledWith({ against: "fork_parent" });
+    fireEvent.change(screen.getByLabelText("Diff from version"), { target: { value: "2" } });
+    expect(onSelectComparison).toHaveBeenLastCalledWith({ fromVersion: 2, toVersion: 2 });
 
     const onLaunch = vi.fn(async () => ({
       launch: SAMPLE_DETAIL.recent_launches[0].launch,
@@ -600,7 +786,7 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
     expect(loadDiff).toHaveBeenCalledWith("wf_muon_01", { from_version: 1, to_version: 1 }, expect.any(AbortSignal));
   });
 
-  it("gates Edit in Graph on wf.can_manage rather than canSubmit on WorkflowsPage", async () => {
+  it("gates Edit on wf.can_manage rather than canSubmit on WorkflowsPage", async () => {
     const managedWf: WorkflowRecord = { ...SAMPLE_WORKFLOW, id: "wf_mine", name: "mine-wf", can_manage: true };
     const readonlyTeamWf: WorkflowRecord = {
       ...SAMPLE_WORKFLOW,
@@ -626,9 +812,10 @@ describe("WorkflowsPage, WorkflowDetailPage, Lineage, Diff & Rerun", () => {
 
     const mineCard = await screen.findByTestId("workflow-card-wf_mine");
     const otherCard = await screen.findByTestId("workflow-card-wf_other");
-    expect(mineCard.textContent).toContain("Edit in Graph");
-    expect(otherCard.textContent).not.toContain("Edit in Graph");
-    expect(otherCard.textContent).toContain("Fork");
-    expect(otherCard.textContent).toContain("Rerun");
+    const mineMenu = within(mineCard).getByRole("button", { name: /^More actions/ });
+    expect(menuLabels(mineMenu)).toEqual(["Edit", "Fork"]);
+    fireEvent.click(mineMenu);
+    expect(menuLabels(within(otherCard).getByRole("button", { name: /^More actions/ }))).toEqual(["Fork"]);
+    expect(within(otherCard).getByRole("button", { name: "Launch other-wf" })).toBeTruthy();
   });
 });

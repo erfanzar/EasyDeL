@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 SIGNATURE_HEADER = "X-Eyvan-Signature"
 SEQUENCE_HEADER = "X-Eyvan-Sequence"
+TEST_REQUESTED = "webhook.test_requested"
 _IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
@@ -96,12 +97,16 @@ def matches(
 ) -> bool:
     """Return whether an audit event matches a subscription's optional filters."""
 
+    # The diagnostic POST is sent directly. Its audit record must not trigger another delivery.
+    if event_action == TEST_REQUESTED:
+        return False
     return (not entity_types or event_entity_type in entity_types) and (not actions or event_action in actions)
 
 
 __all__ = (
     "SEQUENCE_HEADER",
     "SIGNATURE_HEADER",
+    "TEST_REQUESTED",
     "WebhookTargetRefused",
     "matches",
     "resolve_target_addresses",

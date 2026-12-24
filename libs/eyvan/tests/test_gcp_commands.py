@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import os
 import subprocess
 import typing as tp
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -21,6 +24,8 @@ from click.testing import CliRunner
 import eyvan.sdk.cli as cli
 import eyvan.sdk.commands.gcp as commands
 import eyvan.sdk.commands.gcp_connect as connect
+from eyvan._internal.ssh import SshDestination
+from eyvan.capacity.providers.gcp.native_worker_ingress import HttpPublicIpv4Resolver
 from eyvan.capacity.providers.gcp.runtime.profile import GcpNativeRuntimeProfile, GcpNativeRuntimeProfileStore
 from eyvan.capacity.providers.gcp.tpu_nodes import TpuNodeApi, attach_management_uid, parse_tpu_node
 from eyvan.capacity.providers.gcp.tpu_ssh import HostTpuIdentity
@@ -49,15 +54,22 @@ def node(*, name: str = "existing", zone: str = "us-east5-a", state: str = "READ
 
 
 class FakeCliClient:
-    """Return only the fleet API requests used by the real apply service."""
+    """Serve the effective session separately from the fleet lifecycle."""
 
     calls: tp.ClassVar[list] = []
     state = "ready"
+    permissions = ("manage_fleet",)
 
     def __init__(self, *args: object, **kwargs: object):
         pass
 
     def request(self, method: str, path: str, **kwargs: object) -> dict:
+        if method == "GET" and path == "/api/v1/session":
+            self.calls.append((method, path, kwargs))
+            return {"global_permissions": list(self.permissions)}
+        return self.fleet_request(method, path, **kwargs)
+
+    def fleet_request(self, method: str, path: str, **kwargs: object) -> dict:
         self.calls.append((method, path, kwargs))
         return {"name": path.rsplit("/", 1)[-1], "pools": [], "cells": [{"id": "attached-cell", "state": self.state}]}
 
@@ -167,6 +179,78 @@ def invoke(*args: str, stdin: str | None = None):
     return CliRunner().invoke(cli.main, ["--user", "tester", "gcp", *args], input=stdin)
 
 
+@pytest.fixture
+def account_calls(monkeypatch):
+    calls = []
+    monkeypatch.setenv("CLOUDSDK_CORE_ACCOUNT", "ambient@example.org")
+
+    def run(argv, *, env, **kwargs):
+        assert argv[0] == "gcloud"
+        calls.append((tuple(argv[1:]), env["CLOUDSDK_CORE_ACCOUNT"]))
+        if argv[1:4] == ["compute", "firewall-rules", "describe"]:
+            return subprocess.CompletedProcess(argv, 1, "", "not found")
+        return subprocess.CompletedProcess(argv, 0, "fake-access-token", "")
+
+    def respond(self, request):
+        assert request.method == "GET" and request.url.host == "tpu.googleapis.com"
+        assert request.headers["Authorization"] == "Bearer fake-access-token"
+        body = {"nodes": [node()]} if request.url.path.endswith("/nodes") else node()
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    return calls
+
+
+@pytest.mark.parametrize("account", ["selected@example.org", None])
+def test_connect_account_reaches_token_ingress_tag_and_host_commands(monkeypatch, tmp_path, account_calls, account):
+    wheel = tmp_path / "eyvan-1.0-py3-none-any.whl"
+    wheel.touch()
+    builder = Mock()
+    builder.build.return_value = wheel
+    monkeypatch.setattr(connect, "native_worker_wheel_builder", lambda: builder)
+    monkeypatch.setattr(connect, "_runtime_needs_deploy", lambda *a, **kw: None)
+    monkeypatch.setattr(connect, "_worker_health", lambda *a: None)
+    monkeypatch.setattr(HttpPublicIpv4Resolver, "resolve", lambda self: ipaddress.IPv4Address("203.0.113.1"))
+    flags = ["--account", account] if account else []
+    result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--zone", "us-east5-a", *flags, "--json")
+    assert result.exit_code == 0, result.output
+    commands_seen = {args[:4] for args, _ in account_calls}
+    assert ("auth", "print-access-token") in commands_seen
+    assert any(args[:2] == ("compute", "firewall-rules") for args in commands_seen)
+    for subcommand in ("ssh", "scp", "update"):
+        assert ("compute", "tpus", "tpu-vm", subcommand) in commands_seen
+    assert {login for _, login in account_calls} == {account or "ambient@example.org"}
+    assert os.environ["CLOUDSDK_CORE_ACCOUNT"] == "ambient@example.org"
+
+
+def test_connector_without_injected_api_honors_account_for_name_and_address(account_calls):
+    connector = connect.GcpConnector(session=None, account="selected@example.org")
+    assert connector.resolve(project=PROJECT, name="existing", zone="us-east5-a").name == "existing"
+    assert connector.find_tpu_by_address("203.0.113.2", project=PROJECT)[0].name == "existing"
+    assert {login for _, login in account_calls} == {"selected@example.org"}
+
+
+@pytest.mark.parametrize("account", ["selected@example.org", None])
+@pytest.mark.parametrize("over_ssh", [False, True])
+def test_tpu_plan_persists_explicit_account_only_for_gcloud_claims(account, over_ssh):
+    connector = connect.GcpConnector(session=None, account=account)
+    entry = SshDestination.parse("203.0.113.2") if over_ssh else None
+    plan = connector.plan_tpu(parse_tpu_node(node(), project=PROJECT), ssh_entry=entry)
+    options = yaml.safe_load(plan.fleet_yaml)["pools"]["v5p-8"]["provider_options"]
+    if account is not None and not over_ssh:
+        assert options["gcloud_account"] == account
+    else:
+        assert "gcloud_account" not in options
+
+
+@pytest.mark.parametrize("args", [("connect", "--tpu", "existing"), ("browse",), ("sync",)])
+def test_invalid_gcloud_login_is_a_cli_error_without_falling_back(args, account_calls):
+    result = invoke(*args, "--account", "not-an-email", "--project", PROJECT, "--json")
+    assert result.exit_code == 1 and "account" in result.output
+    assert not account_calls
+
+
 def test_browse_json_and_noninteractive_table(harness):
     harness[4].append("us-west4-a")
     result = invoke("browse", "--json")
@@ -250,6 +334,18 @@ def test_execute_spot_yaml_real_loader_secret_only_on_stdin(harness, tmp_path):
     )
     assert scp_workers == [f"--worker={index}" for index in range(len(harness[3]))]
     assert any(method == "PUT" for method, _, _ in FakeCliClient.calls)
+
+
+def test_missing_fleet_permission_stops_connect_before_host_changes(monkeypatch, harness, tmp_path):
+    monkeypatch.setattr(FakeCliClient, "permissions", ("read", "operate"))
+    ingress = Mock()
+    monkeypatch.setattr(connect, "_public_ingress", ingress)
+    result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes")
+    assert result.exit_code != 0 and "manage_fleet" in result.output
+    assert [(method, path) for method, path, _ in FakeCliClient.calls] == [("GET", "/api/v1/session")]
+    ingress.assert_not_called()
+    assert not harness[2].calls and not harness[3]
+    assert not (tmp_path / ".eyvan" / "attached").exists()
 
 
 def test_a_refused_ssh_login_stops_connect_before_anything_changes(monkeypatch, harness):
@@ -530,14 +626,14 @@ def test_injected_failure_always_names_step(monkeypatch, harness, boundary):
     elif boundary == "fleet_apply":
         monkeypatch.setattr(FleetCommandService, "apply", fail)
     elif boundary == "fleet_ready":
-        original = FakeCliClient.request
+        original = FakeCliClient.fleet_request
 
         def request(self, method, *args, **kwargs):
             if method == "GET":
                 fail()
             return original(self, method, *args, **kwargs)
 
-        monkeypatch.setattr(FakeCliClient, "request", request)
+        monkeypatch.setattr(FakeCliClient, "fleet_request", request)
     else:
         monkeypatch.setattr(GcpNativeRuntimeProfileStore, "load", fail)
     result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes", "--timeout", "0.001")
@@ -585,9 +681,13 @@ def test_rerun_with_new_runtime_updates_its_own_fleet_file(harness, tmp_path):
     document = yaml.safe_load(path.read_text())
     assert document["pools"]["v5p-8"]["runtime"]["init_commands"] == ["echo new"]
     assert path.stat().st_mode & 0o777 == 0o600
+    prior = path.read_bytes()
+    harness[2].calls.clear()
     harness[0][0]["id"] = "87654321"
     other = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--fleet", "my-attach")
     assert other.exit_code != 0 and "different attachment" in other.output
+    assert "--fleet" in other.output and path.read_bytes() == prior
+    assert not harness[2].calls
 
 
 def test_internal_ssh_and_scp_use_internal_ip(harness):
@@ -775,7 +875,7 @@ def test_refused_fleet_fails_fast_and_is_released(monkeypatch, harness):
             ],
         }
 
-    monkeypatch.setattr(FakeCliClient, "request", refused)
+    monkeypatch.setattr(FakeCliClient, "fleet_request", refused)
     result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes", "--timeout", "600")
     assert result.exit_code != 0
     assert "refused" in result.output and "gcp-attach" in result.output and "released" in result.output
@@ -796,7 +896,7 @@ def test_replaced_cells_end_the_wait(monkeypatch, harness):
         cells = [{"id": f"cell-{index}", "state": "deleted", "unavailable_reason": "ABSENT"} for index in range(3)]
         return {"name": "x", "pools": [], "cells": [*cells, {"id": "cell-3", "state": "registering"}]}
 
-    monkeypatch.setattr(FakeCliClient, "request", churn)
+    monkeypatch.setattr(FakeCliClient, "fleet_request", churn)
     result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes", "--timeout", "600")
     assert result.exit_code != 0 and "3 cells were created and lost" in result.output
 
@@ -810,7 +910,7 @@ def test_dead_cells_from_an_earlier_attempt_are_ignored(monkeypatch, harness):
         FakeCliClient.calls.append((method, path, kwargs))
         return {"name": "x", "pools": [], "cells": [*history, {"id": "new-cell", "state": "ready"}]}
 
-    monkeypatch.setattr(FakeCliClient, "request", rerun)
+    monkeypatch.setattr(FakeCliClient, "fleet_request", rerun)
     result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes", "--json")
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["cells"] == ["new-cell"]
@@ -835,7 +935,7 @@ def test_transient_cell_failure_keeps_waiting(monkeypatch, harness):
                 return {"name": "x", "pools": [], "cells": [cell]}
         return {"name": "x", "pools": [], "cells": [{"id": "c", "state": "ready"}]}
 
-    monkeypatch.setattr(FakeCliClient, "request", flaky)
+    monkeypatch.setattr(FakeCliClient, "fleet_request", flaky)
     monkeypatch.setattr(connect.time, "sleep", lambda seconds: None)
     result = invoke("connect", "--tpu", "existing", "--project", PROJECT, "--yes")
     assert result.exit_code == 0, result.output

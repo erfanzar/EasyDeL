@@ -10,7 +10,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { apiClient } from "../api/client";
 import { formatAgeSeconds } from "../lib/format";
-import type { AuditEvent, Cell, TpuQuotaEntry, TpuQuotaSnapshot } from "../types";
+import type {
+  AuditEvent,
+  Cell,
+  DiscoveredTpus,
+  DiscoveryAccount,
+  QuotaLoadOptions,
+  TpuQuotaEntry,
+  TpuQuotaSnapshot,
+} from "../types";
 import { CapacityPage } from "./CapacityPage";
 
 afterEach(() => {
@@ -95,7 +103,7 @@ describe("the quota page", () => {
       }),
     );
 
-    await waitFor(() => expect(screen.getByText("Provider quota")).toBeDefined());
+    await waitFor(() => expect(measuredTable()).toBeDefined());
     const rows = within(measuredTable()).getAllByRole("row").slice(1);
     expect(rows).toHaveLength(2);
     // Sorted by free capacity, and Spot is kept apart from on-demand because
@@ -176,7 +184,26 @@ describe("the quota page", () => {
     const unknownCard = screen.getByText("Zones with unknown usage").closest("article");
     if (!unknownCard) throw new Error("the unknown-usage metric card is missing");
     expect(within(unknownCard).getByText("1")).toBeDefined();
-    expect(screen.getByText("excluded from free capacity")).toBeDefined();
+    expect(screen.getByText("excluded from unused quota")).toBeDefined();
+    // Quota is permission to ask, not a machine.
+    const unusedCard = screen.getByText("Zones with unused quota").closest("article");
+    expect(unusedCard?.textContent).toContain("quota does not guarantee a machine");
+  });
+
+  it("shortens a long list of unmeasured zones but says how many there are", async () => {
+    renderPage(
+      snapshot({
+        entries: Array.from({ length: 14 }, (_, i) =>
+          entry({ zone: `zone-${i}`, in_use_chips: null, free_chips: null, free_slices: null, state: "usage_unknown" }),
+        ),
+      }),
+    );
+
+    await waitFor(() => expect(unknownTable()).toBeDefined());
+    expect(within(unknownTable()).getAllByRole("row").slice(1)).toHaveLength(10);
+    expect(within(unknownTable()).getByText("Showing 10 of 14")).toBeDefined();
+    fireEvent.click(within(unknownTable()).getByRole("button", { name: "Show all 14" }));
+    expect(within(unknownTable()).getAllByRole("row").slice(1)).toHaveLength(14);
   });
 
   it("answers a fit question without letting an unmeasured zone disappear", async () => {
@@ -202,7 +229,7 @@ describe("the quota page", () => {
       }),
     );
 
-    await waitFor(() => expect(screen.getByText("Provider quota")).toBeDefined());
+    await waitFor(() => expect(measuredTable()).toBeDefined());
     fireEvent.change(screen.getByRole("combobox", { name: "Only zones that fit this accelerator type" }), {
       target: { value: "v6e-8" },
     });
@@ -241,7 +268,7 @@ describe("the quota page", () => {
       }),
     );
 
-    await waitFor(() => expect(screen.getByText("Provider quota")).toBeDefined());
+    await waitFor(() => expect(measuredTable()).toBeDefined());
     fireEvent.change(screen.getByRole("combobox", { name: "Only zones that fit this accelerator type" }), {
       target: { value: "v6e-8" },
     });
@@ -306,10 +333,38 @@ describe("the quota page", () => {
     // No summary tile either. "Free chips: 0" beside a failure banner is the
     // same lie as a zero in a row, one level up.
     expect(screen.queryByText("Free chips")).toBeNull();
-    expect(screen.getByText("No provider quota could be read")).toBeDefined();
-    expect(
-      screen.getByText(/No zone is counted, listed, or shown as empty, because none of them were read/),
-    ).toBeDefined();
+    expect(screen.getByText("No zone is shown as empty, because none of them were read.")).toBeDefined();
+    // The age belongs to a failed attempt, not to data.
+    expect(screen.getByText("Last attempt 30s ago, failed")).toBeDefined();
+    expect(screen.queryByText(/Provider read/)).toBeNull();
+  });
+
+  it("names the missing gcloud component and offers the command that installs it", async () => {
+    const reason =
+      "gcloud beta quotas info list failed: You do not currently have this command group installed. Using it requires the installation of components:\n  [beta]\n\nYour current Google Cloud CLI version is: 596.0.0";
+    const calls: Array<{ refresh?: boolean } | undefined> = [];
+    const { container } = renderPage(
+      snapshot({
+        status: "unavailable",
+        entries: [],
+        age_s: 0,
+        failures: [
+          { capacity_class: "spot", reason },
+          { capacity_class: "on_demand", reason },
+        ],
+      }),
+      calls,
+    );
+
+    expect(await screen.findByText("Google Cloud CLI is missing its beta component")).toBeDefined();
+    expect(container.querySelectorAll(".error-card")).toHaveLength(1);
+    expect(screen.getByText("gcloud components install beta")).toBeDefined();
+    expect(screen.getByText("Last attempt just now, failed")).toBeDefined();
+    // The raw text stays, but only inside the details.
+    expect(screen.getByText(/596\.0\.0/).closest("details")).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(calls.at(-1)).toEqual({ refresh: true }));
   });
 
   it("switches GCP projects via the interactive project switcher bar and quick-switch IAM error buttons", async () => {
@@ -412,6 +467,15 @@ describe("the quota page", () => {
     expect(screen.getByText("This fleet declares no provider project")).toBeDefined();
   });
 
+  it("does not show the previous project's balance during a configured project switch", async () => {
+    const loadQuota = async (_signal: AbortSignal, o?: QuotaLoadOptions) =>
+      o?.project ? new Promise<TpuQuotaSnapshot>(() => {}) : snapshot({ available_projects: ["other"] });
+    render(<CapacityPage loadQuota={loadQuota} />);
+    fireEvent.click(await screen.findByRole("button", { name: "other" }));
+    expect(screen.queryByText("us-central2-b")).toBeNull();
+    expect(screen.getByText(/Reading provider quota for other/)).toBeDefined();
+  });
+
   it("reports a request failure instead of rendering a fleet with no capacity", async () => {
     render(
       <CapacityPage
@@ -429,10 +493,10 @@ describe("the quota page", () => {
     const calls: Array<{ refresh?: boolean } | undefined> = [];
     renderPage(snapshot(), calls);
 
-    await waitFor(() => expect(calls).toHaveLength(1));
-    expect(calls[0]).toEqual({ refresh: false });
+    await screen.findByText("us-central2-b");
+    expect(calls).toEqual([{ refresh: false }]);
 
-    fireEvent.click(screen.getByRole("button", { name: /Re-read provider/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
 
     await waitFor(() => expect(calls).toHaveLength(2));
     expect(calls[1]).toEqual({ refresh: true });
@@ -455,7 +519,7 @@ describe("the quota page", () => {
     );
     await screen.findByText("new-scope-zone");
 
-    fireEvent.click(screen.getByRole("button", { name: /Re-read provider/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
     await act(async () => resolveOld(snapshot({ entries: [entry({ zone: "old-zone" })] })));
     expect(screen.queryByText("old-zone")).toBeNull();
     await act(async () => resolveRefresh(snapshot({ entries: [entry({ zone: "fresh-zone" })] })));
@@ -519,6 +583,181 @@ describe("age formatting", () => {
   });
 });
 
+describe("local account quota", () => {
+  const alice = "alice@example.test";
+  const bob = "bob@example.test";
+  const account = (name: string, extra: Partial<DiscoveryAccount> = {}): DiscoveryAccount => ({
+    account: name,
+    active: name === alice,
+    enabled: true,
+    projects: ["shared"],
+    skipped: {},
+    error: null,
+    ...extra,
+  });
+  const discovery = (accounts?: DiscoveryAccount[]): DiscoveredTpus => ({
+    account: alice,
+    accounts,
+    discovered_at: null,
+    tpus: [],
+    skipped: {},
+    projects: ["unrelated"],
+  });
+  const choose = (label: string, value: string) =>
+    fireEvent.change(screen.getByRole("combobox", { name: label }), { target: { value } });
+
+  it("picks up both logins after a cold start without reloading the page or repeating quota reads", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = vi
+        .fn()
+        .mockResolvedValueOnce(discovery())
+        .mockResolvedValue({
+          ...discovery([account(alice), account(bob)]),
+          discovered_at: 123,
+        });
+      const quota = vi.fn(async () => snapshot());
+      render(<CapacityPage loadQuota={quota} listDiscoveredTpus={list} />);
+      await act(async () => {});
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.getByRole("option", { name: "All accounts" })).toBeDefined();
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(quota).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps configured/custom reads available but scopes discovered projects, filters and retries by account", async () => {
+    const list = vi.fn(async () =>
+      discovery([
+        account(alice, { projects: ["shared", "alice-only"] }),
+        account(bob),
+        account("disabled@example.test", { enabled: false }),
+        account("empty@example.test", { projects: [], error: "Could not list projects" }),
+      ]),
+    );
+    const quota = vi.fn(async (_signal: AbortSignal, o?: QuotaLoadOptions) => {
+      if (!o?.account) return snapshot({ status: "unconfigured", project: null, entries: [], available_projects: [] });
+      if (o.account === bob && !o.refresh) throw new Error("Bob cannot read this project");
+      return snapshot({ project: o.project, entries: [entry({ zone: `${o.account}-${o.project}` })] });
+    });
+    const page = render(<CapacityPage loadQuota={quota} listDiscoveredTpus={list} />);
+    await screen.findByText("This fleet declares no provider project");
+    expect(screen.queryByRole("option", { name: /disabled@example/ })).toBeNull();
+    choose("GCP account", alice);
+    await screen.findByText(`${alice}-shared`);
+    expect(screen.queryByText("+ Other project")).toBeNull();
+    expect(screen.queryByRole("option", { name: "unrelated" })).toBeNull();
+    choose("GCP project", "alice-only");
+    await screen.findByText(`${alice}-alice-only`);
+    choose("GCP project", "shared");
+    await screen.findByText(`${alice}-shared`);
+    fireEvent.change(screen.getByLabelText("Filter by zone or region"), { target: { value: "alice" } });
+    choose("GCP account", bob);
+    expect(screen.queryByText(`${alice}-shared`)).toBeNull();
+    await screen.findByText("Bob cannot read this project");
+    expect(screen.queryByRole("option", { name: "alice-only" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Switch to gcp-project" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText(`${bob}-shared`);
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ account: bob, project: "shared", refresh: true });
+    choose("GCP account", "empty@example.test");
+    expect(screen.getByText("Could not list projects")).toBeDefined();
+    expect(screen.queryByText(`${bob}-shared`)).toBeNull();
+    expect(quota).toHaveBeenCalledTimes(6);
+    expect(list).toHaveBeenCalledTimes(1);
+    page.rerender(<CapacityPage loadQuota={quota} />);
+    await screen.findByText("+ Other project");
+    expect(screen.queryByLabelText("GCP account")).toBeNull();
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ refresh: false });
+  });
+
+  it("keeps the account menu in place when the account changes, so keyboard focus is not lost", async () => {
+    const quota = async (_signal: AbortSignal, o?: QuotaLoadOptions) =>
+      snapshot({ project: o?.project ?? "configured" });
+    render(
+      <CapacityPage loadQuota={quota} listDiscoveredTpus={async () => discovery([account(alice), account(bob)])} />,
+    );
+    const menu = await screen.findByRole("combobox", { name: "GCP account" });
+    menu.focus();
+    choose("GCP account", bob);
+    await screen.findByRole("combobox", { name: "GCP project" });
+    expect(document.activeElement).toBe(menu);
+    expect(screen.getAllByRole("button", { name: /Refresh quota|Reading quota/ })).toHaveLength(1);
+  });
+
+  it("aborts an old account's read and never displays it over another account's shared project", async () => {
+    const list = async () => discovery([account(alice), account(bob)]);
+    let finish!: (value: TpuQuotaSnapshot) => void;
+    const quota = vi.fn(async (_signal: AbortSignal, o?: QuotaLoadOptions) => {
+      if (o?.account === alice) return new Promise<TpuQuotaSnapshot>((resolve) => (finish = resolve));
+      return snapshot({
+        project: o?.project ?? "configured",
+        entries: [entry({ zone: o?.account ?? "default-zone" })],
+      });
+    });
+    render(<CapacityPage loadQuota={quota} listDiscoveredTpus={list} />);
+    await screen.findByText("default-zone");
+    choose("GCP account", alice);
+    expect(screen.queryByText("default-zone")).toBeNull();
+    choose("GCP account", bob);
+    await waitFor(() => expect(within(measuredTable()).getByText(bob)).toBeDefined());
+    expect(quota.mock.calls[1][0].aborted).toBe(true);
+    await act(async () => finish(snapshot({ project: "shared", entries: [entry({ zone: "old-zone" })] })));
+    expect(screen.queryByText("old-zone")).toBeNull();
+    expect(within(measuredTable()).getByText(bob)).toBeDefined();
+  });
+
+  it("compares only a page of accounts on demand without combining shared quota or leaking failures", async () => {
+    const list = async () =>
+      discovery([account(alice, { projects: ["shared", "other"] }), account(bob), account("c"), account("d")]);
+    const quota = vi.fn(async (_signal: AbortSignal, o?: QuotaLoadOptions) => {
+      if (o?.account === "c" && !o.refresh) throw new Error("Read failed for c");
+      return snapshot({
+        project: o?.project ?? "configured",
+        entries: [entry(), entry({ accelerator_type: "v6e-16" })],
+      });
+    });
+    render(<CapacityPage loadQuota={quota} listDiscoveredTpus={list} />);
+    await screen.findByRole("option", { name: "All accounts" });
+    expect(quota).toHaveBeenCalledTimes(1);
+    choose("GCP account", "all");
+    await screen.findByText("Read failed for c");
+    expect(screen.getAllByText(/16 free chips/)).toHaveLength(2);
+    expect(screen.queryByText(/32 free chips/)).toBeNull();
+    expect(quota.mock.calls.slice(1).map(([, o]) => o)).toEqual(
+      [alice, bob, "c"].map((account) => ({ account, project: "shared", refresh: false })),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.getAllByText(/16 free chips/)).toHaveLength(3));
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ account: "c", project: "shared", refresh: true });
+    choose(`Project for ${alice}`, "other");
+    await waitFor(() => expect(quota).toHaveBeenCalledTimes(6));
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ account: alice, project: "other", refresh: false });
+    fireEvent.click(screen.getByRole("button", { name: "Next accounts" }));
+    await screen.findByText(/16 free chips/);
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ account: "d", project: "shared", refresh: false });
+    choose("GCP account", alice);
+    await screen.findByText("us-central2-b");
+    expect(quota.mock.calls.at(-1)?.[1]).toEqual({ account: alice, project: "other", refresh: false });
+  });
+
+  it("isolates discovery errors and leaves legacy discovery in configured mode", async () => {
+    const list = vi.fn().mockRejectedValueOnce(new Error("Discovery offline")).mockResolvedValue(discovery());
+    const quota = vi.fn(async () => snapshot());
+    render(<CapacityPage loadQuota={quota} listDiscoveredTpus={list} />);
+    await screen.findByText("Discovery offline");
+    expect(measuredTable()).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Retry discovery" }));
+    await waitFor(() => expect(screen.queryByText("Discovery offline")).toBeNull());
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(quota).toHaveBeenCalledTimes(1);
+    expect(screen.queryByLabelText("GCP account")).toBeNull();
+  });
+});
+
 describe("the page and the client method agree", () => {
   it("loads through the real client method, including the re-read option", async () => {
     // Not a redundant wiring test: the page receives a loader from App, so a
@@ -530,10 +769,10 @@ describe("the page and the client method agree", () => {
       <CapacityPage loadQuota={(signal, options) => apiClient.getTpuQuota(apiClient.getScope(), signal, options)} />,
     );
 
-    await waitFor(() => expect(screen.getByText("Provider quota")).toBeDefined());
+    await waitFor(() => expect(measuredTable()).toBeDefined());
     expect(spy.mock.calls[0][2]).toEqual({ refresh: false });
 
-    fireEvent.click(screen.getByRole("button", { name: /Re-read provider/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
 
     await waitFor(() => expect(spy.mock.calls).toHaveLength(2));
     expect(spy.mock.calls[1][2]).toEqual({ refresh: true });
@@ -572,7 +811,8 @@ describe("what each zone has been doing", () => {
     const future = new Date(Date.now() + 600_000).toISOString();
     renderZones([cell({ availability: { cooldownUntil: future, consecutiveFailures: 3, interruptions: 2 } })]);
 
-    expect(await screen.findByText(/cooling until/)).toBeTruthy();
+    expect(await screen.findByText(/^1 cell until/)).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Paused after failures" })).toBeTruthy();
   });
 
   it("does not report an expired cooldown as one still in force", async () => {
@@ -584,7 +824,7 @@ describe("what each zone has been doing", () => {
     const rows = await screen.findAllByRole("row");
     const zone = rows.find((row) => row.textContent?.includes("us-east5-b"));
     expect(zone?.textContent).toContain("none");
-    expect(screen.queryByText(/cooling until/)).toBeNull();
+    expect(screen.queryByText(/^1 cell until/)).toBeNull();
   });
 
   it("sums what a zone holds rather than listing every machine", async () => {
@@ -622,7 +862,7 @@ describe("what each zone has been doing", () => {
 
     page.rerender(<CapacityPage loadQuota={quota} />);
     expect(screen.queryByText("old-fleet-cell")).toBeNull();
-    expect(screen.queryByRole("region", { name: "Zone capacity history" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Zone activity" })).toBeNull();
 
     page.rerender(<CapacityPage loadQuota={quota} loadCapacityEvents={() => new Promise<AuditEvent[]>(() => {})} />);
     expect(screen.queryByText("old-fleet-cell")).toBeNull();
@@ -659,10 +899,10 @@ describe("what each zone has been doing", () => {
         target: "research-southamerica-west1-a-v6e-8-ca0244-0008",
         category: "capacity",
         severity: "warning",
-        detail: "",
+        detail: "unavailable -> draining",
       },
     ];
-    renderZones([cell()], events);
+    renderZones([cell({ id: "research-southamerica-west1-a-v6e-8-ca0244-0008" })], events);
 
     const target = await screen.findByText("research-southamerica-west1-a-v6e-8-ca0244-0008");
     const row = target.closest("li");
@@ -672,7 +912,51 @@ describe("what each zone has been doing", () => {
     expect(cells[1].classList.contains("timeline-rail")).toBe(true);
     expect(cells[1].querySelector(".timeline-marker")).not.toBeNull();
     expect(cells[2].classList.contains("timeline-body")).toBe(true);
-    expect(cells[2].textContent).toContain("capacity.drain");
+    expect(cells[2].textContent).toContain("Cell …0008 failed and is being drained");
+    expect(cells[2].textContent).not.toContain("capacity.drain");
+  });
+
+  const change = (sequence: number, target: string, action: string, detail: string): AuditEvent => ({
+    id: `evt-${sequence}`,
+    sequence,
+    timestamp: new Date(Date.UTC(2026, 11, 20) + sequence * 60_000).toISOString(),
+    action,
+    actor: "eyvan-controller",
+    target,
+    category: "capacity",
+    severity: "info",
+    detail,
+  });
+
+  it("writes one entry per cell, newest first, and remembers that a deleted cell had failed", async () => {
+    const gone = "eyvan-us-central2-b-v6e-8-f10794-0051";
+    const next = "eyvan-us-central2-b-v6e-8-f10794-0052";
+    renderZones(
+      [cell()],
+      [
+        change(1, gone, "cell.registered", "new -> registering"),
+        change(2, gone, "capacity.drain", "unavailable -> draining"),
+        change(3, gone, "capacity.release", "draining -> deleting"),
+        change(4, next, "cell.registered", "new -> registering"),
+      ],
+    );
+
+    await screen.findByText("Cell …0052 was requested");
+    const entries = within(screen.getByRole("region", { name: "Zone activity" })).getAllByRole("listitem");
+    expect(entries.map((li) => li.querySelector("strong")?.textContent)).toEqual([
+      "Cell …0052 was requested",
+      "Cell …0051 failed and was deleted",
+    ]);
+  });
+
+  it("does not call an idle drain a failure once the cell had recovered", async () => {
+    const id = "eyvan-us-central2-b-v6e-8-f10794-0060";
+    renderZones(
+      [cell({ id })],
+      [change(1, id, "cell.updated", "unavailable -> ready"), change(2, id, "capacity.drain", "ready -> draining")],
+    );
+
+    expect(await screen.findByText("Cell …0060 is being drained")).toBeTruthy();
   });
 });
 

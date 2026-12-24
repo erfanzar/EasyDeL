@@ -59,7 +59,7 @@ export function BlobMedia({
 }) {
   const [retry, setRetry] = useState(0);
   const result = useRunBlob(runId, blob, loadBlob, retry);
-  if (blob.available === false) return <p className="run-panel-empty">Media not uploaded · unavailable</p>;
+  if (blob.available === false) return <p className="run-panel-empty">This file was logged but not uploaded.</p>;
   if (result?.error)
     return (
       <TrackingState

@@ -1,0 +1,149 @@
+/* Copyright (C) 2026 Erfan Zare Chavoshi
+ * This file is part of Eyvan.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+/* Run compare, experiments and research plans */
+
+/* Run compare */
+.compare-basis {
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  font-size: var(--fs-2);
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+}
+.compare-basis p {
+  margin: 0;
+}
+.compare-best {
+  color: var(--success);
+  font-size: var(--fs-1);
+  font-weight: var(--fw-medium);
+}
+.compare-charts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.compare-charts > h2 {
+  color: var(--text-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  margin: 0;
+}
+
+/* Experiment detail */
+.exp-researchers-strip {
+  padding: var(--space-4);
+}
+
+/* Research plans: no provider yet */
+.research-setup {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  justify-content: space-between;
+  padding: var(--space-5);
+}
+.research-setup h2 {
+  color: var(--text-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  margin: 0 0 var(--space-1);
+}
+.research-setup p {
+  color: var(--text-2);
+  font-size: var(--fs-3);
+  margin: 0;
+}
+
+/* Research plan: limits, then the exact payload and approval */
+.research-limits {
+  color: var(--text-1);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-3);
+  gap: var(--space-1) var(--space-5);
+  list-style: none;
+  margin: 0 0 var(--space-2);
+  padding: 0;
+}
+.research-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-6);
+  margin: 0 0 var(--space-3);
+}
+.research-facts > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.research-facts dt {
+  color: var(--text-3);
+  font-size: var(--fs-1);
+}
+.research-facts dd {
+  color: var(--text-1);
+  font-size: var(--fs-3);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.research-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow-wrap: anywhere;
+  padding: var(--space-5);
+}
+.research-review:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.research-review h2 {
+  color: var(--text-1);
+  font-size: var(--fs-4);
+  font-weight: var(--fw-semibold);
+  margin: 0 0 var(--space-2);
+}
+.research-review p {
+  color: var(--text-2);
+  font-size: var(--fs-2);
+  line-height: var(--lh-body);
+  margin: 0 0 var(--space-3);
+}
+.research-payload {
+  margin-bottom: var(--space-3);
+}
+.research-payload-head {
+  display: flex;
+  flex-wrap: wrap;
+  font-size: var(--fs-2);
+  gap: var(--space-1) var(--space-3);
+}
+.research-payload-head span {
+  color: var(--text-3);
+}
+.research-payload pre {
+  background: var(--surface-inset);
+  border-radius: var(--radius-2);
+  font-family: var(--mono);
+  font-size: var(--fs-1);
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  white-space: pre-wrap;
+}
+.research-blocked {
+  color: var(--warning);
+  font-size: var(--fs-2);
+}
+.research-blocked ul {
+  color: var(--text-1);
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+}

@@ -220,6 +220,122 @@ def test_dynamic_sampling_fresh_prompts_slot_packs_and_aligns_widths():
     assert int(model_batch["num_items_in_batch"]) == 20
 
 
+@pytest.mark.cpu_ok
+def test_dynamic_sampling_runtime_does_not_leak_into_evaluation_on_failure():
+    """Only the training rollout may borrow the sampling runtime, even on a nested failure."""
+    trainer = GRPOTrainer.__new__(GRPOTrainer)
+    trainer.arguments = SimpleNamespace(dynamic_sampling=True, dynamic_sampling_max_attempts=2)
+    trainer._purify_batch = lambda batch: batch
+    trainer._extract_reward_batch_sidechannels = lambda batch: {}
+    state = SimpleNamespace(model=lambda: None)
+    batch = {"input_ids": SimpleNamespace(shape=(1, 2)), "attention_mask": object()}
+    calls = []
+
+    def rollout(*, release_runtime_after_generation=True, **kwargs):
+        calls.append(release_runtime_after_generation)
+        if len(calls) == 1:
+            trainer._preprocess_batch_input(state, batch, is_train=False)
+        raise RuntimeError("generation failed")
+
+    trainer.rollout = rollout
+    releases = []
+    trainer.release_generation_runtime = lambda *, state, **kwargs: releases.append(state)
+    with pytest.raises(RuntimeError, match="generation failed"):
+        trainer._preprocess_batch_input(state, batch, is_train=True)
+    assert calls == [False, True]
+    assert releases == [state]
+
+
+@pytest.mark.parametrize("needs_retry", [False, True])
+def test_dynamic_sampling_min_valid_group_frac_and_deferred_logps_finalize_once(needs_retry):
+    """Score only the accepted rows and never carry a rejected completion's sampling probabilities."""
+    trainer = GRPOTrainer.__new__(GRPOTrainer)
+    trainer.arguments = GRPOConfig(
+        num_generations=2,
+        dynamic_sampling=True,
+        dynamic_sampling_max_attempts=4,
+        dynamic_sampling_resample_mode="same_batch",
+        dynamic_sampling_min_valid_group_frac=0.65,
+        loss_type="sn_bridge",
+        sn_bridge_num_shadows=4,
+        beta=0.01,
+    )
+    trainer.loss_type = "sn_bridge"
+    trainer.scale_rewards = "none"
+    trainer.multi_objective_aggregation = "sum_then_normalize"
+    trainer._pad_token_id = 0
+    trainer._eos_token_id = [99]
+    trainer.ref_state = SimpleNamespace()
+    trainer._uses_ref_bypass_loop_core = lambda: False
+    trainer._all_gather = lambda x: x
+    trainer._take_buffered_grpo_batch = lambda: None
+    trainer._store_buffered_grpo_batch = lambda b, m: (b, m)
+
+    # Two informative groups meet the 65% threshold. For the retry case only group 2 starts live.
+    init_scored = _ScoredRollout(
+        model_batch={
+            "prompt_ids": jnp.asarray([[1, 2], [3, 4], [5, 6]], dtype=jnp.int32),
+            "prompt_mask": jnp.ones((3, 2), dtype=jnp.int32),
+            "completion_ids": jnp.arange(1, 13, dtype=jnp.int32).reshape(6, 2),
+            "sampling_per_token_logps": jnp.full((6, 2), -0.75),
+            "completion_mask": jnp.ones((6, 2), dtype=jnp.int32),
+            "completion_attention_mask": jnp.ones((6, 2), dtype=jnp.int32),
+            "advantages": jnp.zeros((6,), dtype=jnp.float32),
+            "num_items_in_batch": jnp.asarray(12),
+        },
+        metrics={"generation_time": 2.0, "preprocessing_time": 2.0},
+        rewards_per_func=jnp.asarray([[0.0], [1.0], [1.0], [1.0], [0.0], [1.0]], dtype=jnp.float32),
+        reward_weights=jnp.ones((1,), dtype=jnp.float32),
+    )
+
+    attempts = [init_scored]
+    if needs_retry:
+        first = init_scored._replace(rewards_per_func=init_scored.rewards_per_func.at[1, 0].set(0.0))
+        # A tool follow-up can lack logps. Accepting just its token IDs would pair them with stale logps.
+        incomplete = dict(init_scored.model_batch)
+        del incomplete["sampling_per_token_logps"]
+        replacement = dict(init_scored.model_batch)
+        replacement["completion_ids"] = replacement["completion_ids"] + 100
+        replacement["sampling_per_token_logps"] = jnp.full((6, 2), -0.25)
+        attempts = [first, init_scored._replace(model_batch=incomplete), init_scored._replace(model_batch=replacement)]
+    responses = iter(attempts)
+    logp_calls = []
+
+    def _fake_ref_logps(ref_state, ids, mask, kwargs, prompt_length):
+        logp_calls.append(("ref", ids.shape, prompt_length))
+        np.testing.assert_array_equal(np.asarray(ids[0, -2:]), [101, 102] if needs_retry else [1, 2])
+        return jnp.full((ids.shape[0], ids.shape[1] - prompt_length), -0.5, dtype=jnp.float32)
+
+    def _fake_sn_bridge(state, ids, mask, draw_counter, kwargs, *, prompt_length, num_shadows, **_kw):
+        logp_calls.append(("sn_bridge", ids.shape, prompt_length, num_shadows))
+        clen = ids.shape[1] - prompt_length
+        return (
+            jnp.full((ids.shape[0], clen), -0.4, dtype=jnp.float32),
+            jnp.zeros((ids.shape[0], clen, num_shadows), dtype=jnp.int32),
+            jnp.zeros((ids.shape[0], clen, num_shadows), dtype=jnp.float32),
+        )
+
+    trainer._generate_and_score_batch = lambda state, batch, is_train: next(responses)
+    trainer._reference_logps = _fake_ref_logps
+    trainer._call_compute_state_logps_and_sn_bridge_shadows = _fake_sn_bridge
+
+    fake_state = SimpleNamespace(model=SimpleNamespace(forward=lambda *a, **k: None), step=jnp.asarray(0))
+    model_batch, metrics = trainer._preprocess_batch_input(fake_state, {"batch_id": 0}, True)
+
+    assert metrics["dynamic_sampling/attempts"] == len(attempts)
+    np.testing.assert_array_equal(
+        np.asarray(model_batch["sampling_per_token_logps"][:, 0]),
+        ([-0.25] * 2 + [-0.75] * 4) if needs_retry else [-0.75] * 6,
+    )
+    assert metrics["dynamic_sampling/filtered_group_frac"] == pytest.approx(1 / 3)
+    assert logp_calls == [("ref", (6, 4), 2), ("sn_bridge", (6, 4), 2, 4)]
+    assert model_batch["ref_per_token_logps"].shape == (6, 2)
+    assert model_batch["old_per_token_logps"].shape == (6, 2)
+    assert model_batch["sn_bridge_shadow_ids"].shape == (6, 2, 4)
+    # Filtered zero-std group 1 stays masked out in completion_mask.
+    np.testing.assert_array_equal(np.asarray(model_batch["completion_mask"].sum(-1)), [2, 2, 0, 0, 2, 2])
+
+
 def test_rloo_and_reinforce_plus_plus_exclude_invalid_and_singleton_rows_from_batch_stats():
     """LOO invalid/singleton rows and group_mean singleton rows emit NaN before batch whitening."""
     # RLOO: group 0 has 2 valid [1, 3] + 1 NaN, group 1 has 1 valid singleton [5] + 2 NaN.

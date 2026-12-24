@@ -81,7 +81,7 @@ export function WorkflowLineageGraph({
       <div className="wf-lineage-header">
         <div>
           <h3>Revisions and forks</h3>
-          <p>Select a revision or the parent workflow to compare changes below.</p>
+          <p>Select a revision to compare it below.</p>
         </div>
         <div className="wf-lineage-selection-pill">
           Comparing:{" "}
@@ -161,7 +161,6 @@ export function WorkflowLineageGraph({
                 {forkParent.viewable && forkParent.owner ? `Owned by ${forkParent.owner}` : "Access restricted"}
               </small>
               <div className="wf-lineage-node-actions">
-                {forkParent.viewable && U.tb("Diff vs parent", () => onSelectComparison({ against: "fork_parent" }))}
                 {forkParent.viewable && onOpenWorkflow && U.tb("Open", () => onOpenWorkflow(forkParent.id))}
               </div>
             </div>

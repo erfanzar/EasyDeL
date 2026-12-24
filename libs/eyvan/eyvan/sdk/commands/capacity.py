@@ -369,6 +369,14 @@ get("/api/v1/capacity-pools/{pool_id}", "Show one capacity pool record.", grp=po
 get("/api/v1/cells/{cell_id}", "Show one execution cell record.", grp=cell, name="get")
 
 
+@capacity.command("availability")
+@_flags("+scope +json +obj")
+def availability(session: CliSession, **kw: tp.Any) -> None:
+    """Report free cells per pool and this project's waiting workloads."""
+    q = common.scoped_params(session, org_id=kw["org_id"], project_id=kw["project_id"])
+    common.emit_json(session.client.request("GET", "/api/v1/capacity/availability", params=q))
+
+
 @capacity.command("queue-trend")
 @_flags("+scope")
 @_o("--window-s", type=float, default=86_400.0, show_default=True)

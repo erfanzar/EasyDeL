@@ -5,12 +5,18 @@
 
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { ApiError, type EyvanApiClient } from "../api/client";
-import { RegionPanel } from "../components/ui";
-import type { LocalGrant, LocalGrantSpec, TeamUser } from "../types";
-import { type PendingWrite, reviewedWrite } from "./reviewedWrite";
+import * as S from "../components/ui";
+import type { AvailableShape, LocalGrant, LocalGrantSpec, TeamUser } from "../types";
+import { RecordPicker } from "./RecordPicker";
+import { type PendingWrite, reviewedWrite, utcTime } from "./reviewedWrite";
 
 export type LocalGrantClient = EyvanApiClient["localGrants"];
-type Props = { api: LocalGrantClient; org: string; project: string };
+type Props = {
+  api: LocalGrantClient;
+  org: string;
+  project: string;
+  loadShapes?: (signal: AbortSignal) => Promise<AvailableShape[]>;
+};
 type Limits = { max_tpu_units: number | null; priority_ceiling: number };
 type Projection = { limits: Limits[]; effectiveAt: string; vetoes: string[]; checks: string[] };
 type Review = { spec: LocalGrantSpec; projection: Projection; reviewedAt: number } | { grant: LocalGrant };
@@ -67,7 +73,7 @@ function projection(value: unknown, spec: LocalGrantSpec): Projection {
 function ProjectionSummary({ value }: { value: Projection }) {
   return (
     <>
-      <table aria-label="Projected limits">
+      <table className="data-table" aria-label="Projected limits">
         <thead>
           <tr>
             <th>Stage</th>
@@ -85,7 +91,7 @@ function ProjectionSummary({ value }: { value: Projection }) {
           ))}
         </tbody>
       </table>
-      <p>Effective at: {value.effectiveAt}. Review valid for 60 seconds; admission is rechecked on issue.</p>
+      <p>Effective at: {utcTime(value.effectiveAt)}. Review valid for 60 seconds; admission is rechecked on issue.</p>
       <p>Stacking: maximum quota delta and maximum priority ceiling, never added together.</p>
       <p>Unchanged checks: {value.checks.join(", ")}. Expiry does not interrupt running jobs.</p>
       {value.vetoes.length ? (
@@ -120,7 +126,9 @@ function readSpec(subject: string, form: FormData): LocalGrantSpec {
     (priority !== null && (!Number.isInteger(priority) || priority < 0 || priority > 1000)) ||
     (!delta && priority === null)
   )
-    throw new ReviewError("Enter a positive whole TPU quota delta and/or an integer priority ceiling from 0 to 1000.");
+    throw new ReviewError(
+      "Enter a positive whole number of extra TPU units, a priority ceiling from 0 to 1000, or both.",
+    );
   return {
     subject,
     ...scope,
@@ -131,41 +139,41 @@ function readSpec(subject: string, form: FormData): LocalGrantSpec {
   };
 }
 function Summary({ spec: s }: { spec: LocalGrantSpec }) {
-  return (
-    <p>
-      {s.subject} · {s.org_id}/{s.project_id} · Fleet {s.fleet} · Shape {s.shape}
-      <br />
-      TPU quota +{s.tpu_quota_delta} · Priority ceiling: {s.priority_ceiling ?? "unchanged"}
-      <br />
-      {s.starts_at} → {s.expires_at}
-      <br />
-      Reason: {s.reason}
-    </p>
-  );
+  return S.kvList([
+    ["User", s.subject, true],
+    ["Project", `${s.org_id}/${s.project_id}`, true],
+    ["Fleet", s.fleet, true],
+    ["Shape", s.shape, true],
+    ["Extra TPU units", s.tpu_quota_delta],
+    ["Priority ceiling", s.priority_ceiling ?? "Unchanged"],
+    ["Starts", utcTime(s.starts_at)],
+    ["Expires", utcTime(s.expires_at)],
+    ["Reason", s.reason],
+  ]);
 }
 export function LocalGrants({ users, ...props }: Props & { users: TeamUser[] }) {
   const [subject, setSubject] = useState("");
   // A cancelled review or subject switch does not resolve a lost write receipt.
   const attempts = useRef(new Map<string, PendingWrite>());
   return (
-    <RegionPanel
-      title="Temporary local grants"
-      ariaLabel="Temporary local grants"
-      subtitle="A grant raises a ceiling for one subject, project, fleet and shape. It does not reserve capacity, grant a role, preempt work or guarantee placement. Expiry does not kill running jobs."
+    <S.RegionPanel
+      title="Temporary grants"
+      ariaLabel="Temporary grants"
+      subtitle="Raise one user's limits for one project, fleet and shape, for up to 7 days. A grant does not reserve capacity, give a role, preempt work or guarantee placement. Running jobs continue after it expires."
     >
-      <label className="field">
-        Grant subject
-        <select value={subject} onChange={(e) => setSubject(e.target.value)}>
-          <option value="">Select a user</option>
-          {users.map((u) => (
-            <option key={u.subject}>{u.subject}</option>
-          ))}
-        </select>
-      </label>
+      <div className="form-stack panel-form">
+        {S.fieldSel(
+          "User",
+          subject,
+          setSubject,
+          users.map((u) => u.subject),
+          { empty: "Choose a user" },
+        )}
+      </div>
       {users.some((u) => u.subject === subject) && (
         <GrantEditor key={subject} {...props} subject={subject} attempts={attempts} />
       )}
-    </RegionPanel>
+    </S.RegionPanel>
   );
 }
 
@@ -173,6 +181,7 @@ function GrantEditor({
   api,
   org,
   project,
+  loadShapes,
   subject,
   attempts,
 }: Props & { subject: string; attempts: RefObject<Map<string, PendingWrite>> }) {
@@ -183,6 +192,11 @@ function GrantEditor({
   const [busy, setBusy] = useState(false);
   const pending = useRef<AbortController | null>(null);
   const draftVersion = useRef(0);
+  const [target, patchTarget] = S.useForm({ fleet: "", shape: "" });
+  const shapesRes = S.useQuery((signal) => loadShapes!(signal), [org, project], { enabled: Boolean(loadShapes) });
+  const shapes = shapesRes.data;
+  const fleets = shapes && [...new Set(shapes.map((s) => s.fleet))].sort();
+  const fleetShapes = shapes && [...new Set(shapes.filter((s) => s.fleet === target.fleet).map((s) => s.shape))].sort();
   useEffect(() => {
     if (!review || !("spec" in review)) return;
     const timer = setTimeout(
@@ -242,7 +256,7 @@ function GrantEditor({
       if (!admin || admin !== snapshot.admin) {
         setSnapshot(undefined);
         setReview(undefined);
-        throw new ReviewError("Admin session changed. Reselect the subject to reload grants.");
+        throw new ReviewError("Admin session changed. Choose the user again to reload grants.");
       }
       if (spec) {
         const value = await api.preview(spec, signal);
@@ -310,14 +324,15 @@ function GrantEditor({
   );
   return (
     <>
-      {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
+      <S.FormError error={error} pad />
+      {notice && (
+        <p className="panel-note" role="status">
+          {notice}
+        </p>
+      )}
       {snapshot && (
         <>
-          <p className="panel-note">
-            Set a positive TPU quota delta, a priority ceiling (0–1000), or both. Give a reason and a UTC window of up
-            to 7 days.
-          </p>
+          <p className="panel-note">Add TPU units, raise the priority ceiling (0 to 1000), or both.</p>
           <form
             className="form-grid form-grid-two panel-form"
             onChange={reset}
@@ -328,63 +343,90 @@ function GrantEditor({
           >
             {field("Organization", "org_id", "text", org)}
             {field("Project", "project_id", "text", project)}
-            {field("Fleet", "fleet")}
-            {field("Shape", "shape")}
-            {field("TPU quota delta", "delta", "number")}
+            <RecordPicker
+              label="Fleet"
+              typedLabel="Fleet"
+              name="fleet"
+              value={target.fleet}
+              onChange={(fleet) => patchTarget({ fleet, ...(shapes && { shape: "" }) })}
+              options={fleets}
+              loading={shapesRes.loading}
+              disabled={busy}
+              prompt="Choose a fleet"
+              emptyText="No fleets with enabled pools"
+            />
+            <RecordPicker
+              label="Shape"
+              typedLabel="Shape"
+              name="shape"
+              value={target.shape}
+              onChange={(shape) => patchTarget({ shape })}
+              options={fleetShapes}
+              loading={shapesRes.loading}
+              disabled={busy}
+              prompt="Choose a shape"
+              emptyText="Choose a fleet first"
+            />
+            {field("Extra TPU units", "delta", "number")}
             {field("Priority ceiling", "priority", "number")}
             {field("Starts (UTC)", "start", "datetime-local")}
             {field("Expires (UTC)", "end", "datetime-local")}
             {field("Reason", "reason")}
-            <button className="btn" disabled={busy || !!review}>
-              Review grant
-            </button>
+            <div className="form-actions">
+              {S.submitBtn("Review grant", busy, undefined, { disabled: busy || !!review })}
+            </div>
           </form>
           {review && (
-            <div className="panel-form">
+            <div className="panel-form reviewed-write">
               <strong>
-                {"spec" in review ? "Issue grant" : `Revoke ${review.grant.id} revision ${review.grant.revision}`} as{" "}
-                {snapshot.admin}?
+                {"spec" in review ? "Issue this grant" : `Revoke ${review.grant.id} revision ${review.grant.revision}`}{" "}
+                as {snapshot.admin}?
               </strong>
               <Summary spec={"spec" in review ? review.spec : review.grant} />
               {"spec" in review && <ProjectionSummary value={review.projection} />}
-              <button
-                className="btn"
-                disabled={busy || ("spec" in review && review.projection.vetoes.length > 0)}
-                onClick={() => void run()}
-              >
-                {"spec" in review ? "Issue grant" : "Confirm revoke"}
-              </button>
-              <button className="btn" disabled={busy} onClick={reset}>
-                Cancel
-              </button>
+              <div className="form-actions">
+                {S.uiBtn(
+                  null,
+                  "spec" in review ? "Issue grant" : "Confirm revoke",
+                  () => void run(),
+                  "primary",
+                  busy || ("spec" in review && review.projection.vetoes.length > 0),
+                )}
+                {S.uiBtn(null, "Cancel", reset, "secondary", busy)}
+              </div>
             </div>
           )}
-          <h4>Grants for {subject}</h4>
-          {!snapshot.grants.length && <p>No grants.</p>}
-          {snapshot.grants.map((g) => (
-            <article key={g.id}>
-              <strong>
-                {g.id} · revision {g.revision} · issued by {g.issuer} at {g.created_at}
-              </strong>
-              <Summary spec={g} />
-              {g.revoked_at ? (
-                `Revoked by ${g.revoked_by} at ${g.revoked_at}`
-              ) : Date.parse(g.expires_at) <= Date.now() ? (
-                "Expired"
-              ) : (
-                <button
-                  className="btn"
-                  disabled={busy || !!review}
-                  onClick={() => {
-                    reset();
-                    setReview({ grant: g });
-                  }}
-                >
-                  Revoke {g.id}
-                </button>
-              )}
-            </article>
-          ))}
+          <div className="panel-form reviewed-write">
+            <h3>Grants for {subject}</h3>
+            {!snapshot.grants.length && <p>No grants.</p>}
+            {snapshot.grants.map((g) => (
+              <article key={g.id}>
+                <strong className="monospace">{g.id}</strong>
+                <span className="muted">
+                  Revision {g.revision}, issued by {g.issuer} at {utcTime(g.created_at)}
+                </span>
+                <Summary spec={g} />
+                {g.revoked_at ? (
+                  <span>
+                    Revoked by {g.revoked_by} at {utcTime(g.revoked_at)}
+                  </span>
+                ) : Date.parse(g.expires_at) <= Date.now() ? (
+                  <span>Expired</span>
+                ) : (
+                  S.uiBtn(
+                    null,
+                    `Revoke ${g.id}`,
+                    () => {
+                      reset();
+                      setReview({ grant: g });
+                    },
+                    "sm",
+                    busy || !!review,
+                  )
+                )}
+              </article>
+            ))}
+          </div>
         </>
       )}
     </>

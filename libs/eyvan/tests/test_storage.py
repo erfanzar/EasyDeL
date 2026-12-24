@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
@@ -281,10 +284,63 @@ def test_storage_config_store_atomic_owner_only_and_symlink_safe(tmp_path: Path)
         link_store.save(cfg)
 
 
+def test_storage_config_rejects_oversized_serialization_before_replace(tmp_path: Path) -> None:
+    store = StorageConfigStore(tmp_path / "storage.json")
+    original = StorageConfig(project="demo-tpus")
+    store.save(original)
+    # A regional location is serialized both as the map key and in its entry.
+    region = "us-west" + "1" * 140_000
+    oversized = original.with_regional(RegionalBucketConfig("demo-bucket", region))
+    with pytest.raises(StorageConfigError, match="262144 bytes"):
+        store.save(oversized)
+    assert store.load() == original
+
+
+def test_concurrent_storage_patches_merge_regions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "storage.json"
+    first_saving, contender = Event(), Event()
+    save, flock = StorageConfigStore.save, fcntl.flock
+
+    def pause_first_save(store: StorageConfigStore, config: StorageConfig) -> Path:
+        if not first_saving.is_set():
+            first_saving.set()
+            assert contender.wait(5)
+        else:
+            contender.set()  # Without locking, both writers now hold stale snapshots.
+        return save(store, config)
+
+    def observe_lock(fd: int, operation: int) -> None:
+        if first_saving.is_set() and operation & fcntl.LOCK_EX:
+            contender.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(StorageConfigStore, "save", pause_first_save)
+    monkeypatch.setattr(fcntl, "flock", observe_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(configure_storage, config_path=path, regional={"us-east1": "east-bucket"})
+        assert first_saving.wait(5)
+        second = pool.submit(configure_storage, config_path=path, regional={"us-west1": "west-bucket"})
+        first.result()
+        second.result()
+    assert set(StorageConfigStore(path).load().regional) == {"us-east1", "us-west1"}
+
+
+def test_storage_provision_preserves_patch_made_during_consent(tmp_path: Path) -> None:
+    path = tmp_path / "storage.json"
+
+    def confirm(_prompt: str) -> bool:
+        configure_storage(config_path=path, regional={"us-west1": "west-bucket"})
+        return True
+
+    get_storage(project="demo-tpus", region="us-east1", config_path=path, backend=FakeBucketBackend(), confirm=confirm)
+    assert set(StorageConfigStore(path).load().regional) == {"us-east1", "us-west1"}
+
+
 # ------------------------------------------------------------------ GCP context detection
 
 
-def test_detect_gcp_context_on_gce_metadata_and_spoof_rejection(tmp_path: Path) -> None:
+def test_detect_gcp_context_on_gce_metadata_and_spoof_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     responses: dict[str, tuple[int, dict[str, str], bytes]] = {
         "http://169.254.169.254/computeMetadata/v1/project/project-id": (
             200,
@@ -1003,3 +1059,67 @@ def test_cli_storage_auto_command_end_to_end(tmp_path: Path, monkeypatch: pytest
     assert data["created"] == {"us-central2": "eyvan_us-central2"}
     assert data["monitoring_uri"] == "gs://eyvan_us-central2/eyvan-tracking"
     assert data["auto_create"] is True
+
+
+def test_configure_storage_batch_updates_clear_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    clear_gcp_context_cache()
+    cfg_path = tmp_path / ".eyvan" / "storage.json"
+
+    cfg = configure_storage(
+        project="demo-tpus",
+        auto_create=True,
+        monitoring_bucket="asianortheas1stuff",
+        monitoring_location="asia-northeast1",
+        monitoring_prefix="/eyvan-tracking",
+        regional={"europe-west4": "euwest4stuff", "us-central1": "uscentral1stuff"},
+        create=False,
+        config_path=cfg_path,
+    )
+    assert cfg.project == "demo-tpus"
+    assert cfg.auto_create is True
+    assert cfg.monitoring is not None
+    assert cfg.monitoring.uri == "gs://asianortheas1stuff/eyvan-tracking"
+    assert cfg.monitoring.prefix == "eyvan-tracking"
+    assert set(cfg.regional) == {"europe-west4", "us-central1"}
+
+    # without_regional and remove_regions drop only the named regions.
+    trimmed = cfg.without_regional("us-central1")
+    assert set(trimmed.regional) == {"europe-west4"}
+    updated = configure_storage(
+        regional={"us-east5": "jaxtuner"},
+        remove_regions=["us-central1"],
+        monitoring_prefix="/",
+        create=False,
+        config_path=cfg_path,
+    )
+    assert set(updated.regional) == {"europe-west4", "us-east5"}
+    assert updated.monitoring is not None and updated.monitoring.prefix == ""
+    assert updated.monitoring.uri == "gs://asianortheas1stuff"
+
+    # Replace regional + clear project + clear monitoring.
+    replaced = configure_storage(
+        clear_project=True,
+        clear_monitoring=True,
+        regional={"europe-west4": "new-eu-bucket"},
+        replace_regional=True,
+        auto_create=False,
+        create=False,
+        config_path=cfg_path,
+    )
+    assert replaced.project is None
+    assert replaced.monitoring is None
+    assert replaced.auto_create is False
+    assert list(replaced.regional) == ["europe-west4"]
+    assert replaced.regional["europe-west4"].bucket == "new-eu-bucket"
+
+    # Conflict and traversal guards reject bad inputs without clobbering config.
+    for kwargs in (
+        {"project": "demo-tpus", "clear_project": True},
+        {"monitoring_bucket": "ok-bucket", "clear_monitoring": True},
+        {"regional": {"europe-west4": "euwest4stuff"}, "remove_regions": ["europe-west4"]},
+        {"monitoring_bucket": "ok-bucket", "monitoring_prefix": "/../escape"},
+    ):
+        with pytest.raises(ValueError):
+            configure_storage(create=False, config_path=cfg_path, **kwargs)
+    assert StorageConfigStore(cfg_path).load() == replaced

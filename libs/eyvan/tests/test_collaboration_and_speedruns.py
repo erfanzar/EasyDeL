@@ -710,6 +710,7 @@ def test_speedruns_leaderboards_notes_and_team_feed(tmp_path: Path, monkeypatch:
                 "kind": "speedrun",
                 "metric_key": "eval/reward",
                 "goal": "max",
+                "target_value": 0.8,
                 "tag_filter": ["grpo-math"],
             },
         )
@@ -823,13 +824,40 @@ def test_speedruns_leaderboards_notes_and_team_feed(tmp_path: Path, monkeypatch:
         )
 
 
+def test_a_speedrun_needs_a_metric_and_a_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, app, _index = _build_collab_app(tmp_path, monkeypatch, tracker_enabled=False)
+    url = "/api/v1/collaboration/experiments"
+    base = {**SCOPE, "name": "Race"}
+    with client:
+        for missing in ({}, {"metric_key": "loss"}, {"target_value": 1.0}):
+            refused = client.post(url, headers=_auth("alice"), json={**base, "kind": "speedrun", **missing})
+            assert refused.status_code == 400, refused.text
+            assert "metric_key and target_value" in refused.json()["detail"]
+
+        plain = client.post(url, headers=_auth("alice"), json=base)
+        assert plain.status_code == 201, plain.text
+        exp = f"{url}/{plain.json()['id']}"
+
+        def patch(body: dict) -> int:
+            return client.patch(exp, params=SCOPE, headers=_auth("alice"), json=body).status_code
+
+        assert patch({"kind": "speedrun"}) == 400
+        assert patch({"kind": "speedrun", "metric_key": "loss", "target_value": 1.0}) == 200
+        assert patch({"target_value": None}) == 400
+
+        # A speedrun saved before the rule existed can still be renamed.
+        with app.state.collaboration_store._connection() as db:
+            db.execute("UPDATE experiments SET target_value = NULL")
+        assert patch({"name": "Old race"}) == 200
+
+
 def test_leaderboard_and_feed_handle_offline_tracker_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     client, _app, _index = _build_collab_app(tmp_path, monkeypatch, tracker_enabled=False)
     with client:
         exp = client.post(
             "/api/v1/collaboration/experiments",
             headers=_auth("alice"),
-            json={**SCOPE, "name": "Offline Check", "kind": "speedrun", "metric_key": "loss"},
+            json={**SCOPE, "name": "Offline Check", "kind": "speedrun", "metric_key": "loss", "target_value": 1.0},
         )
         assert exp.status_code == 201
         exp_id = exp.json()["id"]
