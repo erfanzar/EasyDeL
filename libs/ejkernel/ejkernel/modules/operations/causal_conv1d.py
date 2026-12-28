@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -24,7 +25,8 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -62,6 +64,15 @@ class CausalConv1D(Kernel[CausalConv1DConfig, Array | tuple[Array, Array]]):
     def get_impl(self, cfg: CausalConv1DConfig):
         """Resolve the registry implementation for ``cfg``."""
         platform = detect_platform(self.op_id, cfg.platform)
+        if platform == Platform.TILELANG:
+            if (
+                cfg.backend in (Backend.ANY, Backend.GPU)
+                and has_tilelang_ffi_support()
+                and jax.default_backend() == "gpu"
+            ):
+                import_module("ejkernel.kernels._tilelang.causal_conv1d")
+            else:
+                platform = Platform.XLA
         return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
 
     def run(
@@ -108,6 +119,19 @@ class CausalConv1D(Kernel[CausalConv1DConfig, Array | tuple[Array, Array]]):
     ) -> list[CausalConv1DConfig]:
         """Return candidate configurations."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(
+        self, inv: Invocation[CausalConv1DConfig, Array | tuple[Array, Array]]
+    ) -> list[CausalConv1DConfig]:
+        """Return GPU candidates for TileLang and XLA causal depthwise 1D convolution."""
+        requested = inv.kwargs.get("platform", None)
+        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        candidates: list[CausalConv1DConfig] = []
+        if "tilelang" in platforms and has_tilelang_ffi_support():
+            candidates.append(CausalConv1DConfig(platform="tilelang", backend="gpu"))
+        if "xla" in platforms:
+            candidates.append(CausalConv1DConfig(platform="xla", backend="any"))
+        return candidates or [self.heuristic_cfg(inv)]
 
     def create_shard_map_wrapper(
         self,
@@ -213,7 +237,7 @@ def causal_conv1d(
         activation: Optional activation: ``None``, ``"silu"``, or ``"swish"``.
         return_conv_state: When ``True``, return ``(out, updated_conv_state)``.
         precision: Optional convolution precision for wide kernels.
-        platform: Optional platform override (``"xla"``, ``"auto"``).
+        platform: Optional platform override (``"tilelang"``, ``"xla"``, ``"auto"``).
         cfg: Optional :class:`CausalConv1DConfig`.
         mesh: Optional device mesh for ``shard_map`` execution.
         in_specs: Partition specs for input arrays.
@@ -223,6 +247,10 @@ def causal_conv1d(
         Convolved sequence ``[batch, seq, dim]`` in ``x.dtype``, or
         ``(out, updated_conv_state)`` when ``return_conv_state=True``.
     """
+    if cfg is not None:
+        cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if platform is None and cfg_platform == Platform.TILELANG:
+            platform = "tilelang"
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _causal_conv1d_executor(
         CausalConv1D(),

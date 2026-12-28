@@ -158,10 +158,12 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
         Raises:
             ValueError: If no matching implementation is found
         """
+        resolved_platform = detect_platform("scaled_dot_product_attention", cfg.platform)
+        backend = Backend.ANY if resolved_platform == Platform.XLA else cfg.backend
         return kernel_registry.get(
             algorithm="scaled_dot_product_attention",
-            platform=detect_platform("scaled_dot_product_attention", cfg.platform),
-            backend=cfg.backend,
+            platform=resolved_platform,
+            backend=backend,
         )
 
     def run(
@@ -178,6 +180,9 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
         cum_seqlens_q: Int[Array, "batch"] | None = None,
         cum_seqlens_k: Int[Array, "batch"] | None = None,
         platform: typing.Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        q_segment_ids: Int[Array, "batch seq_len"] | None = None,
+        kv_segment_ids: Int[Array, "batch kv_len"] | None = None,
+        padding_only: bool = False,
         *,
         cfg: ScaledDotProductAttentionConfig,
     ) -> Float[Array, "batch seq_len num_q_heads head_dim"]:
@@ -227,6 +232,35 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             )
 
         resolved_platform = detect_platform("scaled_dot_product_attention", cfg.platform)
+        if (
+            resolved_platform == Platform.CUDA
+            and q_segment_ids is not None
+            and kv_segment_ids is not None
+            and attention_mask is None
+            and bias is None
+            and init_bias is None
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+            and int(query.shape[1]) == int(key.shape[1])
+        ):
+            from ejkernel.kernels._cuda.scaled_dot_product_attention._interface import _run_segmented_gpu_sdpa
+
+            norm_sw = (
+                (max(sliding_window - 1, 0), max(sliding_window - 1, 0))
+                if isinstance(sliding_window, int)
+                else sliding_window
+            )
+            return _run_segmented_gpu_sdpa(
+                query,
+                key,
+                value,
+                q_segment_ids,
+                kv_segment_ids,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                sliding_window=norm_sw,
+                padding_only=padding_only,
+            )
         impl = self.get_impl(cfg)
         impl_kwargs = dict(
             query=query,
@@ -241,6 +275,14 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             cum_seqlens_q=cum_seqlens_q,
             cum_seqlens_k=cum_seqlens_k,
         )
+        if q_segment_ids is not None and kv_segment_ids is not None and attention_mask is None:
+            q_valid = q_segment_ids >= 0
+            kv_valid = kv_segment_ids >= 0
+            impl_kwargs["attention_mask"] = (
+                (q_segment_ids[:, None, :, None] == kv_segment_ids[:, None, None, :])
+                & q_valid[:, None, :, None]
+                & kv_valid[:, None, None, :]
+            )
         if resolved_platform == Platform.TILELANG:
             impl_kwargs["fwd_params"] = FwdParams(
                 q_blocksize=cfg.block_q,
@@ -265,6 +307,9 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
         bias: Float[Array, "batch num_heads seq_len kv_len"] | None = None,
         cum_seqlens_q: Int[Array, "batch"] | None = None,
         cum_seqlens_k: Int[Array, "batch"] | None = None,
+        q_segment_ids: Int[Array, "batch seq_len"] | None = None,
+        kv_segment_ids: Int[Array, "batch kv_len"] | None = None,
+        padding_only: bool = False,
         *,
         mesh: jax.sharding.Mesh,
         in_specs: tuple[jax.sharding.PartitionSpec, ...],
@@ -311,6 +356,16 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             The shard_map wrapper handles device placement and communication
             automatically based on the provided mesh and partition specs.
         """
+        if platform is not None:
+            cfg = ScaledDotProductAttentionConfig(
+                block_q=cfg.block_q,
+                block_k=cfg.block_k,
+                num_warps=cfg.num_warps,
+                num_stages=cfg.num_stages,
+                platform=platform,
+                backend=Backend.ANY if platform == "xla" else cfg.backend,
+            )
+        resolved_platform = detect_platform("scaled_dot_product_attention", cfg.platform)
         impl = self.get_impl(cfg)
 
         def _wrapped_sdpa(
@@ -321,9 +376,40 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             cum_seqlens_q,
             cum_seqlens_k,
             attention_mask,
+            q_seg,
+            kv_seg,
         ):
             """Shard-map compatible wrapper that delegates to impl with captured params."""
-            return impl(
+            if (
+                resolved_platform == Platform.CUDA
+                and q_seg is not None
+                and kv_seg is not None
+                and attention_mask is None
+                and bias is None
+                and init_bias is None
+                and cum_seqlens_q is None
+                and cum_seqlens_k is None
+                and int(query.shape[1]) == int(key.shape[1])
+            ):
+                from ejkernel.kernels._cuda.scaled_dot_product_attention._interface import _run_segmented_gpu_sdpa
+
+                norm_sw = (
+                    (max(sliding_window - 1, 0), max(sliding_window - 1, 0))
+                    if isinstance(sliding_window, int)
+                    else sliding_window
+                )
+                return _run_segmented_gpu_sdpa(
+                    query,
+                    key,
+                    value,
+                    q_seg,
+                    kv_seg,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    sliding_window=norm_sw,
+                    padding_only=padding_only,
+                )
+            kw = dict(
                 query=query,
                 key=key,
                 value=value,
@@ -336,6 +422,15 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
                 causal=causal,
                 sliding_window=sliding_window,
             )
+            if q_seg is not None and kv_seg is not None and attention_mask is None:
+                q_valid = q_seg >= 0
+                kv_valid = kv_seg >= 0
+                kw["attention_mask"] = (
+                    (q_seg[:, None, :, None] == kv_seg[:, None, None, :])
+                    & q_valid[:, None, :, None]
+                    & kv_valid[:, None, None, :]
+                )
+            return impl(**kw)
 
         call_args = (
             query,
@@ -345,7 +440,11 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             cum_seqlens_q,
             cum_seqlens_k,
             attention_mask,
+            q_segment_ids,
+            kv_segment_ids,
         )
+        if len(in_specs) == 7:
+            in_specs = (*in_specs, None, None)
         assert len(in_specs) == len(call_args), f"in_specs length {len(in_specs)} != call_args length {len(call_args)}"
         shard_map_fn = shard_map(
             _wrapped_sdpa,
@@ -441,8 +540,19 @@ class ScaledDotProductAttention(Kernel[ScaledDotProductAttentionConfig, Array]):
             q_opts = [q for q in q_opts if q < 256] or [128]
         if k_len < 512:
             k_opts = [k for k in k_opts if k < 256] or [128]
-        platforms = ("tilelang", "pallas", "xla") if requested in (None, "auto") else (str(requested),)
+        platforms = ("cuda", "tilelang", "pallas", "xla") if requested in (None, "auto") else (str(requested),)
         candidates: list[ScaledDotProductAttentionConfig] = []
+        if "cuda" in platforms:
+            candidates.append(
+                ScaledDotProductAttentionConfig(
+                    block_q=128,
+                    block_k=128,
+                    num_warps=4,
+                    num_stages=2,
+                    platform="cuda",
+                    backend="gpu",
+                )
+            )
         if "tilelang" in platforms:
             for block_q in q_opts:
                 for block_k in k_opts:
@@ -581,6 +691,9 @@ def scaled_dot_product_attention(
     """
 
     attention_mask = None
+    q_segment_ids = None
+    kv_segment_ids = None
+    padding_only = False
 
     if mask_info is not None:
         if (
@@ -595,6 +708,33 @@ def scaled_dot_product_attention(
             mask_info = mask_info.replace(attention_mask=attention_mask)
             causal = False
             sliding_window = None
+        elif (
+            mask_info._attention_mask is None
+            and getattr(mask_info, "all_valid", False)
+            and not mask_info.causal_mask_baked_in
+            and not mask_info.sliding_window_baked_in
+            and not mask_info.chunked_mask_baked_in
+            and not mask_info.token_type_ids_baked_in
+        ):
+            attention_mask = None
+        elif (
+            jax.default_backend() == "gpu"
+            and platform in (None, "auto", "cuda")
+            and mask_info._attention_mask is None
+            and (mask_info._q_segment_ids is not None or mask_info._kv_segment_ids is not None)
+            and not mask_info.causal_mask_baked_in
+            and not mask_info.sliding_window_baked_in
+            and not mask_info.chunked_mask_baked_in
+            and not mask_info.token_type_ids_baked_in
+            and int(query.shape[1]) == int(key.shape[1])
+            and int(query.shape[1]) >= 1024
+            and bias is None
+            and init_bias is None
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+        ):
+            q_segment_ids, kv_segment_ids = mask_info.get_or_compute_segment_ids(per_head=False)
+            padding_only = bool(mask_info.padding_only)
         else:
             attention_mask = mask_info.get_or_compute_attention_mask()
 
@@ -603,10 +743,13 @@ def scaled_dot_product_attention(
         method = "shard_map"
 
         if mask_info is None:
-            in_specs = (*in_specs, None)
+            in_specs = (*in_specs, None, None, None)
         else:
             shardings = mask_info.get_shardings(False, mesh=mesh)
-            in_specs = (*in_specs, shardings.attention_mask)
+            mask_spec = shardings.attention_mask if attention_mask is not None else None
+            q_seg_spec = shardings.q_segment_ids if q_segment_ids is not None else None
+            kv_seg_spec = shardings.kv_segment_ids if kv_segment_ids is not None else None
+            in_specs = (*in_specs, mask_spec, q_seg_spec, kv_seg_spec)
     return _executor(
         ScaledDotProductAttention(),
         query=query,
@@ -620,6 +763,9 @@ def scaled_dot_product_attention(
         causal=causal,
         cum_seqlens_q=cum_seqlens_q,
         cum_seqlens_k=cum_seqlens_k,
+        q_segment_ids=q_segment_ids,
+        kv_segment_ids=kv_segment_ids,
+        padding_only=padding_only,
         platform=platform,
         method=method,
         mesh=mesh,

@@ -39,20 +39,20 @@ from ._xla_impl_fwd import _deepseek_attention_fwd
 
 @partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9, 12))
 def _deepseek_attn_core(
-    query: Float[Array, "batch seq_len q_heads q_head_dim"],
-    key_value: Float[Array, "batch seq_len kv_lora_rank"],
+    query: Float[Array, "batch q_len q_heads q_head_dim"],
+    key_value: Float[Array, "batch kv_len kv_lora_rank"],
     w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
     w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-    query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-    key_index: Float[Array, "batch seq_len index_head_dim"],
-    index_weights: Float[Array, "batch seq_len index_heads"],
+    query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+    key_index: Float[Array, "batch kv_len index_head_dim"],
+    index_weights: Float[Array, "batch q_len index_heads"],
     index_topk: int,
     softmax_scale: float,
     index_softmax_scale: float | None,
-    b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None,
-    b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None,
+    b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None,
+    b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None,
     causal: bool,
-) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
+) -> Float[Array, "batch q_len q_heads v_head_dim"]:
     """Core DSA forward wrapped with ``custom_vjp``.
 
     Indexer inputs (``query_index``, ``key_index``, ``index_weights``) are
@@ -81,18 +81,18 @@ def _deepseek_attn_core(
 
 
 def _deepseek_attn_core_fwd(
-    query: Float[Array, "batch seq_len q_heads q_head_dim"],
-    key_value: Float[Array, "batch seq_len kv_lora_rank"],
+    query: Float[Array, "batch q_len q_heads q_head_dim"],
+    key_value: Float[Array, "batch kv_len kv_lora_rank"],
     w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
     w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-    query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-    key_index: Float[Array, "batch seq_len index_head_dim"],
-    index_weights: Float[Array, "batch seq_len index_heads"],
+    query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+    key_index: Float[Array, "batch kv_len index_head_dim"],
+    index_weights: Float[Array, "batch q_len index_heads"],
     index_topk: int,
     softmax_scale: float,
     index_softmax_scale: float | None,
-    b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None,
-    b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None,
+    b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None,
+    b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None,
     causal: bool,
 ):
     """Forward rule for ``custom_vjp``: run the full DSA forward and save residuals.
@@ -125,7 +125,7 @@ def _deepseek_attn_core_bwd(
     index_softmax_scale: float | None,
     causal: bool,
     residuals,
-    do: Float[Array, "batch seq_len q_heads v_head_dim"],
+    do: Float[Array, "batch q_len q_heads v_head_dim"],
 ):
     """Backward rule for ``custom_vjp``.
 
@@ -159,20 +159,20 @@ _deepseek_attn_core.defvjp(_deepseek_attn_core_fwd, _deepseek_attn_core_bwd)
 @kernel_registry.register("deepseek_attn", Platform.XLA, Backend.ANY)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def deepseek_attn(
-    query: Float[Array, "batch seq_len q_heads q_head_dim"],
-    key_value: Float[Array, "batch seq_len kv_lora_rank"],
+    query: Float[Array, "batch q_len q_heads q_head_dim"],
+    key_value: Float[Array, "batch kv_len kv_lora_rank"],
     w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
     w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-    query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-    key_index: Float[Array, "batch seq_len index_head_dim"],
-    index_weights: Float[Array, "batch seq_len index_heads"],
+    query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+    key_index: Float[Array, "batch kv_len index_head_dim"],
+    index_weights: Float[Array, "batch q_len index_heads"],
     index_topk: int = 2048,
     softmax_scale: float | None = None,
     index_softmax_scale: float | None = None,
-    b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
-    b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
+    b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None = None,
+    b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None = None,
     causal: bool = True,
-) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
+) -> Float[Array, "batch q_len q_heads v_head_dim"]:
     """DeepSeek Sparse Attention (DSA) with MLA + Lightning Indexer - XLA backend.
 
     Combines MLA attention (compressed KV latent with on-the-fly projection)
@@ -180,7 +180,7 @@ def deepseek_attn(
     relevant KV tokens per query position.
 
     MLA Inputs (same convention as flash_mla):
-        - key_value: Compressed KV latent [batch, seq_len, kv_lora_rank]
+        - key_value: Compressed KV latent [batch, kv_len, kv_lora_rank]
         - w_kc: Key projection weights [kv_lora_rank, kv_heads, qk_nope_head_dim]
         - w_vc: Value projection weights [kv_lora_rank, kv_heads, v_head_dim]
         - b_q, b_k: Optional RoPE bias tensors
@@ -192,27 +192,32 @@ def deepseek_attn(
         - index_topk: Number of tokens to select (default: 2048)
 
     Args:
-        query: Query tensor [batch, seq_len, q_heads, q_head_dim].
-        key_value: Compressed KV latent [batch, seq_len, kv_lora_rank].
+        query: Query tensor [batch, q_len, q_heads, q_head_dim].
+        key_value: Compressed KV latent [batch, kv_len, kv_lora_rank].
         w_kc: Key projection [kv_lora_rank, kv_heads, qk_nope_head_dim].
         w_vc: Value projection [kv_lora_rank, kv_heads, v_head_dim].
-        query_index: Indexer queries [batch, seq_len, index_heads, index_head_dim].
-        key_index: Indexer keys [batch, seq_len, index_head_dim].
-        index_weights: Per-head weights [batch, seq_len, index_heads].
+        query_index: Indexer queries [batch, q_len, index_heads, index_head_dim].
+        key_index: Indexer keys [batch, kv_len, index_head_dim].
+        index_weights: Per-head weights [batch, q_len, index_heads].
         index_topk: Number of KV tokens to select per query (default: 2048).
         softmax_scale: Attention scale (default: effective_head_dim^-0.5).
         index_softmax_scale: Indexer scale (default: index_head_dim^-0.5).
-        b_q: Optional query RoPE [batch, seq_len, qk_rope_head_dim].
-        b_k: Optional key RoPE [batch, seq_len, qk_rope_head_dim].
+        b_q: Optional query RoPE [batch, q_len, qk_rope_head_dim].
+        b_k: Optional key RoPE [batch, kv_len, qk_rope_head_dim].
         causal: Whether to apply causal masking (default: True).
 
     Returns:
-        Attention output [batch, seq_len, q_heads, v_head_dim].
+        Attention output [batch, q_len, q_heads, v_head_dim].
 
     References:
         - DeepSeek-V3.2: https://arxiv.org/abs/2512.02556
         - DeepSeek-V2 (MLA): https://arxiv.org/abs/2405.04434
     """
+    if query.shape[1] != key_value.shape[1]:
+        raise ValueError(
+            f"XLA deepseek_attn requires q_len == kv_len, got q_len={query.shape[1]} and kv_len={key_value.shape[1]}."
+        )
+
     if softmax_scale is None:
         d_nope = w_kc.shape[2]
         if b_k is not None:

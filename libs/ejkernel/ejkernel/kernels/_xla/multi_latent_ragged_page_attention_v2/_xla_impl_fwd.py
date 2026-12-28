@@ -71,6 +71,7 @@ def multi_latent_ragged_page_attention_v2_impl(
     num_queries_per_block: tuple[int, int, int] | int | None = None,
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Dispatch v2 calls through the existing v1 XLA MLA ragged fallback.
 
@@ -108,6 +109,7 @@ def multi_latent_ragged_page_attention_v2_impl(
         ),
         vmem_limit_bytes=vmem_limit_bytes,
         debug_mode=debug_mode,
+        write_kv_cache=write_kv_cache,
     )
 
 

@@ -104,6 +104,16 @@ try:
 except ImportError:
     import_from_plugin = None
 
+from ._triton_ffi import (
+    PARAM_KIND_IN_BUF,
+    PARAM_KIND_OUT_BUF,
+    PARAM_KIND_SCALAR,
+    TRITON_FFI_TARGET_NAME,
+    count_ptx_entry_params,
+    encode_triton_ffi_spec,
+    ensure_triton_ffi_registered,
+    pack_scalar_bits,
+)
 from ._utils import ShapeDtype, check_bool_flag, get_cache_dir
 
 
@@ -136,11 +146,50 @@ def _load_triton_kernel_call_lib(module: Any) -> Any:
             plugin_module.get_custom_call(),
             platform=xla_platform,
         )
+        if hasattr(plugin_module, "registrations"):
+            for target_name, target_capsule in plugin_module.registrations().items():
+                if target_name.endswith("_ffi"):
+                    jax.ffi.register_ffi_target(
+                        target_name,
+                        target_capsule,
+                        platform=xla_platform,
+                        api_version=1,
+                    )
+                else:
+                    xla_client.register_custom_call_target(
+                        target_name,
+                        target_capsule,
+                        platform=xla_platform,
+                        api_version=1,
+                    )
         return plugin_module
     return module
 
 
+def _detect_triton_ffi_platforms(module: Any) -> frozenset[str]:
+    platforms: set[str] = set()
+    candidates: list[tuple[str, Any]] = []
+    cuda_mod = getattr(module, "_cuda_triton", None)
+    hip_mod = getattr(module, "_hip_triton", None)
+    if cuda_mod is not None:
+        candidates.append(("cuda", cuda_mod))
+    if hip_mod is not None:
+        candidates.append(("rocm", hip_mod))
+    if not candidates and module is not None:
+        mod_name = str(getattr(module, "__name__", "")).lower()
+        candidates.append(("rocm" if ("rocm" in mod_name or "hip" in mod_name) else "cuda", module))
+    for plat, candidate in candidates:
+        if hasattr(candidate, "registrations"):
+            try:
+                if "triton_kernel_call_ffi" in candidate.registrations():
+                    platforms.add(plat)
+            except Exception:
+                pass
+    return frozenset(platforms)
+
+
 triton_kernel_call_lib = _load_triton_kernel_call_lib(triton_kernel_call_lib)
+_TRITON_FFI_PLATFORMS = _detect_triton_ffi_platforms(triton_kernel_call_lib)
 
 CAN_USE_TRITON = False
 triton: Any = None
@@ -621,6 +670,11 @@ class CompilationResult:
         cluster_dims: Cluster dimensions for the kernel launch.
         ttgir: Triton GPU IR representation (optional).
         llir: LLVM IR representation (optional).
+        global_scratch_size: Per-program global scratch memory requirement in bytes
+            (used by Triton 3.x on-device TMA descriptors and cooperative ops).
+        global_scratch_align: Required byte alignment for global scratch memory.
+        num_warps: Post-lowering total warp count when mutated by compiler passes
+            such as Hopper/Blackwell warp specialization (``ttg.total-num-warps``).
     """
 
     binary: str | bytes
@@ -629,6 +683,133 @@ class CompilationResult:
     cluster_dims: tuple
     ttgir: str | None
     llir: str | None
+    global_scratch_size: int = 0
+    global_scratch_align: int = 1
+    num_warps: int | None = None
+
+
+def _get_metadata_field(metadata: Any, key: str, default: Any) -> Any:
+    """Read a metadata field from either a dict or attribute-based metadata object."""
+    if isinstance(metadata, dict):
+        value = metadata.get(key, default)
+    else:
+        value = getattr(metadata, key, default)
+    return default if value is None else value
+
+
+def _extract_scratch_and_warps(metadata: Any) -> tuple[int, int, int | None]:
+    """Extract ``(global_scratch_size, global_scratch_align, compiled_num_warps)`` from Triton metadata."""
+    global_scratch_size = int(_get_metadata_field(metadata, "global_scratch_size", 0))
+    if global_scratch_size < 0:
+        global_scratch_size = 0
+    global_scratch_align = int(_get_metadata_field(metadata, "global_scratch_align", 1))
+    if global_scratch_align <= 0:
+        global_scratch_align = 1
+    raw_num_warps = _get_metadata_field(metadata, "num_warps", None)
+    compiled_num_warps: int | None = None
+    if raw_num_warps is not None:
+        parsed_warps = int(raw_num_warps)
+        if parsed_warps > 0:
+            compiled_num_warps = parsed_warps
+    return global_scratch_size, global_scratch_align, compiled_num_warps
+
+
+def supports_triton_global_scratch() -> bool:
+    """Return ``True`` when the active ``jaxlib`` ``TritonKernel`` accepts global scratch metadata.
+
+    Modern ``jax_cuda_plugin`` builds (e.g. JAX 0.11+ / CUDA 13) accept
+    ``global_scratch_size`` and ``global_scratch_align`` on ``TritonKernel.__init__``,
+    enabling Triton 3.x on-device TMA tensor descriptors (``tl.make_tensor_descriptor`` /
+    ``tensormap.replace``). Older ``jaxlib`` builds, ROCm runtimes without scratch
+    support, and CPU-only installs return ``False`` so kernels can fall back cleanly.
+    """
+    kernel_cls = getattr(triton_kernel_call_lib, "TritonKernel", None)
+    if kernel_cls is None:
+        return False
+    init_fn = getattr(kernel_cls, "__init__", None)
+    candidates = [target for target in (init_fn, kernel_cls) if target is not None and target is not object.__init__]
+    for target in candidates:
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None:
+            params = sig.parameters
+            if "global_scratch_size" in params and "global_scratch_align" in params:
+                return True
+        doc = getattr(target, "__doc__", None)
+        if isinstance(doc, str) and "global_scratch_size" in doc and "global_scratch_align" in doc:
+            return True
+    return False
+
+
+def _construct_triton_kernel(
+    kernel_name: str,
+    num_warps: int,
+    num_ctas: int,
+    shared_mem_bytes: int,
+    kernel_binary: str | bytes,
+    ttir: str,
+    compute_capability: Any,
+    cluster_dims: tuple,
+    *,
+    global_scratch_size: int = 0,
+    global_scratch_align: int = 1,
+):
+    """Instantiate ``jaxlib``'s ``TritonKernel`` across global-scratch and legacy ABIs."""
+    if global_scratch_size > 0:
+        try:
+            return triton_kernel_call_lib.TritonKernel(
+                kernel_name,
+                num_warps,
+                num_ctas,
+                shared_mem_bytes,
+                kernel_binary,
+                ttir,
+                compute_capability,
+                global_scratch_size=global_scratch_size,
+                global_scratch_align=global_scratch_align,
+            )
+        except TypeError:
+            try:
+                return triton_kernel_call_lib.TritonKernel(
+                    kernel_name,
+                    num_warps,
+                    num_ctas,
+                    shared_mem_bytes,
+                    kernel_binary,
+                    ttir,
+                    compute_capability,
+                    global_scratch_size,
+                    global_scratch_align,
+                )
+            except TypeError as exc:
+                raise RuntimeError(
+                    f"Triton kernel {kernel_name!r} requires global_scratch_size={global_scratch_size} "
+                    f"(align={global_scratch_align}), but the installed jaxlib TritonKernel runtime "
+                    "does not support global scratch arguments."
+                ) from exc
+
+    try:
+        return triton_kernel_call_lib.TritonKernel(
+            kernel_name,
+            num_warps,
+            num_ctas,
+            shared_mem_bytes,
+            kernel_binary,
+            ttir,
+            compute_capability,
+        )
+    except TypeError:
+        return triton_kernel_call_lib.TritonKernel(
+            kernel_name,
+            num_warps,
+            shared_mem_bytes,
+            kernel_binary,
+            ttir,
+            compute_capability,
+            *cluster_dims,
+        )
 
 
 def compile_ttir_inplace(
@@ -730,7 +911,9 @@ def compile_ttir_to_ptx_inplace(
     if cuda_options.debug:
         print(ptx)
     name = metadata["name"]
-    cluster_dims = metadata.get("cluster_dims", (0, 0, 0))
+    default_cluster_dims = (int(cuda_options.num_ctas), 1, 1) if getattr(cuda_options, "num_ctas", 1) > 1 else (0, 0, 0)
+    cluster_dims = tuple(_get_metadata_field(metadata, "cluster_dims", default_cluster_dims))
+    global_scratch_size, global_scratch_align, compiled_num_warps = _extract_scratch_and_warps(metadata)
     return CompilationResult(
         binary=ptx,
         name=name,
@@ -738,6 +921,9 @@ def compile_ttir_to_ptx_inplace(
         cluster_dims=cluster_dims,
         ttgir=None,
         llir=None,
+        global_scratch_size=global_scratch_size,
+        global_scratch_align=global_scratch_align,
+        num_warps=compiled_num_warps,
     )
 
 
@@ -786,6 +972,7 @@ def compile_ttir_to_hsaco_inplace(
 
     name = metadata["name"]
     cluster_dims = (0, 0, 0)
+    global_scratch_size, global_scratch_align, compiled_num_warps = _extract_scratch_and_warps(metadata)
     return CompilationResult(
         binary=bytes(hsaco),
         name=name,
@@ -793,6 +980,9 @@ def compile_ttir_to_hsaco_inplace(
         cluster_dims=cluster_dims,
         ttgir=None,
         llir=None,
+        global_scratch_size=global_scratch_size,
+        global_scratch_align=global_scratch_align,
+        num_warps=compiled_num_warps,
     )
 
 
@@ -943,6 +1133,7 @@ def _load_triton_kernel_cache(
             binary = binary.decode("utf-8")
         else:
             binary = bytes(binary)
+        global_scratch_size, global_scratch_align, cached_num_warps = _extract_scratch_and_warps(data)
         return CompilationResult(
             binary=binary,
             name=data["name"],
@@ -950,6 +1141,9 @@ def _load_triton_kernel_cache(
             cluster_dims=tuple(data.get("cluster_dims", (0, 0, 0))),
             ttgir=None,
             llir=None,
+            global_scratch_size=global_scratch_size,
+            global_scratch_align=global_scratch_align,
+            num_warps=cached_num_warps,
         )
     except Exception as exc:
         _invalidate_triton_cache_entry(cache_key, f"load failed: {exc}")
@@ -997,6 +1191,9 @@ def _save_triton_kernel_cache(
         "name": compilation_result.name,
         "shared_mem_bytes": compilation_result.shared_mem_bytes,
         "cluster_dims": compilation_result.cluster_dims,
+        "global_scratch_size": compilation_result.global_scratch_size,
+        "global_scratch_align": compilation_result.global_scratch_align,
+        "num_warps": compilation_result.num_warps,
         "ttir": ttir,
     }
     with tmp_path.open("wb") as f:
@@ -1154,9 +1351,7 @@ def _invoke_early_config_prune(
         return prune_fn(configs, named_args, **kwargs)
 
     accepted_kw_names = {
-        p.name
-        for p in params[2:]
-        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        p.name for p in params[2:] if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
     filtered_kwargs = {k: v for k, v in kwargs.items() if k in accepted_kw_names}
     return prune_fn(configs, named_args, **filtered_kwargs)
@@ -1243,7 +1438,32 @@ def _unwrap_triton_kernel(
     return kernel, configs
 
 
+@dataclasses.dataclass(frozen=True)
+class _CompiledKernelMeta:
+    """Launch metadata retained alongside cached ``TritonKernel`` objects for FFI lowering."""
+
+    cache_key: str
+    name: str
+    binary: str | bytes
+    num_warps: int
+    num_ctas: int
+    shared_mem_bytes: int
+    cluster_dims: tuple
+    global_scratch_size: int = 0
+
+
 _COMPILED_KERNEL_CACHE: OrderedDict[str, triton_kernel_call_lib.TritonKernel] = OrderedDict()  # type: ignore
+_COMPILED_KERNEL_META_BY_ID: OrderedDict[int, _CompiledKernelMeta] = OrderedDict()
+
+
+def _record_kernel_meta(kernel: Any, meta: _CompiledKernelMeta) -> None:
+    """Associate compiled metadata with a ``TritonKernel`` object in a bounded LRU map."""
+    key = id(kernel)
+    _COMPILED_KERNEL_META_BY_ID[key] = meta
+    _COMPILED_KERNEL_META_BY_ID.move_to_end(key)
+    max_items = max(TRITON_CACHE_MAX_ITEMS * 2, 512)
+    if len(_COMPILED_KERNEL_META_BY_ID) > max_items:
+        _COMPILED_KERNEL_META_BY_ID.popitem(last=False)
 
 
 def _lru_get(cache: OrderedDict, key: str):
@@ -1279,6 +1499,23 @@ def _lru_set(cache: OrderedDict, key: str, value) -> None:
         cache.popitem(last=False)
 
 
+def _default_array_alignment(arg: Any) -> int:
+    """Return assumed pointer alignment in bytes for a Triton array parameter.
+
+    1-D integer/boolean metadata arrays (e.g. ``seq_lens = packed_qsl_seqlens[1, :-1]``
+    or ``cu_seqlens[1:]``) may be zero-copy XLA sub-slices aligned only to their
+    element size rather than 16 bytes; assuming 16-byte divisibility causes
+    ``TritonKernelCall`` to reject them with ``Parameter N (...) is not divisible
+    by 16``. All floating-point arrays and all rank >= 2 arrays retain 16-byte
+    alignment for full 128-bit vectorization and TMA loads.
+    """
+    if isinstance(arg, core.ShapedArray) and len(arg.shape) == 1:
+        dt = jnp.dtype(arg.dtype)
+        if jnp.issubdtype(dt, jnp.integer) or jnp.issubdtype(dt, jnp.bool_):
+            return max(1, int(dt.itemsize))
+    return 16
+
+
 def get_or_create_triton_kernel(
     backend_init_func,
     platform,
@@ -1294,6 +1531,7 @@ def get_or_create_triton_kernel(
     enable_fp_fusion,
     metaparams,
     dump: bool,
+    array_alignments: tuple[int, ...] | None = None,
 ) -> tuple[triton_kernel_call_lib.TritonKernel, Any]:  # type: ignore
     """Get or create a compiled Triton kernel with caching.
 
@@ -1322,6 +1560,8 @@ def get_or_create_triton_kernel(
         num_warps = 4
     if num_stages is None:
         num_stages = 3
+    if num_ctas is None:
+        num_ctas = 1
     if compute_capability is None:
         compute_capability = (
             _get_cuda_compute_capability(device)
@@ -1334,7 +1574,7 @@ def get_or_create_triton_kernel(
     backend = backend_init_func(device, compute_capability)
 
     signature = {fn.arg_names[i]: v for i, v in enumerate(arg_dtypes)}
-    alignments = [16] * len(arg_dtypes)
+    alignments = list(array_alignments) if array_alignments is not None else [16] * len(arg_dtypes)
     for i, _, value in scalar_args:
         alignments[i] = value
     scalar_values = {i: value for i, _, value in scalar_args}
@@ -1399,6 +1639,8 @@ def get_or_create_triton_kernel(
     )
     kernel = _lru_get(_COMPILED_KERNEL_CACHE, cache_key)
     if kernel is not None:
+        if id(kernel) in _COMPILED_KERNEL_META_BY_ID:
+            _COMPILED_KERNEL_META_BY_ID.move_to_end(id(kernel))
         _log_triton_cache(f"[triton-cache] hit (memory) key={cache_key}")
 
     if kernel is None and TRITON_CACHE_ENABLED:
@@ -1413,26 +1655,32 @@ def get_or_create_triton_kernel(
                 cached_binary = _materialize_rocm_hsaco_path(cache_key, cached.binary)
             else:
                 cached_binary = cached.binary
-            try:
-                kernel = triton_kernel_call_lib.TritonKernel(
-                    cached.name,
-                    num_warps,
-                    num_ctas,
-                    cached.shared_mem_bytes,
-                    cached_binary,
-                    "",
-                    compute_capability,
-                )
-            except TypeError:
-                kernel = triton_kernel_call_lib.TritonKernel(
-                    cached.name,
-                    num_warps,
-                    cached.shared_mem_bytes,
-                    cached_binary,
-                    "",
-                    compute_capability,
-                    *cached.cluster_dims,
-                )
+            launch_num_warps = cached.num_warps if cached.num_warps is not None else num_warps
+            kernel = _construct_triton_kernel(
+                cached.name,
+                launch_num_warps,
+                num_ctas,
+                cached.shared_mem_bytes,
+                cached_binary,
+                "",
+                compute_capability,
+                cached.cluster_dims,
+                global_scratch_size=cached.global_scratch_size,
+                global_scratch_align=cached.global_scratch_align,
+            )
+            _record_kernel_meta(
+                kernel,
+                _CompiledKernelMeta(
+                    cache_key=cache_key,
+                    name=cached.name,
+                    binary=cached_binary,
+                    num_warps=int(launch_num_warps),
+                    num_ctas=int(num_ctas),
+                    shared_mem_bytes=int(cached.shared_mem_bytes),
+                    cluster_dims=tuple(cached.cluster_dims),
+                    global_scratch_size=int(cached.global_scratch_size),
+                ),
+            )
             _lru_set(_COMPILED_KERNEL_CACHE, cache_key, kernel)
         else:
             _log_triton_cache(f"[triton-cache] miss (disk) key={cache_key}")
@@ -1471,26 +1719,32 @@ def get_or_create_triton_kernel(
             if platform == "rocm"
             else compilation_result.binary
         )
-        try:
-            kernel = triton_kernel_call_lib.TritonKernel(
-                kernel_name,
-                num_warps,
-                num_ctas,
-                compilation_result.shared_mem_bytes,
-                kernel_binary,
-                ttir,
-                compute_capability,
-            )
-        except TypeError:
-            kernel = triton_kernel_call_lib.TritonKernel(
-                kernel_name,
-                num_warps,
-                compilation_result.shared_mem_bytes,
-                kernel_binary,
-                ttir,
-                compute_capability,
-                *compilation_result.cluster_dims,
-            )
+        launch_num_warps = compilation_result.num_warps if compilation_result.num_warps is not None else num_warps
+        kernel = _construct_triton_kernel(
+            kernel_name,
+            launch_num_warps,
+            num_ctas,
+            compilation_result.shared_mem_bytes,
+            kernel_binary,
+            ttir,
+            compute_capability,
+            compilation_result.cluster_dims,
+            global_scratch_size=compilation_result.global_scratch_size,
+            global_scratch_align=compilation_result.global_scratch_align,
+        )
+        _record_kernel_meta(
+            kernel,
+            _CompiledKernelMeta(
+                cache_key=cache_key,
+                name=kernel_name,
+                binary=kernel_binary,
+                num_warps=int(launch_num_warps),
+                num_ctas=int(num_ctas),
+                shared_mem_bytes=int(compilation_result.shared_mem_bytes),
+                cluster_dims=tuple(compilation_result.cluster_dims),
+                global_scratch_size=int(compilation_result.global_scratch_size),
+            ),
+        )
 
         _lru_set(_COMPILED_KERNEL_CACHE, cache_key, kernel)
         if TRITON_CACHE_ENABLED:
@@ -1609,7 +1863,10 @@ def triton_kernel_call_lowering(
         )
 
     kernel_calls = []
+    ffi_param_specs_list: list[list[tuple[int, int, int, int, int]]] = []
+    ffi_kernel_metas: list[_CompiledKernelMeta | None] = []
     constexpr_scalars = _constexpr_scalar_indices(scalar_args)
+    array_alignments = tuple(_default_array_alignment(a) for a in args)
     for params in config_params:
         kernel, specialization_attr = get_or_create_triton_kernel(
             backend_init_func,
@@ -1625,21 +1882,40 @@ def triton_kernel_call_lowering(
             enable_fp_fusion=enable_fp_fusion,
             metaparams=dict(params["metaparams"]),
             dump=debug,
+            array_alignments=array_alignments,
         )
 
         kernel_params = []
+        ffi_param_specs: list[tuple[int, int, int, int, int]] = []
+        ffi_params_ok = True
+        in_buf_cursor = 0
+        out_buf_cursor = 0
         zeroed_params_with_sizes = dict(params["zeroed_params_with_sizes"])
         for i, (arg, dtype) in enumerate(safe_zip(args, arg_dtypes)):
             if isinstance(arg, core.ShapedArray):
                 arg_attrs = specialization_attr[(i,)]
+                align_req = 16 if (["tt.divisibility", 16] in arg_attrs) else 0
+                zero_bytes = zeroed_params_with_sizes.get(i, 0)
                 kernel_params.append(
                     triton_kernel_call_lib.create_array_parameter(
-                        zeroed_params_with_sizes.get(i, 0),
-                        16 if (["tt.divisibility", 16] in arg_attrs) else 0,
+                        zero_bytes,
+                        align_req,
                     )
                 )
+                if i < outputs_offset:
+                    ffi_param_specs.append((PARAM_KIND_IN_BUF, in_buf_cursor, align_req, 0, 0))
+                    in_buf_cursor += 1
+                else:
+                    ffi_param_specs.append((PARAM_KIND_OUT_BUF, out_buf_cursor, align_req, zero_bytes, 0))
+                    out_buf_cursor += 1
             elif i not in constexpr_scalars:
                 kernel_params.append(triton_kernel_call_lib.create_scalar_parameter(arg, dtype))
+                try:
+                    scalar_bits = pack_scalar_bits(arg, dtype)
+                except ValueError:
+                    ffi_params_ok = False
+                else:
+                    ffi_param_specs.append((PARAM_KIND_SCALAR, 0, 0, 0, scalar_bits))
 
         kernel_calls.append(
             triton_kernel_call_lib.TritonKernelCall(
@@ -1650,6 +1926,60 @@ def triton_kernel_call_lowering(
                 kernel_params,
             )
         )
+        ffi_param_specs_list.append(ffi_param_specs if ffi_params_ok else [])
+        ffi_kernel_metas.append(_COMPILED_KERNEL_META_BY_ID.get(id(kernel)) if ffi_params_ok else None)
+
+    lowering_platform = ctx.module_context.platforms[0] if ctx.module_context.platforms else ""
+    needs_global_scratch = any(getattr(getattr(kc, "kernel", None), "global_scratch_size", 0) > 0 for kc in kernel_calls)
+
+    # Prefer the command-buffer-compatible (api_version=4, kCmdBufferCompatible)
+    # native CUDA FFI launcher for single-config CUDA kernels without global scratch
+    # so XLA captures Triton kernels inside CUDA Graphs instead of splitting graphs.
+    if (
+        lowering_platform == "cuda"
+        and len(kernel_calls) == 1
+        and not needs_global_scratch
+        and custom_call_target_name == "triton_kernel_call"
+        and ffi_kernel_metas[0] is not None
+    ):
+        meta = ffi_kernel_metas[0]
+        assert meta is not None
+        if (
+            isinstance(meta.binary, str)
+            and meta.global_scratch_size == 0
+            and meta.num_ctas <= 1
+            and meta.cluster_dims in ((0, 0, 0), (1, 1, 1))
+        ):
+            ptx_param_count = count_ptx_entry_params(meta.binary, meta.name)
+            logical_params = ffi_param_specs_list[0]
+            if (
+                ptx_param_count is not None
+                and ptx_param_count >= len(logical_params)
+                and (ptx_param_count - len(logical_params)) <= 4
+                and ensure_triton_ffi_registered()
+            ):
+                spec_bytes, spec_hash_i64 = encode_triton_ffi_spec(
+                    module_cache_key=meta.cache_key,
+                    kernel_name=meta.name,
+                    ptx=meta.binary,
+                    grid=config_params[0]["grid"],
+                    num_warps=meta.num_warps,
+                    shared_mem_bytes=meta.shared_mem_bytes,
+                    num_in_bufs=len(ctx.avals_in),
+                    num_out_bufs=len(ctx.avals_out),
+                    params=logical_params,
+                    extra_null_ptrs=ptx_param_count - len(logical_params),
+                )
+                rule = jax.ffi.ffi_lowering(
+                    TRITON_FFI_TARGET_NAME,
+                    api_version=4,
+                    backend_config={
+                        "spec": mlir.ir.StringAttr.get(spec_bytes),
+                        "spec_hash": mlir.ir.IntegerAttr.get(mlir.ir.IntegerType.get_signless(64), spec_hash_i64),
+                    },
+                    operand_output_aliases=dict(input_output_aliases),
+                )
+                return rule(ctx, *array_args)
 
     if len(kernel_calls) > 1:
         named_scalar_args = {fn.arg_names[i]: v for i, _, v in scalar_args}
@@ -1666,12 +1996,26 @@ def triton_kernel_call_lowering(
         kernel_call = kernel_calls[0]
 
     call_proto = kernel_call.to_proto(kernel_call_name, serialized_metadata)
-    rule = jax.ffi.ffi_lowering(
-        custom_call_target_name,
-        api_version=2,
-        backend_config=zlib.compress(call_proto),
-        operand_output_aliases=dict(input_output_aliases),
-    )
+    compressed_proto = zlib.compress(call_proto)
+    if (
+        needs_global_scratch
+        and len(kernel_calls) == 1
+        and custom_call_target_name == "triton_kernel_call"
+        and lowering_platform in _TRITON_FFI_PLATFORMS
+    ):
+        rule = jax.ffi.ffi_lowering(
+            "triton_kernel_call_ffi",
+            api_version=4,
+            backend_config={"opaque": mlir.ir.StringAttr.get(compressed_proto)},
+            operand_output_aliases=dict(input_output_aliases),
+        )
+    else:
+        rule = jax.ffi.ffi_lowering(
+            custom_call_target_name,
+            api_version=2,
+            backend_config=compressed_proto,
+            operand_output_aliases=dict(input_output_aliases),
+        )
     return rule(ctx, *array_args)
 
 

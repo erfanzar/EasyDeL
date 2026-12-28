@@ -87,10 +87,12 @@ def _impl_kda(
         initial_state=initial_state,
         softmax_scale=softmax_scale,
         use_qk_l2norm=use_qk_l2norm,
+        chunk_size=int(chunk_size),
+        use_chunked=use_chunked,
     )
 
 
-@kernel_registry.register("kernel_delta_attention", Platform.TILELANG, Backend.GPU)
+@kernel_registry.register("kernel_delta_attention", Platform.TILELANG, Backend.GPU, priority=200)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def kernel_delta_attention(
     query: Float[Array, "batch seq_len num_heads qk_head_dim"],
@@ -154,7 +156,7 @@ def kernel_delta_attention(
     )
 
 
-@kernel_registry.register("kda", Platform.TILELANG, Backend.GPU)
+@kernel_registry.register("kda", Platform.TILELANG, Backend.GPU, priority=200)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def kda(
     query: Float[Array, "batch seq_len num_heads qk_head_dim"],

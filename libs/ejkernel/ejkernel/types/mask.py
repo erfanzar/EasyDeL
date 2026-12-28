@@ -1097,6 +1097,7 @@ class MaskInfo:
     kvheads_axis_name: tuple[str, ...] | str | None = field(default="tp")
     sequence_axis_name: tuple[str, ...] | str | None = field(default="sp")
     padding_only: bool = field(default=False)
+    all_valid: bool = field(default=False)
 
     @property
     def attention_mask(self) -> Array | None:
@@ -3134,6 +3135,7 @@ class MaskInfo:
             self.chunked_mask_baked_in,
             self.token_type_ids_baked_in,
             self.padding_only,
+            self.all_valid,
         )
         return children, aux_data
 
@@ -3164,17 +3166,32 @@ class MaskInfo:
             - The method signature must match the output format of tree_flatten()
         """
         attention_mask, q_segment_ids, kv_segment_ids, cu_seqlens_q, cu_seqlens_kv, q_positions, kv_positions = children
-        (
-            batch_axis_name,
-            qheads_axis_name,
-            kvheads_axis_name,
-            sequence_axis_name,
-            causal_mask_baked_in,
-            sliding_window_baked_in,
-            chunked_mask_baked_in,
-            token_type_ids_baked_in,
-            padding_only,
-        ) = aux_data
+        if len(aux_data) == 10:
+            (
+                batch_axis_name,
+                qheads_axis_name,
+                kvheads_axis_name,
+                sequence_axis_name,
+                causal_mask_baked_in,
+                sliding_window_baked_in,
+                chunked_mask_baked_in,
+                token_type_ids_baked_in,
+                padding_only,
+                all_valid,
+            ) = aux_data
+        else:
+            (
+                batch_axis_name,
+                qheads_axis_name,
+                kvheads_axis_name,
+                sequence_axis_name,
+                causal_mask_baked_in,
+                sliding_window_baked_in,
+                chunked_mask_baked_in,
+                token_type_ids_baked_in,
+                padding_only,
+            ) = aux_data
+            all_valid = False
         return cls(
             _attention_mask=attention_mask,
             _q_segment_ids=q_segment_ids,
@@ -3192,6 +3209,7 @@ class MaskInfo:
             kvheads_axis_name=kvheads_axis_name,
             sequence_axis_name=sequence_axis_name,
             padding_only=padding_only,
+            all_valid=all_valid,
         )
 
     @_debug_trace
@@ -3258,6 +3276,8 @@ class MaskInfo:
             replace_kwargs["_cu_seqlens_kv"] = None
         if mask_rep_changed and "padding_only" not in kw:
             replace_kwargs["padding_only"] = False
+        if mask_rep_changed and "all_valid" not in kw:
+            replace_kwargs["all_valid"] = False
 
         replace_kwargs.update(kw)
 
@@ -3312,6 +3332,7 @@ class MaskInfo:
         if mask_info is not None:
             return mask_info
 
+        synthesized_all_valid = False
         if attention_mask is None:
             if input_ids is not None:
                 batch_size, sequence_length = input_ids.shape
@@ -3324,12 +3345,15 @@ class MaskInfo:
                     "These are needed to determine the batch size and sequence length."
                 )
             attention_mask = jnp.ones((batch_size, sequence_length), dtype=jnp.bool_)
+            synthesized_all_valid = True
         else:
             attention_mask = jnp.asarray(attention_mask)
             if attention_mask.dtype != jnp.bool_:
                 attention_mask = (attention_mask == 1).astype(jnp.bool_)
         if attention_mask.ndim == 2:
             mask_info = MaskInfo.from_segments(attention_mask, is_attn_mask=True)
+            if synthesized_all_valid:
+                mask_info = mask_info.replace(all_valid=True)
         else:
             mask_info = MaskInfo.from_attention_mask(attention_mask)
         return mask_info

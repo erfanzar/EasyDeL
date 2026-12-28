@@ -65,12 +65,16 @@ import functools
 import math
 import os
 import typing
+from importlib import import_module
+from importlib.util import find_spec
 
+import jax
 from jax import numpy as jnp
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
@@ -113,6 +117,27 @@ if typing.TYPE_CHECKING:
     from ejkernel.kernels._pallas.tpu.blocksparse_attention._masks import Mask
     from ejkernel.kernels._triton.blocksparse_attention._mask import SparseMask
 
+_TL_MODULE = "ejkernel.kernels._tilelang.blocksparse_attention"
+
+
+def _is_nvidia_gpu() -> bool:
+    """Return True iff the active JAX backend is an NVIDIA CUDA GPU."""
+    try:
+        if jax.default_backend() not in ("gpu", "cuda"):
+            return False
+        for dev in jax.local_devices():
+            kind = getattr(dev, "device_kind", "") or ""
+            if isinstance(kind, str) and "NVIDIA" in kind.upper():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _tilelang_gpu_available() -> bool:
+    """Return True iff TileLang TVM-FFI support is available on an NVIDIA GPU."""
+    return has_tilelang_ffi_support() and _is_nvidia_gpu() and find_spec(_TL_MODULE) is not None
+
 
 class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
     """Block-sparse attention kernel with custom optimization logic.
@@ -125,7 +150,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
     Features:
         - Configurable sparse block patterns via mask builder
         - Support for causal masking and sliding windows
-        - Automatic platform/backend selection
+        - Automatic platform/backend selection (TileLang on NVIDIA GPU, Pallas on TPU)
         - Optional autotuning for optimal block sizes
         - Gradient support for training with custom VJP
         - Logit soft capping with tanh activation for numerical stability (Gemma-2 style)
@@ -156,6 +181,8 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         ...     chunk_size=128
         ... )
     """
+
+    prefer_cuda_override: bool = False
 
     def __init__(self):
         """Initialize BlockSparseAttention module."""
@@ -284,7 +311,12 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         hybrid_q_sequences = None
         hybrid_chunk_len = 0
         local_q_heads = local_head_count(int(query.shape[1]), mesh, in_specs[0], head_axis=1) if use_sp else 0
-        resolved_plat = detect_platform("blocksparse_attention", platform or active_cfg.platform)
+        resolved_plat = detect_platform(
+            "blocksparse_attention",
+            platform or active_cfg.platform,
+            prefer_pallas=True,
+            prefer_tilelang=_tilelang_gpu_available(),
+        )
         if use_sp and sp_mode != "native":
             assert sp_axis is not None
             local_kv_heads = local_head_count(int(key.shape[1]), mesh, in_specs[1], head_axis=1)
@@ -467,6 +499,10 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
     def get_impl(self, cfg: BlockSparseAttentionConfig):
         """Get kernel implementation from registry based on configuration.
 
+        Prefers Pallas on TPU and native BHTD TileLang on NVIDIA GPUs when
+        TileLang TVM-FFI support is available, while preserving explicit
+        platform overrides (Triton/CUDA/XLA/Pallas/TileLang).
+
         Args:
             cfg: Configuration specifying platform and backend preferences
 
@@ -476,10 +512,30 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         Raises:
             ValueError: If no matching implementation is found for the configuration
         """
+        requested = cfg.platform
+        tilelang_ok = cfg.backend in (Backend.ANY, Backend.GPU) and _tilelang_gpu_available()
+        if requested in (None, "auto", Platform.TILELANG, "tilelang") and tilelang_ok:
+            if not any(
+                s.platform == Platform.TILELANG for s in kernel_registry.list_implementations("blocksparse_attention")
+            ):
+                import_module(_TL_MODULE)
+
+        if requested in (Platform.TILELANG, "tilelang") and not tilelang_ok:
+            resolved = detect_platform("blocksparse_attention", "auto", prefer_pallas=True)
+        else:
+            resolved = detect_platform(
+                "blocksparse_attention",
+                requested,
+                prefer_pallas=True,
+                prefer_tilelang=tilelang_ok,
+            )
+        backend = (
+            Backend.ANY if resolved == Platform.XLA else (Backend.GPU if resolved == Platform.TILELANG else cfg.backend)
+        )
         return kernel_registry.get(
             algorithm="blocksparse_attention",
-            platform=detect_platform("blocksparse_attention", cfg.platform),
-            backend=cfg.backend,
+            platform=resolved,
+            backend=backend,
         )
 
     def run(
@@ -572,16 +628,62 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         )
 
     def heuristic_cfg_gpu(self, inv: Invocation[BlockSparseAttentionConfig, Array]) -> BlockSparseAttentionConfig:
-        """Provide default configuration based on invocation context.
+        """Provide default GPU configuration based on invocation context.
 
-        Selects optimal block sizes based on sequence length and head dimension.
+        Defaults to native BHTD TileLang on NVIDIA GPUs when TileLang TVM-FFI
+        is available (using Blackwell SM100-tuned tile sizes), falling back to
+        Triton otherwise or when native Triton sequence parallelism is requested.
 
         Args:
             inv: Invocation object with arguments and metadata
 
         Returns:
-            Default configuration with block sizes
+            Default GPU configuration with block sizes
         """
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        sp_axis = inv.kwargs.get("sequence_parallelism_mesh_axis_name", None) if inv is not None else None
+        if requested == "xla":
+            return BlockSparseAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=None, num_stages=None),
+                bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=None, num_stages=None),
+                platform="xla",
+                backend="any",
+            )
+
+        use_tilelang = requested in (None, "auto", "tilelang") and _tilelang_gpu_available() and sp_axis is None
+        if use_tilelang:
+            q = inv.kwargs.get("query") if inv is not None else None
+            v = inv.kwargs.get("value") if inv is not None else None
+            head_dim_qk = int(q.shape[-1]) if (q is not None and getattr(q, "shape", None)) else 128
+            head_dim_v = int(v.shape[-1]) if (v is not None and getattr(v, "shape", None)) else head_dim_qk
+            dtype_name = str(getattr(q, "dtype", "bfloat16")) if q is not None else "bfloat16"
+            is_low_prec = ("float16" in dtype_name) or ("bfloat16" in dtype_name)
+            max_d = max(head_dim_qk, head_dim_v)
+            if is_low_prec and head_dim_qk in (64, 128) and head_dim_v in (64, 128):
+                fwd = FwdParams(
+                    q_blocksize=128,
+                    kv_blocksize=128,
+                    num_warps=4 if head_dim_v == 64 else 8,
+                    num_stages=2,
+                )
+                bwd = BwdParams(
+                    q_blocksize=128 if max_d == 64 else 64,
+                    kv_blocksize=128,
+                    num_warps=8,
+                    num_stages=2,
+                )
+            elif is_low_prec:
+                fwd = FwdParams(q_blocksize=64, kv_blocksize=64, num_warps=4, num_stages=2)
+                bwd = BwdParams(q_blocksize=32 if max_d > 128 else 64, kv_blocksize=64, num_warps=4, num_stages=2)
+            else:
+                fwd = FwdParams(q_blocksize=64, kv_blocksize=32, num_warps=4, num_stages=2)
+                bwd = BwdParams(q_blocksize=32, kv_blocksize=32, num_warps=4, num_stages=2)
+            return BlockSparseAttentionConfig(
+                fwd_params=fwd,
+                bwd_params=bwd,
+                platform="tilelang",
+                backend="gpu",
+            )
 
         return BlockSparseAttentionConfig(
             fwd_params=FwdParams(
@@ -596,7 +698,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 num_warps=4,
                 num_stages=2,
             ),
-            platform="triton",
+            platform="triton" if requested in (None, "auto") else str(requested),
             backend="gpu",
         )
 
@@ -720,7 +822,10 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         sliding_window = inv.kwargs.get("sliding_window", None)
         causal = bool(inv.kwargs.get("causal", True))
         requested = inv.kwargs.get("platform", None)
-        platforms = ("triton", "cuda", "tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        if requested in (None, "auto"):
+            platforms = ("tilelang", "triton", "cuda", "xla") if _tilelang_gpu_available() else ("triton", "cuda", "xla")
+        else:
+            platforms = (str(requested),)
 
         def window_total(sw):
             """Compute total window span from a sliding window specification."""
@@ -826,6 +931,49 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             pairs = [(qb, kb, w, s)]
 
         configs: list[BlockSparseAttentionConfig] = []
+        if "tilelang" in platforms and (has_tilelang_ffi_support() or requested == "tilelang"):
+            v = inv.kwargs.get("value")
+            head_dim_v = int(v.shape[-1]) if (v is not None and getattr(v, "shape", None)) else head_dim
+            is_low_prec = dtype in (jnp.float16, jnp.bfloat16)
+            if is_low_prec and head_dim in (64, 128) and head_dim_v in (64, 128):
+                tl_specs = (
+                    (
+                        128,
+                        128,
+                        4 if head_dim_v == 64 else 8,
+                        2,
+                        128 if max(head_dim, head_dim_v) == 64 else 64,
+                        128,
+                        8,
+                        2,
+                    ),
+                    (
+                        128,
+                        64,
+                        4 if head_dim_v == 64 else 8,
+                        2,
+                        128 if max(head_dim, head_dim_v) == 64 else 64,
+                        128,
+                        8,
+                        2,
+                    ),
+                )
+            elif is_low_prec:
+                tl_specs = (
+                    (64, 64, 4, 2, 64 if max(head_dim, head_dim_v) <= 128 else 32, 64, 4, 2),
+                    (64, 128, 4, 2, 32, 64, 4, 2),
+                )
+            else:
+                tl_specs = ((64, 32, 4, 2, 32, 32, 4, 2), (32, 32, 4, 2, 32, 32, 4, 2))
+            for fqb, fkb, fw, fs, bqb, bkb, bw, bs in tl_specs:
+                configs.append(
+                    BlockSparseAttentionConfig(
+                        fwd_params=FwdParams(q_blocksize=fqb, kv_blocksize=fkb, num_warps=fw, num_stages=fs),
+                        bwd_params=BwdParams(q_blocksize=bqb, kv_blocksize=bkb, num_warps=bw, num_stages=bs),
+                        platform="tilelang",
+                        backend="gpu",
+                    )
+                )
         if "triton" in platforms:
             for qb, kb, w, s in pairs:
                 configs.append(
@@ -848,7 +996,6 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 )
         for platform, backend, max_platform_candidates in (
             ("cuda", "gpu", 4),
-            ("tilelang", "gpu", 4),
             ("xla", "any", 4),
         ):
             if platform not in platforms:
@@ -1067,6 +1214,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             )
         return configs
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
     candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
     candidate_cfgs_shard_map_xla = candidate_cfgs_xla

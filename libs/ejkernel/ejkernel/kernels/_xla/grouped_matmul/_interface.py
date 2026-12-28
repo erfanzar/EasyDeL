@@ -21,14 +21,40 @@ canonical XLA primitive for ragged grouped GEMM.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import jaxtyping
 from beartype import beartype
-
-from ejkernel.kernels._pallas.tpu.grouped_matmul._interface import LutFn
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._xla_impl_fwd import Array, DTypeLike, Float, Int, jax, jnp
 from ._xla_impl_fwd import grouped_matmul as _grouped_matmul_impl
+
+# Keep this annotation independent of TPU registration during GPU/CUDA imports.
+LutFn = Callable[[int, int, int], tuple[int, int, int] | None]
+
+
+def _apply_xla_fuse_act(out: jax.Array, fuse_act: str, existing_out: jax.Array | None) -> jax.Array:
+    """Apply optional fused activation epilogue for the XLA fallback."""
+    f = out.astype(jnp.float32)
+    if fuse_act == "relu2":
+        r = jnp.maximum(f, 0.0)
+        y = (r * r).astype(out.dtype)
+    elif fuse_act == "silu":
+        y = jax.nn.silu(f).astype(out.dtype)
+    elif fuse_act == "gelu":
+        y = jax.nn.gelu(f, approximate=True).astype(out.dtype)
+    elif fuse_act == "swiglu":
+        gate, up = jnp.split(f, 2, axis=-1)
+        y = (jax.nn.silu(gate) * up).astype(out.dtype)
+    elif fuse_act == "geglu":
+        gate, up = jnp.split(f, 2, axis=-1)
+        y = (jax.nn.gelu(gate, approximate=True) * up).astype(out.dtype)
+    else:
+        raise ValueError(f"Unsupported fuse_act={fuse_act!r} for grouped_matmul.")
+    if existing_out is not None:
+        y = (y.astype(jnp.float32) + existing_out.astype(jnp.float32)).astype(out.dtype)
+    return y
 
 
 @kernel_registry.register("grouped_matmul", Platform.XLA, Backend.ANY)
@@ -41,11 +67,12 @@ def grouped_matmul(
     preferred_element_type: DTypeLike = jnp.float32,
     tiling: tuple[int, int, int] | LutFn | None = (128, 128, 128),
     group_offset: Int[Array, "..."] | None = None,
-    existing_out: Float[Array, "m n"] | None = None,
+    existing_out: Float[Array, "m out_n"] | None = None,
     transpose_rhs: bool = False,
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-) -> Float[Array, "m n"]:
+    fuse_act: str | None = None,
+) -> Float[Array, "m out_n"]:
     """Grouped Matrix Multiplication using XLA's ragged_dot_general primitive.
 
     Computes separate matrix products for each group of rows in ``lhs``,
@@ -77,15 +104,17 @@ def grouped_matmul(
             ``0``.
         existing_out: Optional output tensor to accumulate into.  If provided,
             the final result is ``ragged_dot_result + existing_out``.
-            Shape: [m, n].
+            Shape: [m, out_n].
         transpose_rhs: If True, ``rhs`` is interpreted as [num_groups, n, k]
             and transposed before the matmul.
         interpret: Accepted for API compatibility with the Pallas backend;
             silently ignored in this XLA implementation.
         precision: JAX ``lax.Precision`` for the matrix multiplication.
+        fuse_act: Optional fused activation epilogue (``"relu2"``, ``"silu"``,
+            ``"gelu"``, ``"swiglu"``, ``"geglu"``).
 
     Returns:
-        Output matrix of shape [m, n].
+        Output matrix of shape [m, out_n].
 
     Example:
         >>> lhs = jnp.ones((300, 64))
@@ -95,18 +124,21 @@ def grouped_matmul(
         >>> result.shape
         (300, 32)
     """
-    return _grouped_matmul_impl(
+    out = _grouped_matmul_impl(
         lhs,
         rhs,
         group_sizes,
         preferred_element_type,
         tiling,
         group_offset,
-        existing_out,
+        None if fuse_act is not None else existing_out,
         transpose_rhs,
         interpret,
         precision,
     )
+    if fuse_act is not None:
+        return _apply_xla_fuse_act(out, fuse_act, existing_out)
+    return out
 
 
 __all__ = ("grouped_matmul",)

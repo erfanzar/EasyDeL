@@ -646,7 +646,7 @@ def build_tilelang_call(
             if cache_key is not None
             else (
                 str(name) if name is not None else "",
-                _freeze_key(prim_func) if prim_func is not None else None,
+                ("prim_func", id(prim_func)) if prim_func is not None else None,
                 _freeze_key(kernel),
                 _freeze_key(meta_dict),
                 _freeze_key(config_list),

@@ -14,25 +14,32 @@
 
 """Fused chunked KDA with per-channel decay (``kda_chunk``).
 
-The whole inter-chunk recurrence of the chunked KDA forward (per-channel log-decay, GLM-5-Next / Kimi-Linear
-style) runs in one Pallas TPU ``pallas_call`` whose grid walks the chunks with the fp32 state in VMEM, and the
-backward is a second reverse-sweep ``pallas_call``. The XLA implementation (a rematerialised ``lax.scan`` over
-chunks) is the reference and the fallback for other backends and untileable shapes.
+Provides native accelerator implementations alongside the XLA reference:
 
-A Mosaic custom call cannot be GSPMD-partitioned: on a multi-device mesh pass ``mesh`` / ``in_specs`` /
+* **TPU (Pallas/Mosaic)**: whole inter-chunk recurrence runs in one Pallas TPU ``pallas_call`` whose grid walks the
+  chunks with fp32 state in VMEM, paired with a reverse-sweep backward ``pallas_call``.
+* **GPU (TileLang Tensor-Core WGMMA)**: 3-stage Chunked WY + 2-level packed Block-16 per-channel decay Tensor-Core
+  forward and backward (unconditionally overflow-free, supporting both ``precision="highest"`` via ``bf16x3`` and
+  ``precision="default"`` via single-pass ``bf16``), with a native serial fallback for small/unaligned shapes.
+* **XLA**: rematerialised ``lax.scan`` over chunks (reference and fallback).
+
+A Mosaic or TileLang custom call cannot be GSPMD-partitioned: on a multi-device mesh pass ``mesh`` / ``in_specs`` /
 ``out_specs`` so the executor runs the kernel under ``jax.shard_map`` over the batch and head axes (the recurrence
 is independent per row and per head, so no collectives are needed).
 """
 
 from __future__ import annotations
 
+import importlib
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.kernels._xla.kda_chunk._xla_impl import pairwise_sub_block
 from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
 from ejkernel.ops.config.persistent import PersistentCache
@@ -102,7 +109,7 @@ def _normalize_cfg(cfg: KdaChunkConfig | dict | None) -> KdaChunkConfig:
 
 
 class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
-    """Chunked per-channel-decay KDA (Pallas TPU forward + backward; XLA reference/fallback)."""
+    """Chunked per-channel-decay KDA (Pallas TPU & TileLang GPU forward + backward; XLA fallback)."""
 
     version = "1"
 
@@ -113,14 +120,30 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
     def get_impl(self, cfg: KdaChunkConfig):
         """Resolve the registry implementation for the config's platform/backend.
 
+        Automatically selects TileLang (Blackwell SM100 TMEM + ``tcgen05`` /
+        Hopper WGMMA) on NVIDIA GPUs when ``has_tilelang_ffi_support()`` is
+        available, Pallas on TPU, and XLA fallback otherwise.
+
         Args:
             cfg: Operation config.
 
         Returns:
             The registered ``kda_chunk`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        tl_supported = has_tilelang_ffi_support()
+        if cfg.platform in (Platform.TILELANG, "tilelang"):
+            importlib.import_module("ejkernel.kernels._tilelang.kda_chunk")
+        elif cfg.platform in (None, "auto") and tl_supported:
+            try:
+                if jax.default_backend() in ("gpu", "cuda"):
+                    importlib.import_module("ejkernel.kernels._tilelang.kda_chunk")
+            except Exception:
+                pass
+        platform = detect_platform(self.op_id, cfg.platform, prefer_tilelang=tl_supported)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -138,7 +161,7 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         return_chunk_states: bool = False,
         precision: str = "highest",
         decay_lower_bound: float | None = None,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: KdaChunkConfig,
         **_,
     ) -> tuple[Array, ...]:
@@ -159,7 +182,7 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
             precision: Precision of the non-inverse dots.
             decay_lower_bound: Promise that every log-decay ``decay >= decay_lower_bound`` (enables the factored
                 MXU pairwise decay under ``cfg.pairwise="auto"``), or ``None``.
-            platform: Optional platform override.
+            platform: Optional platform override (``"pallas"`` / ``"tilelang"`` / ``"xla"`` / ``"auto"``).
             cfg: Operation config (block_h, backward, bwd_reduce, pairwise).
 
         Returns:
@@ -167,13 +190,16 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         """
         cfg = _normalize_cfg(cfg)
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
+            )
             cfg = KdaChunkConfig(
                 block_h=cfg.block_h,
                 backward=cfg.backward,
                 bwd_reduce=cfg.bwd_reduce,
                 pairwise=cfg.pairwise,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
         impl = self.get_impl(cfg)
         block_h = cfg.block_h
@@ -218,7 +244,7 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         return_chunk_states: bool = False,
         precision: str = "highest",
         decay_lower_bound: float | None = None,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: KdaChunkConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -407,6 +433,63 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         """Return the candidate configs (the heuristic only; nothing is autotuned)."""
         return [self.heuristic_cfg(inv)]
 
+    def heuristic_cfg_gpu(self, inv: Invocation[KdaChunkConfig, tuple[Array, ...]]) -> KdaChunkConfig:
+        """Return GPU heuristic config: TileLang SM100 TMEM / WGMMA by default on NVIDIA GPUs."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested == "xla":
+            return KdaChunkConfig(
+                block_h=1,
+                backward="xla",
+                bwd_reduce="vpu",
+                pairwise="auto",
+                platform="xla",
+                backend="any",
+            )
+        if requested in (None, "auto", "tilelang") and has_tilelang_ffi_support():
+            return KdaChunkConfig(
+                block_h=1,
+                backward="pallas",
+                bwd_reduce="vpu",
+                pairwise="auto",
+                platform="tilelang",
+                backend="gpu",
+            )
+        return self.heuristic_cfg(inv)
+
+    def candidate_cfgs_gpu(self, inv: Invocation[KdaChunkConfig, tuple[Array, ...]]):
+        """Return GPU candidate configs spanning TileLang Tensor-Core WGMMA and XLA."""
+        requested = inv.kwargs.get("platform", None)
+        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        candidates: list[KdaChunkConfig] = []
+        if "tilelang" in platforms:
+            candidates.append(
+                KdaChunkConfig(
+                    block_h=1,
+                    backward="pallas",
+                    bwd_reduce="vpu",
+                    pairwise="auto",
+                    platform="tilelang",
+                    backend="gpu",
+                )
+            )
+        if "xla" in platforms:
+            candidates.append(
+                KdaChunkConfig(
+                    block_h=1,
+                    backward="xla",
+                    bwd_reduce="vpu",
+                    pairwise="auto",
+                    platform="xla",
+                    backend="any",
+                )
+            )
+        return candidates or self.candidate_cfgs(inv)
+
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+
 
 _kda_chunk_executor: Executor[KdaChunkConfig, tuple[Array, ...]] = Executor(
     ConfigSelectorChain(
@@ -438,7 +521,7 @@ def kda_chunk(
     return_chunk_states: bool = False,
     precision: str = "highest",
     decay_lower_bound: float | None = None,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
     cfg: KdaChunkConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -469,7 +552,7 @@ def kda_chunk(
             With ``cfg.pairwise="auto"`` (default) a tight enough bound selects the factored MXU pairwise decay: no
             ``[cs, cs, K]`` tensor, and the chunk inverse and backward reductions run at bf16x3 below ``"highest"``.
             ``None`` keeps the dense form. Values below the bound are a contract violation (possible overflow).
-        platform: Optional platform override (``"pallas"`` / ``"xla"``).
+        platform: Optional platform override (``"pallas"`` / ``"tilelang"`` / ``"xla"`` / ``"auto"``).
         cfg: Optional :class:`KdaChunkConfig`.
         mesh: Optional mesh for ``shard_map`` execution (required for the Pallas kernel on a multi-device mesh).
         in_specs: Seven input specs ``(query, key, value, beta, decay, initial_state, segment_ids)``.

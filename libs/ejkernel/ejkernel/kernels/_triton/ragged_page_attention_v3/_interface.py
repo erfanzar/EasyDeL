@@ -110,6 +110,7 @@ def ragged_page_attention_v3(
     alibi_slopes: Float[Array, "num_q_heads"] | None = None,
     num_warps: int | None = None,
     num_stages: int | None = None,
+    tile_m: int | None = None,
 ) -> tuple[
     Float[Array, "total_tokens num_q_heads head_dim"],
     Float[Array, "num_pages page_size num_kv_heads_x2_per_kv_packing kv_packing head_dim_padded"],
@@ -159,6 +160,8 @@ def ragged_page_attention_v3(
         num_queries_per_block: Number of query tokens per compute block (``BLOCK_M``).
             Defaults to 128 when None.
         vmem_limit_bytes: Ignored; accepted for API compatibility (TPU-specific).
+        tile_m: Optional decode head tile. ``16`` enables the grouped BF16/FP16 GQA
+            decode specialization (explicit opt-in via ``GroupedGQADecodeConfig``).
 
     Returns:
         Tuple of (attention_output, updated_kv_cache):
@@ -216,4 +219,5 @@ def ragged_page_attention_v3(
         vmem_limit_bytes=vmem_limit_bytes,
         num_warps=num_warps,
         num_stages=num_stages,
+        tile_m=tile_m,
     )

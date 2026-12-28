@@ -24,6 +24,7 @@ selection; with ``chunk_size = 1`` it is a per-token top-k.
 
 The work per query is proportional to the selection width
 (``selected.shape[1] * chunk_size`` rows), never to the context length.
+Unmapped pages are holes: reads contribute no mass and writes are dropped.
 """
 
 from __future__ import annotations
@@ -139,6 +140,16 @@ def token_layout(
     return seq, pos, valid
 
 
+def _resolve_page(
+    block_tables: jax.Array, seq: jax.Array, logical_page: jax.Array, *, pages_per_seq: int, num_pages: int
+) -> tuple[jax.Array, jax.Array]:
+    """Resolve a page within its sequence's table row and flag missing or invalid mappings."""
+    logical_ok = (logical_page >= 0) & (logical_page < pages_per_seq)
+    physical_page = block_tables[seq * pages_per_seq + jnp.where(logical_ok, logical_page, 0)]
+    page_ok = logical_ok & (physical_page >= 0) & (physical_page < num_pages)
+    return physical_page, page_ok
+
+
 def write_tokens_to_cache(
     kv_cache: jax.Array,
     keys_values: jax.Array,
@@ -168,13 +179,17 @@ def write_tokens_to_cache(
     """
     num_pages, page_size_per_pack, kv_packing, _ = kv_cache.shape
     page_size = page_size_per_pack * kv_packing
+    if not pages_per_seq or not num_pages or not page_size:
+        return kv_cache
     nope_actual = int(keys_values.shape[-1])
     pe_actual = int(keys_pe.shape[-1])
     nope_dim = align_to(nope_actual, 128)
     pe_dim = align_to(pe_actual, 128)
-    logical_page = jnp.clip(pos // page_size, 0, pages_per_seq - 1)
-    physical_page = block_tables[seq * pages_per_seq + logical_page]
-    physical_page = jnp.where(token_valid, physical_page, num_pages)  # out of range -> dropped
+    physical_page, page_ok = _resolve_page(
+        block_tables, seq, pos // page_size, pages_per_seq=pages_per_seq, num_pages=num_pages
+    )
+    # Negative indices wrap before mode="drop" applies. Use a positive out-of-range sentinel instead.
+    physical_page = jnp.where(token_valid & page_ok, physical_page, num_pages)
     in_page = pos % page_size
     update = jnp.concatenate(
         [
@@ -186,22 +201,32 @@ def write_tokens_to_cache(
     return kv_cache.at[physical_page, in_page // kv_packing, in_page % kv_packing].set(update, mode="drop")
 
 
-@ejit(
-    static_argnames=(
-        "chunk_size",
-        "softmax_scale",
-        "sliding_window",
-        "logits_soft_cap",
-        "mask_value",
-        "q_scale",
-        "k_scale",
-        "v_scale",
-        "num_queries_per_block",
-    ),
-    donate_argnums=(4,),
-    inline=True,
+def merge_mla_partials(queries: jax.Array, numerator: jax.Array, peak: jax.Array, denom: jax.Array) -> jax.Array:
+    """Merge FP32 split-key softmax statistics. A single split already contains normalized output."""
+    if peak.shape[-1] == 1:
+        return numerator.reshape(queries.shape)
+    maximum = jnp.max(peak, axis=-1, keepdims=True)
+    weight = jnp.exp(peak - jnp.where(jnp.isneginf(maximum), 0.0, maximum))
+    mass = jnp.sum(denom * weight, axis=-1, keepdims=True)
+    result = jnp.sum(numerator * weight[..., None], axis=-2) / jnp.where(mass > 0, mass, 1.0)
+    return result.astype(queries.dtype)
+
+
+_SPARSE_MLA_STATIC_ARGNAMES = (
+    "chunk_size",
+    "softmax_scale",
+    "sliding_window",
+    "logits_soft_cap",
+    "mask_value",
+    "q_scale",
+    "k_scale",
+    "v_scale",
+    "num_queries_per_block",
+    "write_kv_cache",
 )
-def sparse_multi_latent_ragged_page_attention_impl(
+
+
+def _sparse_multi_latent_ragged_page_attention_body(
     queries_nope: jax.Array,
     queries_pe: jax.Array,
     keys_values: jax.Array,
@@ -222,6 +247,7 @@ def sparse_multi_latent_ragged_page_attention_impl(
     k_scale: float | None = None,
     v_scale: float | None = None,
     num_queries_per_block: int | None = None,
+    write_kv_cache: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Write new latent tokens into the paged cache, then attend over selected chunks only.
 
@@ -258,15 +284,18 @@ def sparse_multi_latent_ragged_page_attention_impl(
     page_size = page_size_per_pack * kv_packing
     max_num_seqs = int(kv_lens.shape[0])
     pages_per_seq = int(block_tables.shape[0]) // max_num_seqs
+    if not total_tokens or not pages_per_seq or not num_pages or not page_size:
+        return jnp.zeros_like(queries_nope), kv_cache
     width = int(selected.shape[1])
     rows_per_query = width * int(chunk_size)
 
     seq, pos, token_valid = token_layout(kv_lens, query_start_loc, distribution, int(total_tokens))
 
     # 1) Write the current step's tokens into the cache (flat token view of the pages).
-    kv_cache = write_tokens_to_cache(
-        kv_cache, keys_values, keys_pe, block_tables, seq, pos, token_valid, pages_per_seq=pages_per_seq
-    )
+    if write_kv_cache:
+        kv_cache = write_tokens_to_cache(
+            kv_cache, keys_values, keys_pe, block_tables, seq, pos, token_valid, pages_per_seq=pages_per_seq
+        )
     flat = kv_cache.reshape(num_pages * page_size, cache_dim)
 
     # 2) Sparse attention, gathered in blocks of query rows.
@@ -292,14 +321,22 @@ def sparse_multi_latent_ragged_page_attention_impl(
         q_nope, q_pe, sel, seq_r, pos_r, valid_r = args
         kv_len_r = kv_lens[seq_r]
         j = (sel[:, :, None] * int(chunk_size) + offsets[None, None, :]).reshape(q_block, rows_per_query)
-        chunk_ok = jnp.repeat(sel >= 0, int(chunk_size), axis=1)
+        # Ignore out-of-range pool IDs even if multiplying by the pool size wraps int32.
+        selected_ok = sel >= 0
+        if chunk_size > 1:
+            selected_ok = selected_ok & (sel <= pos_r[:, None] // int(chunk_size))
+        chunk_ok = jnp.repeat(selected_ok, int(chunk_size), axis=1)
         key_ok = chunk_ok & (j >= 0) & (j <= pos_r[:, None]) & (j < kv_len_r[:, None]) & valid_r[:, None]
         if sliding_window is not None:
             key_ok = key_ok & ((pos_r[:, None] - int(sliding_window)) < j)
         safe_j = jnp.where(key_ok, j, 0)
-        lp = jnp.clip(safe_j // page_size, 0, pages_per_seq - 1)
-        pp = block_tables[seq_r[:, None] * pages_per_seq + lp]
+        pp, page_ok = _resolve_page(
+            block_tables, seq_r[:, None], safe_j // page_size, pages_per_seq=pages_per_seq, num_pages=num_pages
+        )
+        key_ok = key_ok & page_ok
+        pp = jnp.where(key_ok, pp, 0)
         rows = flat[pp * page_size + safe_j % page_size]  # [qb, N, cache_dim]
+        rows = jnp.where(key_ok[..., None], rows, 0)  # Never multiply a masked NaN sentinel by zero.
         k_nope = rows[..., :nope_actual]
         k_pe = rows[..., nope_dim : nope_dim + pe_actual]
 
@@ -328,8 +365,71 @@ def sparse_multi_latent_ragged_page_attention_impl(
     return out, kv_cache
 
 
+_sparse_mla_donated = ejit(
+    _sparse_multi_latent_ragged_page_attention_body,
+    static_argnames=_SPARSE_MLA_STATIC_ARGNAMES,
+    donate_argnums=(4,),
+    inline=True,
+)
+_sparse_mla_readonly = ejit(
+    _sparse_multi_latent_ragged_page_attention_body,
+    static_argnames=_SPARSE_MLA_STATIC_ARGNAMES,
+    inline=True,
+)
+
+
+def sparse_multi_latent_ragged_page_attention_impl(
+    queries_nope: jax.Array,
+    queries_pe: jax.Array,
+    keys_values: jax.Array,
+    keys_pe: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    selected: jax.Array,
+    *,
+    chunk_size: int,
+    softmax_scale: float,
+    sliding_window: int | None = None,
+    logits_soft_cap: float | None = None,
+    mask_value: float | None = DEFAULT_MASK_VALUE,
+    q_scale: float | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    num_queries_per_block: int | None = None,
+    write_kv_cache: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Run XLA sparse MLA ragged paged attention, optionally skipping the KV-cache write."""
+    runner = _sparse_mla_donated if write_kv_cache else _sparse_mla_readonly
+    return runner(
+        queries_nope,
+        queries_pe,
+        keys_values,
+        keys_pe,
+        kv_cache,
+        kv_lens,
+        block_tables,
+        query_start_loc,
+        distribution,
+        selected,
+        chunk_size=chunk_size,
+        softmax_scale=softmax_scale,
+        sliding_window=sliding_window,
+        logits_soft_cap=logits_soft_cap,
+        mask_value=mask_value,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        num_queries_per_block=num_queries_per_block,
+        write_kv_cache=write_kv_cache,
+    )
+
+
 __all__ = (
     "DEFAULT_MASK_VALUE",
+    "merge_mla_partials",
     "sparse_multi_latent_ragged_page_attention_impl",
     "token_layout",
     "validate_inputs",

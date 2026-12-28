@@ -45,45 +45,47 @@ from ._pallas_impl_fwd import (
 @kernel_registry.register("deepseek_attn", Platform.PALLAS, Backend.TPU)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def deepseek_attn(
-    query: Float[Array, "batch seq_len q_heads q_head_dim"],
-    key_value: Float[Array, "batch seq_len kv_lora_rank"],
+    query: Float[Array, "batch q_len q_heads q_head_dim"],
+    key_value: Float[Array, "batch kv_len kv_lora_rank"],
     w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
     w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-    query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-    key_index: Float[Array, "batch seq_len index_head_dim"],
-    index_weights: Float[Array, "batch seq_len index_heads"],
+    query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+    key_index: Float[Array, "batch kv_len index_head_dim"],
+    index_weights: Float[Array, "batch q_len index_heads"],
     index_topk: int = 2048,
     softmax_scale: float | None = None,
     index_softmax_scale: float | None = None,
-    b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
-    b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
+    b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None = None,
+    b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None = None,
     causal: bool = True,
-) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
+) -> Float[Array, "batch q_len q_heads v_head_dim"]:
     """DeepSeek Sparse Attention on TPU using Pallas.
 
     Phase 1 runs the Lightning Indexer (XLA) to select top-k tokens.
     Phase 2 runs a tiled Pallas MLA kernel with the sparse mask applied.
 
     Args:
-        query: Query tensor [batch, seq_len, q_heads, q_head_dim].
-        key_value: Compressed KV latent [batch, seq_len, kv_lora_rank].
+        query: Query tensor [batch, q_len, q_heads, q_head_dim].
+        key_value: Compressed KV latent [batch, kv_len, kv_lora_rank].
         w_kc: Key projection [kv_lora_rank, kv_heads, qk_nope_head_dim].
         w_vc: Value projection [kv_lora_rank, kv_heads, v_head_dim].
-        query_index: Indexer queries [batch, seq_len, index_heads, index_head_dim].
-        key_index: Indexer keys [batch, seq_len, index_head_dim].
-        index_weights: Per-head weights [batch, seq_len, index_heads].
+        query_index: Indexer queries [batch, q_len, index_heads, index_head_dim].
+        key_index: Indexer keys [batch, kv_len, index_head_dim].
+        index_weights: Per-head weights [batch, q_len, index_heads].
         index_topk: Number of tokens to select (default: 2048).
         softmax_scale: Attention scale (default: effective_head_dim^-0.5).
         index_softmax_scale: Indexer scale (default: index_head_dim^-0.5).
-        b_q: Optional query RoPE [batch, seq_len, qk_rope_head_dim].
-        b_k: Optional key RoPE [batch, seq_len, qk_rope_head_dim].
+        b_q: Optional query RoPE [batch, q_len, qk_rope_head_dim].
+        b_k: Optional key RoPE [batch, kv_len, qk_rope_head_dim].
         causal: Whether to apply causal masking (default: True).
 
     Returns:
-        Attention output [batch, seq_len, q_heads, v_head_dim].
+        Attention output [batch, q_len, q_heads, v_head_dim].
     """
     _batch, seq_q, q_heads, q_head_dim = query.shape
     kv_len = key_value.shape[1]
+    if seq_q != kv_len:
+        raise ValueError(f"Pallas TPU deepseek_attn requires q_len == kv_len, got q_len={seq_q} and kv_len={kv_len}.")
     kv_heads = int(w_kc.shape[1])
     d_nope = int(w_kc.shape[2])
 

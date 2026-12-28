@@ -30,13 +30,13 @@ from beartype import beartype
 from jaxtyping import Array, Float, Int32
 
 from ..._registry import Backend, Platform, kernel_registry
-from ..multi_latent_ragged_page_attention._interface import (
+from ..multi_latent_ragged_page_attention._impl import (
     DEFAULT_MASK_VALUE,
     _run_multi_latent_ragged_page_attention_native,
 )
 
 
-@kernel_registry.register("multi_latent_ragged_page_attention_v2", Platform.TILELANG, Backend.GPU)
+@kernel_registry.register("multi_latent_ragged_page_attention_v2", Platform.TILELANG, Backend.GPU, priority=200)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def multi_latent_ragged_page_attention_v2(
     queries_nope: Float[Array, "total_tokens num_q_heads kv_latent_dim"],
@@ -61,6 +61,7 @@ def multi_latent_ragged_page_attention_v2(
     num_queries_per_block: tuple[int, int, int] | int | None = None,
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[
     Float[Array, "total_tokens num_q_heads kv_latent_dim"],
     Float[Array, "num_pages page_size_per_kv_packing kv_packing kv_dim_padded"],
@@ -125,6 +126,7 @@ def multi_latent_ragged_page_attention_v2(
         num_queries_per_block=num_queries_per_block,
         vmem_limit_bytes=vmem_limit_bytes,
         debug_mode=debug_mode,
+        write_kv_cache=write_kv_cache,
     )
 
 

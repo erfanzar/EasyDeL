@@ -37,7 +37,7 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -56,9 +56,9 @@ from .configs import CompressedWindowDecodeConfig
 class CompressedWindowDecode(Kernel[CompressedWindowDecodeConfig, Array]):
     """Shared-KV sink-augmented decode attention with an explicit additive bias.
 
-    Dispatches to a Pallas TPU kernel (when available) or the XLA reference,
-    both registered under ``"compressed_window_decode"``. The XLA reference is
-    the correctness baseline (DeepSeek-V4's dense ``_attend`` math).
+    Defaults to Pallas on TPU and Triton on NVIDIA GPU when available, with XLA
+    as the portable reference fallback. All three share the XLA numerical
+    contract.
     """
 
     def __init__(self):
@@ -75,7 +75,10 @@ class CompressedWindowDecode(Kernel[CompressedWindowDecodeConfig, Array]):
             The registered kernel callable.
         """
         platform = detect_platform("compressed_window_decode", cfg.platform, prefer_pallas=True)
-        return kernel_registry.get("compressed_window_decode", platform=platform, backend=cfg.backend)
+        if platform == Platform.TRITON and cfg.backend not in (Backend.ANY, Backend.GPU):
+            platform = Platform.XLA
+        backend = Backend.ANY if platform == Platform.XLA else cfg.backend
+        return kernel_registry.get("compressed_window_decode", platform=platform, backend=backend)
 
     def run(
         self,
@@ -239,7 +242,7 @@ def compressed_window_decode(
             Lightning-Indexer top-k gating already folded in by the caller).
         softmax_aux: Optional per-head sink logits ``[num_heads]``.
         softmax_scale: Logit scale; defaults to ``head_dim ** -0.5``.
-        platform: Optional platform override (``"pallas"``, ``"xla"``, ...).
+        platform: Optional platform override (``"pallas"``, ``"triton"``, ``"xla"``, ...).
         cfg: Optional :class:`~.configs.CompressedWindowDecodeConfig`.
         mesh: Optional device mesh for ``shard_map`` (tensor-parallel) execution.
         in_specs: Partition specs for ``(query, kv, bias, softmax_aux)``.
@@ -248,6 +251,17 @@ def compressed_window_decode(
     Returns:
         Attention output ``[batch, num_heads, q_len, head_dim]``.
     """
+    # The executor caches overrides but excludes _cfg from the invocation key.
+    # Put opt-in on the keyed argument; even explicit "auto" takes precedence.
+    if cfg is not None:
+        cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if platform is None and cfg_platform == Platform.TRITON:
+            platform = "triton"
+        if platform == Platform.TRITON:
+            # Keep incompatible backend overrides out of the GPU Triton cache entry.
+            backend = cfg.get("backend", Backend.ANY) if isinstance(cfg, dict) else cfg.backend
+            if backend not in (Backend.ANY, Backend.GPU):
+                platform = "xla"
     method = None
     if mesh is not None and in_specs is not None and out_specs is not None:
         method = "shard_map"

@@ -40,7 +40,7 @@ import jax.numpy as jnp
 import jaxtyping
 from beartype import beartype
 from jax.ad_checkpoint import checkpoint_name
-from jaxtyping import Array, Bool, Float, Int
+from jaxtyping import Array, Bool, Float, Int, Integer
 
 from ejkernel.kernels._xla.dsa_sparse_attention._tables import (
     WORD,
@@ -259,7 +259,7 @@ def dsa_sparse_attention_pallas(
 def dsa_sparse_attention(
     query: Float[Array, "batch num_heads seq head_dim"],
     latent: Float[Array, "batch seq head_dim"],
-    pool_mask: Bool[Array, "batch seq num_pools"] | Int[Array, "batch seq num_words"],
+    pool_mask: Bool[Array, "batch seq num_pools"] | Integer[Array, "batch seq num_words"],
     tails: Int[Array, "batch seq num_tails"] | None = None,
     ste_pool: Float[Array, "batch seq num_pools"] | None = None,
     *,

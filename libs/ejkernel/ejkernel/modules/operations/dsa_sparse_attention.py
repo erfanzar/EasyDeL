@@ -16,24 +16,36 @@
 
 Attention of absorbed-MLA queries ``[B, H, S, D]`` over a shared ``K == V`` latent ``[B, S, D]`` restricted to the
 DSA indexer's selection, given as a per-query POOL mask ``[B, S, P]`` (pool ``p`` = keys ``p*kpool ..
-p*kpool + kpool - 1``) plus up to 8 always-selected TAIL keys per query. The Pallas TPU kernel skips every
-(q-block, kv-block) pair the selection does not touch (no ``O(S^2)`` tensor) and is differentiable, including the
-indexer's straight-through pool term ``ste_pool``. The XLA implementation is the dense reference and the mandatory
-fallback.
+p*kpool + kpool - 1``) plus up to 8 always-selected TAIL keys per query. The Pallas TPU and TileLang GPU kernels
+skip every (q-block, kv-block) pair the selection does not touch (no ``O(S^2)`` tensor) and are differentiable,
+including the indexer's straight-through pool term ``ste_pool``. The XLA implementation is the dense reference and
+the mandatory fallback.
 """
 
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
-from jaxtyping import Array, Bool, Float, Int
+from jaxtyping import Array, Bool, Float, Int, Integer
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.kernels._xla.dsa_sparse_attention._tables import TAIL_ROWS, pack_pool_bits
-from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
+from ejkernel.ops import (
+    AutotunePolicy,
+    ConfigCache,
+    ConfigSelectorChain,
+    Executor,
+    Invocation,
+    Kernel,
+    Tuner,
+    short_hash,
+)
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
@@ -64,18 +76,29 @@ def _cfg_kwargs(cfg: DsaSparseAttentionConfig) -> dict:
 
 
 class DsaSparseAttention(Kernel[DsaSparseAttentionConfig, Array]):
-    """Pool-bitmap block-sparse DSA attention (Pallas TPU kernel, XLA reference).
+    """Pool-bitmap block-sparse DSA attention (Pallas TPU, TileLang GPU, XLA reference).
 
-    Both implementations are registered under ``"dsa_sparse_attention"``. The Pallas kernel carries its own
-    ``custom_vjp`` (sparse forward, fused or two-pass sparse backward); the XLA reference differentiates natively.
+    Implementations are registered under ``"dsa_sparse_attention"``. The Pallas TPU and
+    TileLang GPU kernels carry their own ``custom_vjp`` (block-skipping sparse forward and
+    sparse backward including ``ste_pool``); the XLA reference differentiates natively.
     """
 
     def __init__(self):
         """Initialize the operation."""
         super().__init__(op_id="dsa_sparse_attention")
 
+    @staticmethod
+    def key_builder(inv: Invocation[DsaSparseAttentionConfig, Array]) -> str:
+        """Keep the default key, but isolate overrides cached before backend validation."""
+        if inv.override_cfg is None:
+            return inv.call_key
+        return short_hash((inv.call_key, inv.override_cfg))
+
     def get_impl(self, cfg: DsaSparseAttentionConfig):
         """Resolve the registry implementation for ``cfg``'s platform.
+
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (differentiable via
+        ``custom_vjp``), and XLA fallback everywhere else.
 
         Args:
             cfg: Configuration selecting platform / backend.
@@ -83,14 +106,39 @@ class DsaSparseAttention(Kernel[DsaSparseAttentionConfig, Array]):
         Returns:
             The registered implementation callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform, prefer_pallas=True)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tilelang_ok = cfg.backend in (Backend.ANY, Backend.GPU) and is_gpu and has_tilelang_ffi_support()
+        if requested in (Platform.TILELANG, "tilelang"):
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module("ejkernel.kernels._tilelang.dsa_sparse_attention")
+                platform = Platform.TILELANG
+            else:
+                platform = Platform.XLA
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module("ejkernel.kernels._tilelang.dsa_sparse_attention")
+            platform = detect_platform(
+                self.op_id,
+                requested,
+                prefer_pallas=True,
+                prefer_tilelang=tilelang_ok,
+            )
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
         query: Float[Array, "batch num_heads seq head_dim"],
         latent: Float[Array, "batch seq head_dim"],
-        pool_mask: Bool[Array, "batch seq num_pools"] | Int[Array, "batch seq num_words"],
+        pool_mask: Bool[Array, "batch seq num_pools"] | Integer[Array, "batch seq num_words"],
         tails: Int[Array, "batch seq num_tails"] | None = None,
         ste_pool: Float[Array, "batch seq num_pools"] | None = None,
         *,
@@ -143,15 +191,29 @@ class DsaSparseAttention(Kernel[DsaSparseAttentionConfig, Array]):
         """Return the measured-best defaults (256 x 512 tiles, fused backward)."""
         return DsaSparseAttentionConfig(platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[DsaSparseAttentionConfig, Array]) -> DsaSparseAttentionConfig:
+        """Return the GPU default config (auto-selects differentiable TileLang on NVIDIA GPU)."""
+        requested = inv.kwargs.get("platform", None)
+        if requested in ("xla", "tilelang"):
+            return DsaSparseAttentionConfig(
+                platform=requested,
+                backend="any" if requested == "xla" else "gpu",
+            )
+        return DsaSparseAttentionConfig(platform="auto", backend="any")
+
     def candidate_cfgs(self, inv: Invocation[DsaSparseAttentionConfig, Array]):
         """Return the deterministic default (the options are explicit cost choices, not autotuned)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[DsaSparseAttentionConfig, Array]):
+        """Return GPU candidate configs."""
+        return [self.heuristic_cfg_gpu(inv)]
 
     def create_shard_map_wrapper(
         self,
         query: Float[Array, "batch num_heads seq head_dim"],
         latent: Float[Array, "batch seq head_dim"],
-        pool_mask: Bool[Array, "batch seq num_pools"] | Int[Array, "batch seq num_words"],
+        pool_mask: Bool[Array, "batch seq num_pools"] | Integer[Array, "batch seq num_words"],
         tails: Int[Array, "batch seq num_tails"] | None = None,
         ste_pool: Float[Array, "batch seq num_pools"] | None = None,
         *,
@@ -224,7 +286,7 @@ _dsa_sparse_attention_executor: Executor[DsaSparseAttentionConfig, Array] = Exec
 def dsa_sparse_attention(
     query: Float[Array, "batch num_heads seq head_dim"],
     latent: Float[Array, "batch seq head_dim"],
-    pool_mask: Bool[Array, "batch seq num_pools"] | Int[Array, "batch seq num_words"],
+    pool_mask: Bool[Array, "batch seq num_pools"] | Integer[Array, "batch seq num_words"],
     tails: Int[Array, "batch seq num_tails"] | None = None,
     ste_pool: Float[Array, "batch seq num_pools"] | None = None,
     /,
@@ -257,7 +319,7 @@ def dsa_sparse_attention(
         softmax_scale: Logit scale; ``None`` = ``D ** -0.5``.
         mode: ``"sparse"`` (default), ``"dense"`` (every causal pair, bitwise ``"sparse"``) or ``"budget:B"``
             (the ``B`` heaviest kv-blocks per q-block; the rest are dropped -- a numerics change).
-        platform: Optional platform override (``"pallas"`` / ``"xla"``).
+        platform: Optional platform override (``"pallas"`` / ``"tilelang"`` / ``"xla"``).
         cfg: Optional :class:`~.configs.DsaSparseAttentionConfig` (tiles and per-pair cost variants).
         interpret: Pallas interpret mode (``None``: off-TPU only).
         mesh: Optional mesh for ``shard_map`` execution.
@@ -267,6 +329,10 @@ def dsa_sparse_attention(
     Returns:
         ``[B, H, S, D]`` in ``latent``'s dtype.
     """
+    if platform is None and cfg is not None:
+        configured = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if configured in (Platform.TILELANG, "tilelang"):
+            platform = "tilelang"
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _dsa_sparse_attention_executor(
         DsaSparseAttention(),

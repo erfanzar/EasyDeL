@@ -14,20 +14,25 @@
 
 """JAX glue around the tile-lang FlashAttention prim_funcs.
 
-Two execution paths share this module:
+Three execution paths share this module:
 
-* The **lean path** (:func:`_flash_attention_core`) is the autotuned
-  FlashAttention-2 used when the caller requests no score-space features.
-  It is byte-identical to the benchmarked hot kernel and is never perturbed.
-* The **full path** (:func:`_fa_full_core`) is selected the moment any of
-  ``bias`` / ``attention_mask`` / ``sliding_window`` / ``q_segment_ids`` /
+* The **Blackwell SM100/SM103 TMEM + ``tcgen05`` path**
+  (:func:`_flash_attention_sm100_tmem_core`) is selected automatically on
+  datacenter Blackwell GPUs (``100 <= cc < 120``) for ``fp16``/``bf16`` with
+  ``head_dim in (64, 128)`` when no dense bias/mask/segments/sinks/softcap/
+  dropout are active (supporting causal, non-causal, sliding window, and native
+  GQA/MQA directly on public BSHD with zero transposes, 128-row TMEM
+  accumulators, ``tcgen05.mma``, and zero-atomic GQA-grouped ``dK/dV``).
+* The **lean path** (:func:`_flash_attention_core`) handles non-SM100 GPUs,
+  ``float32``, or other head dimensions when no score-space features are
+  requested (native BSHD layout, zero transposes, swizzled SMEM, zero-atomic
+  GQA backward).
+* The **full path** (:func:`_fa_full_core`) is selected when any remaining
+  score-space modifier (``bias`` / ``attention_mask`` / ``q_segment_ids`` /
   ``kv_segment_ids`` / ``logits_soft_cap`` / ``softmax_aux`` / dropout /
-  GQA / ``normalize_output=False`` is in play. It runs the feature-complete
-  tile-lang kernels: every modifier is applied natively inside the kernel,
-  nothing is ignored.
-
-Public layout is ``(B, N, H, D)``; internally we transpose to ``(B, H, N, D)``
-so each CTA touches a contiguous head slab.
+  ``normalize_output=False`` — plus ``sliding_window`` on non-SM100 paths) is
+  in play. It runs the feature-complete tile-lang kernels natively inside the
+  kernel.
 """
 
 from __future__ import annotations
@@ -45,19 +50,36 @@ from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 from ._kernel import (
     make_bwd_dkdv_prim_func,
     make_bwd_dkdv_prim_func_full,
+    make_bwd_dkv_gqa_sm100_tmem_prim_func,
     make_bwd_dq_prim_func,
     make_bwd_dq_prim_func_full,
+    make_bwd_dq_sm100_tmem_prim_func,
     make_bwd_preprocess_prim_func,
+    make_bwd_reduce_dkdv_prim_func,
     make_fwd_prim_func,
     make_fwd_prim_func_full,
+    make_fwd_sm100_tmem_prim_func,
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
+_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
+# TileLang 0.1.9's SM100 ProducerConsumerWarpSpecialized pass inserts mbarrier waits
+# before TMA lowering checks whether padded/unswizzled copies (e.g. D < 32 or N < BM)
+# fall back to normal copy — causing a hardware deadlock if TMA falls back. Disable
+# warp specialization + TMA lowering on feature-full and small/unaligned lean kernels.
+_NO_WS_TMA_PASS_CONFIGS: dict[str, bool] = {
+    "tl.disable_tma_lower": True,
+    "tl.disable_warp_specialized": True,
+}
 
 
+_FWD_SM100_TMEM_FFI_CACHE: dict[tuple, callable] = {}
+_BWD_DQ_SM100_TMEM_FFI_CACHE: dict[tuple, callable] = {}
+_BWD_DKV_SM100_TMEM_FFI_CACHE: dict[tuple, callable] = {}
 _FWD_FFI_CACHE: dict[tuple, callable] = {}
 _BWD_PRE_FFI_CACHE: dict[tuple, callable] = {}
 _BWD_DKDV_FFI_CACHE: dict[tuple, callable] = {}
+_BWD_REDUCE_DKDV_FFI_CACHE: dict[tuple, callable] = {}
 _BWD_DQ_FFI_CACHE: dict[tuple, callable] = {}
 _FWD_FULL_CACHE: dict[tuple, callable] = {}
 _BWD_DKDV_FULL_CACHE: dict[tuple, callable] = {}
@@ -69,19 +91,612 @@ _DEFAULT_FWD_BLOCK_M: int = 64
 _DEFAULT_FWD_BLOCK_N: int = 64
 _DEFAULT_BWD_BLOCK_M: int = 32
 _DEFAULT_BWD_BLOCK_N: int = 64
+_SMEM_BUDGET_SM100_TMEM_BYTES: int = 208 * 1024
+_SMEM_BUDGET_HOPPER_BLACKWELL_BYTES: int = 216 * 1024
+_SMEM_BUDGET_AMPERE_BYTES: int = 156 * 1024
+_SMEM_BUDGET_SMALL_GPU_BYTES: int = 96 * 1024
+_MIN_DKDV_CTAS_FOR_NOSPLIT: int = 256
+_MIN_DKDV_CTAS_FOR_NOSPLIT_SM100: int = 512
 
 
-def _threads_from_warps(num_warps) -> int:
+@functools.lru_cache(maxsize=1)
+def _get_gpu_compute_capability() -> int | None:
+    """Return active NVIDIA GPU compute capability as ``major * 10 + minor`` (e.g. ``103`` for B300)."""
+    try:
+        if jax.default_backend() != "gpu":
+            return None
+        devices = jax.devices("gpu")
+        if devices:
+            cc = getattr(devices[0], "compute_capability", None)
+            if cc is not None:
+                if isinstance(cc, str) and "." in cc:
+                    major, minor = cc.split(".", 1)
+                    return int(major) * 10 + int(minor[:1] or 0)
+                if isinstance(cc, tuple) and len(cc) >= 2:
+                    return int(cc[0]) * 10 + int(cc[1])
+                cc_int = round(cc * 10) if isinstance(cc, float) else int(cc)
+                if cc_int < 20:
+                    cc_int *= 10
+                return cc_int
+    except Exception:
+        pass
+    return None
+
+
+def _is_sm100_tmem_gpu() -> bool:
+    """Return True on datacenter Blackwell SM100/SM103 GPUs supporting TMEM + ``tcgen05``."""
+    cc = _get_gpu_compute_capability()
+    return cc is not None and 100 <= cc < 120
+
+
+@functools.lru_cache(maxsize=1)
+def _get_smem_budget_bytes() -> int:
+    """Return a safe per-CTA SMEM budget for the active NVIDIA GPU architecture."""
+    cc_int = _get_gpu_compute_capability()
+    if cc_int is None:
+        return _SMEM_BUDGET_HOPPER_BLACKWELL_BYTES
+    if cc_int >= 90:
+        return _SMEM_BUDGET_HOPPER_BLACKWELL_BYTES
+    if cc_int == 80:
+        return _SMEM_BUDGET_AMPERE_BYTES
+    return _SMEM_BUDGET_SMALL_GPU_BYTES
+
+
+def _can_use_sm100_tmem(
+    *,
+    dtype,
+    head_dim: int,
+    bias,
+    attention_mask,
+    q_segment_ids,
+    kv_segment_ids,
+    softmax_aux,
+    logits_soft_cap,
+    dropout_prob: float,
+    normalize_output: bool,
+) -> bool:
+    """Return whether the call is eligible for the Blackwell SM100 TMEM + ``tcgen05`` path."""
+    if not _is_sm100_tmem_gpu():
+        return False
+    if jnp.dtype(dtype) not in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
+        return False
+    if int(head_dim) not in (64, 128):
+        return False
+    return (
+        bias is None
+        and attention_mask is None
+        and q_segment_ids is None
+        and kv_segment_ids is None
+        and softmax_aux is None
+        and logits_soft_cap is None
+        and float(dropout_prob) == 0.0
+        and bool(normalize_output)
+    )
+
+
+def _clamp_sm100_tmem_stages(block_m: int, block_n: int, head_dim: int, num_stages: int, *, kind: str) -> int:
+    """Clamp SM100 TMEM pipeline depth so CTA SMEM stays within 208 KiB."""
+    stages = max(1, min(3, int(num_stages)))
+    while stages > 1:
+        if kind == "fwd":
+            smem = (block_m * head_dim + 2 * stages * block_n * head_dim + block_m * block_n) * 2
+        elif kind == "dq":
+            smem = (2 * block_m * head_dim + 2 * stages * block_n * head_dim + block_m * block_n) * 2
+        else:
+            smem = (
+                2 * block_n * head_dim + 2 * stages * block_m * head_dim + 2 * block_m * block_n
+            ) * 2 + 8 * stages * block_m
+        if smem <= _SMEM_BUDGET_SM100_TMEM_BYTES:
+            break
+        stages -= 1
+    return stages
+
+
+def _select_sm100_bwd_g_splits(batch: int, num_heads: int, num_kv_heads: int, seq_len_k: int, block_n: int) -> int:
+    """Choose zero-atomic GQA head-group split count for SM100 TMEM ``dK/dV``.
+
+    Keeps ``g_splits == 1`` whenever ``B * HK * ceildiv(NK, BN) >= 512`` (zero
+    reduction pass on long sequences such as Nemotron 65K/131K). On short/medium
+    GQA sequences (including 16K where 256 causal CTAs suffer wave tail
+    imbalance across B300's 148 SMs), caps ``g_splits <= G // 2`` so every CTA
+    processes at least ``G_sub >= 2`` query heads, keeping multi-stage
+    ``T.Pipelined`` safe even on 1-block causal/window tail tiles.
+    """
+    gqa_ratio = num_heads // num_kv_heads
+    if gqa_ratio <= 1:
+        return 1
+    num_k_blocks = (seq_len_k + block_n - 1) // block_n
+    base_ctas = batch * num_kv_heads * num_k_blocks
+    if base_ctas >= _MIN_DKDV_CTAS_FOR_NOSPLIT_SM100:
+        return 1
+    max_splits = max(1, gqa_ratio // 2)
+    chosen = max_splits
+    for d in range(2, max_splits + 1):
+        if gqa_ratio % d == 0 and base_ctas * d >= _MIN_DKDV_CTAS_FOR_NOSPLIT_SM100:
+            chosen = d
+            break
+    if gqa_ratio % chosen != 0:
+        chosen = 1
+        for d in range(max_splits, 1, -1):
+            if gqa_ratio % d == 0:
+                chosen = d
+                break
+    return chosen
+
+
+def _resolve_sm100_tmem_config(head_dim: int, fwd_params, bwd_params):
+    """Resolve SM100 TMEM + ``tcgen05`` tile/stage/thread parameters.
+
+    Enforces 128-row TMEM accumulators across all three kernels, ``threads in
+    (128, 256)`` so warp counts divide all tile widths, zero register spills
+    under warp specialization, strict 1024-byte alignment on every 2D
+    ``tcgen05`` SMEM descriptor, and CTA SMEM ``<= 208 KiB``. Ignores legacy
+    Triton heuristic hints (``<=64x<=32`` fwd or ``<=64x<=64`` bwd) so
+    ``ejkernel.modules.flash_attention(..., platform="tilelang")`` runs at full
+    Blackwell throughput under heuristics policy.
+    """
+    fwd_bm = 128
+    fwd_bn = 128
+    req_fwd_stages = 3 if head_dim == 64 else 2
+    # D=128 uses 256 consumer threads (+128 TMA producer = 384) with unified S/PV
+    # register buffer (128 regs/thr, zero spills); D=64 fits cleanly in 128 consumer
+    # threads (+128 TMA producer = 256) with thread-local online-softmax reductions.
+    fwd_threads = 256 if head_dim == 128 else 128
+    if fwd_params is not None:
+        fqb = getattr(fwd_params, "q_blocksize", None)
+        fkvb = getattr(fwd_params, "kv_blocksize", None)
+        is_legacy_fwd_hint = fqb is not None and fkvb is not None and int(fqb) <= 64 and int(fkvb) <= 32
+        if not is_legacy_fwd_hint:
+            if fkvb is not None and int(fkvb) == 64:
+                fwd_bn = 64
+            ns = getattr(fwd_params, "num_stages", None)
+            if ns is not None:
+                req_fwd_stages = int(ns)
+            nw = getattr(fwd_params, "num_warps", None)
+            if nw is not None:
+                fwd_threads = 128 if int(nw) <= 4 else 256
+    fwd_stages = _clamp_sm100_tmem_stages(fwd_bm, fwd_bn, head_dim, req_fwd_stages, kind="fwd")
+
+    # Backward defaults:
+    # - D=128: dQ uses 128x64 stg=3 thr=256 (176 KiB SMEM, __launch_bounds__(384, 1),
+    #   2 warps/SM sub-partition, 64 regs/thr zero spills, register L/Delta);
+    #   dKV uses 64x128 stg=2 thr=256 (161 KiB SMEM with separate PT_shared + dST_shared
+    #   for single-pass fused exp2+dS and back-to-back dV/dK GEMMs, __launch_bounds__(384, 1),
+    #   64 regs/thr zero spills, exact 2*256+2*256 = 1024B 1D TMA L/D!).
+    # - D=64: both dQ and dKV double the inner tile to 128x128 stg=2 thr=256
+    #   (128 / 162 KiB SMEM, __launch_bounds__(384, 1), halving tcgen05 barriers).
+    if head_dim == 64:
+        dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 128, 256, 2
+        dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 128, 128, 256, 2
+    else:
+        dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 64, 256, 3
+        dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 64, 128, 256, 2
+    if bwd_params is not None:
+        bqb = getattr(bwd_params, "q_blocksize", None)
+        bkvb = getattr(bwd_params, "kv_blocksize", None)
+        is_legacy_bwd_hint = bqb is not None and bkvb is not None and int(bqb) <= 64 and int(bkvb) <= 64
+        if not is_legacy_bwd_hint:
+            ns = getattr(bwd_params, "num_stages", None)
+            if ns is not None:
+                req_dq_stages = int(ns)
+                req_dkv_stages = int(ns)
+            nw = getattr(bwd_params, "num_warps", None)
+            if nw is not None:
+                bwd_thr = 128 if int(nw) <= 4 else 256
+                dq_threads = bwd_thr
+                dkv_threads = bwd_thr
+    dq_stages = _clamp_sm100_tmem_stages(dq_bm, dq_bn, head_dim, req_dq_stages, kind="dq")
+    dkv_stages = _clamp_sm100_tmem_stages(dkv_bm, dkv_bn, head_dim, req_dkv_stages, kind="dkv")
+
+    return (
+        fwd_bm,
+        fwd_bn,
+        fwd_stages,
+        fwd_threads,
+        dq_bm,
+        dq_bn,
+        dq_stages,
+        dq_threads,
+        dkv_bm,
+        dkv_bn,
+        dkv_stages,
+        dkv_threads,
+    )
+
+
+def _pass_configs_for_dtype(dtype) -> dict[str, bool] | None:
+    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32``) for fp16/bf16."""
+    if jnp.dtype(dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
+        return _FAST_MATH_PASS_CONFIGS
+    return None
+
+
+def _pass_configs_for_lean_shape(
+    dtype,
+    *,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim: int,
+    block_m: int,
+    block_n: int,
+) -> dict[str, bool] | None:
+    """Return pass configs for non-SM100-TMEM lean FA2 kernels, guarding unaligned SM100 TMA fallback."""
+    base = _pass_configs_for_dtype(dtype)
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    row_bytes = int(head_dim) * elem_bytes
+    tma_unsafe = (
+        row_bytes < 64
+        or (int(head_dim) % 16) != 0
+        or int(seq_len_q) < int(block_m)
+        or int(seq_len_k) < int(block_n)
+        or (int(seq_len_q) % int(block_m)) != 0
+        or (int(seq_len_k) % int(block_n)) != 0
+    )
+    if not tma_unsafe:
+        return base
+    merged = dict(_NO_WS_TMA_PASS_CONFIGS)
+    if base:
+        merged.update(base)
+    return merged
+
+
+def _threads_from_warps(num_warps, default_threads: int = 128) -> int:
     """Convert a warp-count hint to TileLang CTA threads."""
     if num_warps is None:
-        return 128
-    return max(32, int(num_warps) * 32)
+        return default_threads
+    return max(32, min(256, int(num_warps) * 32))
+
+
+def _clamp_fwd_num_stages(block_m: int, block_n: int, head_dim: int, dtype, num_stages: int) -> int:
+    """Clamp forward pipeline depth so SMEM stays safely within the active GPU's CTA budget."""
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    budget = _get_smem_budget_bytes()
+    stages = max(1, min(3, int(num_stages)))
+    while stages > 1:
+        smem = (block_m * head_dim + 2 * stages * block_n * head_dim + block_m * block_n) * elem_bytes
+        if smem <= budget:
+            break
+        stages -= 1
+    return stages
+
+
+def _clamp_bwd_dkdv_num_stages(block_m: int, block_n: int, head_dim: int, dtype, num_stages: int) -> int:
+    """Clamp lean ``dK/dV`` pipeline depth (single reused ``P_dS_shared`` + ``L/D`` SMEM)."""
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    budget = _get_smem_budget_bytes()
+    stages = max(1, min(3, int(num_stages)))
+    while stages > 1:
+        smem = (2 * block_n * head_dim + 2 * stages * block_m * head_dim + block_m * block_n) * elem_bytes + (
+            8 * stages * block_m
+        )
+        if smem <= budget:
+            break
+        stages -= 1
+    return stages
+
+
+def _clamp_bwd_dq_num_stages(block_m: int, block_n: int, head_dim: int, dtype, num_stages: int) -> int:
+    """Clamp lean ``dQ`` pipeline depth within the active GPU's CTA SMEM budget."""
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    budget = _get_smem_budget_bytes()
+    stages = max(1, min(3, int(num_stages)))
+    while stages > 1:
+        smem = (2 * block_m * head_dim + 2 * stages * block_n * head_dim + block_m * block_n) * elem_bytes + (
+            8 * block_m
+        )
+        if smem <= budget:
+            break
+        stages -= 1
+    return stages
+
+
+def _clamp_bwd_num_stages(block_m: int, block_n: int, head_dim: int, dtype, num_stages: int) -> int:
+    """Clamp full-path backward pipeline depth (separate ``P_shared`` and ``dS_shared``)."""
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    budget = _get_smem_budget_bytes()
+    stages = max(1, min(3, int(num_stages)))
+    while stages > 1:
+        smem_dkdv = (2 * block_n * head_dim + 2 * stages * block_m * head_dim + 2 * block_m * block_n) * elem_bytes
+        smem_dq = (2 * block_m * head_dim + 2 * stages * block_n * head_dim + block_m * block_n) * elem_bytes
+        if max(smem_dkdv, smem_dq) <= budget:
+            break
+        stages -= 1
+    return stages
+
+
+def _fit_tile_to_smem(
+    block_m: int,
+    block_n: int,
+    head_dim: int,
+    dtype,
+    *,
+    kind: str,
+) -> tuple[int, int]:
+    """Shrink ``(block_m, block_n)`` if even 1-stage SMEM exceeds the GPU budget."""
+    elem_bytes = int(jnp.dtype(dtype).itemsize)
+    budget = _get_smem_budget_bytes()
+    bm, bn = int(block_m), int(block_n)
+
+    def _smem_1(m_val: int, n_val: int) -> int:
+        if kind == "fwd":
+            return (m_val * head_dim + 2 * n_val * head_dim + m_val * n_val) * elem_bytes
+        if kind == "dkdv":
+            return (2 * n_val * head_dim + 2 * m_val * head_dim + m_val * n_val) * elem_bytes + 8 * m_val
+        if kind == "dq":
+            return (2 * m_val * head_dim + 2 * n_val * head_dim + m_val * n_val) * elem_bytes + 8 * m_val
+        smem_dkdv = (2 * n_val * head_dim + 2 * m_val * head_dim + 2 * m_val * n_val) * elem_bytes
+        smem_dq = (2 * m_val * head_dim + 2 * n_val * head_dim + m_val * n_val) * elem_bytes
+        return max(smem_dkdv, smem_dq)
+
+    while _smem_1(bm, bn) > budget and (bm > 16 or bn > 16):
+        if bn >= bm and bn > 16:
+            bn //= 2
+        elif bm > 16:
+            bm //= 2
+        else:
+            break
+    return bm, bn
+
+
+def _select_bwd_g_splits(batch: int, num_heads: int, num_kv_heads: int, seq_len_k: int, block_n: int) -> int:
+    """Choose zero-atomic GQA head-group split count ``g_splits`` dividing ``H // HK``.
+
+    At long context (e.g. ``S=131072, HK=2, BN=128`` -> 2,048 CTAs), returns
+    ``1`` (single launch, zero partial buffers, zero reduction). At small/medium
+    GQA sequences where ``ceildiv(NK, BN) * HK * B < 256``, splits ``G`` across
+    disjoint CTA head subgroups so SM100 stays saturated without atomics.
+    """
+    gqa_ratio = num_heads // num_kv_heads
+    if gqa_ratio <= 1:
+        return 1
+    num_k_blocks = (seq_len_k + block_n - 1) // block_n
+    base_ctas = batch * num_kv_heads * num_k_blocks
+    if base_ctas >= _MIN_DKDV_CTAS_FOR_NOSPLIT:
+        return 1
+    chosen = gqa_ratio
+    for d in range(2, gqa_ratio + 1):
+        if gqa_ratio % d == 0 and base_ctas * d >= _MIN_DKDV_CTAS_FOR_NOSPLIT:
+            chosen = d
+            break
+    return chosen
+
+
+def _get_fwd_sm100_tmem_ffi(
+    *,
+    batch: int,
+    num_heads: int,
+    num_kv_heads: int,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim: int,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int, int] | None,
+    dtype: jnp.dtype,
+    block_m: int = 128,
+    block_n: int = 128,
+    num_stages: int = 2,
+    threads: int = 256,
+):
+    """Build (and cache) the Blackwell SM100 TMEM + ``tcgen05`` forward FFI call."""
+    safe_stages = _clamp_sm100_tmem_stages(block_m, block_n, head_dim, num_stages, kind="fwd")
+    pass_configs = _pass_configs_for_dtype(dtype)
+    win_key = None if window is None else (int(window[0]), int(window[1]))
+    key = (
+        "fwd_sm100_tmem",
+        batch,
+        num_heads,
+        num_kv_heads,
+        seq_len_q,
+        seq_len_k,
+        head_dim,
+        int(block_m),
+        int(block_n),
+        int(safe_stages),
+        int(threads),
+        round(float(softmax_scale), 8),
+        bool(causal),
+        win_key,
+        str(jnp.dtype(dtype)),
+        bool(pass_configs),
+    )
+    with _CACHE_LOCK:
+        cached = _FWD_SM100_TMEM_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    prim = make_fwd_sm100_tmem_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=int(block_m),
+        block_n=int(block_n),
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=win_key,
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((batch, seq_len_q, num_heads, head_dim), dtype),
+            jax.ShapeDtypeStruct((batch, num_heads, seq_len_q), jnp.float32),
+        ),
+        pass_configs=pass_configs,
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _FWD_SM100_TMEM_FFI_CACHE[key] = ffi
+    return ffi
+
+
+def _get_bwd_dq_sm100_tmem_ffi(
+    *,
+    batch: int,
+    num_heads: int,
+    num_kv_heads: int,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim: int,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int, int] | None,
+    dtype: jnp.dtype,
+    block_m: int = 128,
+    block_n: int = 64,
+    num_stages: int = 3,
+    threads: int = 256,
+):
+    """Build (and cache) the Blackwell SM100 TMEM + ``tcgen05`` ``dQ`` backward FFI call."""
+    safe_stages = _clamp_sm100_tmem_stages(block_m, block_n, head_dim, num_stages, kind="dq")
+    pass_configs = _pass_configs_for_dtype(dtype)
+    win_key = None if window is None else (int(window[0]), int(window[1]))
+    key = (
+        "dq_sm100_tmem",
+        batch,
+        num_heads,
+        num_kv_heads,
+        seq_len_q,
+        seq_len_k,
+        head_dim,
+        int(block_m),
+        int(block_n),
+        int(safe_stages),
+        int(threads),
+        round(float(softmax_scale), 8),
+        bool(causal),
+        win_key,
+        str(jnp.dtype(dtype)),
+        bool(pass_configs),
+    )
+    with _CACHE_LOCK:
+        cached = _BWD_DQ_SM100_TMEM_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    prim = make_bwd_dq_sm100_tmem_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=int(block_m),
+        block_n=int(block_n),
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=win_key,
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=jax.ShapeDtypeStruct((batch, seq_len_q, num_heads, head_dim), dtype),
+        pass_configs=pass_configs,
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _BWD_DQ_SM100_TMEM_FFI_CACHE[key] = ffi
+    return ffi
+
+
+def _get_bwd_dkv_gqa_sm100_tmem_ffi(
+    *,
+    batch: int,
+    num_heads: int,
+    num_kv_heads: int,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim: int,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int, int] | None,
+    dtype: jnp.dtype,
+    block_m: int = 64,
+    block_n: int = 128,
+    num_stages: int = 2,
+    threads: int = 256,
+    g_splits: int = 1,
+):
+    """Build (and cache) the Blackwell SM100 TMEM + ``tcgen05`` GQA ``dK/dV`` backward FFI call."""
+    safe_stages = _clamp_sm100_tmem_stages(block_m, block_n, head_dim, num_stages, kind="dkv")
+    pass_configs = _pass_configs_for_dtype(dtype)
+    win_key = None if window is None else (int(window[0]), int(window[1]))
+    gs = int(g_splits)
+    key = (
+        "dkv_gqa_sm100_tmem",
+        batch,
+        num_heads,
+        num_kv_heads,
+        seq_len_q,
+        seq_len_k,
+        head_dim,
+        int(block_m),
+        int(block_n),
+        int(safe_stages),
+        int(threads),
+        gs,
+        round(float(softmax_scale), 8),
+        bool(causal),
+        win_key,
+        str(jnp.dtype(dtype)),
+        bool(pass_configs),
+    )
+    with _CACHE_LOCK:
+        cached = _BWD_DKV_SM100_TMEM_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    if gs == 1:
+        out_spec = (
+            jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+            jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+        )
+    else:
+        out_spec = (
+            jax.ShapeDtypeStruct((batch, num_kv_heads * gs, seq_len_k, head_dim), jnp.float32),
+            jax.ShapeDtypeStruct((batch, num_kv_heads * gs, seq_len_k, head_dim), jnp.float32),
+        )
+
+    prim = make_bwd_dkv_gqa_sm100_tmem_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=int(block_m),
+        block_n=int(block_n),
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=win_key,
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+        g_splits=gs,
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=out_spec,
+        pass_configs=pass_configs,
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _BWD_DKV_SM100_TMEM_FFI_CACHE[key] = ffi
+    return ffi
 
 
 def _get_fwd_ffi(
     *,
     batch: int,
     num_heads: int,
+    num_kv_heads: int,
     seq_len_q: int,
     seq_len_k: int,
     head_dim: int,
@@ -90,26 +705,38 @@ def _get_fwd_ffi(
     dtype: jnp.dtype,
     block_m: int | None = None,
     block_n: int | None = None,
-    num_stages: int = 2,
+    num_stages: int = 3,
     threads: int = 128,
 ):
     default_m, default_n = _DEFAULT_FWD_BLOCK_M, _DEFAULT_FWD_BLOCK_N
     block_m = default_m if block_m is None else int(block_m)
     block_n = default_n if block_n is None else int(block_n)
+    block_m, block_n = _fit_tile_to_smem(block_m, block_n, head_dim, dtype, kind="fwd")
+    safe_stages = _clamp_fwd_num_stages(block_m, block_n, head_dim, dtype, num_stages)
+    pass_configs = _pass_configs_for_lean_shape(
+        dtype,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+    )
     key = (
-        "fwd",
+        "fwd_bshd",
         batch,
         num_heads,
+        num_kv_heads,
         seq_len_q,
         seq_len_k,
         head_dim,
         block_m,
         block_n,
-        int(num_stages),
+        int(safe_stages),
         int(threads),
         round(float(softmax_scale), 8),
         bool(causal),
         str(jnp.dtype(dtype)),
+        tuple(sorted(pass_configs.items())) if pass_configs else (),
     )
     with _CACHE_LOCK:
         cached = _FWD_FFI_CACHE.get(key)
@@ -117,29 +744,30 @@ def _get_fwd_ffi(
             return cached, block_m, block_n
 
     out_spec = (
-        jax.ShapeDtypeStruct((batch, num_heads, seq_len_q, head_dim), dtype),
+        jax.ShapeDtypeStruct((batch, seq_len_q, num_heads, head_dim), dtype),
         jax.ShapeDtypeStruct((batch, num_heads, seq_len_q), jnp.float32),
     )
 
-    def _builder(*, block_m, block_n, num_stages, threads):
-        return make_fwd_prim_func(
-            batch=batch,
-            num_heads=num_heads,
-            seq_len_q=seq_len_q,
-            seq_len_k=seq_len_k,
-            head_dim=head_dim,
-            block_m=block_m,
-            block_n=block_n,
-            softmax_scale=float(softmax_scale),
-            causal=bool(causal),
-            dtype=dtype,
-            num_stages=num_stages,
-            threads=threads,
-        )
+    prim = make_fwd_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+    )
 
     ffi = build_tilelang_call(
-        _builder(block_m=block_m, block_n=block_n, num_stages=int(num_stages), threads=int(threads)),
+        prim,
         output_shape_dtype=out_spec,
+        pass_configs=pass_configs,
         compile_flags=_DEFAULT_COMPILE_FLAGS,
     )
 
@@ -158,9 +786,10 @@ def _get_bwd_pre_ffi(
     block_m: int | None = None,
     threads: int = 128,
 ):
-    default_m, _ = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
-    block_m = default_m if block_m is None else int(block_m)
-    key = (batch, num_heads, seq_len_q, head_dim, block_m, int(threads), str(jnp.dtype(dtype)))
+    default_m = 32 if head_dim > 128 else 64
+    block_m = default_m if block_m is None else min(int(block_m), default_m)
+    pre_threads = 128
+    key = ("pre_bshd", batch, num_heads, seq_len_q, head_dim, block_m, pre_threads, str(jnp.dtype(dtype)))
     with _CACHE_LOCK:
         cached = _BWD_PRE_FFI_CACHE.get(key)
         if cached is not None:
@@ -172,7 +801,7 @@ def _get_bwd_pre_ffi(
             head_dim=head_dim,
             block_m=block_m,
             dtype=dtype,
-            threads=int(threads),
+            threads=pre_threads,
         )
         ffi = build_tilelang_call(
             prim,
@@ -187,6 +816,7 @@ def _get_bwd_dkdv_ffi(
     *,
     batch: int,
     num_heads: int,
+    num_kv_heads: int,
     seq_len_q: int,
     seq_len_k: int,
     head_dim: int,
@@ -195,56 +825,79 @@ def _get_bwd_dkdv_ffi(
     dtype: jnp.dtype,
     block_m: int | None = None,
     block_n: int | None = None,
-    num_stages: int = 2,
-    threads: int = 128,
+    num_stages: int = 3,
+    threads: int = 256,
+    g_splits: int = 1,
 ):
     default_m, default_n = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
     block_m = default_m if block_m is None else int(block_m)
     block_n = default_n if block_n is None else int(block_n)
+    block_m, block_n = _fit_tile_to_smem(block_m, block_n, head_dim, dtype, kind="dkdv")
+    safe_stages = _clamp_bwd_dkdv_num_stages(block_m, block_n, head_dim, dtype, num_stages)
+    pass_configs = _pass_configs_for_lean_shape(
+        dtype,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+    )
+    gs = int(g_splits)
     key = (
-        "dkdv",
+        "dkdv_bshd",
         batch,
         num_heads,
+        num_kv_heads,
         seq_len_q,
         seq_len_k,
         head_dim,
         block_m,
         block_n,
-        int(num_stages),
+        int(safe_stages),
         int(threads),
+        gs,
         round(float(softmax_scale), 8),
         bool(causal),
         str(jnp.dtype(dtype)),
+        tuple(sorted(pass_configs.items())) if pass_configs else (),
     )
     with _CACHE_LOCK:
         cached = _BWD_DKDV_FFI_CACHE.get(key)
         if cached is not None:
             return cached
 
-    out_spec = (
-        jax.ShapeDtypeStruct((batch, num_heads, seq_len_k, head_dim), dtype),
-        jax.ShapeDtypeStruct((batch, num_heads, seq_len_k, head_dim), dtype),
-    )
-
-    def _builder(*, block_m, block_n, num_stages, threads):
-        return make_bwd_dkdv_prim_func(
-            batch=batch,
-            num_heads=num_heads,
-            seq_len_q=seq_len_q,
-            seq_len_k=seq_len_k,
-            head_dim=head_dim,
-            block_m=block_m,
-            block_n=block_n,
-            softmax_scale=float(softmax_scale),
-            causal=bool(causal),
-            dtype=dtype,
-            num_stages=num_stages,
-            threads=threads,
+    if gs == 1:
+        out_spec = (
+            jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+            jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+        )
+    else:
+        out_spec = (
+            jax.ShapeDtypeStruct((batch, num_kv_heads * gs, seq_len_k, head_dim), jnp.float32),
+            jax.ShapeDtypeStruct((batch, num_kv_heads * gs, seq_len_k, head_dim), jnp.float32),
         )
 
+    prim = make_bwd_dkdv_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+        g_splits=gs,
+    )
+
     ffi = build_tilelang_call(
-        _builder(block_m=block_m, block_n=block_n, num_stages=int(num_stages), threads=int(threads)),
+        prim,
         output_shape_dtype=out_spec,
+        pass_configs=pass_configs,
         compile_flags=_DEFAULT_COMPILE_FLAGS,
     )
 
@@ -253,10 +906,48 @@ def _get_bwd_dkdv_ffi(
     return ffi
 
 
+def _get_bwd_reduce_dkdv_ffi(
+    *,
+    batch: int,
+    num_kv_heads: int,
+    g_splits: int,
+    seq_len_k: int,
+    head_dim: int,
+    dtype: jnp.dtype,
+):
+    block_n = 32 if head_dim > 128 else 64
+    key = ("reduce_dkdv_bshd", batch, num_kv_heads, int(g_splits), seq_len_k, head_dim, block_n, str(jnp.dtype(dtype)))
+    with _CACHE_LOCK:
+        cached = _BWD_REDUCE_DKDV_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_bwd_reduce_dkdv_prim_func(
+            batch=batch,
+            num_kv_heads=num_kv_heads,
+            g_splits=int(g_splits),
+            seq_len_k=seq_len_k,
+            head_dim=head_dim,
+            dtype=dtype,
+            block_n=block_n,
+            threads=128,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+                jax.ShapeDtypeStruct((batch, seq_len_k, num_kv_heads, head_dim), dtype),
+            ),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _BWD_REDUCE_DKDV_FFI_CACHE[key] = ffi
+        return ffi
+
+
 def _get_bwd_dq_ffi(
     *,
     batch: int,
     num_heads: int,
+    num_kv_heads: int,
     seq_len_q: int,
     seq_len_k: int,
     head_dim: int,
@@ -265,53 +956,66 @@ def _get_bwd_dq_ffi(
     dtype: jnp.dtype,
     block_m: int | None = None,
     block_n: int | None = None,
-    num_stages: int = 2,
-    threads: int = 128,
+    num_stages: int = 3,
+    threads: int = 256,
 ):
     default_m, default_n = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
     block_m = default_m if block_m is None else int(block_m)
     block_n = default_n if block_n is None else int(block_n)
+    block_m, block_n = _fit_tile_to_smem(block_m, block_n, head_dim, dtype, kind="dq")
+    safe_stages = _clamp_bwd_dq_num_stages(block_m, block_n, head_dim, dtype, num_stages)
+    pass_configs = _pass_configs_for_lean_shape(
+        dtype,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+    )
     key = (
-        "dq",
+        "dq_bshd",
         batch,
         num_heads,
+        num_kv_heads,
         seq_len_q,
         seq_len_k,
         head_dim,
         block_m,
         block_n,
-        int(num_stages),
+        int(safe_stages),
         int(threads),
         round(float(softmax_scale), 8),
         bool(causal),
         str(jnp.dtype(dtype)),
+        tuple(sorted(pass_configs.items())) if pass_configs else (),
     )
     with _CACHE_LOCK:
         cached = _BWD_DQ_FFI_CACHE.get(key)
         if cached is not None:
             return cached
 
-    out_spec = jax.ShapeDtypeStruct((batch, num_heads, seq_len_q, head_dim), dtype)
+    out_spec = jax.ShapeDtypeStruct((batch, seq_len_q, num_heads, head_dim), dtype)
 
-    def _builder(*, block_m, block_n, num_stages, threads):
-        return make_bwd_dq_prim_func(
-            batch=batch,
-            num_heads=num_heads,
-            seq_len_q=seq_len_q,
-            seq_len_k=seq_len_k,
-            head_dim=head_dim,
-            block_m=block_m,
-            block_n=block_n,
-            softmax_scale=float(softmax_scale),
-            causal=bool(causal),
-            dtype=dtype,
-            num_stages=num_stages,
-            threads=threads,
-        )
+    prim = make_bwd_dq_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        block_m=block_m,
+        block_n=block_n,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        dtype=dtype,
+        num_stages=int(safe_stages),
+        threads=int(threads),
+    )
 
     ffi = build_tilelang_call(
-        _builder(block_m=block_m, block_n=block_n, num_stages=int(num_stages), threads=int(threads)),
+        prim,
         output_shape_dtype=out_spec,
+        pass_configs=pass_configs,
         compile_flags=_DEFAULT_COMPILE_FLAGS,
     )
 
@@ -351,8 +1055,11 @@ def _get_fwd_ffi_full(
     use_softmax_aux: bool,
     window: tuple[int, int] | None,
     dropout_prob: float,
+    num_stages: int = 2,
+    threads: int = 128,
 ):
     """Build (and cache) the feature-complete forward FFI call."""
+    safe_stages = _clamp_fwd_num_stages(block_m, block_n, head_dim, dtype, num_stages)
     key = (
         "fwd_full",
         batch,
@@ -367,6 +1074,8 @@ def _get_fwd_ffi_full(
         bool(normalize_output),
         block_m,
         block_n,
+        int(safe_stages),
+        int(threads),
         str(jnp.dtype(dtype)),
         tuple(bias_shape),
         str(jnp.dtype(bias_dtype)),
@@ -419,7 +1128,8 @@ def _get_fwd_ffi_full(
             dropout_prob=float(dropout_prob),
             logits_soft_cap=logits_soft_cap,
             normalize_output=bool(normalize_output),
-            num_stages=2,
+            num_stages=int(safe_stages),
+            threads=int(threads),
         )
         ffi = build_tilelang_call(
             prim,
@@ -429,6 +1139,7 @@ def _get_fwd_ffi_full(
                 jax.ShapeDtypeStruct((batch, num_heads, seq_len_q), jnp.float32),
                 jax.ShapeDtypeStruct((batch, num_heads, seq_len_q), jnp.float32),
             ),
+            pass_configs=_NO_WS_TMA_PASS_CONFIGS,
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _FWD_FULL_CACHE[key] = ffi
@@ -463,8 +1174,11 @@ def _get_bwd_dkdv_ffi_full(
     use_segments: bool,
     window: tuple[int, int] | None,
     dropout_prob: float,
+    num_stages: int = 2,
+    threads: int = 128,
 ):
     """Build (and cache) the feature-complete dK/dV backward FFI call."""
+    safe_stages = _clamp_bwd_num_stages(block_m, block_n, head_dim, dtype, num_stages)
     key = (
         "dkdv_full",
         batch,
@@ -479,6 +1193,8 @@ def _get_bwd_dkdv_ffi_full(
         bool(normalize_output),
         block_m,
         block_n,
+        int(safe_stages),
+        int(threads),
         str(jnp.dtype(dtype)),
         tuple(bias_shape),
         str(jnp.dtype(bias_dtype)),
@@ -525,7 +1241,8 @@ def _get_bwd_dkdv_ffi_full(
             dropout_prob=float(dropout_prob),
             logits_soft_cap=logits_soft_cap,
             normalize_output=bool(normalize_output),
-            num_stages=2,
+            num_stages=int(safe_stages),
+            threads=int(threads),
         )
         ffi = build_tilelang_call(
             prim,
@@ -533,6 +1250,7 @@ def _get_bwd_dkdv_ffi_full(
                 jax.ShapeDtypeStruct((batch, num_kv_heads, seq_len_k, head_dim), jnp.float32),
                 jax.ShapeDtypeStruct((batch, num_kv_heads, seq_len_k, head_dim), jnp.float32),
             ),
+            pass_configs=_NO_WS_TMA_PASS_CONFIGS,
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_DKDV_FULL_CACHE[key] = ffi
@@ -567,8 +1285,11 @@ def _get_bwd_dq_ffi_full(
     use_segments: bool,
     window: tuple[int, int] | None,
     dropout_prob: float,
+    num_stages: int = 2,
+    threads: int = 128,
 ):
     """Build (and cache) the feature-complete dQ backward FFI call."""
+    safe_stages = _clamp_bwd_num_stages(block_m, block_n, head_dim, dtype, num_stages)
     key = (
         "dq_full",
         batch,
@@ -583,6 +1304,8 @@ def _get_bwd_dq_ffi_full(
         bool(normalize_output),
         block_m,
         block_n,
+        int(safe_stages),
+        int(threads),
         str(jnp.dtype(dtype)),
         tuple(bias_shape),
         str(jnp.dtype(bias_dtype)),
@@ -629,11 +1352,13 @@ def _get_bwd_dq_ffi_full(
             dropout_prob=float(dropout_prob),
             logits_soft_cap=logits_soft_cap,
             normalize_output=bool(normalize_output),
-            num_stages=2,
+            num_stages=int(safe_stages),
+            threads=int(threads),
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=jax.ShapeDtypeStruct((batch, num_heads, seq_len_q, head_dim), dtype),
+            pass_configs=_NO_WS_TMA_PASS_CONFIGS,
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_DQ_FULL_CACHE[key] = ffi
@@ -650,6 +1375,206 @@ def _to_bnhd(x: jax.Array) -> jax.Array:
     return jnp.transpose(x, (0, 2, 1, 3))
 
 
+def _flash_attention_sm100_tmem_fwd_only(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int, int] | None,
+    fwd_block_m: int,
+    fwd_block_n: int,
+    fwd_num_stages: int,
+    fwd_threads: int,
+):
+    """Blackwell SM100 TMEM + ``tcgen05`` forward-only entry point (native BSHD). Returns ``(O, L)``."""
+    batch, seq_len_q, num_heads, head_dim = q.shape
+    _, seq_len_k, num_kv_heads, _ = k.shape
+    ffi = _get_fwd_sm100_tmem_ffi(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=window,
+        dtype=q.dtype,
+        block_m=fwd_block_m,
+        block_n=fwd_block_n,
+        num_stages=fwd_num_stages,
+        threads=fwd_threads,
+    )
+    return ffi(q, k, v)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(3, 18)))
+def _flash_attention_sm100_tmem_core(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int, int] | None,
+    fwd_block_m: int,
+    fwd_block_n: int,
+    fwd_num_stages: int,
+    fwd_threads: int,
+    dq_block_m: int,
+    dq_block_n: int,
+    dq_num_stages: int,
+    dq_threads: int,
+    dkv_block_m: int,
+    dkv_block_n: int,
+    dkv_num_stages: int,
+    dkv_threads: int,
+) -> jax.Array:
+    """Blackwell SM100 TMEM + ``tcgen05`` differentiable core on public BSHD (zero transposes)."""
+    _ = dq_block_m, dq_block_n, dq_num_stages, dq_threads, dkv_block_m, dkv_block_n, dkv_num_stages, dkv_threads
+    o, _ = _flash_attention_sm100_tmem_fwd_only(
+        q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window=window,
+        fwd_block_m=fwd_block_m,
+        fwd_block_n=fwd_block_n,
+        fwd_num_stages=fwd_num_stages,
+        fwd_threads=fwd_threads,
+    )
+    return o
+
+
+def _fwd_sm100_tmem_vjp(
+    q,
+    k,
+    v,
+    softmax_scale,
+    causal,
+    window,
+    fwd_block_m,
+    fwd_block_n,
+    fwd_num_stages,
+    fwd_threads,
+    dq_block_m,
+    dq_block_n,
+    dq_num_stages,
+    dq_threads,
+    dkv_block_m,
+    dkv_block_n,
+    dkv_num_stages,
+    dkv_threads,
+):
+    _ = dq_block_m, dq_block_n, dq_num_stages, dq_threads, dkv_block_m, dkv_block_n, dkv_num_stages, dkv_threads
+    o, lse = _flash_attention_sm100_tmem_fwd_only(
+        q,
+        k,
+        v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window=window,
+        fwd_block_m=fwd_block_m,
+        fwd_block_n=fwd_block_n,
+        fwd_num_stages=fwd_num_stages,
+        fwd_threads=fwd_threads,
+    )
+    return o, (q, k, v, o, lse)
+
+
+def _bwd_sm100_tmem_vjp(
+    softmax_scale,
+    causal,
+    window,
+    fwd_block_m,
+    fwd_block_n,
+    fwd_num_stages,
+    fwd_threads,
+    dq_block_m,
+    dq_block_n,
+    dq_num_stages,
+    dq_threads,
+    dkv_block_m,
+    dkv_block_n,
+    dkv_num_stages,
+    dkv_threads,
+    residual,
+    dO,
+):
+    _ = fwd_block_m, fwd_block_n, fwd_num_stages, fwd_threads
+    q, k, v, o, lse = residual
+    batch, seq_len_q, num_heads, head_dim = q.shape
+    _, seq_len_k, num_kv_heads, _ = k.shape
+
+    pre = _get_bwd_pre_ffi(
+        batch=batch,
+        num_heads=num_heads,
+        seq_len_q=seq_len_q,
+        head_dim=head_dim,
+        dtype=q.dtype,
+        block_m=dq_block_m,
+        threads=dq_threads,
+    )
+    delta = pre(o, dO)
+
+    g_splits = _select_sm100_bwd_g_splits(batch, num_heads, num_kv_heads, seq_len_k, dkv_block_n)
+    dkv = _get_bwd_dkv_gqa_sm100_tmem_ffi(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=window,
+        dtype=q.dtype,
+        block_m=dkv_block_m,
+        block_n=dkv_block_n,
+        num_stages=dkv_num_stages,
+        threads=dkv_threads,
+        g_splits=g_splits,
+    )
+    if g_splits == 1:
+        dk, dv = dkv(q, k, v, dO, lse, delta)
+    else:
+        dk_part, dv_part = dkv(q, k, v, dO, lse, delta)
+        reduce_dkdv = _get_bwd_reduce_dkdv_ffi(
+            batch=batch,
+            num_kv_heads=num_kv_heads,
+            g_splits=g_splits,
+            seq_len_k=seq_len_k,
+            head_dim=head_dim,
+            dtype=q.dtype,
+        )
+        dk, dv = reduce_dkdv(dk_part, dv_part)
+
+    dq_kernel = _get_bwd_dq_sm100_tmem_ffi(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim=head_dim,
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=window,
+        dtype=q.dtype,
+        block_m=dq_block_m,
+        block_n=dq_block_n,
+        num_stages=dq_num_stages,
+        threads=dq_threads,
+    )
+    dq = dq_kernel(q, k, v, dO, lse, delta)
+
+    return dq, dk, dv
+
+
+_flash_attention_sm100_tmem_core.defvjp(_fwd_sm100_tmem_vjp, _bwd_sm100_tmem_vjp)
+
+
 def _flash_attention_fwd_only(
     q: jax.Array,
     k: jax.Array,
@@ -662,21 +1587,18 @@ def _flash_attention_fwd_only(
     fwd_num_stages: int = 2,
     fwd_threads: int = 128,
 ):
-    """Lean forward-only entry point. Returns ``(O, L)`` in BHND layout."""
+    """Lean forward-only entry point (native BSHD, MHA and GQA). Returns ``(O, L)``."""
     assert q.ndim == 4 and k.ndim == 4 and v.ndim == 4
     batch, seq_len_q, num_heads, head_dim = q.shape
     _, seq_len_k, num_kv_heads, _ = k.shape
-    assert num_kv_heads == num_heads, "lean path is MHA-only; GQA routes to the full path"
+    assert num_heads % num_kv_heads == 0, "num_kv_heads must divide num_heads"
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
-
-    qb = _to_bhnd(q)
-    kb = _to_bhnd(k)
-    vb = _to_bhnd(v)
 
     ffi, _, _ = _get_fwd_ffi(
         batch=batch,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         seq_len_q=seq_len_q,
         seq_len_k=seq_len_k,
         head_dim=head_dim,
@@ -688,11 +1610,10 @@ def _flash_attention_fwd_only(
         num_stages=fwd_num_stages,
         threads=fwd_threads,
     )
-    o_bhnd, lse = ffi(qb, kb, vb)
-    return _to_bnhd(o_bhnd), lse
+    return ffi(q, k, v)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(3, 13)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(3, 17)))
 def _flash_attention_core(
     q: jax.Array,
     k: jax.Array,
@@ -701,14 +1622,19 @@ def _flash_attention_core(
     causal: bool,
     fwd_block_m: int,
     fwd_block_n: int,
-    bwd_block_m: int,
-    bwd_block_n: int,
+    dkdv_block_m: int,
+    dkdv_block_n: int,
+    dq_block_m: int,
+    dq_block_n: int,
     fwd_num_stages: int,
-    bwd_num_stages: int,
+    dkdv_num_stages: int,
+    dq_num_stages: int,
     fwd_threads: int,
-    bwd_threads: int,
+    dkdv_threads: int,
+    dq_threads: int,
 ) -> jax.Array:
-    """The lean differentiable core. Public ``(B, N, H, D)`` layout."""
+    """The lean differentiable core. Public ``(B, N, H, D)`` layout (zero transposes)."""
+    _ = dkdv_block_m, dkdv_block_n, dq_block_m, dq_block_n, dkdv_num_stages, dq_num_stages, dkdv_threads, dq_threads
     o, _ = _flash_attention_fwd_only(
         q,
         k,
@@ -731,14 +1657,18 @@ def _fwd_for_vjp(
     causal,
     fwd_block_m,
     fwd_block_n,
-    bwd_block_m,
-    bwd_block_n,
+    dkdv_block_m,
+    dkdv_block_n,
+    dq_block_m,
+    dq_block_n,
     fwd_num_stages,
-    bwd_num_stages,
+    dkdv_num_stages,
+    dq_num_stages,
     fwd_threads,
-    bwd_threads,
+    dkdv_threads,
+    dq_threads,
 ):
-    _ = bwd_block_m, bwd_block_n, bwd_num_stages, bwd_threads
+    _ = dkdv_block_m, dkdv_block_n, dq_block_m, dq_block_n, dkdv_num_stages, dq_num_stages, dkdv_threads, dq_threads
     o, lse = _flash_attention_fwd_only(
         q,
         k,
@@ -758,27 +1688,25 @@ def _bwd_from_vjp(
     causal,
     fwd_block_m,
     fwd_block_n,
-    bwd_block_m,
-    bwd_block_n,
+    dkdv_block_m,
+    dkdv_block_n,
+    dq_block_m,
+    dq_block_n,
     fwd_num_stages,
-    bwd_num_stages,
+    dkdv_num_stages,
+    dq_num_stages,
     fwd_threads,
-    bwd_threads,
+    dkdv_threads,
+    dq_threads,
     residual,
     dO,
 ):
     _ = fwd_block_m, fwd_block_n, fwd_num_stages, fwd_threads
     q, k, v, o, lse = residual
     batch, seq_len_q, num_heads, head_dim = q.shape
-    _, seq_len_k, _, _ = k.shape
+    _, seq_len_k, num_kv_heads, _ = k.shape
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
-
-    qb = _to_bhnd(q)
-    kb = _to_bhnd(k)
-    vb = _to_bhnd(v)
-    ob = _to_bhnd(o)
-    dob = _to_bhnd(dO)
 
     pre = _get_bwd_pre_ffi(
         batch=batch,
@@ -786,44 +1714,60 @@ def _bwd_from_vjp(
         seq_len_q=seq_len_q,
         head_dim=head_dim,
         dtype=q.dtype,
-        block_m=bwd_block_m,
-        threads=bwd_threads,
+        block_m=dq_block_m,
+        threads=dq_threads,
     )
-    delta = pre(ob, dob)
+    delta = pre(o, dO)
 
+    g_splits = _select_bwd_g_splits(batch, num_heads, num_kv_heads, seq_len_k, dkdv_block_n)
     dkdv = _get_bwd_dkdv_ffi(
         batch=batch,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         seq_len_q=seq_len_q,
         seq_len_k=seq_len_k,
         head_dim=head_dim,
         softmax_scale=float(softmax_scale),
         causal=bool(causal),
         dtype=q.dtype,
-        block_m=bwd_block_m,
-        block_n=bwd_block_n,
-        num_stages=bwd_num_stages,
-        threads=bwd_threads,
+        block_m=dkdv_block_m,
+        block_n=dkdv_block_n,
+        num_stages=dkdv_num_stages,
+        threads=dkdv_threads,
+        g_splits=g_splits,
     )
-    dk, dv = dkdv(qb, kb, vb, dob, lse, delta)
+    if g_splits == 1:
+        dk, dv = dkdv(q, k, v, dO, lse, delta)
+    else:
+        dk_part, dv_part = dkdv(q, k, v, dO, lse, delta)
+        reduce_dkdv = _get_bwd_reduce_dkdv_ffi(
+            batch=batch,
+            num_kv_heads=num_kv_heads,
+            g_splits=g_splits,
+            seq_len_k=seq_len_k,
+            head_dim=head_dim,
+            dtype=q.dtype,
+        )
+        dk, dv = reduce_dkdv(dk_part, dv_part)
 
     dq_kernel = _get_bwd_dq_ffi(
         batch=batch,
         num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
         seq_len_q=seq_len_q,
         seq_len_k=seq_len_k,
         head_dim=head_dim,
         softmax_scale=float(softmax_scale),
         causal=bool(causal),
         dtype=q.dtype,
-        block_m=bwd_block_m,
-        block_n=bwd_block_n,
-        num_stages=bwd_num_stages,
-        threads=bwd_threads,
+        block_m=dq_block_m,
+        block_n=dq_block_n,
+        num_stages=dq_num_stages,
+        threads=dq_threads,
     )
-    dq = dq_kernel(qb, kb, vb, dob, lse, delta)
+    dq = dq_kernel(q, k, v, dO, lse, delta)
 
-    return _to_bnhd(dq), _to_bnhd(dk), _to_bnhd(dv)
+    return dq, dk, dv
 
 
 _flash_attention_core.defvjp(_fwd_for_vjp, _bwd_from_vjp)
@@ -846,6 +1790,8 @@ def _full_fwd_only(
     normalize_output,
     fwd_block_m,
     fwd_block_n,
+    fwd_num_stages,
+    fwd_threads,
     use_bias,
     use_mask,
     use_segments,
@@ -853,11 +1799,7 @@ def _full_fwd_only(
     window,
     dropout_prob,
 ):
-    """Feature-complete forward-only entry point. Returns ``(O, L)`` in BHND layout.
-
-    ``q/k/v`` are public ``(B, N, H, D)``; all score-space features are
-    evaluated inside the tile-lang kernel from compact original inputs.
-    """
+    """Feature-complete forward-only entry point. Returns ``(O, L, M, AM)``."""
     batch, seq_len_q, num_heads, head_dim = q.shape
     _, seq_len_k, _, _ = k.shape
 
@@ -895,6 +1837,8 @@ def _full_fwd_only(
         use_softmax_aux=bool(use_softmax_aux),
         window=window,
         dropout_prob=float(dropout_prob),
+        num_stages=fwd_num_stages,
+        threads=fwd_threads,
     )
     o_bhnd, lse, m, am = ffi(
         qb,
@@ -910,7 +1854,7 @@ def _full_fwd_only(
     return _to_bnhd(o_bhnd), lse, m, am
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 24)))
+@functools.partial(jax.custom_vjp, nondiff_argnums=tuple(range(9, 28)))
 def _fa_full_core(
     q: jax.Array,
     k: jax.Array,
@@ -930,6 +1874,10 @@ def _fa_full_core(
     fwd_block_n: int,
     bwd_block_m: int,
     bwd_block_n: int,
+    fwd_num_stages: int,
+    bwd_num_stages: int,
+    fwd_threads: int,
+    bwd_threads: int,
     use_bias: bool,
     use_mask: bool,
     use_segments: bool,
@@ -940,6 +1888,7 @@ def _fa_full_core(
     """Feature-complete differentiable core (differentiates ``q/k/v`` only,
     matching the XLA reference - ``bias`` / mask / sink / dropout are
     constants w.r.t. autodiff)."""
+    _ = bwd_block_m, bwd_block_n, bwd_num_stages, bwd_threads
     o, _, _, _ = _full_fwd_only(
         q,
         k,
@@ -957,6 +1906,8 @@ def _fa_full_core(
         normalize_output,
         fwd_block_m,
         fwd_block_n,
+        fwd_num_stages,
+        fwd_threads,
         use_bias,
         use_mask,
         use_segments,
@@ -986,6 +1937,10 @@ def _fa_full_fwd(
     fwd_block_n,
     bwd_block_m,
     bwd_block_n,
+    fwd_num_stages,
+    bwd_num_stages,
+    fwd_threads,
+    bwd_threads,
     use_bias,
     use_mask,
     use_segments,
@@ -993,6 +1948,7 @@ def _fa_full_fwd(
     window,
     dropout_prob,
 ):
+    _ = bwd_block_m, bwd_block_n, bwd_num_stages, bwd_threads
     o, lse, m, am = _full_fwd_only(
         q,
         k,
@@ -1010,6 +1966,8 @@ def _fa_full_fwd(
         normalize_output,
         fwd_block_m,
         fwd_block_n,
+        fwd_num_stages,
+        fwd_threads,
         use_bias,
         use_mask,
         use_segments,
@@ -1030,6 +1988,10 @@ def _fa_full_bwd(
     fwd_block_n,
     bwd_block_m,
     bwd_block_n,
+    fwd_num_stages,
+    bwd_num_stages,
+    fwd_threads,
+    bwd_threads,
     use_bias,
     use_mask,
     use_segments,
@@ -1039,6 +2001,7 @@ def _fa_full_bwd(
     residual,
     dO,
 ):
+    _ = fwd_block_m, fwd_block_n, fwd_num_stages, fwd_threads
     q, k, v, o, lse, m, am, bias, attention_mask, q_segment_ids, kv_segment_ids, dropout_seed_buf = residual
     batch, seq_len_q, num_heads, head_dim = q.shape
     _, seq_len_k, _, _ = k.shape
@@ -1046,7 +2009,6 @@ def _fa_full_bwd(
     qb = _to_bhnd(q)
     kb = _to_bhnd(k)
     vb = _to_bhnd(v)
-    ob = _to_bhnd(o)
     dob = _to_bhnd(dO)
 
     pre = _get_bwd_pre_ffi(
@@ -1055,8 +2017,10 @@ def _fa_full_bwd(
         seq_len_q=seq_len_q,
         head_dim=head_dim,
         dtype=q.dtype,
+        block_m=bwd_block_m,
+        threads=bwd_threads,
     )
-    delta = pre(ob, dob)
+    delta = pre(o, dO)
 
     block_m, block_n = bwd_block_m, bwd_block_n
 
@@ -1087,6 +2051,8 @@ def _fa_full_bwd(
         use_segments=bool(use_segments),
         window=window,
         dropout_prob=float(dropout_prob),
+        num_stages=bwd_num_stages,
+        threads=bwd_threads,
     )
     dk, dv = dkdv(
         qb,
@@ -1131,6 +2097,8 @@ def _fa_full_bwd(
         use_segments=bool(use_segments),
         window=window,
         dropout_prob=float(dropout_prob),
+        num_stages=bwd_num_stages,
+        threads=bwd_threads,
     )
     dq = dq_kernel(
         qb,
@@ -1193,19 +2161,26 @@ def _as_4d_feature(x: jax.Array, name: str) -> jax.Array:
     return jnp.reshape(x, (1,) * (4 - x.ndim) + x.shape)
 
 
-def _as_2d_feature(x: jax.Array, name: str) -> jax.Array:
-    """Reshape a per-head feature to rank two.
+def _as_2d_softmax_aux(x: jax.Array, *, num_q_heads: int, num_kv_heads: int) -> jax.Array:
+    """Normalize ``softmax_aux`` to rank-2 ``(1 | num_kv_heads | num_q_heads, num_sinks)`` matching XLA.
 
-    Rank-1 ``(num_sinks,)`` inputs are reshaped to ``(1, num_sinks)``.
-
-    Raises:
-        ValueError: if ``x.ndim > 2``.
+    Matches :func:`ejkernel.kernels._xla.attention._xla_impl_fwd._normalize_softmax_aux`:
+    - 1-D ``(num_q_heads,)`` -> ``(num_q_heads, 1)`` (one sink per query head)
+    - 1-D ``(num_sinks,)`` of any other length -> ``(1, num_sinks)`` (shared sinks)
+    - 2-D ``(1 | num_kv_heads | num_q_heads, num_sinks)`` -> passed directly to the kernel
     """
     if x.ndim > 2:
-        raise ValueError(f"{name} must be rank 1 or 2; got rank {x.ndim}.")
-    if x.ndim == 2:
+        raise ValueError(f"softmax_aux must be rank 1 or 2; got rank {x.ndim}.")
+    if x.ndim == 1:
+        if int(x.shape[0]) == num_q_heads:
+            return jnp.reshape(x, (num_q_heads, 1))
+        return jnp.reshape(x, (1, x.shape[0]))
+    if int(x.shape[0]) in (1, num_kv_heads, num_q_heads):
         return x
-    return jnp.reshape(x, (1, x.shape[0]))
+    raise ValueError(
+        f"softmax_aux first dim must be 1, num_kv_heads ({num_kv_heads}) or num_q_heads ({num_q_heads}); "
+        f"got {x.shape[0]}"
+    )
 
 
 def _dropout_seed_buffer(dropout_seed: int | None, dropout_key) -> jax.Array:
@@ -1222,6 +2197,7 @@ def _dropout_seed_buffer(dropout_seed: int | None, dropout_key) -> jax.Array:
 
 def _prepare_full_features(
     query,
+    num_kv_heads,
     bias,
     attention_mask,
     q_segment_ids,
@@ -1264,7 +2240,7 @@ def _prepare_full_features(
         kvseg_buf = jnp.empty((1, 1), dtype=jnp.int32)
 
     if use_softmax_aux:
-        aux_buf = _as_2d_feature(softmax_aux, "softmax_aux")
+        aux_buf = _as_2d_softmax_aux(softmax_aux, num_q_heads=int(query.shape[2]), num_kv_heads=int(num_kv_heads))
     else:
         aux_buf = jnp.empty((1, 1), dtype=query.dtype)
 
@@ -1283,29 +2259,159 @@ def _prepare_full_features(
     )
 
 
-def _resolve_block_sizes(head_dim, seq_len_q, seq_len_k, fwd_params, bwd_params):
-    """Pick FA tiles, honouring caller ``FwdParams`` / ``BwdParams`` hints.
+def _resolve_block_sizes(head_dim, seq_len_q, seq_len_k, dtype, fwd_params, bwd_params, *, needs_full: bool = False):
+    """Pick Blackwell SM100-tuned FA tiles, honouring caller ``FwdParams`` / ``BwdParams``.
 
-    The heuristic picker provides the default; an explicit ``q_blocksize`` /
-    ``kv_blocksize`` on the params object overrides it (clamped to ``>= 16``).
+    On the lean fp16/bf16 path for sequences >= 128:
+    - Forward defaults to ``BM=128, BN=128`` (or ``128x64``), ``threads=256``,
+      SMEM-clamped ``num_stages=2..3``.
+    - Backward uses dual asymmetric FlashAttention-3 tiles matching Blackwell
+      SM100 register/SMEM sweet spots:
+      * ``dK/dV``: ``BM=64, BN=128`` (or ``128x128`` for ``D<=64``; ``64x64``
+        for ``D==256``), ``threads=256``, ``num_stages=3`` (177.5 KB SMEM,
+        192 regs/thread, zero spilling).
+      * ``dQ``: ``BM=128, BN=64`` (or ``128x128`` for ``D<=64``; ``64x64``
+        for ``D==256``), ``threads=256``, ``num_stages=3`` (177.0 KB SMEM,
+        128 regs/thread, zero spilling).
+
+    Also upgrades legacy Triton heuristic defaults (e.g. ``fwd=64x32``,
+    ``bwd=32x32`` or ``64x64`` with 4 warps) on long fp16/bf16 sequences
+    (``>= 512``) so ``ejkernel.modules.flash_attention(..., platform="tilelang")``
+    always hits full Blackwell Tensor-Core throughput under heuristics policy.
     """
-    fwd_bm, fwd_bn = _DEFAULT_FWD_BLOCK_M, _DEFAULT_FWD_BLOCK_N
-    bwd_bm, bwd_bn = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
+    is_low_prec = jnp.dtype(dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16))
+    use_b300_large = is_low_prec and seq_len_q >= 128 and seq_len_k >= 128 and head_dim <= 128
+    use_b300_256 = is_low_prec and seq_len_q >= 128 and seq_len_k >= 128 and head_dim > 128 and head_dim <= 256
+    is_long_seq = is_low_prec and seq_len_q >= 512 and seq_len_k >= 512 and head_dim <= 128
+
+    if use_b300_large:
+        fwd_bm = 128
+        fwd_bn = 128 if (head_dim <= 64 or seq_len_k >= 512) else 64
+        default_fwd_stages = 3
+        default_fwd_threads = 256
+    elif use_b300_256:
+        fwd_bm, fwd_bn = 128, 64
+        default_fwd_stages = 2
+        default_fwd_threads = 256
+    else:
+        fwd_bm, fwd_bn = _DEFAULT_FWD_BLOCK_M, _DEFAULT_FWD_BLOCK_N
+        default_fwd_stages = 2
+        default_fwd_threads = 128
+
+    if (not needs_full) and use_b300_large:
+        if head_dim <= 64:
+            dkdv_bm, dkdv_bn = 128, 128
+            dq_bm, dq_bn = 128, 128
+        else:
+            dkdv_bm, dkdv_bn = 64, 128
+            dq_bm, dq_bn = 128, 64
+        default_dkdv_stages = 3
+        default_dq_stages = 3
+        default_dkdv_threads = 256
+        default_dq_threads = 256
+    elif (not needs_full) and use_b300_256:
+        dkdv_bm, dkdv_bn = 64, 64
+        dq_bm, dq_bn = 64, 64
+        default_dkdv_stages = 2
+        default_dq_stages = 2
+        default_dkdv_threads = 256
+        default_dq_threads = 256
+    else:
+        dkdv_bm, dkdv_bn = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
+        dq_bm, dq_bn = _DEFAULT_BWD_BLOCK_M, _DEFAULT_BWD_BLOCK_N
+        default_dkdv_stages = 2
+        default_dq_stages = 2
+        default_dkdv_threads = 128
+        default_dq_threads = 128
+
+    explicit_fwd_warps = None if fwd_params is None else getattr(fwd_params, "num_warps", None)
+    explicit_fwd_stages = None if fwd_params is None else getattr(fwd_params, "num_stages", None)
     if fwd_params is not None:
         qb = getattr(fwd_params, "q_blocksize", None)
         kvb = getattr(fwd_params, "kv_blocksize", None)
-        if qb is not None:
-            fwd_bm = max(16, int(qb))
-        if kvb is not None:
-            fwd_bn = max(16, int(kvb))
+        # Upgrade Triton's 99KB heuristic (64x32, 4 warps) on long sequences so TileLang
+        # never gets trapped in non-WGMMA/tcgen05 32-wide tiles.
+        is_triton_fwd_heuristic = (
+            (not needs_full) and is_long_seq and qb is not None and kvb is not None and int(qb) <= 64 and int(kvb) <= 32
+        )
+        if not is_triton_fwd_heuristic:
+            if qb is not None:
+                fwd_bm = max(16, int(qb))
+            if kvb is not None:
+                fwd_bn = max(16, int(kvb))
+        else:
+            explicit_fwd_warps = None
+            explicit_fwd_stages = None
+
+    explicit_bwd_warps = None if bwd_params is None else getattr(bwd_params, "num_warps", None)
+    explicit_bwd_stages = None if bwd_params is None else getattr(bwd_params, "num_stages", None)
     if bwd_params is not None:
         qb = getattr(bwd_params, "q_blocksize", None)
         kvb = getattr(bwd_params, "kv_blocksize", None)
-        if qb is not None:
-            bwd_bm = max(16, int(qb))
-        if kvb is not None:
-            bwd_bn = max(16, int(kvb))
-    return fwd_bm, fwd_bn, bwd_bm, bwd_bn
+        # Upgrade legacy small symmetric backward hints (<=64x<=64) on long lean sequences
+        # to Blackwell SM100's dual 64x128 / 128x64 tiles while honoring explicit >=128 overrides.
+        is_legacy_bwd_hint = (
+            (not needs_full) and is_long_seq and qb is not None and kvb is not None and int(qb) <= 64 and int(kvb) <= 64
+        )
+        if not is_legacy_bwd_hint:
+            if qb is not None:
+                dkdv_bm = max(16, int(qb))
+                dq_bm = max(16, int(qb))
+            if kvb is not None:
+                dkdv_bn = max(16, int(kvb))
+                dq_bn = max(16, int(kvb))
+        else:
+            explicit_bwd_warps = None
+            explicit_bwd_stages = None
+
+    fwd_bm, fwd_bn = _fit_tile_to_smem(fwd_bm, fwd_bn, head_dim, dtype, kind="fwd")
+    if needs_full:
+        dkdv_bm, dkdv_bn = _fit_tile_to_smem(dkdv_bm, dkdv_bn, head_dim, dtype, kind="full_bwd")
+        dq_bm, dq_bn = dkdv_bm, dkdv_bn
+    else:
+        dkdv_bm, dkdv_bn = _fit_tile_to_smem(dkdv_bm, dkdv_bn, head_dim, dtype, kind="dkdv")
+        dq_bm, dq_bn = _fit_tile_to_smem(dq_bm, dq_bn, head_dim, dtype, kind="dq")
+
+    req_fwd_stages = default_fwd_stages if explicit_fwd_stages is None else int(explicit_fwd_stages)
+    req_dkdv_stages = default_dkdv_stages if explicit_bwd_stages is None else int(explicit_bwd_stages)
+    req_dq_stages = default_dq_stages if explicit_bwd_stages is None else int(explicit_bwd_stages)
+
+    fwd_stages = _clamp_fwd_num_stages(fwd_bm, fwd_bn, head_dim, dtype, req_fwd_stages)
+    if needs_full:
+        dkdv_stages = _clamp_bwd_num_stages(dkdv_bm, dkdv_bn, head_dim, dtype, req_dkdv_stages)
+        dq_stages = dkdv_stages
+    else:
+        dkdv_stages = _clamp_bwd_dkdv_num_stages(dkdv_bm, dkdv_bn, head_dim, dtype, req_dkdv_stages)
+        dq_stages = _clamp_bwd_dq_num_stages(dq_bm, dq_bn, head_dim, dtype, req_dq_stages)
+
+    fwd_threads = _threads_from_warps(
+        explicit_fwd_warps,
+        default_threads=256 if (fwd_bm >= 128 and fwd_bn >= 64) else default_fwd_threads,
+    )
+    dkdv_threads = _threads_from_warps(
+        explicit_bwd_warps,
+        default_threads=256
+        if (not needs_full and (dkdv_bm * dkdv_bn >= 8192 or head_dim > 128))
+        else default_dkdv_threads,
+    )
+    dq_threads = _threads_from_warps(
+        explicit_bwd_warps,
+        default_threads=256 if (not needs_full and (dq_bm * dq_bn >= 8192 or head_dim > 128)) else default_dq_threads,
+    )
+    return (
+        fwd_bm,
+        fwd_bn,
+        dkdv_bm,
+        dkdv_bn,
+        dq_bm,
+        dq_bn,
+        fwd_stages,
+        dkdv_stages,
+        dq_stages,
+        fwd_threads,
+        dkdv_threads,
+        dq_threads,
+    )
 
 
 def flash_attention_tilelang(
@@ -1390,6 +2496,53 @@ def flash_attention_tilelang(
 
     window = _normalize_window(sliding_window)
 
+    if _can_use_sm100_tmem(
+        dtype=query.dtype,
+        head_dim=head_dim,
+        bias=bias,
+        attention_mask=attention_mask,
+        q_segment_ids=q_segment_ids,
+        kv_segment_ids=kv_segment_ids,
+        softmax_aux=softmax_aux,
+        logits_soft_cap=logits_soft_cap,
+        dropout_prob=dropout_prob,
+        normalize_output=normalize_output,
+    ):
+        (
+            fwd_bm,
+            fwd_bn,
+            fwd_stages,
+            fwd_threads,
+            dq_bm,
+            dq_bn,
+            dq_stages,
+            dq_threads,
+            dkv_bm,
+            dkv_bn,
+            dkv_stages,
+            dkv_threads,
+        ) = _resolve_sm100_tmem_config(head_dim, fwd_params, bwd_params)
+        return _flash_attention_sm100_tmem_core(
+            query,
+            key,
+            value,
+            float(softmax_scale),
+            bool(causal),
+            window,
+            int(fwd_bm),
+            int(fwd_bn),
+            int(fwd_stages),
+            int(fwd_threads),
+            int(dq_bm),
+            int(dq_bn),
+            int(dq_stages),
+            int(dq_threads),
+            int(dkv_bm),
+            int(dkv_bn),
+            int(dkv_stages),
+            int(dkv_threads),
+        )
+
     needs_full = (
         bias is not None
         or attention_mask is not None
@@ -1399,19 +2552,31 @@ def flash_attention_tilelang(
         or window is not None
         or logits_soft_cap is not None
         or dropout_prob > 0.0
-        or num_kv_heads != num_heads
         or not normalize_output
     )
 
-    fwd_bm, fwd_bn, bwd_bm, bwd_bn = _resolve_block_sizes(head_dim, seq_len_q, seq_len_k, fwd_params, bwd_params)
-    fwd_stages = (
-        2 if fwd_params is None or getattr(fwd_params, "num_stages", None) is None else int(fwd_params.num_stages)
+    (
+        fwd_bm,
+        fwd_bn,
+        dkdv_bm,
+        dkdv_bn,
+        dq_bm,
+        dq_bn,
+        fwd_stages,
+        dkdv_stages,
+        dq_stages,
+        fwd_threads,
+        dkdv_threads,
+        dq_threads,
+    ) = _resolve_block_sizes(
+        head_dim,
+        seq_len_q,
+        seq_len_k,
+        query.dtype,
+        fwd_params,
+        bwd_params,
+        needs_full=needs_full,
     )
-    bwd_stages = (
-        2 if bwd_params is None or getattr(bwd_params, "num_stages", None) is None else int(bwd_params.num_stages)
-    )
-    fwd_threads = _threads_from_warps(None if fwd_params is None else getattr(fwd_params, "num_warps", None))
-    bwd_threads = _threads_from_warps(None if bwd_params is None else getattr(bwd_params, "num_warps", None))
 
     if not needs_full:
         return _flash_attention_core(
@@ -1422,13 +2587,19 @@ def flash_attention_tilelang(
             bool(causal),
             int(fwd_bm),
             int(fwd_bn),
-            int(bwd_bm),
-            int(bwd_bn),
+            int(dkdv_bm),
+            int(dkdv_bn),
+            int(dq_bm),
+            int(dq_bn),
             int(fwd_stages),
-            int(bwd_stages),
+            int(dkdv_stages),
+            int(dq_stages),
             int(fwd_threads),
-            int(bwd_threads),
+            int(dkdv_threads),
+            int(dq_threads),
         )
+
+    bwd_bm, bwd_bn, bwd_stages, bwd_threads = dkdv_bm, dkdv_bn, dkdv_stages, dkdv_threads
 
     (
         bias_buf,
@@ -1443,6 +2614,7 @@ def flash_attention_tilelang(
         use_softmax_aux,
     ) = _prepare_full_features(
         query,
+        num_kv_heads,
         bias=bias,
         attention_mask=attention_mask,
         q_segment_ids=q_segment_ids,
@@ -1470,6 +2642,10 @@ def flash_attention_tilelang(
         int(fwd_bn),
         int(bwd_bm),
         int(bwd_bn),
+        int(fwd_stages),
+        int(bwd_stages),
+        int(fwd_threads),
+        int(bwd_threads),
         bool(use_bias),
         bool(use_mask),
         bool(use_segments),

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang block-sparse attention (v0 wraps FA)."""
+"""Native BHTD TileLang Splash / block-sparse attention (SM100 TMEM + CSR)."""
 
 from ._interface import blocksparse_attention
 

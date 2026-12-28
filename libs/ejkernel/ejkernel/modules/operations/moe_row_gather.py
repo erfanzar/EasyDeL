@@ -16,16 +16,20 @@
 
 Provides :class:`~ejkernel.ops.Kernel` classes and functional entry points for
 ``moe_row_gather``, ``moe_row_gather_sum``, ``moe_row_gather_quantized``, and
-``moe_row_gather_sum_packed`` (Pallas TPU with mandatory XLA fallback), alongside
-the four ``*_unsupported_reason`` eligibility helpers.
+``moe_row_gather_sum_packed`` (Pallas TPU, TileLang NVIDIA GPU for
+``moe_row_gather`` and ``moe_row_gather_sum``, with mandatory XLA fallback),
+alongside the four ``*_unsupported_reason`` eligibility helpers.
 """
 
 from __future__ import annotations
 
+import functools
 import os
+from importlib import import_module
 from typing import Literal
 
 import jax
+import jax.numpy as jnp
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
@@ -33,10 +37,14 @@ from jaxtyping import Array, Float, Int
 from ejkernel.kernels._pallas.tpu.moe_row_gather import (
     packed_row_gather_sum_unsupported_reason,
     quantized_row_gather_unsupported_reason,
-    row_gather_sum_unsupported_reason,
-    row_gather_unsupported_reason,
 )
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.kernels._pallas.tpu.moe_row_gather import (
+    row_gather_sum_unsupported_reason as _tpu_row_gather_sum_unsupported_reason,
+)
+from ejkernel.kernels._pallas.tpu.moe_row_gather import (
+    row_gather_unsupported_reason as _tpu_row_gather_unsupported_reason,
+)
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -52,6 +60,134 @@ from ..base import detect_platform
 from .configs import MoeRowGatherConfig
 
 _CFG_FIELDS = frozenset(getattr(MoeRowGatherConfig, "__dataclass_fields__", ()))
+_TILELANG_OPS = frozenset({"moe_row_gather", "moe_row_gather_sum"})
+_GPU_FLOAT_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
+_GPU_GATHER_OUT_DTYPES = frozenset(
+    {jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32), jnp.dtype(jnp.int8)}
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_ffi_available() -> bool:
+    """Return whether TileLang TVM-FFI support is installed without initializing JAX backends."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
+
+
+def _is_nvidia_gpu() -> bool:
+    """Return whether the active JAX runtime exposes at least one NVIDIA GPU."""
+    try:
+        for dev in jax.local_devices():
+            kind = getattr(dev, "device_kind", "") or ""
+            if isinstance(kind, str) and "NVIDIA" in kind.upper():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _gpu_environment_unsupported_reason() -> str | None:
+    """Return why the current GPU runtime cannot run TileLang MoE row gathers, or ``None``."""
+    backend = jax.default_backend()
+    if backend not in ("gpu", "cuda"):
+        return f"backend is {backend}, not gpu"
+    if not _tilelang_ffi_available():
+        return "TileLang TVM-FFI support is unavailable"
+    if not _is_nvidia_gpu():
+        return "GPU device is not NVIDIA"
+    return None
+
+
+def _gpu_row_gather_unsupported_reason(x, indices, scale=None, dot_with=None, out_dtype=None) -> str | None:
+    """Eligibility check for the TileLang GPU ``moe_row_gather`` kernel."""
+    env_reason = _gpu_environment_unsupported_reason()
+    if env_reason is not None:
+        return env_reason
+    if len(x.shape) != 2:
+        return f"rank-{len(x.shape)} source (needs [rows, hidden])"
+    src_rows, hidden = int(x.shape[0]), int(x.shape[1])
+    if src_rows <= 0 or hidden <= 0:
+        return f"source shape {(src_rows, hidden)} must have positive dimensions"
+    if jnp.dtype(x.dtype) not in _GPU_FLOAT_DTYPES:
+        return f"dtype {jnp.dtype(x.dtype).name} (needs float16/bfloat16/float32)"
+    if len(indices.shape) != 1:
+        return f"indices must be 1-D, got shape {tuple(indices.shape)}"
+    rows = int(indices.shape[0])
+    if scale is not None:
+        if tuple(int(d) for d in scale.shape) != (rows,):
+            return f"scale shape {tuple(scale.shape)} != ({rows},)"
+        if jnp.dtype(scale.dtype) not in _GPU_FLOAT_DTYPES:
+            return f"scale dtype {jnp.dtype(scale.dtype).name} (needs float16/bfloat16/float32)"
+    if dot_with is not None:
+        expected = (rows, *tuple(int(d) for d in x.shape[1:]))
+        if tuple(int(d) for d in dot_with.shape) != expected:
+            return f"dot_with shape {tuple(dot_with.shape)} != {expected}"
+        if jnp.dtype(dot_with.dtype) not in _GPU_FLOAT_DTYPES:
+            return f"dot_with dtype {jnp.dtype(dot_with.dtype).name} (needs float16/bfloat16/float32)"
+    if out_dtype is not None and jnp.dtype(out_dtype) not in _GPU_GATHER_OUT_DTYPES:
+        return f"out_dtype {jnp.dtype(out_dtype).name} (needs float16/bfloat16/float32/int8)"
+    return None
+
+
+def _gpu_row_gather_sum_unsupported_reason(
+    y, indices, weights, out_dtype=None, *, skip_negative: bool = False
+) -> str | None:
+    """Eligibility check for the TileLang GPU ``moe_row_gather_sum`` kernel."""
+    _ = skip_negative
+    env_reason = _gpu_environment_unsupported_reason()
+    if env_reason is not None:
+        return env_reason
+    if len(y.shape) != 2:
+        return f"rank-{len(y.shape)} source (needs [rows, hidden])"
+    src_rows, hidden = int(y.shape[0]), int(y.shape[1])
+    if src_rows <= 0 or hidden <= 0:
+        return f"source shape {(src_rows, hidden)} must have positive dimensions"
+    if jnp.dtype(y.dtype) not in _GPU_FLOAT_DTYPES:
+        return f"dtype {jnp.dtype(y.dtype).name} (needs float16/bfloat16/float32)"
+    if len(indices.shape) != 2 or tuple(int(d) for d in weights.shape) != tuple(int(d) for d in indices.shape):
+        return f"indices {tuple(indices.shape)} and weights {tuple(weights.shape)} must both be [tokens, k]"
+    k = int(indices.shape[1])
+    if k <= 0:
+        return f"k must be positive, got {k}"
+    if jnp.dtype(weights.dtype) not in _GPU_FLOAT_DTYPES:
+        return f"weights dtype {jnp.dtype(weights.dtype).name} (needs float16/bfloat16/float32)"
+    if out_dtype is not None and jnp.dtype(out_dtype) not in _GPU_FLOAT_DTYPES:
+        return f"out_dtype {jnp.dtype(out_dtype).name} (needs float16/bfloat16/float32)"
+    return None
+
+
+def row_gather_unsupported_reason(x, indices, scale=None, dot_with=None, out_dtype=None) -> str | None:
+    """Why ``moe_row_gather`` would use the XLA fallback for these arguments (``None``: accelerator kernel runs).
+
+    Dispatches to the TPU Pallas eligibility check on TPU and the TileLang
+    NVIDIA GPU eligibility check on GPU. Only ``.shape`` / ``.dtype`` are read,
+    so ``jax.ShapeDtypeStruct`` arguments work.
+    """
+    backend = jax.default_backend()
+    if backend == "tpu":
+        return _tpu_row_gather_unsupported_reason(x, indices, scale, dot_with)
+    if backend in ("gpu", "cuda"):
+        return _gpu_row_gather_unsupported_reason(x, indices, scale, dot_with, out_dtype)
+    return f"backend is {backend}, neither tpu nor gpu"
+
+
+def row_gather_sum_unsupported_reason(y, indices, weights, out_dtype=None, *, skip_negative: bool = False) -> str | None:
+    """Why ``moe_row_gather_sum`` would use the XLA fallback for these arguments (``None``: accelerator kernel runs).
+
+    Dispatches to the TPU Pallas eligibility check on TPU and the TileLang
+    NVIDIA GPU eligibility check on GPU. Only ``.shape`` / ``.dtype`` are read,
+    so ``jax.ShapeDtypeStruct`` arguments work.
+    """
+    backend = jax.default_backend()
+    if backend == "tpu":
+        return _tpu_row_gather_sum_unsupported_reason(y, indices, weights, out_dtype, skip_negative=skip_negative)
+    if backend in ("gpu", "cuda"):
+        return _gpu_row_gather_sum_unsupported_reason(y, indices, weights, out_dtype, skip_negative=skip_negative)
+    return f"backend is {backend}, neither tpu nor gpu"
 
 
 def _normalize_cfg(cfg: MoeRowGatherConfig | dict | None) -> MoeRowGatherConfig:
@@ -65,16 +201,34 @@ def _normalize_cfg(cfg: MoeRowGatherConfig | dict | None) -> MoeRowGatherConfig:
 def _resolve_impl(op_id: str, cfg: MoeRowGatherConfig, platform: str | None):
     cfg = _normalize_cfg(cfg)
     if platform is not None:
+        resolved_backend = Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
         cfg = MoeRowGatherConfig(
             platform=platform,
-            backend=Backend.ANY if platform == "xla" else cfg.backend,
+            backend=resolved_backend,
         )
-    resolved_platform = detect_platform(op_id, cfg.platform)
-    return kernel_registry.get(op_id, platform=resolved_platform, backend=cfg.backend)
+    requested = cfg.platform
+    tilelang_ok = (
+        op_id in _TILELANG_OPS
+        and cfg.backend in (Backend.ANY, Backend.GPU, "any", "gpu")
+        and _tilelang_ffi_available()
+        and jax.default_backend() in ("gpu", "cuda")
+        and _is_nvidia_gpu()
+    )
+    if op_id in _TILELANG_OPS and requested in ("auto", None, "tilelang", Platform.TILELANG) and tilelang_ok:
+        import_module("ejkernel.kernels._tilelang.moe_row_gather")
+    resolved_platform = detect_platform(op_id, requested)
+    if resolved_platform == Platform.TILELANG and requested in ("auto", None) and not tilelang_ok:
+        resolved_platform = Platform.XLA
+    resolved_backend = (
+        Backend.ANY
+        if resolved_platform == Platform.XLA
+        else (Backend.GPU if resolved_platform == Platform.TILELANG else cfg.backend)
+    )
+    return kernel_registry.get(op_id, platform=resolved_platform, backend=resolved_backend)
 
 
 class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
-    """Per-row MoE dispatch gather with optional scaling and dot product (Pallas TPU + XLA)."""
+    """Per-row MoE dispatch gather with optional scaling and dot product (Pallas TPU, TileLang GPU, XLA)."""
 
     version = "1"
 
@@ -106,11 +260,42 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
         """Return default heuristic configuration."""
         return MoeRowGatherConfig(platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]) -> MoeRowGatherConfig:
+        """Return GPU heuristic configuration (TileLang on NVIDIA GPUs, XLA fallback)."""
+        requested = inv.kwargs.get("platform", None)
+        if requested == "xla":
+            return MoeRowGatherConfig(platform="xla", backend="any")
+        x = inv.kwargs.get("x", inv.args[0] if len(inv.args) > 0 else None)
+        indices = inv.kwargs.get("indices", inv.args[1] if len(inv.args) > 1 else None)
+        scale = inv.kwargs.get("scale", inv.args[2] if len(inv.args) > 2 else None)
+        dot_with = inv.kwargs.get("dot_with", inv.args[3] if len(inv.args) > 3 else None)
+        out_dtype = inv.kwargs.get("out_dtype", inv.args[4] if len(inv.args) > 4 else None)
+        if requested == "tilelang" or (
+            requested in (None, "auto")
+            and x is not None
+            and indices is not None
+            and _gpu_row_gather_unsupported_reason(x, indices, scale, dot_with, out_dtype) is None
+        ):
+            return MoeRowGatherConfig(platform="tilelang", backend="gpu")
+        return MoeRowGatherConfig(platform="xla", backend="any")
+
     def candidate_cfgs(
         self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]
     ) -> list[MoeRowGatherConfig]:
         """Return candidate configurations."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(
+        self, inv: Invocation[MoeRowGatherConfig, tuple[Array, Array | None]]
+    ) -> list[MoeRowGatherConfig]:
+        """Return GPU candidate configurations (TileLang + XLA when compatible)."""
+        primary = self.heuristic_cfg_gpu(inv)
+        if primary.platform == "tilelang":
+            return [primary, MoeRowGatherConfig(platform="xla", backend="any")]
+        return [primary]
+
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
     def create_shard_map_wrapper(
         self,
@@ -170,7 +355,7 @@ class MoeRowGather(Kernel[MoeRowGatherConfig, tuple[Array, Array | None]]):
 
 
 class MoeRowGatherSum(Kernel[MoeRowGatherConfig, Array]):
-    """Weighted gather-and-reduce MoE token combine (Pallas TPU + XLA)."""
+    """Weighted gather-and-reduce MoE token combine (Pallas TPU, TileLang GPU, XLA)."""
 
     version = "1"
 
@@ -201,9 +386,40 @@ class MoeRowGatherSum(Kernel[MoeRowGatherConfig, Array]):
         """Return default heuristic configuration."""
         return MoeRowGatherConfig(platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[MoeRowGatherConfig, Array]) -> MoeRowGatherConfig:
+        """Return GPU heuristic configuration (TileLang on NVIDIA GPUs, XLA fallback)."""
+        requested = inv.kwargs.get("platform", None)
+        if requested == "xla":
+            return MoeRowGatherConfig(platform="xla", backend="any")
+        y = inv.kwargs.get("y", inv.args[0] if len(inv.args) > 0 else None)
+        indices = inv.kwargs.get("indices", inv.args[1] if len(inv.args) > 1 else None)
+        weights = inv.kwargs.get("weights", inv.args[2] if len(inv.args) > 2 else None)
+        out_dtype = inv.kwargs.get("out_dtype", inv.args[3] if len(inv.args) > 3 else None)
+        skip_negative = inv.kwargs.get("skip_negative", inv.args[4] if len(inv.args) > 4 else False)
+        if requested == "tilelang" or (
+            requested in (None, "auto")
+            and y is not None
+            and indices is not None
+            and weights is not None
+            and _gpu_row_gather_sum_unsupported_reason(y, indices, weights, out_dtype, skip_negative=bool(skip_negative))
+            is None
+        ):
+            return MoeRowGatherConfig(platform="tilelang", backend="gpu")
+        return MoeRowGatherConfig(platform="xla", backend="any")
+
     def candidate_cfgs(self, inv: Invocation[MoeRowGatherConfig, Array]) -> list[MoeRowGatherConfig]:
         """Return candidate configurations."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[MoeRowGatherConfig, Array]) -> list[MoeRowGatherConfig]:
+        """Return GPU candidate configurations (TileLang + XLA when compatible)."""
+        primary = self.heuristic_cfg_gpu(inv)
+        if primary.platform == "tilelang":
+            return [primary, MoeRowGatherConfig(platform="xla", backend="any")]
+        return [primary]
+
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
     def create_shard_map_wrapper(
         self,

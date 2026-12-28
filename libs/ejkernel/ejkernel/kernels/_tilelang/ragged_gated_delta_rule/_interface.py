@@ -16,10 +16,10 @@
 
 Registers :func:`ragged_gated_delta_rule` with the ejkernel kernel registry
 under ``("ragged_gated_delta_rule", Platform.TILELANG, Backend.GPU)`` and
-delegates to :func:`~._impl.ragged_gdr_tilelang` which owns the JAX VJP logic.
-
-Note: the ``chunk_size`` keyword argument is accepted for API compatibility
-with other backends but is **silently ignored** by this TileLang path.
+delegates to :func:`~._impl.ragged_gdr_tilelang` which routes prefill sequences
+(``q_len >= 16``) through the Chunked WY Tensor-Core path (honoring
+``chunk_size``) and short/decode sequences (``q_len < 16``) through the
+``Dv``-tiled direct recurrence kernel.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from ..._registry import Backend, Platform, kernel_registry
 from ._impl import ragged_gdr_tilelang
 
 
-@kernel_registry.register("ragged_gated_delta_rule", Platform.TILELANG, Backend.GPU)
+@kernel_registry.register("ragged_gated_delta_rule", Platform.TILELANG, Backend.GPU, priority=200)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def ragged_gated_delta_rule(
     query: Float[Array, "num_tokens num_heads qk_head_dim"],
@@ -50,38 +50,45 @@ def ragged_gated_delta_rule(
     Float[Array, "num_tokens num_heads v_head_dim"],
     Float[Array, "num_slots num_heads qk_head_dim v_head_dim"],
 ]:
-    """Ragged Gated Delta Rule recurrence with native decode and prefill paths.
+    """Ragged Gated Delta Rule recurrence with dynamic CSR routing.
 
-    Applies the GDR step to a batch of variable-length token sequences.  The
+    Applies the GDR step to a batch of variable-length token sequences. The
     recurrent state pool ``recurrent_state`` is updated in-place (via
     ``input_output_aliases``) and the updated pool is returned alongside the
     output activations.
 
-    Routing: if ``num_tokens == num_requests`` (i.e. every request contributes
-    exactly one token), the decode path is taken.  Otherwise the general ragged
-    prefill path is used.
+    Always honors ``query_start_loc`` dynamically, including batches where
+    ``num_tokens == num_requests`` with empty or multi-token rows. Empty CSR
+    rows (``q_len == 0``) ignore their slot index and leave the state pool
+    untouched; negative or out-of-range slot indices start from zero state and
+    skip state writeback.
 
-    Note: ``chunk_size`` is accepted for API compatibility with other backends
-    but has **no effect** in this TileLang implementation.
+    Prefill sequences (``q_len >= 16`` with Tensor-Core aligned ``Dq, Dv``)
+    execute via the Chunked WY Tensor-Core path (``BT in {32, 64}`` selected
+    from ``chunk_size``), while decode / short sequences (``1 <= q_len < 16``)
+    run in the ``Dv``-tiled direct register kernel.
 
     Args:
         query: ``[num_tokens, num_heads, qk_head_dim]``.
         key: ``[num_tokens, num_heads, qk_head_dim]``.
         value: ``[num_tokens, num_heads, v_head_dim]``.
-        beta: Per-token, per-head scalar gate ``β ∈ (0, 1]``,
+        beta: Per-token, per-head scalar gate ``beta in (0, 1]``,
             shape ``[num_tokens, num_heads]``.
         decay: Optional per-token, per-head log-space decay ``g``,
-            shape ``[num_tokens, num_heads]``.  ``None`` means ``exp(g) = 1``
+            shape ``[num_tokens, num_heads]``. ``None`` means ``exp(g) = 1``
             (no decay); a dummy buffer (equal to ``beta``) is passed to the kernel
             so the shapes remain fixed.
         recurrent_state: Float32 state pool of shape
-            ``[num_slots, num_heads, qk_head_dim, v_head_dim]``.  Updated in-place.
+            ``[num_slots, num_heads, qk_head_dim, v_head_dim]``. Updated in-place.
         query_start_loc: CSR-style row-pointer array of length
-            ``num_requests + 1``; ``query_start_loc[r]`` is the first token index
-            for request ``r``.
+            ``num_requests + 1``; nondecreasing from zero to ``num_tokens``.
+            Request ``r`` owns tokens in ``[query_start_loc[r], query_start_loc[r + 1])``.
         state_indices: Mapping from request index to slot index in
-            ``recurrent_state``, shape ``[num_requests]``.
-        chunk_size: Ignored.  Present for cross-backend API compatibility.
+            ``recurrent_state``, shape ``[num_requests]``. Nonempty rows must
+            use distinct in-range slots; negative/out-of-range indices skip
+            state pool reads/writes. Empty rows ignore their indices.
+        chunk_size: Prefill chunk tile size hint (default 64; selects 32 or 64
+            for the Tensor-Core WY prefill path).
         use_qk_l2norm: If ``True`` (default), L2-normalise ``query`` and ``key``
             before the inner product.
 
@@ -92,7 +99,6 @@ def ragged_gated_delta_rule(
         * ``updated_state``: ``[num_slots, num_heads, qk_head_dim, v_head_dim]``
           float32 - the state pool after applying all token updates.
     """
-    _ = chunk_size
     return ragged_gdr_tilelang(
         query,
         key,
@@ -102,6 +108,7 @@ def ragged_gated_delta_rule(
         recurrent_state,
         query_start_loc,
         state_indices,
+        chunk_size=chunk_size,
         use_qk_l2norm=use_qk_l2norm,
     )
 

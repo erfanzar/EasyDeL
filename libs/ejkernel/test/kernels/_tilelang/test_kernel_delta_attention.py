@@ -12,12 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TileLang parity tests for kernel_delta_attention."""
+"""TileLang parity and GPU dispatch tests for ``kernel_delta_attention``."""
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
+from ejkernel.kernels._registry import Platform, kernel_registry
+from ejkernel.modules.operations import (
+    KernelDeltaAttention,
+    KernelDeltaAttentionConfig,
+    kernel_delta_attention,
+)
 
 from ._helpers import (
     _FP16_BWD_TOL,
@@ -54,3 +61,37 @@ def test_kernel_delta_attention_fwd_bwd():
     g_x = jax.grad(loss, argnums=(1, 2, 3, 4, 5))(xla, q, k, v, beta, decay)
     for a_tl, a_x, name in zip(g_tl, g_x, "q k v beta decay".split(), strict=True):
         assert _max_abs(a_tl, a_x) < _FP16_BWD_TOL, f"grad d{name} too large"
+
+
+@pytest.mark.parametrize("dim", [64, 128])
+def test_kernel_delta_attention_chunked_sm100_fwd_bwd_and_dispatch(dim: int):
+    """Verify chunked KDA parity on D=64/128 and GPU default dispatch to Platform.TILELANG."""
+    assert kernel_registry.validate_signatures("kernel_delta_attention") is True
+    op = KernelDeltaAttention()
+    impl_auto = op.get_impl(KernelDeltaAttentionConfig(platform="auto"))
+    impl_tl = kernel_registry.get("kernel_delta_attention", platform=Platform.TILELANG)
+    assert impl_auto is impl_tl
+
+    B, S, H = 1, 128, 4
+    key = jax.random.PRNGKey(_SEED + 91 + dim)
+    ks = jax.random.split(key, 5)
+    q = _randn(ks[0], (B, S, H, dim), dtype=jnp.bfloat16, scale=0.25)
+    k = _randn(ks[1], (B, S, H, dim), dtype=jnp.bfloat16, scale=0.25)
+    v = _randn(ks[2], (B, S, H, dim), dtype=jnp.bfloat16, scale=0.25)
+    beta = (jax.random.uniform(ks[3], (B, S, H)) * 0.7 + 0.1).astype(jnp.bfloat16)
+    decay = (jax.random.normal(ks[4], (B, S, H)) * 0.1 - 0.5).astype(jnp.bfloat16)
+
+    o_auto, sf_auto = kernel_delta_attention(q, k, v, beta, decay, chunk_size=64, return_state=True)
+    o_xla, sf_xla = kernel_delta_attention(q, k, v, beta, decay, chunk_size=64, return_state=True, platform="xla")
+    assert _max_abs(o_auto, o_xla) < 3e-2
+    assert _max_abs(sf_auto, sf_xla) < 3e-2
+
+    def loss(fn, *args):
+        y, st = fn(*args, chunk_size=64, use_chunked=True, use_qk_l2norm=True)
+        return jnp.sum(y.astype(jnp.float32)) + 0.125 * jnp.sum(st.astype(jnp.float32))
+
+    tl, xla = _tl("kernel_delta_attention"), _xla("kernel_delta_attention")
+    g_tl = jax.grad(loss, argnums=(1, 2, 3, 4, 5))(tl, q, k, v, beta, decay)
+    g_x = jax.grad(loss, argnums=(1, 2, 3, 4, 5))(xla, q, k, v, beta, decay)
+    for a_tl, a_x, name in zip(g_tl, g_x, "q k v beta decay".split(), strict=True):
+        assert _max_abs(a_tl, a_x) < 6e-2, f"grad d{name} mismatch: {_max_abs(a_tl, a_x)}"

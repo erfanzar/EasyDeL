@@ -54,6 +54,7 @@ def multi_latent_ragged_page_attention(
     num_queries_per_block: int | None = None,
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[
     Float[Array, "total_tokens num_q_heads kv_latent_dim"],
     Float[Array, "num_pages page_size_per_kv_packing kv_packing kv_dim_padded"],
@@ -93,6 +94,33 @@ def multi_latent_ragged_page_attention(
         - `outputs`: `[total_tokens, num_q_heads, qk_nope_dim]`
         - `updated_kv_cache`: same shape as `kv_cache`
     """
+    if not write_kv_cache:
+        xla_impl = kernel_registry.get("multi_latent_ragged_page_attention", platform=Platform.XLA, backend=Backend.ANY)
+        return xla_impl(
+            queries_nope=queries_nope,
+            queries_pe=queries_pe,
+            keys_values=keys_values,
+            keys_pe=keys_pe,
+            kv_cache=kv_cache,
+            kv_lens=kv_lens,
+            block_tables=block_tables,
+            query_start_loc=query_start_loc,
+            distribution=distribution,
+            softmax_scale=softmax_scale,
+            sliding_window=sliding_window,
+            logits_soft_cap=logits_soft_cap,
+            mask_value=mask_value,
+            q_scale=q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            chunk_prefill_size=chunk_prefill_size,
+            num_kv_pages_per_block=num_kv_pages_per_block,
+            num_queries_per_block=num_queries_per_block,
+            vmem_limit_bytes=vmem_limit_bytes,
+            debug_mode=debug_mode,
+            write_kv_cache=False,
+        )
+
     if softmax_scale is None:
         softmax_scale = (queries_nope.shape[-1] + queries_pe.shape[-1]) ** -0.5
 

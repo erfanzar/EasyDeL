@@ -190,7 +190,12 @@ def _raise_tilelang_unavailable(err: Exception) -> None:
 
 try:
     from ._tilelang_call import build_tilelang_call, tilelang_call
+    from ._tilelang_ffi import has_tilelang_ffi_support
 except (ImportError, ModuleNotFoundError) as _tilelang_import_error:  # pragma: no cover
+
+    def has_tilelang_ffi_support() -> bool:  # type: ignore[misc]
+        """Return ``False`` when tile-lang FFI support is unavailable."""
+        return False
 
     def build_tilelang_call(*args: Any, **kwargs: Any):  # type: ignore[override]
         """Build a tile-lang kernel call from JAX (unavailable fallback).
@@ -240,6 +245,7 @@ __all__ = (
     "get_hash_of_lowering",
     "get_safe_hash_int",
     "get_triton_type",
+    "has_tilelang_ffi_support",
     "hash_fn",
     "load_cached_functions",
     "load_compiled_fn",

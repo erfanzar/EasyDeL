@@ -276,8 +276,15 @@ def fused_linear_cross_entropy(
     # Checkpoint the whole per-chunk step (the ``cond`` included, not just the inner projection+CE): the
     # backward then recomputes a skipped chunk as the trivial ``_skip`` branch instead of re-running the
     # LM-head projection, so the sparse skip carries through to the gradient pass too.
+    # Save ONLY the tiny per-token ``ce_lse`` (4 B/token = 0.5 MB at 131K tokens) across chunks so the
+    # backward pass skips recomputing the forward CE kernel (32x instead of 64x on 131K) while still
+    # discarding the full ``[chunk, V]`` logits (O(chunk) peak memory).
     if checkpoint:
-        _chunk_step = jax.checkpoint(_chunk_step, prevent_cse=False)
+        _chunk_step = jax.checkpoint(
+            _chunk_step,
+            policy=jax.checkpoint_policies.save_only_these_names("ce_lse"),
+            prevent_cse=False,
+        )
 
     def _accumulate(i, carry):
         start = i * token_chunk_size

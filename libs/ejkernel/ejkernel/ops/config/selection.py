@@ -403,8 +403,8 @@ class Tuner(Generic[Cfg]):
             def _is_diff(x):
                 """Check if a value is differentiable (floating-point or complex type)."""
                 try:
-                    dt = np.dtype(getattr(x, "dtype", None))
-                    return np.issubdtype(dt, np.inexact)
+                    dt = jnp.dtype(getattr(x, "dtype", None))
+                    return bool(jnp.issubdtype(dt, jnp.inexact))
                 except Exception:
                     return False
 
@@ -443,7 +443,7 @@ class Tuner(Generic[Cfg]):
                         arr = jnp.asarray(leaf)
                     else:
                         continue
-                    if not np.issubdtype(arr.dtype, np.number):
+                    if not jnp.issubdtype(arr.dtype, jnp.number):
                         continue
                     part = jnp.sum(arr)
                     total = part if total is None else (total + part)

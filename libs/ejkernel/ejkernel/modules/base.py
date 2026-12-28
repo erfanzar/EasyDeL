@@ -41,6 +41,36 @@ from ejkernel.ops import (
 
 from ..kernels._registry import Backend, Platform, kernel_registry
 
+_GPU_AUTO_PLATFORMS: tuple[Platform, ...] = (
+    Platform.CUTE,
+    Platform.CUDA,
+    Platform.TRITON,
+    Platform.TILELANG,
+)
+
+
+def _is_gpu_platform_available(plat: Platform, *, is_nvidia: bool) -> bool:
+    """Return whether a registered GPU platform is usable in the current runtime."""
+    if plat == Platform.CUTE:
+        if not is_nvidia:
+            return False
+        from ejkernel.callib._cute_ffi import has_cute_ffi_support
+
+        return has_cute_ffi_support()
+    if plat == Platform.CUDA:
+        return is_nvidia
+    if plat == Platform.TILELANG:
+        if not is_nvidia:
+            return False
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return has_tilelang_ffi_support()
+    if plat == Platform.TRITON:
+        from ejkernel.kernels import triton
+
+        return triton is not None
+    return False
+
 
 def detect_platform(
     algorithm: str,
@@ -55,21 +85,21 @@ def detect_platform(
 
     Automatically selects the optimal platform based on:
         1. Explicit platform request (if provided)
-        2. Available implementations for the algorithm
-        3. Current JAX backend (GPU/TPU/CPU)
-        4. Platform-specific optimizations
+        2. Available implementations for the algorithm and their registry priorities
+        3. Current JAX backend (GPU/TPU/CPU) and runtime FFI availability
+        4. Platform-specific preference flags
 
-    The selection priority (when platform="auto"):
-        - If prefer_pallas is set and a matching Pallas backend exists -> Pallas
-        - If prefer_cute is set and CUTE is available on NVIDIA -> CUTE
-        - If prefer_cuda is set and CUDA is available on NVIDIA -> CUDA
-        - If prefer_triton is set and Triton is available -> Triton
+    The selection policy (when platform="auto"):
         - TPU backend + Pallas available -> Pallas
-        - NVIDIA GPU + CUTE implementation available -> CUTE
-        - NVIDIA GPU + CUDA implementation available -> CUDA
-        - GPU backend + Triton available -> Triton
-        - GPU backend + no specialised GPU implementation -> XLA
-        - CPU backend -> XLA
+        - CPU / non-GPU backend -> XLA
+        - GPU backend:
+            * Filters out specs with ``spec.priority < 0`` (disabled from auto)
+              and backends whose runtime FFI / library is unavailable
+            * Honors explicit ``prefer_*`` flags when that backend is eligible
+            * Otherwise selects the highest ``spec.priority`` available GPU
+              backend, breaking priority ties in order
+              ``CUTE -> CUDA -> TRITON -> TILELANG``
+            * Falls back to ``XLA`` when no GPU backend is eligible
 
     Args:
         algorithm: The algorithm name to check for availability (e.g., "flash_attention")
@@ -104,9 +134,10 @@ def detect_platform(
         >>> print(f"Selected: {detect_platform('ring_attention')}")
 
     Note:
-        CUTE implementations are preferred on NVIDIA GPUs when available, then
-        CUDA, then Triton. XLA provides broader compatibility across hardware
-        backends.
+        On NVIDIA GPUs, auto-dispatch selects the highest-priority available
+        GPU implementation (ignoring negative-priority opt-in entries), with
+        ``CUTE -> CUDA -> TRITON -> TILELANG`` tie-breaking on equal priorities.
+        XLA provides broader compatibility across hardware backends.
     """
     if platform not in ("auto", None):
         return Platform(platform) if isinstance(platform, str) else platform
@@ -117,18 +148,25 @@ def detect_platform(
         jax_backend = "cpu"
 
     specs = kernel_registry.list_implementations(algorithm)
-    has_cuda = any(spec.platform == Platform.CUDA and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs)
-    has_triton = any(spec.platform == Platform.TRITON and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs)
-    has_cute = any(spec.platform == Platform.CUTE and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs)
-    has_tilelang = any(
-        spec.platform == Platform.TILELANG and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs
-    )
     has_pallas_tpu = any(
         spec.platform == Platform.PALLAS and spec.backend in (Backend.TPU, Backend.ANY) for spec in specs
     )
     has_pallas_gpu = any(
-        spec.platform == Platform.PALLAS and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs
+        spec.platform == Platform.PALLAS and spec.backend in (Backend.GPU, Backend.ANY) and spec.priority >= 0
+        for spec in specs
     )
+
+    if prefer_pallas:
+        if has_pallas_tpu and jax_backend in ("tpu",):
+            return Platform.PALLAS
+        if has_pallas_gpu and jax_backend in ("gpu", "cuda"):
+            return Platform.PALLAS
+
+    if has_pallas_tpu and jax_backend in ("tpu",):
+        return Platform.PALLAS
+
+    if jax_backend not in ("gpu", "cuda"):
+        return Platform.XLA
 
     is_nvidia = False
     try:
@@ -140,35 +178,39 @@ def detect_platform(
     except Exception:
         is_nvidia = False
 
-    if prefer_pallas:
-        if has_pallas_tpu and jax_backend in ("tpu"):
-            return Platform.PALLAS
-        if has_pallas_gpu and jax_backend in ("gpu"):
-            return Platform.PALLAS
+    best_priority: dict[Platform, int] = {}
+    for spec in specs:
+        if spec.platform not in _GPU_AUTO_PLATFORMS:
+            continue
+        if spec.backend not in (Backend.GPU, Backend.ANY):
+            continue
+        if spec.priority < 0:
+            continue
+        if not _is_gpu_platform_available(spec.platform, is_nvidia=is_nvidia):
+            continue
+        prev = best_priority.get(spec.platform)
+        if prev is None or spec.priority > prev:
+            best_priority[spec.platform] = spec.priority
 
-    if has_pallas_tpu and jax_backend in ("tpu"):
-        return Platform.PALLAS
-
-    if prefer_cute and is_nvidia and has_cute and jax_backend in ("gpu", "cuda"):
+    if prefer_cute and Platform.CUTE in best_priority:
         return Platform.CUTE
 
-    if prefer_cuda and is_nvidia and has_cuda and jax_backend in ("gpu", "cuda"):
+    if prefer_cuda and Platform.CUDA in best_priority:
         return Platform.CUDA
 
-    if prefer_triton and has_triton and jax_backend in ("gpu", "cuda"):
+    if prefer_triton and Platform.TRITON in best_priority:
         return Platform.TRITON
 
-    if prefer_tilelang and has_tilelang and jax_backend in ("gpu", "cuda"):
+    if prefer_tilelang and Platform.TILELANG in best_priority:
         return Platform.TILELANG
 
-    if is_nvidia and has_cute and jax_backend in ("gpu", "cuda"):
-        return Platform.CUTE
+    if not best_priority:
+        return Platform.XLA
 
-    if is_nvidia and has_cuda and jax_backend in ("gpu", "cuda"):
-        return Platform.CUDA
-
-    if has_triton and jax_backend in ("gpu", "cuda"):
-        return Platform.TRITON
+    max_priority = max(best_priority.values())
+    for candidate in _GPU_AUTO_PLATFORMS:
+        if best_priority.get(candidate) == max_priority:
+            return candidate
 
     return Platform.XLA
 

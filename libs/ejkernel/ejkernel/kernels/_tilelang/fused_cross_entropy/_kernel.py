@@ -32,8 +32,6 @@ skipped: loss is set to zero, the entire dlogits row is zeroed, and the
 target lookup is clamped to a safe index.
 """
 
-from __future__ import annotations
-
 import jax.numpy as jnp
 import tilelang.language as T
 
@@ -154,46 +152,54 @@ def make_ce_fwd_only_prim_func(
     label_smoothing: float = 0.0,
     z_loss: float = 0.0,
     block_m: int = 1,
-    threads: int = 128,
+    threads: int = 256,
+    num_stages: int = 1,
 ):
     """Build the lean cross-entropy forward (loss + lse residual) ``@T.prim_func``.
 
     Supports:
       * **Label smoothing** (``label_smoothing``) - uses the EasyDeL
         smoothed-target encoding: ``p[target] = 1 - α``,
-        ``p[v ≠ target] = α / (V - 1)``. The loss becomes
-        ``lse - (1-α-α/(V-1)) · target_logit - α/(V-1) · sum_v logits[v]
-        - normalising_constant``.
+        ``p[v ≠ target] = α / (V - 1)``.
       * **z-loss regularisation** (``z_loss``) - adds ``z_loss · lse²``
         to the loss (matches ``cross_entropy_with_logits`` z-loss).
 
-    Restructured per TileLang's ``online_softmax`` example:
-      * Grid: ``ceildiv(N, block_m)`` CTAs, each handling ``block_m`` rows.
-      * 2D fragments ``(block_m, block_v)`` so ``T.reduce_*(..., dim=1)``
-        gives per-row results in one call.
-      * SMEM tile + ``T.copy`` for vectorised HBM→SMEM transfer
-        (cp.async, ~2x effective bandwidth vs scalar loads).
-      * Inline online softmax:
-        ``lse[i] = max_x[i]*log2e + log2(exp2(lse[i] - max_x[i]*log2e) + sum_exp[i])`` -
-        works in log2 space for fast exp2/log2 SFU instructions.
-      * ``T.Serial`` (not ``T.Pipelined``) for the chunk loop - TileLang
-        pipelines vectorised ``T.copy`` automatically via cp.async without
-        IR-level unrolling, so compile-time RAM stays bounded.
+    Optimised for Blackwell B300 / Hopper HBM bandwidth:
+      * **Zero SMEM & zero barriers inside the vocab loop**: each of the
+        ``threads`` threads (default 256) streams ``VEC`` contiguous elements
+        per step (8 bf16/fp16 or 4 fp32 = 16 B = one coalesced 128-bit
+        ``LDG.E.128`` per thread -> 4 KB/step across 256 threads) directly
+        into per-thread registers and maintains private associative online
+        softmax ``(m_cur, s_cur, a_cur[, sl_cur])`` across all vocab chunks.
+      * **Single final CTA reduction**: merges the 256 thread states once per
+        row after the vocab loop finishes (cutting cross-thread reductions
+        from ``3 * ceildiv(V, BV)`` = 192 down to 3).
+      * Low register footprint (~22 regs/thread) + 3 KB epilogue SMEM -> full
+        SM occupancy and near-roofline HBM read bandwidth.
 
-    Output contract: ``(Loss[N] fp32, Lse[N] fp32)``. Loss already absorbs
-    label-smoothing + z-loss + per-row weight. ``Lse`` is saved for the
-    backward kernel (needed both for ``softmax = exp(logits - lse)`` and
-    for the z-loss gradient term).
+    Output contract: ``(Loss[N] fp32, Lse[N] fp32, Correct[N] fp32)``.
     """
     import math
 
+    del block_v, num_stages
     ts = _dtype_str(dtype)
     accum = "float32"
-    N, V = num_rows, vocab_size
-    BV = block_v
-    BM = block_m
+    N, V = int(num_rows), int(vocab_size)
+    BM = max(1, int(block_m))
+    THREADS = max(32, int(threads))
+    VEC = 8 if ts in ("bfloat16", "float16") else 4
+    CHUNK_V = THREADS * VEC
+    NUM_FULL_CHUNKS = V // CHUNK_V
+    NUM_CHUNK_PAIRS = NUM_FULL_CHUNKS // 2
+    HAS_ODD_FULL_CHUNK = (NUM_FULL_CHUNKS % 2) != 0
+    ODD_CHUNK_START = NUM_CHUNK_PAIRS * 2 * CHUNK_V
+    REM_START = NUM_FULL_CHUNKS * CHUNK_V
+    HAS_REM = (V % CHUNK_V) != 0
+    V_VEC_ALIGNED = (V % VEC) == 0
+
     scale = 1.4426950408889634
     inv_scale = 1.0 / scale
+    use_fp32_argmax = V <= 16_777_216
 
     label_smoothing = float(label_smoothing)
     z_loss = float(z_loss)
@@ -208,111 +214,6 @@ def make_ce_fwd_only_prim_func(
         normalizing_constant = 0.0
     needs_sum_logits = label_smoothing > 0.0
 
-    if needs_sum_logits:
-
-        @T.prim_func
-        def ce_fwd_smoothed(
-            Logits: T.Tensor((N, V), ts),
-            Targets: T.Tensor((N,), "int32"),
-            Weights: T.Tensor((N,), accum),
-            Loss: T.Tensor((N,), accum),
-            Lse: T.Tensor((N,), accum),
-            Correct: T.Tensor((N,), accum),
-        ):
-            with T.Kernel(T.ceildiv(N, BM), threads=threads) as bx:
-                x_smem = T.alloc_shared((BM, BV), ts)
-                x_local = T.alloc_fragment((BM, BV), accum)
-                exp_x = T.alloc_fragment((BM, BV), accum)
-                x_safe = T.alloc_fragment((BM, BV), accum)
-                arg_candidate = T.alloc_fragment((BM, BV), "int32")
-                max_x = T.alloc_fragment((BM,), accum)
-                sum_exp = T.alloc_fragment((BM,), accum)
-                sum_logits_chunk = T.alloc_fragment((BM,), accum)
-                chunk_argmax = T.alloc_fragment((BM,), "int32")
-                lse_log2 = T.alloc_fragment((BM,), accum)
-                sum_logits = T.alloc_fragment((BM,), accum)
-                running_max = T.alloc_fragment((BM,), accum)
-                running_argmax = T.alloc_fragment((BM,), "int32")
-                w_local = T.alloc_fragment((BM,), accum)
-                block_active = T.alloc_fragment((1,), accum)
-                for i in T.Parallel(BM):
-                    row = bx * BM + i
-                    w_local[i] = T.if_then_else(row < N, T.abs(Weights[row]), 0.0)
-                T.reduce_sum(w_local, block_active, dim=0, clear=True)
-
-                with T.If(block_active[0] > 0.0):
-                    with T.Then():
-                        T.fill(lse_log2, -T.infinity(accum))
-                        T.fill(sum_logits, 0.0)
-                        T.fill(running_max, -T.infinity(accum))
-                        T.fill(running_argmax, 0)
-
-                        for k in T.serial(T.ceildiv(V, BV)):
-                            T.copy(Logits[bx * BM, k * BV], x_smem)
-                            for i, j in T.Parallel(BM, BV):
-                                v_idx = k * BV + j
-                                x_local[i, j] = T.if_then_else(
-                                    v_idx < V,
-                                    T.Cast(accum, x_smem[i, j]),
-                                    -T.infinity(accum),
-                                )
-                            T.reduce_max(x_local, max_x, dim=1, clear=True)
-                            for i, j in T.Parallel(BM, BV):
-                                exp_x[i, j] = T.exp2(x_local[i, j] * scale - max_x[i] * scale)
-                            T.reduce_sum(exp_x, sum_exp, dim=1, clear=True)
-                            for i in T.Parallel(BM):
-                                lse_log2[i] = max_x[i] * scale + T.log2(
-                                    T.exp2(lse_log2[i] - max_x[i] * scale) + sum_exp[i]
-                                )
-                            for i, j in T.Parallel(BM, BV):
-                                v_idx = k * BV + j
-                                arg_candidate[i, j] = T.if_then_else(
-                                    (v_idx < V) & (x_local[i, j] >= max_x[i]),
-                                    v_idx,
-                                    V,
-                                )
-                            T.reduce_min(arg_candidate, chunk_argmax, dim=1, clear=True)
-                            for i in T.Parallel(BM):
-                                running_argmax[i] = T.if_then_else(
-                                    max_x[i] > running_max[i], chunk_argmax[i], running_argmax[i]
-                                )
-                                running_max[i] = T.max(running_max[i], max_x[i])
-                            for i, j in T.Parallel(BM, BV):
-                                v_idx = k * BV + j
-                                x_safe[i, j] = T.if_then_else(v_idx < V, x_local[i, j], 0.0)
-                            T.reduce_sum(x_safe, sum_logits_chunk, dim=1, clear=True)
-                            for i in T.Parallel(BM):
-                                sum_logits[i] = sum_logits[i] + sum_logits_chunk[i]
-
-                        for i in T.Parallel(BM):
-                            row = bx * BM + i
-                            if row < N:
-                                target = T.Cast("int32", Targets[row])
-                                weight = Weights[row]
-                                valid = T.if_then_else((target != ignore_index) & (weight != 0.0), 1.0, 0.0)
-                                safe_t = T.if_then_else((target >= 0) & (target < V), target, 0)
-                                target_logit = T.Cast(accum, Logits[row, safe_t])
-                                lse_nat = lse_log2[i] * inv_scale
-                                base = (
-                                    lse_nat
-                                    - eff_target_w * target_logit
-                                    - low_conf * sum_logits[i]
-                                    - normalizing_constant
-                                )
-                                z_term = z_loss * lse_nat * lse_nat
-                                Loss[row] = valid * weight * (base + z_term)
-                                Lse[row] = lse_nat
-                                Correct[row] = valid * T.if_then_else(running_argmax[i] == target, 1.0, 0.0)
-                    with T.Else():
-                        for i in T.Parallel(BM):
-                            row = bx * BM + i
-                            if row < N:
-                                Loss[row] = 0.0
-                                Lse[row] = 0.0
-                                Correct[row] = 0.0
-
-        return ce_fwd_smoothed
-
     @T.prim_func
     def ce_fwd(
         Logits: T.Tensor((N, V), ts),
@@ -322,80 +223,225 @@ def make_ce_fwd_only_prim_func(
         Lse: T.Tensor((N,), accum),
         Correct: T.Tensor((N,), accum),
     ):
-        with T.Kernel(T.ceildiv(N, BM), threads=threads) as bx:
-            x_smem = T.alloc_shared((BM, BV), ts)
-            x_local = T.alloc_fragment((BM, BV), accum)
-            exp_x = T.alloc_fragment((BM, BV), accum)
-            arg_candidate = T.alloc_fragment((BM, BV), "int32")
-            max_x = T.alloc_fragment((BM,), accum)
-            sum_exp = T.alloc_fragment((BM,), accum)
-            chunk_argmax = T.alloc_fragment((BM,), "int32")
-            lse_log2 = T.alloc_fragment((BM,), accum)
-            running_max = T.alloc_fragment((BM,), accum)
-            running_argmax = T.alloc_fragment((BM,), "int32")
-            w_local = T.alloc_fragment((BM,), accum)
-            block_active = T.alloc_fragment((1,), accum)
-            for i in T.Parallel(BM):
-                row = bx * BM + i
-                w_local[i] = T.if_then_else(row < N, T.abs(Weights[row]), 0.0)
-            T.reduce_sum(w_local, block_active, dim=0, clear=True)
+        with T.Kernel(T.ceildiv(N, BM), threads=THREADS) as bx:
+            tid = T.get_thread_binding(0)
+            t_max_s = T.alloc_shared((THREADS,), accum)
+            t_sum_s = T.alloc_shared((THREADS,), accum)
+            if use_fp32_argmax:
+                t_arg_s = T.alloc_shared((THREADS,), accum)
+                t_arg_f = T.alloc_fragment((THREADS,), accum)
+                g_arg = T.alloc_fragment((1,), accum)
+            else:
+                t_arg_s = T.alloc_shared((THREADS,), "int32")
+                t_arg_f = T.alloc_fragment((THREADS,), "int32")
+                g_arg = T.alloc_fragment((1,), "int32")
+            if needs_sum_logits:
+                t_sum_l_s = T.alloc_shared((THREADS,), accum)
+                t_sum_l_f = T.alloc_fragment((THREADS,), accum)
+                g_sum_l = T.alloc_fragment((1,), accum)
 
-            with T.If(block_active[0] > 0.0):
-                with T.Then():
-                    T.fill(lse_log2, -T.infinity(accum))
-                    T.fill(running_max, -T.infinity(accum))
-                    T.fill(running_argmax, 0)
+            t_max_f = T.alloc_fragment((THREADS,), accum)
+            t_sum_f = T.alloc_fragment((THREADS,), accum)
+            g_max = T.alloc_fragment((1,), accum)
+            g_sum = T.alloc_fragment((1,), accum)
 
-                    for k in T.serial(T.ceildiv(V, BV)):
-                        T.copy(Logits[bx * BM, k * BV], x_smem)
-                        for i, j in T.Parallel(BM, BV):
-                            v_idx = k * BV + j
-                            x_local[i, j] = T.if_then_else(
-                                v_idx < V,
-                                T.Cast(accum, x_smem[i, j]),
-                                -T.infinity(accum),
-                            )
-                        T.reduce_max(x_local, max_x, dim=1, clear=True)
-                        for i, j in T.Parallel(BM, BV):
-                            exp_x[i, j] = T.exp2(x_local[i, j] * scale - max_x[i] * scale)
-                        T.reduce_sum(exp_x, sum_exp, dim=1, clear=True)
-                        for i in T.Parallel(BM):
-                            lse_log2[i] = max_x[i] * scale + T.log2(T.exp2(lse_log2[i] - max_x[i] * scale) + sum_exp[i])
-                        for i, j in T.Parallel(BM, BV):
-                            v_idx = k * BV + j
-                            arg_candidate[i, j] = T.if_then_else(
-                                (v_idx < V) & (x_local[i, j] >= max_x[i]),
-                                v_idx,
-                                V,
-                            )
-                        T.reduce_min(arg_candidate, chunk_argmax, dim=1, clear=True)
-                        for i in T.Parallel(BM):
-                            running_argmax[i] = T.if_then_else(
-                                max_x[i] > running_max[i], chunk_argmax[i], running_argmax[i]
-                            )
-                            running_max[i] = T.max(running_max[i], max_x[i])
+            x_loc = T.alloc_local((VEC,), ts)
+            x_f32 = T.alloc_local((VEC,), accum)
+            if NUM_CHUNK_PAIRS > 0:
+                x_loc1 = T.alloc_local((VEC,), ts)
+                x_f32_1 = T.alloc_local((VEC,), accum)
 
-                    for i in T.Parallel(BM):
-                        row = bx * BM + i
-                        if row < N:
-                            target = T.Cast("int32", Targets[row])
-                            weight = Weights[row]
-                            valid = T.if_then_else((target != ignore_index) & (weight != 0.0), 1.0, 0.0)
-                            safe_t = T.if_then_else((target >= 0) & (target < V), target, 0)
-                            target_logit = T.Cast(accum, Logits[row, safe_t])
-                            lse_nat = lse_log2[i] * inv_scale
-                            base = lse_nat - target_logit
-                            z_term = z_loss * lse_nat * lse_nat
-                            Loss[row] = valid * weight * (base + z_term)
-                            Lse[row] = lse_nat
-                            Correct[row] = valid * T.if_then_else(running_argmax[i] == target, 1.0, 0.0)
-                with T.Else():
-                    for i in T.Parallel(BM):
-                        row = bx * BM + i
-                        if row < N:
-                            Loss[row] = 0.0
-                            Lse[row] = 0.0
-                            Correct[row] = 0.0
+            m_cur = T.alloc_var(accum)
+            m_scaled = T.alloc_var(accum)
+            s_cur = T.alloc_var(accum)
+            a_cur = T.alloc_var("int32")
+            c_max = T.alloc_var(accum)
+            c_arg = T.alloc_var("int32")
+            if needs_sum_logits:
+                sl_cur = T.alloc_var(accum)
+
+            for m_i in T.serial(BM):
+                row = bx * BM + m_i
+                with T.If(row < N):
+                    with T.Then():
+                        w_row = Weights[row]
+                        with T.If(T.abs(w_row) > 0.0):
+                            with T.Then():
+                                m_cur = -T.infinity(accum)
+                                m_scaled = 0.0
+                                s_cur = 0.0
+                                a_cur = V
+                                if needs_sum_logits:
+                                    sl_cur = 0.0
+
+                                if NUM_CHUNK_PAIRS > 0:
+                                    for kp in T.serial(NUM_CHUNK_PAIRS):
+                                        base0 = (kp * 2) * CHUNK_V + tid * VEC
+                                        base1 = base0 + CHUNK_V
+                                        # Pair two 128-bit LDG.E.128 loads back-to-back to boost
+                                        # HBM3e MLP and halve online-softmax max-check overhead.
+                                        if V_VEC_ALIGNED:
+                                            for u in T.vectorized(VEC):
+                                                x_loc[u] = Logits[row, base0 + u]
+                                            for u in T.vectorized(VEC):
+                                                x_loc1[u] = Logits[row, base1 + u]
+                                        else:
+                                            for u in T.unroll(VEC):
+                                                x_loc[u] = Logits[row, base0 + u]
+                                            for u in T.unroll(VEC):
+                                                x_loc1[u] = Logits[row, base1 + u]
+
+                                        c_max = -T.infinity(accum)
+                                        c_arg = V
+                                        for u in T.unroll(VEC):
+                                            xv = T.Cast(accum, x_loc[u])
+                                            x_f32[u] = xv
+                                            if needs_sum_logits:
+                                                sl_cur = sl_cur + xv
+                                            better = xv > c_max
+                                            c_arg = T.if_then_else(better, base0 + u, c_arg)
+                                            c_max = T.max(c_max, xv)
+                                        for u in T.unroll(VEC):
+                                            xv = T.Cast(accum, x_loc1[u])
+                                            x_f32_1[u] = xv
+                                            if needs_sum_logits:
+                                                sl_cur = sl_cur + xv
+                                            better = xv > c_max
+                                            c_arg = T.if_then_else(better, base1 + u, c_arg)
+                                            c_max = T.max(c_max, xv)
+
+                                        with T.If(c_max > -3.0e38):
+                                            with T.Then():
+                                                # Skip SFU exp2 rescaling when chunk max <= running max.
+                                                with T.If(c_max > m_cur):
+                                                    with T.Then():
+                                                        alpha = T.if_then_else(
+                                                            m_cur > -3.0e38, T.exp2((m_cur - c_max) * scale), 0.0
+                                                        )
+                                                        s_cur = s_cur * alpha
+                                                        m_cur = c_max
+                                                        m_scaled = c_max * scale
+                                                        a_cur = c_arg
+                                                for u in T.unroll(VEC):
+                                                    s_cur = s_cur + T.exp2(x_f32[u] * scale - m_scaled)
+                                                for u in T.unroll(VEC):
+                                                    s_cur = s_cur + T.exp2(x_f32_1[u] * scale - m_scaled)
+
+                                if HAS_ODD_FULL_CHUNK:
+                                    base = ODD_CHUNK_START + tid * VEC
+                                    if V_VEC_ALIGNED:
+                                        for u in T.vectorized(VEC):
+                                            x_loc[u] = Logits[row, base + u]
+                                    else:
+                                        for u in T.unroll(VEC):
+                                            x_loc[u] = Logits[row, base + u]
+
+                                    c_max = -T.infinity(accum)
+                                    c_arg = V
+                                    for u in T.unroll(VEC):
+                                        xv = T.Cast(accum, x_loc[u])
+                                        x_f32[u] = xv
+                                        if needs_sum_logits:
+                                            sl_cur = sl_cur + xv
+                                        better = xv > c_max
+                                        c_arg = T.if_then_else(better, base + u, c_arg)
+                                        c_max = T.max(c_max, xv)
+
+                                    with T.If(c_max > -3.0e38):
+                                        with T.Then():
+                                            with T.If(c_max > m_cur):
+                                                with T.Then():
+                                                    alpha = T.if_then_else(
+                                                        m_cur > -3.0e38, T.exp2((m_cur - c_max) * scale), 0.0
+                                                    )
+                                                    s_cur = s_cur * alpha
+                                                    m_cur = c_max
+                                                    m_scaled = c_max * scale
+                                                    a_cur = c_arg
+                                            for u in T.unroll(VEC):
+                                                s_cur = s_cur + T.exp2(x_f32[u] * scale - m_scaled)
+
+                                if HAS_REM:
+                                    rem_base = REM_START + tid * VEC
+                                    for u in T.unroll(VEC):
+                                        v_idx = rem_base + u
+                                        if v_idx < V:
+                                            xv = T.Cast(accum, Logits[row, v_idx])
+                                            if needs_sum_logits:
+                                                sl_cur = sl_cur + xv
+                                            if xv > -3.0e38:
+                                                m_new = T.max(m_cur, xv)
+                                                a_cur = T.if_then_else(xv > m_cur, v_idx, a_cur)
+                                                alpha = T.if_then_else(
+                                                    m_cur > -3.0e38, T.exp2((m_cur - m_new) * scale), 0.0
+                                                )
+                                                s_cur = s_cur * alpha + T.exp2((xv - m_new) * scale)
+                                                m_cur = m_new
+
+                                t_max_s[tid] = m_cur
+                                t_sum_s[tid] = s_cur
+                                if use_fp32_argmax:
+                                    t_arg_s[tid] = T.Cast(accum, a_cur)
+                                else:
+                                    t_arg_s[tid] = a_cur
+                                if needs_sum_logits:
+                                    t_sum_l_s[tid] = sl_cur
+                                T.sync_threads()
+
+                                for i in T.Parallel(THREADS):
+                                    t_max_f[i] = t_max_s[i]
+                                T.reduce_max(t_max_f, g_max, dim=0, clear=True)
+
+                                for i in T.Parallel(THREADS):
+                                    mi = t_max_s[i]
+                                    si = t_sum_s[i]
+                                    t_sum_f[i] = T.if_then_else(mi > -3.0e38, si * T.exp2((mi - g_max[0]) * scale), 0.0)
+                                T.reduce_sum(t_sum_f, g_sum, dim=0, clear=True)
+
+                                for i in T.Parallel(THREADS):
+                                    mi = t_max_s[i]
+                                    if use_fp32_argmax:
+                                        t_arg_f[i] = T.if_then_else(mi >= g_max[0], t_arg_s[i], T.Cast(accum, V))
+                                    else:
+                                        t_arg_f[i] = T.if_then_else(mi >= g_max[0], t_arg_s[i], V)
+                                T.reduce_min(t_arg_f, g_arg, dim=0, clear=True)
+
+                                if needs_sum_logits:
+                                    for i in T.Parallel(THREADS):
+                                        t_sum_l_f[i] = t_sum_l_s[i]
+                                    T.reduce_sum(t_sum_l_f, g_sum_l, dim=0, clear=True)
+
+                                if tid == 0:
+                                    target = T.Cast("int32", Targets[row])
+                                    valid = T.if_then_else((target != ignore_index) & (w_row != 0.0), 1.0, 0.0)
+                                    safe_t = T.if_then_else((target >= 0) & (target < V), target, 0)
+                                    target_logit = T.Cast(accum, Logits[row, safe_t])
+                                    lse_nat = g_max[0] + T.log2(g_sum[0]) * inv_scale
+                                    if needs_sum_logits:
+                                        base_loss = (
+                                            lse_nat
+                                            - eff_target_w * target_logit
+                                            - low_conf * g_sum_l[0]
+                                            - normalizing_constant
+                                        )
+                                    else:
+                                        base_loss = lse_nat - target_logit
+                                    z_term = z_loss * lse_nat * lse_nat
+                                    Loss[row] = valid * w_row * (base_loss + z_term)
+                                    Lse[row] = lse_nat
+                                    if use_fp32_argmax:
+                                        pred_id = T.Cast("int32", g_arg[0])
+                                    else:
+                                        pred_id = g_arg[0]
+                                    Correct[row] = valid * T.if_then_else(pred_id == target, 1.0, 0.0)
+
+                                if BM > 1:
+                                    T.sync_threads()
+                            with T.Else():
+                                if tid == 0:
+                                    Loss[row] = 0.0
+                                    Lse[row] = 0.0
+                                    Correct[row] = 0.0
 
     return ce_fwd
 
@@ -410,7 +456,7 @@ def make_ce_bwd_prim_func(
     label_smoothing: float = 0.0,
     z_loss: float = 0.0,
     block_m: int = 1,
-    threads: int = 128,
+    threads: int = 256,
 ):
     """Build the cross-entropy backward (``dlogits``) ``@T.prim_func``.
 
@@ -418,23 +464,52 @@ def make_ce_bwd_prim_func(
     ``DLogits = weight * dy * (z_mult · softmax - low_conf - eff_target_w · onehot)``
     where ``z_mult = 1 + 2·z_loss·lse`` and ``softmax[v] = exp(logits[v] - lse)``.
 
-    For ``label_smoothing == 0`` and ``z_loss == 0`` this collapses to
-    the classic ``factor · (softmax - onehot)`` writer; the extra terms
-    add 2 fma's per element with no extra HBM.
-
-    Grid: ``(ceildiv(V, BV), ceildiv(N, BM))`` - each CTA writes one
-    ``(BM rows, BV cols)`` slab of ``DLogits``.  Vectorised HBM I/O via
-    ``T.alloc_shared`` + ``T.copy`` (cp.async on Hopper).
+    Optimised for Blackwell B300 / Hopper HBM bandwidth:
+      * **Zero SMEM & zero CTA barriers**: streams ``VEC`` contiguous elements
+        per thread (8 bf16/fp16 or 4 fp32 = 16 B) directly from HBM via 128-bit
+        ``LDG.E.128`` -> registers -> ``T.exp2`` -> 128-bit ``STG.E.128``.
+      * Groups ``chunks_per_cta`` vocab tiles per CTA (8 tiles of 2048 = 16K
+        vocab elements for ``V=131072``) so per-row metadata is loaded once per
+        16K elements while keeping ~32K active CTAs for full SM saturation.
+      * Skips ``Logits`` reads altogether for masked/zero-weight rows, writing
+        zeros via 128-bit ``STG.E.128``.
     """
+    del block_v
     ts = _dtype_str(dtype)
     accum = "float32"
-    N, V = num_rows, vocab_size
-    BV = block_v
-    BM = block_m
+    N, V = int(num_rows), int(vocab_size)
+    BM = max(1, int(block_m))
+    THREADS = max(32, int(threads))
+    VEC = 8 if ts in ("bfloat16", "float16") else 4
+    CHUNK_V = THREADS * VEC
+    V_VEC_ALIGNED = (V % VEC) == 0
+    V_CHUNK_ALIGNED = (V % CHUNK_V) == 0
+    NUM_V_TILES = (V + CHUNK_V - 1) // CHUNK_V
     scale = 1.4426950408889634
+
+    chunks_per_cta = 1
+    if NUM_V_TILES >= 32:
+        for cand in (8, 4, 2):
+            if NUM_V_TILES % cand == 0:
+                chunks_per_cta = cand
+                break
+        else:
+            chunks_per_cta = 4
+    elif NUM_V_TILES >= 8:
+        for cand in (4, 2):
+            if NUM_V_TILES % cand == 0:
+                chunks_per_cta = cand
+                break
+    grid_v = (NUM_V_TILES + chunks_per_cta - 1) // chunks_per_cta
+    exact_v_groups = (NUM_V_TILES % chunks_per_cta) == 0
+    aligned_fast_path = exact_v_groups and V_CHUNK_ALIGNED and V_VEC_ALIGNED
+    pair_fast_path = aligned_fast_path and ((chunks_per_cta % 2) == 0)
+    num_chunk_pairs = chunks_per_cta // 2
+    cta_v_span = chunks_per_cta * CHUNK_V
 
     label_smoothing = float(label_smoothing)
     z_loss = float(z_loss)
+    has_extra_terms = (label_smoothing > 0.0) or (z_loss > 0.0)
     confidence = 1.0 - label_smoothing
     low_conf = (label_smoothing / (V - 1)) if V > 1 and label_smoothing > 0.0 else 0.0
     eff_target_w = confidence - low_conf
@@ -448,62 +523,202 @@ def make_ce_bwd_prim_func(
         DY: T.Tensor((N,), accum),
         DLogits: T.Tensor((N, V), ts),
     ):
-        with T.Kernel(T.ceildiv(V, BV), T.ceildiv(N, BM), threads=threads) as (vx, bx):
-            x_smem = T.alloc_shared((BM, BV), ts)
-            y_smem = T.alloc_shared((BM, BV), ts)
-            x_local = T.alloc_fragment((BM, BV), accum)
-            factor = T.alloc_fragment((BM,), accum)
-            z_mult = T.alloc_fragment((BM,), accum)
-            lse_local = T.alloc_fragment((BM,), accum)
-            safe_t = T.alloc_fragment((BM,), "int32")
-            in_bounds = T.alloc_fragment((BM,), accum)
+        with T.Kernel(grid_v, T.ceildiv(N, BM), threads=THREADS) as (vg, bx):
+            tid = T.get_thread_binding(0)
+            x_loc = T.alloc_local((VEC,), ts)
+            y_loc = T.alloc_local((VEC,), ts)
+            if pair_fast_path:
+                x_loc1 = T.alloc_local((VEC,), ts)
+                y_loc1 = T.alloc_local((VEC,), ts)
+            cta_v_start = vg * cta_v_span
+            cta_v_end = cta_v_start + cta_v_span
 
-            w_local = T.alloc_fragment((BM,), accum)
-            block_active = T.alloc_fragment((1,), accum)
-            for i in T.Parallel(BM):
-                row = bx * BM + i
-                w_local[i] = T.if_then_else(row < N, T.abs(Weights[row]), 0.0)
-            T.reduce_sum(w_local, block_active, dim=0, clear=True)
+            for m_i in T.serial(BM):
+                row = bx * BM + m_i
+                with T.If(row < N):
+                    with T.Then():
+                        target = T.Cast("int32", Targets[row])
+                        weight = Weights[row]
+                        dy = DY[row]
+                        valid = T.if_then_else((target != ignore_index) & (weight != 0.0), 1.0, 0.0)
+                        factor = valid * weight * dy
+                        safe_t = T.if_then_else((target >= 0) & (target < V), target, -1)
+                        lse_val = Lse[row]
+                        lse_scaled = lse_val * scale
+                        if has_extra_terms:
+                            z_mult = 1.0 + 2.0 * z_loss * lse_val
 
-            with T.If(block_active[0] > 0.0):
-                with T.Then():
-                    for i in T.Parallel(BM):
-                        row = bx * BM + i
-                        row_ok = T.if_then_else(row < N, 1.0, 0.0)
-                        in_bounds[i] = row_ok
-                        safe_row = T.if_then_else(row < N, row, 0)
-                        target = T.Cast("int32", Targets[safe_row])
-                        weight = Weights[safe_row]
-                        dy = DY[safe_row]
-                        valid = T.if_then_else(
-                            row_ok * T.if_then_else((target != ignore_index) & (weight != 0.0), 1.0, 0.0) > 0.5,
-                            1.0,
-                            0.0,
-                        )
-                        factor[i] = valid * weight * dy
-                        safe_t[i] = T.if_then_else((target >= 0) & (target < V), target, 0)
-                        lse_local[i] = Lse[safe_row]
-                        z_mult[i] = 1.0 + 2.0 * z_loss * lse_local[i]
-
-                    T.copy(Logits[bx * BM, vx * BV], x_smem)
-                    for i, j in T.Parallel(BM, BV):
-                        x_local[i, j] = T.Cast(accum, x_smem[i, j])
-
-                    for i, j in T.Parallel(BM, BV):
-                        v_idx = vx * BV + j
-                        prob = T.exp2((x_local[i, j] - lse_local[i]) * scale)
-                        onehot = T.if_then_else(v_idx == safe_t[i], 1.0, 0.0)
-                        in_v = T.if_then_else(v_idx < V, 1.0, 0.0)
-                        y_smem[i, j] = T.Cast(
-                            ts,
-                            factor[i] * in_v * (z_mult[i] * prob - low_conf - eff_target_w * onehot),
-                        )
-
-                    T.copy(y_smem, DLogits[bx * BM, vx * BV])
-                with T.Else():
-                    for i, j in T.Parallel(BM, BV):
-                        y_smem[i, j] = T.Cast(ts, 0.0)
-                    T.copy(y_smem, DLogits[bx * BM, vx * BV])
+                        with T.If(T.abs(factor) > 0.0):
+                            with T.Then():
+                                if pair_fast_path:
+                                    # CTA-uniform check: 7 of 8 CTAs at V=131072 do not contain safe_t,
+                                    # skipping all per-element v_idx==safe_t compares and subtractions.
+                                    with T.If((safe_t >= cta_v_start) & (safe_t < cta_v_end)):
+                                        with T.Then():
+                                            for cp in T.serial(num_chunk_pairs):
+                                                vx0 = vg * chunks_per_cta + cp * 2
+                                                base0 = vx0 * CHUNK_V + tid * VEC
+                                                base1 = base0 + CHUNK_V
+                                                for u in T.vectorized(VEC):
+                                                    x_loc[u] = Logits[row, base0 + u]
+                                                for u in T.vectorized(VEC):
+                                                    x_loc1[u] = Logits[row, base1 + u]
+                                                for u in T.unroll(VEC):
+                                                    v_idx = base0 + u
+                                                    prob = T.exp2(T.Cast(accum, x_loc[u]) * scale - lse_scaled)
+                                                    onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                    if has_extra_terms:
+                                                        grad_v = factor * (
+                                                            z_mult * prob - low_conf - eff_target_w * onehot
+                                                        )
+                                                    else:
+                                                        grad_v = factor * (prob - onehot)
+                                                    y_loc[u] = T.Cast(ts, grad_v)
+                                                for u in T.unroll(VEC):
+                                                    v_idx = base1 + u
+                                                    prob = T.exp2(T.Cast(accum, x_loc1[u]) * scale - lse_scaled)
+                                                    onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                    if has_extra_terms:
+                                                        grad_v = factor * (
+                                                            z_mult * prob - low_conf - eff_target_w * onehot
+                                                        )
+                                                    else:
+                                                        grad_v = factor * (prob - onehot)
+                                                    y_loc1[u] = T.Cast(ts, grad_v)
+                                                for u in T.vectorized(VEC):
+                                                    DLogits[row, base0 + u] = y_loc[u]
+                                                for u in T.vectorized(VEC):
+                                                    DLogits[row, base1 + u] = y_loc1[u]
+                                        with T.Else():
+                                            for cp in T.serial(num_chunk_pairs):
+                                                vx0 = vg * chunks_per_cta + cp * 2
+                                                base0 = vx0 * CHUNK_V + tid * VEC
+                                                base1 = base0 + CHUNK_V
+                                                for u in T.vectorized(VEC):
+                                                    x_loc[u] = Logits[row, base0 + u]
+                                                for u in T.vectorized(VEC):
+                                                    x_loc1[u] = Logits[row, base1 + u]
+                                                for u in T.unroll(VEC):
+                                                    prob = T.exp2(T.Cast(accum, x_loc[u]) * scale - lse_scaled)
+                                                    if has_extra_terms:
+                                                        grad_v = factor * (z_mult * prob - low_conf)
+                                                    else:
+                                                        grad_v = factor * prob
+                                                    y_loc[u] = T.Cast(ts, grad_v)
+                                                for u in T.unroll(VEC):
+                                                    prob = T.exp2(T.Cast(accum, x_loc1[u]) * scale - lse_scaled)
+                                                    if has_extra_terms:
+                                                        grad_v = factor * (z_mult * prob - low_conf)
+                                                    else:
+                                                        grad_v = factor * prob
+                                                    y_loc1[u] = T.Cast(ts, grad_v)
+                                                for u in T.vectorized(VEC):
+                                                    DLogits[row, base0 + u] = y_loc[u]
+                                                for u in T.vectorized(VEC):
+                                                    DLogits[row, base1 + u] = y_loc1[u]
+                                else:
+                                    for ci in T.serial(chunks_per_cta):
+                                        vx = vg * chunks_per_cta + ci
+                                        base = vx * CHUNK_V + tid * VEC
+                                        if aligned_fast_path:
+                                            for u in T.vectorized(VEC):
+                                                x_loc[u] = Logits[row, base + u]
+                                            for u in T.unroll(VEC):
+                                                v_idx = base + u
+                                                prob = T.exp2(T.Cast(accum, x_loc[u]) * scale - lse_scaled)
+                                                onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                if has_extra_terms:
+                                                    grad_v = factor * (z_mult * prob - low_conf - eff_target_w * onehot)
+                                                else:
+                                                    grad_v = factor * (prob - onehot)
+                                                y_loc[u] = T.Cast(ts, grad_v)
+                                            for u in T.vectorized(VEC):
+                                                DLogits[row, base + u] = y_loc[u]
+                                        else:
+                                            if V_VEC_ALIGNED:
+                                                with T.If(base + VEC <= V):
+                                                    with T.Then():
+                                                        for u in T.vectorized(VEC):
+                                                            x_loc[u] = Logits[row, base + u]
+                                                        for u in T.unroll(VEC):
+                                                            v_idx = base + u
+                                                            prob = T.exp2(T.Cast(accum, x_loc[u]) * scale - lse_scaled)
+                                                            onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                            if has_extra_terms:
+                                                                grad_v = factor * (
+                                                                    z_mult * prob - low_conf - eff_target_w * onehot
+                                                                )
+                                                            else:
+                                                                grad_v = factor * (prob - onehot)
+                                                            y_loc[u] = T.Cast(ts, grad_v)
+                                                        for u in T.vectorized(VEC):
+                                                            DLogits[row, base + u] = y_loc[u]
+                                                    with T.Else():
+                                                        for u in T.unroll(VEC):
+                                                            v_idx = base + u
+                                                            if v_idx < V:
+                                                                prob = T.exp2(
+                                                                    T.Cast(accum, Logits[row, v_idx]) * scale
+                                                                    - lse_scaled
+                                                                )
+                                                                onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                                if has_extra_terms:
+                                                                    grad_v = factor * (
+                                                                        z_mult * prob - low_conf - eff_target_w * onehot
+                                                                    )
+                                                                else:
+                                                                    grad_v = factor * (prob - onehot)
+                                                                DLogits[row, v_idx] = T.Cast(ts, grad_v)
+                                            else:
+                                                for u in T.unroll(VEC):
+                                                    v_idx = base + u
+                                                    if v_idx < V:
+                                                        prob = T.exp2(
+                                                            T.Cast(accum, Logits[row, v_idx]) * scale - lse_scaled
+                                                        )
+                                                        onehot = T.if_then_else(v_idx == safe_t, 1.0, 0.0)
+                                                        if has_extra_terms:
+                                                            grad_v = factor * (
+                                                                z_mult * prob - low_conf - eff_target_w * onehot
+                                                            )
+                                                        else:
+                                                            grad_v = factor * (prob - onehot)
+                                                        DLogits[row, v_idx] = T.Cast(ts, grad_v)
+                            with T.Else():
+                                for u in T.unroll(VEC):
+                                    y_loc[u] = T.Cast(ts, 0.0)
+                                if pair_fast_path:
+                                    for cp in T.serial(num_chunk_pairs):
+                                        vx0 = vg * chunks_per_cta + cp * 2
+                                        base0 = vx0 * CHUNK_V + tid * VEC
+                                        base1 = base0 + CHUNK_V
+                                        for u in T.vectorized(VEC):
+                                            DLogits[row, base0 + u] = y_loc[u]
+                                        for u in T.vectorized(VEC):
+                                            DLogits[row, base1 + u] = y_loc[u]
+                                else:
+                                    for ci in T.serial(chunks_per_cta):
+                                        vx = vg * chunks_per_cta + ci
+                                        base = vx * CHUNK_V + tid * VEC
+                                        if aligned_fast_path:
+                                            for u in T.vectorized(VEC):
+                                                DLogits[row, base + u] = y_loc[u]
+                                        else:
+                                            if V_VEC_ALIGNED:
+                                                with T.If(base + VEC <= V):
+                                                    with T.Then():
+                                                        for u in T.vectorized(VEC):
+                                                            DLogits[row, base + u] = y_loc[u]
+                                                    with T.Else():
+                                                        for u in T.unroll(VEC):
+                                                            v_idx = base + u
+                                                            if v_idx < V:
+                                                                DLogits[row, v_idx] = T.Cast(ts, 0.0)
+                                            else:
+                                                for u in T.unroll(VEC):
+                                                    v_idx = base + u
+                                                    if v_idx < V:
+                                                        DLogits[row, v_idx] = T.Cast(ts, 0.0)
 
     return ce_bwd
 
@@ -517,6 +732,7 @@ def make_ce_fwd_dense_prim_func(
     z_loss: float = 0.0,
     block_m: int = 1,
     threads: int = 128,
+    num_stages: int = 2,
 ):
     """Dense-target cross-entropy forward.
 
@@ -525,21 +741,19 @@ def make_ce_fwd_dense_prim_func(
     softmax, manual one-hot with label smoothing, mixup/cutmix). Reads
     ``Logits`` + ``SoftTargets`` together and writes
     ``Loss[n] = weight[n] · (lse - Σ_v target[n,v] · logits[n,v] + z_loss · lse²)``.
-
-    Same chunked online-softmax structure as the sparse forward but
-    one extra chunk reduction per pass (``Σ p · x``), which adds one
-    full ``N·V`` read to HBM versus the sparse path. Use the sparse
-    fwd + ``label_smoothing`` for cases reducible to label smoothing -
-    this kernel is for genuinely soft distributions.
     """
     ts = _dtype_str(dtype)
     accum = "float32"
-    N, V = num_rows, vocab_size
-    BV = block_v
-    BM = block_m
+    N, V = int(num_rows), int(vocab_size)
+    BV = int(block_v)
+    BM = int(block_m)
     scale = 1.4426950408889634
     inv_scale = 1.0 / scale
     z_loss = float(z_loss)
+    num_chunks = (V + BV - 1) // BV
+    v_aligned = (V % BV) == 0
+    eff_stages = int(num_stages) if (num_chunks >= 2 and int(num_stages) >= 2) else 1
+    use_pipeline = eff_stages >= 2
 
     @T.prim_func
     def ce_fwd_dense(
@@ -553,50 +767,125 @@ def make_ce_fwd_dense_prim_func(
             x_smem = T.alloc_shared((BM, BV), ts)
             t_smem = T.alloc_shared((BM, BV), ts)
             x_local = T.alloc_fragment((BM, BV), accum)
-            exp_x = T.alloc_fragment((BM, BV), accum)
-            pt_x = T.alloc_fragment((BM, BV), accum)
             max_x = T.alloc_fragment((BM,), accum)
+            max_scaled = T.alloc_fragment((BM,), accum)
             sum_exp = T.alloc_fragment((BM,), accum)
             sum_pt_x = T.alloc_fragment((BM,), accum)
-            lse_log2 = T.alloc_fragment((BM,), accum)
+            running_max = T.alloc_fragment((BM,), accum)
+            running_sum = T.alloc_fragment((BM,), accum)
             inner = T.alloc_fragment((BM,), accum)
 
-            T.fill(lse_log2, -T.infinity(accum))
+            T.fill(running_max, -T.infinity(accum))
+            T.fill(running_sum, 0.0)
             T.fill(inner, 0.0)
 
-            for k in T.serial(T.ceildiv(V, BV)):
-                T.copy(Logits[bx * BM, k * BV], x_smem)
-                T.copy(SoftTargets[bx * BM, k * BV], t_smem)
-                for i, j in T.Parallel(BM, BV):
-                    v_idx = k * BV + j
-                    x_local[i, j] = T.if_then_else(
-                        v_idx < V,
-                        T.Cast(accum, x_smem[i, j]),
-                        -T.infinity(accum),
-                    )
-                T.reduce_max(x_local, max_x, dim=1, clear=True)
-                for i, j in T.Parallel(BM, BV):
-                    exp_x[i, j] = T.exp2(x_local[i, j] * scale - max_x[i] * scale)
-                T.reduce_sum(exp_x, sum_exp, dim=1, clear=True)
-                for i in T.Parallel(BM):
-                    lse_log2[i] = max_x[i] * scale + T.log2(T.exp2(lse_log2[i] - max_x[i] * scale) + sum_exp[i])
-                for i, j in T.Parallel(BM, BV):
-                    v_idx = k * BV + j
-                    pt_x[i, j] = T.if_then_else(
-                        v_idx < V,
-                        T.Cast(accum, t_smem[i, j]) * x_local[i, j],
-                        0.0,
-                    )
-                T.reduce_sum(pt_x, sum_pt_x, dim=1, clear=True)
-                for i in T.Parallel(BM):
-                    inner[i] = inner[i] + sum_pt_x[i]
+            if use_pipeline:
+                for k in T.Pipelined(num_chunks, num_stages=eff_stages):
+                    T.copy(Logits[bx * BM, k * BV], x_smem)
+                    T.copy(SoftTargets[bx * BM, k * BV], t_smem)
+                    if v_aligned:
+                        for i, j in T.Parallel(BM, BV):
+                            x_local[i, j] = T.Cast(accum, x_smem[i, j])
+                    else:
+                        for i, j in T.Parallel(BM, BV):
+                            v_idx = k * BV + j
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.Cast(accum, x_smem[i, j]),
+                                -T.infinity(accum),
+                            )
+                    T.reduce_max(x_local, max_x, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        m_prev_i = running_max[i]
+                        m_new_i = T.max(m_prev_i, max_x[i])
+                        alpha_i = T.if_then_else(m_prev_i > -3.0e38, T.exp2((m_prev_i - m_new_i) * scale), 0.0)
+                        running_sum[i] = running_sum[i] * alpha_i
+                        running_max[i] = m_new_i
+                        max_scaled[i] = m_new_i * scale
+                    if v_aligned:
+                        for i, j in T.Parallel(BM, BV):
+                            x_local[i, j] = T.exp2(x_local[i, j] * scale - max_scaled[i])
+                    else:
+                        for i, j in T.Parallel(BM, BV):
+                            v_idx = k * BV + j
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.exp2(x_local[i, j] * scale - max_scaled[i]),
+                                0.0,
+                            )
+                    T.reduce_sum(x_local, sum_exp, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        running_sum[i] = running_sum[i] + sum_exp[i]
+                    for i, j in T.Parallel(BM, BV):
+                        v_idx = k * BV + j
+                        if v_aligned:
+                            x_local[i, j] = T.Cast(accum, t_smem[i, j]) * T.Cast(accum, x_smem[i, j])
+                        else:
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.Cast(accum, t_smem[i, j]) * T.Cast(accum, x_smem[i, j]),
+                                0.0,
+                            )
+                    T.reduce_sum(x_local, sum_pt_x, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        inner[i] = inner[i] + sum_pt_x[i]
+            else:
+                for k in T.serial(num_chunks):
+                    T.copy(Logits[bx * BM, k * BV], x_smem)
+                    T.copy(SoftTargets[bx * BM, k * BV], t_smem)
+                    if v_aligned:
+                        for i, j in T.Parallel(BM, BV):
+                            x_local[i, j] = T.Cast(accum, x_smem[i, j])
+                    else:
+                        for i, j in T.Parallel(BM, BV):
+                            v_idx = k * BV + j
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.Cast(accum, x_smem[i, j]),
+                                -T.infinity(accum),
+                            )
+                    T.reduce_max(x_local, max_x, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        m_prev_i = running_max[i]
+                        m_new_i = T.max(m_prev_i, max_x[i])
+                        alpha_i = T.if_then_else(m_prev_i > -3.0e38, T.exp2((m_prev_i - m_new_i) * scale), 0.0)
+                        running_sum[i] = running_sum[i] * alpha_i
+                        running_max[i] = m_new_i
+                        max_scaled[i] = m_new_i * scale
+                    if v_aligned:
+                        for i, j in T.Parallel(BM, BV):
+                            x_local[i, j] = T.exp2(x_local[i, j] * scale - max_scaled[i])
+                    else:
+                        for i, j in T.Parallel(BM, BV):
+                            v_idx = k * BV + j
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.exp2(x_local[i, j] * scale - max_scaled[i]),
+                                0.0,
+                            )
+                    T.reduce_sum(x_local, sum_exp, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        running_sum[i] = running_sum[i] + sum_exp[i]
+                    for i, j in T.Parallel(BM, BV):
+                        v_idx = k * BV + j
+                        if v_aligned:
+                            x_local[i, j] = T.Cast(accum, t_smem[i, j]) * T.Cast(accum, x_smem[i, j])
+                        else:
+                            x_local[i, j] = T.if_then_else(
+                                v_idx < V,
+                                T.Cast(accum, t_smem[i, j]) * T.Cast(accum, x_smem[i, j]),
+                                0.0,
+                            )
+                    T.reduce_sum(x_local, sum_pt_x, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        inner[i] = inner[i] + sum_pt_x[i]
 
             for i in T.Parallel(BM):
                 row = bx * BM + i
                 if row < N:
                     weight = Weights[row]
                     valid = T.if_then_else(weight != 0.0, 1.0, 0.0)
-                    lse_nat = lse_log2[i] * inv_scale
+                    lse_nat = running_max[i] + T.log2(running_sum[i]) * inv_scale
                     base = lse_nat - inner[i]
                     z_term = z_loss * lse_nat * lse_nat
                     Loss[row] = valid * weight * (base + z_term)
@@ -621,19 +910,16 @@ def make_ce_bwd_dense_prim_func(
     ``factor = weight · dy``, ``z_mult = 1 + 2·z_loss·lse``,
     ``softmax[v] = exp(logits[v] - lse)``. Reads ``Logits`` and
     ``SoftTargets`` (2 N·V reads + 1 N·V write).
-
-    Row-per-CTA design (1D grid, inner ``T.serial`` over V chunks) -
-    the CE-style 2D grid trips TileLang's ThreadSync planner when the
-    compute pass mixes ``ts`` and ``accum`` dtype SMEM tiles. Same fix
-    we applied for the KL dstudent kernel.
     """
     ts = _dtype_str(dtype)
     accum = "float32"
-    N, V = num_rows, vocab_size
-    BV = block_v
-    BM = block_m
+    N, V = int(num_rows), int(vocab_size)
+    BV = int(block_v)
+    BM = int(block_m)
     scale = 1.4426950408889634
     z_loss = float(z_loss)
+    has_z_loss = z_loss > 0.0
+    v_aligned = (V % BV) == 0
 
     @T.prim_func
     def ce_bwd_dense(
@@ -648,11 +934,10 @@ def make_ce_bwd_dense_prim_func(
             x_smem = T.alloc_shared((BM, BV), ts)
             t_smem = T.alloc_shared((BM, BV), ts)
             y_smem = T.alloc_shared((BM, BV), ts)
-            x_local = T.alloc_fragment((BM, BV), accum)
-            t_local = T.alloc_fragment((BM, BV), accum)
             factor = T.alloc_fragment((BM,), accum)
-            z_mult = T.alloc_fragment((BM,), accum)
-            lse_local = T.alloc_fragment((BM,), accum)
+            lse_scaled = T.alloc_fragment((BM,), accum)
+            if has_z_loss:
+                z_mult = T.alloc_fragment((BM,), accum)
 
             for i in T.Parallel(BM):
                 row = bx * BM + i
@@ -666,23 +951,25 @@ def make_ce_bwd_dense_prim_func(
                     0.0,
                 )
                 factor[i] = valid * weight * dy
-                lse_local[i] = Lse[safe_row]
-                z_mult[i] = 1.0 + 2.0 * z_loss * lse_local[i]
+                lse_val = Lse[safe_row]
+                lse_scaled[i] = lse_val * scale
+                if has_z_loss:
+                    z_mult[i] = 1.0 + 2.0 * z_loss * lse_val
 
             for k in T.serial(T.ceildiv(V, BV)):
                 T.copy(Logits[bx * BM, k * BV], x_smem)
                 T.copy(SoftTargets[bx * BM, k * BV], t_smem)
                 for i, j in T.Parallel(BM, BV):
-                    x_local[i, j] = T.Cast(accum, x_smem[i, j])
-                    t_local[i, j] = T.Cast(accum, t_smem[i, j])
-                for i, j in T.Parallel(BM, BV):
                     v_idx = k * BV + j
-                    prob = T.exp2((x_local[i, j] - lse_local[i]) * scale)
-                    in_v = T.if_then_else(v_idx < V, 1.0, 0.0)
-                    y_smem[i, j] = T.Cast(
-                        ts,
-                        factor[i] * in_v * (z_mult[i] * prob - t_local[i, j]),
-                    )
+                    prob = T.exp2(T.Cast(accum, x_smem[i, j]) * scale - lse_scaled[i])
+                    t_val = T.Cast(accum, t_smem[i, j])
+                    if has_z_loss:
+                        grad_v = factor[i] * (z_mult[i] * prob - t_val)
+                    else:
+                        grad_v = factor[i] * (prob - t_val)
+                    if not v_aligned:
+                        grad_v = T.if_then_else(v_idx < V, grad_v, 0.0)
+                    y_smem[i, j] = T.Cast(ts, grad_v)
                 T.copy(y_smem, DLogits[bx * BM, k * BV])
 
     return ce_bwd_dense

@@ -34,6 +34,9 @@ must name distinct slots.
 from __future__ import annotations
 
 import typing as tp
+from dataclasses import replace
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
 import jax
@@ -41,13 +44,12 @@ from jax import numpy as jnp
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
-from ejkernel.kernels._pallas.tpu.ragged_kda_conv_decode._pallas_impl import unsupported_reason
-from ejkernel.kernels._registry import Backend, kernel_registry
-from ejkernel.modules.base import mesh_to_jax_mesh
-from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
-from ejkernel.ops.config.persistent import PersistentCache
-
-from ..base import detect_platform
+from ...callib._tilelang_ffi import has_tilelang_ffi_support
+from ...kernels import Backend, Platform, kernel_registry, triton
+from ...kernels._pallas.tpu.ragged_kda_conv_decode._pallas_impl import unsupported_reason
+from ...ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
+from ...ops.config.persistent import PersistentCache
+from ..base import detect_platform, mesh_to_jax_mesh
 from .configs import RaggedKDAConvDecodeConfig
 from .ragged_causal_conv1d import mesh_axis_size
 
@@ -69,13 +71,52 @@ def _dtype_name(dtype: tp.Any) -> str:
 
 
 class RaggedKDAConvDecode(Kernel[RaggedKDAConvDecodeConfig, tuple[Array, tuple[Array, Array, Array, Array]]]):
-    """Fused per-token KDA decode step with its causal convs (Pallas TPU; XLA reference)."""
+    """Fused per-token KDA decode step with its causal convs (Pallas TPU; TileLang/Triton GPU; XLA reference)."""
 
     version = "1"
 
     def __init__(self):
         """Initialize the operation under ``op_id="ragged_kda_conv_decode"``."""
         super().__init__(op_id="ragged_kda_conv_decode")
+
+    def _resolve_impl(self, cfg: RaggedKDAConvDecodeConfig):
+        """Resolve the registry implementation for ``cfg``, lazily loading GPU backends."""
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        gpu_allowed = cfg.backend in (Backend.ANY, Backend.GPU) and is_gpu
+        tl_module = "ejkernel.kernels._tilelang.ragged_kda_conv_decode"
+        tilelang_ok = gpu_allowed and has_tilelang_ffi_support() and find_spec(tl_module) is not None
+
+        if cfg.platform in (Platform.TILELANG, "tilelang"):
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                return kernel_registry.get(self.op_id, platform=Platform.TILELANG, backend=Backend.GPU)
+            if gpu_allowed and triton is not None:
+                import_module("ejkernel.kernels._triton.ragged_kda_conv_decode")
+                return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+            return kernel_registry.get(self.op_id, platform=Platform.XLA, backend=Backend.ANY)
+
+        if cfg.platform in (Platform.TRITON, "triton") and gpu_allowed and triton is not None:
+            import_module("ejkernel.kernels._triton.ragged_kda_conv_decode")
+            return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+
+        if cfg.platform in (None, "auto") and gpu_allowed:
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                return kernel_registry.get(self.op_id, platform=Platform.TILELANG, backend=Backend.GPU)
+            if triton is not None:
+                import_module("ejkernel.kernels._triton.ragged_kda_conv_decode")
+                return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+
+        platform = detect_platform(self.op_id, cfg.platform)
+        if platform in (Platform.TRITON, Platform.TILELANG):
+            platform = Platform.XLA
+        backend = Backend.ANY if platform == Platform.XLA else cfg.backend
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def get_impl(self, cfg: RaggedKDAConvDecodeConfig):
         """Resolve the registry implementation for the config's platform/backend.
@@ -86,8 +127,7 @@ class RaggedKDAConvDecode(Kernel[RaggedKDAConvDecodeConfig, tuple[Array, tuple[A
         Returns:
             The registered ``ragged_kda_conv_decode`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        return self._resolve_impl(cfg)
 
     def run(
         self,
@@ -104,7 +144,7 @@ class RaggedKDAConvDecode(Kernel[RaggedKDAConvDecodeConfig, tuple[Array, tuple[A
         *,
         conv_dtype: str | None = None,
         use_qk_l2norm: bool = True,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
         cfg: RaggedKDAConvDecodeConfig,
         **_,
     ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
@@ -169,7 +209,7 @@ class RaggedKDAConvDecode(Kernel[RaggedKDAConvDecodeConfig, tuple[Array, tuple[A
         *,
         conv_dtype: str | None = None,
         use_qk_l2norm: bool = True,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
         cfg: RaggedKDAConvDecodeConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[tp.Any, ...] | None = None,
@@ -232,11 +272,39 @@ class RaggedKDAConvDecode(Kernel[RaggedKDAConvDecodeConfig, tuple[Array, tuple[A
 
     def heuristic_cfg(self, inv: Invocation) -> RaggedKDAConvDecodeConfig:
         """Return the default config: blocks from the VMEM capacity, automatic platform."""
+        _ = inv
         return RaggedKDAConvDecodeConfig(block_tokens=0, platform="auto", backend="any")
+
+    def heuristic_cfg_gpu(self, inv: Invocation) -> RaggedKDAConvDecodeConfig:
+        """Return the GPU default config, preferring TileLang when available."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return RaggedKDAConvDecodeConfig(block_tokens=0, platform=requested, backend=backend)
+        if has_tilelang_ffi_support():
+            return RaggedKDAConvDecodeConfig(block_tokens=0, platform="tilelang", backend=Backend.GPU)
+        return RaggedKDAConvDecodeConfig(block_tokens=0, platform="auto", backend=Backend.GPU)
 
     def candidate_cfgs(self, inv: Invocation):
         """Return the candidate configs (the heuristic only; nothing is autotuned)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation):
+        """Return GPU candidate configs spanning TileLang, Triton, and XLA."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return [RaggedKDAConvDecodeConfig(block_tokens=0, platform=requested, backend=backend)]
+        return [
+            RaggedKDAConvDecodeConfig(block_tokens=0, platform="tilelang", backend=Backend.GPU),
+            RaggedKDAConvDecodeConfig(block_tokens=0, platform="triton", backend=Backend.GPU),
+            RaggedKDAConvDecodeConfig(block_tokens=0, platform="xla", backend=Backend.ANY),
+        ]
+
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
 
 _ragged_kda_conv_decode_executor: Executor = Executor(
@@ -268,7 +336,7 @@ def ragged_kda_conv_decode(
     *,
     conv_dtype: tp.Any = None,
     use_qk_l2norm: bool = True,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
     cfg: RaggedKDAConvDecodeConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[tp.Any, ...] | None = None,
@@ -290,7 +358,8 @@ def ragged_kda_conv_decode(
         token_init: ``[T]`` whether that slot's windows and state carry over (``False``: the row starts a request).
         conv_dtype: Dtype of the conv outputs fed to the recurrence (``None``: the query dtype).
         use_qk_l2norm: L2-normalise queries and keys.
-        platform: Optional platform override (``"xla"`` / ``"pallas"``).
+        platform: Optional platform override. Explicit ``"triton"`` requires a GPU, bfloat16 or float32 state,
+            distinct advancing slots, ``1 <= d_conv <= 8`` and ``K, V <= 128``. GPU auto continues to use XLA.
         cfg: Optional :class:`RaggedKDAConvDecodeConfig`.
         mesh: Optional mesh for ``shard_map`` execution over the head axis.
         in_specs: Ten input specs (see :meth:`RaggedKDAConvDecode.create_shard_map_wrapper`).
@@ -299,6 +368,12 @@ def ragged_kda_conv_decode(
     Returns:
         ``(out [T, H, V] fp32, (q_pool, k_pool, v_pool, recurrent_state))``.
     """
+    # The executor caches config overrides. Carry explicit GPU backend selection as a
+    # call argument instead so a later default call cannot inherit that choice.
+    if cfg is not None and (explicit := _normalize_cfg(cfg)).platform in (Platform.TRITON, Platform.TILELANG):
+        if platform is None:
+            platform = str(explicit.platform)
+        cfg = replace(explicit, platform="auto")
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _ragged_kda_conv_decode_executor(
         RaggedKDAConvDecode(),
@@ -388,6 +463,156 @@ def ragged_kda_conv_decode_unsupported_reason(
     )
 
 
+_TRITON_ACTIVATION_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
+_TRITON_STATE_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+
+
+def ragged_kda_conv_decode_triton_unsupported_reason(
+    query: tp.Any,
+    key: tp.Any,
+    value: tp.Any,
+    beta: tp.Any,
+    decay: tp.Any,
+    conv_weights: tp.Sequence[tp.Any],
+    conv_pools: tp.Sequence[tp.Any],
+    recurrent_state: tp.Any,
+    *,
+    conv_dtype: tp.Any = None,
+    mesh: object | None = None,
+    head_axis: object | None = None,
+) -> str | None:
+    """Why the opt-in Triton GPU kernel would not take this call, or ``None`` when it can.
+
+    Does not import or register the Triton backend; safe to call on any host or device.
+
+    Args:
+        query: ``[T, H*K]``.
+        key: ``[T, H*K]``.
+        value: ``[T, H*V]``.
+        beta: ``[T, H]``.
+        decay: ``[T, H, K]``.
+        conv_weights: ``(q, k, v)`` ``[dim, d_conv]``.
+        conv_pools: ``(q, k, v)`` ``[S, dim, d_conv]``.
+        recurrent_state: ``[S, H, K, V]``.
+        conv_dtype: Dtype of the conv outputs (``None``: the query dtype).
+        mesh: Mesh of the head split (or ``None``).
+        head_axis: Mesh axis name (or tuple of names) of the heads (or ``None``).
+
+    Returns:
+        A short reason, or ``None``.
+    """
+    shards = _head_shards(mesh, head_axis)
+    num_heads = int(beta.shape[-1])
+    if num_heads < 1:
+        return "num_heads must be positive"
+    if num_heads % shards:
+        return f"{num_heads} heads do not split over {shards} devices"
+    local_heads = num_heads // shards
+    num_tokens = int(query.shape[0])
+    num_slots = int(recurrent_state.shape[0])
+    if num_tokens < 1 or num_slots < 1:
+        return "num_tokens and num_slots must be positive"
+    head_dim = int(query.shape[-1]) // num_heads
+    v_dim = int(value.shape[-1]) // num_heads
+    if min(head_dim, v_dim) < 1 or max(head_dim, v_dim) > 128:
+        return f"head dimensions ({head_dim}, {v_dim}) must be in [1, 128]"
+    d_conv = int(conv_weights[0].shape[-1])
+    if d_conv < 1 or d_conv > 8:
+        return f"d_conv={d_conv} must be in [1, 8]"
+    if num_slots >= 2**31 or num_tokens * local_heads >= 2**31:
+        return "slot and token-head indices must fit in int32"
+    if jnp.dtype(recurrent_state.dtype) not in _TRITON_STATE_DTYPES:
+        return f"recurrent_state dtype {jnp.dtype(recurrent_state.dtype).name} is not bfloat16 or float32"
+    resolved_conv = jnp.dtype(query.dtype if conv_dtype is None else conv_dtype)
+    for arr_dtype in (
+        query.dtype,
+        key.dtype,
+        value.dtype,
+        beta.dtype,
+        decay.dtype,
+        *(w.dtype for w in conv_weights),
+        *(p.dtype for p in conv_pools),
+        resolved_conv,
+    ):
+        if jnp.dtype(arr_dtype) not in _TRITON_ACTIVATION_DTYPES:
+            return f"dtype {jnp.dtype(arr_dtype).name} is not bfloat16, float16 or float32"
+    return None
+
+
+_TILELANG_DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
+
+
+def ragged_kda_conv_decode_tilelang_unsupported_reason(
+    query: tp.Any,
+    key: tp.Any,
+    value: tp.Any,
+    beta: tp.Any,
+    decay: tp.Any,
+    conv_weights: tp.Sequence[tp.Any],
+    conv_pools: tp.Sequence[tp.Any],
+    recurrent_state: tp.Any,
+    *,
+    conv_dtype: tp.Any = None,
+    mesh: object | None = None,
+    head_axis: object | None = None,
+) -> str | None:
+    """Why the TileLang GPU kernel would not take this call, or ``None`` when it can.
+
+    Does not import or register the TileLang backend; safe to call on any host or device.
+
+    Args:
+        query: ``[T, H*K]``.
+        key: ``[T, H*K]``.
+        value: ``[T, H*V]``.
+        beta: ``[T, H]``.
+        decay: ``[T, H, K]``.
+        conv_weights: ``(q, k, v)`` ``[dim, d_conv]``.
+        conv_pools: ``(q, k, v)`` ``[S, dim, d_conv]``.
+        recurrent_state: ``[S, H, K, V]``.
+        conv_dtype: Dtype of the conv outputs (``None``: the query dtype).
+        mesh: Mesh of the head split (or ``None``).
+        head_axis: Mesh axis name (or tuple of names) of the heads (or ``None``).
+
+    Returns:
+        A short reason, or ``None``.
+    """
+    shards = _head_shards(mesh, head_axis)
+    num_heads = int(beta.shape[-1])
+    if num_heads < 1:
+        return "num_heads must be positive"
+    if num_heads % shards:
+        return f"{num_heads} heads do not split over {shards} devices"
+    local_heads = num_heads // shards
+    num_tokens = int(query.shape[0])
+    num_slots = int(recurrent_state.shape[0])
+    if num_tokens < 1 or num_slots < 1:
+        return "num_tokens and num_slots must be positive"
+    head_dim = int(query.shape[-1]) // num_heads
+    v_dim = int(value.shape[-1]) // num_heads
+    if min(head_dim, v_dim) < 1 or max(head_dim, v_dim) > 256:
+        return f"head dimensions ({head_dim}, {v_dim}) must be in [1, 256]"
+    d_conv = int(conv_weights[0].shape[-1])
+    if d_conv < 1 or d_conv > 16:
+        return f"d_conv={d_conv} must be in [1, 16]"
+    if num_slots >= 2**31 or num_tokens * local_heads >= 2**31:
+        return "slot and token-head indices must fit in int32"
+    resolved_conv = jnp.dtype(query.dtype if conv_dtype is None else conv_dtype)
+    for arr_dtype in (
+        query.dtype,
+        key.dtype,
+        value.dtype,
+        beta.dtype,
+        decay.dtype,
+        *(w.dtype for w in conv_weights),
+        *(p.dtype for p in conv_pools),
+        recurrent_state.dtype,
+        resolved_conv,
+    ):
+        if jnp.dtype(arr_dtype) not in _TILELANG_DTYPES:
+            return f"dtype {jnp.dtype(arr_dtype).name} is not bfloat16, float16 or float32"
+    return None
+
+
 def ragged_kda_conv_decode_head_sharded(
     query: Float[Array, "num_tokens key_dim"],
     key: Float[Array, "num_tokens key_dim"],
@@ -405,7 +630,7 @@ def ragged_kda_conv_decode_head_sharded(
     head_axis: object | None,
     conv_dtype: tp.Any = None,
     use_qk_l2norm: bool = True,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
     cfg: RaggedKDAConvDecodeConfig | None = None,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Run :func:`ragged_kda_conv_decode` with the heads (and the q / k / v features, head-major) split over a mesh axis.
@@ -473,5 +698,7 @@ __all__ = (
     "RaggedKDAConvDecode",
     "ragged_kda_conv_decode",
     "ragged_kda_conv_decode_head_sharded",
+    "ragged_kda_conv_decode_tilelang_unsupported_reason",
+    "ragged_kda_conv_decode_triton_unsupported_reason",
     "ragged_kda_conv_decode_unsupported_reason",
 )

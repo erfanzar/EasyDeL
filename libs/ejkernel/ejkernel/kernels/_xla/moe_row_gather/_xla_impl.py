@@ -31,9 +31,10 @@ def moe_row_gather_xla(
     out_dtype: jax.typing.DTypeLike | None = None,
     valid_rows: Array | None = None,
 ) -> tuple[Array, Array | None]:
-    """``out[i] = scale[i] * x[indices[i]]`` (in ``x.dtype``) and ``dot[i] = <x[indices[i]], dot_with[i]>`` (fp32).
+    """``out[i] = scale[i] * x[indices[i]]`` and ``dot[i] = <x[indices[i]], dot_with[i]>`` (fp32).
 
-    ``out_dtype`` (default ``x.dtype``) casts the gathered rows at the end, e.g. int8 for integer-valued rows.
+    ``out_dtype`` (default ``x.dtype``) selects the single final cast dtype (e.g. ``float32`` without intermediate
+    bf16 rounding, or ``int8`` for integer-valued rows).
 
     Indices are clamped to ``[0, src_rows)`` (or ``[0, max(min(valid_rows, src_rows) - 1, 0)]`` when ``valid_rows``
     is provided, preventing tail rows at or past ``valid_rows`` from being read).
@@ -41,7 +42,7 @@ def moe_row_gather_xla(
     Args:
         x: ``[src_rows, ...]`` source rows.
         indices: ``[rows]`` integer row ids.
-        scale: Optional ``[rows]`` per-row factor, applied in fp32 before the cast back to ``x.dtype``.
+        scale: Optional ``[rows]`` per-row factor, applied in fp32 before casting to ``out_dtype`` (default ``x.dtype``).
         dot_with: Optional ``[rows, ...]``; when given, the fp32 dot of each gathered (unscaled) row with it.
         out_dtype: Optional output dtype override.
         valid_rows: Optional scalar int32 prefix bound.
@@ -56,11 +57,12 @@ def moe_row_gather_xla(
     dot = None
     if dot_with is not None:
         dot = jnp.sum((rows.astype(F32) * dot_with.astype(F32)).reshape(rows.shape[0], -1), axis=-1)
+    target_dtype = x.dtype if out_dtype is None else jnp.dtype(out_dtype)
     if scale is not None:
         factor = scale.astype(F32).reshape((*scale.shape, *((1,) * (rows.ndim - 1))))
-        rows = (rows.astype(F32) * factor).astype(x.dtype)
-    if out_dtype is not None and jnp.dtype(out_dtype) != rows.dtype:
-        rows = rows.astype(out_dtype)
+        rows = (rows.astype(F32) * factor).astype(target_dtype)
+    elif target_dtype != rows.dtype:
+        rows = rows.astype(target_dtype)
     return rows, dot
 
 

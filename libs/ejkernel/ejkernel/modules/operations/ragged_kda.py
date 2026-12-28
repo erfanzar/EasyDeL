@@ -32,13 +32,16 @@ executor runs it under ``jax.shard_map`` over the head axis (no collectives); us
 
 from __future__ import annotations
 
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
 import jax
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.modules.base import mesh_to_jax_mesh
 from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
 from ejkernel.ops.config.persistent import PersistentCache
@@ -107,14 +110,43 @@ class RaggedKDA(Kernel[RaggedKDAConfig, tuple[Array, ...]]):
     def get_impl(self, cfg: RaggedKDAConfig):
         """Resolve the registry implementation for the config's platform/backend.
 
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (lazily importing the
+        TileLang registration when ``tilelang`` + ``jax_tvm_ffi`` are available),
+        and XLA fallback everywhere else.
+
         Args:
             cfg: Operation config.
 
         Returns:
             The registered ``ragged_kda`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tl_module = "ejkernel.kernels._tilelang.ragged_kda"
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(tl_module) is not None
+        )
+        if requested in (Platform.TILELANG, "tilelang"):
+            platform = Platform.XLA
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                platform = Platform.TILELANG
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+            platform = detect_platform(self.op_id, requested, prefer_pallas=True, prefer_tilelang=True)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -141,7 +173,7 @@ class RaggedKDA(Kernel[RaggedKDAConfig, tuple[Array, ...]]):
         use_qk_l2norm: bool = True,
         decay_lower_bound: float | None = None,
         precision: str = "highest",
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: RaggedKDAConfig,
         **_,
     ) -> tuple[Array, ...]:
@@ -195,7 +227,7 @@ class RaggedKDA(Kernel[RaggedKDAConfig, tuple[Array, ...]]):
         use_qk_l2norm: bool = True,
         decay_lower_bound: float | None = None,
         precision: str = "highest",
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: RaggedKDAConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -274,11 +306,38 @@ class RaggedKDA(Kernel[RaggedKDAConfig, tuple[Array, ...]]):
 
     def heuristic_cfg(self, inv: Invocation[RaggedKDAConfig, tuple[Array, ...]]) -> RaggedKDAConfig:
         """Return the default config: automatic chunk inverse and pairwise form, automatic platform."""
+        _ = inv
         return RaggedKDAConfig(inverse="auto", pairwise="auto", platform="auto", backend="any")
+
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedKDAConfig, tuple[Array, ...]]) -> RaggedKDAConfig:
+        """Return the GPU default config, preferring TileLang when available."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return RaggedKDAConfig(inverse="auto", pairwise="auto", platform=requested, backend=backend)
+        if has_tilelang_ffi_support():
+            return RaggedKDAConfig(inverse="auto", pairwise="auto", platform="tilelang", backend=Backend.GPU)
+        return self.heuristic_cfg(inv)
 
     def candidate_cfgs(self, inv: Invocation[RaggedKDAConfig, tuple[Array, ...]]):
         """Return the candidate configs (the heuristic only; nothing is autotuned)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[RaggedKDAConfig, tuple[Array, ...]]):
+        """Return GPU candidate configs spanning TileLang and XLA."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return [RaggedKDAConfig(inverse="auto", pairwise="auto", platform=requested, backend=backend)]
+        return [
+            RaggedKDAConfig(inverse="auto", pairwise="auto", platform="tilelang", backend=Backend.GPU),
+            RaggedKDAConfig(inverse="auto", pairwise="auto", platform="xla", backend=Backend.ANY),
+        ]
+
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
 
 _ragged_kda_executor: Executor[RaggedKDAConfig, tuple[Array, ...]] = Executor(
@@ -320,7 +379,7 @@ def ragged_kda(
     use_qk_l2norm: bool = True,
     decay_lower_bound: float | None = None,
     precision: str = "highest",
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
     cfg: RaggedKDAConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -450,7 +509,7 @@ def ragged_kda_head_sharded(
     use_qk_l2norm: bool = True,
     decay_lower_bound: float | None = None,
     precision: str = "highest",
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
     cfg: RaggedKDAConfig | None = None,
 ) -> tuple[Array, ...]:
     """Run :func:`ragged_kda` with the heads (and conv features) sharded over ``head_axis`` of ``mesh``.

@@ -707,6 +707,33 @@ class CompressedWindowDecodeConfig(BaseOperationConfig):
 
 
 @dataclass
+class CompressedWindowExtendConfig(BaseOperationConfig):
+    """Configuration for the compressed-window block-extend attention operation.
+
+    Shared-KV (``K == V``) block-extend attention for packed multi-request
+    prefill (DeepSeek-V4 / DeepSeek-V4.1) over shared ``token_keys`` plus
+    optional zero-gather top-k ``entries`` with per-head attention sinks and
+    per-query ``valid`` slot/query skipping.
+
+    Args:
+        fwd_params: Optional ``FwdParams`` tiling hints (``q_blocksize`` ->
+            head-group tile ``BH``, ``kv_blocksize`` -> key tile ``BN``,
+            ``num_warps`` -> CTA warp count).
+        platform: Target platform (tilelang/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    fwd_params: FwdParams | None = None
+
+    def __post_init__(self):
+        """Convert dict-typed forward params to FwdParams."""
+        if isinstance(self.fwd_params, dict):
+            self.fwd_params = FwdParams(**self.fwd_params)
+
+    __hash__ = hash_fn
+
+
+@dataclass
 class CompressedWindowAttentionConfig(BaseOperationConfig):
     """Configuration for the compressed-window full-sequence attention operation.
 
@@ -2014,6 +2041,18 @@ class MoeRowGatherConfig(BaseOperationConfig):
 
 
 @dataclass
+class MoeRouteSortConfig(BaseOperationConfig):
+    """Configuration for fused MoE route sorting (``moe_route_sort``).
+
+    Args:
+        platform: Target platform (tilelang/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    __hash__ = hash_fn
+
+
+@dataclass
 class CausalConv1DConfig(BaseOperationConfig):
     """Configuration for dense causal depthwise 1D convolution.
 
@@ -2055,6 +2094,42 @@ class PackedCompressedWindowAttentionConfig(BaseOperationConfig):
 
     window: int = 128
     block_q: int = 64
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class DirectMoeDecodeConfig(BaseOperationConfig):
+    """Configuration for direct-indexed zero-permute MoE decode.
+
+    Args:
+        split_k_up: Optional explicit split-K factor for the up/gate-up
+            projection on GPU backends (``None`` chooses adaptively).
+        split_k_down: Optional explicit split-K factor for the down projection
+            on GPU backends (``None`` chooses adaptively).
+        platform: Target platform (tilelang/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    split_k_up: int | None = None
+    split_k_down: int | None = None
+
+    __hash__ = hash_fn
+
+
+@dataclass
+class MoeGroupTopKSelectConfig(BaseOperationConfig):
+    """Configuration for fused MoE group top-k expert selection.
+
+    Args:
+        num_warps: Optional warps-per-CTA override for GPU backends (``None``
+            chooses adaptively: 1 warp/CTA for ``T <= 148``, 4 warps/CTA
+            otherwise).
+        platform: Target platform (tilelang/xla/auto).
+        backend: Backend specification (default: "any").
+    """
+
+    num_warps: int | None = None
 
     __hash__ = hash_fn
 

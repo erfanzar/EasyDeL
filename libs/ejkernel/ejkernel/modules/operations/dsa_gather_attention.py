@@ -25,14 +25,27 @@ shard of the sequence (``positions``), which is how a sequence-parallel caller s
 from __future__ import annotations
 
 import os
+from importlib import import_module
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
-from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels import triton
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
+from ejkernel.ops import (
+    AutotunePolicy,
+    ConfigCache,
+    ConfigSelectorChain,
+    Executor,
+    Invocation,
+    Kernel,
+    Tuner,
+    short_hash,
+)
 from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
@@ -53,18 +66,28 @@ def _cfg_kwargs(cfg: DsaGatherAttentionConfig) -> dict:
 
 
 class DsaGatherAttention(Kernel[DsaGatherAttentionConfig, Array]):
-    """Per-query gather DSA attention (Pallas TPU kernel, XLA reference).
+    """Per-query gather DSA attention (Pallas TPU, XLA reference, explicit TileLang/Triton GPU inference).
 
-    Both implementations are registered under ``"dsa_gather_attention"``. The Pallas kernel carries its own
-    ``custom_vjp``; the XLA reference differentiates natively.
+    The Pallas kernel carries its own ``custom_vjp``; the XLA reference differentiates natively.
     """
 
     def __init__(self):
         """Initialize the operation."""
         super().__init__(op_id="dsa_gather_attention")
 
+    @staticmethod
+    def key_builder(inv: Invocation[DsaGatherAttentionConfig, Array]) -> str:
+        """Keep the default key, but isolate overrides cached before backend validation."""
+        if inv.override_cfg is None:
+            return inv.call_key
+        return short_hash((inv.call_key, inv.override_cfg))
+
     def get_impl(self, cfg: DsaGatherAttentionConfig):
         """Resolve the registry implementation for ``cfg``'s platform.
+
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (differentiable via
+        ``custom_vjp``), Triton when explicitly requested, and XLA fallback
+        everywhere else.
 
         Args:
             cfg: Configuration selecting platform / backend.
@@ -72,8 +95,44 @@ class DsaGatherAttention(Kernel[DsaGatherAttentionConfig, Array]):
         Returns:
             The registered implementation callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform, prefer_pallas=True)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tilelang_ok = cfg.backend in (Backend.ANY, Backend.GPU) and is_gpu and has_tilelang_ffi_support()
+        if requested in (Platform.TRITON, "triton"):
+            if cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and is_gpu:
+                import_module("ejkernel.kernels._triton.dsa_gather_attention")
+                platform = Platform.TRITON
+            else:
+                platform = Platform.XLA
+        elif requested in (Platform.TILELANG, "tilelang"):
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module("ejkernel.kernels._tilelang.dsa_gather_attention")
+                platform = Platform.TILELANG
+            else:
+                platform = Platform.XLA
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module("ejkernel.kernels._tilelang.dsa_gather_attention")
+            platform = detect_platform(
+                self.op_id,
+                requested,
+                prefer_pallas=True,
+                prefer_tilelang=tilelang_ok,
+            )
+            if platform == Platform.TRITON:
+                # Triton gather DSA is forward-only; auto must remain differentiable on GPU.
+                platform = Platform.TILELANG if tilelang_ok else Platform.XLA
+        backend = (
+            Backend.ANY
+            if platform == Platform.XLA
+            else (Backend.GPU if platform in (Platform.TILELANG, Platform.TRITON) else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -129,9 +188,23 @@ class DsaGatherAttention(Kernel[DsaGatherAttentionConfig, Array]):
         """Return the default config (every kernel option at its :class:`DsaGatherAttentionConfig` default)."""
         return DsaGatherAttentionConfig(platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[DsaGatherAttentionConfig, Array]) -> DsaGatherAttentionConfig:
+        """Return the GPU default config (auto-selects differentiable TileLang on NVIDIA GPU)."""
+        requested = inv.kwargs.get("platform", None)
+        if requested in ("xla", "triton", "tilelang"):
+            return DsaGatherAttentionConfig(
+                platform=requested,
+                backend="any" if requested == "xla" else "gpu",
+            )
+        return DsaGatherAttentionConfig(platform="auto", backend="any")
+
     def candidate_cfgs(self, inv: Invocation[DsaGatherAttentionConfig, Array]):
         """Return the deterministic default (the options are explicit cost choices, not autotuned)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[DsaGatherAttentionConfig, Array]):
+        """Return GPU candidate configs."""
+        return [self.heuristic_cfg_gpu(inv)]
 
     def create_shard_map_wrapper(
         self,
@@ -223,12 +296,13 @@ def dsa_gather_attention(
     in_specs: tuple[PartitionSpec, ...] | None = None,
     out_specs: PartitionSpec | None = None,
 ) -> Float[Array, "batch seq num_heads head_dim"]:
-    """Differentiable attention of each query over its selected pools plus its own-pool tail.
+    """Attention of each query over its selected pools plus its own-pool tail.
 
     Query ``n`` (absolute position ``pos = positions[b, n]``) attends over ``latent[b]`` to every key of every
     selected pool ``p = indices[b, n, k]`` that is complete and causal (``p * kpool + kpool - 1 <= pos``) and, with
     ``include_tail``, to its own incomplete pool's keys ``kpool * (pos // kpool) .. pos``. A query without an open key
-    (or with a negative position) yields 0. ``jax.grad`` flows to ``query`` and ``latent``.
+    (or with a negative position) yields 0. ``jax.grad`` flows to ``query`` and ``latent`` except on explicit GPU
+    inference backends (``"triton"`` / ``"tilelang"``).
 
     Args:
         query: ``[B, N, H, D]`` queries (query-major).
@@ -238,7 +312,7 @@ def dsa_gather_attention(
         kpool: Keys per pool.
         softmax_scale: Logit scale; ``None`` = ``D ** -0.5``.
         include_tail: Open each query's own incomplete pool.
-        platform: Optional platform override (``"pallas"`` / ``"xla"``).
+        platform: Optional platform override (``"pallas"`` / ``"xla"`` / ``"triton"`` / ``"tilelang"``).
         cfg: Optional :class:`~.configs.DsaGatherAttentionConfig`.
         interpret: Pallas interpret mode (``None``: off-TPU only).
         mesh: Optional mesh for ``shard_map`` execution.
@@ -248,6 +322,13 @@ def dsa_gather_attention(
     Returns:
         ``[B, N, H, D]`` in ``latent``'s dtype.
     """
+    # Make GPU opt-ins visible in invocation kwargs. An explicit platform, even auto, wins.
+    if platform is None and cfg is not None:
+        configured = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if configured == Platform.TRITON:
+            platform = "triton"
+        elif configured == Platform.TILELANG:
+            platform = "tilelang"
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _dsa_gather_attention_executor(
         DsaGatherAttention(),

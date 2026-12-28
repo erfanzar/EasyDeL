@@ -188,8 +188,10 @@ class FusedCrossEntropy(Kernel[FusedCrossEntropyConfig, Array]):
         n_rows = 1
         for dim in logits.shape[:-1]:
             n_rows *= int(dim)
-        cfg_block_v = int(getattr(cfg, "block_v", self._heuristic_block_v(int(logits.shape[-1]))))
-        cfg_block_m = int(getattr(cfg, "block_m", self._heuristic_block_m(n_rows)))
+        raw_block_v = int(getattr(cfg, "block_v", 0) or 0)
+        raw_block_m = int(getattr(cfg, "block_m", 0) or 0)
+        cfg_block_v = raw_block_v if raw_block_v > 0 else self._heuristic_block_v(int(logits.shape[-1]))
+        cfg_block_m = raw_block_m if raw_block_m > 0 else self._heuristic_block_m(n_rows)
         cfg_num_warps = int(getattr(cfg, "num_warps", 4))
         cfg_num_stages = int(getattr(cfg, "num_stages", 2))
         cfg_backend = getattr(cfg, "backend", Backend.ANY)
@@ -385,16 +387,15 @@ class FusedCrossEntropy(Kernel[FusedCrossEntropyConfig, Array]):
         """
         if v == 0 or v <= 1024:
             return 256
-        if v <= 16384:
-            return 512
-        if v <= 65536:
+        if v <= 8192:
             return 1024
         return 2048
 
     @staticmethod
     def _heuristic_block_m(n: int) -> int:
         """Pick the row-block size used before autotuning has a cache hit."""
-        return 1 if n < 1024 else 4
+        del n
+        return 1
 
     def heuristic_cfg(self, inv: Invocation[FusedCrossEntropyConfig, Array]) -> FusedCrossEntropyConfig:
         """Build the non-autotuned fallback config for this invocation."""
@@ -628,14 +629,18 @@ def _fused_linear_cross_entropy_dispatch(
     platform: PlatformName | None = None,
     cfg: FusedCrossEntropyConfig | None = None,
     sparse_skip=False,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
 ):
     """Route an FLCE call to the token-chunked fused-linear kernel.
 
     The projection/chunk loop remains the XLA FLCE implementation. When a
     non-XLA ``platform`` is explicitly requested, each projected logits chunk is
-    sent through that registered CE backend with ``reduction="none"``. This
-    gives TPU callers a config-level way to try Pallas CE inside FLCE without
-    silently changing the established XLA default.
+    sent through that registered CE backend with ``reduction="none"``. When
+    ``mesh`` and ``in_specs`` describe leading-dimension sharding with a
+    replicated vocabulary axis (e.g. DP/FSDP/SP on multi-GPU), the inner CE
+    kernel is wrapped in ``jax.shard_map`` so XLA Shardy never all-gathers the
+    per-chunk ``[B, chunk, V]`` logits across devices.
     """
     from ejkernel.kernels._xla.fused_cross_entropy._xla_impl_linear import fused_linear_cross_entropy
 
@@ -656,23 +661,78 @@ def _fused_linear_cross_entropy_dispatch(
                 backend=cfg_backend,
             )
 
+            _ce_shard_mesh = None
+            _ce_logit_spec = None
+            _ce_token_spec = None
+            if mesh is not None and in_specs is not None and len(in_specs) >= 1 and in_specs[0] is not None:
+                _raw_mesh = getattr(mesh, "jax_mesh", mesh)
+                _cand_logit_spec = in_specs[0]
+                if len(_cand_logit_spec) == hidden.ndim and _infer_vocab_axis(_cand_logit_spec) is None:
+                    _cand_token_spec = PartitionSpec(*_cand_logit_spec[:-1])
+                    if _infer_leading_axes(_cand_token_spec):
+                        _ce_shard_mesh = _raw_mesh
+                        _ce_logit_spec = _cand_logit_spec
+                        _ce_token_spec = _cand_token_spec
+
             def per_chunk_ce_fn(logits, chunk_targets, chunk_weights):
-                per_row_loss, per_row_correct = inner_impl(
-                    logits,
-                    chunk_targets.astype(jnp.int32),
-                    chunk_weights.astype(jnp.float32),
-                    ignore_index=ignore_index,
-                    label_smoothing=label_smoothing,
-                    z_loss=z_loss,
-                    soft_targets=None,
-                    reduction="none",
-                    vocab_parallel_axis=None,
-                    block_v=cfg_block_v,
-                    block_m=cfg_block_m,
-                )
+                t_i32 = chunk_targets.astype(jnp.int32)
+                w_f32 = chunk_weights.astype(jnp.float32)
+
+                _use_shmap = False
+                if (
+                    _ce_shard_mesh is not None
+                    and _ce_logit_spec is not None
+                    and _ce_token_spec is not None
+                    and logits.ndim == len(_ce_logit_spec)
+                ):
+                    _divs = []
+                    for entry in _ce_token_spec:
+                        prod = 1
+                        for ax in _flatten_axes(entry):
+                            if ax in _ce_shard_mesh.shape:
+                                prod *= int(_ce_shard_mesh.shape[ax])
+                        _divs.append(prod)
+                    if any(d > 1 for d in _divs) and all(
+                        int(logits.shape[i]) % _divs[i] == 0 for i in range(len(_divs))
+                    ):
+                        _use_shmap = True
+
+                def _run_inner(l_arr, t_arr, w_arr):
+                    n_chunk_rows = 1
+                    for dim in l_arr.shape[:-1]:
+                        n_chunk_rows *= int(dim)
+                    eff_block_v = (
+                        cfg_block_v if cfg_block_v > 0 else FusedCrossEntropy._heuristic_block_v(int(l_arr.shape[-1]))
+                    )
+                    eff_block_m = cfg_block_m if cfg_block_m > 0 else FusedCrossEntropy._heuristic_block_m(n_chunk_rows)
+                    return inner_impl(
+                        l_arr,
+                        t_arr,
+                        w_arr,
+                        ignore_index=ignore_index,
+                        label_smoothing=label_smoothing,
+                        z_loss=z_loss,
+                        soft_targets=None,
+                        reduction="none",
+                        vocab_parallel_axis=None,
+                        block_v=eff_block_v,
+                        block_m=eff_block_m,
+                    )
+
+                if _use_shmap:
+                    per_row_loss, per_row_correct = shard_map(
+                        _run_inner,
+                        mesh=_ce_shard_mesh,
+                        in_specs=(_ce_logit_spec, _ce_token_spec, _ce_token_spec),
+                        out_specs=(_ce_token_spec, _ce_token_spec),
+                        check_vma=False,
+                    )(logits, t_i32, w_f32)
+                else:
+                    per_row_loss, per_row_correct = _run_inner(logits, t_i32, w_f32)
+
                 if z_loss > 0.0:
                     lse = jax.scipy.special.logsumexp(logits.astype(jnp.float32), axis=-1)
-                    per_row_z_loss = z_loss * lse * lse * chunk_weights.astype(jnp.float32)
+                    per_row_z_loss = z_loss * lse * lse * w_f32
                 else:
                     per_row_z_loss = jnp.zeros((), dtype=jnp.float32)
                 return per_row_loss, per_row_z_loss, per_row_correct
@@ -1017,6 +1077,8 @@ def fused_cross_entropy(
             platform=platform,
             cfg=cfg,
             sparse_skip=sparse_skip,
+            mesh=mesh,
+            in_specs=in_specs,
         )
 
     if chunk_size and soft_targets is None and vocab_parallel_axis is None and mesh is None:

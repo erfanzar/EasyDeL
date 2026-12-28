@@ -32,11 +32,15 @@ Example:
 from __future__ import annotations
 
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
+import jax
 from jaxtyping import Array, Float, Int32
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -66,7 +70,12 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
         super().__init__(op_id=_OP_ID)
 
     def get_impl(self, cfg: SparseMultiLatentRaggedPageAttentionConfig):
-        """Resolve the implementation; Pallas on TPU when registered, else XLA.
+        """Resolve the implementation for the requested platform and backend.
+
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (lazily importing the
+        TileLang registration when ``tilelang`` + ``jax_tvm_ffi`` are available),
+        Triton when explicitly requested or when TileLang is unavailable, and
+        XLA fallback everywhere.
 
         Args:
             cfg: Configuration carrying platform/backend preferences.
@@ -74,8 +83,47 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
         Returns:
             The registered kernel callable.
         """
-        platform = detect_platform(_OP_ID, cfg.platform, prefer_pallas=True)
-        return kernel_registry.get(_OP_ID, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tl_module = f"ejkernel.kernels._tilelang.{_OP_ID}"
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(tl_module) is not None
+        )
+        if requested in (Platform.TRITON, "triton"):
+            platform = Platform.XLA
+            module = f"ejkernel.kernels._triton.{_OP_ID}"
+            if (
+                cfg.backend in (Backend.ANY, Backend.GPU)
+                and is_gpu
+                and find_spec("triton") is not None
+                and find_spec(module) is not None
+            ):
+                if not any(s.platform == Platform.TRITON for s in kernel_registry.list_implementations(_OP_ID)):
+                    import_module(module)
+                platform = Platform.TRITON
+        elif requested in (Platform.TILELANG, "tilelang"):
+            platform = Platform.XLA
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(_OP_ID)):
+                    import_module(tl_module)
+                platform = Platform.TILELANG
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(_OP_ID)):
+                    import_module(tl_module)
+            platform = detect_platform(_OP_ID, requested, prefer_pallas=True, prefer_tilelang=True)
+        backend = (
+            Backend.ANY
+            if platform == Platform.XLA
+            else (Backend.GPU if platform in (Platform.TILELANG, Platform.TRITON) else cfg.backend)
+        )
+        return kernel_registry.get(_OP_ID, platform=platform, backend=backend)
 
     def run(
         self,
@@ -98,6 +146,7 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
         q_scale: float | None = None,
         k_scale: float | None = None,
         v_scale: float | None = None,
+        write_kv_cache: bool = True,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         cfg: SparseMultiLatentRaggedPageAttentionConfig,
     ) -> tuple[
@@ -142,6 +191,8 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
                 backend=Backend.ANY if platform == "xla" else cfg.backend,
             )
         impl = self.get_impl(cfg)
+        # The registry rejects non-default values for the two Pallas hints deleted by the XLA interface.
+        is_xla = impl is kernel_registry.get(_OP_ID, platform=Platform.XLA, backend=Backend.ANY)
         return impl(
             queries_nope=queries_nope,
             queries_pe=queries_pe,
@@ -162,8 +213,9 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
             k_scale=k_scale,
             v_scale=v_scale,
             num_queries_per_block=cfg.num_queries_per_block,
-            num_chunks_per_block=cfg.num_chunks_per_block,
-            vmem_limit_bytes=cfg.vmem_limit_bytes,
+            num_chunks_per_block=None if is_xla else cfg.num_chunks_per_block,
+            vmem_limit_bytes=None if is_xla else cfg.vmem_limit_bytes,
+            write_kv_cache=write_kv_cache,
         )
 
     def heuristic_cfg(
@@ -182,6 +234,97 @@ class SparseMultiLatentRaggedPageAttention(Kernel[SparseMultiLatentRaggedPageAtt
             platform="auto",
             backend="any",
         )
+
+    def heuristic_cfg_gpu(
+        self,
+        inv: Invocation[SparseMultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
+    ) -> SparseMultiLatentRaggedPageAttentionConfig:
+        """GPU default configuration for sparse MLA (TileLang default on NVIDIA GPU)."""
+        requested = inv.kwargs.get("platform", None)
+        if requested in ("xla", "triton", "tilelang"):
+            return SparseMultiLatentRaggedPageAttentionConfig(
+                num_queries_per_block=None,
+                num_chunks_per_block=None,
+                vmem_limit_bytes=None,
+                num_warps=4 if requested == "xla" else 8,
+                num_stages=1 if requested == "xla" else 2,
+                platform=requested,
+                backend="any" if requested == "xla" else "gpu",
+            )
+        return SparseMultiLatentRaggedPageAttentionConfig(
+            num_queries_per_block=None,
+            num_chunks_per_block=None,
+            vmem_limit_bytes=None,
+            num_warps=8,
+            num_stages=2,
+            platform="auto",
+            backend="any",
+        )
+
+    def candidate_cfgs_gpu(
+        self,
+        inv: Invocation[SparseMultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
+    ):
+        """Generate GPU autotuning candidates across TileLang, Triton, and XLA sparse MLA."""
+        requested = inv.kwargs.get("platform", None)
+        platforms = ("tilelang", "triton", "xla") if requested in (None, "auto") else (str(requested),)
+        candidates: list[SparseMultiLatentRaggedPageAttentionConfig] = []
+        if "tilelang" in platforms and has_tilelang_ffi_support():
+            candidates.append(
+                SparseMultiLatentRaggedPageAttentionConfig(
+                    num_queries_per_block=None,
+                    num_chunks_per_block=None,
+                    vmem_limit_bytes=None,
+                    num_warps=8,
+                    num_stages=2,
+                    platform="tilelang",
+                    backend="gpu",
+                )
+            )
+        if "triton" in platforms and find_spec("triton") is not None:
+            candidates.append(
+                SparseMultiLatentRaggedPageAttentionConfig(
+                    num_queries_per_block=None,
+                    num_chunks_per_block=None,
+                    vmem_limit_bytes=None,
+                    num_warps=8,
+                    num_stages=2,
+                    platform="triton",
+                    backend="gpu",
+                )
+            )
+        if "xla" in platforms:
+            candidates.extend(
+                SparseMultiLatentRaggedPageAttentionConfig(
+                    num_queries_per_block=q_block,
+                    num_chunks_per_block=None,
+                    vmem_limit_bytes=None,
+                    num_warps=4,
+                    num_stages=1,
+                    platform="xla",
+                    backend="any",
+                )
+                for q_block in (8, 16)
+            )
+        return candidates or self.candidate_cfgs(inv)
+
+    def candidate_cfgs_tpu(
+        self,
+        inv: Invocation[SparseMultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
+    ):
+        """Generate TPU candidates for Pallas and XLA sparse MLA."""
+        chunk_size = max(1, int(inv.kwargs.get("chunk_size", 1) or 1))
+        chunks = max(1, 128 // chunk_size)
+        return [
+            SparseMultiLatentRaggedPageAttentionConfig(
+                num_queries_per_block=q_block,
+                num_chunks_per_block=chunks if platform == "pallas" else None,
+                platform=platform,
+                backend=backend,
+            )
+            for platform, backend in (("pallas", "tpu"), ("xla", "any"))
+            for q_block in (None, 16)
+        ]
 
     def candidate_cfgs(
         self,
@@ -239,6 +382,7 @@ def sparse_multi_latent_ragged_page_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    write_kv_cache: bool = True,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: SparseMultiLatentRaggedPageAttentionConfig | None = None,
 ) -> tuple[
@@ -252,6 +396,12 @@ def sparse_multi_latent_ragged_page_attention(
     Returns:
         ``(outputs [T, H, L], updated_kv_cache)``.
     """
+    # Executor cache keys include invocation kwargs, not the config override. Isolate cfg-only opt-in too.
+    if platform is None and cfg is not None:
+        requested = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if requested in (Platform.TRITON, Platform.TILELANG, Platform.XLA, Platform.PALLAS):
+            platform = requested
+    extra = {} if write_kv_cache else {"write_kv_cache": False}
     return _sparse_mlrpa_executor(
         SparseMultiLatentRaggedPageAttention(),
         queries_nope=queries_nope,
@@ -274,6 +424,7 @@ def sparse_multi_latent_ragged_page_attention(
         v_scale=v_scale,
         platform=platform,
         _cfg=cfg,
+        **extra,
     )
 
 

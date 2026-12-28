@@ -28,18 +28,20 @@ it under ``jax.shard_map`` over the head axis (no collectives); use :func:`ragge
 
 from __future__ import annotations
 
+from dataclasses import replace
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
 import jax
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
-from ejkernel.modules.base import mesh_to_jax_mesh
-from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
-from ejkernel.ops.config.persistent import PersistentCache
-
-from ..base import detect_platform
+from ...callib._tilelang_ffi import has_tilelang_ffi_support
+from ...kernels import Backend, Platform, kernel_registry, triton
+from ...ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
+from ...ops.config.persistent import PersistentCache
+from ..base import detect_platform, mesh_to_jax_mesh
 from .configs import RaggedKDADecodeConfig
 from .ragged_causal_conv1d import mesh_axis_size
 
@@ -57,7 +59,7 @@ def _normalize_cfg(cfg: RaggedKDADecodeConfig | dict | None) -> RaggedKDADecodeC
 
 
 class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
-    """Per-row per-channel-decay KDA decode step over a recurrent-state pool (Pallas TPU; XLA reference)."""
+    """Per-row per-channel-decay KDA decode step (Pallas TPU; TileLang/Triton GPU; XLA reference)."""
 
     version = "1"
 
@@ -68,14 +70,53 @@ class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
     def get_impl(self, cfg: RaggedKDADecodeConfig):
         """Resolve the registry implementation for the config's platform/backend.
 
+        Prefers TileLang on NVIDIA GPUs when ``has_tilelang_ffi_support()`` is
+        available, Triton when explicitly requested or when TileLang is unavailable,
+        Pallas on TPU, and XLA fallback everywhere else.
+
         Args:
             cfg: Operation config.
 
         Returns:
             The registered ``ragged_kda_decode`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        gpu_allowed = cfg.backend in (Backend.ANY, Backend.GPU) and is_gpu
+        tl_module = "ejkernel.kernels._tilelang.ragged_kda_decode"
+        tl_supported = has_tilelang_ffi_support()
+        tilelang_ok = gpu_allowed and tl_supported and find_spec(tl_module) is not None
+
+        if cfg.platform in (Platform.TILELANG, "tilelang"):
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                return kernel_registry.get(self.op_id, platform=Platform.TILELANG, backend=Backend.GPU)
+            if gpu_allowed and triton is not None:
+                import_module("ejkernel.kernels._triton.ragged_kda_decode")
+                return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+            return kernel_registry.get(self.op_id, platform=Platform.XLA, backend=Backend.ANY)
+
+        if cfg.platform in (Platform.TRITON, "triton") and gpu_allowed and triton is not None:
+            import_module("ejkernel.kernels._triton.ragged_kda_decode")
+            return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+
+        if cfg.platform in (None, "auto") and gpu_allowed:
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                return kernel_registry.get(self.op_id, platform=Platform.TILELANG, backend=Backend.GPU)
+            if triton is not None:
+                import_module("ejkernel.kernels._triton.ragged_kda_decode")
+                return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+
+        platform = detect_platform(self.op_id, cfg.platform, prefer_tilelang=tl_supported)
+        if platform in (Platform.TRITON, Platform.TILELANG):
+            platform = Platform.XLA
+        backend = Backend.ANY if platform == Platform.XLA else cfg.backend
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -90,7 +131,7 @@ class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
         has_initial_state: Bool[Array, "num_rows"] | None = None,
         *,
         use_qk_l2norm: bool = True,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
         cfg: RaggedKDADecodeConfig,
         **_,
     ) -> tuple[Array, Array]:
@@ -115,11 +156,16 @@ class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
         """
         cfg = _normalize_cfg(cfg)
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY
+                if platform == "xla"
+                else (Backend.GPU if platform in ("tilelang", "triton") else cfg.backend)
+            )
             cfg = RaggedKDADecodeConfig(
                 block_rows=cfg.block_rows,
                 block_h=cfg.block_h,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
         impl = self.get_impl(cfg)
         return impl(
@@ -150,7 +196,7 @@ class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
         has_initial_state: Bool[Array, "num_rows"] | None = None,
         *,
         use_qk_l2norm: bool = True,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
         cfg: RaggedKDADecodeConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -216,11 +262,39 @@ class RaggedKDADecode(Kernel[RaggedKDADecodeConfig, tuple[Array, Array]]):
 
     def heuristic_cfg(self, inv: Invocation[RaggedKDADecodeConfig, tuple[Array, Array]]) -> RaggedKDADecodeConfig:
         """Return the default config: automatic kernel tiling and platform."""
+        _ = inv
         return RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="auto", backend="any")
+
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedKDADecodeConfig, tuple[Array, Array]]) -> RaggedKDADecodeConfig:
+        """Return the GPU default config, preferring TileLang when available."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return RaggedKDADecodeConfig(block_rows=0, block_h=0, platform=requested, backend=backend)
+        if has_tilelang_ffi_support():
+            return RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="tilelang", backend=Backend.GPU)
+        return RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="auto", backend=Backend.GPU)
 
     def candidate_cfgs(self, inv: Invocation[RaggedKDADecodeConfig, tuple[Array, Array]]):
         """Return the candidate configs (the heuristic only; nothing is autotuned)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[RaggedKDADecodeConfig, tuple[Array, Array]]):
+        """Return GPU candidate configs spanning TileLang, Triton, and XLA."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested not in (None, "auto"):
+            backend = Backend.ANY if requested == "xla" else Backend.GPU
+            return [RaggedKDADecodeConfig(block_rows=0, block_h=0, platform=requested, backend=backend)]
+        return [
+            RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="tilelang", backend=Backend.GPU),
+            RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="triton", backend=Backend.GPU),
+            RaggedKDADecodeConfig(block_rows=0, block_h=0, platform="xla", backend=Backend.ANY),
+        ]
+
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
 
 _ragged_kda_decode_executor: Executor[RaggedKDADecodeConfig, tuple[Array, Array]] = Executor(
@@ -250,7 +324,7 @@ def ragged_kda_decode(
     /,
     *,
     use_qk_l2norm: bool = True,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
     cfg: RaggedKDADecodeConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -275,7 +349,8 @@ def ragged_kda_decode(
         valid: ``[R]`` rows that advance (rows with one token this step).
         has_initial_state: Optional ``[R]`` flags; ``False`` rows start from a zero state instead of their slot.
         use_qk_l2norm: L2-normalise queries and keys first.
-        platform: Optional platform override (``"xla"`` / ``"pallas"``).
+        platform: Optional platform override. Explicit ``"triton"`` requires a GPU, bfloat16 or float32 state, distinct
+            advancing slots and ``K, V <= 128``. GPU auto continues to use XLA.
         cfg: Optional :class:`RaggedKDADecodeConfig`.
         mesh: Optional mesh for ``shard_map`` execution over the head axis.
         in_specs: Nine input specs (see :meth:`RaggedKDADecode.create_shard_map_wrapper`).
@@ -284,6 +359,12 @@ def ragged_kda_decode(
     Returns:
         ``(out [R, H, V] fp32, new_recurrent_state [S, H, K, V])``.
     """
+    # The executor caches config overrides. Carry explicit GPU backend selection as a
+    # call argument instead so a later default call cannot inherit that choice.
+    if cfg is not None and (explicit := _normalize_cfg(cfg)).platform in (Platform.TRITON, Platform.TILELANG):
+        if platform is None:
+            platform = str(explicit.platform)
+        cfg = replace(explicit, platform="auto")
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _ragged_kda_decode_executor(
         RaggedKDADecode(),
@@ -321,7 +402,7 @@ def ragged_kda_decode_head_sharded(
     mesh: object | None,
     head_axis: object | None,
     use_qk_l2norm: bool = True,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "triton", "xla", "auto"] | None = None,
     cfg: RaggedKDADecodeConfig | None = None,
 ) -> tuple[Array, Array]:
     """Run :func:`ragged_kda_decode` with the heads sharded over ``head_axis`` of ``mesh``.

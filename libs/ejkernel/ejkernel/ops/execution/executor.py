@@ -200,43 +200,113 @@ class Executor(Generic[Cfg, Out]):
 
     @staticmethod
     def _has_cuda_impl(algorithm: str) -> bool:
-        """Check if a native CUDA implementation exists for the given algorithm.
+        """Check if an enabled native CUDA implementation exists for the given algorithm.
 
-        Queries the kernel registry to determine whether a CUDA-platform
-        implementation is registered for the specified algorithm name.
+        Queries the kernel registry to determine whether a non-negative-priority
+        CUDA-platform implementation is registered for the specified algorithm name.
 
         Args:
             algorithm: Algorithm/kernel name to look up (typically kernel.op_id).
 
         Returns:
-            True if a CUDA implementation exists in the registry, False if not
+            True if an enabled CUDA implementation exists in the registry, False if not
             found or if the registry query fails.
         """
         try:
             specs = kernel_registry.list_implementations(algorithm)
         except Exception:
             return False
-        return any(spec.platform == Platform.CUDA and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs)
+        return any(
+            spec.platform == Platform.CUDA and spec.backend in (Backend.GPU, Backend.ANY) and spec.priority >= 0
+            for spec in specs
+        )
 
     @staticmethod
     def _has_cute_impl(algorithm: str) -> bool:
-        """Check if a CuTe DSL implementation exists for the given algorithm.
+        """Check if an enabled, runtime-available CuTe DSL implementation exists.
 
-        Queries the kernel registry to determine whether a CUTE-platform
-        implementation is registered for the specified algorithm name.
+        Queries the kernel registry to determine whether a non-negative-priority
+        CUTE-platform implementation is registered and TVM-FFI CuTe support is
+        available in the current runtime.
 
         Args:
             algorithm: Algorithm/kernel name to look up (typically ``kernel.op_id``).
 
         Returns:
-            True if a CuTe implementation exists in the registry, False if not
-            found or if the registry query fails.
+            True if an enabled CuTe implementation exists and is runnable, False
+            otherwise.
         """
         try:
+            from ...callib._cute_ffi import has_cute_ffi_support
+
+            if not has_cute_ffi_support():
+                return False
             specs = kernel_registry.list_implementations(algorithm)
         except Exception:
             return False
-        return any(spec.platform == Platform.CUTE and spec.backend in (Backend.GPU, Backend.ANY) for spec in specs)
+        return any(
+            spec.platform == Platform.CUTE and spec.backend in (Backend.GPU, Backend.ANY) and spec.priority >= 0
+            for spec in specs
+        )
+
+    @staticmethod
+    def _gpu_platform_priorities(algorithm: str, *, allow_cute: bool = True) -> dict[Platform, int]:
+        """Return the highest non-negative priority per runtime-available NVIDIA GPU platform."""
+        try:
+            specs = kernel_registry.list_implementations(algorithm)
+        except Exception:
+            return {}
+        if not specs:
+            return {}
+
+        priorities: dict[Platform, int] = {}
+        tilelang_ok: bool | None = None
+        cute_ok: bool | None = None
+        triton_ok: bool | None = None
+
+        for spec in specs:
+            if spec.backend not in (Backend.GPU, Backend.ANY) or spec.priority < 0:
+                continue
+            plat = spec.platform
+            if plat == Platform.TILELANG:
+                if tilelang_ok is None:
+                    try:
+                        from ...callib._tilelang_ffi import has_tilelang_ffi_support
+
+                        tilelang_ok = has_tilelang_ffi_support()
+                    except Exception:
+                        tilelang_ok = False
+                if not tilelang_ok:
+                    continue
+            elif plat == Platform.CUTE:
+                if not allow_cute:
+                    continue
+                if cute_ok is None:
+                    try:
+                        from ...callib._cute_ffi import has_cute_ffi_support
+
+                        cute_ok = has_cute_ffi_support()
+                    except Exception:
+                        cute_ok = False
+                if not cute_ok:
+                    continue
+            elif plat == Platform.TRITON:
+                if triton_ok is None:
+                    try:
+                        from ...kernels import triton
+
+                        triton_ok = triton is not None
+                    except Exception:
+                        triton_ok = False
+                if not triton_ok:
+                    continue
+            elif plat != Platform.CUDA:
+                continue
+
+            prev = priorities.get(plat)
+            if prev is None or spec.priority > prev:
+                priorities[plat] = spec.priority
+        return priorities
 
     def _coerce_cfg(self, cfg: Cfg, kernel: Kernel[Cfg, Out], inv: Invocation[Cfg, Out]) -> Cfg:
         """Restore dict-serialized configs to the kernel's config dataclass."""
@@ -330,7 +400,7 @@ class Executor(Generic[Cfg, Out]):
             original configuration unchanged.
         """
         platform_val = self._platform_value(getattr(cfg, "platform", None))
-        if platform_val is None or platform_val in ("cuda", "cute"):
+        if platform_val is None or platform_val in ("cuda", "cute", "tilelang"):
             return cfg
         if platform_val not in ("auto", "triton"):
             return cfg
@@ -345,18 +415,39 @@ class Executor(Generic[Cfg, Out]):
             return cfg
         if not self._is_nvidia_gpu():
             return cfg
-        has_cute = self._has_cute_impl(kernel.op_id)
+        if not getattr(kernel, "prefer_cuda_override", True):
+            return cfg
+        allow_cute = bool(getattr(kernel, "prefer_cute_override", True))
+        has_cute = allow_cute and self._has_cute_impl(kernel.op_id)
         has_cuda = self._has_cuda_impl(kernel.op_id)
         if not has_cute and not has_cuda:
             return cfg
         if platform_val == "triton" and self._is_pinned_triton_selection(kernel, inv):
             return cfg
 
+        priorities = self._gpu_platform_priorities(kernel.op_id, allow_cute=allow_cute)
+        cuda_prio = priorities.get(Platform.CUDA) if has_cuda else None
+        cute_prio = priorities.get(Platform.CUTE) if has_cute else None
+        cuda_or_cute_prios = [p for p in (cute_prio, cuda_prio) if p is not None]
+        cuda_or_cute_prio = max(cuda_or_cute_prios) if cuda_or_cute_prios else None
+
+        tl_prio = priorities.get(Platform.TILELANG)
+        if tl_prio is not None and (cuda_or_cute_prio is None or tl_prio > cuda_or_cute_prio):
+            return cfg
+        triton_prio = priorities.get(Platform.TRITON)
+        if triton_prio is not None and (cuda_or_cute_prio is None or triton_prio > cuda_or_cute_prio):
+            return cfg
+
+        if has_cute and has_cuda and cuda_prio is not None and cute_prio is not None and cuda_prio > cute_prio:
+            target_platform = "cuda"
+        else:
+            target_platform = "cute" if has_cute else "cuda"
+
         if dataclasses.is_dataclass(cfg):
             fields = {field.name for field in dataclasses.fields(cfg)}
             updates = {}
             if "platform" in fields:
-                updates["platform"] = "cute" if has_cute else "cuda"
+                updates["platform"] = target_platform
             if "backend" in fields:
                 updates["backend"] = "gpu"
             if updates:
@@ -366,7 +457,7 @@ class Executor(Generic[Cfg, Out]):
                     pass
         try:
             if hasattr(cfg, "platform"):
-                cfg.platform = "cute" if has_cute else "cuda"
+                cfg.platform = target_platform
             if hasattr(cfg, "backend"):
                 cfg.backend = "gpu"
         except Exception:

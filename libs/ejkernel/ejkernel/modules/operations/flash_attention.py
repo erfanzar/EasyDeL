@@ -144,6 +144,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
     """
 
     version = "2"
+    prefer_cute_override: bool = False
 
     def __init__(self):
         """Initialize Flash Attention module."""
@@ -933,10 +934,62 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
                         backend="gpu",
                     )
                 )
+        if "tilelang" in platforms:
+            # Dedicated Blackwell B300 high-throughput TileLang tile configs (228 KB SMEM/CTA
+            # with swizzled Q/K/V SMEM and native GQA; _impl clamps num_stages if SMEM > 224 KB).
+            tl_candidates: list[tuple[int, int, int, int]] = []
+            if win is not None:
+                win_kb = max(32, min(128, next_pow2_ge(win, 32)))
+                tl_candidates.append((64, win_kb, 4, 2))
+            if elem_bytes <= 2 and head_dim <= 128 and q_len >= 128 and k_len >= 128:
+                tl_candidates.extend(
+                    [
+                        (128, 128, 8, 3),
+                        (128, 64, 8, 3),
+                        (128, 128, 8, 2),
+                        (64, 64, 4, 3),
+                    ]
+                )
+            elif elem_bytes <= 2 and head_dim <= 256:
+                tl_candidates.extend(
+                    [
+                        (128, 64, 8, 2),
+                        (64, 64, 4, 3),
+                        (64, 64, 4, 2),
+                        (64, 32, 4, 2),
+                    ]
+                )
+            else:
+                tl_candidates.extend(
+                    [
+                        (64, 64, 4, 2),
+                        (64, 32, 4, 2),
+                        (32, 32, 4, 2),
+                    ]
+                )
+            tl_seen: set[tuple[int, int, int, int]] = set()
+            for qb, kb, w, s in tl_candidates:
+                if (qb, kb, w, s) in tl_seen:
+                    continue
+                tl_seen.add((qb, kb, w, s))
+                configs.append(
+                    FlashAttentionConfig(
+                        fwd_params=FwdParams(q_blocksize=qb, kv_blocksize=kb, num_warps=w, num_stages=s),
+                        bwd_params=BwdParams(
+                            q_blocksize=min(64, bwd_block(qb)),
+                            kv_blocksize=min(64, bwd_block(kb)),
+                            num_warps=4,
+                            num_stages=2,
+                        ),
+                        platform="tilelang",
+                        backend="gpu",
+                    )
+                )
+                if len(tl_seen) >= 4:
+                    break
         for platform, backend, max_platform_candidates in (
             ("cuda", "gpu", 4),
             ("cute", "gpu", 2),
-            ("tilelang", "gpu", 4),
             ("xla", "any", 4),
         ):
             if platform not in platforms:
@@ -1259,7 +1312,16 @@ def flash_attention(
                 padded_query_rows = q_ids < 0
     elif mask_info is not None:
         attention_mask = mask_info._attention_mask
-        if mask_info._q_segment_ids is not None or mask_info._kv_segment_ids is not None:
+        if (
+            attention_mask is None
+            and getattr(mask_info, "all_valid", False)
+            and not mask_info.causal_mask_baked_in
+            and not mask_info.sliding_window_baked_in
+            and not mask_info.chunked_mask_baked_in
+            and not mask_info.token_type_ids_baked_in
+        ):
+            pass
+        elif mask_info._q_segment_ids is not None or mask_info._kv_segment_ids is not None:
             q_segment_ids, kv_segment_ids = mask_info.get_or_compute_segment_ids(per_head=False)
         elif attention_mask is None:
             attention_mask = mask_info.get_or_compute_attention_mask()

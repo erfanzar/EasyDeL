@@ -149,8 +149,8 @@ def ragged_gdn_conv_decode(
     b_raw: Float[Array, "num_tokens num_value_heads"],
     a_raw: Float[Array, "num_tokens num_value_heads"],
     conv_weight: Float[Array, "conv_dim d_conv"],
-    conv_pool: Float[Array, "num_slots conv_dim d_conv"],
-    recurrent_pool: Float[Array, "num_slots num_value_heads qk_head_dim v_head_dim"],
+    conv_pool: Float[Array, "num_conv_slots conv_dim d_conv"],
+    recurrent_pool: Float[Array, "num_rec_slots num_value_heads qk_head_dim v_head_dim"],
     A_log: Float[Array, "num_value_heads"],
     dt_bias: Float[Array, "num_value_heads"],
     token_slots: Int[Array, "num_tokens"],
@@ -166,8 +166,8 @@ def ragged_gdn_conv_decode(
     out_dtype: object = jnp.float32,
 ) -> tuple[
     Float[Array, "num_tokens num_value_heads v_head_dim"],
-    Float[Array, "num_slots conv_dim d_conv"],
-    Float[Array, "num_slots num_value_heads qk_head_dim v_head_dim"],
+    Float[Array, "num_conv_slots conv_dim d_conv"],
+    Float[Array, "num_rec_slots num_value_heads qk_head_dim v_head_dim"],
 ]:
     """Run fused causal Conv1D + SiLU + L2Norm + GDN decode on TPU Pallas with XLA fallback."""
     if int(n_kq) <= 0 or int(n_v) <= 0 or int(n_v) % int(n_kq) != 0:

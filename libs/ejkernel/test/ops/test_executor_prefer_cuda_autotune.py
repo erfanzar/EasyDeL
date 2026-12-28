@@ -275,3 +275,124 @@ def test_failed_autotune_falling_back_to_heuristics_still_upgrades(monkeypatch):
     assert tuner.calls == 1
     assert cfg.platform == "cuda"
     assert cfg.backend == "gpu"
+
+
+def test_prefer_cuda_cfg_preserves_tilelang_and_respects_gpu_priority(monkeypatch):
+    """``_prefer_cuda_cfg`` preserves ``tilelang`` and never demotes higher-priority GPU winners."""
+    from ejkernel.kernels._registry import Backend, KernelSpec, Platform, kernel_registry
+
+    selector = ConfigSelectorChain(
+        cache=ConfigCache(),
+        policy=AutotunePolicy(allow_autotune=False, cache_miss_fallback="heuristics"),
+        persistent=None,
+    )
+    executor = Executor(selector)
+    exec_mod = importlib.import_module("ejkernel.ops.execution.executor")
+    sel_mod = importlib.import_module("ejkernel.ops.config.selection")
+    monkeypatch.setattr(exec_mod, "get_device_platform", lambda: "gpu")
+    monkeypatch.setattr(sel_mod, "get_device_platform", lambda: "gpu")
+    monkeypatch.setattr(executor, "_is_nvidia_gpu", lambda: True)
+
+    cute_mod = importlib.import_module("ejkernel.callib._cute_ffi")
+    tl_mod = importlib.import_module("ejkernel.callib._tilelang_ffi")
+    kernels_mod = importlib.import_module("ejkernel.kernels")
+    monkeypatch.setattr(cute_mod, "has_cute_ffi_support", lambda: True)
+    monkeypatch.setattr(tl_mod, "has_tilelang_ffi_support", lambda: True)
+    monkeypatch.setattr(kernels_mod, "triton", object())
+
+    def _spec(plat: Platform, prio: int) -> KernelSpec:
+        return KernelSpec(
+            implementation=lambda *a, **kw: None,
+            platform=plat,
+            backend=Backend.GPU,
+            priority=prio,
+            algorithm="prio_test",
+        )
+
+    fake_specs: dict[str, list[KernelSpec]] = {
+        "op_tl_direct": [_spec(Platform.CUDA, 200), _spec(Platform.CUTE, 100), _spec(Platform.TILELANG, 0)],
+        "op_tl_wins": [_spec(Platform.TILELANG, 200), _spec(Platform.CUDA, 50), _spec(Platform.CUTE, 50)],
+        "op_triton_wins": [_spec(Platform.TRITON, 100), _spec(Platform.TILELANG, 0), _spec(Platform.CUDA, 50)],
+        "op_cuda_wins": [_spec(Platform.CUDA, 200), _spec(Platform.CUTE, 100), _spec(Platform.TILELANG, 0)],
+        "op_neg_disabled": [_spec(Platform.CUDA, -1), _spec(Platform.CUTE, -1), _spec(Platform.TRITON, 0)],
+    }
+    monkeypatch.setattr(kernel_registry, "list_implementations", lambda alg: list(fake_specs.get(alg, [])))
+
+    x = np.zeros((2, 8), dtype=np.float32)
+
+    # 1) Explicit tilelang heuristic must NEVER be overwritten to cute/cuda.
+    k_tl_direct = DummyGpuKernel(op_id="op_tl_direct", heuristic_platform="tilelang")
+    assert executor.choose_config(k_tl_direct, x).platform == "tilelang"
+
+    # 2) When TileLang has strictly higher priority than CUDA/CUTE, auto stays auto.
+    k_tl_prio = DummyGpuKernel(op_id="op_tl_wins", heuristic_platform="auto")
+    assert executor.choose_config(k_tl_prio, x).platform == "auto"
+
+    # 3) When Triton has strictly higher priority than CUDA/CUTE (e.g. grouped_matmul), auto/triton stays intact.
+    k_triton_prio = DummyGpuKernel(op_id="op_triton_wins", heuristic_platform="triton")
+    assert executor.choose_config(k_triton_prio, x).platform == "triton"
+
+    # 4) When CUDA has strictly higher priority than CUTE (e.g. scaled_dot_product_attention), upgrade picks cuda.
+    k_cuda_prio = DummyGpuKernel(op_id="op_cuda_wins", heuristic_platform="auto")
+    assert executor.choose_config(k_cuda_prio, x).platform == "cuda"
+
+    # 5) Negative-priority CUDA/CUTE specs are disabled from upgrade.
+    k_neg = DummyGpuKernel(op_id="op_neg_disabled", heuristic_platform="auto")
+    assert executor.choose_config(k_neg, x).platform == "auto"
+
+
+def test_detect_platform_gpu_priority_and_negative_filtering(monkeypatch):
+    """``detect_platform`` on NVIDIA GPU honors priorities, filters ``priority < 0``, and preserves TPU/CPU."""
+    from types import SimpleNamespace
+
+    import jax
+    from ejkernel.kernels._registry import Backend, KernelSpec, Platform, kernel_registry
+    from ejkernel.modules.base import detect_platform
+
+    cute_mod = importlib.import_module("ejkernel.callib._cute_ffi")
+    tl_mod = importlib.import_module("ejkernel.callib._tilelang_ffi")
+    kernels_mod = importlib.import_module("ejkernel.kernels")
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(device_kind="NVIDIA B300 SXM6")])
+    monkeypatch.setattr(cute_mod, "has_cute_ffi_support", lambda: True)
+    monkeypatch.setattr(tl_mod, "has_tilelang_ffi_support", lambda: True)
+    monkeypatch.setattr(kernels_mod, "triton", object())
+
+    def _spec(plat: Platform, prio: int, backend: Backend = Backend.GPU) -> KernelSpec:
+        return KernelSpec(
+            implementation=lambda *a, **kw: None,
+            platform=plat,
+            backend=backend,
+            priority=prio,
+            algorithm="detect_test",
+        )
+
+    fake_specs: dict[str, list[KernelSpec]] = {
+        "tl_high": [_spec(Platform.TILELANG, 200), _spec(Platform.TRITON, 50), _spec(Platform.CUDA, 100)],
+        "cuda_high": [_spec(Platform.CUDA, 200), _spec(Platform.TILELANG, 0), _spec(Platform.TRITON, 50)],
+        "triton_high": [_spec(Platform.TRITON, 100), _spec(Platform.TILELANG, 0)],
+        "neg_triton": [_spec(Platform.TRITON, -1), _spec(Platform.XLA, 0, Backend.ANY)],
+        "neg_tl_fallback_triton": [_spec(Platform.TILELANG, -1), _spec(Platform.TRITON, 0)],
+        "tie_break": [_spec(Platform.TILELANG, 0), _spec(Platform.TRITON, 0), _spec(Platform.CUDA, 0)],
+        "tpu_pallas": [_spec(Platform.PALLAS, 0, Backend.TPU), _spec(Platform.XLA, 0, Backend.ANY)],
+    }
+    monkeypatch.setattr(kernel_registry, "list_implementations", lambda alg: list(fake_specs.get(alg, [])))
+
+    assert detect_platform("tl_high", "auto") == Platform.TILELANG
+    assert detect_platform("cuda_high", "auto") == Platform.CUDA
+    assert detect_platform("triton_high", "auto") == Platform.TRITON
+    assert detect_platform("neg_triton", "auto") == Platform.XLA
+    assert detect_platform("neg_tl_fallback_triton", "auto") == Platform.TRITON
+    assert detect_platform("tie_break", "auto") == Platform.CUDA
+    assert detect_platform("tie_break", "auto", prefer_tilelang=True) == Platform.TILELANG
+
+    # Unavailable TileLang runtime falls back cleanly to next highest-priority available GPU backend.
+    monkeypatch.setattr(tl_mod, "has_tilelang_ffi_support", lambda: False)
+    assert detect_platform("tl_high", "auto") == Platform.CUDA
+
+    # TPU and CPU paths remain unchanged.
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    assert detect_platform("tpu_pallas", "auto") == Platform.PALLAS
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    assert detect_platform("tpu_pallas", "auto") == Platform.XLA

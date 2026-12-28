@@ -72,6 +72,7 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int32
 
+from ejkernel.callib import hash_fn
 from ejkernel.kernels._pallas.tpu.ragged_page_attention_v3._utils import (
     align_to,
     cdiv,
@@ -99,7 +100,20 @@ from ejkernel.ops.utils.fingerprint import abstractify, short_hash
 from ..base import detect_platform
 from .configs import RaggedPageAttentionv3Config
 
-__all__ = ("RaggedPageAttentionv3", "ragged_page_attention_v3", "reduce_sinks_to_heads")
+__all__ = ("GroupedGQADecodeConfig", "RaggedPageAttentionv3", "ragged_page_attention_v3", "reduce_sinks_to_heads")
+
+
+@dataclass
+class GroupedGQADecodeConfig(RaggedPageAttentionv3Config):
+    """Explicit Triton opt-in for BF16/FP16 grouped GQA decode. Mixed batches retain regular tiling."""
+
+    platform: Literal["triton", "pallas", "cuda", "cute", "tilelang", "xla", "auto"] = "triton"
+    num_queries_per_block: int | None = 16
+    num_kv_pages_per_block: int | None = 2
+    num_warps: int | None = 4
+    num_stages: int | None = 2
+
+    __hash__ = hash_fn
 
 
 @dataclass(frozen=True)
@@ -463,6 +477,9 @@ def _rpa_v3_key_builder(inv: Invocation[RaggedPageAttentionv3Config, Array]) -> 
         batch_axes=inv.batch_axes,
         method=inv.method,
     )
+    # Executor also caches explicit overrides in memory. Never reuse this one for a default call.
+    if isinstance(inv.override_cfg, GroupedGQADecodeConfig):
+        spec["grouped_gqa_decode"] = True
     mesh = getattr(inv, "mesh", None) or inv.kwargs.get("mesh")
     in_specs = getattr(inv, "in_specs", None) or inv.kwargs.get("in_specs")
     out_specs = getattr(inv, "out_specs", None) or inv.kwargs.get("out_specs")
@@ -598,6 +615,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
     """
 
     version = "3"
+    prefer_cuda_override: bool = False
     key_builder = staticmethod(_rpa_v3_key_builder)
 
     def __init__(self):
@@ -777,7 +795,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
         Raises:
             ValueError: If no matching implementation is found for the configuration
         """
-        platform = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_cuda=True)
+        platform = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_tilelang=True)
         return kernel_registry.get("ragged_page_attention_v3", platform=platform, backend=cfg.backend)
 
     def run(
@@ -897,6 +915,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
             >>> out.shape
         """
 
+        grouped_decode = isinstance(cfg, GroupedGQADecodeConfig) and cfg.chunk_prefill_size is None
         if platform is not None:
             cfg = RaggedPageAttentionv3Config(
                 num_kv_pages_per_block=cfg.num_kv_pages_per_block,
@@ -909,7 +928,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
         if chunk_size is not None or alibi_slopes is not None:
             # Only the XLA and Pallas TPU implementations implement chunked-local masking and
             # ALiBi; GPU backends (CUDA/Triton/TileLang) route such calls to XLA instead of failing.
-            resolved = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_cuda=True)
+            resolved = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_tilelang=True)
             if resolved not in (Platform.PALLAS, Platform.XLA):
                 cfg = RaggedPageAttentionv3Config(
                     num_kv_pages_per_block=cfg.num_kv_pages_per_block,
@@ -919,7 +938,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
                     platform="xla",
                     backend=Backend.ANY,
                 )
-        resolved_platform = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_cuda=True)
+        resolved_platform = detect_platform("ragged_page_attention_v3", cfg.platform, prefer_tilelang=True)
         impl = kernel_registry.get("ragged_page_attention_v3", platform=resolved_platform, backend=cfg.backend)
         extra_kwargs = {}
         if chunk_size is not None:
@@ -927,6 +946,11 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
         if alibi_slopes is not None:
             extra_kwargs["alibi_slopes"] = alibi_slopes
         if resolved_platform == Platform.TRITON:
+            extra_kwargs["num_warps"] = cfg.num_warps
+            extra_kwargs["num_stages"] = cfg.num_stages
+            if grouped_decode:
+                extra_kwargs["tile_m"] = 16
+        elif str(getattr(resolved_platform, "value", resolved_platform)) == "tilelang":
             extra_kwargs["num_warps"] = cfg.num_warps
             extra_kwargs["num_stages"] = cfg.num_stages
         return impl(
@@ -1311,6 +1335,25 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
             backend="any",
         )
 
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedPageAttentionv3Config, Array]) -> RaggedPageAttentionv3Config:
+        """Generate GPU-optimized default configuration for ragged page attention v3.
+
+        Leaves ``num_warps`` and ``num_stages`` unset so TileLang and Triton GPU
+        backends use their architecture-aware multi-stage defaults instead of
+        being throttled to ``num_stages=1``.
+        """
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        workload = self._extract_workload(inv)
+        kv_block, q_block = _suggest_block_sizes(workload, aggressive=False) if workload is not None else (None, None)
+        return RaggedPageAttentionv3Config(
+            num_kv_pages_per_block=kv_block,
+            num_queries_per_block=q_block,
+            num_warps=None,
+            num_stages=None,
+            platform=requested if requested not in (None, "auto") else "auto",
+            backend="gpu",
+        )
+
     def candidate_cfgs(self, inv: Invocation[RaggedPageAttentionv3Config, Array]):
         """Generate candidate configurations for autotuning.
 
@@ -1374,17 +1417,17 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
                 )
             )
         if "tilelang" in platforms:
-            candidates.extend(
-                self._build_candidate_configs(
-                    inv,
-                    platform="tilelang",
-                    backend="gpu",
-                    num_warps=4,
-                    num_stages=1,
-                    prefer_tuned=True,
-                    max_candidates=6,
+            tl_pairs = self._candidate_pairs(inv, prefer_tuned=True, max_candidates=2)
+            for tl_warps, tl_stages in ((4, 2), (4, 3), (8, 2)):
+                candidates.extend(
+                    self._materialize_configs(
+                        tl_pairs,
+                        platform="tilelang",
+                        backend="gpu",
+                        num_warps=tl_warps,
+                        num_stages=tl_stages,
+                    )
                 )
-            )
         if "xla" in platforms:
             candidates.extend(
                 self._build_candidate_configs(
@@ -1492,6 +1535,7 @@ class RaggedPageAttentionv3(Kernel[RaggedPageAttentionv3Config, tuple[Array, Arr
             ),
         ]
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
@@ -1611,8 +1655,9 @@ def ragged_page_attention_v3(
             One of "triton" (GPU), "pallas" (TPU), "cuda" (GPU), "xla" (fallback),
             or "auto" (automatic detection). If None, uses platform from cfg or
             auto-detection.
-        cfg: Optional kernel configuration object. If None, uses automatic configuration
-            selection with autotuning. Can specify:
+        cfg: Pass ``GroupedGQADecodeConfig()`` for explicit Triton BF16/FP16 grouped GQA
+            decode (arbitrary ``1 <= GQA_RATIO <= 64``, adaptive split-K, in-place KV write).
+            If None, uses automatic configuration selection with autotuning. Can specify:
             - num_kv_pages_per_block: Number of KV pages processed per block
             - num_queries_per_block: Number of query tokens processed per block
             - num_warps: Number of warps for Triton kernels (GPU-specific)

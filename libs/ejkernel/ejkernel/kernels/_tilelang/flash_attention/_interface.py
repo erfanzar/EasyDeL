@@ -94,10 +94,10 @@ def flash_attention(
 ) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
     """FlashAttention-2 implemented natively in tile-lang (forward + backward).
 
-    H100-targeted GPU backend. The online-softmax accumulator, the dQ/dK/dV
-    split, and every score-space modifier are written in the tile-lang DSL
-    and lowered through TVM-FFI to a CUDA cubin invoked via
-    ``jax.ffi.ffi_call``.
+    Blackwell SM100/SM103 TMEM + ``tcgen05`` and Hopper/Ampere GPU backend. The
+    online-softmax accumulator, zero-atomic GQA-grouped dQ/dK/dV backward, and
+    every score-space modifier are written in the tile-lang DSL and lowered
+    through TVM-FFI to a CUDA cubin invoked via ``jax.ffi.ffi_call``.
 
     See :func:`ejkernel.kernels._xla.flash_attention.flash_attention` for the
     canonical argument documentation. Every argument is honoured natively;

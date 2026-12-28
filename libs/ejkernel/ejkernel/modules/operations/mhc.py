@@ -45,14 +45,20 @@ from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Execu
 from ..base import detect_platform
 from .configs import MHCFusedConfig
 
-_PlatformArg = Literal["pallas", "xla", "auto"] | None
+_PlatformArg = Literal["pallas", "tilelang", "xla", "auto"] | None
 
 
 def _resolve_cfg(cfg: MHCFusedConfig, platform: _PlatformArg) -> MHCFusedConfig:
-    """Apply a per-call ``platform`` override to ``cfg`` (XLA always uses ``backend="any"``)."""
+    """Apply a per-call ``platform`` override to ``cfg``."""
     if platform is None:
         return cfg
-    return dataclasses.replace(cfg, platform=platform, backend="any" if platform == "xla" else cfg.backend)
+    if platform == "xla":
+        backend = "any"
+    elif platform == "tilelang":
+        backend = "gpu"
+    else:
+        backend = cfg.backend
+    return dataclasses.replace(cfg, platform=platform, backend=backend)
 
 
 def _hidden_axis(spec: PartitionSpec | None):

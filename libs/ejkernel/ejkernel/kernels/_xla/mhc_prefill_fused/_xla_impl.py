@@ -115,7 +115,13 @@ def mhc_prefill_project_xla(streams: jax.Array, fn: jax.Array) -> jax.Array:
     validate_project(streams, fn)
     f32 = jnp.float32
     compute = jnp.result_type(streams.dtype, fn.dtype)
-    logits = jnp.einsum("mk,tk->mt", fn.astype(compute), streams.astype(compute), preferred_element_type=f32)
+    logits = jnp.einsum(
+        "mk,tk->mt",
+        fn.astype(compute),
+        streams.astype(compute),
+        preferred_element_type=f32,
+        precision=jax.lax.Precision.HIGHEST if compute == jnp.float32 else None,
+    )
     sumsq = jnp.sum(jnp.square(streams.astype(f32)), axis=-1)[None, :]
     pad = stats_rows(fn.shape[0]) - fn.shape[0] - 1
     return jnp.concatenate([logits, sumsq, jnp.zeros((pad, streams.shape[0]), f32)], axis=0)
@@ -146,7 +152,12 @@ def mhc_prefill_write_xla(streams, out, table):
     _, post, comb = table_gates(table[None], hc)
     dtype = streams.dtype
     x = streams.reshape(tokens, hc, width)
-    mixed = jnp.einsum("tji,tjd->tid", comb.astype(dtype), x)
+    mixed = jnp.einsum(
+        "tji,tjd->tid",
+        comb.astype(dtype),
+        x,
+        precision=jax.lax.Precision.HIGHEST if dtype == jnp.float32 else None,
+    )
     new = post.astype(dtype)[..., None] * out.astype(dtype)[:, None, :] + mixed
     return new.reshape(tokens, hc * width)
 

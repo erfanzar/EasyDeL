@@ -76,7 +76,7 @@ def _lightning_indexer(
         future_mask = k_ids > q_ids
         index_score = jnp.where(future_mask, -jnp.inf, index_score)
 
-    k = jnp.minimum(index_topk, T)
+    k = min(int(index_topk), T)
     _, topk_indices = lax.top_k(index_score, k)
 
     return topk_indices.astype(jnp.int32)

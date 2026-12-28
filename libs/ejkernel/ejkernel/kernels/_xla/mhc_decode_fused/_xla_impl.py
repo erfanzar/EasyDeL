@@ -123,7 +123,12 @@ def mhc_decode_write_xla(streams, out, table):
     _, post, comb = table_gates(table, hc)
     dtype = streams.dtype
     x = streams.reshape(tokens, hc, width)
-    mixed = jnp.einsum("tji,tjd->tid", comb.astype(dtype), x)
+    mixed = jnp.einsum(
+        "tji,tjd->tid",
+        comb.astype(dtype),
+        x,
+        precision=jax.lax.Precision.HIGHEST if dtype == jnp.float32 else None,
+    )
     new = post.astype(dtype)[..., None] * out.astype(dtype)[:, None, :] + mixed
     return new.reshape(tokens, hc * width)
 

@@ -43,9 +43,10 @@ from ._xla_impl_bwd import _ce_bwd, _ce_fwd, _ce_tp_bwd, _ce_tp_fwd, _soft_ce_tp
 
 def _per_token_weights(targets, weights, ignore_index):
     """Build per-token float32 weights consistent with the TileLang interface."""
+    mask = (targets != ignore_index).astype(jnp.float32)
     if weights is None:
-        return (targets != ignore_index).astype(jnp.float32)
-    return weights.astype(jnp.float32)
+        return mask
+    return weights.astype(jnp.float32) * mask
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(3,))

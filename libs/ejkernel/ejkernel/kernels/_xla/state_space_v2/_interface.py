@@ -42,7 +42,7 @@ import jax.numpy as jnp
 import jaxtyping
 from beartype import beartype
 from jax import lax
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._xla_impl_bwd import _ssm2_bwd
@@ -235,6 +235,88 @@ def _ssm2_bwd_rule(
 _ssm2_core.defvjp(_ssm2_fwd_rule, _ssm2_bwd_rule)
 
 
+def _segmented_ssm2_xla(
+    *,
+    x: Float[Array, "batch seq_len num_heads head_dim"],
+    A: Float[Array, "num_heads"],
+    B: Float[Array, "batch seq_len n_groups ssm_state_size"],
+    C: Float[Array, "batch seq_len n_groups ssm_state_size"],
+    D: Float[Array, "num_heads"],
+    dt: Float[Array, "batch seq_len num_heads"],
+    segment_ids: Int[Array, "batch seq_len"],
+    gate: Float[Array, "batch seq_len intermediate_size"] | None = None,
+    initial_state: Float[Array, "batch num_heads head_dim ssm_state_size"] | None = None,
+    conv_state: Float[Array, "batch conv_dim d_conv"] | None = None,
+    n_groups: int = 1,
+    act_fn: Callable[[Array], Array] | None = None,
+    use_gated_rmsnorm: bool = False,
+    rmsnorm_eps: float = 1e-5,
+) -> tuple[
+    Float[Array, "batch seq_len intermediate_size"],
+    Float[Array, "batch num_heads head_dim ssm_state_size"],
+    Float[Array, "batch conv_dim d_conv"] | None,
+]:
+    """Portable XLA path for ``state_space_v2`` when ``segment_ids`` is provided."""
+    batch_size, seq_len, num_heads, head_dim = x.shape
+    dtype = x.dtype
+    intermediate_size = num_heads * head_dim
+    heads_per_group = num_heads // n_groups
+    A_f32 = A.astype(jnp.float32)
+    D_f32 = D.astype(jnp.float32)
+    state0 = (
+        jnp.zeros((batch_size, num_heads, head_dim, B.shape[-1]), dtype=jnp.float32)
+        if initial_state is None
+        else initial_state.astype(jnp.float32)
+    )
+    seg_i32 = segment_ids.astype(jnp.int32)
+
+    def _step(carry, step_inputs):
+        state, prev_segment, seen = carry
+        x_t, b_t, c_t, dt_t, segment_t = step_inputs
+        valid = segment_t >= 0
+        state = jnp.where(
+            (valid & seen & (segment_t != prev_segment))[:, None, None, None],
+            jnp.zeros_like(state),
+            state,
+        )
+        x_f = x_t.astype(jnp.float32)
+        dt_f = dt_t.astype(jnp.float32)
+        b_exp = jnp.repeat(b_t.astype(jnp.float32), heads_per_group, axis=1)
+        c_exp = jnp.repeat(c_t.astype(jnp.float32), heads_per_group, axis=1)
+        dA = jnp.exp(dt_f[:, :, None, None] * A_f32[None, :, None, None])
+        dBx = x_f[:, :, :, None] * (dt_f[:, :, None, None] * b_exp[:, :, None, :])
+        next_state = dA * state + dBx
+        y_t = jnp.sum(c_exp[:, :, None, :] * next_state, axis=-1) + D_f32[None, :, None] * x_f
+        y_t = jnp.where(valid[:, None, None], y_t, jnp.zeros_like(y_t))
+        next_state = jnp.where(valid[:, None, None, None], next_state, state)
+        return (next_state, jnp.where(valid, segment_t, -1), seen | valid), y_t
+
+    init_carry = (
+        state0,
+        jnp.full((batch_size,), -1, dtype=jnp.int32),
+        jnp.zeros((batch_size,), dtype=jnp.bool_),
+    )
+    (final_state, _, _), outputs = lax.scan(
+        _step,
+        init_carry,
+        tuple(v.swapaxes(0, 1) for v in (x, B, C, dt, seg_i32)),
+    )
+    output = outputs.swapaxes(0, 1).reshape(batch_size, seq_len, intermediate_size)
+
+    if gate is not None:
+        if act_fn is None:
+            act_fn = jax.nn.silu
+        if use_gated_rmsnorm:
+            output_f32 = output.astype(jnp.float32)
+            variance = jnp.mean(jnp.square(output_f32), axis=-1, keepdims=True)
+            output_norm = output_f32 * lax.rsqrt(variance + rmsnorm_eps)
+            output = (output_norm * act_fn(gate.astype(jnp.float32))).astype(dtype)
+        else:
+            output = (output * act_fn(gate.astype(jnp.float32))).astype(dtype)
+
+    return output.astype(dtype), final_state.astype(jnp.float32), conv_state
+
+
 @kernel_registry.register("state_space_v2", Platform.XLA, Backend.ANY)
 @kernel_registry.register("ssm2", Platform.XLA, Backend.ANY)
 @kernel_registry.register("mamba2", Platform.XLA, Backend.ANY)
@@ -256,6 +338,8 @@ def state_space_v2(
     precision: lax.Precision | None = None,
     *,
     block_e: int = 128,
+    segment_ids: Int[Array, "batch seq_len"] | None = None,
+    chunk_size: int | None = None,
 ) -> tuple[
     Float[Array, "batch seq_len intermediate_size"],
     Float[Array, "batch num_heads head_dim ssm_state_size"],
@@ -307,6 +391,12 @@ def state_space_v2(
         use_gated_rmsnorm: If True, apply RMSNorm before gating
         rmsnorm_eps: Epsilon for RMSNorm stability
         precision: JAX precision for matmul operations
+        block_e: Feature-width tile hint accepted for backend signature parity;
+            ignored by XLA.
+        segment_ids: Optional packed segment IDs ``[batch, seq_len]`` int32
+            where negative IDs mark padding and ID transitions reset SSM state.
+        chunk_size: Optional chunk length hint accepted for chunked-backend
+            signature parity; ignored by XLA's sequential scan.
 
     Returns:
         Tuple of:
@@ -341,6 +431,25 @@ def state_space_v2(
         ...     use_gated_rmsnorm=True, act_fn=jax.nn.silu,
         ... )
     """
+    _ = block_e, chunk_size, precision
+    if segment_ids is not None:
+        return _segmented_ssm2_xla(
+            x=x,
+            A=A,
+            B=B,
+            C=C,
+            D=D,
+            dt=dt,
+            segment_ids=segment_ids,
+            gate=gate,
+            initial_state=initial_state,
+            conv_state=conv_state,
+            n_groups=n_groups,
+            act_fn=act_fn,
+            use_gated_rmsnorm=use_gated_rmsnorm,
+            rmsnorm_eps=rmsnorm_eps,
+        )
+
     batch_size, seq_len, num_heads, head_dim = x.shape
     dtype = x.dtype
     intermediate_size = num_heads * head_dim
@@ -377,5 +486,4 @@ def state_space_v2(
         else:
             output = output * act_fn(gate)
 
-    del block_e
     return output.astype(dtype), ssm_state.astype(dtype), conv_state

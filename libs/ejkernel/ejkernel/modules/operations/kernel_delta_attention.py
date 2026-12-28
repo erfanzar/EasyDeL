@@ -66,14 +66,17 @@ References:
 
 from __future__ import annotations
 
+import importlib
 import typing
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -125,6 +128,9 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
     def get_impl(self, cfg: KernelDeltaAttentionConfig):
         """Get kernel implementation from registry.
 
+        Automatically selects TileLang on NVIDIA GPUs when
+        ``has_tilelang_ffi_support()`` is available.
+
         Args:
             cfg: Configuration specifying platform and backend
 
@@ -134,8 +140,20 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
         Raises:
             ValueError: If no matching implementation is found
         """
-        platform = detect_platform("kernel_delta_attention", cfg.platform)
-        return kernel_registry.get("kernel_delta_attention", platform=platform, backend=cfg.backend)
+        tl_supported = has_tilelang_ffi_support()
+        if cfg.platform in (Platform.TILELANG, "tilelang"):
+            importlib.import_module("ejkernel.kernels._tilelang.kernel_delta_attention")
+        elif cfg.platform in (None, "auto") and tl_supported:
+            try:
+                if jax.default_backend() in ("gpu", "cuda"):
+                    importlib.import_module("ejkernel.kernels._tilelang.kernel_delta_attention")
+            except Exception:
+                pass
+        platform = detect_platform("kernel_delta_attention", cfg.platform, prefer_tilelang=tl_supported)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get("kernel_delta_attention", platform=platform, backend=backend)
 
     def create_shard_map_wrapper(
         self,
@@ -315,13 +333,23 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
                 [batch, num_heads, qk_head_dim, v_head_dim]
         """
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
+            )
             cfg = KernelDeltaAttentionConfig(
                 chunk_size=cfg.chunk_size,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
-        if not use_chunked:
-            cfg = KernelDeltaAttentionConfig(chunk_size=cfg.chunk_size, platform="xla", backend="any")
+        if not use_chunked and cfg.platform not in (Platform.TILELANG, "tilelang"):
+            is_gpu_tl = False
+            if cfg.platform in (None, "auto") and has_tilelang_ffi_support():
+                try:
+                    is_gpu_tl = jax.default_backend() in ("gpu", "cuda")
+                except Exception:
+                    is_gpu_tl = False
+            if not is_gpu_tl:
+                cfg = KernelDeltaAttentionConfig(chunk_size=cfg.chunk_size, platform="xla", backend="any")
 
         impl = self.get_impl(cfg)
         out, final_state = impl(
@@ -356,6 +384,16 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
             backend="any",
         )
 
+    def heuristic_cfg_gpu(self, inv: Invocation[KernelDeltaAttentionConfig, Array]) -> KernelDeltaAttentionConfig:
+        """Return GPU heuristic config: TileLang by default on NVIDIA GPUs when available."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        chunk_size = int(inv.kwargs.get("chunk_size", 64)) if inv is not None else 64
+        if requested == "xla":
+            return KernelDeltaAttentionConfig(chunk_size=chunk_size, platform="xla", backend="any")
+        if requested in (None, "auto", "tilelang") and has_tilelang_ffi_support():
+            return KernelDeltaAttentionConfig(chunk_size=chunk_size, platform="tilelang", backend="gpu")
+        return self.heuristic_cfg(inv)
+
     def candidate_cfgs(self, inv: Invocation[KernelDeltaAttentionConfig, Array]):
         """Generate candidate configurations for autotuning.
 
@@ -373,8 +411,9 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
     def candidate_cfgs_gpu(self, inv: Invocation[KernelDeltaAttentionConfig, Array]):
         """Generate GPU candidates for KDA.
 
-        TileLang is a native recurrent scan; XLA exposes ``chunk_size`` as
-        the meaningful tuning knob for chunked training workloads.
+        TileLang runs Chunked WY Tensor-Core WGMMA (with a native serial fallback
+        for short sequences or unaligned dims); XLA exposes ``chunk_size`` as the
+        meaningful tuning knob for chunked training workloads.
         """
         requested = inv.kwargs.get("platform", None)
         use_chunked = bool(inv.kwargs.get("use_chunked", True))
@@ -382,8 +421,13 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
         chunks = sorted({max(16, base // 2), base, min(512, base * 2), 128, 256})
         platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
         candidates: list[KernelDeltaAttentionConfig] = []
-        if "tilelang" in platforms and use_chunked:
-            candidates.append(KernelDeltaAttentionConfig(chunk_size=base, platform="tilelang", backend="gpu"))
+        if "tilelang" in platforms:
+            if use_chunked:
+                for bt in sorted({32, 64, base}):
+                    if bt in (32, 64):
+                        candidates.append(KernelDeltaAttentionConfig(chunk_size=bt, platform="tilelang", backend="gpu"))
+            else:
+                candidates.append(KernelDeltaAttentionConfig(chunk_size=base, platform="tilelang", backend="gpu"))
         if "xla" in platforms:
             candidates.extend(KernelDeltaAttentionConfig(chunk_size=c, platform="xla", backend="any") for c in chunks)
         return candidates or self.candidate_cfgs(inv)
@@ -395,6 +439,7 @@ class KernelDeltaAttention(Kernel[KernelDeltaAttentionConfig, Array]):
         return [KernelDeltaAttentionConfig(chunk_size=c, platform="xla", backend="any") for c in chunks]
 
     heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map = candidate_cfgs
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
     candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu

@@ -27,7 +27,10 @@ tensor-parallel Qwen3 Next style layouts.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import os
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -35,7 +38,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.modules.base import mesh_to_jax_mesh
 from ejkernel.ops import (
     AutotunePolicy,
@@ -50,6 +53,25 @@ from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
 from .configs import RaggedCausalConv1DConfig
+
+_TILELANG_SUPPORTED_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_runtime_available() -> bool:
+    """Return whether TileLang FFI can execute in the active environment."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
 
 
 def mesh_axis_size(mesh: object | None, axis_name: object | None) -> int:
@@ -160,6 +182,20 @@ class RaggedCausalConv1D(Kernel[RaggedCausalConv1DConfig, tuple[Array, Array]]):
         """
         super().__init__(op_id="ragged_causal_conv1d")
 
+    @classmethod
+    def _tilelang_compatible(cls, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]) -> bool:
+        """Return whether the TileLang GPU backend supports this invocation."""
+        if not _tilelang_runtime_available():
+            return False
+        for idx, name in ((0, "x"), (1, "conv_state"), (2, "kernel")):
+            arr = inv.kwargs.get(name)
+            if arr is None and len(inv.args) > idx:
+                arr = inv.args[idx]
+            raw_dtype = getattr(arr, "dtype", None)
+            if raw_dtype is not None and jnp.dtype(raw_dtype) not in _TILELANG_SUPPORTED_DTYPES:
+                return False
+        return True
+
     def get_impl(self, cfg: RaggedCausalConv1DConfig):
         """Resolve the backend implementation for a config.
 
@@ -171,8 +207,21 @@ class RaggedCausalConv1D(Kernel[RaggedCausalConv1DConfig, tuple[Array, Array]]):
             The registered callable implementing ``ragged_causal_conv1d`` for the
             detected platform and the config's backend.
         """
-        platform = detect_platform("ragged_causal_conv1d", cfg.platform)
-        return kernel_registry.get("ragged_causal_conv1d", platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and _tilelang_runtime_available()
+            and jax.default_backend() == "gpu"
+        )
+        if requested in ("auto", None, "tilelang", Platform.TILELANG) and tilelang_ok:
+            import_module("ejkernel.kernels._tilelang.ragged_causal_conv1d")
+        platform = detect_platform("ragged_causal_conv1d", requested, prefer_tilelang=tilelang_ok)
+        if platform == Platform.TILELANG and not tilelang_ok:
+            platform = Platform.XLA
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get("ragged_causal_conv1d", platform=platform, backend=backend)
 
     def create_shard_map_wrapper(
         self,
@@ -300,12 +349,22 @@ class RaggedCausalConv1D(Kernel[RaggedCausalConv1DConfig, tuple[Array, Array]]):
             ``(output, updated_conv_state)``.
         """
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
+            )
             cfg = RaggedCausalConv1DConfig(
                 d_conv=cfg.d_conv,
                 apply_silu=cfg.apply_silu,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
+        if platform in (None, "auto") and cfg.platform in (None, "auto"):
+            if (
+                jnp.dtype(x.dtype) not in _TILELANG_SUPPORTED_DTYPES
+                or jnp.dtype(conv_state.dtype) not in _TILELANG_SUPPORTED_DTYPES
+                or jnp.dtype(kernel.dtype) not in _TILELANG_SUPPORTED_DTYPES
+            ) and jax.default_backend() == "gpu":
+                cfg = dataclasses.replace(cfg, platform="xla", backend=Backend.ANY)
         impl = self.get_impl(cfg)
         return impl(
             x,
@@ -319,20 +378,28 @@ class RaggedCausalConv1D(Kernel[RaggedCausalConv1DConfig, tuple[Array, Array]]):
         )
 
     def heuristic_cfg(self, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]):
-        """Return the default XLA config for an invocation.
-
-        Reads ``d_conv`` (default ``4``) and ``apply_silu`` (default ``True``)
-        from the invocation kwargs and pins the platform to XLA.
+        """Return the default heuristic config for an invocation.
 
         Args:
             inv: Invocation carrying the call arguments and kwargs.
 
         Returns:
-            A :class:`RaggedCausalConv1DConfig` on ``platform="xla"`` with
+            A :class:`RaggedCausalConv1DConfig` with ``platform="auto"`` and
             ``backend="any"``.
         """
         d_conv = int(inv.kwargs.get("d_conv", 4))
         apply_silu = bool(inv.kwargs.get("apply_silu", True))
+        return RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="auto", backend="any")
+
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]):
+        """Return the GPU heuristic config (TileLang on NVIDIA GPUs, XLA fallback otherwise)."""
+        d_conv = int(inv.kwargs.get("d_conv", 4))
+        apply_silu = bool(inv.kwargs.get("apply_silu", True))
+        requested = inv.kwargs.get("platform", None)
+        if requested == "xla":
+            return RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla", backend="any")
+        if requested == "tilelang" or (requested in (None, "auto") and self._tilelang_compatible(inv)):
+            return RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="tilelang", backend="gpu")
         return RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla", backend="any")
 
     def candidate_cfgs(self, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]):
@@ -342,32 +409,51 @@ class RaggedCausalConv1D(Kernel[RaggedCausalConv1DConfig, tuple[Array, Array]]):
             inv: Invocation carrying the call arguments and kwargs.
 
         Returns:
-            A single-element list with the heuristic XLA config.
+            A single-element list with the heuristic config.
         """
         return [self.heuristic_cfg(inv)]
 
     def candidate_cfgs_gpu(self, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]):
-        """Return GPU autotuning candidates (heuristic XLA only).
+        """Return GPU autotuning candidates (TileLang GPU + XLA fallback).
 
         Args:
             inv: Invocation carrying the call arguments and kwargs.
 
         Returns:
-            A single-element list with the heuristic XLA config.
+            Candidate configs for GPU execution.
         """
-        return [self.heuristic_cfg(inv)]
+        d_conv = int(inv.kwargs.get("d_conv", 4))
+        apply_silu = bool(inv.kwargs.get("apply_silu", True))
+        requested = inv.kwargs.get("platform", None)
+        if requested in (None, "auto"):
+            platforms = ("tilelang", "xla") if self._tilelang_compatible(inv) else ("xla",)
+        else:
+            platforms = (str(requested),)
+        candidates: list[RaggedCausalConv1DConfig] = []
+        if "tilelang" in platforms:
+            candidates.append(
+                RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="tilelang", backend="gpu")
+            )
+        if "xla" in platforms:
+            candidates.append(
+                RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla", backend="any")
+            )
+        return candidates or [self.heuristic_cfg(inv)]
 
     def candidate_cfgs_tpu(self, inv: Invocation[RaggedCausalConv1DConfig, tuple[Array, Array]]):
-        """Return TPU autotuning candidates (heuristic XLA only).
+        """Return TPU autotuning candidates (XLA only).
 
         Args:
             inv: Invocation carrying the call arguments and kwargs.
 
         Returns:
-            A single-element list with the heuristic XLA config.
+            A single-element list with the XLA config.
         """
-        return [self.heuristic_cfg(inv)]
+        d_conv = int(inv.kwargs.get("d_conv", 4))
+        apply_silu = bool(inv.kwargs.get("apply_silu", True))
+        return [RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla", backend="any")]
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_xla = candidate_cfgs
     candidate_cfgs_any = candidate_cfgs
     candidate_cfgs_shard_map = candidate_cfgs
@@ -433,7 +519,7 @@ def ragged_causal_conv1d(
         d_conv=d_conv,
         apply_silu=apply_silu,
         platform=platform,
-        _cfg=cfg or RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla"),
+        _cfg=cfg,
     )
 
 
@@ -451,6 +537,7 @@ def ragged_causal_conv1d_head_sharded(
     d_conv: int,
     apply_silu: bool = True,
     pre_sharded: bool = False,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: RaggedCausalConv1DConfig | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Run ragged conv1d with optional feature-axis tensor parallelism.
@@ -497,6 +584,7 @@ def ragged_causal_conv1d_head_sharded(
             distribution,
             d_conv=d_conv,
             apply_silu=apply_silu,
+            platform=platform,
             cfg=cfg,
         )
 
@@ -508,7 +596,11 @@ def ragged_causal_conv1d_head_sharded(
     state_spec = PartitionSpec(None, head_axis, None)
     kernel_spec = PartitionSpec(head_axis, None)
     replicated = PartitionSpec()
-    run_cfg = cfg or RaggedCausalConv1DConfig(d_conv=d_conv, apply_silu=apply_silu, platform="xla")
+    run_cfg = cfg or RaggedCausalConv1DConfig(
+        d_conv=d_conv,
+        apply_silu=apply_silu,
+        platform=platform or "auto",
+    )
 
     return _executor(
         RaggedCausalConv1D(),
@@ -520,6 +612,7 @@ def ragged_causal_conv1d_head_sharded(
         distribution,
         d_conv=d_conv,
         apply_silu=apply_silu,
+        platform=platform,
         method="shard_map",
         mesh=mesh,
         in_specs=(feature_spec, state_spec, kernel_spec, replicated, replicated, replicated),

@@ -630,8 +630,9 @@ def attention(
     key: Float[Array, "batch kv_len num_kv_heads head_dim"],
     value: Float[Array, "batch kv_len num_kv_heads vhead_dim"],
     attention_mask: Bool[Array, "batch num_heads_or_1 seq_len kv_len"] | None = None,
-    bias: Float[Array, "batch num_heads seq_len kv_len"] | None = None,
-    init_bias: Callable[[], Float[Array, "batch num_heads seq_len kv_len"]] | None = None,
+    bias: Float[Array, "bias_batch bias_heads bias_seq_len bias_kv_len"] | None = None,
+    init_bias: Callable[[], Float[Array, "init_bias_batch init_bias_heads init_bias_seq_len init_bias_kv_len"]]
+    | None = None,
     deterministic: bool = True,
     dropout_rng: PRNGKeyArray | None = None,
     softmax_aux: Float[Array, "num_sinks"] | Float[Array, "sink_heads num_sinks"] | None = None,
@@ -650,7 +651,7 @@ def attention(
     precision: lax.PrecisionLike = None,
 ) -> tuple[
     Float[Array, "batch seq_len num_q_heads vhead_dim"],
-    Float[Array, "batch num_heads seq_len kv_len"],
+    Float[Array, "batch num_q_heads seq_len kv_len"],
 ]:
     """Multi-head attention returning both the output and the dense weight matrix.
 

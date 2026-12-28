@@ -59,11 +59,15 @@ Example:
 from __future__ import annotations
 
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
+import jax
 from jaxtyping import Array, Float, Int32
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -106,7 +110,9 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
     def get_impl(self, cfg: MultiLatentRaggedPageAttentionConfig):
         """Resolve the concrete kernel implementation from the registry.
 
-        Prefers Pallas on TPU when available, falling back to XLA.
+        Prefers Pallas on TPU and TileLang on NVIDIA GPU (lazily importing the
+        TileLang registration when ``tilelang`` + ``jax_tvm_ffi`` are available),
+        falling back to XLA elsewhere.
 
         Args:
             cfg: Configuration specifying platform and backend.
@@ -117,15 +123,38 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
         Raises:
             ValueError: If no matching implementation is found.
         """
-        platform = detect_platform(
-            "multi_latent_ragged_page_attention",
-            cfg.platform,
-            prefer_pallas=True,
+        op_id = "multi_latent_ragged_page_attention"
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tl_module = f"ejkernel.kernels._tilelang.{op_id}"
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(tl_module) is not None
+        )
+        if requested in (None, "auto", Platform.TILELANG, "tilelang") and tilelang_ok:
+            if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(op_id)):
+                import_module(tl_module)
+        if requested in (Platform.TILELANG, "tilelang") and not tilelang_ok:
+            platform = Platform.XLA
+        else:
+            platform = detect_platform(
+                op_id,
+                requested,
+                prefer_pallas=True,
+                prefer_tilelang=True,
+            )
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
         )
         return kernel_registry.get(
-            "multi_latent_ragged_page_attention",
+            op_id,
             platform=platform,
-            backend=cfg.backend,
+            backend=backend,
         )
 
     def run(
@@ -147,6 +176,7 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
         q_scale: float | None = None,
         k_scale: float | None = None,
         v_scale: float | None = None,
+        write_kv_cache: bool = True,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         cfg: MultiLatentRaggedPageAttentionConfig,
     ) -> tuple[
@@ -243,6 +273,7 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
             num_kv_pages_per_block=cfg.num_kv_pages_per_block,
             num_queries_per_block=cfg.num_queries_per_block,
             vmem_limit_bytes=cfg.vmem_limit_bytes,
+            write_kv_cache=write_kv_cache,
         )
 
     def _estimate_kv_pages(
@@ -335,40 +366,94 @@ class MultiLatentRaggedPageAttention(Kernel[MultiLatentRaggedPageAttentionConfig
             for q_block in (16, 32)
         ]
 
+    def _infer_gpu_shapes(
+        self,
+        inv: Invocation[MultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
+    ) -> tuple[int, int, int]:
+        """Extract ``(page_size, pages_per_seq, nope_dim)`` from invocation metadata."""
+        try:
+            kv_cache = inv.kwargs.get("kv_cache", inv.args[4] if len(inv.args) > 4 else None)
+            kv_lens = inv.kwargs.get("kv_lens", inv.args[5] if len(inv.args) > 5 else None)
+            block_tables = inv.kwargs.get("block_tables", inv.args[6] if len(inv.args) > 6 else None)
+            queries_nope = inv.kwargs.get("queries_nope", inv.args[0] if len(inv.args) > 0 else None)
+            page_size = max(1, int(kv_cache.shape[1]) * int(kv_cache.shape[2])) if kv_cache is not None else 16
+            pages_per_seq = (
+                max(1, int(block_tables.shape[0]) // int(kv_lens.shape[0]))
+                if (block_tables is not None and kv_lens is not None)
+                else 16
+            )
+            nope_dim = int(queries_nope.shape[-1]) if queries_nope is not None else 512
+        except Exception:
+            page_size, pages_per_seq, nope_dim = 16, 16, 512
+        return page_size, pages_per_seq, nope_dim
+
+    def heuristic_cfg_gpu(
+        self,
+        inv: Invocation[MultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
+    ) -> MultiLatentRaggedPageAttentionConfig:
+        """Provide GPU-optimized FlashMLA defaults (page-aligned BN for single-subpage T.copy)."""
+        page_size, pages_per_seq, nope_dim = self._infer_gpu_shapes(inv)
+        if nope_dim >= 384 and page_size == 16:
+            target_bn = 16
+        elif nope_dim >= 384:
+            target_bn = 32
+        else:
+            target_bn = 64
+        kv_pages = max(1, min(pages_per_seq, max(1, target_bn // page_size)))
+        return MultiLatentRaggedPageAttentionConfig(
+            chunk_prefill_size=None,
+            num_kv_pages_per_block=kv_pages,
+            num_queries_per_block=32,
+            vmem_limit_bytes=None,
+            num_warps=8,
+            num_stages=2,
+            platform="auto",
+            backend="any",
+        )
+
     def candidate_cfgs_gpu(
         self,
         inv: Invocation[MultiLatentRaggedPageAttentionConfig, tuple[Array, Array]],
     ):
-        """Generate GPU candidates for TileLang and XLA MLRPA.
+        """Generate tuned GPU candidates for TileLang FlashMLA and XLA MLRPA.
 
-        Sweep the two main MLRPA knobs:
-
-        * ``num_kv_pages_per_block`` ∈ {estimated, 2×estimated, 4} -
-          bracket the per-page estimate.
-        * ``num_queries_per_block`` ∈ {8, 16, 32, 64} - covers narrow
-          (decode-style) and wide (prefill-style) batches.
+        TileLang FlashMLA uses head-grouped Tensor-Core tiling where
+        ``num_kv_pages_per_block`` maps directly to ``BN in {16, 32, 64}``
+        (with SMEM-checked pipelining), while XLA sweeps ``num_queries_per_block``.
         """
         requested = inv.kwargs.get("platform", None)
         platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
-        kv_pages = self._estimate_kv_pages(inv)
-        kv_choices = sorted({max(1, kv_pages // 2), kv_pages, kv_pages * 2})
+        page_size, pages_per_seq, _nope_dim = self._infer_gpu_shapes(inv)
+        tl_kv_choices = sorted({max(1, min(pages_per_seq, max(1, bn // page_size))) for bn in (16, 32, 64)})
+        xla_kv_pages = self._estimate_kv_pages(inv)
         candidates: list[MultiLatentRaggedPageAttentionConfig] = []
-        for platform, backend in (("tilelang", "gpu"), ("xla", "any")):
-            if platform not in platforms:
-                continue
+        if "tilelang" in platforms and has_tilelang_ffi_support():
             candidates.extend(
                 MultiLatentRaggedPageAttentionConfig(
                     chunk_prefill_size=None,
                     num_kv_pages_per_block=kv_block,
+                    num_queries_per_block=32,
+                    vmem_limit_bytes=None,
+                    num_warps=8,
+                    num_stages=2,
+                    platform="tilelang",
+                    backend="gpu",
+                )
+                for kv_block in tl_kv_choices
+            )
+        if "xla" in platforms:
+            candidates.extend(
+                MultiLatentRaggedPageAttentionConfig(
+                    chunk_prefill_size=None,
+                    num_kv_pages_per_block=xla_kv_pages,
                     num_queries_per_block=q_block,
                     vmem_limit_bytes=None,
                     num_warps=4,
                     num_stages=1,
-                    platform=platform,
-                    backend=backend,
+                    platform="xla",
+                    backend="any",
                 )
-                for kv_block in kv_choices
-                for q_block in (8, 16, 32, 64)
+                for q_block in (16, 32)
             )
         return candidates or self.candidate_cfgs(inv)
 
@@ -427,6 +512,7 @@ def multi_latent_ragged_page_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    write_kv_cache: bool = True,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: MultiLatentRaggedPageAttentionConfig | None = None,
 ) -> tuple[
@@ -477,6 +563,11 @@ def multi_latent_ragged_page_attention(
             - updated_kv_cache: KV cache with new entries written.
                 Same shape as ``kv_cache``.
     """
+    if platform is None and cfg is not None:
+        requested = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if requested in (Platform.TRITON, Platform.TILELANG, Platform.XLA, Platform.PALLAS):
+            platform = requested
+    extra = {} if write_kv_cache else {"write_kv_cache": False}
     return _mlrpa_executor(
         MultiLatentRaggedPageAttention(),
         queries_nope=queries_nope,
@@ -497,6 +588,7 @@ def multi_latent_ragged_page_attention(
         v_scale=v_scale,
         platform=platform,
         _cfg=cfg,
+        **extra,
     )
 
 

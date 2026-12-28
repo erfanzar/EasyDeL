@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang block-sparse attention.
+"""TileLang Splash / block-sparse attention public interface (native BHTD).
 
-Block-sparse attention is dense attention with a structured mask. The mask
-implied by segment ids, ``attention_mask``, ``sliding_window`` and ``causal``
-is applied natively by the feature-complete tile-lang FlashAttention
-kernels - ``bias``, ``softmax_aux`` and ``logits_soft_cap`` likewise. The
-opaque ``mask_builder`` / ``qkv_layouts`` sparse-layout callbacks and the
-sequence-parallel mesh axis are gated with explicit errors.
+Registers ``blocksparse_attention`` at ``Platform.TILELANG / Backend.GPU``
+(``priority=200``) directly on native ``(B, H, S, D)`` tensors with zero
+layout transposes, Blackwell SM100 TMEM ``tcgen05`` + WS + TMA acceleration,
+true block-level sparsity skipping for packed documents / custom positions /
+sliding windows / explicit masks, independent ``head_dim != vhead_dim``, and
+full ``custom_vjp`` backward pass.
 """
 
 from __future__ import annotations
@@ -27,23 +27,20 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-import jax.numpy as jnp
 import jaxtyping
 from beartype import beartype
 from jaxtyping import Array, Bool, Float, Int
 
-from ejkernel.errors import EjkernelRuntimeError
 from ejkernel.ops import BwdParams, FwdParams
 
 from ..._registry import Backend, Platform, kernel_registry
-from ..._sinks import reduce_sinks_to_per_head
-from ..flash_attention._impl import flash_attention_tilelang
+from ._impl import blocksparse_attention_tilelang
 
 Mask = Any
 SparseMask = Any
 
 
-@kernel_registry.register("blocksparse_attention", Platform.TILELANG, Backend.GPU)
+@kernel_registry.register("blocksparse_attention", Platform.TILELANG, Backend.GPU, priority=200)
 @jaxtyping.jaxtyped(typechecker=beartype)
 def blocksparse_attention(
     query: Float[Array, "batch num_heads seq_len head_dim"],
@@ -70,59 +67,77 @@ def blocksparse_attention(
     causal: bool = True,
     fused_backward: bool = False,
 ) -> Float[Array, "batch num_heads seq_len vhead_dim"]:
-    """Tile-lang block-sparse attention (forward + backward).
+    """Native BHTD TileLang Splash / block-sparse attention (forward + backward).
 
-    Inputs are ``(B, H, S, D)``; transposed to ``(B, S, H, D)`` for the
-    FlashAttention kernels. Segment ids, ``attention_mask``, ``bias``,
-    ``sliding_window``, ``softmax_aux`` and ``logits_soft_cap`` are applied
-    natively. ``chunk_size`` / ``fused_backward`` are scheduling hints (the
-    kernels are already fused); ``q_positions`` / ``kv_positions`` participate
-    via sequence-position causal/window masking.
+    Operates directly on ``(B, H, S, D)`` tensors with zero transposes and
+    true tile-level block skipping in both forward and backward passes:
 
-    Raises:
-        EjkernelRuntimeError: if ``vhead_dim != head_dim``; if
-            ``sequence_parallelism_mesh_axis_name`` is set (multi-device);
-            or if ``mask_builder`` / ``qkv_layouts`` (opaque sparse-layout
-            callbacks) are supplied.
+    - On Blackwell SM100/SM103 GPUs (``bf16``/``fp16``, ``D_qk, D_v in {64, 128}``,
+      no dense 4D ``bias`` or ``attention_mask``): executes TMEM ``tcgen05.mma``
+      + Warp-Specialized TMA + ``T.use_swizzle(16)`` with analytical or
+      packed-document/position block bounds and interior unmasked fast paths.
+    - On SM80/SM90 GPUs, ``float32``, arbitrary ``head_dim != vhead_dim``, or
+      dense ``attention_mask``/``bias``: executes the general CSR block-sparse
+      TileLang kernels skipping 100% of empty blocks and holes.
+
+    Args:
+        query: Query tensor ``(batch, num_heads, seq_len, head_dim)``.
+        key: Key tensor ``(batch, kv_num_heads, kv_len, head_dim)``.
+        value: Value tensor ``(batch, kv_num_heads, kv_len, vhead_dim)``.
+        q_segment_ids: Optional query segment IDs ``(batch, seq_len)``;
+            negative IDs denote masked padding tokens.
+        kv_segment_ids: Optional KV segment IDs ``(batch, kv_len)``.
+        q_positions: Optional query token positions ``(batch, seq_len)`` used
+            for exact position-aware causal and sliding-window masking.
+        kv_positions: Optional KV token positions ``(batch, kv_len)``.
+        softmax_aux: Optional attention-sink logits (any layout supported by
+            :func:`ejkernel.kernels._sinks.reduce_sinks_to_per_head`),
+            differentiable in backward.
+        bias: Optional additive logit bias ``(batch, num_heads, seq_len, kv_len)``.
+        attention_mask: Optional boolean/integer mask broadcastable to
+            ``(batch, num_heads_or_1, seq_len, kv_len)``.
+        sequence_parallelism_mesh_axis_name: Native Triton-only SP axis;
+            raises :class:`EjkernelRuntimeError` if set (Ulysses SP is handled
+            at the operation-module level).
+        logits_soft_cap: Optional Gemma-2 style tanh logit soft cap.
+        qkv_layouts: Optional precomputed ``SparseMask`` layout tuple.
+        softmax_scale: Logit scale factor (defaults to ``head_dim ** -0.5``).
+        fwd_params: Optional forward tiling parameters.
+        bwd_params: Optional backward tiling parameters.
+        mask_builder: Optional 0-arg ``SparseMask`` or 5-arg Pallas ``Mask``
+            builder callback.
+        sliding_window: Symmetric window size ``int`` (HF convention) or
+            asymmetric ``(left, right)`` tuple.
+        chunk_size: Scheduling hint accepted for API parity.
+        causal: Apply top-left (or position-aware) causal masking.
+        fused_backward: Scheduling hint accepted for API parity.
+
+    Returns:
+        Attention output ``(batch, num_heads, seq_len, vhead_dim)``.
     """
-    if value.shape[-1] != query.shape[-1]:
-        raise EjkernelRuntimeError("tile-lang blocksparse_attention requires head_dim == vhead_dim.")
-    if sequence_parallelism_mesh_axis_name is not None:
-        raise EjkernelRuntimeError(
-            "tile-lang blocksparse_attention: sequence-parallel mesh coordination is not "
-            "implemented; run on a single device or use the XLA backend."
-        )
-    if mask_builder is not None or qkv_layouts is not None:
-        raise EjkernelRuntimeError(
-            "tile-lang blocksparse_attention: opaque mask_builder / qkv_layouts callbacks are not "
-            "supported; pass explicit q_segment_ids / kv_segment_ids / attention_mask / bias."
-        )
-    _scheduling_hints = (chunk_size, fused_backward, q_positions, kv_positions)
-    if softmax_aux is not None:
-        softmax_aux = reduce_sinks_to_per_head(softmax_aux, num_q_heads=query.shape[1], num_kv_heads=key.shape[1])[
-            :, None
-        ]
-
-    q_bnhd = jnp.transpose(query, (0, 2, 1, 3))
-    k_bnhd = jnp.transpose(key, (0, 2, 1, 3))
-    v_bnhd = jnp.transpose(value, (0, 2, 1, 3))
-    out_bnhd = flash_attention_tilelang(
-        q_bnhd,
-        k_bnhd,
-        v_bnhd,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        bias=bias,
-        attention_mask=attention_mask,
+    return blocksparse_attention_tilelang(
+        query=query,
+        key=key,
+        value=value,
         q_segment_ids=q_segment_ids,
         kv_segment_ids=kv_segment_ids,
+        q_positions=q_positions,
+        kv_positions=kv_positions,
         softmax_aux=softmax_aux,
-        sliding_window=sliding_window,
+        bias=bias,
+        attention_mask=attention_mask,
+        sequence_parallelism_mesh_axis_name=sequence_parallelism_mesh_axis_name,
         logits_soft_cap=logits_soft_cap,
+        qkv_layouts=qkv_layouts,
+        softmax_scale=softmax_scale,
         fwd_params=fwd_params,
         bwd_params=bwd_params,
+        mask_builder=mask_builder,
+        sliding_window=sliding_window,
+        chunk_size=chunk_size,
+        causal=causal,
+        fused_backward=fused_backward,
     )
-    return jnp.transpose(out_bnhd, (0, 2, 1, 3))
 
 
 __all__ = ["blocksparse_attention"]

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import jaxtyping
 from beartype import beartype
-from jaxtyping import Array, Bool, Float, Int
+from jaxtyping import Array, Bool, Float, Int, Integer
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._tables import validate_blocks, validate_options
@@ -30,7 +30,7 @@ from ._xla_impl import dsa_sparse_attention_xla
 def dsa_sparse_attention(
     query: Float[Array, "batch num_heads seq head_dim"],
     latent: Float[Array, "batch seq head_dim"],
-    pool_mask: Bool[Array, "batch seq num_pools"] | Int[Array, "batch seq num_words"],
+    pool_mask: Bool[Array, "batch seq num_pools"] | Integer[Array, "batch seq num_words"],
     tails: Int[Array, "batch seq num_tails"] | None = None,
     ste_pool: Float[Array, "batch seq num_pools"] | None = None,
     *,

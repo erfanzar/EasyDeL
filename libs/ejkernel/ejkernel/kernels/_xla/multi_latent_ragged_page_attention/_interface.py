@@ -54,6 +54,7 @@ def multi_latent_ragged_page_attention(
     num_queries_per_block: int | None = None,
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[
     Float[Array, "total_tokens num_q_heads kv_latent_dim"],
     Float[Array, "num_pages page_size_per_kv_packing kv_packing kv_dim_padded"],
@@ -139,6 +140,7 @@ def multi_latent_ragged_page_attention(
         num_queries_per_block=num_queries_per_block,
         vmem_limit_bytes=vmem_limit_bytes,
         debug_mode=debug_mode,
+        write_kv_cache=write_kv_cache,
     )
 
 

@@ -29,6 +29,8 @@ portable reference implementation.
 from __future__ import annotations
 
 import dataclasses
+import functools
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -36,6 +38,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec
 from jaxtyping import Array
 
+from ejkernel.kernels import triton
 from ejkernel.kernels._pallas.tpu.ragged_gated_delta_rule_v2 import (
     KERNEL_TILE_POLICIES,
     KernelTilePolicy,
@@ -62,6 +65,25 @@ from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
 from .configs import RaggedGatedDeltaRuleV2Config
+
+_TILELANG_SUPPORTED_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_runtime_available() -> bool:
+    """Return whether TileLang TVM-FFI can execute in the active environment."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
 
 
 def _normalize_runtime_dtype(runtime_dtype: object | None) -> jnp.dtype | None:
@@ -211,6 +233,23 @@ def _is_tpu_pallas_request(
     return requested_key in {"auto", "pallas"}
 
 
+def _is_gpu_tilelang_request(
+    *,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None,
+    cfg: RaggedGatedDeltaRuleV2Config | None,
+) -> bool:
+    try:
+        if jax.default_backend() != "gpu":
+            return False
+    except Exception:
+        return False
+    requested = platform
+    if requested is None and cfg is not None:
+        requested = cfg.platform
+    requested_key = str(getattr(requested, "value", requested or "auto")).lower()
+    return requested_key in {"auto", "tilelang"} and _tilelang_runtime_available()
+
+
 def _reorder_concatenated_tensor_for_sharding(
     concatenated_tensor: jax.Array,
     split_sizes: tuple[int, ...],
@@ -305,6 +344,23 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
         """Initialize the operation with its registry id ``ragged_gated_delta_rule_v2``."""
         super().__init__(op_id="ragged_gated_delta_rule_v2")
 
+    @classmethod
+    def _tilelang_compatible(cls, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]) -> bool:
+        """Return whether the TileLang GPU backend supports this invocation."""
+        if not _tilelang_runtime_available():
+            return False
+        runtime_dtype = inv.kwargs.get("runtime_dtype")
+        if runtime_dtype is not None and jnp.dtype(runtime_dtype) not in _TILELANG_SUPPORTED_DTYPES:
+            return False
+        for idx, name in ((0, "mixed_qkv"), (1, "b"), (2, "a"), (3, "recurrent_state")):
+            arr = inv.kwargs.get(name)
+            if arr is None and len(inv.args) > idx:
+                arr = inv.args[idx]
+            raw_dtype = getattr(arr, "dtype", None)
+            if raw_dtype is not None and jnp.dtype(raw_dtype) not in _TILELANG_SUPPORTED_DTYPES:
+                return False
+        return True
+
     def get_impl(self, cfg: RaggedGatedDeltaRuleV2Config):
         """Resolve the registered backend implementation for a configuration.
 
@@ -320,8 +376,26 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
             The callable backend implementation registered for
             ``ragged_gated_delta_rule_v2`` under the resolved platform/backend.
         """
-        platform = detect_platform("ragged_gated_delta_rule_v2", cfg.platform)
-        return kernel_registry.get("ragged_gated_delta_rule_v2", platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and _tilelang_runtime_available()
+            and jax.default_backend() == "gpu"
+        )
+        if requested in ("auto", None, "tilelang", Platform.TILELANG) and tilelang_ok:
+            import_module("ejkernel.kernels._tilelang.ragged_gated_delta_rule_v2")
+        platform = detect_platform("ragged_gated_delta_rule_v2", requested, prefer_tilelang=tilelang_ok)
+        if platform == Platform.TILELANG and requested in ("auto", None) and not tilelang_ok:
+            platform = Platform.XLA
+        backend = cfg.backend
+        if platform == Platform.XLA:
+            backend = Backend.ANY
+        elif backend == Backend.ANY:
+            if platform in (Platform.TRITON, Platform.TILELANG, Platform.CUDA, Platform.CUTE):
+                backend = Backend.GPU
+            elif platform == Platform.PALLAS:
+                backend = Backend.TPU
+        return kernel_registry.get("ragged_gated_delta_rule_v2", platform=platform, backend=backend)
 
     def create_shard_map_wrapper(
         self,
@@ -697,13 +771,23 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
         """
         runtime_dtype = _normalize_runtime_dtype(runtime_dtype)
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
+            )
             cfg = RaggedGatedDeltaRuleV2Config(
                 chunk_size=cfg.chunk_size,
                 kernel_tile_policy=cfg.kernel_tile_policy,
                 use_fused_gdn_decode=cfg.use_fused_gdn_decode,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
+        if platform in (None, "auto") and cfg.platform in (None, "auto"):
+            rt_dt = jnp.dtype(mixed_qkv.dtype if runtime_dtype is None else runtime_dtype)
+            if (
+                rt_dt not in _TILELANG_SUPPORTED_DTYPES
+                or jnp.dtype(recurrent_state.dtype) not in _TILELANG_SUPPORTED_DTYPES
+            ) and jax.default_backend() == "gpu":
+                cfg = dataclasses.replace(cfg, platform="xla", backend=Backend.ANY)
         impl = self.get_impl(cfg)
         return impl(
             mixed_qkv=mixed_qkv,
@@ -794,7 +878,6 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
         Returns:
             ``(updated_recurrent_state, output)``.
         """
-        run_cfg = cfg or RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform=platform or "auto")
         return _executor(
             self,
             mixed_qkv=mixed_qkv,
@@ -818,7 +901,7 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
             mask_initial_state=mask_initial_state,
             runtime_dtype=runtime_dtype,
             platform=platform,
-            _cfg=run_cfg,
+            _cfg=cfg,
         )
 
     def heuristic_cfg(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
@@ -839,6 +922,24 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
         chunk_size = int(inv.kwargs.get("chunk_size", 64))
         return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="xla", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
+        """Return the GPU heuristic config (TileLang on NVIDIA GPUs, XLA fallback otherwise)."""
+        chunk_size = int(inv.kwargs.get("chunk_size", 64))
+        requested = inv.kwargs.get("platform", None)
+        if requested == "xla":
+            return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="xla", backend="any")
+        if requested == "tilelang" or (requested in (None, "auto") and self._tilelang_compatible(inv)):
+            return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="tilelang", backend="gpu")
+        return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="xla", backend="any")
+
+    def heuristic_cfg_tpu(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
+        """Return the TPU heuristic config (auto-selects TPU Pallas with XLA fallback)."""
+        chunk_size = int(inv.kwargs.get("chunk_size", 64))
+        requested = inv.kwargs.get("platform", None)
+        if requested == "xla":
+            return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="xla", backend="any")
+        return RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform=requested or "auto", backend="any")
+
     def candidate_cfgs(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
         """Enumerate autotuning candidates for the generic/XLA path.
 
@@ -852,23 +953,37 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
         return [RaggedGatedDeltaRuleV2Config(chunk_size=c, platform="xla", backend="any") for c in (16, 32, 64)]
 
     def candidate_cfgs_gpu(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
-        """Enumerate autotuning candidates for GPU execution.
+        """Enumerate autotuning candidates for GPU execution (TileLang GPU + XLA fallback).
 
         The candidate chunk sizes are ``16``, ``32``, ``64`` plus the invocation's
         requested ``chunk_size`` (default ``64``), de-duplicated while preserving
-        order. All candidates use the portable XLA backend, as there is no
-        dedicated GPU GDN v2 kernel.
+        order. TileLang GPU candidates are offered first when supported, followed
+        by portable XLA fallback candidates.
 
         Args:
             inv: Invocation whose ``inv.kwargs["chunk_size"]`` augments the
                 default chunk-size set.
 
         Returns:
-            A list of XLA-backend configs across the de-duplicated chunk sizes.
+            A list of TileLang GPU and XLA configs across the de-duplicated chunk sizes.
         """
         chunk_size = int(inv.kwargs.get("chunk_size", 64))
         chunk_sizes = tuple(dict.fromkeys((16, 32, 64, chunk_size)))
-        return [RaggedGatedDeltaRuleV2Config(chunk_size=c, platform="xla", backend="any") for c in chunk_sizes]
+        requested = inv.kwargs.get("platform", None)
+        if requested in (None, "auto"):
+            platforms = ("tilelang", "xla") if self._tilelang_compatible(inv) else ("xla",)
+        else:
+            platforms = (str(requested),)
+        candidates: list[RaggedGatedDeltaRuleV2Config] = []
+        if "tilelang" in platforms:
+            candidates.extend(
+                RaggedGatedDeltaRuleV2Config(chunk_size=c, platform="tilelang", backend="gpu") for c in chunk_sizes
+            )
+        if "xla" in platforms:
+            candidates.extend(
+                RaggedGatedDeltaRuleV2Config(chunk_size=c, platform="xla", backend="any") for c in chunk_sizes
+            )
+        return candidates or [self.heuristic_cfg_gpu(inv)]
 
     def candidate_cfgs_tpu(self, inv: Invocation[RaggedGatedDeltaRuleV2Config, tuple[Array, Array]]):
         """Enumerate autotuning candidates for TPU execution.
@@ -892,6 +1007,8 @@ class RaggedGatedDeltaRuleV2(Kernel[RaggedGatedDeltaRuleV2Config, tuple[Array, A
             RaggedGatedDeltaRuleV2Config(chunk_size=c, platform="xla", backend="any") for c in chunk_sizes
         ]
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    heuristic_cfg_shard_map_tpu = heuristic_cfg_tpu
     candidate_cfgs_xla = candidate_cfgs
     candidate_cfgs_any = candidate_cfgs
     candidate_cfgs_shard_map = candidate_cfgs
@@ -1014,12 +1131,17 @@ def ragged_gated_delta_rule_v2(
     )
 
     if not (flat_tp_shard and can_flat_shard) and not can_split_shard:
-        run_cfg = cfg or RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform=platform or "auto")
-        if _is_tpu_pallas_request(platform=platform, cfg=run_cfg) and _has_nontrivial_mesh_axis(mesh):
-            # The Pallas kernel needs a shard_map head axis; when no mesh axis divides the GDN heads (e.g. an
-            # fsdp-only mesh wider than the head count) run the XLA implementation, which GSPMD partitions itself.
+        if _has_nontrivial_mesh_axis(mesh) and (
+            _is_tpu_pallas_request(platform=platform, cfg=cfg) or _is_gpu_tilelang_request(platform=platform, cfg=cfg)
+        ):
+            # Backend kernels (TPU Pallas / GPU TileLang) need a shard_map head axis on multi-device meshes;
+            # when no mesh axis divides the GDN heads, fall back to XLA which GSPMD partitions itself.
             platform = "xla"
-            run_cfg = dataclasses.replace(run_cfg, platform="xla")
+            cfg = (
+                dataclasses.replace(cfg, platform="xla", backend="any")
+                if cfg is not None
+                else RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform="xla", backend="any")
+            )
         return op._run_unsharded(
             mixed_qkv,
             b,
@@ -1042,7 +1164,7 @@ def ragged_gated_delta_rule_v2(
             mask_initial_state=mask_initial_state,
             runtime_dtype=runtime_dtype,
             platform=platform,
-            cfg=run_cfg,
+            cfg=cfg,
         )
 
     if pre_sharded_mixed_qkv and not (flat_tp_shard and can_flat_shard):
@@ -1055,7 +1177,6 @@ def ragged_gated_delta_rule_v2(
     state_spec = PartitionSpec(None, head_axis, None, None)
     head_param_spec = PartitionSpec(head_axis)
     replicated = PartitionSpec()
-    run_cfg = cfg or RaggedGatedDeltaRuleV2Config(chunk_size=chunk_size, platform=platform or "auto")
 
     if flat_tp_shard and can_flat_shard:
         mixed_spec = PartitionSpec(None, head_axis)
@@ -1109,7 +1230,7 @@ def ragged_gated_delta_rule_v2(
             ),
             out_specs=(state_spec, mixed_spec),
             check_vma=False,
-            _cfg=run_cfg,
+            _cfg=cfg,
         )
 
     token_head_spec = PartitionSpec(None, head_axis, None)
@@ -1155,7 +1276,7 @@ def ragged_gated_delta_rule_v2(
         ),
         out_specs=(state_spec, token_head_spec),
         check_vma=False,
-        _cfg=run_cfg,
+        _cfg=cfg,
     )
 
 
@@ -1493,9 +1614,10 @@ def ragged_gdn_conv_decode_head_sharded(
     """Fused causal Conv1D + SiLU + L2Norm + GDN single-token decode with head sharding.
 
     Dispatches through :data:`ejkernel.kernels._registry.kernel_registry`
-    (``"ragged_gdn_conv_decode"``), selecting the in-place TPU Pallas kernel on
-    TPU when shapes fit VMEM and falling back to the portable XLA reference
-    otherwise.
+    (``"ragged_gdn_conv_decode"``). Auto uses TileLang on NVIDIA GPUs, TPU
+    Pallas on TPUs where supported, or the portable XLA reference. An explicit
+    Triton request on a single GPU uses the race-free fused conv + grouped GDN
+    decode backend. Live tokens must have distinct slots.
 
     Follows the same ``head_axis`` sharding contract as
     :func:`ragged_causal_conv1d_head_sharded`: when ``mesh`` and ``head_axis``
@@ -1539,12 +1661,36 @@ def ragged_gdn_conv_decode_head_sharded(
         and all(size % tp_size == 0 for size in split_sizes)
     )
 
-    def _resolve_impl(*, allow_pallas: bool):
+    def _resolve_impl(*, allow_pallas: bool, allow_tilelang: bool):
         requested = platform or "auto"
-        if not allow_pallas and requested in ("auto", "pallas"):
-            requested = "xla"
-        resolved_platform = detect_platform("ragged_gdn_conv_decode", requested)
-        resolved_backend = Backend.TPU if resolved_platform == Platform.PALLAS else Backend.ANY
+        requested_key = str(getattr(requested, "value", requested)).lower()
+        if requested_key == "triton":
+            if triton is not None and jax.default_backend() == "gpu" and jax.device_count() == 1:
+                import_module("ejkernel.kernels._triton.gated_delta_rule_grouped_decode")
+                return kernel_registry.get("ragged_gdn_conv_decode", platform=Platform.TRITON, backend=Backend.GPU)
+            requested_key = "xla"
+        if requested_key in ("auto", "tilelang") and allow_tilelang:
+            import_module("ejkernel.kernels._tilelang.gated_delta_rule_grouped_decode")
+            return kernel_registry.get("ragged_gdn_conv_decode", platform=Platform.TILELANG, backend=Backend.GPU)
+        if requested_key == "tilelang" and not allow_tilelang:
+            requested_key = "xla"
+        if not allow_pallas and requested_key in ("auto", "pallas"):
+            requested_key = "xla"
+        resolved_platform = detect_platform(
+            "ragged_gdn_conv_decode",
+            requested_key,
+            prefer_tilelang=allow_tilelang,
+        )
+        if resolved_platform == Platform.TRITON:
+            resolved_platform = Platform.XLA
+        if resolved_platform == Platform.TILELANG and not allow_tilelang:
+            resolved_platform = Platform.XLA
+        if resolved_platform == Platform.PALLAS:
+            resolved_backend = Backend.TPU
+        elif resolved_platform == Platform.TILELANG:
+            resolved_backend = Backend.GPU
+        else:
+            resolved_backend = Backend.ANY
         return kernel_registry.get(
             "ragged_gdn_conv_decode",
             platform=resolved_platform,
@@ -1571,7 +1717,8 @@ def ragged_gdn_conv_decode_head_sharded(
 
     if not can_head_shard:
         allow_pallas = _is_tpu_pallas_request(platform=platform, cfg=None) and not _has_nontrivial_mesh_axis(mesh)
-        impl = _resolve_impl(allow_pallas=allow_pallas)
+        allow_tilelang = _is_gpu_tilelang_request(platform=platform, cfg=None) and not _has_nontrivial_mesh_axis(mesh)
+        impl = _resolve_impl(allow_pallas=allow_pallas, allow_tilelang=allow_tilelang)
         return impl(
             conv_input,
             b_raw,
@@ -1601,7 +1748,10 @@ def ragged_gdn_conv_decode_head_sharded(
 
     local_n_kq = n_kq // active_shards
     local_n_v = n_v // active_shards
-    impl = _resolve_impl(allow_pallas=_is_tpu_pallas_request(platform=platform, cfg=None))
+    impl = _resolve_impl(
+        allow_pallas=_is_tpu_pallas_request(platform=platform, cfg=None),
+        allow_tilelang=_is_gpu_tilelang_request(platform=platform, cfg=None),
+    )
 
     def _wrapped(l_x, l_b, l_a, l_w, l_cp, l_rp, l_A, l_dt, l_slots, l_init):
         return impl(

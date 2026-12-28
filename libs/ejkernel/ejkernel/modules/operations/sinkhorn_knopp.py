@@ -17,11 +17,15 @@
 from __future__ import annotations
 
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
+import jax
 from jaxtyping import Array, Float
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
 from ejkernel.ops.config.persistent import PersistentCache
 
@@ -48,11 +52,40 @@ class SinkhornKnopp(Kernel[SinkhornKnoppConfig, Array]):
     def get_impl(self, cfg: SinkhornKnoppConfig):
         """Get the kernel implementation for the given configuration.
 
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (lazily importing the
+        TileLang registration when ``tilelang`` + ``jax_tvm_ffi`` are available),
+        and XLA fallback everywhere else.
+
         Args:
             cfg: Kernel configuration specifying platform and backend.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tl_module = "ejkernel.kernels._tilelang.sinkhorn_knopp"
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(tl_module) is not None
+        )
+        if requested in (Platform.TILELANG, "tilelang"):
+            platform = Platform.XLA
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                platform = Platform.TILELANG
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+            platform = detect_platform(self.op_id, requested, prefer_pallas=True, prefer_tilelang=True)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,

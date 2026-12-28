@@ -22,6 +22,7 @@ Exports:
     grouped_matmulv2: Grouped matmul (v2 - identical kernel to v1).
 """
 
+from ._impl import can_use_sm100_dual_gated_fwd, grouped_matmul_dual_gated_tilelang
 from ._interface import grouped_matmul
 
-__all__ = ["grouped_matmul"]
+__all__ = ["can_use_sm100_dual_gated_fwd", "grouped_matmul", "grouped_matmul_dual_gated_tilelang"]

@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
 import jax
@@ -24,7 +26,8 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -51,7 +54,13 @@ def _normalize_cfg(cfg: PagedPoolTopKConfig | dict | None) -> PagedPoolTopKConfi
 
 
 class PagedPoolTopK(Kernel[PagedPoolTopKConfig, Array]):
-    """Fused scoring and exact top-k over paged pool summaries (Pallas TPU + XLA fallback)."""
+    """Fused scoring and exact top-k over paged pool summaries.
+
+    Defaults to Pallas on TPU when available and XLA elsewhere. Triton and
+    TileLang GPU backends are explicit opt-ins (``platform="triton"`` or
+    ``platform="tilelang"``); all backends share the exact XLA numerical and
+    ordering contract.
+    """
 
     version = "1"
 
@@ -62,14 +71,53 @@ class PagedPoolTopK(Kernel[PagedPoolTopKConfig, Array]):
     def get_impl(self, cfg: PagedPoolTopKConfig):
         """Resolve the registry implementation for ``cfg``.
 
+        Prefers Pallas on TPU, TileLang on NVIDIA GPU (lazily importing the
+        TileLang registration when ``tilelang`` + ``jax_tvm_ffi`` are available),
+        Triton when explicitly requested or when TileLang is unavailable, and
+        XLA fallback everywhere else.
+
         Args:
             cfg: Operation configuration selecting platform and backend.
 
         Returns:
             The registered ``paged_pool_topk`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tl_module = "ejkernel.kernels._tilelang.paged_pool_topk"
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(tl_module) is not None
+        )
+        if requested in (Platform.TRITON, "triton"):
+            from ejkernel.kernels import triton
+
+            platform = Platform.XLA
+            if cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and is_gpu:
+                import_module("ejkernel.kernels._triton.paged_pool_topk")
+                platform = Platform.TRITON
+        elif requested in (Platform.TILELANG, "tilelang"):
+            platform = Platform.XLA
+            if tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+                platform = Platform.TILELANG
+        else:
+            if requested in (None, "auto") and tilelang_ok:
+                if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(self.op_id)):
+                    import_module(tl_module)
+            platform = detect_platform(self.op_id, requested, prefer_pallas=True, prefer_tilelang=True)
+        backend = (
+            Backend.ANY
+            if platform == Platform.XLA
+            else (Backend.GPU if platform in (Platform.TILELANG, Platform.TRITON) else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -265,7 +313,7 @@ def paged_pool_topk(
         relu: Apply per-head ReLU before weighting.
         precision: Optional matmul precision.
         pool_chunk: Pools scored per running-top-k step on XLA.
-        platform: Optional platform override (``"pallas"``, ``"xla"``, ``"auto"``).
+        platform: Optional platform override (``"triton"``, ``"tilelang"``, ``"pallas"``, ``"xla"``, ``"auto"``).
         cfg: Optional :class:`PagedPoolTopKConfig`.
         mesh: Optional device mesh for ``shard_map`` execution.
         in_specs: Partition specs for the six input arrays.
@@ -274,6 +322,16 @@ def paged_pool_topk(
     Returns:
         ``[T, k]`` int32 pool ids, ascending, ``-1``-padded.
     """
+    # The executor caches overrides but excludes _cfg from the invocation key.
+    # Put opt-in on the keyed platform argument; even explicit "auto" takes precedence.
+    if cfg is not None:
+        cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if platform is None and cfg_platform in (Platform.TRITON, Platform.TILELANG):
+            platform = str(cfg_platform)
+        if platform in (Platform.TRITON, Platform.TILELANG):
+            backend = cfg.get("backend", Backend.ANY) if isinstance(cfg, dict) else cfg.backend
+            if backend not in (Backend.ANY, Backend.GPU):
+                platform = "xla"
     method = "shard_map" if mesh is not None and in_specs is not None and out_specs is not None else None
     return _paged_pool_topk_executor(
         PagedPoolTopK(),

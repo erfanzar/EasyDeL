@@ -32,19 +32,24 @@ Lightning-Indexer top-k gating, which stay a pre-kernel construction feeding
 from __future__ import annotations
 
 import os
+from importlib import import_module
+from importlib.util import find_spec
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.kernels._xla.packed_compressed_window_attention import attach_selected_entry_ste
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
     ConfigSelectorChain,
     Executor,
+    FwdParams,
     Invocation,
     Kernel,
     Tuner,
@@ -54,6 +59,9 @@ from ejkernel.ops.config.persistent import PersistentCache
 from ..base import detect_platform
 from ._pooled_bias import expand_pooled_bias
 from .configs import CompressedWindowAttentionConfig
+
+_OP_ID = "compressed_window_attention"
+_TL_MODULE = f"ejkernel.kernels._tilelang.{_OP_ID}"
 
 
 class CompressedWindowAttention(Kernel[CompressedWindowAttentionConfig, Array]):
@@ -72,14 +80,47 @@ class CompressedWindowAttention(Kernel[CompressedWindowAttentionConfig, Array]):
     def get_impl(self, cfg: CompressedWindowAttentionConfig):
         """Resolve the registry implementation for the requested platform.
 
+        Prefers Pallas on TPU and pure TileLang on NVIDIA GPUs (for both dense
+        and sparse ``entry_topk`` modes), falling back to XLA when TileLang is
+        unavailable or when forward-mode ``backward="reference"`` is requested on
+        GPU under ``platform="auto"``.
+
         Args:
             cfg: Configuration selecting platform/backend.
 
         Returns:
             The registered kernel callable.
         """
-        platform = detect_platform("compressed_window_attention", cfg.platform, prefer_pallas=True)
-        return kernel_registry.get("compressed_window_attention", platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and is_gpu
+            and has_tilelang_ffi_support()
+            and find_spec(_TL_MODULE) is not None
+        )
+        if requested in (None, "auto", Platform.TILELANG, "tilelang") and tilelang_ok:
+            if not any(s.platform == Platform.TILELANG for s in kernel_registry.list_implementations(_OP_ID)):
+                import_module(_TL_MODULE)
+
+        if requested in (None, "auto") and is_gpu and getattr(cfg, "backward", "flash") == "reference":
+            platform = Platform.XLA
+        elif requested in (Platform.TILELANG, "tilelang") and not tilelang_ok:
+            platform = Platform.XLA
+        else:
+            platform = detect_platform(
+                _OP_ID,
+                requested,
+                prefer_pallas=True,
+                prefer_tilelang=True,
+            )
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(_OP_ID, platform=platform, backend=backend)
 
     def run(
         self,
@@ -158,13 +199,92 @@ class CompressedWindowAttention(Kernel[CompressedWindowAttentionConfig, Array]):
             causal=getattr(cfg, "causal", False),
         )
 
+    @staticmethod
+    def _infer_gpu_query_info(inv: Invocation[CompressedWindowAttentionConfig, Array] | None) -> tuple[int, int, bool]:
+        """Extract ``(q_len, head_dim, is_low_prec)`` from an invocation for GPU tile selection."""
+        if inv is None:
+            return 256, 512, True
+        q = inv.kwargs.get("query")
+        if q is None and len(inv.args) >= 1:
+            q = inv.args[0]
+        if q is None or getattr(q, "shape", None) is None or len(q.shape) < 4:
+            return 256, 512, True
+        q_len = int(q.shape[2])
+        head_dim = int(q.shape[3])
+        dtype_name = str(getattr(q, "dtype", "bfloat16"))
+        is_low_prec = ("float16" in dtype_name) or ("bfloat16" in dtype_name)
+        return q_len, head_dim, is_low_prec
+
     def heuristic_cfg(self, inv: Invocation[CompressedWindowAttentionConfig, Array]) -> CompressedWindowAttentionConfig:
         """Return the default configuration (adaptive tile sizes)."""
         return CompressedWindowAttentionConfig(fwd_params=None, platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(
+        self,
+        inv: Invocation[CompressedWindowAttentionConfig, Array],
+    ) -> CompressedWindowAttentionConfig:
+        """Return Blackwell/Hopper GPU default configuration (TileLang default on NVIDIA GPU)."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        q_len, head_dim, is_low_prec = self._infer_gpu_query_info(inv)
+        if requested == "xla":
+            return CompressedWindowAttentionConfig(fwd_params=None, platform="xla", backend="any")
+        if is_low_prec:
+            if head_dim <= 128:
+                fwd = FwdParams(
+                    q_blocksize=128 if q_len >= 128 else 64,
+                    kv_blocksize=64,
+                    num_warps=8 if q_len >= 128 else 4,
+                    num_stages=2,
+                )
+            elif head_dim <= 256:
+                fwd = FwdParams(q_blocksize=64, kv_blocksize=64, num_warps=8, num_stages=2)
+            else:
+                fwd = FwdParams(q_blocksize=64, kv_blocksize=64, num_warps=8, num_stages=2)
+        else:
+            if head_dim <= 128:
+                fwd = FwdParams(q_blocksize=64, kv_blocksize=32, num_warps=4, num_stages=2)
+            else:
+                fwd = FwdParams(q_blocksize=32, kv_blocksize=32, num_warps=4, num_stages=1)
+        use_tl = requested in (None, "auto", "tilelang") and has_tilelang_ffi_support()
+        return CompressedWindowAttentionConfig(
+            fwd_params=fwd if use_tl else None,
+            platform="tilelang" if use_tl else (requested or "auto"),
+            backend="gpu" if use_tl else "any",
+        )
+
     def candidate_cfgs(self, inv: Invocation[CompressedWindowAttentionConfig, Array]):
         """Return the single deterministic configuration (nothing to autotune)."""
         return [self.heuristic_cfg(inv)]
+
+    def candidate_cfgs_gpu(self, inv: Invocation[CompressedWindowAttentionConfig, Array]):
+        """Return GPU autotuning candidates across Blackwell TileLang tile shapes and XLA."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        _, head_dim, is_low_prec = self._infer_gpu_query_info(inv)
+        candidates: list[CompressedWindowAttentionConfig] = []
+        if "tilelang" in platforms and has_tilelang_ffi_support():
+            if is_low_prec and head_dim <= 128:
+                tile_specs = ((64, 64, 4, 2), (128, 64, 8, 2), (128, 64, 8, 3))
+            elif is_low_prec and head_dim <= 256:
+                tile_specs = ((64, 64, 4, 2), (64, 64, 8, 2), (64, 32, 4, 2))
+            elif is_low_prec:
+                tile_specs = ((64, 64, 8, 2), (64, 32, 8, 2), (32, 64, 8, 2))
+            else:
+                tile_specs = ((32, 32, 4, 1), (64, 32, 4, 2)) if head_dim <= 128 else ((32, 32, 4, 1),)
+            candidates.extend(
+                CompressedWindowAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=bm, kv_blocksize=bn, num_warps=nw, num_stages=ns),
+                    platform="tilelang",
+                    backend="gpu",
+                )
+                for bm, bn, nw, ns in tile_specs
+            )
+        if "xla" in platforms:
+            candidates.append(CompressedWindowAttentionConfig(fwd_params=None, platform="xla", backend="any"))
+        return candidates or self.candidate_cfgs(inv)
+
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
     def create_shard_map_wrapper(
         self,

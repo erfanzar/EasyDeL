@@ -248,11 +248,12 @@ def grouped_matmul(
     preferred_element_type: DTypeLike = jnp.float32,
     tiling: tuple[int, int, int] | LutFn | None = (128, 128, 128),
     group_offset: Int[Array, "..."] | None = None,
-    existing_out: Float[Array, "m n"] | None = None,
+    existing_out: Float[Array, "m out_n"] | None = None,
     transpose_rhs: bool = False,
     interpret: bool = False,
     precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
-) -> Float[Array, "m n"]:
+    fuse_act: str | None = None,
+) -> Float[Array, "m out_n"]:
     """Grouped Matrix Multiplication: Compute separate matrix products for each group.
 
     This function performs grouped matrix multiplication where different row slices of
@@ -324,6 +325,8 @@ def grouped_matmul(
         - Empty groups (size 0) are skipped for efficiency
         - Cost estimation helps XLA make scheduling decisions
     """
+    if fuse_act is not None:
+        raise NotImplementedError(f"fuse_act={fuse_act!r} is not supported by TPU Pallas grouped_matmul.")
     return _back_grouped_matmul(
         lhs=lhs,
         rhs=rhs,

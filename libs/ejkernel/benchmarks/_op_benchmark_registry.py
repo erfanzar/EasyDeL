@@ -40,6 +40,7 @@ from ejkernel.kernels._pallas.tpu.quantized_matmul._packed_gemv import pack_int4
 from ejkernel.kernels._registry import Backend, kernel_registry
 from ejkernel.modules import operations as ops
 from ejkernel.modules.operations.configs import TopKConfig
+from ejkernel.modules.operations.ragged_ssm2 import ragged_ssm2
 from ejkernel.quantization import prepack_quantized_weights
 from ejkernel.utils import make_dummy_rpa_inputs
 
@@ -5135,6 +5136,167 @@ def _paged_pool_topk_wrapper(op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _cfgs_direct_moe_decode():
+    return [
+        {"tokens": 1, "hidden": 2688, "inter": 1856, "experts": 128, "k": 6, "activation": "relu2"},
+        {"tokens": 4, "hidden": 2688, "inter": 1856, "experts": 128, "k": 6, "activation": "relu2"},
+        {"tokens": 1, "hidden": 4096, "inter": 1536, "experts": 128, "k": 8, "activation": "swiglu"},
+        {"tokens": 32, "hidden": 2048, "inter": 512, "experts": 512, "k": 10, "activation": "swiglu"},
+    ]
+
+
+def _gen_direct_moe_decode_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    t = config["tokens"]
+    h = config["hidden"]
+    inter = config["inter"]
+    e = config["experts"]
+    k = config["k"]
+    act = config.get("activation", "swiglu")
+    n_up = 2 * inter if act in ("swiglu", "geglu") else inter
+    k1, k2, k3, k4, k5 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 5)
+    x = jax.random.normal(k1, (t, h), dtype=dtype)
+    topk_ids = jax.random.randint(k2, (t, k), 0, e, dtype=jnp.int32)
+    topk_weights = jax.nn.softmax(jax.random.normal(k3, (t, k), dtype=jnp.float32), axis=-1)
+    w_up = jax.random.normal(k4, (e, h, n_up), dtype=dtype) * 0.02
+    w_down = jax.random.normal(k5, (e, inter, h), dtype=dtype) * 0.02
+    return (x, topk_ids, topk_weights, w_up, w_down, act)
+
+
+def _direct_moe_decode_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(x, topk_ids, topk_weights, w_up, w_down, activation):
+        return op_fn(x, topk_ids, topk_weights, w_up, w_down, activation=activation, platform=platform)
+
+    return _fn
+
+
+def _cfgs_ragged_ssm2():
+    return [
+        {
+            "num_seqs": 8,
+            "tokens_per_seq": 1,
+            "num_heads": 16,
+            "head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "d_conv": 4,
+            "is_decode": True,
+        },
+        {
+            "num_seqs": 4,
+            "tokens_per_seq": 64,
+            "num_heads": 16,
+            "head_dim": 64,
+            "ssm_state_size": 128,
+            "n_groups": 8,
+            "d_conv": 4,
+            "is_decode": False,
+        },
+    ]
+
+
+def _gen_ragged_ssm2_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    num_seqs = int(config["num_seqs"])
+    tokens_per_seq = int(config["tokens_per_seq"])
+    num_tokens = num_seqs * tokens_per_seq
+    num_heads = int(config["num_heads"])
+    head_dim = int(config["head_dim"])
+    ssm_state_size = int(config["ssm_state_size"])
+    n_groups = int(config["n_groups"])
+    d_conv = int(config["d_conv"])
+    is_decode = bool(config["is_decode"])
+
+    inter = num_heads * head_dim
+    conv_dim = inter + 2 * n_groups * ssm_state_size
+    num_slots = num_seqs + 2
+
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 11)
+    conv_in = jax.random.normal(keys[0], (num_tokens, conv_dim), dtype=dtype) * 0.2
+    dt_raw = jax.random.normal(keys[1], (num_tokens, num_heads), dtype=dtype) * 0.2
+    gate = jax.random.normal(keys[2], (num_tokens, inter), dtype=dtype) * 0.2
+    conv_state = jax.random.normal(keys[3], (num_slots, conv_dim, d_conv), dtype=dtype) * 0.1
+    ssm_state = jax.random.normal(keys[4], (num_slots, num_heads, head_dim, ssm_state_size), dtype=dtype) * 0.1
+    conv_weight = jax.random.normal(keys[5], (conv_dim, d_conv), dtype=dtype) * 0.1
+    conv_bias = jax.random.normal(keys[6], (conv_dim,), dtype=dtype) * 0.05
+    a_log = jax.random.uniform(keys[7], (num_heads,), minval=-2.0, maxval=0.5, dtype=jnp.float32)
+    d_skip = jax.random.normal(keys[8], (num_heads,), dtype=jnp.float32) * 0.5
+    dt_bias = jax.random.normal(keys[9], (num_heads,), dtype=jnp.float32) * 0.1
+    norm_weight = jnp.ones((inter,), dtype=jnp.float32)
+    query_start_loc = jnp.arange(num_seqs + 1, dtype=jnp.int32) * tokens_per_seq
+    state_indices = jnp.arange(num_seqs, dtype=jnp.int32)
+    distribution = jnp.array([num_seqs if is_decode else 0, num_seqs, num_seqs], dtype=jnp.int32)
+    return (
+        conv_in,
+        dt_raw,
+        gate,
+        conv_state,
+        ssm_state,
+        conv_weight,
+        conv_bias,
+        a_log,
+        d_skip,
+        dt_bias,
+        norm_weight,
+        query_start_loc,
+        state_indices,
+        distribution,
+        n_groups,
+        head_dim,
+        ssm_state_size,
+        d_conv,
+        is_decode,
+    )
+
+
+def _ragged_ssm2_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(
+        conv_in,
+        dt_raw,
+        gate,
+        conv_state,
+        ssm_state,
+        conv_weight,
+        conv_bias,
+        a_log,
+        d_skip,
+        dt_bias,
+        norm_weight,
+        query_start_loc,
+        state_indices,
+        distribution,
+        n_groups,
+        head_dim,
+        ssm_state_size,
+        d_conv,
+        is_decode,
+    ):
+        return op_fn(
+            conv_in,
+            dt_raw,
+            gate,
+            conv_state,
+            ssm_state,
+            conv_weight,
+            conv_bias,
+            a_log,
+            d_skip,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            distribution,
+            n_groups=n_groups,
+            head_dim=head_dim,
+            ssm_state_size=ssm_state_size,
+            d_conv=d_conv,
+            is_decode=is_decode,
+            platform=platform,
+        )[0]
+
+    return _fn
+
+
 def _cfgs_moe_local_ffn():
     return [
         {"tokens": 1024, "hidden": 512, "inter": 512, "experts": 8, "k": 2},
@@ -5201,6 +5363,61 @@ def _gen_moe_row_gather_sum_packed_inputs(config: dict[str, Any]):
 def _moe_row_gather_sum_packed_wrapper(op_fn: Callable[..., Any], platform: str):
     def _fn(packed, indices, weights, hidden, pair_width):
         return op_fn(packed, indices, weights, hidden, pair_width, platform=platform)
+
+    return _fn
+
+
+def _cfgs_moe_group_topk_select():
+    return [
+        {"tokens": 128, "experts": 128, "k": 6, "n_group": 1, "topk_group": 1},
+        {"tokens": 4096, "experts": 256, "k": 8, "n_group": 8, "topk_group": 4},
+    ]
+
+
+def _gen_moe_group_topk_select_inputs(config: dict[str, Any]):
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    gate_logits = jax.random.normal(k1, (int(config["tokens"]), int(config["experts"])), dtype=jnp.float32)
+    bias = jax.random.normal(k2, (int(config["experts"]),), dtype=jnp.float32) * 0.05
+    return (
+        gate_logits,
+        bias,
+        int(config["k"]),
+        int(config["n_group"]),
+        int(config["topk_group"]),
+    )
+
+
+def _moe_group_topk_select_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(gate_logits, bias, k, n_group, topk_group):
+        return op_fn(
+            gate_logits,
+            bias,
+            k=k,
+            n_group=n_group,
+            topk_group=topk_group,
+            platform=platform,
+        )[0]
+
+    return _fn
+
+
+def _cfgs_moe_route_sort():
+    return [
+        {"pairs": 768, "num_experts": 128},
+        {"pairs": 12288, "num_experts": 128},
+    ]
+
+
+def _gen_moe_route_sort_inputs(config: dict[str, Any]):
+    k1 = jax.random.PRNGKey(config.get("seed", 0))
+    num_experts = int(config["num_experts"])
+    sort_keys = jax.random.randint(k1, (int(config["pairs"]),), 0, num_experts + 1, dtype=jnp.int32)
+    return (sort_keys, num_experts)
+
+
+def _moe_route_sort_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(sort_keys, num_experts):
+        return op_fn(sort_keys, num_experts, platform=platform)[0]
 
     return _fn
 
@@ -5603,6 +5820,159 @@ def _ragged_kda_short_wrapper(_op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _cfgs_rms_norm():
+    return [
+        {"rows": 4096, "dim": 2688},
+        {"rows": 64, "dim": 4096},
+    ]
+
+
+def _gen_rms_norm_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, dim = config["rows"], config["dim"]
+    k0, k1 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    x = jax.random.normal(k0, (rows, dim), dtype=dtype)
+    w = jax.random.normal(k1, (dim,), dtype=dtype)
+    return (x, w)
+
+
+def _cfgs_rms_norm_gated():
+    return [
+        {"rows": 4096, "dim": 4096},
+        {"rows": 64, "dim": 4096},
+    ]
+
+
+def _gen_rms_norm_gated_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, dim = config["rows"], config["dim"]
+    k0, k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    x = jax.random.normal(k0, (rows, dim), dtype=dtype)
+    gate = jax.random.normal(k1, (rows, dim), dtype=dtype)
+    w = jax.random.normal(k2, (dim,), dtype=dtype)
+    return (x, gate, w)
+
+
+def _cfgs_compressed_window_extend():
+    return [
+        {
+            "slots": 64,
+            "active_slots": 8,
+            "heads": 32,
+            "block": 64,
+            "head_dim": 512,
+            "token_kv_len": 192,
+            "max_entries": 2048,
+            "k_sel": 512,
+        },
+        {
+            "slots": 64,
+            "active_slots": 64,
+            "heads": 32,
+            "block": 64,
+            "head_dim": 512,
+            "token_kv_len": 192,
+            "max_entries": 2048,
+            "k_sel": 512,
+        },
+    ]
+
+
+def _gen_compressed_window_extend_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    s = config["slots"]
+    active = config["active_slots"]
+    h = config["heads"]
+    blk = config["block"]
+    d = config["head_dim"]
+    l_tok = config["token_kv_len"]
+    e_max = config["max_entries"]
+    k_sel = config["k_sel"]
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 4)
+    query = jax.random.normal(keys[0], (s, h, blk, d), dtype=dtype) * 0.25
+    token_keys = jax.random.normal(keys[1], (s, l_tok, d), dtype=dtype) * 0.25
+    entries = jax.random.normal(keys[2], (s, e_max, d), dtype=dtype) * 0.25
+    sinks = jax.random.normal(keys[3], (h,), dtype=jnp.float32) * 0.5
+    token_bias = jnp.zeros((s, blk, l_tok), dtype=jnp.float32)
+    top_k = jnp.broadcast_to(jnp.arange(k_sel, dtype=jnp.int32)[None, None, :] % e_max, (s, blk, k_sel))
+    valid = jnp.broadcast_to((jnp.arange(s, dtype=jnp.int32) < active)[:, None], (s, blk))
+    return (query, token_keys, token_bias, sinks, entries, top_k, valid)
+
+
+def _compressed_window_extend_wrapper(op_fn: Callable[..., Any], platform: str) -> Callable[..., Any]:
+    def _fn(query, token_keys, token_bias, sinks, entries, top_k, valid):
+        return op_fn(
+            query,
+            token_keys,
+            token_bias,
+            sinks,
+            entries=entries,
+            top_k=top_k,
+            valid=valid,
+            platform=platform,
+        )
+
+    return _fn
+
+
+def _cfgs_qsa_paged_attention():
+    return [
+        {
+            "total_tokens": 16,
+            "num_seqs": 4,
+            "pages_per_seq": 8,
+            "page_size": 16,
+            "num_q_heads": 16,
+            "num_kv_heads": 2,
+            "head_dim": 128,
+            "compress_ratio": 16,
+            "num_sel_blocks": 4,
+        },
+    ]
+
+
+def _gen_qsa_paged_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    tq = config["total_tokens"]
+    ns = config["num_seqs"]
+    pps = config["pages_per_seq"]
+    ps = config["page_size"]
+    hq = config["num_q_heads"]
+    hkv = config["num_kv_heads"]
+    hd = config["head_dim"]
+    cr = config["compress_ratio"]
+    nsel = config["num_sel_blocks"]
+    num_pages = ns * pps
+    kv_packing = 2 if jnp.dtype(dtype).itemsize == 2 else 1
+    hd_pad = ((hd + 127) // 128) * 128
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    queries = jax.random.normal(keys[0], (tq, hq, hd), dtype=dtype)
+    kv_pages = jax.random.normal(keys[1], (num_pages, ps, (hkv * 2) // kv_packing, kv_packing, hd_pad), dtype=dtype)
+    block_tables = jnp.arange(num_pages, dtype=jnp.int32).reshape(ns, pps)
+    block_ids = jnp.broadcast_to(jnp.arange(nsel, dtype=jnp.int32)[None, :], (tq, nsel))
+    req_ids = (jnp.arange(tq, dtype=jnp.int32) % ns).astype(jnp.int32)
+    logical_positions = jnp.full((tq,), min(pps * ps - 1, (nsel + 1) * cr - 1), dtype=jnp.int32)
+    valid = jnp.ones((tq,), dtype=jnp.bool_)
+    return (queries, kv_pages, block_tables, block_ids, req_ids, logical_positions, valid, cr)
+
+
+def _qsa_paged_attention_wrapper(op_fn: Callable[..., Any], platform: str) -> Callable[..., Any]:
+    def _fn(queries, kv_pages, block_tables, block_ids, req_ids, logical_positions, valid, compress_ratio):
+        return op_fn(
+            queries,
+            kv_pages,
+            block_tables,
+            block_ids,
+            req_ids,
+            logical_positions,
+            valid,
+            compress_ratio=compress_ratio,
+            platform=platform,
+        )
+
+    return _fn
+
+
 def _cfgs_row_permute():
     return [
         {"rows": 2048, "width": 512, "num_runs": 16},
@@ -5675,6 +6045,23 @@ SPECS.update(
             input_generator=_gen_causal_conv1d_inputs,
             configs=_cfgs_causal_conv1d(),
             bench_bwd=True,
+        ),
+        "compressed_window_extend": OpBenchmarkSpec(
+            op_name="compressed_window_extend",
+            algorithm="compressed_window_extend",
+            op_fn=ops.compressed_window_extend,
+            input_generator=_gen_compressed_window_extend_inputs,
+            configs=_cfgs_compressed_window_extend(),
+            wrapper_factory=_compressed_window_extend_wrapper,
+        ),
+        "direct_moe_decode": OpBenchmarkSpec(
+            op_name="direct_moe_decode",
+            algorithm="direct_moe_decode",
+            op_fn=ops.direct_moe_decode,
+            input_generator=_gen_direct_moe_decode_inputs,
+            configs=_cfgs_direct_moe_decode(),
+            wrapper_factory=_direct_moe_decode_wrapper,
+            static_kwargs=["activation"],
         ),
         "dsa_gather_attention": OpBenchmarkSpec(
             op_name="dsa_gather_attention",
@@ -5793,6 +6180,24 @@ SPECS.update(
             configs=_cfgs_moe_local_ffn(),
             bench_bwd=True,
         ),
+        "moe_group_topk_select": OpBenchmarkSpec(
+            op_name="moe_group_topk_select",
+            algorithm="moe_group_topk_select",
+            op_fn=ops.moe_group_topk_select,
+            input_generator=_gen_moe_group_topk_select_inputs,
+            configs=_cfgs_moe_group_topk_select(),
+            wrapper_factory=_moe_group_topk_select_wrapper,
+            static_kwargs=["k", "n_group", "topk_group"],
+        ),
+        "moe_route_sort": OpBenchmarkSpec(
+            op_name="moe_route_sort",
+            algorithm="moe_route_sort",
+            op_fn=ops.moe_route_sort,
+            input_generator=_gen_moe_route_sort_inputs,
+            configs=_cfgs_moe_route_sort(),
+            wrapper_factory=_moe_route_sort_wrapper,
+            static_kwargs=["num_experts"],
+        ),
         "moe_row_gather": OpBenchmarkSpec(
             op_name="moe_row_gather",
             algorithm="moe_row_gather",
@@ -5844,6 +6249,15 @@ SPECS.update(
             wrapper_factory=_paged_pool_topk_wrapper,
             static_kwargs=["k", "sm_scale"],
         ),
+        "qsa_paged_attention": OpBenchmarkSpec(
+            op_name="qsa_paged_attention",
+            algorithm="qsa_paged_attention",
+            op_fn=ops.qsa_paged_attention,
+            input_generator=_gen_qsa_paged_attention_inputs,
+            configs=_cfgs_qsa_paged_attention(),
+            wrapper_factory=_qsa_paged_attention_wrapper,
+            static_kwargs=["compress_ratio"],
+        ),
         "ragged_gdn_conv_decode": OpBenchmarkSpec(
             op_name="ragged_gdn_conv_decode",
             algorithm="ragged_gdn_conv_decode",
@@ -5861,6 +6275,31 @@ SPECS.update(
             configs=_cfgs_ragged_kda_short(),
             wrapper_factory=_ragged_kda_short_wrapper,
             static_kwargs=["short_row_max"],
+        ),
+        "ragged_ssm2": OpBenchmarkSpec(
+            op_name="ragged_ssm2",
+            algorithm="ragged_ssm2",
+            op_fn=ragged_ssm2,
+            input_generator=_gen_ragged_ssm2_inputs,
+            configs=_cfgs_ragged_ssm2(),
+            wrapper_factory=_ragged_ssm2_wrapper,
+            static_kwargs=["n_groups", "head_dim", "ssm_state_size", "d_conv", "is_decode"],
+        ),
+        "rms_norm": OpBenchmarkSpec(
+            op_name="rms_norm",
+            algorithm="rms_norm",
+            op_fn=ops.rms_norm,
+            input_generator=_gen_rms_norm_inputs,
+            configs=_cfgs_rms_norm(),
+            bench_bwd=True,
+        ),
+        "rms_norm_gated": OpBenchmarkSpec(
+            op_name="rms_norm_gated",
+            algorithm="rms_norm_gated",
+            op_fn=ops.rms_norm_gated,
+            input_generator=_gen_rms_norm_gated_inputs,
+            configs=_cfgs_rms_norm_gated(),
+            bench_bwd=True,
         ),
         "row_permute": OpBenchmarkSpec(
             op_name="row_permute",

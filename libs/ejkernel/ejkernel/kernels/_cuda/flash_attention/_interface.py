@@ -820,7 +820,48 @@ def flash_attention(
     )
     if reason is not None:
         raise EjkernelRuntimeError(reason)
-    if int(query.shape[-1]) >= 128 and cum_seqlens_q is None and cum_seqlens_k is None and block_tables is None:
+    from ejkernel.callib._tilelang_ffi import get_gpu_compute_capability
+
+    head_dim = int(query.shape[-1])
+    cc = get_gpu_compute_capability()
+    max_cudnn_hd = 256 if (cc is not None and cc >= 90) else 128
+    norm_window = _normalize_window(sliding_window)
+    same_seq_len = int(query.shape[1]) == int(key.shape[1])
+    cudnn_window_ok = norm_window is None or (same_seq_len and (causal or norm_window[1] == 0))
+    cudnn_causal_ok = (not causal) or same_seq_len
+    if (
+        int(query.shape[0]) > 0
+        and int(query.shape[1]) > 0
+        and int(key.shape[1]) > 0
+        and query.dtype in (jnp.bfloat16, jnp.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and 0 < head_dim <= max_cudnn_hd
+        and head_dim % 8 == 0
+        and bias is None
+        and attention_mask is None
+        and cum_seqlens_q is None
+        and cum_seqlens_k is None
+        and block_tables is None
+        and softmax_aux is None
+        and q_segment_ids is None
+        and kv_segment_ids is None
+        and float(dropout_prob) == 0.0
+        and logits_soft_cap is None
+        and normalize_output
+        and cudnn_causal_ok
+        and cudnn_window_ok
+    ):
+        return jax.nn.dot_product_attention(
+            query=query,
+            key=key,
+            value=value,
+            scale=softmax_scale,
+            is_causal=causal,
+            local_window_size=norm_window,
+            implementation="cudnn",
+        )
+    if head_dim >= 128 and cum_seqlens_q is None and cum_seqlens_k is None and block_tables is None:
         from ejkernel.kernels._triton.flash_attention._interface import flash_attention as _triton_flash_attention
 
         return _triton_flash_attention(

@@ -49,6 +49,7 @@ def _ce_fwd(logits, targets, weights, ignore_index):
     safe_targets = jnp.clip(targets, 0, vocab - 1)
     # fp32 row statistics regardless of the logits dtype (the upcast fuses into the reduction).
     lse = jax.nn.logsumexp(logits.astype(jnp.float32), axis=-1)
+    lse = jax.ad_checkpoint.checkpoint_name(lse, "ce_lse")
     target_logit = jnp.take_along_axis(logits, safe_targets[..., None], axis=-1)[..., 0].astype(jnp.float32)
     per_row = (lse - target_logit) * weights
     residual = (logits, lse, safe_targets, weights)

@@ -240,6 +240,12 @@ class Attention(Kernel[AttentionConfig, tuple[Array, Array]]):
             resolved_platform = Platform.XLA
         else:
             resolved_platform = detect_platform("attention", cfg_platform)
+            if (
+                resolved_platform == Platform.TILELANG
+                and cfg_platform in (None, "auto")
+                and int(query.shape[-1]) != int(value.shape[-1])
+            ):
+                resolved_platform = Platform.XLA
         impl = kernel_registry.get(
             algorithm="attention",
             platform=resolved_platform,

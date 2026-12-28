@@ -174,6 +174,8 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
         ... )
     """
 
+    prefer_cuda_override: bool = False
+
     def __init__(self):
         """Initialize the UnifiedAttention kernel."""
         super().__init__(op_id="unified_attention")
@@ -290,7 +292,15 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
         Returns:
             Callable implementation function from the kernel registry.
         """
-        platform = detect_platform("unified_attention", cfg.platform, prefer_triton=True)
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        use_tilelang = has_tilelang_ffi_support()
+        platform = detect_platform(
+            "unified_attention",
+            cfg.platform,
+            prefer_tilelang=use_tilelang,
+            prefer_triton=not use_tilelang,
+        )
         return kernel_registry.get("unified_attention", platform=platform, backend=cfg.backend)
 
     def run(
@@ -415,18 +425,21 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
         )
 
     def heuristic_cfg_gpu(self, inv: Invocation[UnifiedAttentionConfig, Array]) -> UnifiedAttentionConfig:
-        """Generate GPU-optimized default configuration for unified attention."""
-        base = self.heuristic_cfg(inv)
-        queries = _resolve_inv_arg(inv, "queries")
-        head_dim = int(queries.shape[-1])
+        """Generate GPU-optimized default configuration for unified attention.
+
+        Uses ``platform="auto"`` so NVIDIA GPUs with TileLang FFI dispatch to the
+        high-occupancy TileLang grouped-head / blocked-prefill kernels while
+        falling back cleanly to Triton on ROCm or hosts without TileLang.
+        """
+        _ = inv
         return UnifiedAttentionConfig(
-            seq_threshold_3d=base.seq_threshold_3d,
-            num_par_softmax_segments=base.num_par_softmax_segments,
-            block_dim=base.block_dim,
-            num_warps=8 if head_dim >= 128 else 4,
-            num_stages=2,
+            seq_threshold_3d=None,
+            num_par_softmax_segments=None,
+            block_dim=128,
+            num_warps=None,
+            num_stages=None,
             platform="auto",
-            backend="any",
+            backend="gpu",
         )
 
     def candidate_cfgs(self, inv: Invocation[UnifiedAttentionConfig, Array]):
@@ -449,12 +462,11 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
         The tuning knobs:
 
         * ``seq_threshold_3d`` - sequence count below which the 2D grid
-          launches (lower decode overhead); above, the 3D segmented
-          softmax kernel kicks in (better parallelism on long contexts).
-          Heuristic value comes from vLLM; we also try the heuristic ÷ 2
-          and × 2 to bracket it.
+          launches (or ``None`` for adaptive Blackwell/Hopper Split-K, ``0``
+          to force 2D).
         * ``num_par_softmax_segments`` - segments for the 3D kernel's
-          parallel softmax reduction; powers of two near the heuristic.
+          parallel softmax reduction (``None`` for adaptive sizing, or explicit
+          powers of two ``4..32``).
         * ``num_warps`` / ``num_stages`` - Triton launch occupancy and
           pipelining knobs.
         * ``block_dim`` - CUDA thread-block dim; {64, 128, 256}, with 128
@@ -463,46 +475,41 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
         base = self.heuristic_cfg_gpu(inv)
         requested = inv.kwargs.get("platform", None)
         platforms = ("triton", "cuda", "cute", "tilelang", "xla") if requested in (None, "auto") else (str(requested),)
-        thr = max(1, int(base.seq_threshold_3d or 1))
-        thr_choices = sorted({max(1, thr // 2), thr, thr * 2})
-        seg = max(1, int(base.num_par_softmax_segments or 1))
-        seg_choices = sorted({max(1, seg // 2), seg, min(seg * 2, 64)})
         candidates: list[UnifiedAttentionConfig] = []
         if "triton" in platforms:
-            triton_seen: set[tuple[int, int, int, int]] = set()
-            for t in thr_choices:
-                for s in seg_choices:
-                    for num_warps, num_stages in ((4, 2), (8, 2)):
-                        key = (t, s, num_warps, num_stages)
-                        if key in triton_seen:
-                            continue
-                        triton_seen.add(key)
-                        candidates.append(
-                            UnifiedAttentionConfig(
-                                seq_threshold_3d=t,
-                                num_par_softmax_segments=s,
-                                block_dim=base.block_dim,
-                                num_warps=num_warps,
-                                num_stages=num_stages,
-                                platform="triton",
-                                backend="gpu",
-                            )
-                        )
-            for num_warps, num_stages in ((2, 2), (4, 3)):
-                key = (thr, seg, num_warps, num_stages)
-                if key not in triton_seen:
-                    triton_seen.add(key)
-                    candidates.append(
-                        UnifiedAttentionConfig(
-                            seq_threshold_3d=thr,
-                            num_par_softmax_segments=seg,
-                            block_dim=base.block_dim,
-                            num_warps=num_warps,
-                            num_stages=num_stages,
-                            platform="triton",
-                            backend="gpu",
-                        )
+            triton_seen: set[tuple[int | None, int | None, int | None, int | None]] = set()
+
+            def _add_triton(
+                t: int | None,
+                s: int | None,
+                w: int | None,
+                st: int | None,
+            ) -> None:
+                key = (t, s, w, st)
+                if key in triton_seen:
+                    return
+                triton_seen.add(key)
+                candidates.append(
+                    UnifiedAttentionConfig(
+                        seq_threshold_3d=t,
+                        num_par_softmax_segments=s,
+                        block_dim=base.block_dim,
+                        num_warps=w,
+                        num_stages=st,
+                        platform="triton",
+                        backend="gpu",
                     )
+                )
+
+            # 1) Adaptive Split-K heuristic across pipeline depths / warps.
+            for num_warps, num_stages in ((None, None), (4, 4), (4, 3), (4, 2), (2, 3)):
+                _add_triton(None, None, num_warps, num_stages)
+            # 2) Explicit Split-K segment sweeps (honored for any decode batch size when seq_threshold_3d=None).
+            for seg in (4, 8, 16, 32):
+                for num_warps, num_stages in ((4, 4), (4, 3)):
+                    _add_triton(None, seg, num_warps, num_stages)
+            # 3) 2D decode fallback for very high batch / short KV regimes.
+            _add_triton(0, 1, 4, 3)
         if "cuda" in platforms:
             candidates.extend(
                 UnifiedAttentionConfig(
@@ -529,17 +536,25 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
                 )
             )
         if "tilelang" in platforms:
-            candidates.append(
-                UnifiedAttentionConfig(
-                    seq_threshold_3d=base.seq_threshold_3d,
-                    num_par_softmax_segments=base.num_par_softmax_segments,
-                    block_dim=base.block_dim,
-                    num_warps=None,
-                    num_stages=None,
-                    platform="tilelang",
-                    backend="gpu",
+            for tl_seg, tl_warps, tl_stages in (
+                (None, 4, 2),
+                (None, 4, 3),
+                (None, 8, 2),
+                (8, 4, 2),
+                (16, 4, 2),
+                (1, 4, 2),
+            ):
+                candidates.append(
+                    UnifiedAttentionConfig(
+                        seq_threshold_3d=base.seq_threshold_3d,
+                        num_par_softmax_segments=tl_seg,
+                        block_dim=base.block_dim,
+                        num_warps=tl_warps,
+                        num_stages=tl_stages,
+                        platform="tilelang",
+                        backend="gpu",
+                    )
                 )
-            )
         if "xla" in platforms:
             candidates.append(
                 UnifiedAttentionConfig(
@@ -553,6 +568,9 @@ class UnifiedAttention(Kernel[UnifiedAttentionConfig, Array]):
                 )
             )
         return candidates or [base]
+
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
 
     def candidate_cfgs_tpu(self, inv: Invocation[UnifiedAttentionConfig, Array]):
         """Return the XLA TPU candidate for unified attention."""

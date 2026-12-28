@@ -114,10 +114,11 @@ def _flatten_logits(logits: jax.Array) -> tuple[jax.Array, tuple[int, ...]]:
 
 
 def _per_token_weights(targets: jax.Array, weights: jax.Array | None, ignore_index: int) -> jax.Array:
-    """Return float32 row weights, deriving them from ``ignore_index`` if absent."""
+    """Return float32 row weights, masking out ``ignore_index`` positions."""
+    mask = (targets != ignore_index).astype(jnp.float32)
     if weights is None:
-        return (targets != ignore_index).astype(jnp.float32)
-    return weights.astype(jnp.float32)
+        return mask
+    return weights.astype(jnp.float32) * mask
 
 
 def _copy_hbm_to_vmem(src_ref, dst_ref, sem_ref, row_start, col_start: int, block_m: int, size: int):

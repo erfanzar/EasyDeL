@@ -17,9 +17,10 @@
 import jax
 import numpy as np
 import pytest
-from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.kernels._tilelang.ring_attention import ring_attention as tilelang_ring
 from jax import numpy as jnp
+
+from ._helpers import _tl
 
 
 @pytest.mark.parametrize("compiled", [False, True])
@@ -33,7 +34,7 @@ def test_direct_registered_highest_precision_bias_sinks_and_qkv_gradients(compil
     bias = jnp.asarray(rng.normal(size=(1, 1, 4, 6)).astype(np.float32) * 0.2)
     sinks = jnp.asarray(rng.normal(size=(4, 2) if per_head_sinks else (2,)).astype(np.float32))
     cotangent = jnp.asarray(rng.normal(size=q.shape).astype(np.float32))
-    registered = kernel_registry.get("ring_attention", platform=Platform.TILELANG, backend=Backend.GPU)
+    registered = _tl("ring_attention")
 
     # Presence of a callback detects fallback dispatch accidentally inserted
     # after TileLang's native capability rejection. XLA's documented callback

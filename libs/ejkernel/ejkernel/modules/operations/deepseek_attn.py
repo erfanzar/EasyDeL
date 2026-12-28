@@ -40,8 +40,10 @@ from __future__ import annotations
 import os
 from typing import Literal
 
+import jax
 from jaxtyping import Array, Float
 
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
@@ -69,6 +71,20 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
     def __init__(self):
         super().__init__(op_id="deepseek_attn")
 
+    def _resolve_platform(self, cfg: DeepSeekAttentionConfig) -> Platform:
+        """Resolve platform preferring Pallas on TPU, TileLang on NVIDIA GPU, and XLA fallback."""
+        try:
+            is_gpu = jax.default_backend() in ("gpu", "cuda")
+        except Exception:
+            is_gpu = False
+        tilelang_ok = cfg.backend in (Backend.ANY, Backend.GPU) and is_gpu and has_tilelang_ffi_support()
+        return detect_platform(
+            "deepseek_attn",
+            cfg.platform,
+            prefer_pallas=True,
+            prefer_tilelang=tilelang_ok,
+        )
+
     def get_impl(self, cfg: DeepSeekAttentionConfig):
         """Get kernel implementation from registry based on configuration.
 
@@ -76,30 +92,33 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
             cfg: Configuration specifying platform and backend preferences.
 
         Returns:
-            Callable kernel implementation for DSA (Pallas/TPU or XLA fallback).
+            Callable kernel implementation for DSA (Pallas/TPU, TileLang/GPU, or XLA fallback).
         """
-        platform = detect_platform("deepseek_attn", cfg.platform)
-        return kernel_registry.get("deepseek_attn", platform=platform, backend=cfg.backend)
+        platform = self._resolve_platform(cfg)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get("deepseek_attn", platform=platform, backend=backend)
 
     def run(
         self,
-        query: Float[Array, "batch seq_len q_heads q_head_dim"],
-        key_value: Float[Array, "batch seq_len kv_lora_rank"],
+        query: Float[Array, "batch q_len q_heads q_head_dim"],
+        key_value: Float[Array, "batch kv_len kv_lora_rank"],
         w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
         w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-        query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-        key_index: Float[Array, "batch seq_len index_head_dim"],
-        index_weights: Float[Array, "batch seq_len index_heads"],
+        query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+        key_index: Float[Array, "batch kv_len index_head_dim"],
+        index_weights: Float[Array, "batch q_len index_heads"],
         index_topk: int = 2048,
         softmax_scale: float | None = None,
         index_softmax_scale: float | None = None,
-        b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
-        b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
+        b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None = None,
+        b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None = None,
         causal: bool = True,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
         *,
         cfg: DeepSeekAttentionConfig,
-    ) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
+    ) -> Float[Array, "batch q_len q_heads v_head_dim"]:
         """Execute DeepSeek Sparse Attention.
 
         Args:
@@ -144,7 +163,7 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
             cfg_index_topk = cfg.index_topk
             cfg_gemm_block = cfg.gemm_block
         impl = self.get_impl(cfg)
-        resolved = detect_platform("deepseek_attn", cfg.platform)
+        resolved = self._resolve_platform(cfg)
         kwargs = dict(
             query=query,
             key_value=key_value,
@@ -162,6 +181,8 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
         )
         if resolved == Platform.TILELANG:
             kwargs["gemm_block"] = int(cfg_gemm_block)
+            kwargs["block_k"] = int(cfg_block_k)
+            kwargs["num_stages"] = int(cfg_num_stages)
         return impl(**kwargs)
 
     @staticmethod
@@ -171,6 +192,17 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
         if q is None and inv.args:
             q = inv.args[0]
         shape = getattr(q, "shape", None)
+        if shape is None or len(shape) < 2:
+            return 0
+        return int(shape[1])
+
+    @staticmethod
+    def _kv_len_from_inv(inv: Invocation[DeepSeekAttentionConfig, Array]) -> int:
+        """Pull ``kv_len`` from the invocation's ``key_value`` tensor."""
+        kv = inv.kwargs.get("key_value")
+        if kv is None and len(inv.args) > 1:
+            kv = inv.args[1]
+        shape = getattr(kv, "shape", None)
         if shape is None or len(shape) < 2:
             return 0
         return int(shape[1])
@@ -199,6 +231,35 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
             backend="any",
         )
 
+    def heuristic_cfg_gpu(self, inv: Invocation[DeepSeekAttentionConfig, Array]) -> DeepSeekAttentionConfig:
+        """GPU cold-start configuration tuned for Blackwell SM100 sparse MLA."""
+        requested = inv.kwargs.get("platform", None)
+        index_topk = int(inv.kwargs.get("index_topk", 2048))
+        q_len = self._seq_len_from_inv(inv)
+        kv_len = self._kv_len_from_inv(inv) or q_len
+        is_sparse = (kv_len > 0) and (index_topk < kv_len or q_len <= 64)
+        if requested == "xla":
+            return DeepSeekAttentionConfig(
+                index_topk=index_topk,
+                block_q=128,
+                block_k=128,
+                gemm_block=128,
+                num_warps=4,
+                num_stages=2,
+                platform="xla",
+                backend="any",
+            )
+        return DeepSeekAttentionConfig(
+            index_topk=index_topk,
+            block_q=128,
+            block_k=64 if is_sparse else 128,
+            gemm_block=self._heuristic_gemm_block(q_len),
+            num_warps=8,
+            num_stages=3,
+            platform="tilelang" if requested == "tilelang" else "auto",
+            backend="gpu" if requested == "tilelang" else "any",
+        )
+
     def candidate_cfgs(self, inv: Invocation[DeepSeekAttentionConfig, Array]):
         """Generate candidate configurations for autotuning.
 
@@ -210,42 +271,39 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
     def candidate_cfgs_gpu(self, inv: Invocation[DeepSeekAttentionConfig, Array]):
         """Generate GPU candidates for TileLang and XLA DeepSeek attention.
 
-        DSA enumerates two orthogonal axes:
+        For the sparse regime (``index_topk < seq_len``), sweeps:
 
-        * ``gemm_block`` - tile shared by the DSA-internal sub-kernels
-          (indexer, KV-recon GEMMs, elementwise add/cast, top-k bias).
-          On H100, 64 helps short prompts (``S<=512``) where CTA-count
-          dominates; 128 helps longer prompts; 256 only at S>=4K and
-          large heads (it's gated on seq_len below).
-        * ``(block_q, block_k)`` - FlashAttention inner core. The
-          MLA score dim can be wide (e.g. ``128+64`` with RoPE), so
-          ``block_k=64`` is the safer default; ``block_k=128`` only
-          when head_dim is small.
+        * ``gemm_block`` - tile size for the 2D Lightning Indexer and GEMMs.
+        * ``block_k`` - selected-key tile width (``32`` or ``64``) for the
+          ``O(S * K)`` Tensor-Core sparse MLA kernel.
+        * ``num_stages`` - Blackwell SM100 software-pipeline depth (``2`` or ``3``).
         """
         requested = inv.kwargs.get("platform", None)
         platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
         index_topk = int(inv.kwargs.get("index_topk", 2048))
-        seq_len = self._seq_len_from_inv(inv)
+        q_len = self._seq_len_from_inv(inv)
+        kv_len = self._kv_len_from_inv(inv) or q_len
+        is_sparse = (kv_len > 0) and (index_topk < kv_len or q_len <= 64)
         gb_choices: list[int] = [64, 128]
-        if seq_len == 0 or seq_len >= 4096:
-            gb_choices.append(256)
-        fa_pairs = [(128, 64), (128, 128), (64, 128), (64, 64)]
+        bk_choices: tuple[int, ...] = (64, 32) if is_sparse else (128, 64)
+        stage_choices: tuple[int, ...] = (3, 2)
         candidates: list[DeepSeekAttentionConfig] = []
         if "tilelang" in platforms:
             for gb in gb_choices:
-                for bq, bk in fa_pairs:
-                    candidates.append(
-                        DeepSeekAttentionConfig(
-                            index_topk=index_topk,
-                            block_q=bq,
-                            block_k=bk,
-                            gemm_block=gb,
-                            num_warps=8 if max(bq, bk) >= 128 else 4,
-                            num_stages=2,
-                            platform="tilelang",
-                            backend="gpu",
+                for bk in bk_choices:
+                    for stages in stage_choices:
+                        candidates.append(
+                            DeepSeekAttentionConfig(
+                                index_topk=index_topk,
+                                block_q=128,
+                                block_k=bk,
+                                gemm_block=gb,
+                                num_warps=8,
+                                num_stages=stages,
+                                platform="tilelang",
+                                backend="gpu",
+                            )
                         )
-                    )
         if "xla" in platforms:
             candidates.append(
                 DeepSeekAttentionConfig(
@@ -259,7 +317,7 @@ class DeepSeekAttention(Kernel[DeepSeekAttentionConfig, Array]):
                     backend="any",
                 )
             )
-        return candidates or [self.heuristic_cfg(inv)]
+        return candidates or [self.heuristic_cfg_gpu(inv)]
 
     def candidate_cfgs_tpu(self, inv: Invocation[DeepSeekAttentionConfig, Array]):
         """Generate TPU candidates for Pallas and XLA DeepSeek attention."""
@@ -294,15 +352,15 @@ _dsa_executor: Executor[DeepSeekAttentionConfig, Array] = Executor(
 
 
 def deepseek_attn(
-    query: Float[Array, "batch seq_len q_heads q_head_dim"],
-    key_value: Float[Array, "batch seq_len kv_lora_rank"],
+    query: Float[Array, "batch q_len q_heads q_head_dim"],
+    key_value: Float[Array, "batch kv_len kv_lora_rank"],
     w_kc: Float[Array, "kv_lora_rank kv_heads qk_nope_head_dim"],
     w_vc: Float[Array, "kv_lora_rank kv_heads v_head_dim"],
-    query_index: Float[Array, "batch seq_len index_heads index_head_dim"],
-    key_index: Float[Array, "batch seq_len index_head_dim"],
-    index_weights: Float[Array, "batch seq_len index_heads"],
-    b_q: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
-    b_k: Float[Array, "batch seq_len qk_rope_head_dim"] | None = None,
+    query_index: Float[Array, "batch q_len index_heads index_head_dim"],
+    key_index: Float[Array, "batch kv_len index_head_dim"],
+    index_weights: Float[Array, "batch q_len index_heads"],
+    b_q: Float[Array, "batch q_len qk_rope_head_dim"] | None = None,
+    b_k: Float[Array, "batch kv_len qk_rope_head_dim"] | None = None,
     /,
     *,
     index_topk: int = 2048,
@@ -311,7 +369,7 @@ def deepseek_attn(
     causal: bool = True,
     platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
     cfg: DeepSeekAttentionConfig | None = None,
-) -> Float[Array, "batch seq_len q_heads v_head_dim"]:
+) -> Float[Array, "batch q_len q_heads v_head_dim"]:
     """Execute DeepSeek Sparse Attention with automatic optimization.
 
     DSA = MLA + Lightning Indexer. Same tensor conventions as flash_mla:

@@ -16,7 +16,8 @@
 """SSM2 (Mamba2-style) Selective State Space operation module.
 
 This module provides the StateSpaceV2 operation, implementing the Mamba2
-selective state space model architecture used by Mamba2 and FalconH1.
+selective state space model architecture used by Mamba2, Nemotron-H, and
+FalconH1.
 
 Key characteristics of SSM2:
 - 1D A vector: [num_heads] (per-head scalar)
@@ -35,7 +36,9 @@ The algorithm:
         y_t = einsum(h_t, C_t) + x_t * D
 
 Features:
-    - O(N) complexity through sequential processing
+    - O(N) complexity with Tensor-Core chunked SSD on NVIDIA GPUs (TileLang)
+      and portable XLA fallback
+    - Specialized tiled single-step decode path for seq_len == 1
     - Per-head scalar decay (1D A vector)
     - n_groups support for B, C grouping
     - Gated RMSNorm output normalization
@@ -48,14 +51,16 @@ References:
 
 from __future__ import annotations
 
+import functools
 import os
 import typing
 from collections.abc import Callable
 from typing import Literal
 
 import jax
+import jax.numpy as jnp
 from jax import lax
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 
 from ejkernel.kernels._registry import Backend, kernel_registry
 from ejkernel.ops import (
@@ -72,13 +77,33 @@ from ejkernel.ops.config.persistent import PersistentCache
 from ..base import detect_platform
 from .configs import StateSpaceV2Config
 
+_TILELANG_SUPPORTED_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_runtime_available() -> bool:
+    """Return whether TileLang FFI can execute in the active environment."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
+
 
 class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
     """SSM2 (Mamba2-style) Selective State Space operation.
 
     Implements the Mamba2 architecture with O(N) complexity, where N is the
-    sequence length. Processes tokens sequentially with per-head scalar decay
-    for improved efficiency and expressiveness.
+    sequence length. On NVIDIA GPUs with TileLang available, dispatches to
+    the Tensor-Core chunked SSD kernels (or the specialized ``S == 1`` decode
+    kernel); otherwise uses the portable XLA fallback.
 
     Features:
         - 1D A vector [num_heads] (per-head scalar)
@@ -86,7 +111,7 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         - Hidden state shape [batch, num_heads, head_dim, ssm_state_size]
         - Gated RMSNorm output normalization option
         - Conv state passthrough for caching during inference
-        - Multiple platform support (XLA primary)
+        - Multiple platform support (TileLang GPU + XLA fallback)
         - Automatic platform selection for optimal performance
 
     The state update mechanism:
@@ -126,6 +151,54 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         """
         super().__init__(op_id="state_space_v2")
 
+    @staticmethod
+    def _extract_x_shape_dtype(inv: Invocation[StateSpaceV2Config, Array]) -> tuple[tuple[int, ...], jnp.dtype | None]:
+        """Extract ``(x.shape, x.dtype)`` from an invocation safely."""
+        x = inv.kwargs.get("x")
+        if x is None and inv.args:
+            x = inv.args[0]
+        shape = tuple(int(d) for d in getattr(x, "shape", ()))
+        raw_dtype = getattr(x, "dtype", None)
+        dtype = jnp.dtype(raw_dtype) if raw_dtype is not None else None
+        return shape, dtype
+
+    @staticmethod
+    def _heuristic_block_e(x_shape: tuple[int, ...]) -> int:
+        """Pick feature-width tile size ``block_e`` for the post-scan SiLU gate.
+
+        Wide Nemotron-H / Mamba-2 projections (``H * P >= 4096``, e.g.
+        ``128 * 64 = 8192``) prefer ``256`` to amortise loop/launch overhead;
+        compact widths (``<= 256``) use ``64`` for higher SM occupancy.
+        """
+        if len(x_shape) < 4:
+            return 128
+        intermediate_size = int(x_shape[2]) * int(x_shape[3])
+        if intermediate_size >= 4096:
+            return 256
+        if intermediate_size <= 256:
+            return 64
+        return 128
+
+    @classmethod
+    def _tilelang_compatible(cls, inv: Invocation[StateSpaceV2Config, Array]) -> bool:
+        """Return whether the TileLang backend can run this invocation."""
+        if not _tilelang_runtime_available():
+            return False
+        if inv.kwargs.get("precision", None) is not None:
+            return False
+        gate = inv.kwargs.get("gate", None)
+        act_fn = inv.kwargs.get("act_fn", None)
+        if gate is not None and act_fn not in (None, jax.nn.silu, jax.nn.swish):
+            return False
+        x_shape, x_dtype = cls._extract_x_shape_dtype(inv)
+        if x_dtype is not None and x_dtype not in _TILELANG_SUPPORTED_DTYPES:
+            return False
+        if len(x_shape) == 4:
+            n_groups = int(inv.kwargs.get("n_groups", 1))
+            if n_groups <= 0 or x_shape[2] % n_groups != 0:
+                return False
+        return True
+
     def get_impl(self, cfg: StateSpaceV2Config):
         """Get kernel implementation from registry.
 
@@ -158,6 +231,8 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         rmsnorm_eps: float = 1e-5,
         precision: lax.Precision | None = None,
         platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+        segment_ids: Int[Array, "batch seq_len"] | None = None,
+        chunk_size: int | None = None,
         *,
         cfg: StateSpaceV2Config,
     ) -> tuple[
@@ -192,6 +267,11 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
             rmsnorm_eps: Epsilon for RMSNorm stability
             precision: JAX precision for matmul operations
             platform: Optional platform override
+            segment_ids: Optional packed segment IDs ``[batch, seq_len]`` int32
+                where negative IDs mark padding and ID transitions reset state
+            chunk_size: Optional chunk length in ``{32, 64, 128}`` for TileLang
+                chunked SSD (defaults to ``128`` for ``bf16``/``fp16`` with
+                ``seq_len >= 256``, else ``64``)
             cfg: Kernel configuration object
 
         Returns:
@@ -204,17 +284,21 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         cfg_backend = getattr(cfg, "backend", "any")
 
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg_backend)
+            )
             cfg = StateSpaceV2Config(
                 n_groups=n_groups,
                 use_gated_rmsnorm=use_gated_rmsnorm,
                 rmsnorm_eps=rmsnorm_eps,
                 block_e=cfg_block_e,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg_backend,
+                backend=resolved_backend,
             )
             cfg_block_e = cfg.block_e
 
-        impl = self.get_impl(cfg)
+        resolved_platform = detect_platform("state_space_v2", cfg.platform)
+        impl = kernel_registry.get("state_space_v2", platform=resolved_platform, backend=cfg.backend)
         return impl(
             x=x,
             A=A,
@@ -231,10 +315,12 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
             rmsnorm_eps=rmsnorm_eps,
             precision=precision,
             block_e=cfg_block_e,
+            segment_ids=segment_ids,
+            chunk_size=chunk_size,
         )
 
     def heuristic_cfg(self, inv: Invocation[StateSpaceV2Config, Array]) -> StateSpaceV2Config:
-        """Provide default configuration.
+        """Provide default platform-agnostic configuration.
 
         Args:
             inv: Invocation object containing arguments and metadata
@@ -242,12 +328,54 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         Returns:
             Default configuration for SSM2 operation
         """
+        x_shape, _ = self._extract_x_shape_dtype(inv)
         return StateSpaceV2Config(
             n_groups=int(inv.kwargs.get("n_groups", 1)),
             use_gated_rmsnorm=bool(inv.kwargs.get("use_gated_rmsnorm", False)),
             rmsnorm_eps=float(inv.kwargs.get("rmsnorm_eps", 1e-5)),
-            block_e=128,
+            block_e=self._heuristic_block_e(x_shape),
             platform="auto",
+            backend="any",
+        )
+
+    def heuristic_cfg_gpu(self, inv: Invocation[StateSpaceV2Config, Array]) -> StateSpaceV2Config:
+        """Provide GPU-optimized default configuration targeting TileLang SSD.
+
+        Selects ``platform="tilelang", backend="gpu"`` with a width-aware
+        ``block_e`` whenever the TileLang runtime is available and the
+        invocation uses supported dtype/gating options; falls back cleanly to
+        ``platform="xla"`` otherwise (e.g. custom ``act_fn`` or ``precision``).
+        """
+        n_groups = int(inv.kwargs.get("n_groups", 1))
+        use_gated_rmsnorm = bool(inv.kwargs.get("use_gated_rmsnorm", False))
+        rmsnorm_eps = float(inv.kwargs.get("rmsnorm_eps", 1e-5))
+        x_shape, _ = self._extract_x_shape_dtype(inv)
+        requested = inv.kwargs.get("platform", None)
+
+        if requested == "xla":
+            return StateSpaceV2Config(
+                n_groups=n_groups,
+                use_gated_rmsnorm=use_gated_rmsnorm,
+                rmsnorm_eps=rmsnorm_eps,
+                block_e=128,
+                platform="xla",
+                backend="any",
+            )
+        if requested == "tilelang" or (requested in (None, "auto") and self._tilelang_compatible(inv)):
+            return StateSpaceV2Config(
+                n_groups=n_groups,
+                use_gated_rmsnorm=use_gated_rmsnorm,
+                rmsnorm_eps=rmsnorm_eps,
+                block_e=self._heuristic_block_e(x_shape),
+                platform="tilelang",
+                backend="gpu",
+            )
+        return StateSpaceV2Config(
+            n_groups=n_groups,
+            use_gated_rmsnorm=use_gated_rmsnorm,
+            rmsnorm_eps=rmsnorm_eps,
+            block_e=128,
+            platform="xla",
             backend="any",
         )
 
@@ -259,9 +387,6 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
 
         Returns:
             List of candidate configurations to benchmark during autotuning
-
-        Note:
-            SSM2 uses XLA implementation primarily, so candidates are minimal.
         """
         return [
             self.heuristic_cfg(inv),
@@ -276,21 +401,34 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
         ]
 
     def candidate_cfgs_gpu(self, inv: Invocation[StateSpaceV2Config, Array]):
-        """Generate GPU candidates for TileLang and XLA SSM2.
+        """Generate GPU candidates for TileLang chunked SSD and XLA fallback.
 
-        Tunable knob: ``block_e`` - tile size along the head_dim axis
-        for the silu_gate / rmsnorm_silu_gate helper applied after the
-        scan. Sweep {64, 128, 256}; 64 helps small heads (head_dim<=64),
-        256 amortises fixed cost on wide heads (>=128).
+        When the post-scan ``silu_gate`` kernel is active (``gate is not None``
+        and ``not use_gated_rmsnorm``), sweeps ``block_e`` across
+        ``{64, 128, 256}`` ordered with the width-based heuristic first.
+        Otherwise emits a single TileLang candidate to avoid redundant tuning
+        runs over an unused ``block_e`` parameter.
         """
         requested = inv.kwargs.get("platform", None)
-        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
         n_groups = int(inv.kwargs.get("n_groups", 1))
         use_gated_rmsnorm = bool(inv.kwargs.get("use_gated_rmsnorm", False))
         rmsnorm_eps = float(inv.kwargs.get("rmsnorm_eps", 1e-5))
+        gate = inv.kwargs.get("gate", None)
+        x_shape, _ = self._extract_x_shape_dtype(inv)
+        preferred_be = self._heuristic_block_e(x_shape)
+
+        if requested in (None, "auto"):
+            platforms = ("tilelang", "xla") if self._tilelang_compatible(inv) else ("xla",)
+        else:
+            platforms = (str(requested),)
+
         candidates: list[StateSpaceV2Config] = []
         if "tilelang" in platforms:
-            for be in (64, 128, 256):
+            if gate is not None and not use_gated_rmsnorm:
+                sweep = (preferred_be, *(be for be in (256, 128, 64) if be != preferred_be))
+            else:
+                sweep = (preferred_be,)
+            for be in sweep:
                 candidates.append(
                     StateSpaceV2Config(
                         n_groups=n_groups,
@@ -327,6 +465,9 @@ class StateSpaceV2(Kernel[StateSpaceV2Config, Array]):
             )
         ]
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+
 
 _state_space_v2_executor: Executor[StateSpaceV2Config, Array] = Executor(
     ConfigSelectorChain(
@@ -360,6 +501,8 @@ def state_space_v2(
     rmsnorm_eps: float = 1e-5,
     precision: lax.Precision | None = None,
     platform: typing.Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    segment_ids: Int[Array, "batch seq_len"] | None = None,
+    chunk_size: int | None = None,
     cfg: StateSpaceV2Config | None = None,
 ) -> tuple[
     Float[Array, "batch seq_len intermediate_size"],
@@ -396,7 +539,12 @@ def state_space_v2(
         use_gated_rmsnorm: If True, apply RMSNorm before gating
         rmsnorm_eps: Epsilon for RMSNorm stability
         precision: JAX precision for matmul operations
-        platform: Specific platform to use ("triton", "pallas", "cuda", or "xla")
+        platform: Specific platform to use ("triton", "pallas", "cuda", "tilelang", or "xla")
+        segment_ids: Optional packed segment IDs ``[batch, seq_len]`` int32
+            where negative IDs mark padding and ID transitions reset state
+        chunk_size: Optional chunk length in ``{32, 64, 128}`` for TileLang
+            chunked SSD (defaults to ``128`` for ``bf16``/``fp16`` with
+            ``seq_len >= 256``, else ``64``)
         cfg: Optional kernel configuration
 
     Returns:
@@ -441,5 +589,7 @@ def state_space_v2(
         rmsnorm_eps=rmsnorm_eps,
         precision=precision,
         platform=platform,
+        segment_ids=segment_ids,
+        chunk_size=chunk_size,
         _cfg=cfg,
     )

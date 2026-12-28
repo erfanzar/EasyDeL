@@ -186,6 +186,7 @@ from .causal_conv1d import CausalConv1D, causal_conv1d
 from .chunked_prefill_paged_decode import ChunkedPrefillPagedDecode, chunked_prefill_paged_decode
 from .compressed_window_attention import CompressedWindowAttention, compressed_window_attention
 from .compressed_window_decode import CompressedWindowDecode, compressed_window_decode
+from .compressed_window_extend import CompressedWindowExtend, compressed_window_extend
 from .configs import (
     AlibiBlockwiseAttentionConfig,
     AllGatherConfig,
@@ -198,8 +199,10 @@ from .configs import (
     ChunkedPrefillPagedDecodeConfig,
     CompressedWindowAttentionConfig,
     CompressedWindowDecodeConfig,
+    CompressedWindowExtendConfig,
     DecodeAttentionConfig,
     DeepSeekAttentionConfig,
+    DirectMoeDecodeConfig,
     DsaGatherAttentionConfig,
     DsaSparseAttentionConfig,
     DualStreamAttentionConfig,
@@ -225,7 +228,9 @@ from .configs import (
     LightningAttentionConfig,
     MeanPoolingConfig,
     MoeDecodeFusedW8A8Config,
+    MoeGroupTopKSelectConfig,
     MoeLocalFfnConfig,
+    MoeRouteSortConfig,
     MoeRowGatherConfig,
     MultiLatentRaggedPageAttentionConfig,
     MultiLatentRaggedPageAttentionV2Config,
@@ -272,6 +277,12 @@ from .configs import (
 )
 from .decode_attention import DecodeAttention, decode_attention
 from .deepseek_attn import DeepSeekAttention, deepseek_attn
+from .direct_moe_decode import (
+    DirectMoeDecode,
+    direct_moe_decode,
+    direct_moe_decode_op,
+    direct_moe_decode_tilelang_available,
+)
 from .dsa_gather_attention import DsaGatherAttention, dsa_gather_attention
 from .dsa_sparse_attention import DSA_SPARSE_MAX_TAIL_KEYS, DsaSparseAttention, dsa_sparse_attention, pack_pool_bits
 from .dual_stream_attention import DualStreamAttention, dual_stream_attention
@@ -312,6 +323,7 @@ from .grouped_matmul import (
     grouped_matmul_channelwise_pallas_tiles,
     grouped_matmul_channelwise_quantize_rows,
     grouped_matmul_channelwise_slab_tiles,
+    grouped_matmul_dual_gated,
     grouped_matmul_w8a8,
 )
 from .indexer_scores import IndexerScores, indexer_scores
@@ -347,7 +359,14 @@ from .moe_decode_fused_w8a8 import (
     moe_decode_fused_w8a8,
     moe_decode_fused_w8a8_unsupported_reason,
 )
+from .moe_group_topk_select import (
+    MoeGroupTopKSelect,
+    moe_group_topk_select,
+    moe_group_topk_select_op,
+    moe_group_topk_select_tilelang_available,
+)
 from .moe_local_ffn import MoeLocalFfn, local_ffn_unsupported_reason, moe_local_ffn
+from .moe_route_sort import MoeRouteSort, moe_route_sort, moe_route_sort_unsupported_reason
 from .moe_row_gather import (
     MoeRowGather,
     MoeRowGatherQuantized,
@@ -381,6 +400,7 @@ from .page_attention import PageAttention, page_attention
 from .paged_pool_topk import PagedPoolTopK, paged_pool_topk
 from .pooling import MeanPooling, mean_pooling
 from .prefill_page_attention import PrefillPageAttention, prefill_page_attention
+from .qsa_paged_attention import QSAPagedAttention, QSAPagedAttentionConfig, qsa_paged_attention
 from .quantized_matmul import QuantizedMatmul, quantized_matmul
 from .ragged_causal_conv1d import (
     RaggedCausalConv1D,
@@ -411,6 +431,8 @@ from .ragged_kda_conv_decode import (
     RaggedKDAConvDecode,
     ragged_kda_conv_decode,
     ragged_kda_conv_decode_head_sharded,
+    ragged_kda_conv_decode_tilelang_unsupported_reason,
+    ragged_kda_conv_decode_triton_unsupported_reason,
     ragged_kda_conv_decode_unsupported_reason,
 )
 from .ragged_kda_decode import RaggedKDADecode, ragged_kda_decode, ragged_kda_decode_head_sharded
@@ -425,6 +447,7 @@ from .ragged_page_attention_v3_turboquant import (
     ragged_page_attention_v3_turboquant,
 )
 from .ragged_short_conv_decode import RaggedShortConvDecode, ragged_short_conv_decode
+from .ragged_ssm2 import RaggedSSM2, RaggedSSM2Config, ragged_ssm2, ragged_ssm2_op
 from .recurrent import RecurrentAttention, recurrent_attention
 from .reduce_scatter import ReduceScatter, reduce_scatter
 from .reduce_scatter_matmul import ReduceScatterMatmul, reduce_scatter_matmul
@@ -434,6 +457,15 @@ from .relative_bias_ragged_page_attention import (
     relative_bias_ragged_page_attention,
 )
 from .ring_attention import RingAttention, ring_attention
+from .rms_norm import (
+    RMSNormConfig,
+    RMSNormGatedConfig,
+    RMSNormGatedOperation,
+    RMSNormOperation,
+    rms_norm,
+    rms_norm_gated,
+    rms_norm_tilelang_available,
+)
 from .row_permute import RowPermute, row_permute
 from .rwkv4 import RWKV4, rwkv4
 from .rwkv6 import RWKV6, rwkv6
@@ -482,11 +514,15 @@ __all__ = (
     "CompressedWindowAttentionConfig",
     "CompressedWindowDecode",
     "CompressedWindowDecodeConfig",
+    "CompressedWindowExtend",
+    "CompressedWindowExtendConfig",
     "CrossEntropyOutput",
     "DecodeAttention",
     "DecodeAttentionConfig",
     "DeepSeekAttention",
     "DeepSeekAttentionConfig",
+    "DirectMoeDecode",
+    "DirectMoeDecodeConfig",
     "DsaGatherAttention",
     "DsaGatherAttentionConfig",
     "DsaSparseAttention",
@@ -552,8 +588,12 @@ __all__ = (
     "MeanPoolingConfig",
     "MoeDecodeFusedW8A8",
     "MoeDecodeFusedW8A8Config",
+    "MoeGroupTopKSelect",
+    "MoeGroupTopKSelectConfig",
     "MoeLocalFfn",
     "MoeLocalFfnConfig",
+    "MoeRouteSort",
+    "MoeRouteSortConfig",
     "MoeRowGather",
     "MoeRowGatherConfig",
     "MoeRowGatherQuantized",
@@ -573,8 +613,14 @@ __all__ = (
     "PagedPoolTopKConfig",
     "PrefillPageAttention",
     "PrefillPageAttentionConfig",
+    "QSAPagedAttention",
+    "QSAPagedAttentionConfig",
     "QuantizedMatmul",
     "QuantizedMatmulConfig",
+    "RMSNormConfig",
+    "RMSNormGatedConfig",
+    "RMSNormGatedOperation",
+    "RMSNormOperation",
     "RWKV4Config",
     "RWKV6Config",
     "RWKV7Config",
@@ -606,6 +652,8 @@ __all__ = (
     "RaggedPageAttentionv3Config",
     "RaggedPageAttentionv3TurboQuant",
     "RaggedPageAttentionv3TurboQuantConfig",
+    "RaggedSSM2",
+    "RaggedSSM2Config",
     "RaggedShortConvDecode",
     "RaggedShortConvDecodeConfig",
     "RecurrentAttention",
@@ -654,9 +702,13 @@ __all__ = (
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
     "compressed_window_decode",
+    "compressed_window_extend",
     "compute_schedule_table_v2",
     "decode_attention",
     "deepseek_attn",
+    "direct_moe_decode",
+    "direct_moe_decode_op",
+    "direct_moe_decode_tilelang_available",
     "dsa_gather_attention",
     "dsa_sparse_attention",
     "dual_stream_attention",
@@ -684,6 +736,7 @@ __all__ = (
     "grouped_matmul_channelwise_pallas_tiles",
     "grouped_matmul_channelwise_quantize_rows",
     "grouped_matmul_channelwise_slab_tiles",
+    "grouped_matmul_dual_gated",
     "grouped_matmul_w8a8",
     "indexer_scores",
     "kda_attention",
@@ -708,7 +761,12 @@ __all__ = (
     "mhc_prefill_write",
     "moe_decode_fused_w8a8",
     "moe_decode_fused_w8a8_unsupported_reason",
+    "moe_group_topk_select",
+    "moe_group_topk_select_op",
+    "moe_group_topk_select_tilelang_available",
     "moe_local_ffn",
+    "moe_route_sort",
+    "moe_route_sort_unsupported_reason",
     "moe_row_gather",
     "moe_row_gather_quantized",
     "moe_row_gather_sum",
@@ -724,6 +782,7 @@ __all__ = (
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_paged_attention",
     "quantized_matmul",
     "quantized_row_gather_unsupported_reason",
     "ragged_causal_conv1d",
@@ -742,6 +801,8 @@ __all__ = (
     "ragged_kda",
     "ragged_kda_conv_decode",
     "ragged_kda_conv_decode_head_sharded",
+    "ragged_kda_conv_decode_tilelang_unsupported_reason",
+    "ragged_kda_conv_decode_triton_unsupported_reason",
     "ragged_kda_conv_decode_unsupported_reason",
     "ragged_kda_decode",
     "ragged_kda_decode_head_sharded",
@@ -751,6 +812,8 @@ __all__ = (
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
     "ragged_short_conv_decode",
+    "ragged_ssm2",
+    "ragged_ssm2_op",
     "recurrent_attention",
     "reduce_scatter",
     "reduce_scatter_matmul",
@@ -760,6 +823,9 @@ __all__ = (
     "reorder_conv_features_for_sharding",
     "resolve_mlp_combine",
     "ring_attention",
+    "rms_norm",
+    "rms_norm_gated",
+    "rms_norm_tilelang_available",
     "row_gather_sum_unsupported_reason",
     "row_gather_unsupported_reason",
     "row_permute",

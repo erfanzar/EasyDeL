@@ -71,8 +71,10 @@ References:
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from collections.abc import Callable
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -81,7 +83,9 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, DTypeLike, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._cute_ffi import has_cute_ffi_support
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels import Backend, Platform, kernel_registry, triton
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -93,8 +97,117 @@ from ejkernel.ops import (
 )
 from ejkernel.ops.config.persistent import PersistentCache
 
-from ..base import detect_platform
+from ..base import detect_platform, mesh_to_jax_mesh
 from .configs import GroupedMatmulConfig
+
+_TILELANG_AUTO_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)})
+_TILELANG_OUT_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)})
+_TILELANG_FUSE_ACTS = frozenset({"relu2", "silu", "gelu", "swiglu", "geglu"})
+_TILELANG_GATED_FUSE_ACTS = frozenset({"swiglu", "geglu"})
+
+
+def _is_nvidia_gpu() -> bool:
+    """Return True when the active JAX backend exposes at least one NVIDIA GPU."""
+    try:
+        if jax.default_backend() != "gpu":
+            return False
+        for dev in jax.local_devices():
+            kind = getattr(dev, "device_kind", "") or ""
+            if isinstance(kind, str) and "NVIDIA" in kind.upper():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _shard_divisor(spec, mesh_shape: dict[str, int]) -> int:
+    """Return the sharding divisor for a single PartitionSpec axis entry."""
+    if spec is None:
+        return 1
+    if isinstance(spec, str):
+        return max(1, int(mesh_shape.get(spec, 1)))
+    if isinstance(spec, (tuple, list)):
+        div = 1
+        for axis in spec:
+            if isinstance(axis, str):
+                div *= max(1, int(mesh_shape.get(axis, 1)))
+        return div
+    return 1
+
+
+def _local_problem_dims(
+    inv: Invocation[GroupedMatmulConfig, Array] | None,
+) -> tuple[int, int, int, int, jnp.dtype, jnp.dtype] | None:
+    """Extract per-device ``(m, k, n, num_groups, lhs_dtype, rhs_dtype)`` from an invocation.
+
+    When ``mesh`` and ``in_specs`` are supplied (``method="shard_map"``),
+    global dimensions are divided by the corresponding mesh axis sizes so GPU
+    routing reflects the shard-local workload executed by each device.
+    """
+    if inv is None:
+        return None
+    inv_args = getattr(inv, "args", ()) or ()
+    lhs_arg = inv_args[0] if len(inv_args) >= 1 else inv.kwargs.get("lhs")
+    rhs_arg = inv_args[1] if len(inv_args) >= 2 else inv.kwargs.get("rhs")
+    if lhs_arg is None or rhs_arg is None:
+        return None
+    if not (hasattr(lhs_arg, "shape") and hasattr(rhs_arg, "shape")):
+        return None
+    if not (hasattr(lhs_arg, "dtype") and hasattr(rhs_arg, "dtype")):
+        return None
+    if len(lhs_arg.shape) != 2 or len(rhs_arg.shape) != 3:
+        return None
+
+    transpose_rhs = bool(inv.kwargs.get("transpose_rhs", False))
+    m_val = int(lhs_arg.shape[0])
+    k_val = int(lhs_arg.shape[1])
+    g_val = int(rhs_arg.shape[0])
+    n_val = int(rhs_arg.shape[1] if transpose_rhs else rhs_arg.shape[2])
+
+    mesh = inv.kwargs.get("mesh", None)
+    in_specs = inv.kwargs.get("in_specs", None)
+    if mesh is not None and in_specs is not None and len(in_specs) >= 2:
+        jax_mesh = mesh_to_jax_mesh(mesh)
+        mesh_shape = dict(getattr(jax_mesh, "shape", {}) or {})
+        if mesh_shape:
+            lhs_spec = in_specs[0]
+            rhs_spec = in_specs[1]
+            if lhs_spec is not None:
+                if len(lhs_spec) >= 1:
+                    m_val = max(1, m_val // _shard_divisor(lhs_spec[0], mesh_shape))
+                if len(lhs_spec) >= 2:
+                    k_val = max(1, k_val // _shard_divisor(lhs_spec[1], mesh_shape))
+            if rhs_spec is not None:
+                if len(rhs_spec) >= 1:
+                    g_val = max(1, g_val // _shard_divisor(rhs_spec[0], mesh_shape))
+                n_axis = 1 if transpose_rhs else 2
+                if len(rhs_spec) > n_axis:
+                    n_val = max(1, n_val // _shard_divisor(rhs_spec[n_axis], mesh_shape))
+
+    return m_val, k_val, n_val, g_val, jnp.dtype(lhs_arg.dtype), jnp.dtype(rhs_arg.dtype)
+
+
+def _local_group_sizes_len(
+    inv: Invocation[GroupedMatmulConfig, Array] | None,
+    *,
+    fallback_g: int,
+) -> int:
+    """Extract per-device ``group_sizes`` length for an invocation."""
+    if inv is None:
+        return fallback_g
+    inv_args = getattr(inv, "args", ()) or ()
+    gs_arg = inv_args[2] if len(inv_args) >= 3 else inv.kwargs.get("group_sizes")
+    if gs_arg is None or not hasattr(gs_arg, "shape") or len(gs_arg.shape) < 1:
+        return fallback_g
+    gs_len = int(gs_arg.shape[0])
+    mesh = inv.kwargs.get("mesh", None)
+    in_specs = inv.kwargs.get("in_specs", None)
+    if mesh is not None and in_specs is not None and len(in_specs) >= 3 and in_specs[2] is not None:
+        jax_mesh = mesh_to_jax_mesh(mesh)
+        mesh_shape = dict(getattr(jax_mesh, "shape", {}) or {})
+        if mesh_shape and len(in_specs[2]) >= 1:
+            gs_len = max(1, gs_len // _shard_divisor(in_specs[2][0], mesh_shape))
+    return gs_len
 
 
 def pad_rows_and_tile(
@@ -132,7 +245,7 @@ def pad_rows_and_tile(
     """
     m_size = lhs.shape[0]
     padded_size = 0
-    if do_padding and m_size % cfg.block_m:
+    if do_padding and cfg.block_m > 0 and m_size % cfg.block_m:
         padded_size = cfg.block_m - m_size % cfg.block_m
         lhs = jax.lax.pad(lhs, jnp.array(0.0, dtype=lhs.dtype), [(0, padded_size, 0), (0, 0, 0)])
         if existing_out is not None:
@@ -142,7 +255,7 @@ def pad_rows_and_tile(
                 [(0, padded_size, 0), (0, 0, 0)],
             )
     tiling = None
-    if cfg.block_k > 0 and cfg.block_n > 0:
+    if cfg.block_m > 0 and cfg.block_k > 0 and cfg.block_n > 0:
         tiling = (min(cfg.block_m, lhs.shape[0]), min(cfg.block_k, k_size), min(cfg.block_n, n_size))
     return lhs, existing_out, padded_size, tiling
 
@@ -167,6 +280,12 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         - Grouped linear layers
         - Dynamic routing architectures
     """
+
+    # Heuristic routing in ``heuristic_cfg_gpu`` explicitly selects CuTe on
+    # large-M Blackwell BF16 workloads while keeping small-M decode and
+    # non-Blackwell GPUs on Triton; prevent the generic executor override from
+    # promoting Triton decode configs to CuTe.
+    prefer_cute_override = False
 
     def __init__(self, version: int = 1):
         """Initialize Grouped Matmul module.
@@ -202,7 +321,42 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             ValueError: If no matching implementation is found
         """
         platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        if self.op_id == "grouped_matmul":
+            if cfg.platform == Platform.CUTE or platform == Platform.CUTE:
+                if (
+                    cfg.backend in (Backend.ANY, Backend.GPU)
+                    and has_cute_ffi_support()
+                    and jax.default_backend() == "gpu"
+                ):
+                    import_module("ejkernel.kernels._cute.grouped_matmul")
+                    return kernel_registry.get(self.op_id, platform=Platform.CUTE, backend=Backend.GPU)
+                if cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and jax.default_backend() == "gpu":
+                    import_module("ejkernel.kernels._triton.grouped_matmul")
+                    return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+                platform = Platform.XLA
+            elif cfg.platform == Platform.TRITON or platform == Platform.TRITON:
+                if cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and jax.default_backend() == "gpu":
+                    import_module("ejkernel.kernels._triton.grouped_matmul")
+                    return kernel_registry.get(self.op_id, platform=Platform.TRITON, backend=Backend.GPU)
+                platform = Platform.XLA
+        if self.op_id in ("grouped_matmul", "grouped_matmulv2", "grouped_matmulv3") and (
+            cfg.platform == Platform.TILELANG or platform == Platform.TILELANG
+        ):
+            if (
+                cfg.backend in (Backend.ANY, Backend.GPU)
+                and has_tilelang_ffi_support()
+                and jax.default_backend() == "gpu"
+            ):
+                tl_mod = (
+                    "ejkernel.kernels._tilelang.grouped_matmulv3"
+                    if self.op_id == "grouped_matmulv3"
+                    else "ejkernel.kernels._tilelang.grouped_matmul"
+                )
+                import_module(tl_mod)
+                return kernel_registry.get(self.op_id, platform=Platform.TILELANG, backend=Backend.GPU)
+            platform = Platform.XLA
+        backend = Backend.ANY if platform == Platform.XLA else cfg.backend
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def create_shard_map_wrapper(
         self,
@@ -400,17 +554,11 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
 
         normalized_fuse_act_params = tuple(float(p) for p in (fuse_act_params or ()))
         if self.op_id != "grouped_matmulv3" and (
-            rhs_scale is not None
-            or rhs_bias is not None
-            or fuse_act is not None
-            or bool(normalized_fuse_act_params)
-            or not zero_initialize
+            rhs_scale is not None or rhs_bias is not None or bool(normalized_fuse_act_params) or not zero_initialize
         ):
-            raise ValueError(
-                "rhs_scale, rhs_bias, fuse_act, fuse_act_params, and zero_initialize=False require grouped_matmulv3."
-            )
+            raise ValueError("rhs_scale, rhs_bias, fuse_act_params, and zero_initialize=False require grouped_matmulv3.")
 
-        if platform is not None:
+        if platform not in (None, "auto"):
             cfg = GroupedMatmulConfig(
                 block_m=cfg.block_m,
                 block_n=cfg.block_n,
@@ -418,11 +566,58 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
                 num_warps=cfg.num_warps,
                 num_stages=cfg.num_stages,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=(
+                    Backend.ANY
+                    if platform == "xla"
+                    else (Backend.GPU if platform in ("triton", "tilelang", "cute") else cfg.backend)
+                ),
                 bypass_xla_tiling=cfg.bypass_xla_tiling,
             )
 
         resolved_platform = detect_platform(self.op_id, cfg.platform)
+        if self.op_id == "grouped_matmul":
+            if cfg.platform == Platform.CUTE or resolved_platform == Platform.CUTE:
+                if (
+                    cfg.backend in (Backend.ANY, Backend.GPU)
+                    and has_cute_ffi_support()
+                    and jax.default_backend() == "gpu"
+                ):
+                    resolved_platform = Platform.CUTE
+                elif cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and jax.default_backend() == "gpu":
+                    resolved_platform = Platform.TRITON
+                else:
+                    resolved_platform = Platform.XLA
+            elif cfg.platform == Platform.TRITON or resolved_platform == Platform.TRITON:
+                if cfg.backend in (Backend.ANY, Backend.GPU) and triton is not None and jax.default_backend() == "gpu":
+                    resolved_platform = Platform.TRITON
+                else:
+                    resolved_platform = Platform.XLA
+        if self.op_id in ("grouped_matmul", "grouped_matmulv2", "grouped_matmulv3") and (
+            cfg.platform == Platform.TILELANG or resolved_platform == Platform.TILELANG
+        ):
+            v3_auto_unsupported = (
+                self.op_id == "grouped_matmulv3"
+                and platform in (None, "auto")
+                and cfg.platform in (None, "auto")
+                and (
+                    fuse_act is not None
+                    or bool(normalized_fuse_act_params)
+                    or not zero_initialize
+                    or bool(interpret)
+                    or precision not in (None, jax.lax.Precision.DEFAULT)
+                )
+            )
+            if (
+                not v3_auto_unsupported
+                and cfg.backend in (Backend.ANY, Backend.GPU)
+                and has_tilelang_ffi_support()
+                and jax.default_backend() == "gpu"
+            ):
+                resolved_platform = Platform.TILELANG
+            else:
+                resolved_platform = Platform.XLA
+                if v3_auto_unsupported:
+                    cfg = dataclasses.replace(cfg, platform="xla", backend=Backend.ANY)
         impl = self.get_impl(cfg)
         tiling = None
         # ``rhs`` is [num_groups, k, n] normally but [num_groups, n, k] when
@@ -432,12 +627,26 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         # for small-n transposed grouped matmuls.
         mSize, kSize = lhs.shape[0], lhs.shape[1]
         nSize = rhs.shape[1] if transpose_rhs else rhs.shape[2]
-        if fuse_act is not None:
+        if fuse_act is not None and (
+            self.op_id == "grouped_matmulv3" or fuse_act in ("swiglu", "geglu", "geglu_tanh", "gpt_oss_swiglu")
+        ):
             nSize //= 2
         padded_size = 0
 
         if cfg.bypass_xla_tiling and resolved_platform == "xla":
             ...
+        elif resolved_platform == "cute":
+            # Blackwell CuTe persistent kernels handle ragged rows natively without padding.
+            if cfg.block_m > 0 and cfg.block_k > 0 and cfg.block_n > 0:
+                tiling = (int(cfg.block_m), int(cfg.block_k), int(cfg.block_n))
+        elif resolved_platform == "triton":
+            # Triton handles ragged rows natively without padding sparse decode up to block_m.
+            if cfg.block_m > 0 and cfg.block_k > 0 and cfg.block_n > 0:
+                tiling = (int(cfg.block_m), int(cfg.block_k), int(cfg.block_n))
+        elif resolved_platform == "tilelang":
+            # Active-tile TileLang handles ragged rows natively without padding sparse decode up to block_m.
+            if cfg.block_m > 0 and cfg.block_k > 0 and cfg.block_n > 0:
+                tiling = (int(cfg.block_m), int(cfg.block_k), int(cfg.block_n))
         else:
             # Padding and the row tile come from the same (padded) shape; block_k/block_n <= 0 is the
             # "let the kernel's own tiler run" sentinel (tiling=None, grouped_matmulv3 only).
@@ -470,6 +679,27 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             impl_kwargs["fuse_act"] = fuse_act
             impl_kwargs["fuse_act_params"] = normalized_fuse_act_params
             impl_kwargs["zero_initialize"] = zero_initialize
+        elif fuse_act is not None and (
+            (
+                self.op_id == "grouped_matmul"
+                and resolved_platform
+                in (
+                    Platform.CUTE,
+                    Platform.TRITON,
+                    Platform.TILELANG,
+                    Platform.XLA,
+                    "cute",
+                    "triton",
+                    "tilelang",
+                    "xla",
+                )
+            )
+            or (
+                self.op_id == "grouped_matmulv2"
+                and resolved_platform in (Platform.TILELANG, Platform.XLA, "tilelang", "xla")
+            )
+        ):
+            impl_kwargs["fuse_act"] = fuse_act
         out = impl(**impl_kwargs)
         if do_padding and padded_size > 0:
             out = out[:mSize]
@@ -540,35 +770,316 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
 
         return candidates
 
+    def _should_use_cute_gpu(self, inv: Invocation[GroupedMatmulConfig, Array] | None) -> bool:
+        """Return True when Blackwell SM100+ ``platform='auto'`` should default to CuTe.
+
+        Routes large-M compute-bound BF16 MoE workloads (``m >= 4096``,
+        ``m / num_groups >= 256``, ``k >= 128``, ``n >= 128``, ``k % 64 == 0``,
+        ``n % 64 == 0``, ``fuse_act in (None, "relu2", "silu", "gelu")``) to the
+        warp-specialized persistent Blackwell SM100+ CuTe kernels (forward,
+        ``dlhs``, and ``drhs``), while keeping small-M decode, non-Blackwell GPUs,
+        FP16/FP32 dtypes, and gated activations on Triton.
+        """
+        if self.op_id != "grouped_matmul":
+            return False
+        if not (has_cute_ffi_support() and _is_nvidia_gpu()):
+            return False
+        dims = _local_problem_dims(inv)
+        if dims is None:
+            return False
+        m_val, k_val, n_val, g_val, lhs_dtype, rhs_dtype = dims
+        gs_len = _local_group_sizes_len(inv, fallback_g=g_val)
+        preferred_element_type = (
+            inv.kwargs.get("preferred_element_type", jnp.float32) if inv is not None else jnp.float32
+        )
+        out_dtype = jnp.dtype(preferred_element_type) if preferred_element_type is not None else lhs_dtype
+        try:
+            cute_mod = import_module("ejkernel.kernels._cute.grouped_matmul")
+        except Exception:
+            return False
+        return bool(
+            cute_mod.is_cute_grouped_matmul_eligible(
+                m_val,
+                k_val,
+                n_val,
+                g_val,
+                gs_len,
+                lhs_dtype,
+                rhs_dtype,
+                out_dtype,
+                fuse_act=inv.kwargs.get("fuse_act", None) if inv is not None else None,
+                existing_out=inv.kwargs.get("existing_out", None) if inv is not None else None,
+                group_offset=inv.kwargs.get("group_offset", None) if inv is not None else None,
+                precision=(
+                    inv.kwargs.get("precision", jax.lax.Precision.DEFAULT)
+                    if inv is not None
+                    else jax.lax.Precision.DEFAULT
+                ),
+                interpret=bool(inv.kwargs.get("interpret", False)) if inv is not None else False,
+                require_large_m=True,
+            )
+        )
+
+    def _should_use_tilelang_gpu(self, inv: Invocation[GroupedMatmulConfig, Array] | None) -> bool:
+        """Return True when NVIDIA GPU ``platform='auto'`` should default to TileLang.
+
+        Routes compute-bound large-M BF16/FP16 workloads (``m >= 4096``,
+        ``m >= 32 * num_groups``, ``k >= 64``, ``n >= 64``, ``k % 16 == 0``,
+        ``n % 16 == 0``) to the Blackwell SM100 3-stage TMA-pipelined TileLang
+        kernel (both forward and ``custom_vjp`` backward), while leaving
+        small-M decode/GEMV workloads on Triton's GEMV/Split-K path.
+        """
+        if self.op_id not in ("grouped_matmul", "grouped_matmulv2", "grouped_matmulv3"):
+            return False
+        if not (has_tilelang_ffi_support() and _is_nvidia_gpu()):
+            return False
+        dims = _local_problem_dims(inv)
+        if dims is None:
+            return False
+        m_val, k_val, n_val, g_val, lhs_dtype, rhs_dtype = dims
+        if lhs_dtype not in _TILELANG_AUTO_DTYPES or rhs_dtype not in _TILELANG_AUTO_DTYPES:
+            return False
+        if m_val < 4096 or m_val < 32 * max(1, g_val):
+            return False
+        if k_val < 64 or n_val < 64 or (k_val % 16) != 0 or (n_val % 16) != 0:
+            return False
+        if bool(inv.kwargs.get("interpret", False)):
+            return False
+        precision = inv.kwargs.get("precision", jax.lax.Precision.DEFAULT)
+        if precision not in (None, jax.lax.Precision.DEFAULT):
+            return False
+        preferred_element_type = inv.kwargs.get("preferred_element_type", jnp.float32)
+        if preferred_element_type is not None and jnp.dtype(preferred_element_type) not in _TILELANG_OUT_DTYPES:
+            return False
+        existing_out = inv.kwargs.get("existing_out", None)
+        if existing_out is not None and (
+            not hasattr(existing_out, "dtype") or jnp.dtype(existing_out.dtype) not in _TILELANG_OUT_DTYPES
+        ):
+            return False
+        fuse_act = inv.kwargs.get("fuse_act", None)
+        if self.op_id == "grouped_matmulv3":
+            if (
+                fuse_act is not None
+                or bool(inv.kwargs.get("fuse_act_params", ()))
+                or not bool(inv.kwargs.get("zero_initialize", True))
+            ):
+                return False
+        elif fuse_act is not None:
+            canonical_act = str(fuse_act).strip().lower()
+            if canonical_act not in _TILELANG_FUSE_ACTS:
+                return False
+            if canonical_act in _TILELANG_GATED_FUSE_ACTS:
+                if (n_val % 2) != 0:
+                    return False
+                n_out = n_val // 2
+                if n_out < 64 or (n_out % 16) != 0:
+                    return False
+        return True
+
+    def heuristic_cfg_gpu(self, inv: Invocation[GroupedMatmulConfig, Array]) -> GroupedMatmulConfig:
+        """Select GPU heuristic configuration.
+
+        Explicit ``platform="xla"`` / ``"cute"`` / ``"tilelang"`` / ``"triton"``
+        requests are always honored directly (with ``(0, 0, 0)`` sentinels so
+        CuTe, TileLang, and Triton use their Blackwell-adaptive tile selectors).
+        For ``platform="auto"`` (or ``None``) on NVIDIA Blackwell SM100+ GPUs,
+        large-M compute-bound BF16 ``grouped_matmul`` workloads (``m >= 4096``,
+        ``m / num_groups >= 256``, ``K, N >= 128`` and divisible by 64,
+        ``fuse_act in (None, "relu2", "silu", "gelu")``) default to CuTe
+        end-to-end (forward, ``dlhs``, and ``drhs``), while small-M decode,
+        non-Blackwell GPUs, FP16/FP32 dtypes, and gated activations remain on
+        Triton.
+        """
+        req_plat = inv.kwargs.get("platform") if inv is not None else None
+        if req_plat == "xla":
+            return GroupedMatmulConfig(
+                block_m=128,
+                block_n=128,
+                block_k=128,
+                num_warps=None,
+                num_stages=None,
+                platform="xla",
+                backend="any",
+            )
+        if req_plat == "cute" and self.op_id == "grouped_matmul":
+            return GroupedMatmulConfig(
+                block_m=0,
+                block_n=0,
+                block_k=0,
+                num_warps=None,
+                num_stages=None,
+                platform="cute",
+                backend="gpu",
+            )
+        if req_plat == "tilelang" and self.op_id in ("grouped_matmul", "grouped_matmulv2", "grouped_matmulv3"):
+            return GroupedMatmulConfig(
+                block_m=0,
+                block_n=0,
+                block_k=0,
+                num_warps=None,
+                num_stages=None,
+                platform="tilelang",
+                backend="gpu",
+            )
+        if req_plat == "triton" and self.op_id == "grouped_matmul" and triton is not None:
+            return GroupedMatmulConfig(
+                block_m=0,
+                block_n=0,
+                block_k=0,
+                num_warps=None,
+                num_stages=None,
+                platform="triton",
+                backend="gpu",
+            )
+        if req_plat in (None, "auto"):
+            if self._should_use_cute_gpu(inv):
+                return GroupedMatmulConfig(
+                    block_m=0,
+                    block_n=0,
+                    block_k=0,
+                    num_warps=None,
+                    num_stages=None,
+                    platform="cute",
+                    backend="gpu",
+                )
+            # Keep small-M decode, non-Blackwell GPUs, FP16/FP32, and gated
+            # activations on Triton whenever available.
+            if self.op_id == "grouped_matmul" and triton is not None:
+                return GroupedMatmulConfig(
+                    block_m=0,
+                    block_n=0,
+                    block_k=0,
+                    num_warps=None,
+                    num_stages=None,
+                    platform="triton",
+                    backend="gpu",
+                )
+            if self._should_use_tilelang_gpu(inv):
+                return GroupedMatmulConfig(
+                    block_m=0,
+                    block_n=0,
+                    block_k=0,
+                    num_warps=None,
+                    num_stages=None,
+                    platform="tilelang",
+                    backend="gpu",
+                )
+            if self.op_id == "grouped_matmulv3" and inv is not None:
+                if (
+                    inv.kwargs.get("fuse_act") is not None
+                    or bool(inv.kwargs.get("fuse_act_params", ()))
+                    or not bool(inv.kwargs.get("zero_initialize", True))
+                ):
+                    return GroupedMatmulConfig(
+                        block_m=128,
+                        block_n=128,
+                        block_k=128,
+                        num_warps=None,
+                        num_stages=None,
+                        platform="xla",
+                        backend="any",
+                    )
+        return self.heuristic_cfg(inv)
+
     def candidate_cfgs_gpu(self, inv: Invocation[GroupedMatmulConfig, Array]):
-        """Generate GPU candidates for grouped matmul across TileLang and XLA.
+        """Generate GPU candidates for grouped matmul across TileLang, Triton, and XLA.
 
-        Grouped matmul (MoE) tile selection on H100:
+        Grouped matmul (MoE) tile selection on H100/B300:
 
-        * ``block_m`` ∈ {64, 128, 256} - driven by avg group size.
-        * ``block_n`` ∈ {64, 128, 256} - N is usually fixed (intermediate
-          dim or model dim); the sweep finds the best within the budget.
-        * ``block_k`` ∈ {32, 64, 128} - K must divide cleanly; 128 prefers
-          a deep pipeline.
-        * ``num_warps`` ∈ {4, 8}; ``num_stages`` ∈ {2, 3, 4}.
+        * ``block_m`` ∈ {16, 32, 64, 128} — driven by avg group size and SM100/WGMMA alignment.
+        * ``block_n`` ∈ {64, 128, 256} — output projection width within SMEM budget.
+        * ``block_k`` ∈ {32, 64} — 64 keeps 3-stage SMEM <= 144 KiB for BF16/FP16.
+        * ``num_warps`` ∈ {4, 8}; ``num_stages`` ∈ {2, 3}.
 
         XLA path also gets a wider sweep since XLA's tiling hint is
         passed through to its grouped-matmul implementation.
         """
         requested = inv.kwargs.get("platform", None)
-        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
-        tilelang_configs = [
-            (64, 128, 64, 4, 2),
-            (128, 64, 64, 4, 2),
-            (128, 128, 32, 4, 2),
-            (128, 128, 64, 4, 2),
-            (128, 128, 64, 8, 3),
-            (128, 256, 64, 8, 3),
-            (256, 128, 64, 8, 3),
-            (256, 128, 32, 8, 3),
-            (256, 256, 64, 8, 3),
-            (128, 128, 128, 4, 3),
-        ]
+        inv_args = getattr(inv, "args", ()) or ()
+        gs_arg = inv_args[2] if len(inv_args) >= 3 else inv.kwargs.get("group_sizes")
+        is_traced_gs = isinstance(gs_arg, jax.core.Tracer)
+        dims = _local_problem_dims(inv)
+        m_val = dims[0] if dims is not None else None
+        avg_rows = (dims[0] / max(1, dims[3])) if dims is not None else None
+
+        # Traced group_sizes are concretized as all-zeros during Tuner.measure, so
+        # autotuning across tiles or competing backends measures empty-grid launch
+        # latency rather than real GEMM throughput and would override our
+        # Blackwell-aware CuTe/Triton/TileLang heuristic. Return the heuristic directly.
+        if (
+            is_traced_gs
+            and self.op_id in ("grouped_matmul", "grouped_matmulv2", "grouped_matmulv3")
+            and requested in (None, "auto", "cute", "triton", "tilelang")
+        ):
+            return [self.heuristic_cfg_gpu(inv)]
+
+        if requested in (None, "auto"):
+            prefer_cute = self._should_use_cute_gpu(inv)
+            prefer_tl = self._should_use_tilelang_gpu(inv)
+            if self.op_id == "grouped_matmul":
+                if prefer_cute:
+                    platforms = (
+                        ("cute", "triton", "tilelang", "xla") if triton is not None else ("cute", "tilelang", "xla")
+                    )
+                elif triton is not None:
+                    platforms = ("tilelang", "triton", "xla") if prefer_tl else ("triton", "tilelang", "xla")
+                else:
+                    platforms = ("tilelang", "xla")
+            elif self.op_id == "grouped_matmulv3" and (
+                inv.kwargs.get("fuse_act") is not None
+                or bool(inv.kwargs.get("fuse_act_params", ()))
+                or not bool(inv.kwargs.get("zero_initialize", True))
+            ):
+                platforms = ("xla",)
+            else:
+                platforms = ("tilelang", "xla")
+        else:
+            platforms = (str(requested),)
+        # Include (0, 0, 0) first so eager autotune always evaluates the kernel's
+        # adaptive Blackwell heuristic alongside concrete SM100 tile candidates.
+        if avg_rows is not None and avg_rows > 64.0:
+            triton_configs = [
+                (0, 0, 0, None, None),
+                (128, 256, 64, 8, 4),
+                (256, 128, 64, 8, 4),
+                (128, 128, 64, 8, 5),
+            ]
+        elif avg_rows is not None and avg_rows > 24.0:
+            triton_configs = [
+                (0, 0, 0, None, None),
+                (64, 128, 64, 4, 4),
+                (128, 128, 64, 8, 5),
+            ]
+        elif avg_rows is not None and avg_rows > 8.0:
+            triton_configs = [
+                (0, 0, 0, None, None),
+                (32, 128, 64, 4, 4),
+                (16, 128, 64, 4, 4),
+            ]
+        else:
+            triton_configs = [
+                (0, 0, 0, None, None),
+                (16, 64, 64, 4, 4),
+                (16, 128, 64, 4, 4),
+            ]
+
+        # Blackwell/Hopper SM100-aligned SMEM-safe TileLang candidates (<= 144 KiB for BF16/FP16).
+        if m_val is not None and m_val >= 1024 and avg_rows is not None and avg_rows >= 64.0:
+            tilelang_configs = [
+                (0, 0, 0, None, None),
+                (128, 256, 64, 8, 3),
+                (128, 128, 64, 8, 3),
+                (64, 256, 64, 8, 3),
+                (64, 128, 64, 4, 3),
+            ]
+        else:
+            tilelang_configs = [
+                (0, 0, 0, None, None),
+                (64, 128, 64, 4, 3),
+                (128, 128, 64, 8, 3),
+                (64, 64, 64, 4, 3),
+                (128, 64, 64, 4, 3),
+            ]
         xla_configs = [
             (128, 128, 128),
             (128, 256, 128),
@@ -579,32 +1090,58 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             (1024, 1024, 256),
         ]
         candidates: list[GroupedMatmulConfig] = []
-        if "tilelang" in platforms:
-            for block_m, block_n, block_k, num_warps, num_stages in tilelang_configs:
+        for plat in platforms:
+            if plat == "cute" and self.op_id == "grouped_matmul" and (has_cute_ffi_support() or requested == "cute"):
                 candidates.append(
                     GroupedMatmulConfig(
-                        block_m=block_m,
-                        block_n=block_n,
-                        block_k=block_k,
-                        num_warps=num_warps,
-                        num_stages=num_stages,
-                        platform="tilelang",
+                        block_m=0,
+                        block_n=0,
+                        block_k=0,
+                        num_warps=None,
+                        num_stages=None,
+                        platform="cute",
                         backend="gpu",
                     )
                 )
-        if "xla" in platforms:
-            for block_m, block_n, block_k in xla_configs:
-                candidates.append(
-                    GroupedMatmulConfig(
-                        block_m=block_m,
-                        block_n=block_n,
-                        block_k=block_k,
-                        num_warps=None,
-                        num_stages=None,
-                        platform="xla",
-                        backend="any",
+            elif plat == "triton" and self.op_id == "grouped_matmul":
+                for block_m, block_n, block_k, num_warps, num_stages in triton_configs:
+                    candidates.append(
+                        GroupedMatmulConfig(
+                            block_m=block_m,
+                            block_n=block_n,
+                            block_k=block_k,
+                            num_warps=num_warps,
+                            num_stages=num_stages,
+                            platform="triton",
+                            backend="gpu",
+                        )
                     )
-                )
+            elif plat == "tilelang" and (has_tilelang_ffi_support() or requested == "tilelang"):
+                for block_m, block_n, block_k, num_warps, num_stages in tilelang_configs:
+                    candidates.append(
+                        GroupedMatmulConfig(
+                            block_m=block_m,
+                            block_n=block_n,
+                            block_k=block_k,
+                            num_warps=num_warps,
+                            num_stages=num_stages,
+                            platform="tilelang",
+                            backend="gpu",
+                        )
+                    )
+            elif plat == "xla":
+                for block_m, block_n, block_k in xla_configs:
+                    candidates.append(
+                        GroupedMatmulConfig(
+                            block_m=block_m,
+                            block_n=block_n,
+                            block_k=block_k,
+                            num_warps=None,
+                            num_stages=None,
+                            platform="xla",
+                            backend="any",
+                        )
+                    )
         return candidates or self.candidate_cfgs(inv)
 
     def heuristic_cfg_tpu(self, inv: Invocation[GroupedMatmulConfig, Array]) -> GroupedMatmulConfig:
@@ -757,7 +1294,8 @@ def grouped_matmul(
         out_shard_callback: Optional function applied to the output shard
             inside ``shard_map`` before returning.
         platform: Force a specific platform
-            (``"triton"``, ``"pallas"``, ``"cuda"``, ``"xla"``, ``"auto"``).
+            (``"cute"``, ``"triton"``, ``"pallas"``, ``"cuda"``, ``"tilelang"``,
+            ``"xla"``, ``"auto"``).
         cfg: Optional ``GroupedMatmulConfig`` override.
         mesh: JAX device mesh for ``shard_map`` distributed execution.
         in_specs: Input partition specs for ``shard_map``.
@@ -789,6 +1327,19 @@ def grouped_matmul(
         raise ValueError("use_v2 and use_v3 are mutually exclusive.")
 
     version = 3 if use_v3 else 2 if use_v2 else 1
+
+    # The executor caches config overrides under the invocation key (which omits
+    # ``_cfg``). Carry explicit CuTe/Triton/TileLang selection as a call argument
+    # instead so a later default call cannot inherit that choice.
+    if cfg is not None:
+        cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if (version == 1 and cfg_platform in (Platform.TRITON, Platform.CUTE)) or cfg_platform == Platform.TILELANG:
+            if platform is None:
+                platform = str(cfg_platform)
+            if isinstance(cfg, dict):
+                cfg = {**cfg, "platform": "auto"}
+            else:
+                cfg = dataclasses.replace(cfg, platform="auto")
 
     method = None
     if mesh is not None and in_specs is not None and out_specs is not None:
@@ -1099,3 +1650,72 @@ def grouped_matmul_w8a8(
         preferred_element_type=preferred_element_type,
         tiling=tiling,
     )
+
+
+def grouped_matmul_dual_gated(
+    lhs: Array,
+    rhs_gate: Array,
+    rhs_up: Array,
+    group_sizes: Array,
+    *,
+    fuse_act: str,
+    act_limit: float | None = None,
+    preferred_element_type: jnp.dtype = jnp.bfloat16,
+) -> Array | None:
+    """Run a single fused dual-RHS gated grouped GEMM on GPU over separate ``(rhs_gate, rhs_up)``.
+
+    Avoids concatenating ``[E, H, I]`` expert weights in HBM while reading
+    ``lhs`` once and fusing ``swiglu`` / ``geglu`` / ``clamped_swiglu`` in
+    Blackwell SM100 TMEM (TileLang) or Triton registers.
+
+    Args:
+        lhs: Sorted expert activations ``[m, k]``.
+        rhs_gate: Gate projection weights ``[num_groups, k, n]``.
+        rhs_up: Up projection weights ``[num_groups, k, n]``.
+        group_sizes: Rows per group ``[num_groups]`` int32.
+        fuse_act: Gated activation name (``"swiglu"``, ``"geglu"``, or ``"clamped_swiglu"``).
+        act_limit: Optional clamp limit for ``"clamped_swiglu"``.
+        preferred_element_type: Output dtype.
+
+    Returns:
+        Fused gated output ``[m, n]``, or ``None`` if no native GPU dual-gated
+        kernel supports the current backend/shape.
+    """
+    try:
+        from ejkernel.kernels._tilelang.grouped_matmul import (
+            can_use_sm100_dual_gated_fwd,
+            grouped_matmul_dual_gated_tilelang,
+        )
+
+        if has_tilelang_ffi_support() and can_use_sm100_dual_gated_fwd(
+            int(lhs.shape[0]),
+            int(rhs_gate.shape[2]),
+            int(lhs.shape[1]),
+            int(rhs_gate.shape[0]),
+            lhs.dtype,
+        ):
+            return grouped_matmul_dual_gated_tilelang(
+                lhs,
+                rhs_gate,
+                rhs_up,
+                group_sizes,
+                preferred_element_type=preferred_element_type,
+                fuse_act=fuse_act,
+                act_limit=act_limit,
+            )
+    except Exception:
+        pass
+    try:
+        from ejkernel.kernels._triton.grouped_matmul import grouped_matmul_dual_gated_triton_fwd
+
+        return grouped_matmul_dual_gated_triton_fwd(
+            lhs,
+            rhs_gate,
+            rhs_up,
+            group_sizes,
+            preferred_element_type=preferred_element_type,
+            fuse_act=fuse_act,
+            act_limit=act_limit,
+        )
+    except Exception:
+        return None

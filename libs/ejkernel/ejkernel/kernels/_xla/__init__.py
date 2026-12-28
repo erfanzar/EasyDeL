@@ -105,8 +105,10 @@ from .causal_conv1d import causal_conv1d
 from .chunked_prefill_paged_decode import chunked_prefill_paged_decode
 from .compressed_window_attention import compressed_window_attention
 from .compressed_window_decode import compressed_window_decode
+from .compressed_window_extend import compressed_window_extend
 from .decode_attention import decode_attention
 from .deepseek_attn import deepseek_attn
+from .direct_moe_decode import direct_moe_decode
 from .dsa_gather_attention import dsa_gather_attention
 from .dsa_sparse_attention import dsa_sparse_attention
 from .dual_stream_attention import dual_stream_attention
@@ -138,7 +140,9 @@ from .mhc_decode_fused import mhc_decode_read, mhc_decode_write
 from .mhc_fused import mhc_collapse, mhc_expand
 from .mhc_prefill_fused import mhc_prefill_project, mhc_prefill_read, mhc_prefill_write
 from .moe_decode_fused_w8a8 import moe_decode_fused_w8a8
+from .moe_group_topk_select import moe_group_topk_select
 from .moe_local_ffn import moe_local_ffn
+from .moe_route_sort import moe_route_sort
 from .moe_row_gather import moe_row_gather, moe_row_gather_quantized, moe_row_gather_sum, moe_row_gather_sum_packed
 from .multi_latent_ragged_page_attention import multi_latent_ragged_page_attention
 from .multi_latent_ragged_page_attention_v2 import multi_latent_ragged_page_attention_v2
@@ -147,6 +151,7 @@ from .packed_compressed_window_attention import attach_selected_entry_ste, packe
 from .page_attention import page_attention
 from .paged_pool_topk import paged_pool_topk
 from .prefill_page_attention import prefill_page_attention
+from .qsa_paged_attention import qsa_paged_attention
 from .quantized_matmul import quantized_matmul
 from .ragged_causal_conv1d import ragged_causal_conv1d
 from .ragged_decode_attention import ragged_decode_attention
@@ -163,12 +168,14 @@ from .ragged_page_attention_v2_turboquant import ragged_page_attention_v2_turboq
 from .ragged_page_attention_v3 import ragged_page_attention_v3
 from .ragged_page_attention_v3_turboquant import ragged_page_attention_v3_turboquant
 from .ragged_short_conv_decode import ragged_short_conv_decode
+from .ragged_ssm2 import ragged_ssm2
 from .recurrent import recurrent
 from .reduce_scatter import reduce_scatter
 from .reduce_scatter_matmul import reduce_scatter_matmul
 from .relative_bias_attention import relative_bias_attention
 from .relative_bias_ragged_page_attention import relative_bias_ragged_page_attention
 from .ring_attention import ring_attention
+from .rms_norm import rms_norm, rms_norm_gated
 from .row_permute import row_permute
 from .rwkv4 import rwkv4
 from .rwkv6 import rwkv6
@@ -197,9 +204,11 @@ __all__ = [
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
     "compressed_window_decode",
+    "compressed_window_extend",
     "compute_schedule_table_v2",
     "decode_attention",
     "deepseek_attn",
+    "direct_moe_decode",
     "dsa_gather_attention",
     "dsa_sparse_attention",
     "dual_stream_attention",
@@ -238,7 +247,9 @@ __all__ = [
     "mhc_prefill_read",
     "mhc_prefill_write",
     "moe_decode_fused_w8a8",
+    "moe_group_topk_select",
     "moe_local_ffn",
+    "moe_route_sort",
     "moe_row_gather",
     "moe_row_gather_quantized",
     "moe_row_gather_sum",
@@ -249,6 +260,7 @@ __all__ = [
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_paged_attention",
     "quantized_matmul",
     "ragged_causal_conv1d",
     "ragged_decode_attention",
@@ -266,6 +278,7 @@ __all__ = [
     "ragged_page_attention_v3",
     "ragged_page_attention_v3_turboquant",
     "ragged_short_conv_decode",
+    "ragged_ssm2",
     "recurrent",
     "recurrent_gla",
     "reduce_scatter",
@@ -273,6 +286,8 @@ __all__ = [
     "relative_bias_attention",
     "relative_bias_ragged_page_attention",
     "ring_attention",
+    "rms_norm",
+    "rms_norm_gated",
     "row_permute",
     "rwkv4",
     "rwkv6",

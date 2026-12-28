@@ -39,6 +39,8 @@ Example:
 
 from __future__ import annotations
 
+import functools
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -47,7 +49,7 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
-from ejkernel.kernels._registry import kernel_registry
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -61,6 +63,25 @@ from ejkernel.ops.config.persistent import PersistentCache
 
 from ..base import detect_platform
 from .configs import RaggedGatedDeltaRuleConfig
+
+_TILELANG_SUPPORTED_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_runtime_available() -> bool:
+    """Return whether TileLang TVM-FFI can execute in the active environment."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
 
 
 class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
@@ -92,11 +113,36 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
         """Initialize the ragged GDR operation with registry identifier."""
         super().__init__(op_id="ragged_gated_delta_rule")
 
+    @classmethod
+    def _tilelang_compatible(cls, inv: Invocation[RaggedGatedDeltaRuleConfig, Array]) -> bool:
+        """Return whether the TileLang GPU backend supports this invocation."""
+        if not _tilelang_runtime_available():
+            return False
+        args = getattr(inv, "args", ()) or ()
+        kwargs = getattr(inv, "kwargs", {}) or {}
+        for idx, name in (
+            (0, "query"),
+            (1, "key"),
+            (2, "value"),
+            (3, "beta"),
+            (4, "decay"),
+            (5, "recurrent_state"),
+        ):
+            arr = kwargs.get(name)
+            if arr is None and len(args) > idx:
+                arr = args[idx]
+            if arr is None:
+                continue
+            raw_dtype = getattr(arr, "dtype", None)
+            if raw_dtype is not None and jnp.dtype(raw_dtype) not in _TILELANG_SUPPORTED_DTYPES:
+                return False
+        return True
+
     def get_impl(self, cfg: RaggedGatedDeltaRuleConfig):
         """Retrieve the kernel implementation from the registry.
 
-        Resolves the platform (auto-detecting TPU for Pallas, falling
-        back to XLA) and looks up the registered implementation.
+        Resolves the platform (auto-detecting TileLang on NVIDIA GPU, Pallas on
+        TPU, falling back to XLA) and looks up the registered implementation.
 
         Args:
             cfg: Configuration specifying platform and backend preferences.
@@ -107,8 +153,26 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
         Raises:
             ValueError: If no matching implementation is found.
         """
-        platform = detect_platform("ragged_gated_delta_rule", cfg.platform)
-        return kernel_registry.get("ragged_gated_delta_rule", platform=platform, backend=cfg.backend)
+        requested = cfg.platform
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and _tilelang_runtime_available()
+            and jax.default_backend() == "gpu"
+        )
+        if requested in ("auto", None, "tilelang", Platform.TILELANG) and tilelang_ok:
+            import_module("ejkernel.kernels._tilelang.ragged_gated_delta_rule")
+        platform = detect_platform("ragged_gated_delta_rule", requested, prefer_tilelang=tilelang_ok)
+        if platform == Platform.TILELANG and requested in ("auto", None) and not tilelang_ok:
+            platform = Platform.XLA
+        backend = cfg.backend
+        if platform == Platform.XLA:
+            backend = Backend.ANY
+        elif backend == Backend.ANY:
+            if platform in (Platform.TILELANG, Platform.TRITON, Platform.CUDA, Platform.CUTE):
+                backend = Backend.GPU
+            elif platform == Platform.PALLAS:
+                backend = Backend.TPU
+        return kernel_registry.get("ragged_gated_delta_rule", platform=platform, backend=backend)
 
     def run(
         self,
@@ -148,11 +212,26 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
             (output, updated_recurrent_state)
         """
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY
+                if platform == "xla"
+                else (
+                    Backend.GPU
+                    if platform in ("tilelang", "triton", "cuda", "cute")
+                    else (Backend.TPU if platform == "pallas" else cfg.backend)
+                )
+            )
             cfg = RaggedGatedDeltaRuleConfig(
                 chunk_size=cfg.chunk_size,
                 platform=platform,
-                backend=cfg.backend,
+                backend=resolved_backend,
             )
+        if platform in (None, "auto") and cfg.platform in (None, "auto") and jax.default_backend() == "gpu":
+            if (
+                jnp.dtype(query.dtype) not in _TILELANG_SUPPORTED_DTYPES
+                or jnp.dtype(recurrent_state.dtype) not in _TILELANG_SUPPORTED_DTYPES
+            ):
+                cfg = RaggedGatedDeltaRuleConfig(chunk_size=cfg.chunk_size, platform="xla", backend=Backend.ANY)
         impl = self.get_impl(cfg)
         return impl(
             query=query,
@@ -463,6 +542,17 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
         """
         return RaggedGatedDeltaRuleConfig(chunk_size=64, platform="auto", backend="any")
 
+    def heuristic_cfg_gpu(self, inv: Invocation[RaggedGatedDeltaRuleConfig, Array]) -> RaggedGatedDeltaRuleConfig:
+        """Return the GPU heuristic config (TileLang on NVIDIA GPUs, XLA fallback otherwise)."""
+        kwargs = getattr(inv, "kwargs", {}) or {}
+        requested = kwargs.get("platform", None)
+        chunk_size = int(kwargs.get("chunk_size", 64))
+        if requested == "xla":
+            return RaggedGatedDeltaRuleConfig(chunk_size=chunk_size, platform="xla", backend="any")
+        if requested == "tilelang" or (requested in (None, "auto") and self._tilelang_compatible(inv)):
+            return RaggedGatedDeltaRuleConfig(chunk_size=chunk_size, platform="tilelang", backend="gpu")
+        return RaggedGatedDeltaRuleConfig(chunk_size=chunk_size, platform="xla", backend="any")
+
     def candidate_cfgs(self, inv: Invocation[RaggedGatedDeltaRuleConfig, Array]):
         """Generate candidate configurations for autotuning.
 
@@ -530,6 +620,7 @@ class RaggedGatedDeltaRule(Kernel[RaggedGatedDeltaRuleConfig, Array]):
             for c in [32, 64, 128]
         ]
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
     candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
 

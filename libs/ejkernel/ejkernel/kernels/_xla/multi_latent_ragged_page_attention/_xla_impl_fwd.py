@@ -166,25 +166,24 @@ def _validate_inputs(
     del softmax_scale, mask_value, q_scale, k_scale, v_scale
 
 
-@ejit(
-    static_argnames=(
-        "softmax_scale",
-        "sliding_window",
-        "logits_soft_cap",
-        "mask_value",
-        "q_scale",
-        "k_scale",
-        "v_scale",
-        "chunk_prefill_size",
-        "num_kv_pages_per_block",
-        "num_queries_per_block",
-        "vmem_limit_bytes",
-        "debug_mode",
-    ),
-    donate_argnums=(4,),
-    inline=True,
+_MLA_STATIC_ARGNAMES = (
+    "softmax_scale",
+    "sliding_window",
+    "logits_soft_cap",
+    "mask_value",
+    "q_scale",
+    "k_scale",
+    "v_scale",
+    "chunk_prefill_size",
+    "num_kv_pages_per_block",
+    "num_queries_per_block",
+    "vmem_limit_bytes",
+    "debug_mode",
+    "write_kv_cache",
 )
-def multi_latent_ragged_page_attention_impl(
+
+
+def _multi_latent_ragged_page_attention_body(
     queries_nope: jax.Array,
     queries_pe: jax.Array,
     keys_values: jax.Array,
@@ -207,6 +206,7 @@ def multi_latent_ragged_page_attention_impl(
     num_queries_per_block: int | None = None,
     vmem_limit_bytes: int | None = None,
     debug_mode: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Run MLA ragged paged attention with in-place KV cache update.
 
@@ -274,7 +274,7 @@ def multi_latent_ragged_page_attention_impl(
     # write payload to the cache dtype at the write boundary -- do not silently change
     # the cache dtype contract. Mirrors the standard ragged_page_attention adapter.
     kv_cache_dtype = kv_cache.dtype
-    if keys_values.dtype != kv_cache_dtype or keys_pe.dtype != kv_cache_dtype:
+    if write_kv_cache and (keys_values.dtype != kv_cache_dtype or keys_pe.dtype != kv_cache_dtype):
         incoming_itemsize = max(
             jnp.dtype(keys_values.dtype).itemsize,
             jnp.dtype(keys_pe.dtype).itemsize,
@@ -336,17 +336,20 @@ def multi_latent_ragged_page_attention_impl(
         ((0, pad_tokens), (0, 0), (0, pe_dim - actual_pe_dim)),
         constant_values=0,
     )
-    keys_values_work = jnp.pad(
-        keys_values,
-        ((0, pad_tokens), (0, nope_dim - actual_nope_dim)),
-        constant_values=0,
-    )
-    keys_pe_work = jnp.pad(
-        keys_pe,
-        ((0, pad_tokens), (0, pe_dim - actual_pe_dim)),
-        constant_values=0,
-    )
-    merged_updates = jnp.concatenate([keys_values_work, keys_pe_work], axis=-1)
+    if write_kv_cache:
+        keys_values_work = jnp.pad(
+            keys_values,
+            ((0, pad_tokens), (0, nope_dim - actual_nope_dim)),
+            constant_values=0,
+        )
+        keys_pe_work = jnp.pad(
+            keys_pe,
+            ((0, pad_tokens), (0, pe_dim - actual_pe_dim)),
+            constant_values=0,
+        )
+        merged_updates = jnp.concatenate([keys_values_work, keys_pe_work], axis=-1)
+    else:
+        merged_updates = None
 
     padded_total_tokens = int(queries_nope_work.shape[0])
     outputs_aligned = jnp.zeros(
@@ -374,25 +377,27 @@ def multi_latent_ragged_page_attention_impl(
         kv_pages = kv_cache_acc[page_indices]
         kv_flat = kv_pages.reshape(tokens_per_seq, kv_dim)
 
-        def _write_q_block(qb, kv_flat_work):
-            q_off = qb * q_block_size
-            src = q_start + q_off
-            dst = write_start + q_off
-            updates = lax.dynamic_slice(merged_updates, (src, 0), (q_block_size, kv_dim))
-            existing = lax.dynamic_slice(kv_flat_work, (dst, 0), (q_block_size, kv_dim))
-            q_valid = (q_off + q_offsets) < q_len
-            updates = jnp.where(q_valid[:, None], updates, existing)
-            return lax.dynamic_update_slice(kv_flat_work, updates, (dst, 0))
+        if write_kv_cache:
 
-        kv_flat_padded = jnp.concatenate(
-            [kv_flat, jnp.zeros((q_block_size - 1, kv_dim), dtype=kv_flat.dtype)],
-            axis=0,
-        )
-        kv_flat_padded = lax.fori_loop(0, num_q_blocks, _write_q_block, kv_flat_padded)
-        kv_flat = kv_flat_padded[:tokens_per_seq]
+            def _write_q_block(qb, kv_flat_work):
+                q_off = qb * q_block_size
+                src = q_start + q_off
+                dst = write_start + q_off
+                updates = lax.dynamic_slice(merged_updates, (src, 0), (q_block_size, kv_dim))
+                existing = lax.dynamic_slice(kv_flat_work, (dst, 0), (q_block_size, kv_dim))
+                q_valid = (q_off + q_offsets) < q_len
+                updates = jnp.where(q_valid[:, None], updates, existing)
+                return lax.dynamic_update_slice(kv_flat_work, updates, (dst, 0))
 
-        kv_pages = kv_flat.reshape(pages_per_seq, page_size_per_pack, kv_packing, kv_dim)
-        kv_cache_acc = kv_cache_acc.at[page_indices].set(kv_pages)
+            kv_flat_padded = jnp.concatenate(
+                [kv_flat, jnp.zeros((q_block_size - 1, kv_dim), dtype=kv_flat.dtype)],
+                axis=0,
+            )
+            kv_flat_padded = lax.fori_loop(0, num_q_blocks, _write_q_block, kv_flat_padded)
+            kv_flat = kv_flat_padded[:tokens_per_seq]
+
+            kv_pages = kv_flat.reshape(pages_per_seq, page_size_per_pack, kv_packing, kv_dim)
+            kv_cache_acc = kv_cache_acc.at[page_indices].set(kv_pages)
 
         kv_flat_attn = jnp.concatenate(
             [kv_flat, jnp.zeros((kv_tokens_per_block - 1, kv_dim), dtype=kv_flat.dtype)],
@@ -428,6 +433,12 @@ def multi_latent_ragged_page_attention_impl(
                 kv_start = kb * kv_tokens_per_block
                 kv_block = lax.dynamic_slice(kv_flat_attn, (kv_start, 0), (kv_tokens_per_block, kv_dim))
 
+                kv_pos = kv_start + kv_offsets
+                kv_valid = kv_pos < kv_len
+                # Zero out-of-range KV slots before matmul so NaN/Inf in unwritten
+                # cache pages cannot poison logits or `0 * NaN` value accumulation.
+                kv_block = jnp.where(kv_valid[:, None], kv_block, jnp.zeros((), dtype=kv_block.dtype))
+
                 k_nope = kv_block[:, :nope_dim]
                 k_pe = kv_block[:, nope_dim:]
                 v_block = k_nope
@@ -452,9 +463,6 @@ def multi_latent_ragged_page_attention_impl(
                 if logits_soft_cap is not None:
                     logits = logits_soft_cap * jnp.tanh(logits / logits_soft_cap)
 
-                kv_pos = kv_start + kv_offsets
-                kv_valid = kv_pos < kv_len
-
                 mask = kv_pos[None, :] > q_positions[:, None]
                 if sliding_window is not None:
                     mask = jnp.logical_or(
@@ -465,7 +473,7 @@ def multi_latent_ragged_page_attention_impl(
                 mask = jnp.logical_or(mask, jnp.logical_not(q_valid)[:, None])
                 mask = mask[:, None, :]
 
-                logits = logits + jnp.where(mask, mask_value, 0.0)
+                logits = jnp.where(mask, mask_value, logits)
 
                 cur_max = jnp.max(logits, axis=-1)
                 new_m = jnp.maximum(m, cur_max)
@@ -503,6 +511,74 @@ def multi_latent_ragged_page_attention_impl(
 
     outputs = outputs_aligned[:total_tokens, :, :actual_nope_dim]
     return outputs, kv_cache
+
+
+_multi_latent_ragged_page_attention_donated = ejit(
+    _multi_latent_ragged_page_attention_body,
+    static_argnames=_MLA_STATIC_ARGNAMES,
+    donate_argnums=(4,),
+    inline=True,
+)
+_multi_latent_ragged_page_attention_readonly = ejit(
+    _multi_latent_ragged_page_attention_body,
+    static_argnames=_MLA_STATIC_ARGNAMES,
+    inline=True,
+)
+
+
+def multi_latent_ragged_page_attention_impl(
+    queries_nope: jax.Array,
+    queries_pe: jax.Array,
+    keys_values: jax.Array,
+    keys_pe: jax.Array,
+    kv_cache: jax.Array,
+    kv_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    *,
+    softmax_scale: float = 1.0,
+    sliding_window: int | None = None,
+    logits_soft_cap: float | None = None,
+    mask_value: float | None = DEFAULT_MASK_VALUE,
+    q_scale: float | None = None,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    chunk_prefill_size: int | None = None,
+    num_kv_pages_per_block: int | None = None,
+    num_queries_per_block: int | None = None,
+    vmem_limit_bytes: int | None = None,
+    debug_mode: bool = False,
+    write_kv_cache: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Run XLA MLA ragged paged attention, optionally skipping the in-place KV-cache write."""
+    runner = (
+        _multi_latent_ragged_page_attention_donated if write_kv_cache else _multi_latent_ragged_page_attention_readonly
+    )
+    return runner(
+        queries_nope,
+        queries_pe,
+        keys_values,
+        keys_pe,
+        kv_cache,
+        kv_lens,
+        block_tables,
+        query_start_loc,
+        distribution,
+        softmax_scale=softmax_scale,
+        sliding_window=sliding_window,
+        logits_soft_cap=logits_soft_cap,
+        mask_value=mask_value,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        chunk_prefill_size=chunk_prefill_size,
+        num_kv_pages_per_block=num_kv_pages_per_block,
+        num_queries_per_block=num_queries_per_block,
+        vmem_limit_bytes=vmem_limit_bytes,
+        debug_mode=debug_mode,
+        write_kv_cache=write_kv_cache,
+    )
 
 
 __all__ = (
