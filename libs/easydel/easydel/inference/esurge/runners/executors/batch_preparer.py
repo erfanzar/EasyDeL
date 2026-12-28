@@ -68,13 +68,16 @@ Example:
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import time
 import typing as tp
+from functools import partial
 
 import jax
 import numpy as np
 from jax import numpy as jnp
+from jax.sharding import NamedSharding, SingleDeviceSharding
 
 from easydel.caching import RaggedPagesCacheConfig, RaggedPagesMetadata, UnifiedAttentionCacheConfig
 from easydel.inference.esurge.runners.host_sync import host_payload_broadcast_needed, put_host_payload
@@ -82,7 +85,116 @@ from easydel.utils import flags
 
 from ...page_table import PAGE_TABLE_PADDING_VAL, SLOT_MAPPING_PADDING_VAL
 from ..async_types import DeviceInputTokenHandoff, DeviceSpecWindowHandoff
-from ..execution_types import BatchMetadata, CacheGroupInputs
+from ..execution_types import BatchMetadata, CacheGroupInputs, StepI32SlabLayout
+
+_DEFAULT_PUT_HOST_PAYLOAD = put_host_payload
+_DEFAULT_JAX_DEVICE_PUT = jax.device_put
+
+try:
+    from jax._src import config as _jax_config
+    from jax._src import core as _jax_core
+    from jax._src.lib import _jax as _jax_cpp
+    from jax._src.lib import xla_client as _jax_xc
+
+    _FAST_SHARD_ARGS = getattr(_jax_cpp, "shard_args", None)
+    _FAST_BATCHED_DEVICE_PUT = getattr(_jax_xc, "batched_device_put", None)
+    _ShapedArray = getattr(_jax_core, "ShapedArray", None)
+    _FAST_REUSE_SEMANTICS = _jax_xc.ArrayCopySemantics.REUSE_INPUT
+    _FAST_NONE_1 = [None]
+    _FAST_REUSE_1 = [_FAST_REUSE_SEMANTICS]
+except Exception:
+    _jax_config = None
+    _jax_core = None
+    _FAST_SHARD_ARGS = None
+    _FAST_BATCHED_DEVICE_PUT = None
+    _ShapedArray = None
+    _FAST_REUSE_SEMANTICS = None
+    _FAST_NONE_1 = [None]
+    _FAST_REUSE_1 = []
+
+_FAST_CANONICAL_DTYPES = frozenset(
+    (
+        np.dtype(np.int32),
+        np.dtype(np.uint32),
+        np.dtype(np.int16),
+        np.dtype(np.uint16),
+        np.dtype(np.int8),
+        np.dtype(np.uint8),
+        np.dtype(np.bool_),
+        np.dtype(np.float32),
+        np.dtype(np.float16),
+    )
+)
+
+
+def _align4_i32(n: int) -> int:
+    """Round an ``int32`` element count up to a multiple of 4 (16-byte alignment)."""
+    return (int(n) + 3) & ~3
+
+
+@dataclasses.dataclass(frozen=True)
+class _V2SlabTailLayout:
+    """16-byte-aligned v2 slot-mapping tail appended after :attr:`StepI32SlabLayout.total_len`.
+
+    Carries main and per-cache-group ``(slot_mapping, num_kv_update_slices)``
+    slices inside ``BatchMetadata.packed_step_i32`` so ``unified_attention``
+    (v2) models share the single-H2D-put slab transport without changing
+    :class:`StepI32SlabLayout`.
+    """
+
+    base_off: int
+    slot_off: int
+    slot_slices: int
+    nkv_off: int
+    group_tails: tuple[tuple[int, int, int], ...]
+    total_len: int
+
+
+def compute_v2_slab_tail_layout(
+    layout: StepI32SlabLayout,
+    *,
+    metadata: RaggedPagesCacheConfig | UnifiedAttentionCacheConfig | None,
+    cache_group_configs: tuple[RaggedPagesCacheConfig | UnifiedAttentionCacheConfig, ...] = (),
+    max_num_tokens: int,
+    max_num_reqs: int,
+) -> _V2SlabTailLayout:
+    """Compute the deterministic 16-byte-aligned v2 tail layout for ``packed_step_i32``."""
+    cursor = int(layout.total_len)
+
+    def _alloc(count: int) -> int:
+        nonlocal cursor
+        off = cursor
+        cursor += _align4_i32(count)
+        return off
+
+    if metadata is not None and getattr(metadata, "version", "v3") == "v2":
+        slot_slices = int(metadata.get_padded_num_slices(int(max_num_tokens), int(max_num_reqs)))
+        slot_off = _alloc(3 * slot_slices)
+        nkv_off = _alloc(1)
+    else:
+        slot_slices = 0
+        slot_off = -1
+        nkv_off = -1
+
+    group_tails: list[tuple[int, int, int]] = []
+    for cfg in cache_group_configs:
+        if getattr(cfg, "version", "v3") == "v2":
+            g_slices = int(cfg.get_padded_num_slices(int(max_num_tokens), int(max_num_reqs)))
+            g_slot_off = _alloc(3 * g_slices)
+            g_nkv_off = _alloc(1)
+            group_tails.append((g_slot_off, g_slices, g_nkv_off))
+        else:
+            group_tails.append((-1, 0, -1))
+
+    return _V2SlabTailLayout(
+        base_off=int(layout.total_len),
+        slot_off=slot_off,
+        slot_slices=slot_slices,
+        nkv_off=nkv_off,
+        group_tails=tuple(group_tails),
+        total_len=cursor,
+    )
+
 
 #: Host-payload slots at or below this size are content-hashed and their
 #: device copies reused when unchanged (steady decode keeps most slots
@@ -195,6 +307,8 @@ class BatchMetadataPreparer:
         cache_group_configs: tuple[RaggedPagesCacheConfig | UnifiedAttentionCacheConfig, ...] = (),
         layer_to_cache_group: tuple[int, ...] = (),
         host_payloads_replicated: bool = False,
+        pack_step_i32: bool = False,
+        pack_v2_step_i32: bool = False,
     ) -> None:
         """Initialize the BatchMetadataPreparer.
 
@@ -267,6 +381,24 @@ class BatchMetadataPreparer:
         self._metadata_version = metadata.version
         self._use_slot_mapping = self._metadata_version == "v2"
         self._use_request_distribution = not self._use_slot_mapping
+        self._pack_step_i32 = (
+            bool(pack_step_i32)
+            and not self._use_slot_mapping
+            and all(getattr(cfg, "version", "v3") != "v2" for cfg in self.cache_group_configs)
+        )
+        self._pack_v2_step_i32 = (
+            bool(pack_v2_step_i32)
+            and not self._pack_step_i32
+            and (
+                self._use_slot_mapping or any(getattr(cfg, "version", "v3") == "v2" for cfg in self.cache_group_configs)
+            )
+        )
+        self._use_step_i32_slab = self._pack_step_i32 or self._pack_v2_step_i32
+        self._step_slab_layouts: dict[int, StepI32SlabLayout] = {}
+        self._v2_slab_tail_layouts: dict[StepI32SlabLayout, _V2SlabTailLayout] = {}
+        self._empty_sharding_list: list[jax.sharding.Sharding] = [self._empty_sharding]
+        self._last_fast_slab_meta: BatchMetadata | None = None
+        self._last_fast_slab_leaves: tuple[tp.Any, ...] | None = None
         self._enable_dp_local_page_path = flags.get_bool(flags.EASYDEL_ENABLE_DP_LOCAL_PAGE_PATH)
         self._data_parallel_size = max(1, int(getattr(metadata, "data_parallel_size", 1) or 1))
 
@@ -355,6 +487,7 @@ class BatchMetadataPreparer:
         # the input PyTree stable (non-None fields) without paying host→device cost
         # on steps where those buffers are effectively unused (e.g., all-false masks).
         self._zero_dev_cache: dict[tuple[str, tuple[int, ...], str], jax.Array] = {}
+        self._default_handoff_zeros: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
         # Content-keyed device copies of small host-payload slots. In steady
         # decode most metadata slots (sampling params, misc counters, slot
         # indices) are byte-identical step over step; reusing the previous
@@ -408,11 +541,19 @@ class BatchMetadataPreparer:
         zero_cache = getattr(self, "_zero_dev_cache", None)
         if zero_cache is not None:
             zero_cache.clear()
+        self._default_handoff_zeros = None
         payload_cache = getattr(self, "_payload_put_cache", None)
         if payload_cache is not None:
             payload_cache.clear()
         self._pending_transfer = None
         self._pending_transfer_metadata = None
+        self._last_fast_slab_meta = None
+        self._last_fast_slab_leaves = None
+        self._empty_sharding_devices_cache = None
+        self._empty_sharding_list = None
+        aval_cache = getattr(self, "_fast_put_aval_cache", None)
+        if aval_cache is not None:
+            aval_cache.clear()
         if hasattr(self, "_pending_group_result"):
             self._pending_group_result = None
         for _, child in getattr(self, "_cache_group_preparers", {}).values():
@@ -484,6 +625,35 @@ class BatchMetadataPreparer:
             self._zero_dev_cache[key] = cached
         return cached
 
+    def _get_default_handoff_zeros(self) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Return cached zero device arrays for default (inactive) token handoff fields."""
+        cached = getattr(self, "_default_handoff_zeros", None)
+        if cached is None:
+            cached = (
+                self._get_zero_dev(
+                    namespace="input_token_handoff_positions",
+                    shape=(self.max_num_reqs,),
+                    dtype=np.int32,
+                ),
+                self._get_zero_dev(
+                    namespace="input_token_handoff_ids",
+                    shape=(self.max_num_reqs,),
+                    dtype=np.int32,
+                ),
+                self._get_zero_dev(
+                    namespace="input_token_handoff_count",
+                    shape=(),
+                    dtype=np.int32,
+                ),
+                self._get_zero_dev(
+                    namespace="input_token_handoff_offset",
+                    shape=(),
+                    dtype=np.int32,
+                ),
+            )
+            self._default_handoff_zeros = cached
+        return cached
+
     def _device_put_host_payload(
         self,
         host_payload: tuple,
@@ -523,8 +693,8 @@ class BatchMetadataPreparer:
             arr = np.asarray(value)
             cache_entry = None
             if idx != page_table_index and arr.nbytes <= _PAYLOAD_PUT_CACHE_LIMIT_BYTES:
-                shape = tuple(int(dim) for dim in arr.shape)
-                dtype = str(arr.dtype)
+                shape = arr.shape
+                dtype = arr.dtype.name
                 key = arr.tobytes()
                 cached = self._payload_put_cache.get(idx)
                 if cached is not None and cached[0] == key and cached[1] == shape and cached[2] == dtype:
@@ -543,11 +713,21 @@ class BatchMetadataPreparer:
 
         if put_values:
             put_replicated = True if already_broadcast else getattr(self, "host_payloads_replicated", None)
-            put_results = put_host_payload(
-                tuple(put_values),
-                tuple(put_shardings),
-                host_payloads_replicated=put_replicated,
-            )
+            all_empty_sharding = not use_spmd_dp or all(s is self._empty_sharding for s in put_shardings)
+            if len(put_values) == 1:
+                put_results = (
+                    put_host_payload(
+                        put_values[0],
+                        put_shardings[0],
+                        host_payloads_replicated=put_replicated,
+                    ),
+                )
+            else:
+                put_results = put_host_payload(
+                    tuple(put_values),
+                    self._empty_sharding if all_empty_sharding else tuple(put_shardings),
+                    host_payloads_replicated=put_replicated,
+                )
             for idx, value in zip(put_indices, put_results, strict=True):
                 outputs[idx] = value
                 cache_entry = pending_cache_keys.get(idx)
@@ -555,6 +735,674 @@ class BatchMetadataPreparer:
                     self._payload_put_cache[idx] = (*cache_entry, value)
 
         return tuple(outputs)
+
+    def _get_step_slab_layout(self, num_tokens_static: int) -> StepI32SlabLayout:
+        """Return the cached 16-byte-aligned :class:`StepI32SlabLayout` for ``num_tokens_static``."""
+        use_dp = self._uses_spmd_dp()
+        key = 0 if use_dp else int(num_tokens_static)
+        cached = self._step_slab_layouts.get(key)
+        if cached is not None:
+            return cached
+        dp_query_rows = int(self._dp_query_start_loc_cpu.shape[1])
+        dp_rows_per_rank = int(self._dp_context_lens_cpu.shape[1])
+        group_caps = tuple(min(int(cfg.get_max_num_seqs()), self.max_num_reqs) for cfg in self.cache_group_configs)
+        layout = StepI32SlabLayout.build(
+            num_tokens=key,
+            max_num_reqs=self.max_num_reqs,
+            includes_tokens=not use_dp,
+            dp_size=self._data_parallel_size,
+            dp_query_rows=dp_query_rows,
+            dp_rows_per_rank=dp_rows_per_rank,
+            has_recurrent_slots=self._plain_recurrent_slots,
+            enable_spec_recurrent_commit=self._enable_spec_recurrent_commit,
+            group_caps=group_caps,
+        )
+        self._step_slab_layouts[key] = layout
+        return layout
+
+    def _get_v2_slab_tail_layout(self, layout: StepI32SlabLayout) -> _V2SlabTailLayout | None:
+        """Return the cached v2 tail layout for ``layout`` when ``_pack_v2_step_i32`` is active."""
+        if not getattr(self, "_pack_v2_step_i32", False):
+            return None
+        cache = getattr(self, "_v2_slab_tail_layouts", None)
+        if cache is None:
+            cache = {}
+            self._v2_slab_tail_layouts = cache
+        cached = cache.get(layout)
+        if cached is None:
+            cached = compute_v2_slab_tail_layout(
+                layout,
+                metadata=self.metadata,
+                cache_group_configs=self.cache_group_configs,
+                max_num_tokens=self.max_num_tokens,
+                max_num_reqs=self.max_num_reqs,
+            )
+            cache[layout] = cached
+        return cached
+
+    def _put_single_i32_slab(self, slab_np: np.ndarray, *, put_replicated: bool | None) -> jax.Array:
+        """Transfer one contiguous 1D int32 slab to device, bypassing Python ``device_put`` overhead on 1-host runs."""
+        if (
+            _jax_core is not None
+            and put_host_payload is _DEFAULT_PUT_HOST_PAYLOAD
+            and jax.device_put is _DEFAULT_JAX_DEVICE_PUT
+            and type(slab_np) is np.ndarray
+            and slab_np.dtype == np.int32
+            and slab_np.flags.c_contiguous
+            and jax.process_count() == 1
+            and _jax_core.trace_state_clean()
+        ):
+            sharding = self._empty_sharding
+            if (
+                isinstance(sharding, (NamedSharding, SingleDeviceSharding))
+                and getattr(sharding, "is_fully_replicated", False)
+                and getattr(sharding, "is_fully_addressable", False)
+            ):
+                if _FAST_SHARD_ARGS is not None and _jax_config is not None and _jax_config.use_cpp_shard_args.value:
+                    try:
+                        sharding_list = getattr(self, "_empty_sharding_list", None)
+                        if sharding_list is None or sharding_list[0] is not sharding:
+                            sharding_list = [sharding]
+                            self._empty_sharding_list = sharding_list
+                        return _FAST_SHARD_ARGS(sharding_list, _FAST_NONE_1, _FAST_REUSE_1, [slab_np])[0]
+                    except Exception:
+                        pass
+                elif _FAST_BATCHED_DEVICE_PUT is not None and _ShapedArray is not None:
+                    try:
+                        dev_cache = getattr(self, "_empty_sharding_devices_cache", None)
+                        if dev_cache is None or dev_cache[0] is not sharding:
+                            devices = list(sharding._addressable_device_assignment)
+                            dev_cache = (sharding, devices, len(devices))
+                            self._empty_sharding_devices_cache = dev_cache
+                        _, devices, n_dev = dev_cache
+                        aval_cache = getattr(self, "_fast_put_aval_cache", None)
+                        if aval_cache is None:
+                            aval_cache = {}
+                            self._fast_put_aval_cache = aval_cache
+                        aval_key = (slab_np.shape, slab_np.dtype)
+                        aval = aval_cache.get(aval_key)
+                        if aval is None:
+                            aval = _ShapedArray(slab_np.shape, slab_np.dtype)
+                            if len(aval_cache) >= 256:
+                                aval_cache.clear()
+                            aval_cache[aval_key] = aval
+                        return _FAST_BATCHED_DEVICE_PUT(aval, sharding, [slab_np] * n_dev, devices, True)
+                    except Exception:
+                        pass
+        return put_host_payload(
+            slab_np,
+            self._empty_sharding,
+            host_payloads_replicated=put_replicated,
+        )
+
+    def _put_replicated_np_items(
+        self,
+        items: list[np.ndarray],
+        *,
+        put_replicated: bool | None,
+    ) -> tuple[jax.Array, ...]:
+        """Transfer 1..N contiguous replicated NumPy arrays to ``self._empty_sharding`` via the C++ fastpath."""
+        if (
+            _jax_core is not None
+            and put_host_payload is _DEFAULT_PUT_HOST_PAYLOAD
+            and jax.device_put is _DEFAULT_JAX_DEVICE_PUT
+            and jax.process_count() == 1
+            and _jax_core.trace_state_clean()
+            and all(
+                type(arr) is np.ndarray and arr.dtype in _FAST_CANONICAL_DTYPES and arr.flags.c_contiguous
+                for arr in items
+            )
+        ):
+            sharding = self._empty_sharding
+            if (
+                isinstance(sharding, (NamedSharding, SingleDeviceSharding))
+                and getattr(sharding, "is_fully_replicated", False)
+                and getattr(sharding, "is_fully_addressable", False)
+            ):
+                n = len(items)
+                if (
+                    _FAST_SHARD_ARGS is not None
+                    and _FAST_REUSE_SEMANTICS is not None
+                    and _jax_config is not None
+                    and _jax_config.use_cpp_shard_args.value
+                ):
+                    try:
+                        return tuple(
+                            _FAST_SHARD_ARGS(
+                                [sharding] * n,
+                                [None] * n,
+                                [_FAST_REUSE_SEMANTICS] * n,
+                                items,
+                            )
+                        )
+                    except Exception:
+                        pass
+                elif _FAST_BATCHED_DEVICE_PUT is not None and _ShapedArray is not None:
+                    try:
+                        dev_cache = getattr(self, "_empty_sharding_devices_cache", None)
+                        if dev_cache is None or dev_cache[0] is not sharding:
+                            devices = list(sharding._addressable_device_assignment)
+                            dev_cache = (sharding, devices, len(devices))
+                            self._empty_sharding_devices_cache = dev_cache
+                        _, devices, n_dev = dev_cache
+                        aval_cache = getattr(self, "_fast_put_aval_cache", None)
+                        if aval_cache is None:
+                            aval_cache = {}
+                            self._fast_put_aval_cache = aval_cache
+                        out: list[jax.Array] = []
+                        for arr in items:
+                            aval_key = (arr.shape, arr.dtype)
+                            aval = aval_cache.get(aval_key)
+                            if aval is None:
+                                aval = _ShapedArray(arr.shape, arr.dtype)
+                                if len(aval_cache) >= 256:
+                                    aval_cache.clear()
+                                aval_cache[aval_key] = aval
+                            out.append(_FAST_BATCHED_DEVICE_PUT(aval, sharding, [arr] * n_dev, devices, True))
+                        return tuple(out)
+                    except Exception:
+                        pass
+        return put_host_payload(
+            tuple(items),
+            self._empty_sharding,
+            host_payloads_replicated=put_replicated,
+        )
+
+    def _pack_step_slab_np(
+        self,
+        layout: StepI32SlabLayout,
+        buffers: dict[str, np.ndarray],
+        group_entries: list[tuple[dict[str, np.ndarray], bool]],
+    ) -> np.ndarray:
+        """Pack all per-step ``int32`` staging arrays into one fresh 16-byte-aligned 1D buffer."""
+        v2_tail = self._get_v2_slab_tail_layout(layout)
+        total_len = v2_tail.total_len if v2_tail is not None else layout.total_len
+        slab = np.zeros((total_len,), dtype=np.int32)
+        t = layout.num_tokens
+        r = layout.max_num_reqs
+        if layout.includes_tokens:
+            slab[layout.ids_off : layout.ids_off + t] = buffers["input_ids"][:t]
+            slab[layout.pos_off : layout.pos_off + t] = buffers["positions"][:t]
+        packed_qsl = buffers["packed_qsl_seqlens"]
+        slab[layout.qsl_off : layout.qsl_off + r + 1] = packed_qsl[0]
+        slab[layout.seq_off : layout.seq_off + r] = packed_qsl[1, :r]
+        packed_i32 = buffers["packed_i32_padded"]
+        slab[layout.sched_off : layout.sched_off + r] = packed_i32[0]
+        slab[layout.logits_off : layout.logits_off + r] = packed_i32[1]
+        slab[layout.topk_off : layout.topk_off + r] = packed_i32[2]
+        packed_misc = buffers["packed_misc_i32"]
+        slab[layout.misc_off : layout.misc_off + 2] = packed_misc[:2]
+        slab[layout.rdist_off : layout.rdist_off + 3] = packed_misc[2:5]
+        if layout.dp_qsl_off >= 0:
+            dp_qsl = buffers["dp_query_start_loc"].reshape(-1)
+            slab[layout.dp_qsl_off : layout.dp_qsl_off + dp_qsl.size] = dp_qsl
+            dp_rdist = buffers["dp_request_distribution"].reshape(-1)
+            slab[layout.dp_rdist_off : layout.dp_rdist_off + dp_rdist.size] = dp_rdist
+            dp_ctx = buffers["dp_context_lens"].reshape(-1)
+            slab[layout.dp_ctx_off : layout.dp_ctx_off + dp_ctx.size] = dp_ctx
+        if layout.rslot_off >= 0:
+            rslot = buffers["dp_recurrent_state_indices"].reshape(-1)
+            slab[layout.rslot_off : layout.rslot_off + rslot.size] = rslot
+        if layout.scom0_off >= 0:
+            scom = buffers["spec_recurrent_commit"]
+            slab[layout.scom0_off : layout.scom0_off + r] = scom[0, :r]
+            slab[layout.scom1_off : layout.scom1_off + r] = scom[1, :r]
+        if layout.groups:
+            use_dp = self._uses_spmd_dp()
+            parent_pos = buffers["positions"][:t] if layout.includes_tokens else None
+            for g_slice, (g_bufs, reuse_parent_pos) in zip(layout.groups, group_entries, strict=True):
+                cap = g_slice.ctx_len
+                g_qsl_seqlens = g_bufs["packed_qsl_seqlens"]
+                g_ctx = g_bufs["dp_context_lens"].reshape(-1)[:cap] if use_dp else g_qsl_seqlens[1, :cap]
+                slab[g_slice.ctx_off : g_slice.ctx_off + cap] = g_ctx
+                g_qsl = g_bufs["dp_query_start_loc"].reshape(-1) if use_dp else g_qsl_seqlens[0, : cap + 1]
+                slab[g_slice.qsl_off : g_slice.qsl_off + g_qsl.size] = g_qsl
+                slab[g_slice.nseq_off] = g_bufs["packed_misc_i32"][0]
+                g_rdist = g_bufs["dp_request_distribution"].reshape(-1) if use_dp else g_bufs["packed_misc_i32"][2:5]
+                slab[g_slice.rdist_off : g_slice.rdist_off + g_rdist.size] = g_rdist
+                if g_slice.pos_off >= 0:
+                    slab[g_slice.pos_off : g_slice.pos_off + t] = (
+                        parent_pos if reuse_parent_pos else g_bufs["positions"][:t]
+                    )
+        if v2_tail is not None:
+            if v2_tail.slot_off >= 0:
+                slot_flat = buffers["slot_mapping"].reshape(-1)
+                slab[v2_tail.slot_off : v2_tail.slot_off + slot_flat.size] = slot_flat
+                slab[v2_tail.nkv_off] = buffers["num_kv_update"][0]
+            if v2_tail.group_tails and group_entries:
+                for (g_slot_off, _g_slices, g_nkv_off), (g_bufs, _reuse) in zip(
+                    v2_tail.group_tails, group_entries, strict=True
+                ):
+                    if g_slot_off >= 0:
+                        g_slot_flat = g_bufs["slot_mapping"].reshape(-1)
+                        slab[g_slot_off : g_slot_off + g_slot_flat.size] = g_slot_flat
+                        slab[g_nkv_off] = g_bufs["num_kv_update"][0]
+        return slab
+
+    def _prepare_step_i32_slab_batch(
+        self,
+        *,
+        num_tokens_static: int,
+        scheduled_full_cpu: np.ndarray,
+        active_mask_full_cpu: np.ndarray,
+        input_ids_buf: jax.Array,
+        position_ids_buf: jax.Array,
+        token_ids_cpu: np.ndarray,
+        num_computed_tokens_cpu: np.ndarray,
+        temperature_cpu: np.ndarray,
+        top_p_cpu: np.ndarray,
+        top_k_cpu: np.ndarray,
+        min_p_cpu: np.ndarray,
+        frequency_penalties_cpu: np.ndarray,
+        presence_penalties_cpu: np.ndarray,
+        repetition_penalties_cpu: np.ndarray,
+        page_table_cpu: np.ndarray,
+        padded_num_reqs_in: int,
+        window_row_indices_cpu: np.ndarray | None,
+        recurrent_slot_indices_cpu: np.ndarray | None,
+        spec_recurrent_commit_cpu: np.ndarray | None,
+        page_table_version: int | None,
+        mrope_position_ids_cpu: np.ndarray | None,
+        prefill_embeds_cpu: np.ndarray | None,
+        prefill_embeds_mask_cpu: np.ndarray | None,
+        visual_pos_masks_cpu: np.ndarray | None,
+        deepstack_visual_embeds_cpu: list[np.ndarray] | None,
+        pixel_values: np.ndarray | None,
+        image_grid_thw: np.ndarray | None,
+        pixel_values_videos: np.ndarray | None,
+        video_grid_thw: np.ndarray | None,
+        model_side_inputs_cpu: dict[str, np.ndarray] | None,
+        cache_group_inputs: tuple[CacheGroupInputs, ...],
+    ) -> tuple[BatchMetadata, jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Consolidated single-slab path for :meth:`prepare_batch_metadata`.
+
+        Packs all per-step ``int32`` metadata (and on non-DP, ``input_ids``,
+        ``positions``, and all cache-group ``int32`` arrays) into ONE contiguous
+        16-byte-aligned ``np.int32`` buffer so steady-state decode issues a
+        single ``device_put`` per step.
+        """
+        host_build_start = time.time()
+        t = int(num_tokens_static)
+        host_payload, _padded_num_reqs, _num_requests, rows_to_copy = self._fill_step_inputs(
+            self._builder,
+            self._payload_layout,
+            num_tokens_static=t,
+            scheduled_full_cpu=scheduled_full_cpu,
+            active_mask_full_cpu=active_mask_full_cpu,
+            token_ids_cpu=token_ids_cpu,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
+            temperature_cpu=temperature_cpu,
+            top_p_cpu=top_p_cpu,
+            top_k_cpu=top_k_cpu,
+            min_p_cpu=min_p_cpu,
+            frequency_penalties_cpu=frequency_penalties_cpu,
+            presence_penalties_cpu=presence_penalties_cpu,
+            repetition_penalties_cpu=repetition_penalties_cpu,
+            page_table_cpu=page_table_cpu,
+            page_table_version=page_table_version,
+            padded_num_reqs_in=padded_num_reqs_in,
+            window_row_indices_cpu=window_row_indices_cpu,
+            recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
+            spec_recurrent_commit_cpu=spec_recurrent_commit_cpu,
+        )
+        parent_buffers = self._payload_layout[5]
+        parent_pages_entry = host_payload[_PAYLOAD_PAGE_TABLE_INDEX]
+
+        group_entries: list[tuple[dict[str, np.ndarray], bool]] = []
+        group_state: list[tuple[BatchMetadataPreparer, tp.Any, tp.Any, int, int | None, bool, np.ndarray | None]] = []
+        if cache_group_inputs:
+            row_count = int(token_ids_cpu.shape[0])
+            for index, (config, group) in enumerate(zip(self.cache_group_configs, cache_group_inputs, strict=True)):
+                if group.page_table_cpu.ndim != 2 or group.page_table_cpu.shape[0] != row_count:
+                    raise ValueError("Every group page table must align with the compact token window rows")
+                identity = group.window_identity
+                if identity is None:
+                    identity = (
+                        tuple(range(row_count))
+                        if window_row_indices_cpu is None
+                        else tuple(int(row) for row in window_row_indices_cpu[:row_count])
+                    )
+                if len(identity) != row_count:
+                    raise ValueError("Cache group window identity must identify every compact token window row")
+                if group.num_computed_tokens_cpu is not None and group.num_computed_tokens_cpu.shape != (row_count,):
+                    raise ValueError("Cache group computed progress must align with the compact token window rows")
+                cached = self._cache_group_preparers.get(index)
+                if cached is None:
+                    child = BatchMetadataPreparer(
+                        metadata=config,
+                        empty_sharding=self._empty_sharding,
+                        max_num_tokens=self.max_num_tokens,
+                        max_num_reqs=self.max_num_reqs,
+                        max_model_len=self.max_model_len,
+                        min_input_pad=self.min_input_pad,
+                        enable_spec_recurrent_commit=self._enable_spec_recurrent_commit,
+                        input_sharding=self._input_sharding,
+                        slot_indexed_state=self._slot_indexed_state,
+                        recurrent_slot_group_size=self._recurrent_slot_group_size,
+                        host_payloads_replicated=self.host_payloads_replicated,
+                        pack_step_i32=False,
+                    )
+                    self._cache_group_preparers[index] = (identity, child)
+                else:
+                    prev_identity, child = cached
+                    if prev_identity != identity:
+                        child.invalidate_page_table_cache()
+                        self._cache_group_preparers[index] = (identity, child)
+                reuse_parent_pos = group.num_computed_tokens_cpu is None
+                g_payload, _, _, g_rows_to_copy = child._fill_step_inputs(
+                    child._builder,
+                    child._payload_layout,
+                    num_tokens_static=t,
+                    scheduled_full_cpu=scheduled_full_cpu,
+                    active_mask_full_cpu=active_mask_full_cpu,
+                    token_ids_cpu=token_ids_cpu,
+                    num_computed_tokens_cpu=(
+                        num_computed_tokens_cpu if reuse_parent_pos else group.num_computed_tokens_cpu
+                    ),
+                    temperature_cpu=temperature_cpu,
+                    top_p_cpu=top_p_cpu,
+                    top_k_cpu=top_k_cpu,
+                    min_p_cpu=min_p_cpu,
+                    frequency_penalties_cpu=frequency_penalties_cpu,
+                    presence_penalties_cpu=presence_penalties_cpu,
+                    repetition_penalties_cpu=repetition_penalties_cpu,
+                    page_table_cpu=group.page_table_cpu,
+                    page_table_version=group.page_table_version,
+                    padded_num_reqs_in=padded_num_reqs_in,
+                    window_row_indices_cpu=window_row_indices_cpu,
+                    recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
+                    spec_recurrent_commit_cpu=spec_recurrent_commit_cpu,
+                )
+                g_bufs = child._payload_layout[5]
+                g_pages_entry = g_payload[_PAYLOAD_PAGE_TABLE_INDEX]
+                group_entries.append((g_bufs, reuse_parent_pos))
+                group_state.append(
+                    (
+                        child,
+                        config,
+                        g_pages_entry,
+                        g_rows_to_copy,
+                        group.page_table_version,
+                        reuse_parent_pos,
+                        None if reuse_parent_pos else g_bufs["positions"][:t],
+                    )
+                )
+
+        layout = self._get_step_slab_layout(t)
+        slab_np = self._pack_step_slab_np(layout, parent_buffers, group_entries)
+        host_build_took = time.time() - host_build_start
+
+        device_put_start = time.time()
+        use_dp = self._uses_spmd_dp()
+        put_items: list[np.ndarray] = [slab_np]
+        put_shardings: list[jax.sharding.Sharding] = [self._empty_sharding]
+        dp_ids_put_idx = -1
+        dp_pos_put_idx = -1
+        if use_dp:
+            dp_ids_put_idx = len(put_items)
+            put_items.append(parent_buffers["input_ids"][:t].copy())
+            put_shardings.append(self._input_sharding)
+            dp_pos_put_idx = len(put_items)
+            put_items.append(parent_buffers["positions"][:t].copy())
+            put_shardings.append(self._input_sharding)
+
+        pages_put_idx = -1
+        if not isinstance(parent_pages_entry, jax.Array):
+            pages_put_idx = len(put_items)
+            put_items.append(np.asarray(parent_pages_entry).copy())
+            put_shardings.append(self._empty_sharding)
+
+        group_pages_put_idxs: list[int] = []
+        group_dp_pos_put_idxs: list[int] = []
+        for _child, _cfg, g_pages_entry, _g_rows, _g_ver, reuse_parent_pos, g_pos_cpu in group_state:
+            if not isinstance(g_pages_entry, jax.Array):
+                group_pages_put_idxs.append(len(put_items))
+                put_items.append(np.asarray(g_pages_entry).copy())
+                put_shardings.append(self._empty_sharding)
+            else:
+                group_pages_put_idxs.append(-1)
+            if use_dp and not reuse_parent_pos and g_pos_cpu is not None:
+                group_dp_pos_put_idxs.append(len(put_items))
+                put_items.append(g_pos_cpu.copy())
+                put_shardings.append(self._input_sharding)
+            else:
+                group_dp_pos_put_idxs.append(-1)
+
+        side_input_names: tuple[str, ...] = ()
+        side_input_put_idxs: list[int] = []
+        if model_side_inputs_cpu:
+            side_input_names = tuple(sorted(model_side_inputs_cpu.keys()))
+            for side_name in side_input_names:
+                side_input_put_idxs.append(len(put_items))
+                put_items.append(np.ascontiguousarray(model_side_inputs_cpu[side_name]).copy())
+                put_shardings.append(self._empty_sharding)
+
+        broadcasted = False
+        if host_payload_broadcast_needed(self.host_payloads_replicated):
+            from jax.experimental import multihost_utils
+
+            if len(put_items) == 1:
+                put_items = [multihost_utils.broadcast_one_to_all(put_items[0])]
+            else:
+                put_items = list(multihost_utils.broadcast_one_to_all(tuple(put_items)))
+            broadcasted = True
+
+        put_replicated = True if broadcasted else getattr(self, "host_payloads_replicated", None)
+        if len(put_items) == 1:
+            placed_items = (self._put_single_i32_slab(put_items[0], put_replicated=put_replicated),)
+        else:
+            all_empty = not use_dp or all(s is self._empty_sharding for s in put_shardings)
+            if all_empty:
+                placed_items = self._put_replicated_np_items(put_items, put_replicated=put_replicated)
+            else:
+                placed_items = put_host_payload(
+                    tuple(put_items),
+                    tuple(put_shardings),
+                    host_payloads_replicated=put_replicated,
+                )
+
+        slab_dev = placed_items[0]
+        dp_input_ids_dev = placed_items[dp_ids_put_idx] if dp_ids_put_idx >= 0 else None
+        dp_position_ids_dev = placed_items[dp_pos_put_idx] if dp_pos_put_idx >= 0 else None
+        pages_tables_dev = placed_items[pages_put_idx] if pages_put_idx >= 0 else parent_pages_entry
+        model_side_inputs_dev = (
+            {
+                side_name: placed_items[p_idx]
+                for side_name, p_idx in zip(side_input_names, side_input_put_idxs, strict=True)
+            }
+            if side_input_names
+            else None
+        )
+
+        group_metas: list[RaggedPagesMetadata] = []
+        for idx, (child, cfg, g_pages_entry, g_rows_to_copy, g_ver, reuse_parent_pos, _g_pos_cpu) in enumerate(
+            group_state
+        ):
+            g_pages_put_idx = group_pages_put_idxs[idx]
+            g_pages_dev = placed_items[g_pages_put_idx] if g_pages_put_idx >= 0 else g_pages_entry
+            if g_ver is not None:
+                child._cached_pages_tables_dev = g_pages_dev
+                child._cached_page_table_version = int(g_ver)
+                child._cached_rows_to_copy = int(g_rows_to_copy)
+            g_pos_dev = None
+            if use_dp:
+                g_dp_pos_idx = group_dp_pos_put_idxs[idx]
+                g_pos_dev = dp_position_ids_dev if reuse_parent_pos else placed_items[g_dp_pos_idx]
+            group_metas.append(
+                RaggedPagesMetadata(
+                    pages_tables=g_pages_dev,
+                    context_lens=None,
+                    query_start_loc=None,
+                    num_seqs=None,
+                    position_ids=g_pos_dev,
+                    request_distribution=None,
+                    slot_mapping=None,
+                    num_kv_update_slices=None,
+                    spec_recurrent_commit=None,
+                    recurrent_state_indices=None,
+                    version=cfg.version,
+                    page_size=cfg.page_size,
+                    num_slices_per_kv_cache_update_page=cfg.num_slices_per_kv_cache_update_page,
+                )
+            )
+
+        device_put_took = time.time() - device_put_start
+
+        if page_table_version is not None:
+            self._cached_pages_tables_dev = pages_tables_dev
+            self._cached_page_table_version = int(page_table_version)
+            self._cached_rows_to_copy = int(rows_to_copy)
+
+        mrope_position_ids_dev = None
+        prefill_embeds_dev = None
+        prefill_embeds_mask_dev = None
+        visual_pos_masks_dev = None
+        deepstack_visual_embeds_dev = None
+        pixel_values_dev = None
+        image_grid_thw_dev = None
+        pixel_values_videos_dev = None
+        video_grid_thw_dev = None
+        extra_put_took = 0.0
+        has_vlm_inputs = bool(
+            mrope_position_ids_cpu is not None
+            or prefill_embeds_cpu is not None
+            or visual_pos_masks_cpu is not None
+            or deepstack_visual_embeds_cpu is not None
+            or pixel_values is not None
+            or image_grid_thw is not None
+            or pixel_values_videos is not None
+            or video_grid_thw is not None
+        )
+        if has_vlm_inputs:
+            extra_put_start = time.time()
+            if mrope_position_ids_cpu is not None:
+                mrope_position_ids_dev = self._put_extra_host_payload(mrope_position_ids_cpu)
+            if prefill_embeds_cpu is not None:
+                prefill_embeds_dev = self._get_zero_dev_like(namespace="prefill_embeds", arr=prefill_embeds_cpu)
+                if prefill_embeds_mask_cpu is not None:
+                    prefill_embeds_mask_dev = self._get_zero_dev_like(
+                        namespace="prefill_embeds_mask", arr=prefill_embeds_mask_cpu
+                    )
+                    if bool(prefill_embeds_mask_cpu.any()):
+                        prefill_embeds_dev, prefill_embeds_mask_dev = self._put_extra_host_payload(
+                            (prefill_embeds_cpu, prefill_embeds_mask_cpu)
+                        )
+                else:
+                    prefill_embeds_mask_dev = self._get_zero_dev(
+                        namespace="prefill_embeds_mask",
+                        shape=(prefill_embeds_cpu.shape[0],),
+                        dtype=np.bool_,
+                    )
+            if visual_pos_masks_cpu is not None:
+                visual_pos_masks_dev = self._get_zero_dev_like(namespace="visual_pos_masks", arr=visual_pos_masks_cpu)
+                if bool(visual_pos_masks_cpu.any()):
+                    visual_pos_masks_dev = self._put_extra_host_payload(visual_pos_masks_cpu)
+            if deepstack_visual_embeds_cpu is not None:
+                deepstack_visual_embeds_dev = tuple(
+                    self._get_zero_dev_like(namespace=f"deepstack_visual_embeds:{idx}", arr=arr)
+                    for idx, arr in enumerate(deepstack_visual_embeds_cpu)
+                )
+                if visual_pos_masks_cpu is not None and bool(visual_pos_masks_cpu.any()):
+                    deepstack_visual_embeds_dev = self._put_extra_host_payload(tuple(deepstack_visual_embeds_cpu))
+            if pixel_values is not None:
+                pixel_values_dev = self._put_extra_host_payload(pixel_values)
+            if image_grid_thw is not None:
+                image_grid_thw_dev = self._put_extra_host_payload(image_grid_thw)
+            if pixel_values_videos is not None:
+                pixel_values_videos_dev = self._put_extra_host_payload(pixel_values_videos)
+            if video_grid_thw is not None:
+                video_grid_thw_dev = self._put_extra_host_payload(video_grid_thw)
+            extra_put_took = time.time() - extra_put_start
+
+        self.last_prep_stats = {
+            "prep_host_time": float(host_build_took),
+            "prep_put_time": float(device_put_took),
+            "prep_extra_put_time": float(extra_put_took),
+        }
+        if broadcasted:
+            broadcast_logits = np.asarray(
+                put_items[0][layout.logits_off : layout.logits_off + layout.max_num_reqs],
+                dtype=np.int32,
+            )
+            if self._logits_indices_cpu.shape == broadcast_logits.shape:
+                np.copyto(self._logits_indices_cpu, broadcast_logits)
+                self.last_logits_indices_cpu = self._logits_indices_cpu
+            else:
+                self.last_logits_indices_cpu = broadcast_logits
+        else:
+            self.last_logits_indices_cpu = self._logits_indices_cpu
+
+        handoff_positions_dev, handoff_ids_dev, handoff_count_dev, handoff_offset_dev = self._get_default_handoff_zeros()
+        metadata = BatchMetadata(
+            pages_tables=pages_tables_dev,
+            input_ids_buf=dp_input_ids_dev,
+            position_ids_buf=dp_position_ids_dev,
+            packed_step_i32=slab_dev,
+            step_i32_layout=layout,
+            input_token_handoff_positions=handoff_positions_dev,
+            input_token_handoff_ids=handoff_ids_dev,
+            input_token_handoff_count=handoff_count_dev,
+            input_token_handoff_offset=handoff_offset_dev,
+            pixel_values=pixel_values_dev,
+            image_grid_thw=image_grid_thw_dev,
+            pixel_values_videos=pixel_values_videos_dev,
+            video_grid_thw=video_grid_thw_dev,
+            mrope_position_ids=mrope_position_ids_dev,
+            prefill_embeds=prefill_embeds_dev,
+            prefill_embeds_mask=prefill_embeds_mask_dev,
+            visual_pos_masks=visual_pos_masks_dev,
+            deepstack_visual_embeds=deepstack_visual_embeds_dev,
+            model_side_inputs=model_side_inputs_dev,
+            cache_groups=tuple(group_metas),
+            layer_to_cache_group=self.layer_to_cache_group,
+        )
+        if not use_dp and not has_vlm_inputs:
+            self._last_fast_slab_meta = metadata
+            side_leaves = (
+                tuple(model_side_inputs_dev[name] for name in side_input_names)
+                if model_side_inputs_dev is not None
+                else ()
+            )
+            if side_leaves or group_metas:
+                self._last_fast_slab_leaves = (
+                    pages_tables_dev,
+                    slab_dev,
+                    handoff_positions_dev,
+                    handoff_ids_dev,
+                    handoff_count_dev,
+                    handoff_offset_dev,
+                    *side_leaves,
+                    *(g.pages_tables for g in group_metas),
+                )
+            else:
+                self._last_fast_slab_leaves = (
+                    pages_tables_dev,
+                    slab_dev,
+                    handoff_positions_dev,
+                    handoff_ids_dev,
+                    handoff_count_dev,
+                    handoff_offset_dev,
+                )
+        else:
+            self._last_fast_slab_meta = None
+            self._last_fast_slab_leaves = None
+        out_ids = (
+            dp_input_ids_dev
+            if dp_input_ids_dev is not None
+            else (input_ids_buf if input_ids_buf is not None else metadata.effective_input_ids)
+        )
+        out_pos = (
+            dp_position_ids_dev
+            if dp_position_ids_dev is not None
+            else (position_ids_buf if position_ids_buf is not None else metadata.effective_position_ids)
+        )
+        return (
+            metadata,
+            out_ids,
+            out_pos,
+            self._scheduled_full_placeholder_dev,
+            self._active_mask_full_placeholder_dev,
+        )
 
     def _get_zero_dev_like(self, *, namespace: str, arr: np.ndarray) -> jax.Array:
         """Get a cached zero device array with shape/dtype matching an array.
@@ -1102,6 +1950,40 @@ class BatchMetadataPreparer:
         """
         if len(cache_group_inputs) != len(self.cache_group_configs):
             raise ValueError("cache_group_inputs must contain one payload per configured cache group")
+        if getattr(self, "_use_step_i32_slab", getattr(self, "_pack_step_i32", False)):
+            return self._prepare_step_i32_slab_batch(
+                num_tokens_static=num_tokens_static,
+                scheduled_full_cpu=scheduled_full_cpu,
+                active_mask_full_cpu=active_mask_full_cpu,
+                input_ids_buf=input_ids_buf,
+                position_ids_buf=position_ids_buf,
+                token_ids_cpu=token_ids_cpu,
+                num_computed_tokens_cpu=num_computed_tokens_cpu,
+                temperature_cpu=temperature_cpu,
+                top_p_cpu=top_p_cpu,
+                top_k_cpu=top_k_cpu,
+                min_p_cpu=min_p_cpu,
+                frequency_penalties_cpu=frequency_penalties_cpu,
+                presence_penalties_cpu=presence_penalties_cpu,
+                repetition_penalties_cpu=repetition_penalties_cpu,
+                page_table_cpu=page_table_cpu,
+                padded_num_reqs_in=padded_num_reqs_in,
+                window_row_indices_cpu=window_row_indices_cpu,
+                recurrent_slot_indices_cpu=recurrent_slot_indices_cpu,
+                spec_recurrent_commit_cpu=spec_recurrent_commit_cpu,
+                page_table_version=page_table_version,
+                mrope_position_ids_cpu=mrope_position_ids_cpu,
+                prefill_embeds_cpu=prefill_embeds_cpu,
+                prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
+                visual_pos_masks_cpu=visual_pos_masks_cpu,
+                deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                model_side_inputs_cpu=model_side_inputs_cpu,
+                cache_group_inputs=cache_group_inputs,
+            )
         # Capture only public inputs, before local staging variables exist.
         group_kwargs = None
         if cache_group_inputs:
@@ -1293,6 +2175,7 @@ class BatchMetadataPreparer:
         else:
             self.last_logits_indices_cpu = self._logits_indices_cpu
 
+        handoff_positions_dev, handoff_ids_dev, handoff_count_dev, handoff_offset_dev = self._get_default_handoff_zeros()
         metadata = BatchMetadata(
             packed_qsl_seqlens=packed_qsl_seqlens_dev,
             packed_i32_padded=packed_i32_padded_dev,
@@ -1305,26 +2188,10 @@ class BatchMetadataPreparer:
             dp_request_distribution=dp_request_distribution_dev,
             dp_context_lens=dp_context_lens_dev,
             dp_recurrent_state_indices=dp_recurrent_state_indices_dev,
-            input_token_handoff_positions=self._get_zero_dev(
-                namespace="input_token_handoff_positions",
-                shape=(self.max_num_reqs,),
-                dtype=np.int32,
-            ),
-            input_token_handoff_ids=self._get_zero_dev(
-                namespace="input_token_handoff_ids",
-                shape=(self.max_num_reqs,),
-                dtype=np.int32,
-            ),
-            input_token_handoff_count=self._get_zero_dev(
-                namespace="input_token_handoff_count",
-                shape=(),
-                dtype=np.int32,
-            ),
-            input_token_handoff_offset=self._get_zero_dev(
-                namespace="input_token_handoff_offset",
-                shape=(),
-                dtype=np.int32,
-            ),
+            input_token_handoff_positions=handoff_positions_dev,
+            input_token_handoff_ids=handoff_ids_dev,
+            input_token_handoff_count=handoff_count_dev,
+            input_token_handoff_offset=handoff_offset_dev,
             slot_mapping=slot_mapping_dev if self._use_slot_mapping else None,
             num_kv_update_slices=num_kv_update_dev if self._use_slot_mapping else None,
             pixel_values=pixel_values_dev,
@@ -1339,6 +2206,8 @@ class BatchMetadataPreparer:
             model_side_inputs=model_side_inputs_dev,
             spec_recurrent_commit=spec_recurrent_commit_dev,
         )
+        self._last_fast_slab_meta = None
+        self._last_fast_slab_leaves = None
 
         result = (metadata, input_ids_buf, position_ids_buf, scheduled_full_dev, active_mask_full_dev)
         if group_kwargs is not None:
@@ -1533,6 +2402,8 @@ class BatchMetadataPreparer:
                     host_payloads_replicated=self.host_payloads_replicated,
                     cache_group_configs=self.cache_group_configs,
                     layer_to_cache_group=self.layer_to_cache_group,
+                    pack_step_i32=getattr(self, "_pack_step_i32", False),
+                    pack_v2_step_i32=getattr(self, "_pack_v2_step_i32", False),
                 )
                 self._async_group_preparer = async_preparer
             self._pending_group_result = async_preparer.prepare_batch_metadata(
@@ -1618,6 +2489,85 @@ class BatchMetadataPreparer:
         )
         host_build_took = time.time() - host_build_start
 
+        if getattr(self, "_use_step_i32_slab", getattr(self, "_pack_step_i32", False)):
+            t = int(num_tokens_static)
+            async_buffers = self._async_payload_layout[5]
+            slab_layout = self._get_step_slab_layout(t)
+            slab_np = self._pack_step_slab_np(slab_layout, async_buffers, [])
+            host_build_took = time.time() - host_build_start
+
+            device_put_start = time.time()
+            use_dp = self._uses_spmd_dp()
+            pages_entry = host_payload[_PAYLOAD_PAGE_TABLE_INDEX]
+            put_items: list[np.ndarray] = [slab_np]
+            put_shardings: list[jax.sharding.Sharding] = [self._empty_sharding]
+            dp_ids_idx = -1
+            dp_pos_idx = -1
+            if use_dp:
+                dp_ids_idx = len(put_items)
+                put_items.append(async_buffers["input_ids"][:t].copy())
+                put_shardings.append(self._input_sharding)
+                dp_pos_idx = len(put_items)
+                put_items.append(async_buffers["positions"][:t].copy())
+                put_shardings.append(self._input_sharding)
+            pages_idx = -1
+            if not isinstance(pages_entry, jax.Array):
+                pages_idx = len(put_items)
+                put_items.append(np.asarray(pages_entry).copy())
+                put_shardings.append(self._empty_sharding)
+
+            async_broadcast = False
+            if host_payload_broadcast_needed(self.host_payloads_replicated):
+                from jax.experimental import multihost_utils
+
+                if len(put_items) == 1:
+                    put_items = [multihost_utils.broadcast_one_to_all(put_items[0])]
+                else:
+                    put_items = list(multihost_utils.broadcast_one_to_all(tuple(put_items)))
+                async_broadcast = True
+            async_logits_indices_cpu = self._async_logits_indices_cpu
+            if async_broadcast:
+                broadcast_logits = np.asarray(
+                    put_items[0][slab_layout.logits_off : slab_layout.logits_off + slab_layout.max_num_reqs],
+                    dtype=np.int32,
+                )
+                if self._async_logits_indices_cpu.shape == broadcast_logits.shape:
+                    np.copyto(self._async_logits_indices_cpu, broadcast_logits)
+                else:
+                    async_logits_indices_cpu = broadcast_logits
+            put_replicated = True if async_broadcast else getattr(self, "host_payloads_replicated", None)
+            if len(put_items) == 1:
+                self._pending_transfer = (self._put_single_i32_slab(put_items[0], put_replicated=put_replicated),)
+            else:
+                all_empty = not use_dp or all(s is self._empty_sharding for s in put_shardings)
+                if all_empty:
+                    self._pending_transfer = self._put_replicated_np_items(put_items, put_replicated=put_replicated)
+                else:
+                    self._pending_transfer = put_host_payload(
+                        tuple(put_items),
+                        tuple(put_shardings),
+                        host_payloads_replicated=put_replicated,
+                    )
+            device_put_took = time.time() - device_put_start
+            self._pending_transfer_metadata = {
+                "num_tokens_static": num_tokens_static,
+                "padded_num_reqs": padded_num_reqs,
+                "page_table_version": page_table_version,
+                "rows_to_copy": rows_to_copy,
+                "host_build_time": float(host_build_took),
+                "device_put_time": float(device_put_took),
+                "logits_indices_cpu": async_logits_indices_cpu,
+                "slab_mode": True,
+                "slab_layout": slab_layout,
+                "dp_ids_idx": dp_ids_idx,
+                "dp_pos_idx": dp_pos_idx,
+                "pages_idx": pages_idx,
+                "pages_cached": pages_entry if pages_idx < 0 else None,
+                "caller_input_ids_buf": input_ids_buf,
+                "caller_position_ids_buf": position_ids_buf,
+            }
+            return
+
         device_put_start = time.time()
         async_broadcast = False
         if host_payload_broadcast_needed(self.host_payloads_replicated):
@@ -1679,6 +2629,8 @@ class BatchMetadataPreparer:
             async_preparer = getattr(self, "_async_group_preparer", None)
             if async_preparer is not None:
                 self.last_logits_indices_cpu = getattr(async_preparer, "last_logits_indices_cpu", None)
+                self._last_fast_slab_meta = getattr(async_preparer, "_last_fast_slab_meta", None)
+                self._last_fast_slab_leaves = getattr(async_preparer, "_last_fast_slab_leaves", None)
             self._pending_group_result = None
             self._pending_transfer = None
             self._pending_transfer_metadata = None
@@ -1695,6 +2647,81 @@ class BatchMetadataPreparer:
             host_build_took = float(transfer_meta.get("host_build_time", 0.0))
         except Exception:
             host_build_took = 0.0
+
+        if transfer_meta.get("slab_mode"):
+            slab_dev = self._pending_transfer[0]
+            dp_ids_idx = int(transfer_meta["dp_ids_idx"])
+            dp_pos_idx = int(transfer_meta["dp_pos_idx"])
+            pages_idx = int(transfer_meta["pages_idx"])
+            dp_ids_dev = self._pending_transfer[dp_ids_idx] if dp_ids_idx >= 0 else None
+            dp_pos_dev = self._pending_transfer[dp_pos_idx] if dp_pos_idx >= 0 else None
+            pages_tables_dev = self._pending_transfer[pages_idx] if pages_idx >= 0 else transfer_meta["pages_cached"]
+            pt_ver = transfer_meta.get("page_table_version")
+            rows_to_copy = transfer_meta.get("rows_to_copy")
+            if pt_ver is not None and rows_to_copy is not None:
+                try:
+                    self._cached_pages_tables_dev = pages_tables_dev
+                    self._cached_page_table_version = int(pt_ver)
+                    self._cached_rows_to_copy = int(rows_to_copy)
+                except Exception:
+                    pass
+            self.last_prep_stats = {
+                "prep_host_time": float(host_build_took),
+                "prep_put_time": float(device_put_took),
+                "prep_extra_put_time": 0.0,
+            }
+            self.last_logits_indices_cpu = transfer_meta.get("logits_indices_cpu", self._async_logits_indices_cpu)
+            handoff_positions_dev, handoff_ids_dev, handoff_count_dev, handoff_offset_dev = (
+                self._get_default_handoff_zeros()
+            )
+            metadata = BatchMetadata(
+                pages_tables=pages_tables_dev,
+                input_ids_buf=dp_ids_dev,
+                position_ids_buf=dp_pos_dev,
+                packed_step_i32=slab_dev,
+                step_i32_layout=transfer_meta["slab_layout"],
+                input_token_handoff_positions=handoff_positions_dev,
+                input_token_handoff_ids=handoff_ids_dev,
+                input_token_handoff_count=handoff_count_dev,
+                input_token_handoff_offset=handoff_offset_dev,
+            )
+            if dp_ids_dev is None and dp_pos_dev is None:
+                self._last_fast_slab_meta = metadata
+                self._last_fast_slab_leaves = (
+                    pages_tables_dev,
+                    slab_dev,
+                    handoff_positions_dev,
+                    handoff_ids_dev,
+                    handoff_count_dev,
+                    handoff_offset_dev,
+                )
+            else:
+                self._last_fast_slab_meta = None
+                self._last_fast_slab_leaves = None
+            caller_ids = transfer_meta["caller_input_ids_buf"]
+            caller_pos = transfer_meta["caller_position_ids_buf"]
+            out_ids = (
+                dp_ids_dev
+                if dp_ids_dev is not None
+                else (caller_ids if caller_ids is not None else metadata.effective_input_ids)
+            )
+            out_pos = (
+                dp_pos_dev
+                if dp_pos_dev is not None
+                else (caller_pos if caller_pos is not None else metadata.effective_position_ids)
+            )
+            self._pending_transfer = None
+            self._pending_transfer_metadata = None
+            return (
+                (
+                    metadata,
+                    out_ids,
+                    out_pos,
+                    self._scheduled_full_placeholder_dev,
+                    self._active_mask_full_placeholder_dev,
+                ),
+                transfer_meta,
+            )
 
         payload_idx = 0
         input_ids_buf = self._pending_transfer[payload_idx]
@@ -1759,6 +2786,7 @@ class BatchMetadataPreparer:
         }
         self.last_logits_indices_cpu = transfer_meta.get("logits_indices_cpu", self._async_logits_indices_cpu)
 
+        handoff_positions_dev, handoff_ids_dev, handoff_count_dev, handoff_offset_dev = self._get_default_handoff_zeros()
         metadata = BatchMetadata(
             packed_qsl_seqlens=packed_qsl_seqlens_dev,
             packed_i32_padded=packed_i32_padded_dev,
@@ -1771,26 +2799,10 @@ class BatchMetadataPreparer:
             dp_request_distribution=dp_request_distribution_dev,
             dp_context_lens=dp_context_lens_dev,
             dp_recurrent_state_indices=dp_recurrent_state_indices_dev,
-            input_token_handoff_positions=self._get_zero_dev(
-                namespace="input_token_handoff_positions",
-                shape=(self.max_num_reqs,),
-                dtype=np.int32,
-            ),
-            input_token_handoff_ids=self._get_zero_dev(
-                namespace="input_token_handoff_ids",
-                shape=(self.max_num_reqs,),
-                dtype=np.int32,
-            ),
-            input_token_handoff_count=self._get_zero_dev(
-                namespace="input_token_handoff_count",
-                shape=(),
-                dtype=np.int32,
-            ),
-            input_token_handoff_offset=self._get_zero_dev(
-                namespace="input_token_handoff_offset",
-                shape=(),
-                dtype=np.int32,
-            ),
+            input_token_handoff_positions=handoff_positions_dev,
+            input_token_handoff_ids=handoff_ids_dev,
+            input_token_handoff_count=handoff_count_dev,
+            input_token_handoff_offset=handoff_offset_dev,
             slot_mapping=slot_mapping_dev if self._use_slot_mapping else None,
             num_kv_update_slices=num_kv_update_dev if self._use_slot_mapping else None,
             spec_recurrent_commit=spec_recurrent_commit_dev,
@@ -1798,6 +2810,13 @@ class BatchMetadataPreparer:
 
         self._pending_transfer = None
         self._pending_transfer_metadata = None
+        self._last_fast_slab_meta = None
+        self._last_fast_slab_leaves = None
+        self._empty_sharding_devices_cache = None
+        self._empty_sharding_list = None
+        aval_cache = getattr(self, "_fast_put_aval_cache", None)
+        if aval_cache is not None:
+            aval_cache.clear()
 
         return (
             (
@@ -1867,7 +2886,7 @@ class BatchMetadataPreparer:
                 the main pool or a cache group) or that pack rows rank-major (SPMD DP).
         """
         groups = tuple(batch_metadata.cache_groups)
-        if self._use_slot_mapping or any(group.slot_mapping is not None for group in groups):
+        if self._use_slot_mapping or any(group.slot_mapping is not None or group.version == "v2" for group in groups):
             raise ValueError("Speculative window handoff needs request-distribution (v3) metadata, not a slot mapping.")
         if self._uses_spmd_dp():
             raise ValueError("Speculative window handoff does not serve rank-major SPMD DP batches.")
@@ -1879,6 +2898,17 @@ class BatchMetadataPreparer:
         last_token, accepted, drafts = (
             jax.device_put(x, self._empty_sharding) for x in (handoff.last_token, handoff.accepted, handoff.drafts)
         )
+        if batch_metadata.packed_step_i32 is not None and batch_metadata.step_i32_layout is not None:
+            delta, updated_slab = _rewrite_spec_windows_slab(
+                batch_metadata.packed_step_i32,
+                sources,
+                last_token,
+                accepted,
+                drafts,
+                layout=batch_metadata.step_i32_layout,
+                rewrite_recurrent_base=bool(handoff.rewrite_recurrent_base),
+            )
+            return batch_metadata.replace(packed_step_i32=updated_slab), delta
         recurrent_commit = batch_metadata.spec_recurrent_commit if handoff.rewrite_recurrent_base else None
         group_commits = tuple(
             group.spec_recurrent_commit if handoff.rewrite_recurrent_base else None for group in groups
@@ -1983,3 +3013,67 @@ def _rewrite_spec_windows(
         new_group_positions,
         tuple(rebase(commit) for commit in group_commits),
     )
+
+
+@partial(jax.jit, static_argnames=("layout", "rewrite_recurrent_base"))
+def _rewrite_spec_windows_slab(
+    slab: jax.Array,
+    sources: jax.Array,
+    last_token: jax.Array,
+    accepted: jax.Array,
+    drafts: jax.Array,
+    *,
+    layout: StepI32SlabLayout,
+    rewrite_recurrent_base: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """The slab-packed device half of :meth:`BatchMetadataPreparer.apply_spec_window_handoff`."""
+    rows = layout.max_num_reqs
+    t = layout.num_tokens
+    input_ids = slab[layout.ids_off : layout.ids_off + t]
+    positions = slab[layout.pos_off : layout.pos_off + t]
+    qsl = slab[layout.qsl_off : layout.qsl_off + rows + 1]
+    seq_lens_in = slab[layout.seq_off : layout.seq_off + rows]
+    num_requests = slab[layout.misc_off]
+
+    row_ids = jnp.arange(rows, dtype=jnp.int32)
+    src = sources[0, :rows]
+    fed = (row_ids < num_requests) & (src >= 0)
+    src = jnp.clip(src, 0, last_token.shape[0] - 1)
+    acc = accepted.astype(jnp.int32)[src]
+    delta = jnp.where(fed, sources[1, :rows] - acc, 0)
+
+    tok = jnp.arange(t, dtype=jnp.int32)
+    tok_row = jnp.clip(jnp.searchsorted(qsl[1:], tok, side="right"), 0, rows - 1).astype(jnp.int32)
+    live_end = qsl[jnp.clip(num_requests, 0, rows)]
+    tok_fed = (tok < live_end) & fed[tok_row]
+    j = tok - qsl[tok_row]
+    tok_src = src[tok_row]
+    window_token = jnp.where(
+        j == 0,
+        last_token.astype(jnp.int32)[tok_src],
+        drafts.astype(jnp.int32)[tok_src, jnp.clip(j - 1, 0, drafts.shape[1] - 1)],
+    )
+    ids = jnp.where(tok_fed & (j <= drafts.shape[1]), window_token.astype(input_ids.dtype), input_ids)
+    tok_delta = jnp.where(tok_fed, delta[tok_row], 0)
+    new_positions = positions - tok_delta.astype(positions.dtype)
+    seq_lens = seq_lens_in - delta
+
+    updated = slab.at[layout.ids_off : layout.ids_off + t].set(ids)
+    updated = updated.at[layout.pos_off : layout.pos_off + t].set(new_positions)
+    updated = updated.at[layout.seq_off : layout.seq_off + rows].set(seq_lens)
+
+    if rewrite_recurrent_base and layout.scom0_off >= 0:
+        query_lens = qsl[1:] - qsl[:-1]
+        before = seq_lens - query_lens
+        commit_row0 = slab[layout.scom0_off : layout.scom0_off + rows]
+        rebased = jnp.where(fed, before - acc, commit_row0)
+        updated = updated.at[layout.scom0_off : layout.scom0_off + rows].set(rebased)
+
+    for g_slice in layout.groups:
+        g_lens = slab[g_slice.ctx_off : g_slice.ctx_off + g_slice.ctx_len] - delta[: g_slice.ctx_len]
+        updated = updated.at[g_slice.ctx_off : g_slice.ctx_off + g_slice.ctx_len].set(g_lens)
+        if g_slice.pos_off >= 0:
+            g_pos = slab[g_slice.pos_off : g_slice.pos_off + t] - tok_delta.astype(slab.dtype)
+            updated = updated.at[g_slice.pos_off : g_slice.pos_off + t].set(g_pos)
+
+    return delta, updated

@@ -1511,6 +1511,154 @@ def _normalize_axis_key(axis: object | None) -> object | None:
     return axis
 
 
+def _compute_single_token_slot_maps(
+    *,
+    query_start_loc: Array,
+    num_requests: Array,
+    packed_recurrent_state_indices: Array | None,
+    packed_context_lens: Array | None,
+    seq_len: int,
+    num_pool_slots: int,
+) -> tuple[Array, Array]:
+    """Build per-token ``(token_slots, token_init)`` maps for single-token decode rows."""
+    num_rows = int(query_start_loc.shape[0]) - 1
+    row_ids = jnp.arange(num_rows, dtype=jnp.int32)
+    starts = query_start_loc[:-1]
+    lens = query_start_loc[1:] - starts
+    if packed_recurrent_state_indices is None:
+        row_slots = row_ids
+    else:
+        row_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)[:num_rows]
+    advance = (
+        (row_ids < num_requests)
+        & (lens == 1)
+        & (starts >= 0)
+        & (starts < seq_len)
+        & (row_slots >= 0)
+        & (row_slots < num_pool_slots)
+    )
+    if packed_context_lens is None:
+        has_prefix = jnp.ones((num_rows,), dtype=jnp.bool_)
+    else:
+        ctx_i = jnp.asarray(packed_context_lens, dtype=jnp.int32).reshape(-1)[:num_rows]
+        has_prefix = (ctx_i - lens) > 0
+    tok = jnp.clip(starts, 0, seq_len - 1)
+    dest = jnp.where(advance, tok, seq_len)
+    token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(row_slots, mode="drop")
+    token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
+    return token_slots, token_init
+
+
+def _precompute_single_token_slot_maps(
+    config: Qwen3NextConfig,
+    views: list | tuple | None,
+    cache_metadata: object | None,
+    *,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[Array, Array] | None:
+    """Hoist identical per-layer single-token decode slot scatters once per model step."""
+    if (
+        not is_inference_mode()
+        or not inference_mode_single_token_rows()
+        or not bool(getattr(config, "use_ragged_gdr", True))
+        or int(batch_size) != 1
+        or int(seq_len) <= 0
+        or cache_metadata is None
+        or views is None
+    ):
+        return None
+
+    packed_query_start_loc = getattr(cache_metadata, "query_start_loc", None)
+    packed_num_seqs = getattr(cache_metadata, "num_seqs", None)
+    packed_spec_recurrent_commit = getattr(cache_metadata, "spec_recurrent_commit", None)
+    if (
+        packed_query_start_loc is None
+        or getattr(packed_query_start_loc, "ndim", 0) != 1
+        or packed_num_seqs is None
+        or packed_spec_recurrent_commit is not None
+    ):
+        return None
+
+    pool_sizes = {
+        int(v.conv_state.shape[0])
+        for v in views
+        if v is not None
+        and getattr(v, "conv_state", None) is not None
+        and getattr(v, "recurrent_state", None) is not None
+    }
+    if len(pool_sizes) != 1:
+        return None
+    num_pool_slots = next(iter(pool_sizes))
+    query_start_loc = jnp.asarray(packed_query_start_loc, dtype=jnp.int32)
+    num_rows = int(query_start_loc.shape[0]) - 1
+    if num_rows <= 0 or num_pool_slots <= 0:
+        return None
+
+    num_requests = jnp.asarray(packed_num_seqs, dtype=jnp.int32).reshape(-1)[0]
+    return _compute_single_token_slot_maps(
+        query_start_loc=query_start_loc,
+        num_requests=num_requests,
+        packed_recurrent_state_indices=getattr(cache_metadata, "recurrent_state_indices", None),
+        packed_context_lens=getattr(cache_metadata, "context_lens", None),
+        seq_len=int(seq_len),
+        num_pool_slots=num_pool_slots,
+    )
+
+
+def _qwen3_next_gpu_direct_pool_eligible(
+    *,
+    ragged_gdr_op: RaggedGatedDeltaRule,
+    conv_input_dtype: jnp.dtype,
+    conv_states_dtype: jnp.dtype,
+    kernel_dtype: jnp.dtype,
+    conv_output_dtype: jnp.dtype,
+    recurrent_states_dtype: jnp.dtype,
+    num_pool_slots: int,
+    num_recurrent_pool_slots: int,
+    num_rows: int,
+) -> bool:
+    """Whether GPU TileLang ragged conv1d + ragged GDN v2 can operate directly on the full state pools.
+
+    Eliminates per-layer ``conv_states`` / ``recurrent_states`` gather+scatter on prefill
+    and mixed steps when TileLang TVM-FFI is active on GPU. Narrow recurrent pools
+    (``bf16``/``fp16``) larger than ``num_rows`` keep gather+scatter so prefill never
+    upcasts unused pool slots to float32.
+    """
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    if int(num_pool_slots) <= 0 or int(num_pool_slots) != int(num_recurrent_pool_slots):
+        return False
+    try:
+        from ejkernel.callib import has_tilelang_ffi_support
+    except Exception:
+        return False
+    if not has_tilelang_ffi_support():
+        return False
+
+    supported = (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32))
+    if any(
+        jnp.dtype(dt) not in supported
+        for dt in (conv_input_dtype, conv_states_dtype, kernel_dtype, conv_output_dtype, recurrent_states_dtype)
+    ):
+        return False
+    if jnp.dtype(recurrent_states_dtype) != jnp.dtype(jnp.float32) and int(num_pool_slots) > int(num_rows):
+        return False
+
+    gdr_meta = ragged_gdr_op.get_impl_metadata()
+    gdr_cfg = gdr_meta.get_operation_config("ragged_gated_delta_rule_v2")
+    cfg_platform = getattr(gdr_cfg, "platform", None)
+    cfg_platform_key = str(getattr(cfg_platform, "value", cfg_platform or "")).strip().lower()
+    if cfg_platform_key and cfg_platform_key not in {"auto", "jax"}:
+        platform_key = cfg_platform_key
+    else:
+        meta_platform = getattr(gdr_meta, "platform", None)
+        platform_key = str(getattr(meta_platform, "value", meta_platform or "auto")).strip().lower()
+    if platform_key not in {"", "auto", "jax", "tilelang"}:
+        return False
+    return True
+
+
 def _qwen3_next_fast_pallas_chunk_eligible(
     *,
     ragged_gdr_op: RaggedGatedDeltaRule,
@@ -2941,7 +3089,20 @@ class Qwen3NextLinearAttention(spx.Module):
             base_config=self.config,
         )
         self.gdr_op = GatedDeltaRuleOp(metadata)
-        self.ragged_gdr_op = RaggedGatedDeltaRule(metadata)
+        # Packed inference carries ``recurrent_state`` in its own storage dtype
+        # (e.g. float32 on Qwen4), so on GPU ``ragged_gdr_op`` keeps activation
+        # ``runtime_dtype=self.dtype`` (bfloat16) to run WY Tensor-Core chunked
+        # prefill while preserving FP32 recurrent state. TPU/CPU stay untouched.
+        ragged_metadata = (
+            OperationMetadata(
+                runtime_dtype=self.dtype,
+                runtime_softmax_dtype=jnp.float32,
+                base_config=self.config,
+            )
+            if jax.default_backend() in ("gpu", "cuda") and resolved_state_dtype != self.dtype
+            else metadata
+        )
+        self.ragged_gdr_op = RaggedGatedDeltaRule(ragged_metadata)
 
     @property
     def reform_param(self):
@@ -3107,6 +3268,7 @@ class Qwen3NextLinearAttention(spx.Module):
         mask_info: MaskInfo | None,
         cache_view: RecurrentCacheView | None = None,
         cache_metadata: RecurrentMetadata | None = None,
+        single_token_slot_maps: tuple[Array, Array] | None = None,
     ) -> AttentionLayerOutput:
         """Forward pass through the linear attention layer.
 
@@ -3649,30 +3811,17 @@ class Qwen3NextLinearAttention(spx.Module):
                     # eSurge's single-token decode twin: every row carries at most one token.
                     # Run the fused in-place Conv1D + SiLU + L2Norm + GDN decode kernel
                     # directly on the full state pools (zero lax.switch, zero gather/scatter).
-                    row_ids = jnp.arange(num_rows, dtype=jnp.int32)
-                    starts = query_start_loc[:-1]
-                    lens = query_start_loc[1:] - starts
-                    if packed_recurrent_state_indices is None:
-                        row_slots = row_ids
+                    if single_token_slot_maps is not None and int(single_token_slot_maps[0].shape[0]) == int(seq_len):
+                        token_slots, token_init = single_token_slot_maps
                     else:
-                        row_slots = jnp.asarray(packed_recurrent_state_indices, dtype=jnp.int32).reshape(-1)[:num_rows]
-                    advance = (
-                        (row_ids < num_requests)
-                        & (lens == 1)
-                        & (starts >= 0)
-                        & (starts < seq_len)
-                        & (row_slots >= 0)
-                        & (row_slots < num_pool_slots)
-                    )
-                    if packed_context_lens is None:
-                        has_prefix = jnp.ones((num_rows,), dtype=jnp.bool_)
-                    else:
-                        ctx_i = jnp.asarray(packed_context_lens, dtype=jnp.int32).reshape(-1)[:num_rows]
-                        has_prefix = (ctx_i - lens) > 0
-                    tok = jnp.clip(starts, 0, seq_len - 1)
-                    dest = jnp.where(advance, tok, seq_len)
-                    token_slots = jnp.full((seq_len,), -1, dtype=jnp.int32).at[dest].set(row_slots, mode="drop")
-                    token_init = jnp.zeros((seq_len,), dtype=jnp.bool_).at[dest].set(has_prefix, mode="drop")
+                        token_slots, token_init = _compute_single_token_slot_maps(
+                            query_start_loc=query_start_loc,
+                            num_requests=num_requests,
+                            packed_recurrent_state_indices=packed_recurrent_state_indices,
+                            packed_context_lens=packed_context_lens,
+                            seq_len=int(seq_len),
+                            num_pool_slots=num_pool_slots,
+                        )
 
                     gdr_metadata = self.ragged_gdr_op.get_impl_metadata()
                     gdr_mode = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
@@ -3730,7 +3879,8 @@ class Qwen3NextLinearAttention(spx.Module):
                     output = token_outputs[None, ...]
                 else:
                     # Direct-pool ragged mode avoids outer gather/scatter of the full state pools
-                    # when using the in-place chunked Pallas GDN kernel (cs in {64, 128}).
+                    # when using the in-place chunked Pallas GDN kernel (TPU, cs in {64, 128})
+                    # or in-place TileLang ragged conv1d + ragged GDN v2 (GPU).
                     if use_ragged:
                         _dp_meta = self.ragged_gdr_op.get_impl_metadata()
                         _dp_mode = self.ragged_gdr_op.get_mode(query=conv_input, BTHD=False)
@@ -3740,7 +3890,7 @@ class Qwen3NextLinearAttention(spx.Module):
                         _dp_chunk_size = int(self.config.ragged_gdr_chunk_size)
                         if _dp_chunk_size == 128 and int(seq_len) <= 64:
                             _dp_chunk_size = 64
-                        _dp_fast_pallas_eligible = _qwen3_next_fast_pallas_chunk_eligible(
+                        _dp_direct_eligible = _qwen3_next_fast_pallas_chunk_eligible(
                             ragged_gdr_op=self.ragged_gdr_op,
                             stage_mesh=_dp_mesh,
                             head_axis=_dp_head_axis,
@@ -3751,11 +3901,21 @@ class Qwen3NextLinearAttention(spx.Module):
                             chunk_size=_dp_chunk_size,
                             conv_output_dtype=conv_output_dtype,
                             recurrent_states_dtype=recurrent_states.dtype,
+                        ) or _qwen3_next_gpu_direct_pool_eligible(
+                            ragged_gdr_op=self.ragged_gdr_op,
+                            conv_input_dtype=conv_input.dtype,
+                            conv_states_dtype=conv_states.dtype,
+                            kernel_dtype=kernel.dtype,
+                            conv_output_dtype=conv_output_dtype,
+                            recurrent_states_dtype=recurrent_states.dtype,
+                            num_pool_slots=num_pool_slots,
+                            num_recurrent_pool_slots=int(recurrent_states.shape[0]),
+                            num_rows=num_rows,
                         )
                     else:
-                        _dp_fast_pallas_eligible = False
+                        _dp_direct_eligible = False
                     use_direct_pool = (
-                        _dp_fast_pallas_eligible
+                        _dp_direct_eligible
                         and packed_recurrent_state_indices is not None
                         and packed_spec_recurrent_commit is None
                         and not bool(self.config.force_recurrent_scan_prefill)
@@ -4126,6 +4286,7 @@ class Qwen3NextDecoderLayer(spx.Module):
         frequencies: Float[Array, "seq_len head_dim"] | None = None,
         shared_global_kv: tuple[Array, Array, MaskInfo | None, Array | None] | None = None,
         return_shared_kv: bool = False,
+        single_token_slot_maps: tuple[Array, Array] | None = None,
     ) -> DecoderLayerOutput | tuple[DecoderLayerOutput, tuple[Array, Array, MaskInfo | None, Array | None] | None]:
         """Forward pass through the decoder layer.
 
@@ -4175,6 +4336,7 @@ class Qwen3NextDecoderLayer(spx.Module):
                 mask_info,
                 cache_view,
                 cache_metadata,
+                single_token_slot_maps=single_token_slot_maps,
             )
 
         attn_output = attn_outputs.attention_output
@@ -4437,6 +4599,13 @@ class Qwen3NextModel(EasyDeLBaseModule):
         cache_views = views if trace_layers else None
 
         frequencies = self.frequencies
+        single_token_slot_maps = _precompute_single_token_slot_maps(
+            self.config,
+            views,
+            cache_metadata,
+            batch_size=int(hidden_states.shape[0]),
+            seq_len=int(sequence_length),
+        )
 
         loop_aux_hidden_states: tuple[Array, ...] | None = None
         if self.config.is_looped:
@@ -4454,6 +4623,7 @@ class Qwen3NextModel(EasyDeLBaseModule):
                     frequencies=frequencies,
                     shared_global_kv=shared_global_kv,
                     return_shared_kv=return_shared_kv,
+                    single_token_slot_maps=single_token_slot_maps,
                 )
 
             (
@@ -4503,6 +4673,7 @@ class Qwen3NextModel(EasyDeLBaseModule):
                         output_attentions=output_attentions,
                         output_router_logits=output_router_logits,
                         frequencies=frequencies,
+                        single_token_slot_maps=single_token_slot_maps,
                     )
                 hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
                 if output_attentions:

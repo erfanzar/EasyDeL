@@ -43,6 +43,7 @@ Building blocks:
 
 from __future__ import annotations
 
+import math
 import typing as tp
 from typing import ClassVar
 
@@ -70,7 +71,16 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.infra.utils import (
+    _save_attn_proj_fwd_policy,
+    _save_moe_up_down_fwd_policy,
+    _save_moe_up_fwd_policy,
+    _save_moe_up_proj_fwd_policy,
+    _save_ssm_fwd_policy,
+    _save_ssm_inproj_fwd_policy,
+    auto_remat,
+    blockwise_ffn,
+)
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -143,10 +153,18 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
             precision: JAX matmul precision setting.
             rngs: Random number generator state.
         """
-        time_step_limit = (
+        raw_limit = (
             (float(config.time_step_limit[0]), float(config.time_step_limit[1]))
             if config.time_step_limit is not None
             else (0.0, float("inf"))
+        )
+        # ``softplus(...)`` is already bounded in ``[0, +inf)``, so the default
+        # ``(0.0, inf)`` limit is a mathematical no-op. Passing ``None`` skips
+        # redundant ``jnp.clip`` forward/backward select ops in training and
+        # unnecessary clamp instructions in ``ragged_ssm2`` inference while
+        # preserving any non-trivial user limit verbatim.
+        time_step_limit = (
+            None if (raw_limit[0] <= 0.0 and math.isinf(raw_limit[1]) and raw_limit[1] > 0.0) else raw_limit
         )
         super().__init__(
             config=config,
@@ -175,6 +193,7 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
             time_step_max=float(config.time_step_max),
             time_step_floor=float(config.time_step_floor),
             time_step_limit=time_step_limit,
+            use_config_time_step_limit=False,
             rescale_prenorm_residual=bool(config.rescale_prenorm_residual),
             rngs=rngs,
         )
@@ -245,6 +264,7 @@ class NemotronHMLP(UngatedMLP):
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: jax.lax.PrecisionLike = None,
+        checkpoint_names: tuple[str | None, str | None, str | None, str | None] | None = None,
         *,
         rngs: spx.Rngs,
     ):
@@ -257,6 +277,8 @@ class NemotronHMLP(UngatedMLP):
             dtype: Activation compute dtype.
             param_dtype: Parameter storage dtype.
             precision: JAX matmul precision setting.
+            checkpoint_names: Optional override for ``(up, act, down, output)``
+                checkpoint target tags.
             rngs: Random number generator state.
         """
         super().__init__(
@@ -268,6 +290,7 @@ class NemotronHMLP(UngatedMLP):
             intermediate_size=intermediate_size,
             use_bias=config.mlp_bias,
             hidden_act=config.mlp_hidden_act,
+            checkpoint_names=checkpoint_names,
             rngs=rngs,
         )
 
@@ -300,6 +323,18 @@ class NemotronHTopkRouter(TopKRouter):
         self.config = config
         self.n_routed_experts = int(config.n_routed_experts)
         self.gating_dim = int(config.hidden_size)
+        # When weights and activations share bf16/fp16 storage, accumulate directly
+        # into fp32 via Tensor Core MMA (``weight_to_input``) instead of upcasting the
+        # full ``(batch, seq_len, hidden_size)`` activation tensor to fp32 in fwd/remat
+        # (bf16*bf16 products are exact in fp32 while eliminating ~1.4 GiB/layer of
+        # ``loop_convert_fusion`` traffic at 131K context). Keep ``compute_dtype``
+        # whenever router weights have higher precision than activations (e.g. fp32).
+        router_cast_mode: tp.Literal["compute_dtype", "weight_to_input"] = (
+            "weight_to_input"
+            if jnp.dtype(param_dtype) == jnp.dtype(dtype)
+            and jnp.dtype(param_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+            else "compute_dtype"
+        )
         super().__init__(
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
@@ -307,6 +342,7 @@ class NemotronHTopkRouter(TopKRouter):
             param_dtype=param_dtype,
             precision=precision,
             compute_dtype=jnp.float32,
+            input_cast_mode=router_cast_mode,
             use_score_correction_bias=True,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
@@ -434,6 +470,7 @@ class NemotronHMoE(BaseMoeModule):
                 dtype=dtype,
                 param_dtype=param_dtype,
                 precision=precision,
+                checkpoint_names=("moe_shared_up", "mlp_act", "mlp_down", "mlp_output"),
                 rngs=rngs,
             )
         else:
@@ -637,7 +674,7 @@ class NemotronHBlock(spx.Module):
         else:
             raise ValueError(f"Unsupported Nemotron-H block_type {self.block_type!r} at layer {self.layer_idx}.")
 
-    def forward(
+    def _forward_impl(
         self,
         hidden_states: Array,
         mask_info: MaskInfo | None,
@@ -655,21 +692,7 @@ class NemotronHBlock(spx.Module):
         output_attentions: bool = False,
         output_router_logits: bool = False,
     ) -> DecoderLayerOutput:
-        """Apply pre-norm, the block's single mixer, and residual addition.
-
-        Args:
-            hidden_states: Input activations ``(batch, seq_len, hidden_size)``.
-            mask_info: Mask / packing metadata.
-            position_ids: Token positions ``(batch, seq_len)``.
-            mode: EasyDeL runtime mode (train/prefill/decode).
-            cache_view: Per-layer cache view (``None`` for stateless MLP/MoE blocks).
-            cache_metadata: Runtime cache/eSurge metadata.
-            output_attentions: Whether to return attention probabilities on attention blocks.
-            output_router_logits: Whether to return router logits on MoE blocks.
-
-        Returns:
-            :class:`DecoderLayerOutput` with updated hidden states and optional cache/diagnostics.
-        """
+        """Apply pre-norm, the block's single mixer, and residual addition."""
         residual = hidden_states
         hidden_states = self.norm(hidden_states)
         if self.residual_in_fp32:
@@ -728,6 +751,322 @@ class NemotronHBlock(spx.Module):
             attention_weight=attention_weight,
             router_logits=router_logits,
             cache_view=updated_cache_view,
+        )
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Apply pre-norm, the block's single mixer, and residual addition.
+
+        Args:
+            hidden_states: Input activations ``(batch, seq_len, hidden_size)``.
+            mask_info: Mask / packing metadata.
+            position_ids: Token positions ``(batch, seq_len)``.
+            mode: EasyDeL runtime mode (train/prefill/decode).
+            cache_view: Per-layer cache view (``None`` for stateless MLP/MoE blocks).
+            cache_metadata: Runtime cache/eSurge metadata.
+            output_attentions: Whether to return attention probabilities on attention blocks.
+            output_router_logits: Whether to return router logits on MoE blocks.
+
+        Returns:
+            :class:`DecoderLayerOutput` with updated hidden states and optional cache/diagnostics.
+        """
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematNothingBlock(NemotronHBlock):
+    """Non-attention :class:`NemotronHBlock` specialization rematted with ``nothing_saveable``."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under ``nothing_saveable`` remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematAttnFwdBlock(NemotronHBlock):
+    """Attention :class:`NemotronHBlock` specialization rematted with ``save_attn_fwd``."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under ``save_attn_fwd`` remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematSsmFwdBlock(NemotronHBlock):
+    """Mamba-2 :class:`NemotronHBlock` specialization saving chunked SSM-2 forward outputs/states."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under SSM-2 forward remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematMoeUpFwdBlock(NemotronHBlock):
+    """MoE :class:`NemotronHBlock` specialization saving routed up-projection GMM outputs."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under MoE up-projection remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematAttnProjFwdBlock(NemotronHBlock):
+    """Attention :class:`NemotronHBlock` specialization saving attention outputs/LSE and QKV projections."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under attention + QKV projection remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematMoeUpProjFwdBlock(NemotronHBlock):
+    """MoE :class:`NemotronHBlock` specialization saving routed and shared-expert up projections."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under routed + shared MoE up-projection remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematSsmInProjFwdBlock(NemotronHBlock):
+    """Mamba-2 :class:`NemotronHBlock` specialization saving SSM-2 fwd plus ``in_proj`` split residuals."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under SSM-2 + ``in_proj`` forward remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematMoeUpDownFwdBlock(NemotronHBlock):
+    """MoE :class:`NemotronHBlock` specialization saving routed up- and down-projection GMM outputs."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under routed MoE up + down GMM remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
         )
 
 
@@ -809,17 +1148,101 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                 rngs=rngs,
             )
 
-        remat_block = auto_remat(
-            NemotronHBlock,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
+        gc_policy = config.gradient_checkpointing
+        gc_policy_name = gc_policy.value if hasattr(gc_policy, "value") else gc_policy
+        remat_ssm_inproj_block = None
+        remat_moe_up_down_block = None
+        if gc_policy_name in (
+            "save_attn_fwd",
+            "save_attn_ssm_fwd",
+            "save_attn_ssm_moe_fwd",
+            "save_attn_ssm_moe_proj_fwd",
+            "save_attn_ssm_inproj_moe_fwd",
+            "save_attn_ssm_moe_down_fwd",
+        ):
+            remat_nothing_block = auto_remat(
+                _NemotronHRematNothingBlock,
+                policy="nothing_saveable",
+            )
+            remat_attn_block = (
+                auto_remat(_NemotronHRematAttnProjFwdBlock, policy=_save_attn_proj_fwd_policy)
+                if gc_policy_name
+                in ("save_attn_ssm_moe_proj_fwd", "save_attn_ssm_inproj_moe_fwd", "save_attn_ssm_moe_down_fwd")
+                else auto_remat(_NemotronHRematAttnFwdBlock, policy="save_attn_fwd")
+            )
+            remat_ssm_block = (
+                auto_remat(_NemotronHRematSsmFwdBlock, policy=_save_ssm_fwd_policy)
+                if gc_policy_name
+                in (
+                    "save_attn_ssm_fwd",
+                    "save_attn_ssm_moe_fwd",
+                    "save_attn_ssm_moe_proj_fwd",
+                    "save_attn_ssm_inproj_moe_fwd",
+                    "save_attn_ssm_moe_down_fwd",
+                )
+                else remat_nothing_block
+            )
+            if gc_policy_name == "save_attn_ssm_inproj_moe_fwd":
+                remat_ssm_inproj_block = auto_remat(
+                    _NemotronHRematSsmInProjFwdBlock,
+                    policy=_save_ssm_inproj_fwd_policy,
+                )
+            if gc_policy_name == "save_attn_ssm_moe_proj_fwd":
+                remat_moe_block = auto_remat(_NemotronHRematMoeUpProjFwdBlock, policy=_save_moe_up_proj_fwd_policy)
+            elif gc_policy_name in (
+                "save_attn_ssm_moe_fwd",
+                "save_attn_ssm_inproj_moe_fwd",
+                "save_attn_ssm_moe_down_fwd",
+            ):
+                remat_moe_block = auto_remat(_NemotronHRematMoeUpFwdBlock, policy=_save_moe_up_fwd_policy)
+                if gc_policy_name == "save_attn_ssm_moe_down_fwd":
+                    remat_moe_up_down_block = auto_remat(
+                        _NemotronHRematMoeUpDownFwdBlock,
+                        policy=_save_moe_up_down_fwd_policy,
+                    )
+            else:
+                remat_moe_block = remat_nothing_block
+            block_cls_by_type = {
+                "full_attention": remat_attn_block,
+                "linear_attention": remat_ssm_block,
+                "moe": remat_moe_block,
+                "mlp": remat_nothing_block,
+            }
+        else:
+            remat_block = auto_remat(
+                NemotronHBlock,
+                policy=gc_policy,
+                save_names=config.gradient_checkpointing_targets,
+                exclude_names=config.gradient_checkpointing_targets,
+            )
+            block_cls_by_type = {
+                "full_attention": remat_block,
+                "linear_attention": remat_block,
+                "moe": remat_block,
+                "mlp": remat_block,
+            }
+
         self.layers = nn.ModuleList([])
+        mamba_ordinal = 0
+        moe_ordinal = 0
         for layer_idx in range(config.num_hidden_layers):
+            block_type = config.layers_block_type[layer_idx]
+            block_cls = block_cls_by_type[block_type]
+            if block_type == "linear_attention":
+                # 14 of 23 Mamba-2 layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 2, 3})
+                # = +35.22 GiB plus +6.75 GiB for 6x attn_qkv -> ~242.8 / 251.6 GiB on B300 @ 131K.
+                if remat_ssm_inproj_block is not None and (mamba_ordinal % 5) in (0, 2, 3):
+                    block_cls = remat_ssm_inproj_block
+                mamba_ordinal += 1
+            elif block_type == "moe":
+                # 9 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 3})
+                # = +35.44 GiB plus +6.75 GiB for 6x attn_qkv -> ~243.0 / 251.6 GiB on B300 @ 131K.
+                if remat_moe_up_down_block is not None and (moe_ordinal % 5) in (0, 3):
+                    block_cls = remat_moe_up_down_block
+                moe_ordinal += 1
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
                 self.layers.append(
-                    remat_block(
+                    block_cls(
                         config=config,
                         layer_idx=layer_idx,
                         dtype=dtype,

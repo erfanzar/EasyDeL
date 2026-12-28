@@ -257,19 +257,198 @@ def test_chunked_matches_unchunked_outputs_and_grads(candidate_dims, ring, chunk
     max_abs_diff = float(jnp.max(jnp.abs(out_chunked - out_single)))
     assert max_abs_diff < TOL, f"chunked forward diverges on {candidate_dims} chunk={chunk}: {max_abs_diff:.3e}"
 
-    def loss(block, xin):
-        out, _ = block(xin)
+    gdef_s, state_s = spx.export(single)
+    gdef_c, state_c = spx.export(chunked)
+
+    def loss_with_params(gdef, st, xin):
+        out, _ = spx.bind(gdef, st)(xin)
         return jnp.sum(out * out)
 
     with single.config.mesh:
-        grad_single = jax.grad(lambda xin: loss(single, xin))(x)
+        grad_state_single, grad_single = jax.grad(
+            lambda st, xin: loss_with_params(gdef_s, st, xin), argnums=(0, 1), allow_int=True
+        )(state_s, x)
     with chunked.config.mesh:
-        grad_chunked = jax.grad(lambda xin: loss(chunked, xin))(x)
+        grad_state_chunked, grad_chunked = jax.grad(
+            lambda st, xin: loss_with_params(gdef_c, st, xin), argnums=(0, 1), allow_int=True
+        )(state_c, x)
 
     assert grad_chunked.shape == grad_single.shape
     assert bool(jnp.all(jnp.isfinite(grad_chunked)))
     grad_diff = float(jnp.max(jnp.abs(grad_chunked - grad_single)))
     assert grad_diff < TOL, f"chunked input-grad diverges on {candidate_dims} chunk={chunk}: {grad_diff:.3e}"
+
+    for leaf_s, leaf_c in zip(
+        jax.tree_util.tree_leaves(grad_state_single),
+        jax.tree_util.tree_leaves(grad_state_chunked),
+        strict=True,
+    ):
+        if not jnp.issubdtype(jnp.asarray(leaf_s).dtype, jnp.inexact):
+            continue
+        assert leaf_c.shape == leaf_s.shape
+        assert bool(jnp.all(jnp.isfinite(leaf_c)))
+        pdiff = float(jnp.max(jnp.abs(leaf_c - leaf_s)))
+        assert pdiff < TOL, f"chunked param-grad diverges on {candidate_dims} chunk={chunk}: {pdiff:.3e}"
+
+
+def test_stacked_remat_chunked_layers_do_not_hoist_zero_init_copies():
+    """Stacked rematted chunked MoE layers must not hoist ENTRY copies across layers.
+
+    With unanchored ``jax.lax.scan``, XLA ``HloCSE`` + ``CopyInsertion`` merge
+    zero-initialized ``while``-loop accumulators across layers and hoist copies
+    to ``ENTRY``, blowing up HBM linearly with layer count. ``_anchored_chunk_map``
+    must produce zero hoisted array copies in ``ENTRY`` and exactly ``2 * L``
+    chunk loops (1 forward + 1 backward per layer).
+    """
+    import re
+
+    dims = _ep1_mesh_dims()
+    num_layers = 4
+    blocks = [
+        _build_gptoss_block(sharding_axis_dims=dims, ring=False, moe_chunk_size=4, seed=10 + i)
+        for i in range(num_layers)
+    ]
+    gdefs, states = zip(*(spx.export(b) for b in blocks), strict=True)
+    x = _input()
+
+    def loss(sts, xin):
+        h = xin
+        for gdef, st in zip(gdefs, sts, strict=True):
+
+            def _layer(st_l, h_l, _gdef=gdef):
+                out_l, _ = spx.bind(_gdef, st_l)(h_l)
+                return h_l + out_l
+
+            h = jax.checkpoint(_layer, policy=jax.checkpoint_policies.nothing_saveable)(st, h)
+        return jnp.sum(h * h)
+
+    with blocks[0].config.mesh, jax.checking_leaks():
+        lowered = jax.jit(jax.grad(loss, argnums=(0, 1), allow_int=True)).lower(states, x)
+        compiled = lowered.compile()
+        grad_states, grad_x = compiled(states, x)
+
+    assert grad_x.shape == x.shape
+    assert bool(jnp.all(jnp.isfinite(grad_x)))
+    for leaf in jax.tree_util.tree_leaves(grad_states):
+        if jnp.issubdtype(jnp.asarray(leaf).dtype, jnp.inexact):
+            assert bool(jnp.all(jnp.isfinite(leaf)))
+
+    # Check chunk while-loop count in lowered StableHLO before backend-specific
+    # small-trip-count unrolling (XLA:GPU unrolls 2-iteration test while loops),
+    # and check post-optimization compiled HLO for zero hoisted ENTRY copies.
+    mlir_text = lowered.as_text("stablehlo")
+    assert mlir_text.count("stablehlo.while(") == 2 * num_layers, (
+        f"expected {2 * num_layers} while loops (1 fwd + 1 bwd per layer), found {mlir_text.count('stablehlo.while(')}"
+    )
+
+    hlo = compiled.as_text()
+    m_entry = re.search(r"ENTRY .*?\{(.*?)\n\}", hlo, re.S)
+    assert m_entry is not None
+    entry_body = m_entry.group(1)
+    hoisted_copies = re.findall(r"=\s*(?:bf16|f16|f32)\[[^\]]+\]\s+copy\(", entry_body)
+    assert len(hoisted_copies) == 0, f"expected 0 hoisted ENTRY copies, found {len(hoisted_copies)}"
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize(
+    ("dims", "ring", "ep_carries_batch", "num_layers", "allow_int"),
+    [
+        pytest.param((1, 1, 4, 1, 2, 1), False, False, 4, True, id="4L-noring-ep1-allow-int"),
+        pytest.param((1, 1, 4, 1, 2, 1), False, False, 4, False, id="4L-noring-ep1-disallow-int"),
+        pytest.param((1, 1, 2, 2, 2, 1), True, False, 2, True, id="2L-ring-ep2"),
+        pytest.param((1, 1, 2, 2, 2, 1), False, False, 2, True, id="2L-nonring-ep2"),
+        pytest.param((1, 1, 1, 4, 2, 1), False, True, 2, True, id="2L-ep-carries-batch"),
+    ],
+)
+def test_stacked_remat_chunked_layers_aot_lowering_has_no_leaked_consts(
+    dims,
+    ring,
+    ep_carries_batch,
+    num_layers,
+    allow_int,
+):
+    """AOT ``trace().lower()`` of stacked rematted chunked MoE layers must have zero leaked tracers.
+
+    Pure abstract tracing/lowering check (no compilation or array execution):
+    verifies that ``_anchored_chunk_map`` hoists non-differentiable tracers such
+    as ``expert_shard_id`` and ``group_starts``/``group_ends`` instead of leaking
+    them into ``traced._consts``, which previously caused a ``+1`` input-count
+    mismatch per MoE layer in ``lower().compile()``.
+    """
+    _require_fake_mesh()
+    from easydel.modules.gpt_oss.gpt_oss_configuration import GptOssConfig
+    from easydel.modules.gpt_oss.modeling_gpt_oss import GptOssMLP
+
+    configs = []
+    gdefs = []
+    states_sds = []
+    for i in range(num_layers):
+        config = GptOssConfig(
+            hidden_size=32,
+            intermediate_size=32,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=8,
+            num_local_experts=8,
+            num_experts_per_tok=2,
+            moe_method="fused_moe",
+            moe_force_xla_gmm=True,
+            sharding_axis_dims=dims,
+            sharding_axis_names=AXIS_NAMES,
+            scan_layers=False,
+        )
+        config.add_basic_configurations(
+            use_ring_of_experts=ring,
+            fsdp_is_ep_bound=False,
+            sp_is_ep_bound=False,
+            moe_chunk_size=4,
+            moe_ep_carries_batch=ep_carries_batch,
+        )
+        mod_abs = spx.eval_shape(
+            lambda c=config, s=10 + i: GptOssMLP(config=c, dtype=jnp.float32, param_dtype=jnp.float32, rngs=spx.Rngs(s))
+        )
+        gdef, st_sds = spx.export(mod_abs)
+        configs.append(config)
+        gdefs.append(gdef)
+        states_sds.append(st_sds)
+
+    x_sds = jax.ShapeDtypeStruct((8, 4, 32), jnp.float32)
+
+    def loss(sts, xin):
+        h = xin
+        for gdef, st in zip(gdefs, sts, strict=True):
+
+            def _layer(st_l, h_l, _gdef=gdef):
+                out_l, _ = spx.bind(_gdef, st_l)(h_l)
+                return h_l + out_l
+
+            h = jax.checkpoint(_layer, policy=jax.checkpoint_policies.nothing_saveable)(st, h)
+        return jnp.sum(h * h)
+
+    with configs[0].mesh, jax.checking_leaks():
+        traced = jax.jit(jax.grad(loss, argnums=(0, 1), allow_int=allow_int)).trace(tuple(states_sds), x_sds)
+        lowered = traced.lower()
+
+    all_in_avals = lowered._lowering.compile_args["all_args_info"].in_avals
+    const_args = lowered._lowering.const_args
+    assert len(traced._consts) == 0, f"leaked tracers in traced._consts: {traced._consts!r}"
+    assert len(all_in_avals) == len(const_args) + lowered.in_tree.num_leaves, (
+        f"AOT input-count mismatch: compiled for {len(all_in_avals)} inputs, "
+        f"called with {len(const_args)} const_args + {lowered.in_tree.num_leaves} user args"
+    )
+    mlir_text = lowered.as_text("stablehlo")
+    # In the standard path unpermute lives inside _anchored_chunk_map, so DCE drops
+    # the forward chunk loop from remat2 (exact 2 * L while loops). In ep_carries_batch,
+    # unpermute lives outside _anchored_chunk_map and needs `combined` for d_weights
+    # under nothing_saveable (3 * L while loops: fwd + remat-fwd + bwd).
+    expected_whiles = 3 * num_layers if ep_carries_batch else 2 * num_layers
+    assert mlir_text.count("stablehlo.while(") == expected_whiles, (
+        f"expected {expected_whiles} chunk while loops in StableHLO, found {mlir_text.count('stablehlo.while(')}"
+    )
+    assert mlir_text.count("stablehlo.optimization_barrier") >= expected_whiles, (
+        "expected anchored optimization_barrier for every forward/backward chunk loop"
+    )
 
 
 def test_chunked_nonring_ep2_traces():

@@ -498,6 +498,33 @@ class FlexibleAttentionModule(spx.Module):
                 requires_cache=self._requires_cache,
             )
 
+        def _maybe_route_gpu_sdpa_attention(callable_attn: tp.Any) -> tp.Any:
+            if dropout_prob_final > 0.0 or is_paged:
+                return callable_attn
+            if jax.default_backend() != "gpu":
+                return callable_attn
+            if AttentionMechanisms.SDPA.value not in _impl_names(callable_attn):
+                return callable_attn
+            if query_states is None or value_states is None:
+                return callable_attn
+            has_soft_cap = logits_soft_cap is not None and logits_soft_cap != 0.0
+            has_sinks = softmax_aux is not None
+            has_asymmetric_dims = query_states.shape[-1] != value_states.shape[-1]
+            if not (has_soft_cap or has_sinks or has_asymmetric_dims):
+                return callable_attn
+            has_custom_bias = bias is not None or (
+                mask_info is None and init_bias is not None and not getattr(init_bias, "_is_trivial_zero_bias", False)
+            )
+            if has_custom_bias or cum_seqlens_q is not None or cum_seqlens_k is not None:
+                return callable_attn
+            return resolve_operation(
+                AttentionMechanisms.BLOCKSPARSE.value,
+                self.config,
+                runtime_dtype=getattr(self.metadata, "runtime_dtype", None),
+                runtime_softmax_dtype=getattr(self.metadata, "runtime_softmax_dtype", None),
+                requires_cache=getattr(self, "_requires_cache", None),
+            )
+
         def _call_attention(callable_attn: tp.Any, input_kwargs: dict[str, tp.Any]) -> AttentionOutput:
             call_kwargs = dict(input_kwargs)
             valid_queries = None
@@ -578,7 +605,9 @@ class FlexibleAttentionModule(spx.Module):
                 callable_attn = self.impl_decode if self.impl_decode is not None else self.impl
             else:
                 callable_attn = self.impl
-            output = _call_attention(_maybe_route_varlen_multihost_tpu_attention(callable_attn), input_dict)
+            callable_attn = _maybe_route_varlen_multihost_tpu_attention(callable_attn)
+            callable_attn = _maybe_route_gpu_sdpa_attention(callable_attn)
+            output = _call_attention(callable_attn, input_dict)
 
         target_dtype: jnp.dtype = compute_dtype if compute_dtype is not None else self.impl.metadata.runtime_dtype
 
@@ -938,6 +967,7 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
             def init_attention_bias() -> Float[JArray, "batch 1 query_length initial_key_length"]:
                 return jnp.zeros((batch_size, 1, query_length, initial_key_length), dtype=dtype_for_bias)
 
+            init_attention_bias._is_trivial_zero_bias = True  # type: ignore[attr-defined]
             return key, value, mask_info, init_attention_bias, cache_view, cache_metadata  # pyright: ignore[reportReturnType]
 
         if is_shared_prefix_view(cache_view):
@@ -1041,6 +1071,8 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
                 return jnp.zeros((query.shape[0], 1, query_length, key.shape[1]), dtype=dtype_self)
             return mask_info.create_bias(dtype_self)
 
+        if mask_info is None:
+            init_attention_bias._is_trivial_zero_bias = True  # type: ignore[attr-defined]
         return key, value, mask_info, init_attention_bias, cache_view, cache_metadata  # pyright: ignore[reportReturnType]
 
     def shard_attention_prod(

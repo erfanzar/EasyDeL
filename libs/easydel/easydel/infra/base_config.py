@@ -1161,7 +1161,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.platform = getattr(
             self,
             "platform",
-            platform if platform is not None else ("triton" if resolved_backend == "gpu" else "jax"),
+            platform if platform is not None else "jax",
         )
         self._sync_axis_policy_and_partition_axis(provided["axis_policy"], provided["partition_axis"], smart=False)
 

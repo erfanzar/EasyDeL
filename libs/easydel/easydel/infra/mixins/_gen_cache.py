@@ -215,6 +215,43 @@ def _detect_mla_attention_mix(model: tp.Any, text_config: tp.Any = None) -> tupl
     return has_mla, has_non_mla
 
 
+_CHUNKED_LOCAL_MODEL_TYPES = frozenset({"llama4", "llama4_text"})
+
+
+def _detect_chunked_local_attention(model: tp.Any, text_config: tp.Any = None) -> bool:
+    """Return whether ``model`` or its config uses chunked local attention (e.g. Llama-4)."""
+    from easydel.infra.utils import AttnMaskType
+
+    for cfg in (text_config, getattr(model, "config", None)):
+        if cfg is None:
+            continue
+        model_type = str(getattr(cfg, "model_type", "") or "").strip().lower()
+        if model_type in _CHUNKED_LOCAL_MODEL_TYPES:
+            return True
+        chunk_size = getattr(cfg, "attention_chunk_size", None)
+        if chunk_size is not None:
+            try:
+                if int(chunk_size) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        for attr in ("effective_layer_types", "layer_types"):
+            layer_types = getattr(cfg, attr, None)
+            if isinstance(layer_types, (list, tuple)):
+                if any(str(lt).strip().lower() in ("chunked_attention", "chunk") for lt in layer_types):
+                    return True
+        get_mask_details = getattr(cfg, "get_mask_details", None)
+        if callable(get_mask_details):
+            try:
+                details = get_mask_details()
+            except Exception:
+                details = None
+            if isinstance(details, dict):
+                if any(getattr(detail, "mask_type", None) == AttnMaskType.CHUNK for detail in details.values()):
+                    return True
+    return False
+
+
 def _detect_relative_bias_attention(model: tp.Any, text_config: tp.Any = None) -> bool:
     """Return whether ``model`` or its config uses relative-bias attention."""
     for cfg in (text_config, getattr(model, "config", None)):

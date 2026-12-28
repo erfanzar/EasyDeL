@@ -308,6 +308,7 @@ class SequenceBuffer:
         self.presence_penalties_reqs: set[str] = set()
         self.repetition_penalties_reqs: set[str] = set()
         self.has_allowed_token_ids: set[str] = set()
+        self.sampling_constraints_reqs: set[str] = set()
 
         self.min_tokens: dict[int, tuple[int, set[int]]] = {}
         self.generator_seeds: dict[int, int] = {}
@@ -607,6 +608,7 @@ class SequenceBuffer:
             self.presence_penalties_reqs,
             self.repetition_penalties_reqs,
             self.has_allowed_token_ids,
+            self.sampling_constraints_reqs,
         ]:
             req_set.discard(req_id)
 
@@ -977,6 +979,13 @@ class SequenceBuffer:
         if sampling_params.bad_words_token_ids:
             self.bad_words_token_ids[req_index] = sampling_params.bad_words_token_ids
 
+        if (
+            sampling_params.logit_bias
+            or sampling_params.allowed_token_ids is not None
+            or sampling_params.bad_words_token_ids
+        ):
+            self.sampling_constraints_reqs.add(req_id)
+
     def _set_allowed_token_ids(self, req_id: str, req_index: int, allowed_token_ids: list[int]) -> None:
         """Set the allowed token IDs for a request.
 
@@ -1139,6 +1148,7 @@ class SequenceBuffer:
             self.presence_penalties_reqs,
             self.repetition_penalties_reqs,
             self.has_allowed_token_ids,
+            self.sampling_constraints_reqs,
         ]:
             req_set.clear()
 

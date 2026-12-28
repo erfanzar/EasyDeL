@@ -93,5 +93,13 @@ def test_decode_steps_run_the_request_bucket_program(model, max_num_seqs):
 
     decode = [(tokens, reqs) for tokens, reqs, decode_only in calls if decode_only]
     assert len(decode) >= max_num_seqs // 2
-    # (tokens, requests) equal is the bucket the decode-layout program is traced for.
-    assert set(decode) == {(bucket, bucket)}
+    if jax.default_backend() == "gpu":
+        # GPU compiles sub-16 decode buckets (1, 4, 8, ...) alongside the request bucket,
+        # so shrinking decode batches step down cleanly instead of padding B=1..8 up to 16.
+        assert (bucket, bucket) in set(decode)
+        assert all(
+            reqs == bucket and tokens <= bucket and tokens in runner.num_tokens_paddings for tokens, reqs in decode
+        )
+    else:
+        # (tokens, requests) equal is the bucket the decode-layout program is traced for.
+        assert set(decode) == {(bucket, bucket)}

@@ -917,13 +917,21 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
         performer_config = config
         if self.attention_type == "mla":
             mla_mech = config.mla_attn_mechanism
-            if mla_mech is not None and str(getattr(mla_mech, "value", mla_mech)).lower() != "auto":
-                attn_mechanism = mla_mech
+            mla_mech_str = None if mla_mech is None else str(getattr(mla_mech, "value", mla_mech)).lower()
+            base_mech = getattr(config, "attn_mechanism", None)
+            base_mech_str = None if base_mech is None else str(getattr(base_mech, "value", base_mech)).lower()
             performer_config = copy.copy(config)
             if (mla_attn_dtype := getattr(config, "mla_attn_dtype", None)) is not None:
                 performer_config.attn_dtype = mla_attn_dtype
             if (mla_attn_softmax_dtype := getattr(config, "mla_attn_softmax_dtype", None)) is not None:
                 performer_config.attn_softmax_dtype = mla_attn_softmax_dtype
+            if mla_mech_str is not None and mla_mech_str != "auto":
+                attn_mechanism = mla_mech
+            elif jax.default_backend() == "gpu" and base_mech_str in (None, "auto"):
+                attn_mechanism = AttentionMechanisms.BLOCKSPARSE
+                if getattr(config, "mla_attn_dtype", None) is None:
+                    _, runtime_dtype = get_optimal_config()
+                    performer_config.attn_dtype = runtime_dtype
         softmax_scale = self._mla_softmax_scale(config) if self.attention_type == "mla" else self.head_dim**-0.5
         return FlexibleAttentionModule(
             rngs=rngs,
@@ -1393,9 +1401,14 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             w_k = kv_b_weight[:, :, : self.qk_nope_head_dim]
             w_v = kv_b_weight[:, :, self.qk_nope_head_dim :]
 
-            q_absorbed = jnp.einsum("bnsd,and->bnsa", q_nope.astype(jnp.float32), w_k.astype(jnp.float32)).astype(
-                q_nope.dtype
-            )
+            absorb_dtype = q_nope.dtype if jnp.dtype(q_nope.dtype).itemsize >= 2 else jnp.float32
+            q_absorbed = jnp.einsum(
+                "bnsd,and->bnsa",
+                q_nope.astype(absorb_dtype),
+                w_k.astype(absorb_dtype),
+                precision=self.precision,
+                preferred_element_type=jnp.float32,
+            ).astype(q_nope.dtype)
             mla_queries_nope = q_absorbed.transpose(0, 2, 1, 3)
             mla_queries_pe = q_pe.transpose(0, 2, 1, 3)
             mla_keys_pe = k_pe[:, 0, :, :]
@@ -1431,9 +1444,14 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 output_attentions=output_attentions,
             )
             attn_out = attentions.attention_outputs.reshape(bsz * q_len, self.num_heads, self.kv_lora_rank)
-            attn_out = jnp.einsum("tna,anh->tnh", attn_out.astype(jnp.float32), w_v.astype(jnp.float32)).astype(
-                attn_out.dtype
-            )
+            absorb_v_dtype = attn_out.dtype if jnp.dtype(attn_out.dtype).itemsize >= 2 else jnp.float32
+            attn_out = jnp.einsum(
+                "tna,anh->tnh",
+                attn_out.astype(absorb_v_dtype),
+                w_v.astype(absorb_v_dtype),
+                precision=self.precision,
+                preferred_element_type=jnp.float32,
+            ).astype(attn_out.dtype)
             attn_output = attn_out.reshape(bsz, q_len, -1)
         else:
             query_states = jnp.zeros((bsz, self.num_heads, q_len, self.q_head_dim), q_pe.dtype)

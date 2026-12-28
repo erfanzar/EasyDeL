@@ -76,9 +76,45 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
         cum_seqlens_q: Int[Array, "batch"] | None = None,  # noqa: F821
         cum_seqlens_k: Int[Array, "batch"] | None = None,  # noqa: F821
         compute_dtype: jnp.dtype | None = None,
+        logits_soft_cap: float | None = None,
+        softmax_aux: Float[Array, "..."] | None = None,
         **ignore,
     ) -> AttentionOutput:
         """Run scaled dot-product attention via ``ejkernel.modules.scaled_dot_product_attention``."""
+        has_soft_cap = logits_soft_cap is not None and logits_soft_cap != 0.0
+        has_sinks = softmax_aux is not None
+        has_asymmetric_dims = query.shape[-1] != value.shape[-1]
+        has_custom_bias = bias is not None or (
+            mask_info is None and init_bias is not None and not getattr(init_bias, "_is_trivial_zero_bias", False)
+        )
+        if (
+            jax.default_backend() == "gpu"
+            and (has_soft_cap or has_sinks or has_asymmetric_dims)
+            and not has_custom_bias
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+        ):
+            blocksparse = OperationRegistry.create("blocksparse", self.metadata)
+            result = blocksparse(
+                query=query,
+                key=key,
+                value=value,
+                mask_info=mask_info,
+                softmax_aux=softmax_aux,
+                logits_soft_cap=logits_soft_cap,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                sliding_window=sliding_window,
+                compute_dtype=compute_dtype,
+                **ignore,
+            )
+            if compute_dtype is not None and result.attention_outputs.dtype != compute_dtype:
+                result = AttentionOutput(
+                    attention_weights=result.attention_weights,
+                    attention_outputs=result.attention_outputs.astype(compute_dtype),
+                    cache_view=result.cache_view,
+                )
+            return result
         del ignore
         scale = softmax_scale if softmax_scale is not None else query.shape[-1] ** -0.5
         dtype = compute_dtype or self.metadata.runtime_dtype or query.dtype
@@ -90,7 +126,16 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
             sliding_window = None
 
         shardings = self.metadata.get_shardings(model_mode, layout="bthd")
-        bias_computed = init_bias() if (mask_info is None and bias is None and init_bias is not None) else bias
+        bias_computed = (
+            init_bias()
+            if (
+                mask_info is None
+                and bias is None
+                and init_bias is not None
+                and not getattr(init_bias, "_is_trivial_zero_bias", False)
+            )
+            else bias
+        )
         q_cast, k_cast, v_cast = query.astype(dtype), key.astype(dtype), value.astype(dtype)
         bias_cast = bias_computed.astype(dtype) if bias_computed is not None else None
 
@@ -105,22 +150,68 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
             mask_info, query_spec=query_sharding, key_spec=key_sharding, layout="bthd"
         )
 
-        attn = scaled_dot_product_attention(
-            q_cast,
-            k_cast,
-            v_cast,
-            bias_cast,
-            cum_seqlens_q,
-            cum_seqlens_k,
-            mask_info=mask_info,
-            softmax_scale=scale,
-            causal=causal_computed,
-            sliding_window=sliding_window,
-            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
-            mesh=self.metadata.mesh,
-            in_specs=(query_sharding, key_sharding, value_sharding, bias_sharding, cum_q_sharding, cum_k_sharding),
-            out_specs=output_sharding,
+        use_native_cudnn_gspmd = (
+            jax.default_backend() == "gpu"
+            and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and bias_cast is None
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+            and query_sharding[1] is None
+            and key_sharding[1] is None
+            and value_sharding[1] is None
+            and (
+                mask_info is None
+                or (
+                    mask_info._attention_mask is None
+                    and getattr(mask_info, "all_valid", False)
+                    and not mask_info.causal_mask_baked_in
+                    and not mask_info.sliding_window_baked_in
+                    and not mask_info.chunked_mask_baked_in
+                    and not mask_info.token_type_ids_baked_in
+                )
+            )
         )
+        if use_native_cudnn_gspmd:
+            q_cast = with_sharding_constraint(arr=q_cast, sharding=query_sharding, mesh=self.metadata.mesh)
+            k_cast = with_sharding_constraint(arr=k_cast, sharding=key_sharding, mesh=self.metadata.mesh)
+            v_cast = with_sharding_constraint(arr=v_cast, sharding=value_sharding, mesh=self.metadata.mesh)
+            attn = scaled_dot_product_attention(
+                q_cast,
+                k_cast,
+                v_cast,
+                None,
+                None,
+                None,
+                mask_info=None,
+                softmax_scale=scale,
+                causal=causal_computed,
+                sliding_window=sliding_window,
+                platform=None,
+            )
+        else:
+            attn = scaled_dot_product_attention(
+                q_cast,
+                k_cast,
+                v_cast,
+                bias_cast,
+                cum_seqlens_q,
+                cum_seqlens_k,
+                mask_info=mask_info,
+                softmax_scale=scale,
+                causal=causal_computed,
+                sliding_window=sliding_window,
+                platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
+                mesh=self.metadata.mesh,
+                in_specs=(
+                    query_sharding,
+                    key_sharding,
+                    value_sharding,
+                    bias_sharding,
+                    cum_q_sharding,
+                    cum_k_sharding,
+                ),
+                out_specs=output_sharding,
+            )
         return AttentionOutput(
             attention_weights=None,
             attention_outputs=with_sharding_constraint(arr=attn, sharding=shardings.output, mesh=self.metadata.mesh),

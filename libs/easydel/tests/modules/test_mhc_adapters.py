@@ -247,14 +247,16 @@ def test_fused_coefficients_flag_reaches_adapter_and_preserves_math_and_leaves(f
 
 @pytest.mark.cpu_ok
 def test_fused_coefficients_default_follows_the_backend():
-    """``hc_use_fused_coefficients=None`` (the default) takes the packed kernels on TPU only; a bool is kept."""
+    """``hc_use_fused_coefficients=None`` (the default) uses fused kernels on TPU and TileLang-enabled GPU."""
     from easydel.layers.residual import ManifoldHyperConnectionConfig
+    from easydel.layers.residual._manifold import _gpu_tilelang_available
     from easydel.modules.deepseek_v4.deepseek_v4_configuration import DeepseekV4Config
 
+    expected_default = (jax.default_backend() == "tpu") or _gpu_tilelang_available()
     for config_type in (Glm5NextTextConfig, DeepseekV4Config):
         assert config_type(hidden_size=5).hc_use_fused_coefficients is None
         resolved = ManifoldHyperConnectionConfig.from_model_config(config_type(hidden_size=5))
-        assert resolved.use_fused_coefficients is (jax.default_backend() == "tpu")
+        assert resolved.use_fused_coefficients is expected_default
         for value in (False, True):
             config = config_type(hidden_size=5, hc_use_fused_coefficients=value)
             assert ManifoldHyperConnectionConfig.from_model_config(config).use_fused_coefficients is value

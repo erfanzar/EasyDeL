@@ -62,6 +62,22 @@ def _identity(x: jax.Array) -> jax.Array:
     return x
 
 
+def _scatter_rows_drop_in_place(table: jax.Array, idx: jax.Array, values: jax.Array) -> jax.Array:
+    """Update ``table[idx] = values`` with ``mode="drop"``, keeping XLA GPU in-place aliasing at ``T == 1``.
+
+    For a 1-row scatter on a reshaped (bitcast) page buffer, XLA GPU lowers ``scatter`` into
+    ``fused_dynamic_update_slice`` which fails input-output buffer aliasing and copies the full
+    multi-GB page table on every step (34.541 GB temp allocation on B300 GLM-5.3-Flash at bucket=1
+    vs 0.131 GB at bucket=4). Appending a single out-of-bounds sentinel row (dropped by ``mode="drop"``)
+    keeps XLA on the in-place ``fused_scatter`` path with bit-identical outputs.
+    """
+    if jax.default_backend() in ("gpu", "cuda") and int(idx.shape[0]) == 1:
+        oob = jnp.full((1,), int(table.shape[0]), dtype=idx.dtype)
+        idx = jnp.concatenate([idx, oob], axis=0)
+        values = jnp.concatenate([values, values], axis=0)
+    return table.at[idx].set(values, mode="drop")
+
+
 def _token_rope_interleaved(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
     """Interleaved (even/odd pair) RoPE with half-width ``cos`` / ``sin`` of shape ``[batch, seq, rope_dim // 2]``.
 
@@ -100,18 +116,19 @@ def _run_pool_topk(kernel_mesh, *args, constrain_heads=None, **kwargs) -> jax.Ar
     from easydel.utils.helpers import check_bool_flag
 
     xla = _paged_pool_topk_impl("xla")
-    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or jax.default_backend() != "tpu":
+    backend = jax.default_backend()
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or backend not in ("tpu", "gpu"):
         return xla(*args, **kwargs)
-    pallas = _paged_pool_topk_impl("pallas")
+    accel = _paged_pool_topk_impl("pallas" if backend == "tpu" else "auto")
     ambient = jax.sharding.get_abstract_mesh()
     if not ambient.empty and ambient.manual_axes:
         auto = [n for n in ambient.axis_names if n not in ambient.manual_axes and ambient.shape[n] > 1]
-        return (xla if auto else pallas)(*args, **kwargs)
+        return (xla if auto else accel)(*args, **kwargs)
     mesh = getattr(kernel_mesh, "jax_mesh", kernel_mesh)
     if mesh is None:
-        return (pallas if jax.device_count() == 1 else xla)(*args, **kwargs)
+        return (accel if jax.device_count() == 1 else xla)(*args, **kwargs)
     if mesh.size == 1:
-        return pallas(*args, **kwargs)
+        return accel(*args, **kwargs)
     rep = PartitionSpec()
     # args: (query [T,H,D], head_weights [T,H], pool_pages, block_tables, seq_ids [T], num_pools [T]).
     # Rows are independent, so split them over every mesh device: each device scores only its
@@ -132,7 +149,7 @@ def _run_pool_topk(kernel_mesh, *args, constrain_heads=None, **kwargs) -> jax.Ar
         in_specs = (rep,) * len(args)
         out_specs = rep
     return jax.shard_map(
-        lambda *a: pallas(*a, **kwargs),
+        lambda *a: accel(*a, **kwargs),
         mesh=mesh,
         in_specs=in_specs,
         out_specs=out_specs,
@@ -255,7 +272,7 @@ _REPLICATED_POOL_UPDATE_MAX_TOKENS = 64
 
 def _pool_topk_row_mesh(kernel_mesh, total_tokens: int):
     """The mesh :func:`_run_pool_topk` splits the fused top-k's rows over, or ``None`` when it does not split them."""
-    if jax.default_backend() != "tpu":
+    if jax.default_backend() not in ("tpu", "gpu"):
         return None
     ambient = jax.sharding.get_abstract_mesh()
     if not ambient.empty and ambient.manual_axes:
@@ -306,26 +323,29 @@ def _pool_page_update(
     pools_per_page = page_size // kpool
     dim = int(flat_pools.shape[-1])
 
-    def physical_row(token_pos: jax.Array, seq_ids: jax.Array) -> jax.Array:
-        logical = jnp.clip(token_pos // page_size, 0, pages_per_seq - 1)
-        return block_tables[seq_ids, logical] * page_size + token_pos % page_size
+    safe_pos = jnp.maximum(pos, 0)
+    logical_page = jnp.clip(safe_pos // page_size, 0, pages_per_seq - 1)
+    phys_page = block_tables[seq, logical_page]
+    in_page = safe_pos % page_size
 
-    dst = jnp.where(valid, physical_row(jnp.maximum(pos, 0), seq), int(flat_tokens.shape[0]))
-    flat_tokens = pages_c(flat_tokens.at[dst].set(current, mode="drop"))
+    dst = jnp.where(valid, phys_page * page_size + in_page, int(flat_tokens.shape[0]))
+    flat_tokens = pages_c(_scatter_rows_drop_in_place(flat_tokens, dst, current))
 
-    # Members of a pool share a page.
+    # Members of a completing pool share ``phys_page`` (``page_size % kpool == 0``), so one
+    # page-table lookup suffices for the token write, the ``kpool`` member gather, and the
+    # pool summary write (avoiding ``kpool + 1`` redundant ``block_tables`` gathers per token).
     completes = valid & ((pos + 1) % kpool == 0)
-    member_pos = jnp.maximum(pos - (kpool - 1), 0)[:, None] + jnp.arange(kpool, dtype=jnp.int32)[None]
-    members = flat_tokens[physical_row(member_pos, seq[:, None])]  # [T, kpool, 2D]
+    pool_in_page = in_page // kpool
+    pool_base = phys_page * page_size + pool_in_page * kpool
+    members = flat_tokens[pool_base[:, None] + jnp.arange(kpool, dtype=jnp.int32)[None]]  # [T, kpool, 2D]
     member_keys = members[..., :dim].astype(key_dtype)
     member_gates = members[..., dim:].astype(key_dtype).astype(jnp.float32)
     probabilities = jax.nn.softmax(member_gates + ape[None], axis=1)
     summary = jnp.sum(probabilities * member_keys.astype(jnp.float32), axis=1).astype(key_dtype)
 
-    pool_page = block_tables[seq, jnp.clip(jnp.maximum(pos, 0) // page_size, 0, pages_per_seq - 1)]
-    pool_dst = pool_page * pools_per_page + (jnp.maximum(pos, 0) % page_size) // kpool
+    pool_dst = phys_page * pools_per_page + pool_in_page
     pool_dst = jnp.where(completes, pool_dst, int(flat_pools.shape[0]))
-    flat_pools = pages_c(flat_pools.at[pool_dst].set(rows_c(summary.astype(flat_pools.dtype)), mode="drop"))
+    flat_pools = pages_c(_scatter_rows_drop_in_place(flat_pools, pool_dst, rows_c(summary.astype(flat_pools.dtype))))
     return flat_tokens, flat_pools
 
 
@@ -420,11 +440,39 @@ def _pool_page_update_by_page(
     return token_pages.reshape(num_pages * page_size, packed_dim), pool_pages.reshape(num_pages * pools_per_page, dim)
 
 
-def _pool_select_core(
-    query: jax.Array,
+def _validate_paged_pool_args(
+    indexer: SparseIndexer,
+    token_pages: jax.Array | None,
+    pool_pages: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+) -> tuple[int, int, int, jax.Array]:
+    """Validate shapes and config for paged k-pool indexer operations."""
+    config = indexer.config
+    if config.kind != "pool":
+        raise ValueError("paged_pool_select requires a kind='pool' indexer.")
+    kpool = int(config.kpool_size)
+    dim = int(indexer.head_dim)
+    num_pages, pools_per_page, pool_dim = pool_pages.shape
+    if pool_dim != dim:
+        raise ValueError(f"pool_pages last dim must be index_head_dim={dim}, got {pool_dim}.")
+    if token_pages is not None:
+        tok_pages, page_size, packed_dim = token_pages.shape
+        if packed_dim != 2 * dim:
+            raise ValueError(f"token_pages last dim must be 2*index_head_dim={2 * dim}, got {packed_dim}.")
+        if page_size % kpool:
+            raise ValueError(f"page_size ({page_size}) must be a multiple of kpool ({kpool}).")
+        if (tok_pages, page_size // kpool, dim) != (num_pages, pools_per_page, pool_dim):
+            raise ValueError(f"pool_pages must be {(tok_pages, page_size // kpool, dim)}, got {pool_pages.shape}.")
+    qsl = jnp.asarray(query_start_loc, jnp.int32)
+    if qsl.ndim == 1 and block_tables.ndim != 2:
+        raise ValueError("block_tables must be [num_seqs, pages_per_seq].")
+    return kpool, dim, int(num_pages), qsl
+
+
+def _pool_update_core(
     key: jax.Array,
     gate: jax.Array,
-    head_weights: jax.Array,
     ape: jax.Array,
     token_pages: jax.Array,
     pool_pages: jax.Array,
@@ -434,21 +482,15 @@ def _pool_select_core(
     num_seqs: jax.Array,
     *,
     kpool: int,
-    select_k: int,
-    sm_scale: float,
-    relu: bool,
-    precision: tp.Any,
-    chunk: int,
     rows_c: tp.Callable[[jax.Array], jax.Array],
     pages_c: tp.Callable[[jax.Array], jax.Array],
     kernel_mesh: object | None,
-    heads_c: tp.Callable[[jax.Array], jax.Array] | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Page update + pool selection for one set of 1-D ragged metadata (a whole batch or one DP rank)."""
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Update token and pool pages for one set of 1-D ragged metadata."""
     num_pages, page_size, packed_dim = token_pages.shape
     dim = packed_dim // 2
     pools_per_page = page_size // kpool
-    total_tokens = int(query.shape[0])
+    total_tokens = int(key.shape[0])
 
     seq, pos, valid = paged_token_layout(kv_lens, query_start_loc, num_seqs, total_tokens)
     # Every device writes the whole step into its replica of the pages. Pinned replicated, the layout is computed on
@@ -493,6 +535,43 @@ def _pool_select_core(
     else:
         flat_tokens, flat_pools = update(*operands, rows_c=rows_c, pages_c=pages_c)
 
+    return (
+        pages_c(flat_tokens.reshape(token_pages.shape)),
+        pages_c(flat_pools.reshape(pool_pages.shape)),
+        seq,
+        pos,
+        valid,
+    )
+
+
+def _pool_score_and_select_core(
+    query: jax.Array,
+    head_weights: jax.Array,
+    pool_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    kpool: int,
+    select_k: int,
+    sm_scale: float,
+    relu: bool,
+    precision: tp.Any,
+    chunk: int,
+    rows_c: tp.Callable[[jax.Array], jax.Array],
+    kernel_mesh: object | None,
+    heads_c: tp.Callable[[jax.Array], jax.Array] | None = None,
+    layout: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+) -> jax.Array:
+    """Exact pool top-k + tail selection over already-updated ``pool_pages``."""
+    total_tokens = int(query.shape[0])
+    if layout is None:
+        seq, pos, valid = paged_token_layout(kv_lens, query_start_loc, num_seqs, total_tokens)
+        seq, pos, valid = rows_c(seq), rows_c(pos), rows_c(valid)
+    else:
+        seq, pos, valid = layout
+
     # 3) Exact top-k over each token's complete pools through the page table, one fused
     #    pass on TPU (ejkernel ``paged_pool_topk``), the running-top-k loop elsewhere.
     num_complete = jnp.where(valid, (pos + 1) // kpool, 0)
@@ -503,7 +582,7 @@ def _pool_select_core(
         kernel_mesh,
         query,
         head_weights,
-        flat_pools.reshape(pool_pages.shape),
+        pool_pages,
         block_tables,
         seq,
         num_complete,
@@ -515,15 +594,261 @@ def _pool_select_core(
         pool_chunk=chunk,
     )
 
-    # 4) The incomplete tail pool is always attended (select_tail).
+    # 4) The incomplete tail pool is always attended (select_tail). Both ``best_ids``
+    #    (via ``num_complete = where(valid, ..., 0)``) and ``tail`` (via ``has_tail = valid & ...``)
+    #    already emit ``int32(-1)`` for every invalid row.
     has_tail = valid & ((pos + 1) % kpool != 0)
-    tail = jnp.where(has_tail, (pos + 1) // kpool, -1)[:, None]
-    selected = jnp.concatenate([best_ids, tail], axis=-1)
-    selected = jnp.where(valid[:, None], selected, -1).astype(jnp.int32)
-    return (
-        jax.lax.stop_gradient(selected),
-        pages_c(flat_tokens.reshape(token_pages.shape)),
-        pages_c(flat_pools.reshape(pool_pages.shape)),
+    tail = jnp.where(has_tail, (pos + 1) // kpool, jnp.int32(-1))[:, None]
+    selected = jnp.concatenate([best_ids.astype(jnp.int32), tail], axis=-1)
+    return jax.lax.stop_gradient(selected)
+
+
+def _pool_select_core(
+    query: jax.Array,
+    key: jax.Array,
+    gate: jax.Array,
+    head_weights: jax.Array,
+    ape: jax.Array,
+    token_pages: jax.Array,
+    pool_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    kpool: int,
+    select_k: int,
+    sm_scale: float,
+    relu: bool,
+    precision: tp.Any,
+    chunk: int,
+    rows_c: tp.Callable[[jax.Array], jax.Array],
+    pages_c: tp.Callable[[jax.Array], jax.Array],
+    kernel_mesh: object | None,
+    heads_c: tp.Callable[[jax.Array], jax.Array] | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Page update + pool selection for one set of 1-D ragged metadata (a whole batch or one DP rank)."""
+    updated_tokens, updated_pools, seq, pos, valid = _pool_update_core(
+        key,
+        gate,
+        ape,
+        token_pages,
+        pool_pages,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        num_seqs,
+        kpool=kpool,
+        rows_c=rows_c,
+        pages_c=pages_c,
+        kernel_mesh=kernel_mesh,
+    )
+    selected = _pool_score_and_select_core(
+        query,
+        head_weights,
+        updated_pools,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        num_seqs,
+        kpool=kpool,
+        select_k=select_k,
+        sm_scale=sm_scale,
+        relu=relu,
+        precision=precision,
+        chunk=chunk,
+        rows_c=rows_c,
+        kernel_mesh=kernel_mesh,
+        heads_c=heads_c,
+        layout=(seq, pos, valid),
+    )
+    return selected, updated_tokens, updated_pools
+
+
+def paged_pool_update(
+    indexer: SparseIndexer,
+    hidden_states: jax.Array,
+    token_pages: jax.Array,
+    pool_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    constrain_rows: tp.Callable[[jax.Array], jax.Array] | None = None,
+    constrain_pages: tp.Callable[[jax.Array], jax.Array] | None = None,
+    kernel_mesh: object | None = None,
+    dp_sharding: tuple[tp.Any, tp.Any] | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Update paged ``token_pages`` and ``pool_pages`` without running query projections or top-k."""
+    kpool, _dim, num_pages, qsl = _validate_paged_pool_args(
+        indexer, token_pages, pool_pages, block_tables, query_start_loc
+    )
+    total_tokens = int(hidden_states.shape[0])
+    key = indexer.k_norm(indexer.wk(hidden_states[None]))[0]
+    gate = jnp.einsum(
+        "bsh,gh->bsg",
+        hidden_states[None].astype(jnp.float32),
+        indexer.index_kpool_compress_gate.value.astype(jnp.float32),
+        precision=indexer.precision,
+    )[0]
+    ape = indexer.index_kpool_compress_ape.value.astype(jnp.float32)
+
+    if qsl.ndim == 1:
+        updated_tokens, updated_pools, _, _, _ = _pool_update_core(
+            key,
+            gate,
+            ape,
+            token_pages,
+            pool_pages,
+            block_tables,
+            kv_lens,
+            qsl,
+            num_seqs,
+            kpool=kpool,
+            rows_c=constrain_rows or _identity,
+            pages_c=constrain_pages or _identity,
+            kernel_mesh=kernel_mesh,
+        )
+        return updated_tokens, updated_pools
+
+    mesh, names, dp = _dp_setup(
+        dp_sharding, total_tokens=total_tokens, num_rows=int(jnp.size(kv_lens)), num_pages=num_pages
+    )
+
+    def per_rank(k, g, ape_, tok, pool, tables, lens, qsl_, nseq):
+        local_kv, local_tables, local_qsl, local_num = _dp_rank_local(
+            lens, tables, qsl_, nseq, axis_names=names, dp_size=dp, local_num_pages=int(tok.shape[0])
+        )
+        updated_tokens, updated_pools, _, _, _ = _pool_update_core(
+            k,
+            g,
+            ape_,
+            tok,
+            pool,
+            local_tables,
+            local_kv,
+            local_qsl,
+            local_num,
+            kpool=kpool,
+            rows_c=_identity,
+            pages_c=_identity,
+            kernel_mesh=None,
+        )
+        return updated_tokens, updated_pools
+
+    row, rep = PartitionSpec(names), PartitionSpec()
+    return jax.shard_map(
+        per_rank,
+        mesh=mesh,
+        in_specs=(row, row, rep, row, row, rep, rep, rep, rep),
+        out_specs=(row, row),
+        check_vma=False,
+    )(
+        key,
+        gate,
+        ape,
+        token_pages,
+        pool_pages,
+        jnp.asarray(block_tables, jnp.int32),
+        jnp.asarray(kv_lens, jnp.int32),
+        qsl,
+        jnp.asarray(num_seqs, jnp.int32),
+    )
+
+
+def paged_pool_score_and_select(
+    indexer: SparseIndexer,
+    hidden_states: jax.Array,
+    q_resid: jax.Array | None,
+    pool_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    pool_chunk: int = 1024,
+    constrain_rows: tp.Callable[[jax.Array], jax.Array] | None = None,
+    kernel_mesh: object | None = None,
+    dp_sharding: tuple[tp.Any, tp.Any] | None = None,
+    constrain_heads: tp.Callable[[jax.Array], jax.Array] | None = None,
+) -> jax.Array:
+    """Project indexer queries/weights and select pools from already-updated ``pool_pages``."""
+    config = indexer.config
+    kpool, dim, num_pages, qsl = _validate_paged_pool_args(indexer, None, pool_pages, block_tables, query_start_loc)
+    total_tokens = int(hidden_states.shape[0])
+
+    if config.query_source == "q_lora":
+        if q_resid is None:
+            raise ValueError("IndexerConfig.query_source='q_lora' requires q_resid.")
+        q_input = q_resid
+    else:
+        q_input = hidden_states
+    query = indexer.wq_b(q_input[None]).reshape(total_tokens, indexer.n_heads, dim)
+    if config.head_reduction == "uniform":
+        head_weights = jnp.ones(query.shape[:2], jnp.float32)
+    else:
+        head_weights = indexer.weights_proj(hidden_states).astype(jnp.float32) * (indexer.n_heads**-0.5)
+
+    score_core = functools.partial(
+        _pool_score_and_select_core,
+        kpool=kpool,
+        select_k=int(config.index_topk) // kpool,
+        sm_scale=float(indexer.softmax_scale),
+        relu=config.score_activation == "relu",
+        precision=indexer.precision if indexer.precision is not None else jax.lax.Precision.HIGHEST,
+        chunk=max(1, int(pool_chunk)),
+    )
+
+    if qsl.ndim == 1:
+        return score_core(
+            query,
+            head_weights,
+            pool_pages,
+            block_tables,
+            kv_lens,
+            qsl,
+            num_seqs,
+            rows_c=constrain_rows or _identity,
+            kernel_mesh=kernel_mesh,
+            heads_c=constrain_heads,
+        )
+
+    mesh, names, dp = _dp_setup(
+        dp_sharding, total_tokens=total_tokens, num_rows=int(jnp.size(kv_lens)), num_pages=num_pages
+    )
+
+    def per_rank(q, w, pool, tables, lens, qsl_, nseq):
+        local_kv, local_tables, local_qsl, local_num = _dp_rank_local(
+            lens, tables, qsl_, nseq, axis_names=names, dp_size=dp, local_num_pages=int(pool.shape[0])
+        )
+        return score_core(
+            q,
+            w,
+            pool,
+            local_tables,
+            local_kv,
+            local_qsl,
+            local_num,
+            rows_c=_identity,
+            kernel_mesh=None,
+        )
+
+    row, rep = PartitionSpec(names), PartitionSpec()
+    return jax.shard_map(
+        per_rank,
+        mesh=mesh,
+        in_specs=(row, row, row, rep, rep, rep, rep),
+        out_specs=row,
+        check_vma=False,
+    )(
+        query,
+        head_weights,
+        pool_pages,
+        jnp.asarray(block_tables, jnp.int32),
+        jnp.asarray(kv_lens, jnp.int32),
+        qsl,
+        jnp.asarray(num_seqs, jnp.int32),
     )
 
 
@@ -586,21 +911,9 @@ def paged_pool_select(
             metadata without a usable ``dp_sharding``.
     """
     config = indexer.config
-    if config.kind != "pool":
-        raise ValueError("paged_pool_select requires a kind='pool' indexer.")
-    kpool = int(config.kpool_size)
-    dim = int(indexer.head_dim)
-    num_pages, page_size, packed_dim = token_pages.shape
-    if packed_dim != 2 * dim:
-        raise ValueError(f"token_pages last dim must be 2*index_head_dim={2 * dim}, got {packed_dim}.")
-    if page_size % kpool:
-        raise ValueError(f"page_size ({page_size}) must be a multiple of kpool ({kpool}).")
-    pools_per_page = page_size // kpool
-    if pool_pages.shape != (num_pages, pools_per_page, dim):
-        raise ValueError(f"pool_pages must be {(num_pages, pools_per_page, dim)}, got {pool_pages.shape}.")
-    qsl = jnp.asarray(query_start_loc, jnp.int32)
-    if qsl.ndim == 1 and block_tables.ndim != 2:
-        raise ValueError("block_tables must be [num_seqs, pages_per_seq].")
+    kpool, _dim, num_pages, qsl = _validate_paged_pool_args(
+        indexer, token_pages, pool_pages, block_tables, query_start_loc
+    )
     total_tokens = int(hidden_states.shape[0])
 
     # Projections run outside any per-rank map so tensor-parallel weights stay auto-partitioned.
@@ -801,11 +1114,35 @@ def _slot_chunk_scores(
 ) -> jax.Array:
     """``sum_h w[b, s, h] * act(sm_scale * <q[b, s, h], k[b, c]>)`` as fp32 ``[B, S, C]``.
 
-    Heads accumulate in a ``fori_loop`` so no ``[B, S, H, C]`` intermediate exists (training rows can number in the
-    tens of thousands; the head axis would multiply the chunk memory by ``H``).
+    Heads accumulate in a ``fori_loop`` on TPU so no ``[B, S, H, C]`` intermediate exists (training rows can number in
+    the tens of thousands; the head axis would multiply the chunk memory by ``H``). On GPU, vectorized head chunks
+    (capped at 32 MB fp32) avoid ``fori_loop`` ``WhileThunk`` D2H host syncs.
     """
     batch, seq, heads, _ = query.shape
     keys = chunk_keys.astype(jnp.float32)
+    chunk_entries = int(keys.shape[1])
+    is_gpu = jax.default_backend() in ("gpu", "cuda")
+    if is_gpu and precision is None:
+        # Match ``paged_pool_select``: prevent GPU fp32 einsum from dropping to 10-bit TF32 on prefill.
+        precision = jax.lax.Precision.HIGHEST
+
+    if is_gpu and heads <= 64:
+        max_elems = 8_388_608
+        per_head_elems = max(1, batch * seq * chunk_entries)
+        head_chunk = max(1, min(heads, max_elems // per_head_elems))
+        if head_chunk >= heads:
+            s = jnp.einsum("bshd,bcd->bshc", query, keys, precision=precision) * sm_scale
+            if relu:
+                s = jax.nn.relu(s)
+            return jnp.sum(s * head_weights[..., None], axis=2)
+        acc = jnp.zeros((batch, seq, chunk_entries), jnp.float32)
+        for h0 in range(0, heads, head_chunk):
+            h1 = min(h0 + head_chunk, heads)
+            s = jnp.einsum("bshd,bcd->bshc", query[:, :, h0:h1, :], keys, precision=precision) * sm_scale
+            if relu:
+                s = jax.nn.relu(s)
+            acc = acc + jnp.sum(s * head_weights[:, :, h0:h1, None], axis=2)
+        return acc
 
     def head(h, acc):
         qh = jax.lax.dynamic_index_in_dim(query, h, axis=2, keepdims=False)
@@ -815,7 +1152,7 @@ def _slot_chunk_scores(
             s = jax.nn.relu(s)
         return acc + s * wh[..., None]
 
-    init = jnp.zeros((batch, seq, keys.shape[1]), jnp.float32)
+    init = jnp.zeros((batch, seq, chunk_entries), jnp.float32)
     return jax.lax.fori_loop(0, heads, head, init)
 
 
@@ -910,7 +1247,10 @@ def running_entry_topk(
         jnp.full((batch, seq, width), -jnp.inf, jnp.float32),
         jnp.full((batch, seq, width), -1, jnp.int32),
     )
-    _, best_vals, best_ids = jax.lax.while_loop(lambda cr: cr[0] < num_chunks, body, init)
+    if entries <= c:
+        _, best_vals, best_ids = body(init)
+    else:
+        _, best_vals, best_ids = jax.lax.while_loop(lambda cr: cr[0] < num_chunks, body, init)
     ids = jnp.sort(jnp.where(best_vals > -jnp.inf, best_ids, big), axis=-1)
     return jax.lax.stop_gradient(jnp.where(ids == big, -1, ids).astype(jnp.int32))
 
@@ -1016,7 +1356,20 @@ def bounded_block_max_topk(
     kb = min(int(topk_blocks), num_blocks)
     if kb == 0 or seq == 0:
         return jnp.full((batch, seq, kb), -1, jnp.int32)
+    if num_blocks <= kb:
+        # Every reachable block fits inside the top-k block budget: no block can be
+        # excluded, so scoring and top-k are vacuous (exact for all finite inputs).
+        lens = jnp.clip(num_reachable.astype(jnp.int32), 0, entries)
+        n_reach_blocks = (lens + block_size - 1) // block_size
+        block_ids = jnp.arange(num_blocks, dtype=jnp.int32)
+        ids = jnp.where(block_ids < n_reach_blocks[..., None], block_ids, -1)
+        return jax.lax.stop_gradient(ids.astype(jnp.int32))
+    is_gpu = jax.default_backend() in ("gpu", "cuda")
     cb = max(1, min(int(chunk_blocks), num_blocks))
+    if is_gpu and seq <= 64 and num_blocks <= 1024 and batch * seq * num_blocks * block_size <= 8_388_608:
+        # Decode & bounded prefill blocks on GPU (<= 32 MB fp32 scores): score all blocks in one
+        # branchless pass to avoid device-predicated jax.lax.while_loop D2H cuStreamSynchronize stalls.
+        cb = num_blocks
     span = cb * block_size
     padded = -(-entries // span) * span
     if padded != entries:
@@ -1050,7 +1403,16 @@ def bounded_block_max_topk(
         jnp.full((batch, seq, kb), -jnp.inf, jnp.float32),
         jnp.full((batch, seq, kb), -1, jnp.int32),
     )
-    _, best_vals, best_ids = jax.lax.while_loop(lambda c: c[0] < num_chunks, body, init)
+    total_chunks = -(-num_blocks // cb)
+    if num_blocks <= cb:
+        _, best_vals, best_ids = body(init)
+    elif is_gpu and seq <= 64 and total_chunks <= 16 and batch * seq * span <= 8_388_608:
+        carry = init
+        for _ in range(total_chunks):
+            carry = body(carry)
+        _, best_vals, best_ids = carry
+    else:
+        _, best_vals, best_ids = jax.lax.while_loop(lambda c: c[0] < num_chunks, body, init)
     big = jnp.iinfo(jnp.int32).max
     ids = jnp.sort(jnp.where(best_vals > -jnp.inf, best_ids, big), axis=-1)
     return jax.lax.stop_gradient(jnp.where(ids == big, -1, ids).astype(jnp.int32))
@@ -1143,9 +1505,73 @@ def bounded_candidate_entry_topk(
 # ---------------------------------------------------------------------------------------
 
 
-def _token_select_core(
-    query: jax.Array,
+def _resolve_token_rope(
+    indexer: TokenIndexer,
+    frequencies: jax.Array | None,
+    dim: int,
+) -> tuple[int, tp.Callable | None, jax.Array]:
+    """Resolve ``(rope_dim, rope_fn, freq)`` for paged token indexer RoPE."""
+    rope_dim, rope_fn = 0, None
+    freq = jnp.zeros((1, 2), jnp.float32)
+    if frequencies is not None:
+        freq = frequencies.value if hasattr(frequencies, "value") else frequencies
+        freq = jnp.asarray(freq)
+        rope_dim = min(int(indexer.indexer_config.rope_dim), dim, (int(freq.shape[-1]) // 2) * 2)
+        rope_dim -= rope_dim % 2
+        rope_fn = _token_rope_interleaved if indexer.indexer_rope_interleave else _token_rope_split
+    return int(rope_dim), rope_fn, freq
+
+
+def _token_update_core(
     key: jax.Array,
+    freq: jax.Array,
+    token_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    rope_dim: int,
+    rope_fn: tp.Callable | None,
+    rows_c: tp.Callable[[jax.Array], jax.Array],
+    pages_c: tp.Callable[[jax.Array], jax.Array],
+    return_rope_tables: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array] | None]
+):
+    """Rotate and scatter current token keys into ``token_pages``."""
+    num_pages, page_size, dim = token_pages.shape
+    pages_per_seq = int(block_tables.shape[1])
+    total_tokens = int(key.shape[0])
+
+    seq, pos, valid = paged_token_layout(kv_lens, query_start_loc, num_seqs, total_tokens)
+
+    rope_tables: tuple[jax.Array, jax.Array] | None = None
+    if rope_dim > 0:
+        # RoPE at the position the token is written to (derived from the page layout).
+        rope_pos = jnp.clip(pos, 0, int(freq.shape[0]) - 1)
+        cos, sin = jnp.split(freq[rope_pos], 2, axis=-1)  # [T, half]
+        cos, sin = cos[None, :, : rope_dim // 2], sin[None, :, : rope_dim // 2]
+        rope_tables = (cos, sin)
+        k_pe = rope_fn(key[None, :, None, :rope_dim], cos, sin)[0, :, 0]
+        key = jnp.concatenate([k_pe, key[..., rope_dim:]], axis=-1)
+
+    def physical_row(token_pos: jax.Array, seq_ids: jax.Array) -> jax.Array:
+        logical = jnp.clip(token_pos // page_size, 0, pages_per_seq - 1)
+        return block_tables[seq_ids, logical] * page_size + token_pos % page_size
+
+    flat = pages_c(token_pages.reshape(num_pages * page_size, dim))
+    dst = jnp.where(valid, physical_row(jnp.maximum(pos, 0), seq), num_pages * page_size)
+    flat = pages_c(_scatter_rows_drop_in_place(flat, dst, rows_c(key.astype(token_pages.dtype))))
+    updated_pages = pages_c(flat.reshape(token_pages.shape))
+    if return_rope_tables:
+        return updated_pages, seq, pos, valid, rope_tables
+    return updated_pages, seq, pos, valid
+
+
+def _token_score_and_select_core(
+    query: jax.Array,
     head_weights: jax.Array,
     freq: jax.Array,
     token_pages: jax.Array,
@@ -1160,35 +1586,59 @@ def _token_select_core(
     select_k: int,
     chunk: int,
     precision: tp.Any,
-    rows_c: tp.Callable[[jax.Array], jax.Array],
-    pages_c: tp.Callable[[jax.Array], jax.Array],
-) -> tuple[jax.Array, jax.Array]:
-    """Key-page update + running top-k for one set of 1-D ragged metadata."""
+    kernel_mesh: object | None = None,
+    layout: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    rope_tables: tuple[jax.Array, jax.Array] | None = None,
+) -> jax.Array:
+    """Rotate indexer queries and run top-k selection over already-updated ``token_pages``."""
     num_pages, page_size, dim = token_pages.shape
     pages_per_seq = int(block_tables.shape[1])
     total_tokens = int(query.shape[0])
 
-    seq, pos, valid = paged_token_layout(kv_lens, query_start_loc, num_seqs, total_tokens)
+    if layout is None:
+        seq, pos, valid = paged_token_layout(kv_lens, query_start_loc, num_seqs, total_tokens)
+    else:
+        seq, pos, valid = layout
 
     if rope_dim > 0:
-        # RoPE at the position the token is written to (derived from the page layout).
-        rope_pos = jnp.clip(pos, 0, int(freq.shape[0]) - 1)
-        cos, sin = jnp.split(freq[rope_pos], 2, axis=-1)  # [T, half]
-        cos, sin = cos[None, :, : rope_dim // 2], sin[None, :, : rope_dim // 2]
+        if rope_tables is None:
+            rope_pos = jnp.clip(pos, 0, int(freq.shape[0]) - 1)
+            cos, sin = jnp.split(freq[rope_pos], 2, axis=-1)
+            cos, sin = cos[None, :, : rope_dim // 2], sin[None, :, : rope_dim // 2]
+        else:
+            cos, sin = rope_tables
         q_pe = rope_fn(query[None, ..., :rope_dim], cos, sin)[0]
-        k_pe = rope_fn(key[None, :, None, :rope_dim], cos, sin)[0, :, 0]
         query = jnp.concatenate([q_pe, query[..., rope_dim:]], axis=-1)
-        key = jnp.concatenate([k_pe, key[..., rope_dim:]], axis=-1)
+
+    visible = jnp.where(valid, pos + 1, 0)
+    max_tokens_per_seq = pages_per_seq * page_size
+    if jax.default_backend() == "gpu" and total_tokens * max_tokens_per_seq <= 64_000_000:
+        # Preserve full FP32 query precision (matching the XLA baseline einsum in FP32):
+        # TileLang paged_pool_topk uses 24-bit Ozaki BF16 residual splitting for FP32 queries
+        # over BF16/FP16 key pages, avoiding bf16 truncation top-k ranking flips.
+        # ``visible`` is 0 for every invalid row, and all ``paged_pool_topk`` backends guarantee
+        # ``int32(-1)`` padding when ``num_pools == 0``, avoiding a redundant post-FFI mask kernel.
+        selected = _run_pool_topk(
+            kernel_mesh,
+            query.astype(jnp.float32),
+            head_weights.astype(jnp.float32),
+            token_pages,
+            block_tables,
+            seq,
+            visible,
+            k=select_k,
+            sm_scale=softmax_scale,
+            relu=True,
+            precision=precision,
+            pool_chunk=chunk,
+        )
+        return jax.lax.stop_gradient(selected.astype(jnp.int32))
 
     def physical_row(token_pos: jax.Array, seq_ids: jax.Array) -> jax.Array:
         logical = jnp.clip(token_pos // page_size, 0, pages_per_seq - 1)
         return block_tables[seq_ids, logical] * page_size + token_pos % page_size
 
-    flat = pages_c(token_pages.reshape(num_pages * page_size, dim))
-    dst = jnp.where(valid, physical_row(jnp.maximum(pos, 0), seq), num_pages * page_size)
-    flat = pages_c(flat.at[dst].set(rows_c(key.astype(token_pages.dtype)), mode="drop"))
-
-    visible = jnp.where(valid, pos + 1, 0)
+    flat = token_pages.reshape(num_pages * page_size, dim)
     num_chunks = (jnp.max(visible) + chunk - 1) // chunk
     offsets = jnp.arange(chunk, dtype=jnp.int32)
 
@@ -1214,7 +1664,240 @@ def _token_select_core(
     )
     _, best_vals, best_ids = jax.lax.while_loop(lambda c: c[0] < num_chunks, body, init)
     selected = jnp.where((best_vals > -jnp.inf) & valid[:, None], best_ids, -1).astype(jnp.int32)
-    return jax.lax.stop_gradient(selected), pages_c(flat.reshape(token_pages.shape))
+    return jax.lax.stop_gradient(selected)
+
+
+def _token_select_core(
+    query: jax.Array,
+    key: jax.Array,
+    head_weights: jax.Array,
+    freq: jax.Array,
+    token_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    rope_dim: int,
+    rope_fn: tp.Callable | None,
+    softmax_scale: float,
+    select_k: int,
+    chunk: int,
+    precision: tp.Any,
+    rows_c: tp.Callable[[jax.Array], jax.Array],
+    pages_c: tp.Callable[[jax.Array], jax.Array],
+    kernel_mesh: object | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Key-page update + running top-k for one set of 1-D ragged metadata."""
+    updated_pages, seq, pos, valid, rope_tables = _token_update_core(
+        key,
+        freq,
+        token_pages,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        num_seqs,
+        rope_dim=rope_dim,
+        rope_fn=rope_fn,
+        rows_c=rows_c,
+        pages_c=pages_c,
+        return_rope_tables=True,
+    )
+    selected = _token_score_and_select_core(
+        query,
+        head_weights,
+        freq,
+        updated_pages,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        num_seqs,
+        rope_dim=rope_dim,
+        rope_fn=rope_fn,
+        softmax_scale=softmax_scale,
+        select_k=select_k,
+        chunk=chunk,
+        precision=precision,
+        kernel_mesh=kernel_mesh,
+        layout=(seq, pos, valid),
+        rope_tables=rope_tables,
+    )
+    return selected, updated_pages
+
+
+def paged_token_update(
+    indexer: TokenIndexer,
+    hidden_states: jax.Array,
+    frequencies: jax.Array | None,
+    token_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    constrain_rows: tp.Callable[[jax.Array], jax.Array] | None = None,
+    constrain_pages: tp.Callable[[jax.Array], jax.Array] | None = None,
+    dp_sharding: tuple[tp.Any, tp.Any] | None = None,
+) -> jax.Array:
+    """Update post-RoPE paged token keys without running query projections or top-k."""
+    dim = int(indexer.index_head_dim)
+    num_pages, _page_size, key_dim = token_pages.shape
+    if key_dim != dim:
+        raise ValueError(f"token_pages last dim must be index_head_dim={dim}, got {key_dim}.")
+    qsl = jnp.asarray(query_start_loc, jnp.int32)
+    if qsl.ndim == 1 and block_tables.ndim != 2:
+        raise ValueError("block_tables must be [num_seqs, pages_per_seq].")
+    total_tokens = int(hidden_states.shape[0])
+
+    key = indexer.k_norm(indexer.wk(hidden_states)).astype(jnp.float32)
+    rope_dim, rope_fn, freq = _resolve_token_rope(indexer, frequencies, dim)
+
+    if qsl.ndim == 1:
+        updated_pages, _, _, _ = _token_update_core(
+            key,
+            freq,
+            token_pages,
+            block_tables,
+            kv_lens,
+            qsl,
+            num_seqs,
+            rope_dim=rope_dim,
+            rope_fn=rope_fn,
+            rows_c=constrain_rows or _identity,
+            pages_c=constrain_pages or _identity,
+        )
+        return updated_pages
+
+    mesh, names, dp = _dp_setup(
+        dp_sharding, total_tokens=total_tokens, num_rows=int(jnp.size(kv_lens)), num_pages=int(num_pages)
+    )
+
+    def per_rank(k, freq_, tok, tables, lens, qsl_, nseq):
+        local_kv, local_tables, local_qsl, local_num = _dp_rank_local(
+            lens, tables, qsl_, nseq, axis_names=names, dp_size=dp, local_num_pages=int(tok.shape[0])
+        )
+        updated_pages, _, _, _ = _token_update_core(
+            k,
+            freq_,
+            tok,
+            local_tables,
+            local_kv,
+            local_qsl,
+            local_num,
+            rope_dim=rope_dim,
+            rope_fn=rope_fn,
+            rows_c=_identity,
+            pages_c=_identity,
+        )
+        return updated_pages
+
+    row, rep = PartitionSpec(names), PartitionSpec()
+    return jax.shard_map(
+        per_rank,
+        mesh=mesh,
+        in_specs=(row, rep, row, rep, rep, rep, rep),
+        out_specs=row,
+        check_vma=False,
+    )(
+        key,
+        freq,
+        token_pages,
+        jnp.asarray(block_tables, jnp.int32),
+        jnp.asarray(kv_lens, jnp.int32),
+        qsl,
+        jnp.asarray(num_seqs, jnp.int32),
+    )
+
+
+def paged_token_score_and_select(
+    indexer: TokenIndexer,
+    hidden_states: jax.Array,
+    q_resid: jax.Array | None,
+    frequencies: jax.Array | None,
+    token_pages: jax.Array,
+    block_tables: jax.Array,
+    kv_lens: jax.Array,
+    query_start_loc: jax.Array,
+    num_seqs: jax.Array,
+    *,
+    key_chunk: int = 256,
+    kernel_mesh: object | None = None,
+    dp_sharding: tuple[tp.Any, tp.Any] | None = None,
+) -> jax.Array:
+    """Project indexer queries/weights and select tokens from already-updated ``token_pages``."""
+    heads, dim = int(indexer.index_n_heads), int(indexer.index_head_dim)
+    num_pages, _page_size, key_dim = token_pages.shape
+    if key_dim != dim:
+        raise ValueError(f"token_pages last dim must be index_head_dim={dim}, got {key_dim}.")
+    qsl = jnp.asarray(query_start_loc, jnp.int32)
+    if qsl.ndim == 1 and block_tables.ndim != 2:
+        raise ValueError("block_tables must be [num_seqs, pages_per_seq].")
+    total_tokens = int(hidden_states.shape[0])
+
+    q_input = q_resid if q_resid is not None else hidden_states
+    query = indexer.wq_b(q_input).reshape(total_tokens, heads, dim).astype(jnp.float32)
+    head_weights = indexer.kernels_proj(hidden_states).astype(jnp.float32) * (heads**-0.5)
+    rope_dim, rope_fn, freq = _resolve_token_rope(indexer, frequencies, dim)
+
+    score_core = functools.partial(
+        _token_score_and_select_core,
+        rope_dim=rope_dim,
+        rope_fn=rope_fn,
+        softmax_scale=float(indexer.softmax_scale),
+        select_k=int(indexer.index_topk),
+        chunk=max(1, int(key_chunk)),
+        precision=indexer.precision,
+    )
+
+    if qsl.ndim == 1:
+        return score_core(
+            query,
+            head_weights,
+            freq,
+            token_pages,
+            block_tables,
+            kv_lens,
+            qsl,
+            num_seqs,
+            kernel_mesh=kernel_mesh,
+        )
+
+    mesh, names, dp = _dp_setup(
+        dp_sharding, total_tokens=total_tokens, num_rows=int(jnp.size(kv_lens)), num_pages=int(num_pages)
+    )
+
+    def per_rank(q, w, freq_, tok, tables, lens, qsl_, nseq):
+        local_kv, local_tables, local_qsl, local_num = _dp_rank_local(
+            lens, tables, qsl_, nseq, axis_names=names, dp_size=dp, local_num_pages=int(tok.shape[0])
+        )
+        return score_core(
+            q,
+            w,
+            freq_,
+            tok,
+            local_tables,
+            local_kv,
+            local_qsl,
+            local_num,
+        )
+
+    row, rep = PartitionSpec(names), PartitionSpec()
+    return jax.shard_map(
+        per_rank,
+        mesh=mesh,
+        in_specs=(row, row, rep, row, rep, rep, rep, rep),
+        out_specs=row,
+        check_vma=False,
+    )(
+        query,
+        head_weights,
+        freq,
+        token_pages,
+        jnp.asarray(block_tables, jnp.int32),
+        jnp.asarray(kv_lens, jnp.int32),
+        qsl,
+        jnp.asarray(num_seqs, jnp.int32),
+    )
 
 
 def paged_token_select(
@@ -1231,6 +1914,7 @@ def paged_token_select(
     key_chunk: int = 256,
     constrain_rows: tp.Callable[[jax.Array], jax.Array] | None = None,
     constrain_pages: tp.Callable[[jax.Array], jax.Array] | None = None,
+    kernel_mesh: object | None = None,
     dp_sharding: tuple[tp.Any, tp.Any] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Update the paged key state of a per-token :class:`TokenIndexer` and select tokens.
@@ -1280,15 +1964,7 @@ def paged_token_select(
     query = indexer.wq_b(q_input).reshape(total_tokens, heads, dim).astype(jnp.float32)
     key = indexer.k_norm(indexer.wk(hidden_states)).astype(jnp.float32)
     head_weights = indexer.kernels_proj(hidden_states).astype(jnp.float32) * (heads**-0.5)
-
-    rope_dim, rope_fn = 0, None
-    freq = jnp.zeros((1, 2), jnp.float32)
-    if frequencies is not None:
-        freq = frequencies.value if hasattr(frequencies, "value") else frequencies
-        freq = jnp.asarray(freq)
-        rope_dim = min(int(indexer.indexer_config.rope_dim), dim, (int(freq.shape[-1]) // 2) * 2)
-        rope_dim -= rope_dim % 2
-        rope_fn = _token_rope_interleaved if indexer.indexer_rope_interleave else _token_rope_split
+    rope_dim, rope_fn, freq = _resolve_token_rope(indexer, frequencies, dim)
 
     core = functools.partial(
         _token_select_core,
@@ -1313,6 +1989,7 @@ def paged_token_select(
             num_seqs,
             rows_c=constrain_rows or _identity,
             pages_c=constrain_pages or _identity,
+            kernel_mesh=kernel_mesh,
         )
 
     mesh, names, dp = _dp_setup(
@@ -1357,4 +2034,12 @@ def paged_token_select(
     )
 
 
-__all__ = ("paged_pool_select", "paged_token_layout", "paged_token_select")
+__all__ = (
+    "paged_pool_score_and_select",
+    "paged_pool_select",
+    "paged_pool_update",
+    "paged_token_layout",
+    "paged_token_score_and_select",
+    "paged_token_select",
+    "paged_token_update",
+)

@@ -725,7 +725,11 @@ class _RaggedPageAttn(BaseRaggedPagedAttn):
             bits=tq_config.bits,
             qjl_dim=constants.qjl_dim,
             cfg=self.metadata.get_operation_config("ragged_page_attention_v3_turboquant"),
-            platform="xla",
+            platform=(
+                resolve_ragged_platform(self.metadata, "ragged_page_attention_v3_turboquant")
+                if jax.default_backend() == "gpu"
+                else "xla"
+            ),
         )
         (
             output,

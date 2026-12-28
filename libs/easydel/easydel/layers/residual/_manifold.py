@@ -59,6 +59,37 @@ def _mhc_op(name: str, mesh_source: object | None = None):
     return resolve_operation(name, config)
 
 
+def _gpu_tilelang_available() -> bool:
+    """Return whether native TileLang mHC kernels are usable on the active GPU."""
+    from ejkernel.callib import has_tilelang_ffi_support
+
+    from easydel.utils.helpers import check_bool_flag
+
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    if jax.default_backend() not in ("gpu", "cuda"):
+        return False
+    return bool(has_tilelang_ffi_support())
+
+
+def _is_batch_or_jvp_tracer(*arrays: object) -> bool:
+    """Return True when any operand is inside ``vmap`` or forward-mode ``jvp``."""
+    from jax._src.interpreters import ad, batching
+
+    return any(isinstance(arr, (batching.BatchTracer, ad.JVPTracer)) for arr in arrays if arr is not None)
+
+
+def _needs_shard_map(jax_mesh) -> tuple[bool, bool]:
+    """Return ``(use_shard_map, can_run_local_custom_call)`` for ``jax_mesh``."""
+    if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
+        return False, True
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty and ambient.manual_axes:
+        auto = [n for n in ambient.axis_names if n not in ambient.manual_axes and ambient.shape[n] > 1]
+        return False, not auto
+    return True, True
+
+
 def _stream_layout(mesh_source: object | None, shape: tuple[int, ...], *, arr: Array | None = None):
     """Resolve the current stage-local mesh and optional logical stream layout dynamically."""
     raw_mesh = getattr(mesh_source, "mesh", mesh_source)
@@ -71,6 +102,8 @@ def _stream_layout(mesh_source: object | None, shape: tuple[int, ...], *, arr: A
     if mesh is None or resolver is None:
         return mesh, None
     spec = resolver.with_mesh(mesh).resolve(dynamic_axes=HyperStreamSharding, shape=shape)
+    if spec is not None and len(spec) < len(shape):
+        spec = Ps(*(tuple(spec) + (None,) * (len(shape) - len(spec))))
     return mesh, spec
 
 
@@ -125,7 +158,11 @@ class ManifoldHyperConnectionConfig:
         4-way tensor parallelism took 10.00 s with them against 10.09 s, at a compiled peak of 63.7 instead of
         91.3 GB per chip; the gradient norm moved by 0.03%.
         """
+        backend = jax.default_backend()
+        gpu_fused = _gpu_tilelang_available()
         fused = config.hc_use_fused_coefficients
+        decode_fused = getattr(config, "hc_decode_fused_kernels", None)
+        prefill_fused = getattr(config, "hc_prefill_fused_kernels", None)
         return cls(
             hidden_size=config.hidden_size,
             hc_mult=config.hc_mult,
@@ -133,11 +170,11 @@ class ManifoldHyperConnectionConfig:
             norm_eps=config.rms_norm_eps,
             iters=config.hc_sinkhorn_iters,
             initializer=config.initializer_range,
-            use_fused_coefficients=jax.default_backend() == "tpu" if fused is None else bool(fused),
-            # Opt-in APPROXIMATE decode kernels; an absent ``hc_decode_fused_kernels`` attribute means off.
-            decode_fused_kernels=bool(getattr(config, "hc_decode_fused_kernels", False)),
-            # Opt-in APPROXIMATE prefill kernels; an absent ``hc_prefill_fused_kernels`` attribute means off.
-            prefill_fused_kernels=bool(getattr(config, "hc_prefill_fused_kernels", False)),
+            use_fused_coefficients=(backend == "tpu" or gpu_fused) if fused is None else bool(fused),
+            # Opt-in APPROXIMATE decode kernels on TPU; exact-parity TileLang kernels on GPU.
+            decode_fused_kernels=gpu_fused if decode_fused is None else bool(decode_fused),
+            # Opt-in APPROXIMATE prefill kernels on TPU; exact-parity TileLang kernels on GPU.
+            prefill_fused_kernels=gpu_fused if prefill_fused is None else bool(prefill_fused),
         )
 
 
@@ -147,7 +184,94 @@ def _normalized_flat_streams(x: Array, eps: float) -> Array:
     return flat * jax.lax.rsqrt(jnp.mean(jnp.square(flat), axis=-1, keepdims=True) + eps)
 
 
-def _project_streams(x: Array, weight: Array, eps: float, precision, mesh, spec) -> Array:
+def _gpu_tilelang_project_streams(
+    x: Array,
+    weight: Array,
+    eps: float,
+    mesh,
+    spec,
+    mesh_source: object | None,
+) -> Array | None:
+    """Single-pass GPU TileLang stream projection + RMS scaling during inference, or ``None``."""
+    from easydel.utils.inference_mode import is_inference_mode
+
+    if not (is_inference_mode() and _gpu_tilelang_available()):
+        return None
+    if _is_batch_or_jvp_tracer(x, weight):
+        return None
+    if x.ndim != 4 or weight.ndim != 2:
+        return None
+    batch, seq, hc, width = x.shape
+    mix = hc * (hc + 2)
+    if not (
+        batch * seq > 0
+        and width > 0
+        and 1 <= hc <= 8
+        and weight.shape[0] == mix
+        and weight.shape[1] == hc * width
+        and jnp.dtype(x.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+        and jnp.dtype(weight.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+    ):
+        return None
+
+    use_smap, can_run = _needs_shard_map(mesh)
+    if not can_run:
+        return None
+
+    def _names(entry) -> tuple[str, ...]:
+        return entry if isinstance(entry, tuple) else (() if entry is None else (entry,))
+
+    def _size(entry) -> int:
+        total = 1
+        for name in _names(entry):
+            total *= mesh.shape[name]
+        return total
+
+    proj_op = _mhc_op("mhc_prefill_project", mesh_source)
+    if not use_smap:
+        feature = spec[3] if (spec is not None and len(spec) > 3) else None
+        axes = tuple(axis for axis in _names(feature) if mesh is not None and mesh.shape[axis] > 1)
+        feat_size = _size(axes) if axes else 1
+        global_width = hc * width * feat_size
+        stats = proj_op(x.reshape(batch * seq, hc * width), weight)
+        if axes:
+            stats = jax.lax.psum(stats, axes)
+        scale = jax.lax.rsqrt(stats[mix : mix + 1, :] / global_width + eps)
+        return (stats[:mix, :] * scale).T.reshape(batch, seq, mix)
+
+    manual = Ps(*(tuple(spec or ()) + (None,) * (4 - len(spec or ()))))
+    if _size(manual[2]) > 1 or batch % _size(manual[0]) or seq % _size(manual[1]) or width % _size(manual[3]):
+        return None
+    axes = tuple(axis for axis in _names(manual[3]) if mesh.shape[axis] > 1)
+    global_width = hc * width
+
+    def project(local_x, local_weight):
+        lb, ls, lhc, lw = local_x.shape
+        stats = proj_op(local_x.reshape(lb * ls, lhc * lw), local_weight.reshape(mix, lhc * lw))
+        if axes:
+            stats = jax.lax.psum(stats, axes)
+        scale = jax.lax.rsqrt(stats[mix : mix + 1, :] / global_width + eps)
+        return (stats[:mix, :] * scale).T.reshape(lb, ls, mix)
+
+    return jax.shard_map(
+        project,
+        mesh=mesh,
+        in_specs=(manual, Ps(None, None, manual[3])),
+        out_specs=Ps(manual[0], manual[1], None),
+        check_vma=False,
+    )(x, weight.reshape(mix, hc, width))
+
+
+def _project_streams(
+    x: Array,
+    weight: Array,
+    eps: float,
+    precision,
+    mesh,
+    spec,
+    *,
+    mesh_source: object | None = None,
+) -> Array:
     """Project feature-sharded streams without flattening the global activation.
 
     Only per-token RMS statistics and projection logits are reduced across the
@@ -155,6 +279,9 @@ def _project_streams(x: Array, weight: Array, eps: float, precision, mesh, spec)
     sliced weights, avoiding a redistribution of the ``hc * hidden`` stream.
     Parameter storage remains the original two-dimensional checkpoint layout.
     """
+    gpu_logits = _gpu_tilelang_project_streams(x, weight, eps, mesh, spec, mesh_source)
+    if gpu_logits is not None:
+        return gpu_logits
     feature = spec[3] if spec is not None else None
     axes = feature if isinstance(feature, tuple) else (() if feature is None else (feature,))
     axes = tuple(axis for axis in axes if mesh.shape[axis] > 1)
@@ -315,14 +442,22 @@ class ManifoldHyperConnection(spx.Module):
         # infra.utils imports layers, so the inference-mode helper is imported lazily like ArrayParam.
         from easydel.utils.inference_mode import is_inference_mode
 
-        if not (self.decode_fused_kernels and is_inference_mode() and jax.default_backend() == "tpu"):
+        if not (self.decode_fused_kernels and is_inference_mode()):
+            return None
+        backend = jax.default_backend()
+        is_tpu = backend == "tpu"
+        is_gpu = (not is_tpu) and _gpu_tilelang_available()
+        if not (is_tpu or is_gpu):
             return None
         if hidden_streams.ndim != 4:
             return None
         batch, seq, hc, width = hidden_streams.shape
         jax_mesh, stream_spec = _stream_layout(self.mesh_source, hidden_streams.shape, arr=hidden_streams)
+        use_smap, can_run = _needs_shard_map(jax_mesh)
+        if not can_run:
+            return None
         manual = None
-        if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1:
+        if use_smap:
             manual = Ps(*(tuple(stream_spec or ()) + (None,) * (4 - len(stream_spec or ()))))
 
             def size(entry) -> int:
@@ -332,19 +467,36 @@ class ManifoldHyperConnection(spx.Module):
                     total *= jax_mesh.shape[name]
                 return total
 
-            if size(manual[2]) > 1 or size(manual[3]) > 1 or batch % size(manual[0]) or seq % size(manual[1]):
+            if is_tpu:
+                if size(manual[2]) > 1 or size(manual[3]) > 1 or batch % size(manual[0]) or seq % size(manual[1]):
+                    return None
+                batch, seq = batch // size(manual[0]), seq // size(manual[1])
+            else:
+                if size(manual[2]) > 1 or batch % size(manual[0]) or seq % size(manual[1]) or width % size(manual[3]):
+                    return None
+                batch, seq, width = batch // size(manual[0]), seq // size(manual[1]), width // size(manual[3])
+        if is_tpu:
+            if not mhc_decode_supports(batch * seq, hc, width):
                 return None
-            batch, seq = batch // size(manual[0]), seq // size(manual[1])
-        if not mhc_decode_supports(batch * seq, hc, width):
-            return None
+        else:
+            if not (
+                0 < batch * seq <= 128
+                and width > 0
+                and 1 <= hc <= 8
+                and jnp.dtype(hidden_streams.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+            ):
+                return None
         return jax_mesh, stream_spec, manual
 
     def _decode_read(self, hidden_streams: Array) -> tuple[Array, None, Array] | None:
-        """``(gate_table, None, collapsed)`` from ejkernel ``mhc_decode_read``, or ``None`` when it does not apply.
+        """``(gate_table, None, collapsed)`` from ejkernel decode/prefill read kernels, or ``None``.
 
-        APPROXIMATE path, see ``ManifoldHyperConnectionConfig.decode_fused_kernels``. The projection stays in XLA.
-        The gate table ``[splits, B, S, lanes]`` replaces ``post`` and is only meaningful to :meth:`residual_write`
-        of this module, which recognizes it by ``comb=None``.
+        APPROXIMATE path, see ``ManifoldHyperConnectionConfig.decode_fused_kernels``.
+        On TPU, projection stays in XLA and gates + collapse run via ``mhc_decode_read``.
+        On NVIDIA GPU, single-pass TileLang ``mhc_prefill_project`` + ``mhc_prefill_read``
+        fuses the stream projection, sum-of-squares, optional single TP ``psum``, RMS scaling,
+        Sinkhorn-Knopp, and 128-bit collapse (emitting the same 4-D ``[1, B, S, lanes]`` gate
+        table consumed by :meth:`_decode_write`).
 
         Args:
             hidden_streams: Residual streams ``[B, S, hc, D]``.
@@ -356,12 +508,67 @@ class ManifoldHyperConnection(spx.Module):
         if layout is None:
             return None
         jax_mesh, stream_spec, manual = layout
-        logits = _project_streams(
-            hidden_streams, self.fn.value, self.rms_norm_eps, self.precision, jax_mesh, stream_spec
-        )
         base = self.base.value.astype(jnp.float32)
         scale = self.scale.value.astype(jnp.float32)
         iters, eps = self.hc_sinkhorn_iters, self.hc_eps
+
+        if (
+            jax.default_backend() != "tpu"
+            and not _is_batch_or_jvp_tracer(hidden_streams, self.fn.value, base, scale)
+            and jnp.dtype(self.fn.value.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+            and self.fn.value.shape[1] == hidden_streams.shape[2] * hidden_streams.shape[3]
+        ):
+            hc, width = hidden_streams.shape[2], hidden_streams.shape[3]
+            fn = self.fn.value.reshape(-1, hc, width)
+
+            def _names(entry) -> tuple[str, ...]:
+                return entry if isinstance(entry, tuple) else (() if entry is None else (entry,))
+
+            if manual is None:
+                feature = stream_spec[3] if (stream_spec is not None and len(stream_spec) > 3) else None
+                axes = tuple(axis for axis in _names(feature) if jax_mesh is not None and jax_mesh.shape[axis] > 1)
+                feat_size = 1
+                for axis in axes:
+                    feat_size *= jax_mesh.shape[axis]
+                global_width = hc * width * feat_size
+            else:
+                axes = tuple(axis for axis in _names(manual[3]) if jax_mesh.shape[axis] > 1)
+                global_width = hc * width
+
+            kwargs = dict(global_width=global_width, norm_eps=self.rms_norm_eps, n_iters=iters, eps=eps)
+            prefill_project_op = _mhc_op("mhc_prefill_project", self.mesh_source)
+            prefill_read_op = _mhc_op("mhc_prefill_read", self.mesh_source)
+
+            def run_gpu(streams, weight, b, s):
+                lb, ls, lhc, lw = streams.shape
+                flat = streams.reshape(lb * ls, lhc * lw)
+                stats = prefill_project_op(flat, weight.reshape(weight.shape[0], -1))
+                if axes:
+                    stats = jax.lax.psum(stats, axes)
+                table, collapsed = prefill_read_op(stats, b, s, flat, **kwargs)
+                return table.reshape(1, lb, ls, -1), collapsed.reshape(lb, ls, lw)
+
+            if manual is None:
+                table, collapsed = run_gpu(hidden_streams, fn, base, scale)
+            else:
+                table, collapsed = jax.shard_map(
+                    run_gpu,
+                    mesh=jax_mesh,
+                    in_specs=(manual, Ps(None, None, manual[3]), Ps(), Ps()),
+                    out_specs=(Ps(None, manual[0], manual[1], None), Ps(manual[0], manual[1], manual[3])),
+                    check_vma=False,
+                )(hidden_streams, fn, base, scale)
+            return table, None, collapsed
+
+        logits = _project_streams(
+            hidden_streams,
+            self.fn.value,
+            self.rms_norm_eps,
+            self.precision,
+            jax_mesh,
+            stream_spec,
+            mesh_source=self.mesh_source,
+        )
         decode_read_op = _mhc_op("mhc_decode_read", self.mesh_source)
 
         def run(logits, b, s, streams):
@@ -378,7 +585,7 @@ class ManifoldHyperConnection(spx.Module):
                 run,
                 mesh=jax_mesh,
                 in_specs=(Ps(manual[0], manual[1], None), Ps(), Ps(), manual),
-                out_specs=(Ps(None, manual[0], manual[1], None), Ps(manual[0], manual[1], None)),
+                out_specs=(Ps(None, manual[0], manual[1], None), Ps(manual[0], manual[1], manual[3])),
                 check_vma=False,
             )(logits, base, scale, hidden_streams)
         return table, None, collapsed
@@ -415,7 +622,7 @@ class ManifoldHyperConnection(spx.Module):
         return jax.shard_map(
             run,
             mesh=jax_mesh,
-            in_specs=(manual, Ps(manual[0], manual[1], None), Ps(None, manual[0], manual[1], None)),
+            in_specs=(manual, Ps(manual[0], manual[1], manual[3]), Ps(None, manual[0], manual[1], None)),
             out_specs=manual,
             check_vma=False,
         )(hidden_streams, sublayer_output, table)
@@ -434,18 +641,43 @@ class ManifoldHyperConnection(spx.Module):
         """
         from easydel.utils.inference_mode import is_inference_mode
 
-        if not (self.prefill_fused_kernels and is_inference_mode() and jax.default_backend() == "tpu"):
+        if not (self.prefill_fused_kernels and is_inference_mode()):
+            return None
+        backend = jax.default_backend()
+        is_tpu = backend == "tpu"
+        is_gpu = (not is_tpu) and _gpu_tilelang_available()
+        if not (is_tpu or is_gpu):
             return None
         if hidden_streams.ndim != 4:
             return None
+        if is_gpu and _is_batch_or_jvp_tracer(hidden_streams, self.fn.value, self.base.value, self.scale.value):
+            return None
         batch, seq, hc, width = hidden_streams.shape
         jax_mesh, stream_spec = _stream_layout(self.mesh_source, hidden_streams.shape, arr=hidden_streams)
-        if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
-            return (None, None, ()) if mhc_prefill_supports(batch * seq, hc, width) else None
-        manual = Ps(*(tuple(stream_spec or ()) + (None,) * (4 - len(stream_spec or ()))))
+        use_smap, can_run = _needs_shard_map(jax_mesh)
+        if not can_run:
+            return None
 
         def names(entry) -> tuple[str, ...]:
             return entry if isinstance(entry, tuple) else (() if entry is None else (entry,))
+
+        if not use_smap:
+            feature = stream_spec[3] if (stream_spec is not None and len(stream_spec) > 3) else None
+            axes = tuple(name for name in names(feature) if jax_mesh is not None and jax_mesh.shape[name] > 1)
+            feat_size = 1
+            for name in axes:
+                feat_size *= jax_mesh.shape[name]
+            if is_tpu:
+                return (None, None, axes, feat_size) if mhc_prefill_supports(batch * seq, hc, width) else None
+            if (
+                batch * seq > 128
+                and width > 0
+                and 1 <= hc <= 8
+                and jnp.dtype(hidden_streams.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+            ):
+                return (None, None, axes, feat_size)
+            return None
+        manual = Ps(*(tuple(stream_spec or ()) + (None,) * (4 - len(stream_spec or ()))))
 
         def size(entry) -> int:
             total = 1
@@ -456,10 +688,19 @@ class ManifoldHyperConnection(spx.Module):
         if size(manual[2]) > 1 or batch % size(manual[0]) or seq % size(manual[1]) or width % size(manual[3]):
             return None
         tokens = (batch // size(manual[0])) * (seq // size(manual[1]))
-        if not mhc_prefill_supports(tokens, hc, width // size(manual[3])):
+        local_width = width // size(manual[3])
+        if is_tpu:
+            if not mhc_prefill_supports(tokens, hc, local_width):
+                return None
+        elif not (
+            tokens > 128
+            and local_width > 0
+            and 1 <= hc <= 8
+            and jnp.dtype(hidden_streams.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+        ):
             return None
         axes = tuple(name for name in names(manual[3]) if jax_mesh.shape[name] > 1)
-        return jax_mesh, manual, axes
+        return jax_mesh, manual, axes, 1
 
     def _prefill_read(self, hidden_streams: Array) -> tuple[Array, None, Array] | None:
         """``(gate_table, None, collapsed)`` from ejkernel ``mhc_prefill_project`` / ``mhc_prefill_read``, or ``None``.
@@ -477,13 +718,16 @@ class ManifoldHyperConnection(spx.Module):
         layout = self._prefill_layout(hidden_streams)
         if layout is None:
             return None
-        jax_mesh, manual, axes = layout
+        jax_mesh, manual, axes, feat_size = layout
         hc, width = hidden_streams.shape[2], hidden_streams.shape[3]
         fn = self.fn.value.reshape(-1, hc, width)
         base = self.base.value.astype(jnp.float32)
         scale = self.scale.value.astype(jnp.float32)
         kwargs = dict(
-            global_width=hc * width, norm_eps=self.rms_norm_eps, n_iters=self.hc_sinkhorn_iters, eps=self.hc_eps
+            global_width=hc * width * feat_size,
+            norm_eps=self.rms_norm_eps,
+            n_iters=self.hc_sinkhorn_iters,
+            eps=self.hc_eps,
         )
         prefill_project_op = _mhc_op("mhc_prefill_project", self.mesh_source)
         prefill_read_op = _mhc_op("mhc_prefill_read", self.mesh_source)
@@ -526,7 +770,7 @@ class ManifoldHyperConnection(spx.Module):
         layout = self._prefill_layout(hidden_streams)
         if layout is None:
             raise ValueError("residual_write got a prefill gate table outside the prefill-kernel path")
-        jax_mesh, manual, _ = layout
+        jax_mesh, manual, _, _ = layout
         prefill_write_op = _mhc_op("mhc_prefill_write", self.mesh_source)
 
         def run(streams, out, gates):
@@ -614,6 +858,51 @@ class ManifoldHyperConnection(spx.Module):
             return None
         return post.astype(hidden_streams.dtype)
 
+    def _gpu_tilelang_expand(
+        self,
+        hidden_streams: Array,
+        sublayer_output: Array,
+        post: Array,
+        comb: Array,
+    ) -> Array:
+        """Dispatch 3-D sublayer residual write to 128-bit TileLang ``mhc_expand`` (with XLA fallback)."""
+        batch, seq, hc, width = hidden_streams.shape
+        if not (
+            batch * seq > 0
+            and width > 0
+            and 1 <= hc <= 8
+            and jnp.dtype(hidden_streams.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32)
+        ):
+            return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
+        jax_mesh, spec = self._fused_specs(hidden_streams)
+        use_smap, can_run = _needs_shard_map(jax_mesh)
+        if not can_run:
+            return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
+        expand_op = _mhc_op("mhc_expand", self.mesh_source)
+        if not use_smap:
+            return expand_op(hidden_streams, sublayer_output, post, comb, platform="tilelang")
+
+        def size(entry) -> int:
+            names = entry if isinstance(entry, tuple) else (() if entry is None else (entry,))
+            total = 1
+            for name in names:
+                total *= jax_mesh.shape[name]
+            return total
+
+        if size(spec[2]) > 1 or batch % size(spec[0]) or seq % size(spec[1]) or width % size(spec[3]):
+            return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
+        token, matrix = Ps(spec[0], spec[1], None), Ps(spec[0], spec[1], None, None)
+        return expand_op(
+            hidden_streams,
+            sublayer_output,
+            post,
+            comb,
+            platform="tilelang",
+            mesh=jax_mesh,
+            in_specs=(spec, Ps(spec[0], spec[1], spec[3]), token, matrix),
+            out_specs=spec,
+        )
+
     def residual_write(
         self,
         hidden_streams: Float[Array, "batch seq hc hidden"],
@@ -624,9 +913,10 @@ class ManifoldHyperConnection(spx.Module):
         """Write a sub-layer output onto the streams with this connection's kernel choice.
 
         With ``fused_kernel="none"`` this is exactly :func:`manifold_residual_write` at this module's
-        ``precision``; with ``"pallas"`` it runs ejkernel ``mhc_expand`` (Pallas TPU), sharded like the streams.
-        When a sublayer has already fused ``post * output`` and returns a 4-D ``[B, S, hc, D]`` contribution,
-        this adds ``comb.T @ hidden_streams`` without re-applying ``post``.
+        ``precision`` (using the fused 128-bit TileLang ``mhc_expand`` kernel on NVIDIA GPU when available
+        and ``FORCE_NATIVE_RUNTIME`` is off); with ``"pallas"`` it runs ejkernel ``mhc_expand`` (Pallas TPU),
+        sharded like the streams. When a sublayer has already fused ``post * output`` and returns a 4-D
+        ``[B, S, hc, D]`` contribution, this adds ``comb.T @ hidden_streams`` without re-applying ``post``.
 
         Args:
             hidden_streams: Original residual streams ``[B, S, hc, D]``.
@@ -643,23 +933,34 @@ class ManifoldHyperConnection(spx.Module):
         if comb is None:
             # ``post`` is the gate table of the APPROXIMATE decode read (see :meth:`_decode_read`).
             return self._decode_write(hidden_streams, sublayer_output, post)
-        if self.fused_kernel != "pallas" or sublayer_output.ndim == hidden_streams.ndim:
+        if sublayer_output.ndim == hidden_streams.ndim:
             return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
-        jax_mesh, spec = self._fused_specs(hidden_streams)
-        expand_op = _mhc_op("mhc_expand", self.mesh_source)
-        if jax_mesh is None:
-            return expand_op(hidden_streams, sublayer_output, post, comb, cfg=self._fused_cfg())
-        token, matrix = Ps(spec[0], spec[1], None), Ps(spec[0], spec[1], None, None)
-        return expand_op(
-            hidden_streams,
-            sublayer_output,
-            post,
-            comb,
-            cfg=self._fused_cfg(),
-            mesh=jax_mesh,
-            in_specs=(spec, Ps(spec[0], spec[1], spec[3]), token, matrix),
-            out_specs=spec,
-        )
+        if self.fused_kernel == "pallas":
+            jax_mesh, spec = self._fused_specs(hidden_streams)
+            expand_op = _mhc_op("mhc_expand", self.mesh_source)
+            if jax_mesh is None:
+                return expand_op(hidden_streams, sublayer_output, post, comb, cfg=self._fused_cfg())
+            token, matrix = Ps(spec[0], spec[1], None), Ps(spec[0], spec[1], None, None)
+            return expand_op(
+                hidden_streams,
+                sublayer_output,
+                post,
+                comb,
+                cfg=self._fused_cfg(),
+                mesh=jax_mesh,
+                in_specs=(spec, Ps(spec[0], spec[1], spec[3]), token, matrix),
+                out_specs=spec,
+            )
+        from easydel.utils.inference_mode import is_inference_mode
+
+        if (
+            is_inference_mode()
+            and _gpu_tilelang_available()
+            and hidden_streams.ndim == 4
+            and not _is_batch_or_jvp_tracer(hidden_streams, sublayer_output, post, comb)
+        ):
+            return self._gpu_tilelang_expand(hidden_streams, sublayer_output, post, comb)
+        return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
 
     def coefficients(self, hidden_streams: Float[Array, "batch seq hc hidden"]) -> tuple[Array, Array, Array]:
         """Return ``(pre, post, comb)`` in fp32 without collapsing the streams.
@@ -679,7 +980,13 @@ class ManifoldHyperConnection(spx.Module):
         batch, seq = hidden_streams.shape[:2]
         jax_mesh, stream_spec = _stream_layout(self.mesh_source, hidden_streams.shape, arr=hidden_streams)
         mix_logits = _project_streams(
-            hidden_streams, self.fn.value, self.rms_norm_eps, self.precision, jax_mesh, stream_spec
+            hidden_streams,
+            self.fn.value,
+            self.rms_norm_eps,
+            self.precision,
+            jax_mesh,
+            stream_spec,
+            mesh_source=self.mesh_source,
         )
         # Named so selective remat can keep the tiny [B, S, (hc+2)*hc] logits
         # and coefficients instead of replaying the projection and Sinkhorn.
@@ -692,8 +999,11 @@ class ManifoldHyperConnection(spx.Module):
             def coefficients(logits, b, s):
                 return coeff_op(logits, b, s, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps)
 
-            if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
-                # Same token-local coefficient layout as the unfused Sinkhorn.
+            backend = jax.default_backend()
+            use_smap, can_run = _needs_shard_map(jax_mesh)
+            if use_smap and backend in ("tpu", "gpu", "cuda"):
+                # Same token-local coefficient layout as the unfused Sinkhorn (required for TPU
+                # Mosaic and multi-GPU TileLang FFI custom calls).
                 token_spec = Ps(stream_spec[0], stream_spec[1], None) if stream_spec is not None else Ps()
                 matrix_spec = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
                 pre, post, comb = jax.shard_map(
@@ -703,6 +1013,10 @@ class ManifoldHyperConnection(spx.Module):
                     out_specs=(token_spec, token_spec, matrix_spec),
                     check_vma=False,
                 )(mix_logits, base, scale)
+            elif not can_run and backend in ("gpu", "cuda"):
+                pre, post, comb = coeff_op(
+                    mix_logits, base, scale, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps, platform="xla"
+                )
             else:
                 pre, post, comb = coefficients(mix_logits, base, scale)
         else:
@@ -717,8 +1031,10 @@ class ManifoldHyperConnection(spx.Module):
             comb = jax.nn.softmax(comb_logits, axis=-1) + eps
             sinkhorn_op = _mhc_op("sinkhorn_knopp", self.mesh_source)
 
-            if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
-                # Mosaic needs a manual partition boundary. Each token's full small
+            backend = jax.default_backend()
+            use_smap, can_run = _needs_shard_map(jax_mesh)
+            if use_smap and backend in ("tpu", "gpu", "cuda"):
+                # Mosaic and multi-GPU TileLang FFI need a manual partition boundary. Each token's full small
                 # matrix stays local, but token partitions must not be all-gathered
                 # across batch/sequence axes merely to run Sinkhorn.
                 coeff_spec = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
@@ -730,6 +1046,8 @@ class ManifoldHyperConnection(spx.Module):
                     out_specs=coeff_spec,
                     check_vma=False,
                 )(comb)
+            elif not can_run and backend in ("gpu", "cuda"):
+                comb = sinkhorn_op(comb, self.hc_sinkhorn_iters, eps, platform="xla")
             else:
                 comb = sinkhorn_op(comb, self.hc_sinkhorn_iters, eps)
 

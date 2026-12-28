@@ -684,7 +684,8 @@ class EngineCoreDriver:
     # ------------------------------------------------------------------------------------------------ steps
     def schedule(self) -> SchedulerOutput:
         """Schedule one step and build the runner's :class:`SchedulerOutput` from the core's plan."""
-        start = time.time()
+        collector = get_metrics_collector()
+        start = time.time() if collector is not None else 0.0
         plan = self._core.schedule()
         handles = plan.handles.tolist()
         names = self._names
@@ -693,12 +694,15 @@ class EngineCoreDriver:
         scheduled = plan.scheduled.tolist()
         computed = plan.computed.tolist()
         kinds = plan.kinds.tolist()
-        pages = plan.new_pages.tolist()
-        page_off = plan.new_page_offsets.tolist()
-        drafts = plan.draft_tokens.tolist()
-        draft_off = plan.draft_offsets.tolist()
-        tokens = plan.new_tokens.tolist()
-        token_off = plan.new_token_offsets.tolist()
+        has_new_pages = bool(plan.new_pages.size)
+        pages = plan.new_pages.tolist() if has_new_pages else ()
+        page_off = plan.new_page_offsets.tolist() if has_new_pages else ()
+        has_drafts = bool(plan.draft_tokens.size)
+        drafts = plan.draft_tokens.tolist() if has_drafts else ()
+        draft_off = plan.draft_offsets.tolist() if has_drafts else ()
+        has_new_tokens = bool(plan.new_tokens.size)
+        tokens = plan.new_tokens.tolist() if has_new_tokens else ()
+        token_off = plan.new_token_offsets.tolist() if has_new_tokens else ()
         rank_off = plan.rank_offsets.tolist()
         stats = plan.stats.tolist()
 
@@ -710,6 +714,7 @@ class EngineCoreDriver:
         c_computed: list[int] = []
         c_ranks: list[int | None] = []
         per_rank: dict[int, list[str]] = {}
+        empty_pages = tuple(() for _ in range(groups))
         for rank in range(len(rank_off) - 1):
             lo, hi = rank_off[rank], rank_off[rank + 1]
             dp_rank = rank if dp > 1 else None
@@ -717,16 +722,20 @@ class EngineCoreDriver:
                 per_rank[rank] = rids[lo:hi]
             resumed: list[tuple[int, tuple[list[int], ...]]] = []
             for i in range(lo, hi):
-                base = i * groups
-                page_ids = tuple(pages[page_off[base + g] : page_off[base + g + 1]] for g in range(groups))
-                if kinds[i] == _KIND_NEW:
+                if has_new_pages:
+                    base = i * groups
+                    page_ids = tuple(pages[page_off[base + g] : page_off[base + g + 1]] for g in range(groups))
+                else:
+                    page_ids = empty_pages
+                kind = kinds[i]
+                if kind == _KIND_NEW:
                     rec = self._records[handles[i]]
                     new_reqs.append(
                         NewRequestData(
                             req_id=rids[i],
                             prompt_token_ids=rec.prompt_token_ids,
                             sampling_params=rec.sampling_params,
-                            page_ids=page_ids,
+                            page_ids=tuple(list(ids) for ids in page_ids),
                             num_computed_tokens=computed[i],
                             dp_rank=dp_rank,
                             pixel_values=rec.pixel_values,
@@ -748,31 +757,32 @@ class EngineCoreDriver:
                     rec.images = None
                     rec.token_types = None
                     continue
-                if kinds[i] == _KIND_RESUMED:
+                if kind == _KIND_RESUMED:
                     resumed.append((i, page_ids))
                     continue
-                resumed_entry = False
                 c_ids.append(rids[i])
-                c_resumed.append(resumed_entry)
-                c_tokens.append(tokens[token_off[i] : token_off[i + 1]])
+                c_resumed.append(False)
+                c_tokens.append(tokens[token_off[i] : token_off[i + 1]] if has_new_tokens else [])
                 c_pages.append(page_ids)
                 c_computed.append(computed[i])
                 c_ranks.append(dp_rank)
             for i, page_ids in resumed:
                 c_ids.append(rids[i])
                 c_resumed.append(True)
-                c_tokens.append(tokens[token_off[i] : token_off[i + 1]])
+                c_tokens.append(tokens[token_off[i] : token_off[i + 1]] if has_new_tokens else [])
                 c_pages.append(page_ids)
                 c_computed.append(computed[i])
                 c_ranks.append(dp_rank)
 
         finished: set[str] = set()
-        for h in plan.finished.tolist():
-            rid = names[h]
-            finished.add(rid)
-            self._drop_live(rid, h)
-        for h in plan.finished.tolist():
-            self._reported(h)
+        if plan.finished.size:
+            finished_handles = plan.finished.tolist()
+            for h in finished_handles:
+                rid = names[h]
+                finished.add(rid)
+                self._drop_live(rid, h)
+            for h in finished_handles:
+                self._reported(h)
         step_empty: list[str] = []
         if self._empty:
             for rid in self._empty:
@@ -782,14 +792,14 @@ class EngineCoreDriver:
             if self.include_finished_set:
                 self._empty_freed.extend(step_empty)
             self._empty = []
-        preempted = {names[h] for h in plan.preempted.tolist()}
-        if self._kv_versions:
+        preempted = {names[h] for h in plan.preempted.tolist()} if plan.preempted.size else set()
+        if self._kv_versions and preempted:
             # The core freed a preempted request's KV (computed back to 0): its recompute is new KV.
             for rid in preempted:
                 self._kv_versions.pop(rid, None)
 
         def pairs(arr) -> dict[str, int]:
-            return {rids[int(e)]: int(s) for e, s in arr.tolist()}
+            return {rids[int(e)]: int(s) for e, s in arr.tolist()} if arr.size else {}
 
         so = SchedulerOutput(
             scheduled_new_reqs=new_reqs,
@@ -803,9 +813,11 @@ class EngineCoreDriver:
             ),
             num_scheduled_tokens=dict(zip(rids, scheduled, strict=True)),
             total_num_scheduled_tokens=int(sum(scheduled)),
-            scheduled_spec_decode_tokens={
-                rids[i]: drafts[draft_off[i] : draft_off[i + 1]] for i in range(n) if draft_off[i + 1] > draft_off[i]
-            },
+            scheduled_spec_decode_tokens=(
+                {rids[i]: drafts[draft_off[i] : draft_off[i + 1]] for i in range(n) if draft_off[i + 1] > draft_off[i]}
+                if has_drafts
+                else {}
+            ),
             num_common_prefix_pages=plan.common_prefix_pages.tolist(),
             finished_req_ids=finished,
             preempted_req_ids=preempted,
@@ -823,16 +835,19 @@ class EngineCoreDriver:
             recurrent_snapshot_restores=pairs(plan.snapshot_restores),
             recurrent_snapshot_saves=pairs(plan.snapshot_saves),
             num_draft_tokens_next=int(plan.num_draft_tokens_next),
-            spec_slots={rids[i]: s for i, s in enumerate(plan.spec_slots.tolist()) if s > 0},
-            inflight_drafts={rids[i]: d for i, d in enumerate(plan.inflight_drafts.tolist()) if d >= 0},
+            spec_slots={rids[i]: s for i, s in enumerate(plan.spec_slots.tolist()) if s > 0} if n else {},
+            inflight_drafts=(
+                {rids[i]: d for i, d in enumerate(plan.inflight_drafts.tolist()) if d >= 0}
+                if (n and self.num_draft_tokens > 0)
+                else {}
+            ),
             async_safe=bool(plan.flags & _PLAN_ASYNC_SAFE),
         )
         if n or zero_schedule_needs_update(so):
             self._steps[id(so)] = _Step(so, plan, handles, rids, step_empty)
         elif preempted:
             self._preempted_kv_requests.update(preempted)
-        collector = get_metrics_collector()
-        if collector:
+        if collector is not None:
             collector.record_scheduler_metrics(
                 num_waiting=int(stats[2]),
                 num_running=int(stats[1]),
@@ -892,60 +907,93 @@ class EngineCoreDriver:
             accepted = np.full(n, -1, np.int32)
             flat: list[int] = []
             offsets = [0]
-            new_drafts: list[int] = []
-            draft_offsets = [0]
-            for i, rid in enumerate(step.rids):
-                out = index.get(rid)
-                if out is None:
-                    present[i] = 0
-                    logger.warning(
-                        "Skipping scheduler output for request %s: missing req_id_to_index entry in model output.", rid
-                    )
-                elif sampled and not 0 <= out < len(sampled):
-                    present[i] = 2
-                    logger.warning(
-                        "Skipping scheduler output for request %s: req_index=%s out of sampled_token_ids range=%s.",
-                        rid,
-                        out,
-                        len(sampled),
-                    )
-                else:
-                    row = (model_output.req_id_to_row_index or {}).get(rid, out)
-                    count = accepted_by_id.get(rid)
-                    row_tokens = None
-                    if count is not None and spec_emitted is not None and 0 <= row < len(spec_emitted):
-                        # Only a request that verified drafts this step has its emission packed: its accepted drafts
-                        # plus one token. Any other row (a plain decode row riding the same step, or a pooled draft's
-                        # seed packed by a path that resolved acceptance on the host) commits the runner's sampled
-                        # tokens.
-                        row_tokens = [int(t) for t in spec_emitted[row] if int(t) >= 0]
-                        if len(row_tokens) != int(count) + 1:
-                            row_tokens = None
-                    if row_tokens is not None:
-                        flat.extend(row_tokens)
+            has_drafts = spec is not None or spec_drafts is not None
+            if not has_drafts and spec_emitted is None and not accepted_by_id:
+                num_sampled = len(sampled) if sampled else 0
+                for i, rid in enumerate(step.rids):
+                    out = index.get(rid)
+                    if out is None:
+                        present[i] = 0
+                        logger.warning(
+                            "Skipping scheduler output for request %s: missing req_id_to_index entry in model output.",
+                            rid,
+                        )
+                    elif sampled and not 0 <= out < num_sampled:
+                        present[i] = 2
+                        logger.warning(
+                            "Skipping scheduler output for request %s: req_index=%s out of sampled_token_ids range=%s.",
+                            rid,
+                            out,
+                            num_sampled,
+                        )
                     elif sampled:
                         flat.extend(sampled[out])
-                    packed_drafts = None
-                    if spec_drafts is not None and 0 <= row < len(spec_drafts):
-                        packed_drafts = [int(t) for t in spec_drafts[row] if int(t) >= 0]
-                    if packed_drafts:
-                        new_drafts.extend(packed_drafts)
-                    elif spec is not None and out < len(spec):
-                        new_drafts.extend(spec[out])
-                    if count is not None:
-                        accepted[i] = int(count)
-                offsets.append(len(flat))
-                draft_offsets.append(len(new_drafts))
-            has_drafts = spec is not None or spec_drafts is not None
-            events = self._core.commit(
-                step.plan,
-                sampled_tokens=np.asarray(flat, np.int32),
-                sampled_offsets=np.asarray(offsets, np.int32),
-                accepted=accepted,
-                new_drafts=np.asarray(new_drafts, np.int32) if has_drafts else None,
-                new_draft_offsets=np.asarray(draft_offsets, np.int32) if has_drafts else None,
-                present=present,
-            )
+                    offsets.append(len(flat))
+                events = self._core.commit(
+                    step.plan,
+                    sampled_tokens=np.asarray(flat, np.int32),
+                    sampled_offsets=np.asarray(offsets, np.int32),
+                    accepted=accepted,
+                    new_drafts=None,
+                    new_draft_offsets=None,
+                    present=present,
+                )
+            else:
+                new_drafts: list[int] = []
+                draft_offsets = [0]
+                row_index_map = model_output.req_id_to_row_index or {}
+                for i, rid in enumerate(step.rids):
+                    out = index.get(rid)
+                    if out is None:
+                        present[i] = 0
+                        logger.warning(
+                            "Skipping scheduler output for request %s: missing req_id_to_index entry in model output.",
+                            rid,
+                        )
+                    elif sampled and not 0 <= out < len(sampled):
+                        present[i] = 2
+                        logger.warning(
+                            "Skipping scheduler output for request %s: req_index=%s out of sampled_token_ids range=%s.",
+                            rid,
+                            out,
+                            len(sampled),
+                        )
+                    else:
+                        row = row_index_map.get(rid, out)
+                        count = accepted_by_id.get(rid)
+                        row_tokens = None
+                        if count is not None and spec_emitted is not None and 0 <= row < len(spec_emitted):
+                            # Only a request that verified drafts this step has its emission packed: its accepted drafts
+                            # plus one token. Any other row (a plain decode row riding the same step, or a pooled draft's
+                            # seed packed by a path that resolved acceptance on the host) commits the runner's sampled
+                            # tokens.
+                            row_tokens = [int(t) for t in spec_emitted[row] if int(t) >= 0]
+                            if len(row_tokens) != int(count) + 1:
+                                row_tokens = None
+                        if row_tokens is not None:
+                            flat.extend(row_tokens)
+                        elif sampled:
+                            flat.extend(sampled[out])
+                        packed_drafts = None
+                        if spec_drafts is not None and 0 <= row < len(spec_drafts):
+                            packed_drafts = [int(t) for t in spec_drafts[row] if int(t) >= 0]
+                        if packed_drafts:
+                            new_drafts.extend(packed_drafts)
+                        elif spec is not None and out < len(spec):
+                            new_drafts.extend(spec[out])
+                        if count is not None:
+                            accepted[i] = int(count)
+                    offsets.append(len(flat))
+                    draft_offsets.append(len(new_drafts))
+                events = self._core.commit(
+                    step.plan,
+                    sampled_tokens=np.asarray(flat, np.int32),
+                    sampled_offsets=np.asarray(offsets, np.int32),
+                    accepted=accepted,
+                    new_drafts=np.asarray(new_drafts, np.int32) if has_drafts else None,
+                    new_draft_offsets=np.asarray(draft_offsets, np.int32) if has_drafts else None,
+                    present=present,
+                )
         else:
             events = self._core.commit(step.plan)
 

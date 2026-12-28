@@ -136,3 +136,16 @@ def test_pack_preserves_named_sharding_on_non_default_device_order():
     assert len(packed) == 1
     assert isinstance(packed[0].sharding, NamedSharding)
     assert packed[0].sharding.is_equivalent_to(packer.groups[0].sharding, packed[0].ndim)
+
+
+def test_max_leaf_bytes_excludes_large_leaves(mesh):
+    leaves = _make_leaves(mesh)
+    # kind A leaves are (n_dev*2, 16) f32 (>= 128 bytes); kind B leaves are (8,) f32 (32 bytes)
+    packer = StatePacker(leaves, max_leaf_bytes=64)
+    assert len(packer.groups) == 1
+    assert packer.groups[0].shape == (8,)
+    restored = packer.unpack(packer.pack(leaves))
+    for orig, back in zip(leaves, restored, strict=True):
+        assert orig.dtype == back.dtype
+        assert orig.shape == back.shape
+        np.testing.assert_array_equal(np.asarray(orig), np.asarray(back))

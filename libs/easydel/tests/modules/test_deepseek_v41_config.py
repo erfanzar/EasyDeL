@@ -173,3 +173,32 @@ def test_backbone_only_ratios_are_padded_for_mtp():
 def test_invalid_schedules_are_rejected(overrides, message):
     with pytest.raises(ValueError, match=message):
         _small(**overrides)
+
+
+def test_packed_multi_chunk_spec_covers_continuous_batching_buckets():
+    from easydel.modules.deepseek_v41.modeling_deepseek_v41 import _packed_multi_chunk_spec
+
+    for small in (1, 2, 4, 8, 16, 32, 64, 96, 150):
+        assert _packed_multi_chunk_spec(small) is None
+
+    assert _packed_multi_chunk_spec(128) == (64, 4)
+    assert _packed_multi_chunk_spec(256) == (128, 4)
+    assert _packed_multi_chunk_spec(512) == (256, 4)
+    assert _packed_multi_chunk_spec(1024) == (512, 4)
+    assert _packed_multi_chunk_spec(2048) == (512, 8)
+    assert _packed_multi_chunk_spec(4096) == (512, 16)
+    assert _packed_multi_chunk_spec(8192) == (512, 32)
+
+    # Verify B=8/32/64 continuous-batching 4096-token steps (up to 62 decode slots + 2 prefill slots)
+    # stay strictly within the prefill chunk budget once 1-token decode slots are separated out.
+    chunk_len, max_chunks = _packed_multi_chunk_spec(4096)
+    for num_decode, prefill_lens in (
+        (0, (2048, 2048)),
+        (6, (2045, 2045)),
+        (30, (2033, 2033)),
+        (62, (2017, 2017)),
+        (56, (505,) * 8),
+    ):
+        assert num_decode + sum(prefill_lens) <= 4096
+        prefill_chunks = sum((n + chunk_len - 1) // chunk_len for n in prefill_lens)
+        assert 0 < prefill_chunks <= max_chunks

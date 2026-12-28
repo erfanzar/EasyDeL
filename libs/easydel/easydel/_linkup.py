@@ -18,13 +18,19 @@ from __future__ import annotations
 
 import os as _os
 import pickle as _pickle
+import shutil as _shutil
 import sys as _sys
 import types as _types
 from importlib import machinery as _machinery
 from importlib import util as _importlib_util
 from logging import getLogger as _getlogger
 
-from .utils import check_bool_flag as _check_bool_flag
+
+def _check_bool_flag(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment flag without importing JAX or ``easydel.utils``."""
+    default_str = "1" if default else "0"
+    return str(_os.getenv(name, default_str)).lower() in {"true", "yes", "ok", "1", "easy"}
+
 
 _TPU_FLAGS_BY_GENERATION = {
     "v4": ("--xla_enable_async_all_gather=true TPU_MEGACORE=MEGACORE_DENSE "),
@@ -150,17 +156,21 @@ def _detect_tpu_generation_without_jax() -> str | None:
     return None
 
 
-def _maybe_apply_targeted_tpu_flags() -> None:
-    """Apply generation-specific TPU defaults without replacing explicit flags."""
+def _maybe_apply_targeted_tpu_flags() -> str | None:
+    """Apply generation-specific TPU defaults without replacing explicit flags.
+
+    Returns:
+        Normalized TPU generation string if detected, else ``None``.
+    """
     explicit_generation = _os.getenv("EASYDEL_TARGETED_TPU_GENERATION")
     generation = _normalize_tpu_generation(explicit_generation)
     if explicit_generation is None or not explicit_generation.strip():
         generation = _detect_tpu_generation_without_jax()
     if generation is None:
-        return
+        return None
     flags = _TPU_FLAGS_BY_GENERATION.get(generation)
     if not flags:
-        return
+        return generation
     if explicit_generation is None or not explicit_generation.strip():
         _os.environ["EASYDEL_TARGETED_TPU_GENERATION"] = generation
     existing_flags = _os.getenv("LIBTPU_INIT_ARGS", "")
@@ -170,6 +180,65 @@ def _maybe_apply_targeted_tpu_flags() -> None:
     configured_names = {flag.split("=", 1)[0] for flag in (existing_flags + " " + _os.getenv("XLA_FLAGS", "")).split()}
     defaults = " ".join(flag for flag in flags.split() if flag.split("=", 1)[0] not in configured_names)
     _os.environ["LIBTPU_INIT_ARGS"] = (existing_flags + " " + defaults).strip()
+    return generation
+
+
+def _explicit_jax_platforms() -> tuple[str, ...]:
+    """Return explicitly requested JAX platform tokens without importing JAX."""
+    raw = _os.getenv("JAX_PLATFORMS") or _os.getenv("JAX_PLATFORM_NAME") or ""
+    return tuple(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+
+
+def _is_tpu_environment_without_jax(detected_tpu_generation: str | None) -> bool:
+    """Return True when the current process targets TPU without importing JAX."""
+    platforms = _explicit_jax_platforms()
+    if platforms:
+        if "tpu" in platforms and not any(p in {"gpu", "cuda", "rocm"} for p in platforms):
+            return True
+        if any(p in {"gpu", "cuda", "rocm"} for p in platforms):
+            return False
+    if detected_tpu_generation is not None:
+        return True
+    return bool(_os.getenv("TPU_NAME") or _os.getenv("TPU_WORKER_ID") or _os.path.exists("/dev/accel0"))
+
+
+def _is_gpu_environment_without_jax(*, is_tpu: bool) -> bool:
+    """Return True when the current process targets a GPU backend without importing JAX."""
+    if is_tpu:
+        return False
+    platforms = _explicit_jax_platforms()
+    if platforms:
+        return any(p in {"gpu", "cuda", "rocm"} for p in platforms)
+    cuda_visible = _os.getenv("CUDA_VISIBLE_DEVICES")
+    if cuda_visible is not None:
+        normalized = cuda_visible.strip().lower()
+        return normalized not in {"", "none", "-1", "nodevfiles"}
+    for env_name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        val = _os.getenv(env_name)
+        if val is not None and val.strip().lower() not in {"", "none", "-1"}:
+            return True
+    if any(_os.path.exists(path) for path in ("/dev/nvidiactl", "/dev/nvidia0", "/dev/kfd")):
+        return True
+    return _shutil.which("nvidia-smi") is not None
+
+
+_GPU_DEFAULT_XLA_FLAGS: tuple[str, ...] = (
+    "--xla_gpu_enable_pipelined_all_gather=true",
+    "--xla_gpu_enable_pipelined_reduce_scatter=true",
+    "--xla_gpu_enable_pipelined_all_reduce=true",
+    "--xla_gpu_enable_reduce_scatter_combine_by_dim=false",
+    "--xla_gpu_enable_all_gather_combine_by_dim=false",
+    "--xla_gpu_all_gather_combine_threshold_bytes=268435456",
+    "--xla_gpu_reduce_scatter_combine_threshold_bytes=268435456",
+    "--xla_gpu_all_reduce_combine_threshold_bytes=268435456",
+    "--xla_gpu_multi_streamed_windowed_einsum=true",
+    "--xla_gpu_enable_latency_hiding_scheduler=true",
+    "--xla_gpu_enable_cublaslt=true",
+    "--xla_gpu_enable_cudnn_fmha=true",
+    "--xla_gpu_force_compilation_parallelism=4",
+    "--xla_gpu_enable_triton_gemm=false",
+    "--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUDNN,CUSTOM_CALL,DYNAMIC_SLICE_FUSION,WHILE,CONDITIONAL",
+)
 
 
 def _ensure_optional_deepspeed_stub() -> None:
@@ -473,10 +542,16 @@ def _patch_eformer_exception_serialization() -> None:
     _ExceptionInfo.ser_exc_info = classmethod(_patched_ser_exc_info)
 
 
-def _apply_auto_environment() -> None:
-    """Apply EasyDeL's default environment and logging setup."""
+def _apply_auto_environment() -> bool:
+    """Apply EasyDeL's default environment and logging setup.
+
+    Returns:
+        ``True`` if this call set ``JAX_TRACEBACK_FILTERING="off"`` because it
+        was previously unset (signaling that live JAX config should be synced
+        once JAX is imported), else ``False``.
+    """
     if not _check_bool_flag("EASYDEL_AUTO", True):
-        return
+        return False
 
     _sys.setrecursionlimit(10000)
 
@@ -496,54 +571,50 @@ def _apply_auto_environment() -> None:
     _getlogger("eray-executor").setLevel(30)
     _getlogger("absl").setLevel(30)
 
-    _os.environ["NUMEXPR_NUM_THREADS"] = "8"
+    _os.environ.setdefault("NUMEXPR_NUM_THREADS", "8")
 
-    _os.environ["KMP_AFFINITY"] = "noverbose"
+    _os.environ.setdefault("KMP_AFFINITY", "noverbose")
     _os.environ.setdefault("GRPC_VERBOSITY", "ERROR")
     _os.environ.setdefault("GLOG_minloglevel", "3")
     _os.environ.setdefault("HF_ALLOW_CODE_EVAL", "1")
-    _os.environ["CACHE_TRITON_KERNELS"] = "1"
     _os.environ.setdefault("TPU_MIN_LOG_LEVEL", "4")
     _os.environ.setdefault("TPU_STDERR_LOG_LEVEL", "4")
 
     _os.environ.setdefault("TPU_LOG_DIR", "disabled")
     _os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
-    _os.environ["XLA_FLAGS"] = (
-        _os.getenv("XLA_FLAGS", "") + " "
-        "--xla_gpu_triton_gemm_any=true  "
-        "--xla_gpu_enable_while_loop_double_buffering=true  "
-        "--xla_gpu_enable_pipelined_all_gather=true  "
-        "--xla_gpu_enable_pipelined_reduce_scatter=true  "
-        "--xla_gpu_enable_pipelined_all_reduce=true  "
-        "--xla_gpu_enable_reduce_scatter_combine_by_dim=false  "
-        "--xla_gpu_enable_all_gather_combine_by_dim=false  "
-        "--xla_gpu_all_gather_combine_threshold_bytes=33554432 "
-        "--xla_gpu_reduce_scatter_combine_threshold_bytes=33554432 "
-        "--xla_gpu_all_reduce_combine_threshold_bytes=33554432 "
-        "--xla_gpu_multi_streamed_windowed_einsum=true  "
-        "--xla_gpu_enable_latency_hiding_scheduler=true  "
-        "--xla_gpu_enable_cublaslt=true "
-        "--xla_gpu_enable_cudnn_fmha=true "
-        "--xla_gpu_force_compilation_parallelism=4 "
-        "--xla_gpu_enable_triton_gemm=true "
-        "--xla_gpu_enable_command_buffer='' "
-        "--xla_disable_hlo_passes=collective-permute-motion "
-    )
-    _maybe_apply_targeted_tpu_flags()
-    _os.environ.update(
-        {
-            "NCCL_LL128_BUFFSIZE": "-2",
-            "NCCL_LL_BUFFSIZE": "-2",
-            "NCCL_PROTO": "SIMPLE,LL,LL128",
-        }
-    )
+    detected_tpu = _maybe_apply_targeted_tpu_flags()
+    is_tpu = _is_tpu_environment_without_jax(detected_tpu)
+    is_gpu = _is_gpu_environment_without_jax(is_tpu=is_tpu)
+
+    if not is_tpu:
+        existing_xla_flags = _os.getenv("XLA_FLAGS", "")
+        configured_names = {flag.split("=", 1)[0] for flag in existing_xla_flags.split()}
+        candidate_flags = list(_GPU_DEFAULT_XLA_FLAGS)
+        if is_gpu:
+            candidate_flags.append("--xla_disable_hlo_passes=collective-permute-motion")
+        defaults = " ".join(flag for flag in candidate_flags if flag.split("=", 1)[0] not in configured_names)
+        if defaults:
+            _os.environ["XLA_FLAGS"] = f"{existing_xla_flags} {defaults}".strip()
+
+    if is_gpu:
+        _os.environ.setdefault("CACHE_TRITON_KERNELS", "1")
+        _os.environ.setdefault("NCCL_LL128_BUFFSIZE", "-2")
+        _os.environ.setdefault("NCCL_LL_BUFFSIZE", "-2")
+        _os.environ.setdefault("NCCL_PROTO", "SIMPLE,LL,LL128")
+
     if _os.getenv("XLA_PYTHON_CLIENT_MEM_FRACTION", None) is None:
         _os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "1.0"
+    set_traceback_filtering = False
     if _os.getenv("JAX_TRACEBACK_FILTERING", None) is None:
         _os.environ["JAX_TRACEBACK_FILTERING"] = "off"
-        # Dependencies may already have imported JAX, which reads environment
-        # defaults only once. Update the live setting as well as the environment.
+        set_traceback_filtering = True
+    return set_traceback_filtering
+
+
+def _sync_live_jax_traceback_filtering() -> None:
+    """Mirror ``JAX_TRACEBACK_FILTERING=off`` into live JAX config after JAX loads."""
+    if _os.getenv("JAX_TRACEBACK_FILTERING", None) == "off":
         import jax as _jax
 
         _jax.config.update("jax_traceback_filtering", "off")
@@ -579,7 +650,14 @@ def _validate_dependency_versions() -> None:
 
 
 def apply_linkup() -> None:
-    """Run EasyDeL import-time compatibility patches and environment setup."""
+    """Run EasyDeL import-time compatibility patches and environment setup.
+
+    Applies environment variables (``XLA_FLAGS``, ``LIBTPU_INIT_ARGS``,
+    ``NCCL_*``, ``XLA_PYTHON_CLIENT_MEM_FRACTION``) **first**, before any
+    downstream patch or submodule imports ``jax`` / ``jaxlib``, so XLA reads
+    EasyDeL's GPU command-buffer and collective-pipelining flags on startup.
+    """
+    should_sync_traceback_filtering = _apply_auto_environment()
     _ensure_optional_deepspeed_stub()
     _patch_transformers_rope_scaling_property()
     _patch_transformers_mrope_default_rope_validation()
@@ -587,7 +665,8 @@ def apply_linkup() -> None:
     _patch_eformer_exception_serialization()
     _patch_transformers_init_weights_tie_signature()
     _patch_removed_jax_config_flags()
-    _apply_auto_environment()
+    if should_sync_traceback_filtering:
+        _sync_live_jax_traceback_filtering()
 
 
 def _is_ray_driver() -> bool:

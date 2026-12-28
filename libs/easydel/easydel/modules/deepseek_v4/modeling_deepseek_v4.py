@@ -149,9 +149,11 @@ from easydel.layers.compressed_window import (
     packed_block_size,
     raise_if_runtime_true,
     reject_packed_or_padded_batch,
+    resolve_extend_attend_platform,
     run_column_blocks,
     tokens_to_grid,
     trace_compressor_stream,
+    use_fused_extend_attend,
     window_token_bias,
 )
 from easydel.layers.indexer import (
@@ -180,6 +182,7 @@ from .deepseek_v4_configuration import DeepseekV4Config
 # Attend platforms (shared defaults in ``easydel.layers.compressed_window``); module globals so tests can pin a
 # backend per family.
 _DECODE_KERNEL_PLATFORM = DECODE_ATTEND_PLATFORM
+_EXTEND_KERNEL_PLATFORM: str | None = None
 _TRAIN_KERNEL_ENABLED = True
 _TRAIN_KERNEL_PLATFORM = TRAIN_ATTEND_PLATFORM
 
@@ -1227,7 +1230,7 @@ class DeepseekV4Attention(CompressedWindowAttention):
         token_keys = jnp.concatenate([ring.astype(kv.dtype), kv], axis=1)
         write_slot = jnp.where(valid, positions % window, window)
         ring = ring.at[rows, write_slot].set(kv.astype(ring.dtype), mode="drop")
-        gathered = gathered_bias = None
+        entries = top_k = None
         if self.compressor is not None:
             top_k, cache_view = self.compressor.cached_extend(hidden_states, q_residual, positions, valid, cache_view)
             entries = cache_view.compressor_entries
@@ -1239,23 +1242,38 @@ class DeepseekV4Attention(CompressedWindowAttention):
                 token_bias = jnp.concatenate(
                     [token_bias, jnp.where(visible, 0.0, MASK_MIN).astype(jnp.float32)], axis=-1
                 )
-            elif entries is not None and top_k.shape[-1] > 0:
+                entries = None
+        has_sparse_entries = entries is not None and top_k is not None and top_k.shape[-1] > 0
+        if use_fused_extend_attend():
+            out = self.fused_extend_attend(
+                q,
+                token_keys,
+                token_bias,
+                entries=entries if has_sparse_entries else None,
+                top_k=top_k if has_sparse_entries else None,
+                valid=valid,
+                platform=resolve_extend_attend_platform(_EXTEND_KERNEL_PLATFORM),
+                precision=jax.lax.Precision.HIGHEST,
+            )
+        else:
+            gathered = gathered_bias = None
+            if has_sparse_entries:
                 k = top_k.shape[-1]
                 flat, flat_bias = gather_selected_entries(entries, top_k.reshape(slots, block * k))
                 gathered = flat.reshape(slots, block, k, -1).astype(kv.dtype)
                 gathered_bias = flat_bias.reshape(slots, block, k)
-        out = block_sink_attention(
-            q,
-            token_keys,
-            token_bias,
-            self.sinks.value,
-            scaling=self.scaling,
-            gathered=gathered,
-            gathered_bias=gathered_bias,
-            # Same numerics as the per-column path this replaces: the registered compressed-window decode op runs
-            # both contractions at HIGHEST (TPU default precision is single-pass bf16, ~1e-2 logit error).
-            precision=jax.lax.Precision.HIGHEST,
-        )
+            out = block_sink_attention(
+                q,
+                token_keys,
+                token_bias,
+                self.sinks.value,
+                scaling=self.scaling,
+                gathered=gathered,
+                gathered_bias=gathered_bias,
+                # Same numerics as the per-column path this replaces: the registered compressed-window decode op runs
+                # both contractions at HIGHEST (TPU default precision is single-pass bf16, ~1e-2 logit error).
+                precision=jax.lax.Precision.HIGHEST,
+            )
         new_position = jnp.where(n_valid > 0, positions[:, 0] + n_valid, cache_view.cache_position)
         return out, cache_view.replace(window_kv=ring, cache_position=new_position)
 

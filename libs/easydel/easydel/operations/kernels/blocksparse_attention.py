@@ -20,6 +20,7 @@ import typing as tp
 
 import jax
 from eformer.loggings import get_logger
+from ejkernel.callib import has_tilelang_ffi_support  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules import BlockSparseAttentionConfig, blocksparse_attention  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.ops import BwdParams, FwdParams  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
@@ -52,7 +53,7 @@ def _extract_block_size(cfg_obj: tp.Any, *field_names: str) -> int | None:
 
 @OperationRegistry.register
 class BlockSparseAttn(BaseDenseAttentionOp):
-    """Pallas/Triton Splash / Block-Sparse Attention adapter registered as ``"blocksparse"``."""
+    """Pallas/TileLang/Triton Splash / Block-Sparse Attention adapter registered as ``"blocksparse"``."""
 
     impl_name = "blocksparse"
     requirements_name = "splash"
@@ -93,12 +94,21 @@ class BlockSparseAttn(BaseDenseAttentionOp):
 
         query_length, key_length = query.shape[1], key.shape[1]
         query_dim, key_dim, value_dim = query.shape[-1], key.shape[-1], value.shape[-1]
-        if not (query_dim == key_dim == value_dim):
+        if query_dim != key_dim:
             return _vanilla_fallback()
 
         backend = jax.default_backend()
         is_tpu, is_gpu = backend == "tpu", backend == "gpu"
         blocksparse_cfg = self.metadata.get_operation_config("blocksparse")
+        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        cfg_plat = "xla" if force_xla else cfg_field_str(blocksparse_cfg, "platform")
+        gpu_tilelang_ok = is_gpu and has_tilelang_ffi_support() and cfg_plat in ("auto", "tilelang")
+
+        # Native TileLang (and Triton/XLA) on GPU support ``query_dim != value_dim``
+        # directly; only TPU Pallas and legacy CUDA C++ require matching Q/V dims.
+        if query_dim != value_dim and (not is_gpu or cfg_plat == "cuda"):
+            return _vanilla_fallback()
+
         if blocksparse_cfg is None and is_tpu:
             q_blk = 1024 if query_length % 1024 == 0 else 512
             k_blk_fwd = 1024 if key_length % 1024 == 0 else 512
@@ -115,10 +125,14 @@ class BlockSparseAttn(BaseDenseAttentionOp):
         k_block = _extract_block_size(
             blocksparse_cfg, "k_block_size", "block_size_k", "blocksize_k"
         ) or _extract_block_size(base_cfg, "k_block_size", "block_size_k", "blocksize_k")
-        bad_blocks = (q_block is not None and q_block > 0 and query_length % q_block != 0) or (
-            k_block is not None and k_block > 0 and key_length % k_block != 0
+        # Native TileLang blocksparse attention on GPU supports arbitrary unaligned
+        # sequence lengths (no 512-token TPU Pallas block-divisibility requirement).
+        bad_blocks = (not gpu_tilelang_ok) and (
+            (q_block is not None and q_block > 0 and query_length % q_block != 0)
+            or (k_block is not None and k_block > 0 and key_length % k_block != 0)
         )
-        if (is_tpu and query_length == 1) or (is_gpu and (query_dim % 16 != 0 or value_dim % 16 != 0)) or bad_blocks:
+        gpu_unaligned_dim = is_gpu and (not gpu_tilelang_ok) and (query_dim % 16 != 0 or value_dim % 16 != 0)
+        if (is_tpu and query_length == 1) or gpu_unaligned_dim or bad_blocks:
             if bad_blocks:
                 logger.warning(
                     "Falling back to vanilla attention due to incompatible block-sparse shape "
@@ -130,8 +144,6 @@ class BlockSparseAttn(BaseDenseAttentionOp):
                 )
             return _vanilla_fallback()
 
-        force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-        cfg_plat = "xla" if force_xla else cfg_field_str(blocksparse_cfg, "platform")
         sp_mode = cfg_field_str(blocksparse_cfg, "sequence_parallel_mode")
         has_dense_mask = mask_info is not None and getattr(mask_info, "_attention_mask", None) is not None
         has_raw_pos_without_seg = (

@@ -51,34 +51,60 @@ _MLA_RAGGED_ATTN_MECHANISMS = {
 }
 RELATIVE_BIAS_RAGGED_ATTN_MECHANISM = "relative_bias_ragged_page_attention"
 _RELATIVE_BIAS_MODEL_TYPES = frozenset({"inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text"})
+_CHUNKED_LOCAL_MODEL_TYPES = frozenset({"llama4", "llama4_text"})
 
 
-def _local_config_uses_relative_bias(model_path: str) -> bool:
-    """Cheaply peek a local ``config.json`` to detect relative-bias models before loading."""
+def _load_local_config_candidates(model_path: str) -> list[dict[str, Any]]:
+    """Load local ``config.json`` (and optional ``text_config``) for cheap pre-load inspection."""
     import json
     import os
 
     cfg_path = os.path.join(model_path, "config.json")
     if not os.path.isfile(cfg_path):
-        return False
+        return []
     try:
         with open(cfg_path, encoding="utf-8") as fh:
             raw = json.load(fh)
     except Exception:
-        return False
+        return []
     if not isinstance(raw, dict):
-        return False
+        return []
     candidates = [raw]
     text_cfg = raw.get("text_config")
     if isinstance(text_cfg, dict):
         candidates.append(text_cfg)
-    for cfg in candidates:
+    return candidates
+
+
+def _local_config_uses_relative_bias(model_path: str) -> bool:
+    """Cheaply peek a local ``config.json`` to detect relative-bias models before loading."""
+    for cfg in _load_local_config_candidates(model_path):
         model_type = str(cfg.get("model_type", "")).strip().lower()
         if model_type in _RELATIVE_BIAS_MODEL_TYPES:
             return True
         mech = str(cfg.get("attn_mechanism", "")).strip().lower()
         if mech in ("relative_bias_attention", RELATIVE_BIAS_RAGGED_ATTN_MECHANISM):
             return True
+    return False
+
+
+def _local_config_uses_chunked_attention(model_path: str) -> bool:
+    """Cheaply peek a local ``config.json`` to detect chunked local attention models (e.g. Llama-4)."""
+    for cfg in _load_local_config_candidates(model_path):
+        model_type = str(cfg.get("model_type", "")).strip().lower()
+        if model_type in _CHUNKED_LOCAL_MODEL_TYPES:
+            return True
+        chunk_size = cfg.get("attention_chunk_size")
+        if chunk_size is not None:
+            try:
+                if int(chunk_size) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        layer_types = cfg.get("layer_types")
+        if isinstance(layer_types, list):
+            if any(str(lt).strip().lower() in ("chunked_attention", "chunk") for lt in layer_types):
+                return True
     return False
 
 
@@ -466,9 +492,14 @@ def _load_model(
     user_config_kwargs = dict(loading_kwargs.config_kwargs or {})
     user_provided_attn = "attn_mechanism" in user_config_kwargs
     requested_attn = user_config_kwargs.get("attn_mechanism") if user_provided_attn else None
+    if requested_attn is None:
+        user_provided_attn = False
     decoding_engine = normalize_decoding_engine(decoding_engine)
-    if decoding_engine is None and not user_provided_attn and _local_config_uses_relative_bias(model):
-        preferred_attn_mechanism = RELATIVE_BIAS_RAGGED_ATTN_MECHANISM
+    if decoding_engine is None and not user_provided_attn:
+        if _local_config_uses_relative_bias(model):
+            preferred_attn_mechanism = RELATIVE_BIAS_RAGGED_ATTN_MECHANISM
+        elif backend == "gpu" and _local_config_uses_chunked_attention(model):
+            preferred_attn_mechanism = AttentionMechanisms.RAGGED_PAGE_ATTENTION_V3
     if decoding_engine is not None:
         if decoding_engine == "triton" and backend != "gpu":
             raise ValueError("decoding_engine='triton' requires a GPU backend")
@@ -479,8 +510,6 @@ def _load_model(
             mla_attn_mechanism=requested_attn,
             esurge_decoding_engine=decoding_engine,
         )
-    if requested_attn is None:
-        user_provided_attn = False
 
     if user_provided_attn:
         attn_value = (
@@ -550,7 +579,7 @@ def _load_model(
         # automatic MLA/backend retargeting before that validation can run.
         return loaded
     text_config = loaded.config.get_text_config()
-    from easydel.infra.mixins.generation import _detect_relative_bias_attention
+    from easydel.infra.mixins.generation import _detect_chunked_local_attention, _detect_relative_bias_attention
 
     if _detect_relative_bias_attention(loaded, text_config):
         attn_value = normalize_attn_mechanism_value(getattr(text_config, "attn_mechanism", None))
@@ -575,7 +604,7 @@ def _load_model(
     if has_mla_attention and _mla_kernel_compatible:
         attn_value = normalize_attn_mechanism_value(getattr(text_config, "attn_mechanism", None))
         mla_compatible = attn_value in _MLA_RAGGED_ATTN_MECHANISMS
-        if jax.default_backend() == "gpu":
+        if jax.default_backend() == "gpu" and user_provided_attn:
             mla_compatible = mla_compatible or attn_value in {
                 AttentionMechanisms.UNIFIED_ATTENTION.value,
                 AttentionMechanisms.PAGED_FLASH_ATTENTION.value,
@@ -610,6 +639,24 @@ def _load_model(
             decode_attn_mechanism=fallback_attn,
         )
         loaded = loaded.merge_module(compat_graphdef, loaded.graphstate, loaded.graphother)
+    elif (
+        jax.default_backend() == "gpu"
+        and not user_provided_attn
+        and _detect_chunked_local_attention(loaded, text_config)
+    ):
+        attn_value = normalize_attn_mechanism_value(getattr(text_config, "attn_mechanism", None))
+        target_chunked = AttentionMechanisms.RAGGED_PAGE_ATTENTION_V3.value
+        if attn_value != target_chunked:
+            logger.info(
+                "Chunked local attention architecture detected on GPU; selecting inference attention mechanism "
+                f"{target_chunked!r}."
+            )
+            compat_graphdef = loaded.new_graphdef(
+                recursive_update=True,
+                attn_mechanism=target_chunked,
+                decode_attn_mechanism=target_chunked,
+            )
+            loaded = loaded.merge_module(compat_graphdef, loaded.graphstate, loaded.graphother)
 
     return loaded
 

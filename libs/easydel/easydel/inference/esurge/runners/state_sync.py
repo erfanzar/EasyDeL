@@ -79,6 +79,7 @@ class SequenceStateSync:
         spec_recurrent_commit_cpu: np.ndarray,
         pending_spec_recurrent_commit_by_req: dict[str, int],
         defer_row_clears: bool = False,
+        is_vlm_model: bool = True,
     ) -> None:
         """Capture the live state handles this synchronizer operates on.
 
@@ -98,6 +99,7 @@ class SequenceStateSync:
                 the surviving rows. Slot-pooled runners always clear here.
         """
         self.defer_row_clears = bool(defer_row_clears)
+        self._is_vlm_model = bool(is_vlm_model)
         self.sequence_buffer = sequence_buffer
         self.requests = requests
         self.slot_pool = slot_pool
@@ -182,7 +184,8 @@ class SequenceStateSync:
 
         removed_recurrent_slots: list[int] = []
         finished_reqs: list[CachedRequestState] = []
-        for req_id in sorted(scheduler_output.finished_req_ids):
+        finished_ids_sorted = sorted(scheduler_output.finished_req_ids) if scheduler_output.finished_req_ids else ()
+        for req_id in finished_ids_sorted:
             slot = self.slot_pool.release_slot(str(req_id), forget_rank=True)
             if slot is not None:
                 # Every slot of the request's group is cleared for the group's next owner.
@@ -211,7 +214,7 @@ class SequenceStateSync:
         # 2) Remove finished from sequence buffer (functional)
         removed_req_indices: list[int] = []
         removed_req_index_by_id: dict[str, int] = {}
-        for req_id in sorted(scheduler_output.finished_req_ids):
+        for req_id in finished_ids_sorted:
             req_index = self.sequence_buffer.remove_request(req_id)
             if req_index is not None:
                 removed_req_indices.append(req_index)
@@ -222,15 +225,16 @@ class SequenceStateSync:
         # token budget exhaustion still hold valid rows and pages - removing them
         # would force re-insertion next cycle and trigger "No free sequence row
         # in target DP shard" errors when shard rows are full.
-        for req_id in sorted(scheduler_output.preempted_req_ids):
-            req_index = self.sequence_buffer.remove_request(req_id)
-            self.pending_spec_recurrent_commit_by_req.pop(str(req_id), None)
-            slot = self.slot_pool.release_slot(str(req_id), forget_rank=False)
-            if slot is not None:
-                removed_recurrent_slots.extend(self.slot_pool.group_slots(int(slot)))
-            if req_index is not None:
-                removed_req_indices.append(req_index)
-                removed_req_index_by_id[req_id] = req_index
+        if scheduler_output.preempted_req_ids:
+            for req_id in sorted(scheduler_output.preempted_req_ids):
+                req_index = self.sequence_buffer.remove_request(req_id)
+                self.pending_spec_recurrent_commit_by_req.pop(str(req_id), None)
+                slot = self.slot_pool.release_slot(str(req_id), forget_rank=False)
+                if slot is not None:
+                    removed_recurrent_slots.extend(self.slot_pool.group_slots(int(slot)))
+                if req_index is not None:
+                    removed_req_indices.append(req_index)
+                    removed_req_index_by_id[req_id] = req_index
 
         # 3b) Clear recurrent/SSM state for freed slots so the next request
         # assigned to the same slot starts from a clean state. Slot-pooled
@@ -271,25 +275,44 @@ class SequenceStateSync:
         # 5) Update cached requests and page tables
         req_data = scheduler_output.scheduled_cached_reqs
         inflight_drafts = getattr(scheduler_output, "inflight_drafts", None) or {}
-        upd_req_indices: list[int] = []
-        upd_num_computed_vals: list[int] = []
+        spec_slots = getattr(scheduler_output, "spec_slots", None)
         batched_page_rows: list[tuple[int, tuple[list[int], ...]]] = []
+        num_computed_buf = self.sequence_buffer.num_computed_tokens
+        req_id_to_index_get = self.sequence_buffer.req_id_to_index.get
+        requests_get = self.requests.get
+        uses_spmd_dp = self.slot_pool.uses_spmd_dp()
+        dp_ranks = req_data.dp_ranks
+        n_dp_ranks = len(dp_ranks)
+        nct_list = req_data.num_computed_tokens
+        new_pages_list = req_data.new_page_ids
+        resumed_list = req_data.resumed_from_preemption
+        new_token_ids_list = req_data.new_token_ids
+        n_new_token_ids = len(new_token_ids_list)
 
         for i, req_id in enumerate(req_data.req_ids):
-            req_state = self.requests.get(req_id)
+            req_state = requests_get(req_id)
             if req_state is None:
                 continue
-            if i < len(req_data.dp_ranks) and req_data.dp_ranks[i] is not None:
-                self.slot_pool.dp_rank_by_req[str(req_id)] = int(req_data.dp_ranks[i])
+            if i < n_dp_ranks and dp_ranks[i] is not None:
+                self.slot_pool.dp_rank_by_req[str(req_id)] = int(dp_ranks[i])
 
-            nct = req_data.num_computed_tokens[i]
-            new_page_ids = req_data.new_page_ids[i]
-            resumed_from_preemption = req_data.resumed_from_preemption[i]
+            nct = nct_list[i]
+            new_page_ids = new_pages_list[i]
+            resumed_from_preemption = resumed_list[i]
 
             req_state.num_computed_tokens = nct
+            has_new_pages = False
             if not resumed_from_preemption:
-                for page_ids, new_ids in zip(req_state.page_ids, new_page_ids, strict=False):
-                    page_ids.extend(new_ids)
+                if len(new_page_ids) == 1:
+                    ids0 = new_page_ids[0]
+                    if ids0:
+                        req_state.page_ids[0].extend(ids0)
+                        has_new_pages = True
+                else:
+                    for page_ids, new_ids in zip(req_state.page_ids, new_page_ids, strict=False):
+                        if new_ids:
+                            page_ids.extend(new_ids)
+                            has_new_pages = True
             else:
                 req_state.page_ids = tuple(list(ids) for ids in new_page_ids)
                 if int(nct) < int(req_state.num_prompt_tokens):
@@ -305,30 +328,22 @@ class SequenceStateSync:
                         req_state.prefill_deepstack_visual_embeds = None
                         req_state.token_types = None
 
-            req_index = self.sequence_buffer.req_id_to_index.get(req_id)
+            req_index = req_id_to_index_get(req_id)
             if req_index is None:
                 req_ids_to_add.append(req_id)
                 continue
-            if self.slot_pool.uses_spmd_dp():
+            if uses_spmd_dp:
                 self.slot_pool.assign_slot(req_id, self.slot_pool.dp_rank_by_req.get(str(req_id)))
 
-            upd_req_indices.append(req_index)
-            upd_num_computed_vals.append(int(nct))
-            if not resumed_from_preemption and req_id not in inflight_drafts:
-                new_tokens = req_data.new_token_ids[i] if i < len(req_data.new_token_ids) else ()
+            num_computed_buf[req_index] = int(nct)
+            if spec_slots and not resumed_from_preemption and req_id not in inflight_drafts:
+                new_tokens = new_token_ids_list[i] if i < n_new_token_ids else ()
                 self._rewind_to_committed(req_state, req_index, int(nct), new_tokens, scheduler_output)
             if resumed_from_preemption:
                 # Resumed requests may provide a full replacement page table.
                 self.sequence_buffer.page_table.add_row(new_page_ids, req_index)
-            else:
-                if any(len(ids) for ids in new_page_ids):
-                    batched_page_rows.append((req_index, new_page_ids))
-
-        if upd_req_indices:
-            # num_computed_tokens is now a NumPy array, use standard indexing
-            idx_arr = np.array(upd_req_indices, dtype=np.int32)
-            val_arr = np.array(upd_num_computed_vals, dtype=np.int32)
-            self.sequence_buffer.num_computed_tokens[idx_arr] = val_arr
+            elif has_new_pages:
+                batched_page_rows.append((req_index, new_page_ids))
 
         if batched_page_rows:
             indices = [ix for ix, _ in batched_page_rows]
@@ -424,15 +439,16 @@ class SequenceStateSync:
         # Drop cached VLM prompt helpers once prefill is complete to free host RAM.
         # Raw media / cached mm_features are retained until finish so preemption
         # re-prefill can recompute embeddings and mRoPE positions cleanly.
-        for req_state in self.requests.values():
-            if (
-                req_state.prefill_inputs_embeds is not None
-                and req_state.num_computed_tokens >= req_state.num_prompt_tokens
-            ):
-                req_state.prefill_inputs_embeds = None
-                req_state.prefill_position_ids = None
-                req_state.prefill_visual_pos_masks = None
-                req_state.prefill_deepstack_visual_embeds = None
+        if getattr(self, "_is_vlm_model", True):
+            for req_state in self.requests.values():
+                if (
+                    req_state.prefill_inputs_embeds is not None
+                    and req_state.num_computed_tokens >= req_state.num_prompt_tokens
+                ):
+                    req_state.prefill_inputs_embeds = None
+                    req_state.prefill_position_ids = None
+                    req_state.prefill_visual_pos_masks = None
+                    req_state.prefill_deepstack_visual_embeds = None
 
         has_changes = (
             len(scheduler_output.finished_req_ids) > 0
@@ -490,7 +506,10 @@ class SequenceStateSync:
         tokens = [int(t) for t in new_tokens][: known - num_computed]
         out = req_state.output_token_ids
         if len(tokens) == known - num_computed and len(out) >= num_computed - num_prompt:
-            buf.token_ids[req_index, num_computed:known] = np.asarray(tokens, dtype=np.int32)
+            if len(tokens) == 1:
+                buf.token_ids[req_index, num_computed] = tokens[0]
+            else:
+                buf.token_ids[req_index, num_computed:known] = np.asarray(tokens, dtype=np.int32)
             del out[num_computed - num_prompt :]
             out.extend(tokens)
         elif int(buf.num_tokens_no_spec[req_index]) > known:
@@ -567,25 +586,25 @@ class SequenceStateSync:
         pre_windows = pre_results.windows
         pre_request_seq_lens = pre_results.request_seq_lens
 
-        valid_sampled_token_ids: list[np.ndarray] = []
+        valid_sampled_token_ids: list[int | None] = []
         for window in pre_windows:
             next_tokens_cpu = np.asarray(window.sampled_token_ids)
             for row_pos, is_valid in zip(window.row_positions, window.valid_mask, strict=False):
                 if not is_valid:
-                    valid_sampled_token_ids.append(np.array([], dtype=np.int32))
+                    valid_sampled_token_ids.append(None)
                     continue
-                valid_sampled_token_ids.append(np.array([int(next_tokens_cpu[row_pos])], dtype=np.int32))
+                valid_sampled_token_ids.append(int(next_tokens_cpu[row_pos]))
 
         for pre_req_idx, _, req_state, placeholder_idx in pre_request_seq_lens:
-            sampled_ids = valid_sampled_token_ids[pre_req_idx]
-            if len(sampled_ids) == 0:
+            token_id = valid_sampled_token_ids[pre_req_idx]
+            if token_id is None:
                 continue
             self._repair_placeholder(
                 self.sequence_buffer,
                 self.requests,
                 req_state,
                 int(placeholder_idx),
-                int(sampled_ids[-1]),
+                token_id,
                 self.max_model_len,
             )
 
@@ -625,15 +644,34 @@ class SequenceStateSync:
                 registered request.
             ValueError: If a placeholder position exceeds ``max_model_len``.
         """
+        n_sampled = len(sampled_token_ids)
+        requests_get = requests.get
+        req_id_to_index_get = sequence_buffer.req_id_to_index.get
+        token_ids = sequence_buffer.token_ids
         for pre_req_idx, _, req_state, placeholder_idx in request_seq_lens:
-            if pre_req_idx >= len(sampled_token_ids):
+            if pre_req_idx >= n_sampled:
                 continue
             sampled_ids = sampled_token_ids[pre_req_idx]
-            if len(sampled_ids) == 0:
+            if not sampled_ids:
                 continue
-            SequenceStateSync._repair_placeholder(
-                sequence_buffer, requests, req_state, int(placeholder_idx), int(sampled_ids[-1]), max_model_len
-            )
+            req_id = req_state.req_id
+            tracked = requests_get(req_id)
+            if tracked is None:
+                continue
+            if req_state is not tracked:
+                raise RuntimeError("Request state mismatch")
+            pos = int(placeholder_idx)
+            if pos < 0 or pos + 1 > max_model_len:
+                raise ValueError(f"Token position {pos} exceeds max_model_len {max_model_len}")
+            output_pos = pos - int(req_state.num_prompt_tokens)
+            out_list = req_state.output_token_ids
+            if not (0 <= output_pos < len(out_list)):
+                continue
+            tok = int(sampled_ids[-1])
+            out_list[output_pos] = tok
+            req_idx = req_id_to_index_get(req_id)
+            if req_idx is not None:
+                token_ids[req_idx, pos] = tok
 
     def reorder_decode_first(self, scheduler_output: SchedulerOutput) -> None:
         """Reorder active requests so decode requests are placed first.
@@ -649,21 +687,22 @@ class SequenceStateSync:
         Side Effects:
             - Modifies sequence_buffer ordering via swap_states().
         """
-        i, j = 0, self.sequence_buffer.num_reqs - 1
+        buf = self.sequence_buffer
+        num_reqs = buf.num_reqs
+        if num_reqs <= 1:
+            return
+        req_ids = buf.req_ids
+        num_computed_vals = buf.num_computed_tokens[:num_reqs].tolist()
+        sched_get = scheduler_output.num_scheduled_tokens.get
+        i, j = 0, num_reqs - 1
         while i < j:
-            i_req_id = self.sequence_buffer.req_ids[i]
-            j_req_id = self.sequence_buffer.req_ids[j]
+            i_req_id = req_ids[i]
+            j_req_id = req_ids[j]
             if i_req_id is None or j_req_id is None:
                 break
 
-            i_is_decode = (
-                scheduler_output.num_scheduled_tokens.get(i_req_id, 0) == 1
-                and self.sequence_buffer.num_computed_tokens[i] > 0
-            )
-            j_is_decode = (
-                scheduler_output.num_scheduled_tokens.get(j_req_id, 0) == 1
-                and self.sequence_buffer.num_computed_tokens[j] > 0
-            )
+            i_is_decode = sched_get(i_req_id, 0) == 1 and num_computed_vals[i] > 0
+            j_is_decode = sched_get(j_req_id, 0) == 1 and num_computed_vals[j] > 0
 
             if i_is_decode:
                 i += 1
@@ -671,7 +710,8 @@ class SequenceStateSync:
                 j -= 1
             else:
                 # Swap to move a decode request forward.
-                self.sequence_buffer.swap_states(i, j)
+                buf.swap_states(i, j)
+                num_computed_vals[i], num_computed_vals[j] = num_computed_vals[j], num_computed_vals[i]
                 i += 1
                 j -= 1
 

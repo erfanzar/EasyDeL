@@ -159,6 +159,12 @@ class CompressedWindowAttention(UnifiedAttention):
             runtime_dtype=dtype,
             runtime_softmax_dtype=jnp.float32,
         )
+        self.extend_op = resolve_operation(
+            "compressed_window_extend",
+            config,
+            runtime_dtype=dtype,
+            runtime_softmax_dtype=jnp.float32,
+        )
 
     # ------------------------------------------------------------------ projections
     def project_query(
@@ -260,6 +266,46 @@ class CompressedWindowAttention(UnifiedAttention):
             self.sinks.value.astype(jnp.float32),
             softmax_scale=self.scaling,
             platform=platform,
+        ).attention_outputs
+
+    def fused_extend_attend(
+        self,
+        q: Array,
+        token_keys: Array,
+        token_bias: Array,
+        *,
+        entries: Array | None = None,
+        top_k: Array | None = None,
+        valid: Array | None = None,
+        platform: str | None = None,
+        precision: jax.lax.PrecisionLike = None,
+        slot_axes: tp.Sequence[str] = (),
+    ) -> Array:
+        """Zero-gather block-extend attend through the registered ``compressed_window_extend`` operation.
+
+        Args:
+            q: Rotated queries ``[S, H, blk, D]``.
+            token_keys: Shared token K/V keys ``[S, L_tok, D]`` (ring + block, plus optional HCA entries).
+            token_bias: Additive fp32 bias ``[S, blk, L_tok]`` (head-broadcast).
+            entries: Optional compressed-entry pool ``[S, E_max, D]``.
+            top_k: Optional per-query selected entry indices ``[S, blk, K_sel]`` (int32, ``-1`` = invalid).
+            valid: Optional query validity mask ``[S, blk]`` enabling dynamic slot/query skipping.
+            platform: Kernel platform override (``None`` = adapter auto-dispatch).
+            precision: Optional JAX matmul precision hint (used by XLA fallback).
+            slot_axes: Optional mesh axes along which cache slots (axis 0) are sharded.
+        """
+        return self.extend_op(
+            q,
+            token_keys,
+            token_bias,
+            self.sinks.value.astype(jnp.float32),
+            entries=entries,
+            top_k=top_k,
+            valid=valid,
+            softmax_scale=self.scaling,
+            precision=precision,
+            platform=platform,
+            slot_axes=slot_axes,
         ).attention_outputs
 
 

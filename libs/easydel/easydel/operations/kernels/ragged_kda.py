@@ -156,6 +156,11 @@ class RaggedKDAOp(OperationImpl):
         """TPU path: use the operation config's platform (default ``"auto"``: Pallas TPU kernel)."""
         return self._forward(*args, **kwargs, platform=None)
 
+    @jax.named_scope("easydel-ragged-kda")
+    def forward_gpu(self, *args, **kwargs) -> tuple[Array, ...]:
+        """GPU path: use the operation config's platform (default ``"auto"``: TileLang/Triton GPU kernel)."""
+        return self._forward(*args, **kwargs, platform=None)
+
     def _forward(
         self,
         query: Array,

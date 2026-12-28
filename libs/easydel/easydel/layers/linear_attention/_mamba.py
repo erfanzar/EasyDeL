@@ -46,12 +46,14 @@ from jaxtyping import Array
 from spectrax import apply_logical_sharding, common_types
 
 from easydel.infra.sequence_packing import (
+    causal_depthwise_conv1d_sp,
     packed_segment_ids_from_mask_info,
+    resolve_sp_halo_context,
     segmented_depthwise_causal_conv1d,
 )
 from easydel.infra.sharding import sharding_for_layout
 from easydel.layers.linears import ColumnParallelLinear, RowParallelLinear, rescaled_residual_init
-from easydel.layers.norms import RMSNormGated, rms_norm
+from easydel.layers.norms import RMSNormGated, promote_dtype, rms_norm
 
 from ._depthwise_conv import ChannelMajorConv1D
 from ._masking import apply_mask_to_padding_states
@@ -66,6 +68,135 @@ __all__ = (
     "Mamba2Mixer",
     "compute_mamba2_mup_vector",
 )
+
+# Minimum token count (batch * seq_len) to split Mamba-2 depthwise conv1d across
+# (x, B, C) channels so long-context training avoids a large minor-axis d_conv_out
+# backward concatenate without adding extra kernel launches for tiny sequences.
+_CONV_SPLIT_MIN_TOKENS: tp.Final[int] = 4096
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _in_proj_and_split(
+    x: Array,
+    kernel: Array,
+    bias: Array | None,
+    split_sizes: tuple[int, ...],
+    precision: lax.PrecisionLike,
+    bias_dtype: jnp.dtype | None,
+) -> tuple[Array, ...]:
+    """Run fused dense ``in_proj`` matmul and trailing-axis split with a concat-free VJP.
+
+    Forward executes a single dense GEMM ``x @ kernel (+ bias)`` and splits the
+    output along the last axis into ``split_sizes``. Backward avoids materializing
+    an activation-sized minor-axis ``concatenate`` over the split cotangents by
+    slicing the compact ``kernel`` matrix into matching column blocks,
+    accumulating ``d_x = sum_i (d_i @ kernel_i.T)``, and concatenating only the
+    compact parameter gradients ``d_kernel`` (and optional ``d_bias``).
+    """
+    del bias_dtype
+    projected = lax.dot_general(
+        x,
+        kernel,
+        (((x.ndim - 1,), (0,)), ((), ())),
+        precision=precision,
+    )
+    if bias is not None:
+        projected = projected + bias
+    offsets: list[int] = []
+    acc = 0
+    for size in split_sizes[:-1]:
+        acc += size
+        offsets.append(acc)
+    return tuple(jnp.split(projected, offsets, axis=-1))
+
+
+def _in_proj_and_split_fwd(
+    x: Array,
+    kernel: Array,
+    bias: Array | None,
+    split_sizes: tuple[int, ...],
+    precision: lax.PrecisionLike,
+    bias_dtype: jnp.dtype | None,
+) -> tuple[tuple[Array, ...], tuple[Array, Array]]:
+    outputs = _in_proj_and_split(x, kernel, bias, split_sizes, precision, bias_dtype)
+    return outputs, (x, kernel)
+
+
+def _in_proj_and_split_bwd(
+    split_sizes: tuple[int, ...],
+    precision: lax.PrecisionLike,
+    bias_dtype: jnp.dtype | None,
+    res: tuple[Array, Array],
+    cotangents: tuple[Array, ...],
+) -> tuple[Array, Array, Array | None]:
+    x, kernel = res
+    batch_axes = tuple(range(x.ndim - 1))
+    hidden_size = int(x.shape[-1])
+    d_x: Array | None = None
+    d_kernel_parts: list[Array] = []
+    d_bias_parts: list[Array] = []
+
+    # Greedily coalesce consecutive narrow split cotangents whose combined width
+    # stays within ``hidden_size`` (e.g. Mamba-2's ``[d_B, d_C, d_dt]`` = 2112 <= 2688).
+    # Merging k narrow parts eliminates (k - 1) full HBM reads of ``x`` plus (k - 1)
+    # read-modify-writes of ``d_x`` and replaces starved small-K/N GEMMs (like
+    # ``d_dt`` with width 64/128) with one high-occupancy GEMM pair while keeping
+    # transient concat scratch <= sizeof(x) (never concatenating wide ``gate``/``x``).
+    n_parts = len(split_sizes)
+    idx = 0
+    start = 0
+    while idx < n_parts:
+        group_start = start
+        group_width = split_sizes[idx]
+        group_end_idx = idx + 1
+        while group_end_idx < n_parts and group_width + split_sizes[group_end_idx] <= hidden_size:
+            group_width += split_sizes[group_end_idx]
+            group_end_idx += 1
+        end = group_start + group_width
+
+        if bias_dtype is not None:
+            for d_part in cotangents[idx:group_end_idx]:
+                d_bias_parts.append(jnp.sum(d_part, axis=batch_axes))
+
+        if group_end_idx == idx + 1:
+            d_part = cotangents[idx]
+            d_group_dot = d_part.astype(x.dtype) if d_part.dtype != x.dtype else d_part
+        else:
+            group_parts = [(ct.astype(x.dtype) if ct.dtype != x.dtype else ct) for ct in cotangents[idx:group_end_idx]]
+            d_group_dot = jnp.concatenate(group_parts, axis=-1)
+
+        w_part = kernel[:, group_start:end]
+        dx_term = lax.dot_general(
+            d_group_dot,
+            w_part,
+            (((d_group_dot.ndim - 1,), (1,)), ((), ())),
+            precision=precision,
+        )
+        d_x = dx_term if d_x is None else (d_x + dx_term)
+        dw_part = lax.dot_general(
+            x,
+            d_group_dot,
+            ((batch_axes, batch_axes), ((), ())),
+            precision=precision,
+        )
+        d_kernel_parts.append(dw_part)
+        start = end
+        idx = group_end_idx
+
+    assert d_x is not None
+    d_x = d_x.astype(x.dtype) if d_x.dtype != x.dtype else d_x
+    d_kernel = d_kernel_parts[0] if len(d_kernel_parts) == 1 else jnp.concatenate(d_kernel_parts, axis=-1)
+    if d_kernel.dtype != kernel.dtype:
+        d_kernel = d_kernel.astype(kernel.dtype)
+    if bias_dtype is not None:
+        d_bias_cat = d_bias_parts[0] if len(d_bias_parts) == 1 else jnp.concatenate(d_bias_parts, axis=-1)
+        d_bias = d_bias_cat.astype(bias_dtype)
+    else:
+        d_bias = None
+    return d_x, d_kernel, d_bias
+
+
+_in_proj_and_split.defvjp(_in_proj_and_split_fwd, _in_proj_and_split_bwd)
 
 
 def compute_mamba2_mup_vector(
@@ -1030,6 +1161,314 @@ class Mamba2Mixer(spx.Module):
             return self.norm(y, gate)
         return y * jax.nn.silu(gate.astype(jnp.float32))
 
+    def _can_use_fused_in_proj_split(self, hidden_states: Array) -> bool:
+        """Return whether ``self.in_proj`` can run through the concat-free custom VJP."""
+        in_proj = self.in_proj
+        if type(in_proj) is not ColumnParallelLinear:
+            return False
+        if getattr(in_proj.forward, "_easydel_auto_remat_wrapped", False):
+            return False
+        if (
+            in_proj.distributed_matmul is not None
+            or in_proj.layout is not None
+            or in_proj.output_scale != 1.0
+            or in_proj.output_dtype is not None
+            or in_proj.input_cast_mode != "promote"
+        ):
+            return False
+        if (
+            getattr(in_proj, "_spx_pre_hooks", None)
+            or getattr(in_proj, "_spx_fwd_hooks", None)
+            or getattr(in_proj, "_spx_contexts", None)
+            or getattr(in_proj, "_spx_policy", None) is not None
+        ):
+            return False
+        if spx.quantization.rule_for(in_proj, "dot_general") is not None:
+            return False
+        kernel = in_proj.weight.value
+        expected_proj_size = self.intermediate_size + self.conv_dim + self.num_heads
+        if not isinstance(kernel, jax.Array) or kernel.shape != (hidden_states.shape[-1], expected_proj_size):
+            return False
+        if in_proj.use_bias and in_proj.bias is not None:
+            bias = in_proj.bias.value
+            if not isinstance(bias, jax.Array) or bias.shape != (expected_proj_size,):
+                return False
+        return True
+
+    def _can_use_split_conv1d(self) -> bool:
+        """Return whether ``self.conv1d`` can be safely split across ``(x, B, C)`` channel groups."""
+        conv1d = self.conv1d
+        if type(conv1d) is not ChannelMajorConv1D:
+            return False
+        if getattr(conv1d.forward, "_easydel_auto_remat_wrapped", False):
+            return False
+        if (
+            getattr(conv1d, "_spx_pre_hooks", None)
+            or getattr(conv1d, "_spx_fwd_hooks", None)
+            or getattr(conv1d, "_spx_contexts", None)
+            or getattr(conv1d, "_spx_policy", None) is not None
+        ):
+            return False
+        if (
+            conv1d.num_spatial_dims != 1
+            or conv1d.groups != self.conv_dim
+            or conv1d.features != self.conv_dim
+            or conv1d.stride != 1
+            or conv1d.dilation != 1
+            or conv1d.padding != self.conv_kernel_size - 1
+        ):
+            return False
+        weight = conv1d.weight.value
+        if not isinstance(weight, jax.Array) or weight.shape != (self.conv_kernel_size, 1, self.conv_dim):
+            return False
+        if self.use_conv_bias:
+            bias = getattr(conv1d, "bias", None)
+            if bias is None or not isinstance(bias.value, jax.Array) or bias.value.shape != (self.conv_dim,):
+                return False
+        return True
+
+    def _run_fused_in_proj_split(
+        self,
+        hidden_states: Array,
+        split_sizes: tuple[int, ...],
+    ) -> tuple[Array, ...]:
+        """Run dense ``self.in_proj`` and split its output using the concat-free custom VJP."""
+        in_proj = self.in_proj
+        kernel = in_proj.weight.value
+        bias = in_proj.bias.value if (in_proj.use_bias and in_proj.bias is not None) else None
+
+        if bias is not None:
+            inputs_p, kernel_p, bias_p = promote_dtype((hidden_states, kernel, bias), dtype=in_proj.dtype)
+        else:
+            inputs_p, kernel_p = promote_dtype((hidden_states, kernel), dtype=in_proj.dtype)
+            bias_p = None
+
+        dot_dtype = jnp.result_type(inputs_p.dtype, kernel_p.dtype)
+        if inputs_p.dtype != dot_dtype:
+            inputs_p = inputs_p.astype(dot_dtype)
+        if kernel_p.dtype != dot_dtype:
+            kernel_p = kernel_p.astype(dot_dtype)
+
+        precision = tuple(in_proj.precision) if isinstance(in_proj.precision, list) else in_proj.precision
+        bias_dtype = bias_p.dtype if bias_p is not None else None
+        out_features = sum(split_sizes)
+        with jax.named_scope(f"easydel/linear/{type(in_proj).__name__}/in{in_proj.in_features}/out{out_features}"):
+            parts = _in_proj_and_split(inputs_p, kernel_p, bias_p, split_sizes, precision, bias_dtype)
+        return tuple(checkpoint_name(part, name="ssm_input_proj") for part in parts)
+
+    def _apply_mup_multipliers_5way(
+        self,
+        gate: Array,
+        x_raw: Array,
+        b_raw: Array,
+        c_raw: Array,
+        dt: Array,
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        assert self.ssm_multipliers is not None
+        m0, m1, m2, m3, m4 = (float(v) for v in self.ssm_multipliers)
+        if m0 != 1.0:
+            gate = gate * jnp.asarray(m0, dtype=jnp.float32).astype(gate.dtype)
+        if m1 != 1.0:
+            x_raw = x_raw * jnp.asarray(m1, dtype=jnp.float32).astype(x_raw.dtype)
+        if m2 != 1.0:
+            b_raw = b_raw * jnp.asarray(m2, dtype=jnp.float32).astype(b_raw.dtype)
+        if m3 != 1.0:
+            c_raw = c_raw * jnp.asarray(m3, dtype=jnp.float32).astype(c_raw.dtype)
+        if m4 != 1.0:
+            dt = dt * jnp.asarray(m4, dtype=jnp.float32).astype(dt.dtype)
+        return gate, x_raw, b_raw, c_raw, dt
+
+    def _apply_mup_multipliers_3way(
+        self,
+        gate: Array,
+        hidden_states_b_c: Array,
+        dt: Array,
+    ) -> tuple[Array, Array, Array]:
+        assert self.ssm_multipliers is not None
+        m0, m1, m2, m3, m4 = (float(v) for v in self.ssm_multipliers)
+        if m0 != 1.0:
+            gate = gate * jnp.asarray(m0, dtype=jnp.float32).astype(gate.dtype)
+        if m1 != 1.0 or m2 != 1.0 or m3 != 1.0:
+            if m1 == m2 == m3:
+                hidden_states_b_c = hidden_states_b_c * jnp.asarray(m1, dtype=jnp.float32).astype(
+                    hidden_states_b_c.dtype
+                )
+            else:
+                mup_vector = compute_mamba2_mup_vector(
+                    intermediate_size=self.intermediate_size,
+                    n_groups=self.n_groups,
+                    ssm_state_size=self.ssm_state_size,
+                    num_heads=self.num_heads,
+                    ssm_multipliers=self.ssm_multipliers,
+                ).astype(hidden_states_b_c.dtype)
+                hidden_states_b_c = (
+                    hidden_states_b_c * mup_vector[:, :, self.intermediate_size : self.intermediate_size + self.conv_dim]
+                )
+        if m4 != 1.0:
+            dt = dt * jnp.asarray(m4, dtype=jnp.float32).astype(dt.dtype)
+        return gate, hidden_states_b_c, dt
+
+    def _resolve_fused_conv_sharding(
+        self,
+        sample_input: Array,
+        *,
+        batch_size: int,
+        want_state: bool,
+    ) -> tuple[tp.Any, tuple[tp.Any, ...] | None, tp.Any]:
+        """Resolve optional batch-sharded ``shard_map`` specs for GPU ``causal_conv1d``."""
+        from jax.sharding import PartitionSpec
+
+        from easydel.infra.sharding import mesh_axis_size, resolve_stage_mesh
+
+        conv_mesh = None
+        conv_in_specs = None
+        conv_out_specs = None
+        raw_mesh = getattr(self.config, "mesh", None)
+        if raw_mesh is not None:
+            stage_mesh = resolve_stage_mesh(raw_mesh, arr=sample_input)
+            jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
+            if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1:
+                resolver = getattr(self.config, "runtime_sharding_resolver", None)
+                b_ax = None
+                if resolver is not None:
+                    h_spec = resolver.with_mesh(stage_mesh).resolve(
+                        dynamic_axes=common_types.HiddenStateSharding,
+                        shape=sample_input.shape,
+                    )
+                    cand_b_ax = h_spec[0] if len(h_spec) == 3 else None
+                    b_size = int(mesh_axis_size(stage_mesh, cand_b_ax))
+                    if b_size > 1 and batch_size % b_size == 0:
+                        b_ax = cand_b_ax
+                if b_ax is not None:
+                    conv_mesh = jax_mesh
+                    conv_in_specs = (
+                        PartitionSpec(b_ax, None, None),
+                        PartitionSpec(None, None),
+                        PartitionSpec(None),
+                        PartitionSpec(b_ax, None, None),
+                        PartitionSpec(b_ax, None),
+                    )
+                    conv_out_specs = (
+                        (PartitionSpec(b_ax, None, None), PartitionSpec(b_ax, None, None))
+                        if want_state
+                        else PartitionSpec(b_ax, None, None)
+                    )
+        return conv_mesh, conv_in_specs, conv_out_specs
+
+    def _run_split_conv1d(
+        self,
+        x_raw: Array,
+        b_raw: Array,
+        c_raw: Array,
+        *,
+        batch_size: int,
+        seq_len: int,
+        dtype: jnp.dtype,
+        is_gpu: bool,
+        segment_ids: Array | None,
+    ) -> tuple[Array, Array, Array]:
+        """Run channel-independent depthwise causal conv1d separately on ``(x_raw, b_raw, c_raw)``."""
+        inter = self.intermediate_size
+        groups_state = self.n_groups * self.ssm_state_size
+        segments = (
+            (0, inter, x_raw),
+            (inter, inter + groups_state, b_raw),
+            (inter + groups_state, self.conv_dim, c_raw),
+        )
+        _, conv_sp_axis, _, _ = resolve_sp_halo_context(
+            x_raw,
+            seq_len,
+            self.conv_kernel_size - 1,
+            seq_dim=1,
+            sp_axis=self.conv1d.sequence_axis_name,
+        )
+        use_fused_conv = (
+            is_gpu
+            and conv_sp_axis is None
+            and self.activation in ("silu", "swish")
+            and dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+        )
+        if use_fused_conv:
+            from ejkernel.modules import causal_conv1d
+
+            kernel_all = jnp.asarray(self.conv1d.weight.value)[:, 0, :].T
+            bias_all = self.conv1d.bias.value if self.use_conv_bias else None
+            conv_mesh, conv_in_specs, conv_out_specs = self._resolve_fused_conv_sharding(
+                x_raw,
+                batch_size=batch_size,
+                want_state=False,
+            )
+            conv_parts: list[Array] = []
+            for start, end, seg_in in segments:
+                seg_out = causal_conv1d(
+                    seg_in,
+                    kernel_all[start:end],
+                    bias_all[start:end] if bias_all is not None else None,
+                    None,
+                    segment_ids,
+                    activation=self.activation,
+                    return_conv_state=False,
+                    mesh=conv_mesh,
+                    in_specs=conv_in_specs,
+                    out_specs=conv_out_specs,
+                )
+                conv_parts.append(seg_out.astype(dtype))
+            return conv_parts[0], conv_parts[1], conv_parts[2]
+
+        if segment_ids is None:
+            conv_dtype = self.conv1d.dtype
+            if conv_sp_axis is not None:
+                weight_all = self.conv1d.weight.value
+                bias_all = self.conv1d.bias.value if self.use_conv_bias else None
+                accum_dtype = jnp.promote_types(conv_dtype, jnp.float32)
+                conv_parts = []
+                for start, end, seg_in in segments:
+                    seg_out = causal_depthwise_conv1d_sp(
+                        seg_in,
+                        weight_all[:, :, start:end],
+                        seq_dim=1,
+                        bias=bias_all[start:end] if bias_all is not None else None,
+                        compute_dtype=conv_dtype,
+                        accum_dtype=accum_dtype,
+                        output_dtype=seg_in.dtype,
+                        sp_axis=self.conv1d.sequence_axis_name,
+                    )
+                    conv_parts.append(self.act(seg_out).astype(dtype))
+                return conv_parts[0], conv_parts[1], conv_parts[2]
+
+            from easydel.operations import resolve_operation
+
+            conv_op = resolve_operation("causal_conv1d", runtime_dtype=conv_dtype)
+            kernel_all = self.conv1d.weight.value[:, 0, :].T.astype(conv_dtype)
+            bias_all = self.conv1d.bias.value.astype(conv_dtype) if self.use_conv_bias else None
+            conv_parts = []
+            for start, end, seg_in in segments:
+                seg_out = conv_op(
+                    seg_in.astype(conv_dtype),
+                    kernel_all[start:end],
+                    bias=bias_all[start:end] if bias_all is not None else None,
+                    dilation=1,
+                    precision=self.conv1d.precision,
+                )
+                conv_parts.append(self.act(seg_out.astype(seg_in.dtype)).astype(dtype))
+            return conv_parts[0], conv_parts[1], conv_parts[2]
+
+        kernel_all = jnp.asarray(self.conv1d.weight.value).squeeze(1).T
+        bias_all = self.conv1d.bias.value if self.use_conv_bias else None
+        conv_parts = []
+        for start, end, seg_in in segments:
+            seg_out, _ = segmented_depthwise_causal_conv1d(
+                seg_in,
+                kernel_all[start:end],
+                segment_ids,
+                bias=bias_all[start:end] if bias_all is not None else None,
+                initial_state=None,
+                activation=self.act,
+                output_dtype=dtype,
+            )
+            conv_parts.append(seg_out)
+        return conv_parts[0], conv_parts[1], conv_parts[2]
+
     def forward(
         self,
         hidden_states: Array,
@@ -1046,9 +1485,10 @@ class Mamba2Mixer(spx.Module):
 
         q_mask: Array | None = None
         if mask_info is not None:
-            q_mask = tp.cast("Array | None", mask_info.q_attention_mask)
-            if q_mask is not None and q_mask.shape[1] != seq_len:
-                q_mask = q_mask[:, :seq_len]
+            if not getattr(mask_info, "all_valid", False):
+                q_mask = tp.cast("Array | None", mask_info.q_attention_mask)
+                if q_mask is not None and q_mask.shape[1] != seq_len:
+                    q_mask = q_mask[:, :seq_len]
             if segment_ids is None:
                 segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
         elif (
@@ -1063,45 +1503,23 @@ class Mamba2Mixer(spx.Module):
         if self.ssm_in_multiplier != 1.0:
             hidden_states = hidden_states * self.ssm_in_multiplier
 
-        projected_states = checkpoint_name(self.in_proj(hidden_states), name="ssm_input_proj")
-        if self.ssm_multipliers is not None:
-            mup_vector = compute_mamba2_mup_vector(
-                intermediate_size=self.intermediate_size,
-                n_groups=self.n_groups,
-                ssm_state_size=self.ssm_state_size,
-                num_heads=self.num_heads,
-                ssm_multipliers=self.ssm_multipliers,
-            ).astype(projected_states.dtype)
-            projected_states = projected_states * mup_vector
-
-        extra = projected_states.shape[-1] - self.intermediate_size - self.conv_dim - self.num_heads
-        if extra > 0:
-            d_mlp = extra // 2
-            _, _, gate, hidden_states_b_c, dt = jnp.split(
-                projected_states,
-                [
-                    d_mlp,
-                    2 * d_mlp,
-                    2 * d_mlp + self.intermediate_size,
-                    2 * d_mlp + self.intermediate_size + self.conv_dim,
-                ],
-                axis=-1,
-            )
-        else:
-            gate, hidden_states_b_c, dt = jnp.split(
-                projected_states,
-                [self.intermediate_size, self.intermediate_size + self.conv_dim],
-                axis=-1,
-            )
-
-        if q_mask is not None:
-            gate = apply_mask_to_padding_states(gate, q_mask)
-            hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
-
         packed = _resolve_packed_metadata(cache_view, cache_metadata, batch_size)
         if packed is not None:
-            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
-            from easydel.operations.kernels.ssm2 import packed_ssm2_fwd
+            from easydel.infra.sharding import inference_mode_single_token_rows
+            from easydel.utils.helpers import check_bool_flag
+
+            projected_states = checkpoint_name(self.in_proj(hidden_states), name="ssm_input_proj")
+            if self.ssm_multipliers is not None:
+                mup_vector = compute_mamba2_mup_vector(
+                    intermediate_size=self.intermediate_size,
+                    n_groups=self.n_groups,
+                    ssm_state_size=self.ssm_state_size,
+                    num_heads=self.num_heads,
+                    ssm_multipliers=self.ssm_multipliers,
+                ).astype(projected_states.dtype)
+                projected_states = projected_states * mup_vector
+
+            extra = projected_states.shape[-1] - self.intermediate_size - self.conv_dim - self.num_heads
 
             (
                 num_pool_slots,
@@ -1116,7 +1534,212 @@ class Mamba2Mixer(spx.Module):
             conv_states = cache_view.conv_state
             ssm_states = cache_view.recurrent_state
             ssm_state_dtype = ssm_states.dtype
-            width = seq_len
+            is_decode_packed = bool(inference_mode_single_token_rows())
+
+            def _can_run_local_gpu_ragged_ssm2() -> bool:
+                from jax._src.interpreters import ad, batching
+
+                for arr in (projected_states, conv_states, ssm_states, self.A_log.value, self.D.value):
+                    if isinstance(arr, (batching.BatchTracer, ad.JVPTracer)):
+                        return False
+                ambient = jax.sharding.get_abstract_mesh()
+                if not ambient.empty and ambient.manual_axes:
+                    if any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes):
+                        return False
+                    return True
+                if not ambient.empty and int(getattr(ambient, "size", 1)) > 1:
+                    return False
+                stage_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+                if stage_mesh is not None and int(getattr(stage_mesh, "size", 1)) > 1:
+                    return False
+                cfg_mesh = getattr(self.config, "mesh", None)
+                if cfg_mesh is not None and int(getattr(getattr(cfg_mesh, "jax_mesh", cfg_mesh), "size", 1)) > 1:
+                    return False
+                for arr in (projected_states, conv_states, ssm_states):
+                    sh = getattr(arr, "sharding", None) or getattr(getattr(arr, "aval", None), "sharding", None)
+                    if sh is not None and int(getattr(getattr(sh, "mesh", None), "size", 1)) > 1:
+                        return False
+                    if sh is not None and int(getattr(sh, "num_devices", 1)) > 1:
+                        return False
+                return True
+
+            if (
+                jax.default_backend() == "gpu"
+                and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+                and self.activation in ("silu", "swish")
+                and dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+                and _can_run_local_gpu_ragged_ssm2()
+            ):
+                from ejkernel.modules.operations.ragged_ssm2 import ragged_ssm2
+
+                # Zero-copy (d_conv, conv_dim) view avoids a 23x wrapped_transpose per step.
+                conv_weight = jnp.asarray(self.conv1d.weight.value)[:, 0, :]
+                conv_bias = jnp.asarray(self.conv1d.bias.value) if self.use_conv_bias else None
+                dist_eff = distribution.at[2].set(num_valid_seqs)
+                fuse_rms_norm = bool(self.use_gated_rmsnorm and hasattr(self, "norm") and self.norm.rms_norm)
+                fuse_plain_gate = not self.use_gated_rmsnorm
+
+                if q_mask is None and (fuse_rms_norm or fuse_plain_gate):
+                    # Zero-copy packed in_proj indexing avoids 69x loop_slice_fusion per step.
+                    d_mlp = (extra // 2) if extra > 0 else 0
+                    gate_off = 2 * d_mlp
+                    conv_off = gate_off + self.intermediate_size
+                    dt_off = conv_off + self.conv_dim
+                    if fuse_rms_norm:
+                        fused_norm_w = self.norm.weight.value
+                        fused_norm_eps = float(self.norm.eps)
+                        fused_norm_groups = int(self.norm.n_groups)
+                        fused_norm_before = bool(self.norm.norm_before_gate)
+                    else:
+                        fused_norm_w = None
+                        fused_norm_eps = float(self.layer_norm_epsilon)
+                        fused_norm_groups = int(self.n_groups)
+                        fused_norm_before = False
+                    y_flat, updated_conv_states, updated_ssm_states = ragged_ssm2(
+                        None,
+                        None,
+                        None,
+                        conv_states,
+                        ssm_states,
+                        conv_weight,
+                        conv_bias,
+                        self.A_log.value,
+                        self.D.value,
+                        self.dt_bias.value,
+                        fused_norm_w,
+                        effective_qsl,
+                        row_slots,
+                        dist_eff,
+                        n_groups=self.n_groups,
+                        head_dim=self.head_dim,
+                        ssm_state_size=self.ssm_state_size,
+                        d_conv=self.conv_kernel_size,
+                        time_step_limit=self.time_step_limit,
+                        norm_eps=fused_norm_eps,
+                        norm_n_groups=fused_norm_groups,
+                        norm_before_gate=fused_norm_before,
+                        is_decode=is_decode_packed,
+                        chunk_size=min(int(self.chunk_size), 64),
+                        projected_in_proj=projected_states[0],
+                        proj_offsets=(gate_off, conv_off, dt_off),
+                    )
+                    scan_output = y_flat.reshape(1, seq_len, self.intermediate_size)
+                else:
+                    if extra > 0:
+                        d_mlp = extra // 2
+                        _, _, gate, hidden_states_b_c, dt = jnp.split(
+                            projected_states,
+                            [
+                                d_mlp,
+                                2 * d_mlp,
+                                2 * d_mlp + self.intermediate_size,
+                                2 * d_mlp + self.intermediate_size + self.conv_dim,
+                            ],
+                            axis=-1,
+                        )
+                    else:
+                        gate, hidden_states_b_c, dt = jnp.split(
+                            projected_states,
+                            [self.intermediate_size, self.intermediate_size + self.conv_dim],
+                            axis=-1,
+                        )
+                    if q_mask is not None:
+                        gate = apply_mask_to_padding_states(gate, q_mask)
+                        hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
+
+                    if fuse_rms_norm:
+                        fused_gate = gate[0]
+                        fused_norm_w = self.norm.weight.value
+                        fused_norm_eps = float(self.norm.eps)
+                        fused_norm_groups = int(self.norm.n_groups)
+                        fused_norm_before = bool(self.norm.norm_before_gate)
+                    elif fuse_plain_gate:
+                        fused_gate = gate[0]
+                        fused_norm_w = None
+                        fused_norm_eps = float(self.layer_norm_epsilon)
+                        fused_norm_groups = int(self.n_groups)
+                        fused_norm_before = False
+                    else:
+                        fused_gate = None
+                        fused_norm_w = None
+                        fused_norm_eps = float(self.layer_norm_epsilon)
+                        fused_norm_groups = int(self.n_groups)
+                        fused_norm_before = False
+
+                    y_flat, updated_conv_states, updated_ssm_states = ragged_ssm2(
+                        hidden_states_b_c[0],
+                        dt[0],
+                        fused_gate,
+                        conv_states,
+                        ssm_states,
+                        conv_weight,
+                        conv_bias,
+                        self.A_log.value,
+                        self.D.value,
+                        self.dt_bias.value,
+                        fused_norm_w,
+                        effective_qsl,
+                        row_slots,
+                        dist_eff,
+                        n_groups=self.n_groups,
+                        head_dim=self.head_dim,
+                        ssm_state_size=self.ssm_state_size,
+                        d_conv=self.conv_kernel_size,
+                        time_step_limit=self.time_step_limit,
+                        norm_eps=fused_norm_eps,
+                        norm_n_groups=fused_norm_groups,
+                        norm_before_gate=fused_norm_before,
+                        is_decode=is_decode_packed,
+                        chunk_size=min(int(self.chunk_size), 64),
+                    )
+                    y_reshaped = y_flat.reshape(1, seq_len, self.intermediate_size)
+                    scan_output = (
+                        y_reshaped if (fuse_rms_norm or fuse_plain_gate) else self._apply_output_norm(y_reshaped, gate)
+                    )
+                updated_cache_view = cache_view.replace(
+                    conv_state=updated_conv_states,
+                    recurrent_state=updated_ssm_states,
+                )
+                scan_output = apply_logical_sharding(
+                    scan_output,
+                    dynamic_axes=common_types.HiddenStateSharding,
+                    partition_manager=self.config.runtime_sharding_resolver,
+                )
+                contextualized_states = checkpoint_name(self.out_proj(scan_output.astype(dtype)), name="ssm_output_proj")
+                contextualized_states = apply_logical_sharding(
+                    contextualized_states,
+                    dynamic_axes=common_types.HiddenStateSharding,
+                    partition_manager=self.config.runtime_sharding_resolver,
+                )
+                return tp.cast(Array, contextualized_states), updated_cache_view
+
+            if extra > 0:
+                d_mlp = extra // 2
+                _, _, gate, hidden_states_b_c, dt = jnp.split(
+                    projected_states,
+                    [
+                        d_mlp,
+                        2 * d_mlp,
+                        2 * d_mlp + self.intermediate_size,
+                        2 * d_mlp + self.intermediate_size + self.conv_dim,
+                    ],
+                    axis=-1,
+                )
+            else:
+                gate, hidden_states_b_c, dt = jnp.split(
+                    projected_states,
+                    [self.intermediate_size, self.intermediate_size + self.conv_dim],
+                    axis=-1,
+                )
+
+            if q_mask is not None:
+                gate = apply_mask_to_padding_states(gate, q_mask)
+                hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
+
+            from easydel.layers.compressed_window import grid_to_tokens, packed_row_of_token, tokens_to_grid
+            from easydel.operations.kernels.ssm2 import packed_ssm2_fwd
+
+            width = 1 if is_decode_packed else seq_len
 
             conv_out_flat, updated_conv_states, token_index, token_valid = _run_packed_conv1d(
                 self.ragged_conv_op,
@@ -1214,51 +1837,200 @@ class Mamba2Mixer(spx.Module):
             )
             return tp.cast(Array, contextualized_states), updated_cache_view
 
-        updated_cache_view = cache_view
-        initial_conv_state = cache_view.conv_state if cache_view is not None else None
-        if segment_ids is None:
-            conv_input = hidden_states_b_c.transpose(0, 2, 1)
-            if initial_conv_state is None:
-                conv_window = conv_input
-                offset = 0
-            else:
-                conv_window = jnp.concatenate((initial_conv_state.astype(conv_input.dtype), conv_input), axis=-1)
-                offset = initial_conv_state.shape[-1]
-            conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
-            conv_out = self.act(conv_out.swapaxes(1, 2)).astype(dtype)
-            new_conv_state = jnp.pad(
-                conv_window,
-                ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0)),
-            )[:, :, -self.conv_kernel_size :]
-        else:
-            kernel = jnp.asarray(self.conv1d.weight.value).squeeze(1).T
-            conv_bias = self.conv1d.bias.value if self.use_conv_bias else None
-            conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
-                hidden_states_b_c,
-                kernel,
-                segment_ids,
-                bias=conv_bias,
-                initial_state=initial_conv_state,
-                activation=self.act,
-                output_dtype=dtype,
-            )
-        if updated_cache_view is not None:
-            conv_target_dtype = initial_conv_state.dtype if initial_conv_state is not None else dtype
-            updated_cache_view = updated_cache_view.replace(conv_state=new_conv_state.astype(conv_target_dtype))
-
-        if q_mask is not None:
-            conv_out = apply_mask_to_padding_states(conv_out, q_mask)
-
         groups_state = self.n_groups * self.ssm_state_size
-        x, ssm_b, ssm_c = jnp.split(
-            conv_out,
-            [self.intermediate_size, self.intermediate_size + groups_state],
-            axis=-1,
+        use_fused_in_proj_split = self._can_use_fused_in_proj_split(hidden_states)
+        use_split_conv = (
+            cache_view is None and batch_size * seq_len >= _CONV_SPLIT_MIN_TOKENS and self._can_use_split_conv1d()
         )
 
-        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).astype(jnp.float32)
-        ssm_b = ssm_b.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
-        ssm_c = ssm_c.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
+        x_raw: Array | None = None
+        b_raw: Array | None = None
+        c_raw: Array | None = None
+        hidden_states_b_c: Array | None = None
+
+        if use_fused_in_proj_split:
+            if use_split_conv:
+                gate, x_raw, b_raw, c_raw, dt = self._run_fused_in_proj_split(
+                    hidden_states,
+                    (self.intermediate_size, self.intermediate_size, groups_state, groups_state, self.num_heads),
+                )
+                if self.ssm_multipliers is not None:
+                    gate, x_raw, b_raw, c_raw, dt = self._apply_mup_multipliers_5way(gate, x_raw, b_raw, c_raw, dt)
+            else:
+                gate, hidden_states_b_c, dt = self._run_fused_in_proj_split(
+                    hidden_states,
+                    (self.intermediate_size, self.conv_dim, self.num_heads),
+                )
+                if self.ssm_multipliers is not None:
+                    gate, hidden_states_b_c, dt = self._apply_mup_multipliers_3way(gate, hidden_states_b_c, dt)
+        else:
+            projected_states = checkpoint_name(self.in_proj(hidden_states), name="ssm_input_proj")
+            if self.ssm_multipliers is not None:
+                mup_vector = compute_mamba2_mup_vector(
+                    intermediate_size=self.intermediate_size,
+                    n_groups=self.n_groups,
+                    ssm_state_size=self.ssm_state_size,
+                    num_heads=self.num_heads,
+                    ssm_multipliers=self.ssm_multipliers,
+                ).astype(projected_states.dtype)
+                projected_states = projected_states * mup_vector
+
+            extra = projected_states.shape[-1] - self.intermediate_size - self.conv_dim - self.num_heads
+            if extra == 0 and use_split_conv:
+                gate, x_raw, b_raw, c_raw, dt = jnp.split(
+                    projected_states,
+                    [
+                        self.intermediate_size,
+                        2 * self.intermediate_size,
+                        2 * self.intermediate_size + groups_state,
+                        2 * self.intermediate_size + 2 * groups_state,
+                    ],
+                    axis=-1,
+                )
+            else:
+                use_split_conv = False
+                if extra > 0:
+                    d_mlp = extra // 2
+                    _, _, gate, hidden_states_b_c, dt = jnp.split(
+                        projected_states,
+                        [
+                            d_mlp,
+                            2 * d_mlp,
+                            2 * d_mlp + self.intermediate_size,
+                            2 * d_mlp + self.intermediate_size + self.conv_dim,
+                        ],
+                        axis=-1,
+                    )
+                else:
+                    gate, hidden_states_b_c, dt = jnp.split(
+                        projected_states,
+                        [self.intermediate_size, self.intermediate_size + self.conv_dim],
+                        axis=-1,
+                    )
+
+        updated_cache_view = cache_view
+        is_gpu = jax.default_backend() == "gpu"
+
+        if use_split_conv:
+            assert x_raw is not None and b_raw is not None and c_raw is not None
+            if q_mask is not None:
+                gate = apply_mask_to_padding_states(gate, q_mask)
+                x_raw = apply_mask_to_padding_states(x_raw, q_mask)
+                b_raw = apply_mask_to_padding_states(b_raw, q_mask)
+                c_raw = apply_mask_to_padding_states(c_raw, q_mask)
+            x, ssm_b, ssm_c = self._run_split_conv1d(
+                x_raw,
+                b_raw,
+                c_raw,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                dtype=dtype,
+                is_gpu=is_gpu,
+                segment_ids=segment_ids,
+            )
+            if q_mask is not None:
+                x = apply_mask_to_padding_states(x, q_mask)
+                ssm_b = apply_mask_to_padding_states(ssm_b, q_mask)
+                ssm_c = apply_mask_to_padding_states(ssm_c, q_mask)
+            x = checkpoint_name(x, name="ssm_conv_out")
+            ssm_b = checkpoint_name(ssm_b, name="ssm_conv_out")
+            ssm_c = checkpoint_name(ssm_c, name="ssm_conv_out")
+        else:
+            assert hidden_states_b_c is not None
+            if q_mask is not None:
+                gate = apply_mask_to_padding_states(gate, q_mask)
+                hidden_states_b_c = apply_mask_to_padding_states(hidden_states_b_c, q_mask)
+
+            initial_conv_state = cache_view.conv_state if cache_view is not None else None
+            _, conv_sp_axis, _, _ = resolve_sp_halo_context(
+                hidden_states_b_c,
+                seq_len,
+                self.conv_kernel_size - 1,
+                seq_dim=1,
+                sp_axis=self.conv1d.sequence_axis_name,
+            )
+            use_fused_conv = (
+                is_gpu
+                and conv_sp_axis is None
+                and self.activation in ("silu", "swish")
+                and dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+            )
+            if use_fused_conv:
+                from ejkernel.modules import causal_conv1d
+
+                kernel = jnp.asarray(self.conv1d.weight.value)[:, 0, :].T
+                conv_bias = self.conv1d.bias.value if self.use_conv_bias else None
+                conv_state_in = (
+                    initial_conv_state.astype(hidden_states_b_c.dtype) if initial_conv_state is not None else None
+                )
+                want_state = updated_cache_view is not None
+                conv_mesh, conv_in_specs, conv_out_specs = self._resolve_fused_conv_sharding(
+                    hidden_states_b_c,
+                    batch_size=batch_size,
+                    want_state=want_state,
+                )
+                conv_res = causal_conv1d(
+                    hidden_states_b_c,
+                    kernel,
+                    conv_bias,
+                    conv_state_in,
+                    segment_ids,
+                    activation=self.activation,
+                    return_conv_state=want_state,
+                    mesh=conv_mesh,
+                    in_specs=conv_in_specs,
+                    out_specs=conv_out_specs,
+                )
+                if want_state:
+                    conv_out, new_conv_state = conv_res
+                else:
+                    conv_out = conv_res
+                    new_conv_state = None
+                conv_out = conv_out.astype(dtype)
+            elif segment_ids is None:
+                conv_input = hidden_states_b_c.transpose(0, 2, 1)
+                if initial_conv_state is None:
+                    conv_window = conv_input
+                    offset = 0
+                else:
+                    conv_window = jnp.concatenate((initial_conv_state.astype(conv_input.dtype), conv_input), axis=-1)
+                    offset = initial_conv_state.shape[-1]
+                conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
+                conv_out = self.act(conv_out.swapaxes(1, 2)).astype(dtype)
+                new_conv_state = jnp.pad(
+                    conv_window,
+                    ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0)),
+                )[:, :, -self.conv_kernel_size :]
+            else:
+                kernel = jnp.asarray(self.conv1d.weight.value).squeeze(1).T
+                conv_bias = self.conv1d.bias.value if self.use_conv_bias else None
+                conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
+                    hidden_states_b_c,
+                    kernel,
+                    segment_ids,
+                    bias=conv_bias,
+                    initial_state=initial_conv_state,
+                    activation=self.act,
+                    output_dtype=dtype,
+                )
+            if updated_cache_view is not None and new_conv_state is not None:
+                conv_target_dtype = initial_conv_state.dtype if initial_conv_state is not None else dtype
+                updated_cache_view = updated_cache_view.replace(conv_state=new_conv_state.astype(conv_target_dtype))
+
+            if q_mask is not None:
+                conv_out = apply_mask_to_padding_states(conv_out, q_mask)
+            conv_out = checkpoint_name(conv_out, name="ssm_conv_out")
+
+            x, ssm_b, ssm_c = jnp.split(
+                conv_out,
+                [self.intermediate_size, self.intermediate_size + groups_state],
+                axis=-1,
+            )
+
+        ssm_input_dtype = dtype if (is_gpu and dtype in (jnp.bfloat16, jnp.float16)) else jnp.float32
+        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).astype(ssm_input_dtype)
+        ssm_b = ssm_b.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(ssm_input_dtype)
+        ssm_c = ssm_c.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(ssm_input_dtype)
 
         x = apply_logical_sharding(
             x,
@@ -1289,6 +2061,7 @@ class Mamba2Mixer(spx.Module):
             gate=None,
             ssm_state=ssm_state0,
             segment_ids=segment_ids,
+            chunk_size=self.chunk_size,
             n_groups=self.n_groups,
             use_gated_rmsnorm=False,
             precision=self.precision,
@@ -1300,7 +2073,7 @@ class Mamba2Mixer(spx.Module):
                 recurrent_state=ssm_output.ssm_state.astype(ssm_target_dtype)
             )
 
-        scan_output = self._apply_output_norm(y, gate)
+        scan_output = checkpoint_name(self._apply_output_norm(y, gate), name="ssm_norm_out")
         scan_output = apply_logical_sharding(
             scan_output,
             dynamic_axes=common_types.HiddenStateSharding,

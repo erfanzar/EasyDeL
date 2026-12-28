@@ -100,12 +100,28 @@ def run_column_blocks(
     *,
     num_used: Array,
     block: int,
+    max_columns: int | None = None,
 ) -> _Carry:
     """``while_loop`` calling ``step(start_column, carry)`` for ``start = 0, block, 2 * block, ...`` below ``num_used``.
 
     Only occupied columns are visited, so a chunked step that fills the leading columns does not pay for the padded
     bucket width. Shapes stay static (one compile per bucket).
+
+    On GPU, when ``max_columns`` is provided and ``ceil(max_columns / block) <= 8`` (and
+    ``FORCE_NATIVE_RUNTIME`` is not set), statically unrolls the blocks to eliminate
+    ``jax.lax.while_loop`` D2H host syncs; trailing unoccupied blocks carry ``valid=False``
+    and are state-preserving no-ops.
     """
+    if max_columns is not None and jax.default_backend() in ("gpu", "cuda"):
+        from easydel.utils.helpers import check_bool_flag
+
+        if not check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+            n_steps = -(-int(max_columns) // int(block))
+            if 1 <= n_steps <= 8:
+                carry = init
+                for idx in range(n_steps):
+                    carry = step(jnp.int32(idx * block), carry)
+                return carry
 
     def cond(state):
         return state[0] * block < num_used

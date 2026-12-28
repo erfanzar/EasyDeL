@@ -71,9 +71,11 @@ Example:
 
 from __future__ import annotations
 
+import dataclasses
 import time
 import typing
 import typing as tp
+from collections import OrderedDict
 from functools import lru_cache
 
 import jax
@@ -103,7 +105,7 @@ from easydel.utils import flags
 from ..multimodal.side_inputs import empty_side_inputs, prefill_embeds_dtype
 from ..utils import model_uses_mrope
 from .async_types import DeviceInputTokenHandoff, DeviceSpecWindowHandoff
-from .execution_types import CacheGroupInputs, ModelStepOutputs, StepFunctionInputs
+from .execution_types import BatchMetadata, CacheGroupInputs, ModelStepOutputs, StepFunctionInputs
 from .executors import BatchMetadataPreparer, ModelStepExecutor, SamplerExecutor, SamplerRuntime
 from .executors.compile_orchestrator import CompileOrchestrator, _tree_hash, _tree_hash_diff
 from .executors.model_executor import resolve_model_logits_dtype, resolve_serving_vocab_size
@@ -229,6 +231,755 @@ def _snapshot_sharding(array: tp.Any, num_slots: int | None = None) -> jax.shard
     return sharding
 
 
+@lru_cache(maxsize=64)
+def _jit_zero_rows_unified(
+    output_shardings: tuple[jax.sharding.Sharding, ...],
+    fill_values: tuple[int, ...],
+    donate: bool = False,
+):
+    """Compile a single fused slot-clear transform covering state and sidecar leaves together."""
+
+    def _body(arrays: tuple[jax.Array, ...], keep_mask: jax.Array) -> tuple[jax.Array, ...]:
+        return tuple(
+            jnp.where(
+                keep_mask.reshape(-1, *([1] * (array.ndim - 1))),
+                array,
+                jnp.asarray(fill, dtype=array.dtype),
+            )
+            for array, fill in zip(arrays, fill_values, strict=True)
+        )
+
+    return jax.jit(
+        _body,
+        out_shardings=tuple(output_shardings),
+        donate_argnums=(0,) if donate else (),
+    )
+
+
+@lru_cache(maxsize=64)
+def _jit_permute_rows_unified(
+    output_shardings: tuple[jax.sharding.Sharding, ...],
+    fill_values: tuple[int, ...],
+    donate: bool = False,
+):
+    """Compile a single fused slot-permute transform covering state and sidecar leaves together."""
+
+    def _body(
+        arrays: tuple[jax.Array, ...],
+        gather_idx: jax.Array,
+        keep_mask: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        return tuple(
+            jnp.where(
+                keep_mask.reshape(-1, *([1] * (array.ndim - 1))),
+                array[gather_idx],
+                jnp.asarray(fill, dtype=array.dtype),
+            ).astype(array.dtype)
+            for array, fill in zip(arrays, fill_values, strict=True)
+        )
+
+    return jax.jit(
+        _body,
+        out_shardings=tuple(output_shardings),
+        donate_argnums=(0,) if donate else (),
+    )
+
+
+class _DirectAotRecurrentMaintCaller:
+    """Direct PJRT execution fastpath for AOT-compiled recurrent slot-maintenance programs.
+
+    Wraps an AOT-compiled ``(arrays_tuple, *extra_args) -> tuple_of_arrays`` executable
+    (``clear_recurrent_slots`` and ``permute_recurrent_slots``), eliminating per-event Python
+    ``jax.jit`` PyTree flattening, ``CallSignature`` hashing, and ``shard_arg`` dispatch across
+    dozens of recurrent state and sidecar leaves. Falls back transparently to ``compiled(...)``
+    on any precondition or argument mismatch.
+    """
+
+    __slots__ = (
+        "_array_impl_type",
+        "_array_slot_info",
+        "_array_slots",
+        "_bufs",
+        "_compiled",
+        "_extra_slot_info",
+        "_extra_slots",
+        "_handlers",
+        "_jax_config",
+        "_jax_core",
+        "_jax_dispatch",
+        "_n_arrays",
+        "_n_extra",
+        "_ok_array_shardings",
+        "_ok_extra_shardings",
+        "_preserves_in_formats",
+        "_reuse_semantics",
+        "_shard_args",
+        "_xla_executable",
+    )
+
+    @classmethod
+    def try_wrap(cls, compiled: tp.Any, *, n_arrays: int, n_extra: int) -> tp.Any:
+        """Wrap an AOT ``jax.stages.Compiled`` recurrent-maintenance executable when preconditions hold."""
+        try:
+            from jax._src import config as jax_config
+            from jax._src import core as jax_core
+            from jax._src import dispatch as jax_dispatch
+            from jax._src.interpreters import pxla
+            from jax._src.lib import xla_client as xc
+        except Exception:
+            return compiled
+
+        params = getattr(compiled, "_params", None)
+        mesh_exe = getattr(compiled, "_executable", None)
+        if params is None or mesh_exe is None or getattr(params, "is_high", False):
+            return compiled
+
+        unsafe_call = getattr(mesh_exe, "unsafe_call", None)
+        if not isinstance(unsafe_call, pxla.ExecuteReplicated):
+            return compiled
+        if (
+            unsafe_call.ordered_effects
+            or unsafe_call.has_unordered_effects
+            or unsafe_call.has_host_callbacks
+            or unsafe_call.mut is not None
+            or unsafe_call.pgle_profiler is not None
+        ):
+            return compiled
+
+        xla_executable = getattr(unsafe_call, "xla_executable", None)
+        in_handler = getattr(unsafe_call, "in_handler", None)
+        out_handler = getattr(unsafe_call, "out_handler", None)
+        if xla_executable is None or in_handler is None or out_handler is None:
+            return compiled
+
+        n_arr = int(n_arrays)
+        n_ext = int(n_extra)
+        handlers = getattr(out_handler, "handlers", None)
+        if handlers is None or len(handlers) != n_arr:
+            return compiled
+
+        expected_out_tree = jax.tree_util.tree_structure(tuple([0] * n_arr))
+        if getattr(params, "out_tree", None) != expected_out_tree:
+            return compiled
+
+        expected_in_tree = jax.tree_util.tree_structure(((tuple([0] * n_arr), *([0] * n_ext)), {}))
+        if getattr(params, "in_tree", None) != expected_in_tree:
+            return compiled
+
+        kept_var_idx = getattr(unsafe_call, "kept_var_idx", None)
+        if kept_var_idx is None:
+            return compiled
+        kept_sorted = sorted(int(i) for i in kept_var_idx)
+        in_avals = getattr(mesh_exe, "in_avals", None)
+        in_shardings = getattr(in_handler, "in_shardings", None)
+        in_layouts = getattr(in_handler, "in_layouts", None)
+        if (
+            in_avals is None
+            or in_shardings is None
+            or in_layouts is None
+            or not (len(kept_sorted) == len(in_avals) == len(in_shardings) == len(in_layouts))
+        ):
+            return compiled
+
+        const_args = list(getattr(params, "const_args", ()))
+        n_const = len(const_args)
+        arr_end = n_const + n_arr
+        ext_end = arr_end + n_ext
+        const_slots: list[tuple[int, int]] = []
+        array_slots: list[tuple[int, int]] = []
+        extra_slots: list[tuple[int, int]] = []
+        for pos, raw_idx in enumerate(kept_sorted):
+            if raw_idx < n_const:
+                const_slots.append((pos, raw_idx))
+            elif raw_idx < arr_end:
+                array_slots.append((pos, raw_idx - n_const))
+            elif raw_idx < ext_end:
+                extra_slots.append((pos, raw_idx - arr_end))
+            else:
+                return compiled
+
+        bufs: list[tp.Any] = [None] * len(kept_sorted)
+        reuse_semantics = xc.ArrayCopySemantics.REUSE_INPUT
+        if const_slots:
+            try:
+                sharded_consts = mesh_exe.shard_const_args(const_args)
+                c_vals = [sharded_consts[raw_idx] for _, raw_idx in const_slots]
+                c_shardings = [in_shardings[pos] for pos, _ in const_slots]
+                c_layouts = [in_layouts[pos] for pos, _ in const_slots]
+                c_bufs = pxla.shard_args(c_shardings, c_layouts, [reuse_semantics] * len(const_slots), c_vals)
+                for (pos, _), c_buf in zip(const_slots, c_bufs, strict=True):
+                    bufs[pos] = c_buf
+            except Exception:
+                return compiled
+
+        out_avals = getattr(mesh_exe, "out_avals", None)
+        out_shardings = getattr(out_handler, "out_shardings", None)
+        xla_in_layouts = getattr(mesh_exe, "_xla_in_layouts", None)
+        xla_out_layouts = getattr(mesh_exe, "_xla_out_layouts", None)
+        preserves_in_formats = False
+        if (
+            len(array_slots) == n_arr
+            and out_avals is not None
+            and out_shardings is not None
+            and len(out_avals) == n_arr
+            and len(out_shardings) == n_arr
+        ):
+            preserves_in_formats = all(
+                tuple(out_avals[a_idx].shape) == tuple(in_avals[pos].shape)
+                and out_avals[a_idx].dtype == in_avals[pos].dtype
+                and out_shardings[a_idx] == in_shardings[pos]
+                and (
+                    (
+                        in_layouts[pos] is None
+                        and (
+                            xla_in_layouts is None
+                            or xla_out_layouts is None
+                            or (
+                                pos < len(xla_in_layouts)
+                                and a_idx < len(xla_out_layouts)
+                                and xla_out_layouts[a_idx] == xla_in_layouts[pos]
+                            )
+                        )
+                    )
+                    or (
+                        in_layouts[pos] is not None
+                        and xla_out_layouts is not None
+                        and a_idx < len(xla_out_layouts)
+                        and xla_out_layouts[a_idx] == in_layouts[pos]
+                    )
+                )
+                for pos, a_idx in array_slots
+            )
+
+        in_shapes_t = tuple(tuple(a.shape) for a in in_avals)
+        in_dtypes_t = tuple(a.dtype for a in in_avals)
+        in_shardings_t = tuple(in_shardings)
+        in_layouts_t = tuple(in_layouts)
+
+        self = cls.__new__(cls)
+        self._compiled = compiled
+        self._xla_executable = xla_executable
+        self._handlers = handlers
+        self._bufs = bufs
+        self._n_arrays = n_arr
+        self._n_extra = n_ext
+        self._array_slots = tuple(array_slots)
+        self._extra_slots = tuple(extra_slots)
+        self._array_slot_info = tuple(
+            (k, pos, a_idx, in_shapes_t[pos], in_dtypes_t[pos], in_shardings_t[pos], in_layouts_t[pos])
+            for k, (pos, a_idx) in enumerate(array_slots)
+        )
+        self._extra_slot_info = tuple(
+            (k, pos, e_idx, in_shapes_t[pos], in_dtypes_t[pos], in_shardings_t[pos], in_layouts_t[pos])
+            for k, (pos, e_idx) in enumerate(extra_slots)
+        )
+        self._ok_array_shardings = [in_shardings_t[pos] for pos, _ in array_slots]
+        self._ok_extra_shardings = [in_shardings_t[pos] for pos, _ in extra_slots]
+        self._preserves_in_formats = preserves_in_formats
+        self._shard_args = pxla.shard_args
+        self._reuse_semantics = reuse_semantics
+        self._array_impl_type = xc.ArrayImpl
+        self._jax_core = jax_core
+        self._jax_dispatch = jax_dispatch
+        self._jax_config = jax_config
+        return self
+
+    def _clear_dynamic_bufs(self) -> None:
+        bufs = self._bufs
+        for pos, _ in self._array_slots:
+            bufs[pos] = None
+        for pos, _ in self._extra_slots:
+            bufs[pos] = None
+
+    def call_fast(
+        self,
+        arrays_tuple: tuple[tp.Any, ...],
+        extra_tuple: tuple[tp.Any, ...],
+    ) -> tuple[tuple[tp.Any, ...], bool]:
+        """Execute directly via PJRT, returning ``(outputs_tuple, preserves_in_formats)``."""
+        if (
+            len(arrays_tuple) != self._n_arrays
+            or len(extra_tuple) != self._n_extra
+            or not self._jax_core.trace_state_clean()
+            or self._jax_dispatch.needs_check_special()
+            or self._jax_config.no_execution.value
+        ):
+            return tuple(self._compiled(arrays_tuple, *extra_tuple)), False
+
+        bufs = self._bufs
+        arr_t = self._array_impl_type
+        ok_arr_sh = self._ok_array_shardings
+        miss_positions: list[int] | None = None
+        miss_shardings: list[tp.Any] | None = None
+        miss_layouts: list[tp.Any] | None = None
+        miss_leaves: list[tp.Any] | None = None
+        for k, pos, a_idx, exp_shape, exp_dtype, exp_sharding, exp_layout in self._array_slot_info:
+            leaf = arrays_tuple[a_idx]
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != exp_shape
+                or leaf.dtype != exp_dtype
+            ):
+                self._clear_dynamic_bufs()
+                return tuple(self._compiled(arrays_tuple, *extra_tuple)), False
+            leaf_sh = leaf.sharding
+            if leaf_sh is ok_arr_sh[k] or leaf_sh is exp_sharding:
+                sharding_ok = True
+            elif leaf_sh == exp_sharding:
+                ok_arr_sh[k] = leaf_sh
+                sharding_ok = True
+            else:
+                sharding_ok = False
+            if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                bufs[pos] = leaf
+            elif miss_positions is None:
+                miss_positions = [pos]
+                miss_shardings = [exp_sharding]
+                miss_layouts = [exp_layout]
+                miss_leaves = [leaf]
+            else:
+                miss_positions.append(pos)
+                miss_shardings.append(exp_sharding)
+                miss_layouts.append(exp_layout)
+                miss_leaves.append(leaf)
+
+        ok_ext_sh = self._ok_extra_shardings
+        for k, pos, e_idx, exp_shape, exp_dtype, exp_sharding, exp_layout in self._extra_slot_info:
+            leaf = extra_tuple[e_idx]
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != exp_shape
+                or leaf.dtype != exp_dtype
+            ):
+                self._clear_dynamic_bufs()
+                return tuple(self._compiled(arrays_tuple, *extra_tuple)), False
+            leaf_sh = leaf.sharding
+            if leaf_sh is ok_ext_sh[k] or leaf_sh is exp_sharding:
+                sharding_ok = True
+            elif leaf_sh == exp_sharding:
+                ok_ext_sh[k] = leaf_sh
+                sharding_ok = True
+            else:
+                sharding_ok = False
+            if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                bufs[pos] = leaf
+            elif miss_positions is None:
+                miss_positions = [pos]
+                miss_shardings = [exp_sharding]
+                miss_layouts = [exp_layout]
+                miss_leaves = [leaf]
+            else:
+                miss_positions.append(pos)
+                miss_shardings.append(exp_sharding)
+                miss_layouts.append(exp_layout)
+                miss_leaves.append(leaf)
+
+        if miss_positions is not None:
+            try:
+                resharded = self._shard_args(
+                    miss_shardings,
+                    miss_layouts,
+                    [self._reuse_semantics] * len(miss_positions),
+                    miss_leaves,
+                )
+            except Exception:
+                self._clear_dynamic_bufs()
+                return tuple(self._compiled(arrays_tuple, *extra_tuple)), False
+            for pos, buf in zip(miss_positions, resharded, strict=True):
+                bufs[pos] = buf
+
+        try:
+            results = self._xla_executable.execute_sharded(bufs)
+            out = results.consume_with_handlers(self._handlers)
+        finally:
+            self._clear_dynamic_bufs()
+        return tuple(out), self._preserves_in_formats
+
+    def __call__(self, arrays_tuple: tuple[tp.Any, ...], *extra_args: tp.Any) -> tuple[tp.Any, ...]:
+        out, _ = self.call_fast(arrays_tuple, extra_args)
+        return out
+
+    def __getattr__(self, name: str) -> tp.Any:
+        return getattr(self._compiled, name)
+
+
+_RECURRENT_MAINT_FALLBACK_CACHE: OrderedDict[tuple[tp.Any, ...], tp.Any] = OrderedDict()
+_MAX_RECURRENT_MAINT_CALLERS = 64
+
+
+def _get_recurrent_maint_caller(
+    owner: tp.Any,
+    *,
+    op: str,
+    arrays: tuple[tp.Any, ...],
+    fill_values: tuple[int, ...],
+    n_slots: int,
+    donate: bool,
+    flat_bucket_key: tuple[tp.Any, ...] | None = None,
+) -> tuple[tp.Any, bool]:
+    """Return a cached ``(_DirectAotRecurrentMaintCaller | compiled_fn, is_direct)`` for ``op``."""
+    owner_dict = getattr(owner, "__dict__", None)
+    if flat_bucket_key is not None and isinstance(owner_dict, dict):
+        fast_cache = owner_dict.get("_recurrent_flat_bucket_callers")
+        if fast_cache is not None:
+            fast_entry = fast_cache.get(flat_bucket_key)
+            if fast_entry is not None and fast_entry[0]._n_arrays == len(arrays):
+                return fast_entry
+
+    shardings = tuple(getattr(a, "sharding", None) for a in arrays)
+    pool_sharding = _pool_replicated_sharding(arrays[0])
+    shapes_dtypes = tuple((tuple(a.shape), jnp.dtype(a.dtype)) for a in arrays)
+    if isinstance(owner_dict, dict):
+        cache = owner_dict.get("_recurrent_maint_callers")
+        if cache is None:
+            cache = OrderedDict()
+            owner_dict["_recurrent_maint_callers"] = cache
+    else:
+        cache = _RECURRENT_MAINT_FALLBACK_CACHE
+
+    try:
+        cache_key = (op, shapes_dtypes, shardings, fill_values, pool_sharding, int(n_slots), bool(donate))
+        cached = cache.get(cache_key)
+    except TypeError:
+        cached = None
+        cache_key = None
+
+    if cached is not None:
+        if cache_key is not None:
+            cache.move_to_end(cache_key)
+        is_direct = isinstance(cached, _DirectAotRecurrentMaintCaller)
+        if is_direct and flat_bucket_key is not None and isinstance(owner_dict, dict):
+            fast_cache = owner_dict.get("_recurrent_flat_bucket_callers")
+            if fast_cache is None:
+                fast_cache = {}
+                owner_dict["_recurrent_flat_bucket_callers"] = fast_cache
+            fast_cache[flat_bucket_key] = (cached, True)
+        return cached, is_direct
+
+    jit_fn = (
+        _jit_zero_rows_unified(shardings, fill_values, donate=donate)
+        if op == "zero"
+        else _jit_permute_rows_unified(shardings, fill_values, donate=donate)
+    )
+    abstract_arrays = tuple(
+        jax.ShapeDtypeStruct(shape, dtype, sharding=sh)
+        for (shape, dtype), sh in zip(shapes_dtypes, shardings, strict=True)
+    )
+    keep_struct = jax.ShapeDtypeStruct((int(n_slots),), jnp.bool_, sharding=pool_sharding)
+    try:
+        if op == "zero":
+            compiled = jit_fn.lower(abstract_arrays, keep_struct).compile()
+            caller = _DirectAotRecurrentMaintCaller.try_wrap(compiled, n_arrays=len(arrays), n_extra=1)
+        else:
+            gather_struct = jax.ShapeDtypeStruct((int(n_slots),), jnp.int32, sharding=pool_sharding)
+            compiled = jit_fn.lower(abstract_arrays, gather_struct, keep_struct).compile()
+            caller = _DirectAotRecurrentMaintCaller.try_wrap(compiled, n_arrays=len(arrays), n_extra=2)
+    except Exception:
+        return jit_fn, False
+
+    if cache_key is not None:
+        cache[cache_key] = caller
+        while len(cache) > _MAX_RECURRENT_MAINT_CALLERS:
+            cache.popitem(last=False)
+    is_direct = isinstance(caller, _DirectAotRecurrentMaintCaller)
+    if is_direct and flat_bucket_key is not None and isinstance(owner_dict, dict):
+        fast_cache = owner_dict.get("_recurrent_flat_bucket_callers")
+        if fast_cache is None:
+            fast_cache = {}
+            owner_dict["_recurrent_flat_bucket_callers"] = fast_cache
+        fast_cache[flat_bucket_key] = (caller, True)
+    return caller, is_direct
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PerSlotFlatLeaf:
+    """Flat-KV coordinates for one logical per-slot recurrent state or sidecar leaf."""
+
+    view_idx: int
+    field_name: str
+    read_loc: tuple[bool, int]
+    write_locs: tuple[tuple[bool, int], ...]
+    fill_value: int
+    n_slots: int
+    device_key: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RecurrentFlatBucket:
+    """One ``(n_slots, device_key)`` group of flat-KV per-slot leaves for fused maintenance."""
+
+    n_slots: int
+    device_key: tuple[int, ...]
+    read_locs: tuple[tuple[bool, int], ...]
+    write_locs: tuple[tuple[tuple[bool, int], ...], ...]
+    fill_values: tuple[int, ...]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _RecurrentFlatSlotPlan:
+    """Precomputed flat-KV layout mapping for zero-unflatten recurrent slot and snapshot maintenance."""
+
+    key: tuple[tp.Any, tuple[int, ...], tuple[int, ...]]
+    buckets: tuple[_RecurrentFlatBucket, ...]
+    snapshot_leaves: tuple[_PerSlotFlatLeaf, ...]
+
+
+_NO_FLAT_PLAN = object()
+
+
+def _read_flat_leaf(
+    active_leaves: tuple[tp.Any, ...],
+    ro_leaves: tuple[tp.Any, ...] | None,
+    loc: tuple[bool, int],
+) -> tp.Any:
+    is_ro, pos = loc
+    return ro_leaves[pos] if is_ro else active_leaves[pos]
+
+
+def _write_flat_leaf(
+    active_list: list[tp.Any],
+    ro_list: list[tp.Any] | None,
+    write_locs: tuple[tuple[bool, int], ...],
+    value: tp.Any,
+) -> None:
+    for is_ro, pos in write_locs:
+        if is_ro:
+            ro_list[pos] = value
+        else:
+            active_list[pos] = value
+
+
+def _collect_unified_per_slot_buckets(
+    views,
+) -> dict[tuple[int, tuple[int, ...]], list[tuple[int, str, tp.Any, int]]]:
+    """Collect all per-slot state and sidecar leaves together, bucketed by ``(n_slots, device_key)``."""
+    by_pool: dict[tuple[int, tuple[int, ...]], list[tuple[int, str, tp.Any, int]]] = {}
+    for idx, _rec, leaves, n_slots in _recurrent_leaf_entries(views):
+        for name, arr in leaves:
+            if arr is not None:
+                by_pool.setdefault((n_slots, _device_key(arr)), []).append((idx, name, arr, 0))
+    for key, entries in _recurrent_sidecar_pools(views).items():
+        by_pool.setdefault(key, []).extend(entries)
+    return by_pool
+
+
+def _build_recurrent_flat_slot_plan(
+    kv_pages_template: tp.Any,
+    treedef: tp.Any,
+    active_indices: tuple[int, ...],
+    readonly_indices: tuple[int, ...],
+) -> _RecurrentFlatSlotPlan | None:
+    """Map every per-slot recurrent leaf of ``HybridCache`` to flat active/readonly leaf coordinates."""
+    if not isinstance(kv_pages_template, HybridCache):
+        return None
+    views = list(kv_pages_template.views)
+    try:
+        path_leaves, actual_treedef = jax.tree_util.tree_flatten_with_path(kv_pages_template)
+    except Exception:
+        return None
+    if actual_treedef != treedef:
+        return None
+
+    total_leaves = len(path_leaves)
+    all_idx_to_loc: list[tuple[bool, int] | None] = [None] * total_leaves
+    if readonly_indices:
+        if len(active_indices) + len(readonly_indices) != total_leaves:
+            return None
+        for pos, idx in enumerate(active_indices):
+            all_idx_to_loc[idx] = (False, pos)
+        for pos, idx in enumerate(readonly_indices):
+            all_idx_to_loc[idx] = (True, pos)
+    else:
+        for idx in range(total_leaves):
+            all_idx_to_loc[idx] = (False, idx)
+
+    primary_by_key: dict[tuple[int, str], tuple[tuple[bool, int], tp.Any]] = {}
+    mirrors_by_key: dict[tuple[int, str], list[tuple[tuple[bool, int], tp.Any]]] = {}
+    for all_idx, (path, leaf) in enumerate(path_leaves):
+        loc = all_idx_to_loc[all_idx]
+        if loc is None or len(path) < 3 or getattr(path[0], "name", None) != "views":
+            continue
+        view_idx = getattr(path[1], "idx", None)
+        if not isinstance(view_idx, int) or not (0 <= view_idx < len(views)):
+            continue
+        view = views[view_idx]
+        attr2 = getattr(path[2], "name", None)
+        if not isinstance(attr2, str):
+            continue
+        if isinstance(view, ParallelHybridCacheView) and view.recurrent is not None:
+            if attr2 == "recurrent":
+                if len(path) == 4 and isinstance(getattr(path[3], "name", None), str):
+                    primary_by_key[(view_idx, path[3].name)] = (loc, leaf)
+                elif (
+                    len(path) == 5
+                    and getattr(path[3], "name", None) == "conv_state"
+                    and isinstance(getattr(path[4], "idx", None), int)
+                ):
+                    primary_by_key[(view_idx, f"conv_state:{path[4].idx}")] = (loc, leaf)
+            elif attr2 in ("conv_state", "recurrent_state", "positions"):
+                if len(path) == 3:
+                    mirrors_by_key.setdefault((view_idx, attr2), []).append((loc, leaf))
+                elif len(path) == 4 and attr2 == "conv_state" and isinstance(getattr(path[3], "idx", None), int):
+                    mirrors_by_key.setdefault((view_idx, f"conv_state:{path[3].idx}"), []).append((loc, leaf))
+        elif isinstance(view, (RecurrentCacheView, KDACacheView)):
+            if len(path) == 3:
+                primary_by_key[(view_idx, attr2)] = (loc, leaf)
+            elif len(path) == 4 and attr2 == "conv_state" and isinstance(getattr(path[3], "idx", None), int):
+                primary_by_key[(view_idx, f"conv_state:{path[3].idx}")] = (loc, leaf)
+
+    # Canonical order matching _per_slot_state_leaves (state leaves first, then sidecars).
+    ordered_specs: list[tuple[int, str, tp.Any, int]] = []
+    for idx, _rec, entry_leaves, _n_slots in _recurrent_leaf_entries(views):
+        for name, arr in entry_leaves:
+            if arr is not None:
+                ordered_specs.append((idx, name, arr, 0))
+    for idx, view in enumerate(views):
+        rec = view.recurrent if isinstance(view, ParallelHybridCacheView) else view
+        if isinstance(rec, KDACacheView):
+            if rec.positions is not None:
+                ordered_specs.append((idx, "positions", rec.positions, 0))
+        elif isinstance(rec, RecurrentCacheView):
+            for name, fill in (
+                ("positions", 0),
+                ("ple_conv_state", 0),
+                ("ple_token_context", 0),
+                ("ple_segment_context", -1),
+            ):
+                arr = getattr(rec, name, None)
+                if arr is not None:
+                    ordered_specs.append((idx, name, arr, fill))
+
+    snapshot_leaves: list[_PerSlotFlatLeaf] = []
+    bucket_entries: dict[tuple[int, tuple[int, ...]], list[_PerSlotFlatLeaf]] = {}
+    seen_read_locs: set[tuple[bool, int]] = set()
+    for view_idx, field_name, arr, fill in ordered_specs:
+        prim = primary_by_key.get((view_idx, field_name))
+        if prim is None or prim[1] is not arr:
+            return None
+        read_loc = prim[0]
+        if read_loc in seen_read_locs:
+            return None
+        seen_read_locs.add(read_loc)
+        write_locs: list[tuple[bool, int]] = [read_loc]
+        for m_loc, m_leaf in mirrors_by_key.get((view_idx, field_name), ()):
+            if m_leaf is arr and m_loc not in write_locs:
+                write_locs.append(m_loc)
+        n_slots = int(arr.shape[0])
+        dev_key = _device_key(arr)
+        flat_leaf = _PerSlotFlatLeaf(
+            view_idx=view_idx,
+            field_name=field_name,
+            read_loc=read_loc,
+            write_locs=tuple(write_locs),
+            fill_value=fill,
+            n_slots=n_slots,
+            device_key=dev_key,
+        )
+        snapshot_leaves.append(flat_leaf)
+        bucket_entries.setdefault((n_slots, dev_key), []).append(flat_leaf)
+
+    buckets = tuple(
+        _RecurrentFlatBucket(
+            n_slots=n_slots,
+            device_key=dev_key,
+            read_locs=tuple(item.read_loc for item in items),
+            write_locs=tuple(item.write_locs for item in items),
+            fill_values=tuple(item.fill_value for item in items),
+        )
+        for (n_slots, dev_key), items in bucket_entries.items()
+    )
+    return _RecurrentFlatSlotPlan(
+        key=(treedef, active_indices, readonly_indices),
+        buckets=buckets,
+        snapshot_leaves=tuple(snapshot_leaves),
+    )
+
+
+def _ensure_flat_recurrent_plan(owner: tp.Any) -> _RecurrentFlatSlotPlan | None:
+    """Return the cached flat-KV recurrent maintenance plan for ``owner``, promoting flat state if eligible."""
+    d = getattr(owner, "__dict__", None)
+    if not isinstance(d, dict):
+        return None
+    flat = d.get("_kv_pages_flat")
+    if flat is not None:
+        treedef = d.get("_kv_pages_treedef")
+        active_indices = d.get("_kv_pages_active_indices", ())
+        readonly_indices = d.get("_kv_pages_readonly_indices", ())
+        if treedef is None:
+            return None
+        plan_key = (treedef, active_indices, readonly_indices)
+        cached_plan = d.get("_recurrent_flat_slot_plan")
+        if cached_plan is _NO_FLAT_PLAN and d.get("_recurrent_flat_slot_plan_key") == plan_key:
+            return None
+        if isinstance(cached_plan, _RecurrentFlatSlotPlan) and cached_plan.key == plan_key:
+            return cached_plan
+        # Build once from lazily reconstructed HybridCache; clears no flat state.
+        kv_obj = getattr(owner, "kv_pages", None)
+        plan = _build_recurrent_flat_slot_plan(kv_obj, treedef, active_indices, readonly_indices)
+        d["_recurrent_flat_slot_plan_key"] = plan_key
+        d["_recurrent_flat_slot_plan"] = plan if plan is not None else _NO_FLAT_PLAN
+        return plan
+
+    kv_obj = d.get("_kv_pages_obj")
+    if not isinstance(kv_obj, HybridCache):
+        return None
+    me = d.get("_model_executor")
+    if me is None or not getattr(me, "_flat_kv_args", False):
+        return None
+    treedef = getattr(me, "_kv_pages_treedef", None)
+    if treedef is None:
+        return None
+    active_indices = getattr(me, "_kv_active_indices", ())
+    readonly_indices = getattr(me, "_kv_readonly_indices", ())
+    try:
+        leaves, actual_treedef = jax.tree_util.tree_flatten(kv_obj)
+    except Exception:
+        return None
+    if actual_treedef != treedef:
+        return None
+    if readonly_indices:
+        active_leaves, ro_leaves = me.split_flat_kv_leaves(leaves)
+        # Reconstruct template with promoted readonly leaves so plan device keys match runtime!
+        merged: list[tp.Any] = [None] * len(leaves)
+        for idx, leaf in zip(active_indices, active_leaves, strict=True):
+            merged[idx] = leaf
+        for idx, leaf in zip(readonly_indices, ro_leaves, strict=True):
+            merged[idx] = leaf
+        promoted_obj = jax.tree_util.tree_unflatten(treedef, merged)
+    else:
+        active_leaves = tuple(leaves)
+        ro_leaves = None
+        promoted_obj = kv_obj
+
+    plan = _build_recurrent_flat_slot_plan(promoted_obj, treedef, active_indices, readonly_indices)
+    if plan is None:
+        return None
+    d["_kv_pages_obj"] = None
+    d["_kv_pages_flat"] = active_leaves
+    d["_kv_pages_readonly"] = ro_leaves if readonly_indices else None
+    d["_kv_pages_active_indices"] = active_indices
+    d["_kv_pages_readonly_indices"] = readonly_indices
+    d["_kv_pages_treedef"] = treedef
+    d["_kv_pages_flat_source"] = None
+    d["_recurrent_flat_slot_plan_key"] = plan.key
+    d["_recurrent_flat_slot_plan"] = plan
+    return plan
+
+
+def _apply_recurrent_maint_caller(
+    caller: tp.Any,
+    is_direct: bool,
+    arrays: tuple[tp.Any, ...],
+    extra: tuple[tp.Any, ...],
+) -> tuple[tuple[tp.Any, ...], bool]:
+    """Dispatch a unified recurrent maintenance caller, returning ``(outputs, preserves_in_formats)``."""
+    if is_direct:
+        return caller.call_fast(arrays, extra)
+    return tuple(caller(arrays, *extra)), False
+
+
 @lru_cache(maxsize=32)
 def _jit_snapshot_save(output_shardings: tuple[jax.sharding.Sharding, ...]):
     """``snapshots[slots] = pools[rows]`` for every leaf; padded slots are out of range and dropped."""
@@ -243,7 +994,7 @@ def _jit_snapshot_save(output_shardings: tuple[jax.sharding.Sharding, ...]):
 
 
 @lru_cache(maxsize=32)
-def _jit_snapshot_restore(output_shardings: tuple[jax.sharding.Sharding, ...]):
+def _jit_snapshot_restore(output_shardings: tuple[jax.sharding.Sharding, ...], donate: bool = False):
     """``pools[rows] = snapshots[slots]`` for every leaf; padded rows are out of range and dropped."""
 
     def body(pools, snapshots, rows, slots):
@@ -252,7 +1003,7 @@ def _jit_snapshot_restore(output_shardings: tuple[jax.sharding.Sharding, ...]):
             for pool, snapshot in zip(pools, snapshots, strict=True)
         ]
 
-    return jax.jit(body, out_shardings=list(output_shardings))
+    return jax.jit(body, out_shardings=list(output_shardings), donate_argnums=(0,) if donate else ())
 
 
 def _slot_axis_size(mesh: jax.sharding.Mesh, slot_axis: typing.Any) -> int:
@@ -349,6 +1100,7 @@ def _jit_dp_snapshot_restore(
     pool_shardings: tuple[NamedSharding, ...],
     snapshot_shardings: tuple[NamedSharding, ...],
     slot_axis: typing.Any,
+    donate: bool = False,
 ):
     """Rank-local ``shard_map`` snapshot restore; avoids cross-DP all-gather of the snapshot store."""
     mesh = pool_shardings[0].mesh
@@ -371,7 +1123,7 @@ def _jit_dp_snapshot_restore(
         out_specs=pool_specs,
         check_vma=False,
     )
-    return jax.jit(mapped, out_shardings=list(pool_shardings))
+    return jax.jit(mapped, out_shardings=list(pool_shardings), donate_argnums=(0,) if donate else ())
 
 
 @lru_cache(maxsize=32)
@@ -615,11 +1367,23 @@ def _recurrent_sidecar_pools(views) -> dict[tuple[int, tuple[int, ...]], list[tu
     return by_pool
 
 
+_POOL_REPLICATED_SHARDING_CACHE: dict[int, tuple[tp.Any, NamedSharding]] = {}
+
+
 def _pool_replicated_sharding(array: typing.Any) -> jax.sharding.Sharding | None:
-    """Return a replicated sharding on ``array``'s mesh/device set for host index/mask vectors."""
+    """Return a memoized replicated sharding on ``array``'s mesh/device set for host index/mask vectors."""
     sharding = getattr(array, "sharding", None)
     if isinstance(sharding, NamedSharding):
-        return NamedSharding(sharding.mesh, PartitionSpec())
+        mesh = sharding.mesh
+        mesh_id = id(mesh)
+        cached = _POOL_REPLICATED_SHARDING_CACHE.get(mesh_id)
+        if cached is not None and cached[0] is mesh:
+            return cached[1]
+        repl = replicated_named_sharding(mesh)
+        if len(_POOL_REPLICATED_SHARDING_CACHE) >= 32:
+            _POOL_REPLICATED_SHARDING_CACHE.clear()
+        _POOL_REPLICATED_SHARDING_CACHE[mesh_id] = (mesh, repl)
+        return repl
     if isinstance(sharding, jax.sharding.Sharding):
         return sharding
     return None
@@ -921,7 +1685,7 @@ class ExecutionManager:
         # Greedy-fastpath dispatch caches: in steady decode the valid mask
         # and total-token scalar are identical step over step, so the
         # host->device transfers they'd otherwise enqueue are pure waste.
-        self._greedy_mask_cache: tuple[bytes, jax.Array] | None = None
+        self._greedy_mask_cache: dict[bytes, jax.Array] = {}
         self._greedy_total_tokens_cache: dict[int, jax.Array] = {}
         self.last_hidden_layout: tp.Literal["tokens", "requests"] | None = None
         if int(getattr(metadata, "data_parallel_size", 1) or 1) > 1:
@@ -938,6 +1702,13 @@ class ExecutionManager:
         self._debug_baselines = {}
         self._debug_mode = DEBUG_MODE if debug_mode is None else bool(debug_mode)
 
+        is_spmd_mesh = self.model.mesh is not None and not bool(getattr(self.model.mesh, "is_mpmd", False))
+        has_v2_cache = getattr(self.metadata, "version", "v3") == "v2" or any(
+            getattr(cfg, "version", "v3") == "v2" for cfg in self.cache_group_configs
+        )
+        self._pack_step_i32 = is_spmd_mesh and not has_v2_cache
+        self._pack_v2_step_i32 = is_spmd_mesh and has_v2_cache
+        self._verified_variants_cache: set[tuple[int, int, int, bool, bool]] = set()
         self._batch_preparer = BatchMetadataPreparer(
             metadata=self.metadata,
             empty_sharding=self._empty_sharding,
@@ -952,6 +1723,8 @@ class ExecutionManager:
             cache_group_configs=self.cache_group_configs,
             layer_to_cache_group=self.layer_to_cache_group,
             host_payloads_replicated=self.host_payloads_replicated,
+            pack_step_i32=self._pack_step_i32,
+            pack_v2_step_i32=self._pack_v2_step_i32,
         )
         self._model_executor = ModelStepExecutor(
             model=self.model,
@@ -974,6 +1747,9 @@ class ExecutionManager:
             recurrent_slot_group_size=self.recurrent_slot_group_size,
             cache_group_configs=self.cache_group_configs,
             layer_to_cache_group=self.layer_to_cache_group,
+            pack_step_i32=self._pack_step_i32,
+            max_num_tokens=self.max_num_tokens,
+            pack_v2_step_i32=self._pack_v2_step_i32,
         )
         self._sampler_vocab_size = resolve_serving_vocab_size(self.model)
         # The sampler's [rows, vocab] logits arrive replicated on every device; split its rows over the whole mesh so
@@ -985,7 +1761,7 @@ class ExecutionManager:
                 sampler_row_sharding = NamedSharding(sampler_jax_mesh, PartitionSpec(tuple(sampler_jax_mesh.axis_names)))
         sampler_logits_sharding = (
             self._sampler_sharding
-            if self._model_executor._uses_mpmd_mesh()
+            if self._model_executor is None or self._model_executor._uses_mpmd_mesh()
             else self._model_executor._resolve_spmd_logits_sharding()[0]
         )
         self._sampler_executor = SamplerExecutor(
@@ -1043,6 +1819,44 @@ class ExecutionManager:
         sampler = getattr(self, "sampler_runtime", None)
         if sampler is not None:
             sampler.host_payloads_replicated = self._host_payloads_replicated
+
+    @property
+    def kv_pages(self) -> HybridCache | RaggedPagesCache | UnifiedAttentionCache | None:
+        """Live KV cache container, lazily reconstructed from flat SPMD leaves on demand."""
+        obj = self.__dict__.get("_kv_pages_obj")
+        if obj is not None:
+            return obj
+        flat = self.__dict__.get("_kv_pages_flat")
+        treedef = self.__dict__.get("_kv_pages_treedef")
+        if flat is not None and treedef is not None:
+            readonly = self.__dict__.get("_kv_pages_readonly")
+            ro_indices = self.__dict__.get("_kv_pages_readonly_indices")
+            active_indices = self.__dict__.get("_kv_pages_active_indices")
+            if readonly is not None and ro_indices and active_indices is not None:
+                merged: list[typing.Any] = [None] * (len(active_indices) + len(ro_indices))
+                for idx, leaf in zip(active_indices, flat, strict=True):
+                    merged[idx] = leaf
+                for idx, leaf in zip(ro_indices, readonly, strict=True):
+                    merged[idx] = leaf
+                obj = jax.tree_util.tree_unflatten(treedef, merged)
+            else:
+                obj = jax.tree_util.tree_unflatten(treedef, flat)
+            self._kv_pages_obj = obj
+            return obj
+        return None
+
+    @kv_pages.setter
+    def kv_pages(self, value: HybridCache | RaggedPagesCache | UnifiedAttentionCache | None) -> None:
+        self._kv_pages_obj = value
+        self._kv_pages_flat = None
+        self._kv_pages_readonly = None
+        self._kv_pages_active_indices = ()
+        self._kv_pages_readonly_indices = ()
+        self._kv_pages_treedef = None
+        self._kv_pages_flat_source = None
+        self._recurrent_flat_slot_plan = None
+        self._recurrent_flat_slot_plan_key = None
+        self._recurrent_flat_bucket_callers = None
 
     def _init_operations_cache_with_retry(self, *, quantizer: tp.Any, masking_details: tp.Any) -> tp.Any:
         """Allocate the model's operations cache, shrinking pages on PP HBM-OOM.
@@ -1163,6 +1977,9 @@ class ExecutionManager:
         self._model_executor.clear_cache()
         self._sampler_executor.clear_cache()
         self._debug_baselines.clear()
+        verified_cache = getattr(self, "_verified_variants_cache", None)
+        if verified_cache is not None:
+            verified_cache.clear()
         if self._pp_microbatch is not None:
             self._pp_microbatch.clear_cache()
 
@@ -1242,7 +2059,11 @@ class ExecutionManager:
         sampler_runtime = getattr(self, "sampler_runtime", None)
         if sampler_runtime is not None and hasattr(sampler_runtime, "release_device_buffers"):
             sampler_runtime.release_device_buffers()
-        self._greedy_mask_cache = None
+        greedy_mask_cache = getattr(self, "_greedy_mask_cache", None)
+        if isinstance(greedy_mask_cache, dict):
+            greedy_mask_cache.clear()
+        else:
+            self._greedy_mask_cache = {}
         greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
         if greedy_cache is not None:
             greedy_cache.clear()
@@ -1298,7 +2119,11 @@ class ExecutionManager:
         sampler_runtime = getattr(self, "sampler_runtime", None)
         if sampler_runtime is not None and hasattr(sampler_runtime, "release_device_buffers"):
             sampler_runtime.release_device_buffers()
-        self._greedy_mask_cache = None
+        greedy_mask_cache = getattr(self, "_greedy_mask_cache", None)
+        if isinstance(greedy_mask_cache, dict):
+            greedy_mask_cache.clear()
+        else:
+            self._greedy_mask_cache = {}
         greedy_cache = getattr(self, "_greedy_total_tokens_cache", None)
         if greedy_cache is not None:
             greedy_cache.clear()
@@ -1485,6 +2310,43 @@ class ExecutionManager:
         must schedule at most one token.
         """
         padded_num_reqs = int(padded_num_reqs)
+        sched_arr = (
+            scheduled_full_cpu
+            if type(scheduled_full_cpu) is numpy.ndarray
+            and scheduled_full_cpu.ndim == 1
+            and scheduled_full_cpu.dtype == numpy.int32
+            else numpy.asarray(scheduled_full_cpu, dtype=numpy.int32).reshape(-1)
+        )
+        active_arr = (
+            active_mask_full_cpu
+            if type(active_mask_full_cpu) is numpy.ndarray
+            and active_mask_full_cpu.ndim == 1
+            and active_mask_full_cpu.dtype == numpy.bool_
+            else numpy.asarray(active_mask_full_cpu, dtype=numpy.bool_).reshape(-1)
+        )
+        if sched_arr.shape[0] >= padded_num_reqs and active_arr.shape[0] >= padded_num_reqs:
+            if padded_num_reqs <= 0:
+                return False
+            scheduled_window = sched_arr[:padded_num_reqs]
+            active_window = active_arr[:padded_num_reqs]
+            if active_arr.shape[0] > padded_num_reqs and bool(active_arr[padded_num_reqs:].any()):
+                return False
+            sched_max = int(scheduled_window.max())
+            if sched_max <= 0:
+                return False
+            if sched_max == 1:
+                if bool(active_window.all()):
+                    return True
+                return bool((active_window & (scheduled_window == 1)).any())
+            active_live = active_window & (scheduled_window > 0)
+            if not bool(active_live.any()):
+                return False
+            if not bool(numpy.all(scheduled_window[active_live] == 1)):
+                return False
+            live_indices = numpy.flatnonzero(active_window)
+            if live_indices.size == 0:
+                return False
+            return bool(numpy.all(scheduled_window[: int(live_indices[-1]) + 1] <= 1))
         scheduled_window = ExecutionManager._padded_cpu_window(
             scheduled_full_cpu,
             padded_num_reqs=padded_num_reqs,
@@ -1501,7 +2363,7 @@ class ExecutionManager:
         if not (active_scheduled.size > 0 and numpy.all(active_scheduled == 1)):
             return False
         # The batch builder packs the scheduled tokens of every row up to the last live one and zeroes the rest.
-        last_live = int(numpy.flatnonzero(numpy.asarray(active_mask_full_cpu, dtype=numpy.bool_).reshape(-1))[-1])
+        last_live = int(numpy.flatnonzero(active_arr)[-1])
         if last_live >= padded_num_reqs:
             return False
         return bool(numpy.all(scheduled_window[: last_live + 1] <= 1))
@@ -1792,9 +2654,11 @@ class ExecutionManager:
         video_grid_thw: numpy.ndarray | None = None,
         device_token_handoff: DeviceInputTokenHandoff | None = None,
         wait_for_outputs: bool = True,
+        return_valid_mask: bool = True,
         model_side_inputs_cpu: dict[str, numpy.ndarray] | None = None,
         cache_group_inputs: tuple[CacheGroupInputs, ...] = (),
         spec_window_handoff: DeviceSpecWindowHandoff | None = None,
+        no_penalties_hint: bool | None = None,
     ) -> tuple[
         jax.Array,
         jax.Array,
@@ -1953,52 +2817,53 @@ class ExecutionManager:
         # into scratch rows [0..m-1] while carrying kv_pages, overwriting earlier chunks' recurrent slots.
         # Steps carrying spec_window_handoff, sampling constraints, or requiring full hidden states (drafter) also
         # stay on the full-window path.
-        has_recurrent_views = isinstance(self.kv_pages, HybridCache) and bool(
-            _recurrent_leaf_entries(self.kv_pages.views)
-        )
-        microbatch_unsupported = (
-            bool(model_side_inputs_cpu)
-            or self._slot_indexed_state
-            or has_recurrent_views
-            or self._batch_preparer._uses_spmd_dp()
-            or spec_recurrent_commit_cpu is not None
-            or spec_window_handoff is not None
-            or int(getattr(self._model_executor, "full_hidden_state_max_tokens", 0) or 0) > 0
-            or sampling_constraints is not None
-        )
-        if self._pp_microbatch is not None and not microbatch_unsupported:
-            microbatch_result = self._pp_microbatch.try_execute(
-                num_tokens=num_tokens,
-                scheduled_full_cpu=scheduled_full_cpu,
-                active_mask_full_cpu=active_mask_full_cpu,
-                window_row_indices_cpu=window_row_indices_cpu,
-                input_ids_buf=input_ids_buf,
-                position_ids_buf=position_ids_buf,
-                padded_num_reqs=padded_num_reqs,
-                req_num_tokens_full_cpu=req_num_tokens_full_cpu,
-                token_ids_cpu=token_ids_cpu,
-                num_computed_tokens_cpu=num_computed_tokens_cpu,
-                temperature_cpu=temperature_cpu,
-                top_p_cpu=top_p_cpu,
-                top_k_cpu=top_k_cpu,
-                min_p_cpu=min_p_cpu,
-                frequency_penalties_cpu=frequency_penalties_cpu,
-                presence_penalties_cpu=presence_penalties_cpu,
-                repetition_penalties_cpu=repetition_penalties_cpu,
-                page_table_cpu=page_table_cpu,
-                mrope_position_ids_cpu=mrope_position_ids_cpu,
-                prefill_embeds_cpu=prefill_embeds_cpu,
-                prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
-                visual_pos_masks_cpu=visual_pos_masks_cpu,
-                deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-                pixel_values_videos=pixel_values_videos,
-                video_grid_thw=video_grid_thw,
-                device_token_handoff=device_token_handoff,
-                wait_for_outputs=wait_for_outputs,
-                **({"cache_group_inputs": cache_group_inputs} if cache_group_inputs else {}),
+        if self._pp_microbatch is not None:
+            has_recurrent_views = isinstance(self.kv_pages, HybridCache) and bool(
+                _recurrent_leaf_entries(self.kv_pages.views)
             )
+            microbatch_unsupported = (
+                bool(model_side_inputs_cpu)
+                or self._slot_indexed_state
+                or has_recurrent_views
+                or self._batch_preparer._uses_spmd_dp()
+                or spec_recurrent_commit_cpu is not None
+                or spec_window_handoff is not None
+                or int(getattr(self._model_executor, "full_hidden_state_max_tokens", 0) or 0) > 0
+                or sampling_constraints is not None
+            )
+            if not microbatch_unsupported:
+                microbatch_result = self._pp_microbatch.try_execute(
+                    num_tokens=num_tokens,
+                    scheduled_full_cpu=scheduled_full_cpu,
+                    active_mask_full_cpu=active_mask_full_cpu,
+                    window_row_indices_cpu=window_row_indices_cpu,
+                    input_ids_buf=input_ids_buf,
+                    position_ids_buf=position_ids_buf,
+                    padded_num_reqs=padded_num_reqs,
+                    req_num_tokens_full_cpu=req_num_tokens_full_cpu,
+                    token_ids_cpu=token_ids_cpu,
+                    num_computed_tokens_cpu=num_computed_tokens_cpu,
+                    temperature_cpu=temperature_cpu,
+                    top_p_cpu=top_p_cpu,
+                    top_k_cpu=top_k_cpu,
+                    min_p_cpu=min_p_cpu,
+                    frequency_penalties_cpu=frequency_penalties_cpu,
+                    presence_penalties_cpu=presence_penalties_cpu,
+                    repetition_penalties_cpu=repetition_penalties_cpu,
+                    page_table_cpu=page_table_cpu,
+                    mrope_position_ids_cpu=mrope_position_ids_cpu,
+                    prefill_embeds_cpu=prefill_embeds_cpu,
+                    prefill_embeds_mask_cpu=prefill_embeds_mask_cpu,
+                    visual_pos_masks_cpu=visual_pos_masks_cpu,
+                    deepstack_visual_embeds_cpu=deepstack_visual_embeds_cpu,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    pixel_values_videos=pixel_values_videos,
+                    video_grid_thw=video_grid_thw,
+                    device_token_handoff=device_token_handoff,
+                    wait_for_outputs=wait_for_outputs,
+                    **({"cache_group_inputs": cache_group_inputs} if cache_group_inputs else {}),
+                )
         if microbatch_result is not None:
             self.last_spec_window_delta = None
             if self._verbose and num_tokens > 0:
@@ -2048,16 +2913,33 @@ class ExecutionManager:
             model_side_inputs_cpu=model_side_inputs_cpu,
         )
         prep_batch_metadata_took = time.time() - prep_phase_start
+        fast_meta_leaves = (
+            getattr(self._batch_preparer, "_last_fast_slab_leaves", None)
+            if batch_metadata is getattr(self._batch_preparer, "_last_fast_slab_meta", None)
+            else None
+        )
         if self._verbose and num_tokens > 0:
             logger.info("[esurge-prof-exec] prepared metadata tok=%d", int(num_tokens))
         prep_handoff_took = 0.0
         if device_token_handoff is not None:
             prep_phase_start = time.time()
             batch_metadata = self._apply_device_token_handoff(batch_metadata, device_token_handoff)
-            input_ids_buf = batch_metadata.input_ids_buf
+            if fast_meta_leaves is not None and len(fast_meta_leaves) >= 6:
+                fast_meta_leaves = (
+                    fast_meta_leaves[0],
+                    fast_meta_leaves[1],
+                    batch_metadata.input_token_handoff_positions,
+                    batch_metadata.input_token_handoff_ids,
+                    batch_metadata.input_token_handoff_count,
+                    batch_metadata.input_token_handoff_offset,
+                    *fast_meta_leaves[6:],
+                )
+            if batch_metadata.input_ids_buf is not None:
+                input_ids_buf = batch_metadata.input_ids_buf
             prep_handoff_took = time.time() - prep_phase_start
         self.last_spec_window_delta = None
         if spec_window_handoff is not None:
+            fast_meta_leaves = None
             prep_phase_start = time.time()
             batch_metadata, self.last_spec_window_delta = self._batch_preparer.apply_spec_window_handoff(
                 batch_metadata, spec_window_handoff
@@ -2073,30 +2955,35 @@ class ExecutionManager:
                     delta_dev=self.last_spec_window_delta,
                     fed_mask=recurrent_fed_mask,
                 )
-            input_ids_buf = batch_metadata.input_ids_buf
-            position_ids_buf = batch_metadata.position_ids_buf
+            if batch_metadata.input_ids_buf is not None:
+                input_ids_buf = batch_metadata.input_ids_buf
+            if batch_metadata.position_ids_buf is not None:
+                position_ids_buf = batch_metadata.position_ids_buf
             prep_handoff_took += time.time() - prep_phase_start
 
         # Per-request logit bias, allow-list and bad-word constraints go to the sampler only: the batch metadata is an
         # argument of the compiled model step, whose signature has none of them.
         self.last_batch_metadata = batch_metadata
-        window_emits_token = self._window_emits_token(
-            scheduled_full_cpu=scheduled_full_cpu,
-            active_mask_full_cpu=active_mask_full_cpu,
-            req_num_tokens_full_cpu=req_num_tokens_full_cpu,
-            num_computed_tokens_cpu=num_computed_tokens_cpu,
-            padded_num_reqs=padded_num_reqs,
-        )
-        use_pipeline_runtime_for_window = bool(
-            self.model.mesh.is_mpmd
-            and self._model_executor.pipeline_runtime is not None
-            and self._is_decode_only_window(
+        is_mpmd = bool(self.model.mesh.is_mpmd)
+        window_emits_token = True
+        use_pipeline_runtime_for_window = False
+        if is_mpmd:
+            window_emits_token = self._window_emits_token(
                 scheduled_full_cpu=scheduled_full_cpu,
                 active_mask_full_cpu=active_mask_full_cpu,
+                req_num_tokens_full_cpu=req_num_tokens_full_cpu,
+                num_computed_tokens_cpu=num_computed_tokens_cpu,
                 padded_num_reqs=padded_num_reqs,
             )
-        )
-        if self.model.mesh.is_mpmd and not window_emits_token:
+            use_pipeline_runtime_for_window = bool(
+                self._model_executor.pipeline_runtime is not None
+                and self._is_decode_only_window(
+                    scheduled_full_cpu=scheduled_full_cpu,
+                    active_mask_full_cpu=active_mask_full_cpu,
+                    padded_num_reqs=padded_num_reqs,
+                )
+            )
+        if is_mpmd and not window_emits_token:
             prep_ensure_variants_took = 0.0
             if not self._has_backbone_variant(
                 int(num_tokens),
@@ -2164,7 +3051,11 @@ class ExecutionManager:
                 "prep_ensure_variants_time": prep_ensure_variants_took,
                 "prep_pack_inputs_time": prep_pack_inputs_took,
                 "execute_overhead_time": execute_overhead_took,
-                "buckets_processed": int(batch_metadata.input_ids_buf.shape[-1]),
+                "buckets_processed": int(
+                    batch_metadata.num_token_slots
+                    if hasattr(batch_metadata, "num_token_slots")
+                    else batch_metadata.input_ids_buf.shape[-1]
+                ),
                 "token_bucket": int(num_tokens),
                 "padded_num_reqs": int(padded_num_reqs),
                 "sampler_padded_num_reqs": 0,
@@ -2193,11 +3084,12 @@ class ExecutionManager:
                 if candidate_reqs >= int(padded_num_reqs):
                     model_logits_padded_num_reqs = candidate_reqs
 
-        need_penalties = bool(
-            numpy.any(frequency_penalties_cpu != 0.0)
-            or numpy.any(presence_penalties_cpu != 0.0)
-            or numpy.any(repetition_penalties_cpu != 1.0)
-        )
+        if no_penalties_hint is True:
+            need_penalties = False
+        else:
+            need_penalties = bool(
+                frequency_penalties_cpu.any() or presence_penalties_cpu.any() or (repetition_penalties_cpu != 1.0).any()
+            )
         # Fast host check for SPMD greedy windows: skip 14-array sampler compaction
         # when no penalties/constraints apply and every scheduled active row is greedy.
         fast_spmd_greedy_host = False
@@ -2223,18 +3115,29 @@ class ExecutionManager:
                 len(temperature_cpu),
                 len(req_num_tokens_full_cpu),
             )
-            active_sched = active_mask_full_cpu[:n_avail].astype(numpy.bool_, copy=False) & (
-                scheduled_full_cpu[:n_avail] > 0
-            )
-            if numpy.any(active_sched) and bool(
-                numpy.all(numpy.where(active_sched, temperature_cpu[:n_avail] <= 0.0, True))
+            if (
+                n_avail > 0
+                and not wait_for_outputs
+                and not return_valid_mask
+                and float(temperature_cpu[:n_avail].max()) <= 0.0
+                and bool(active_mask_full_cpu[:n_avail].all())
+                and int(scheduled_full_cpu[:n_avail].max()) > 0
             ):
                 fast_spmd_greedy_host = True
-                seq_lens_avail = num_computed_tokens_cpu[:n_avail] + scheduled_full_cpu[:n_avail]
-                valid_mask_padded_cpu = numpy.zeros((n_pad,), dtype=numpy.bool_)
-                valid_mask_padded_cpu[:n_avail] = active_sched & (seq_lens_avail >= req_num_tokens_full_cpu[:n_avail])
-                if wait_for_outputs:
-                    sampler_total_tokens = int(numpy.sum(seq_lens_avail[active_sched]))
+            else:
+                active_sched = active_mask_full_cpu[:n_avail].astype(numpy.bool_, copy=False) & (
+                    scheduled_full_cpu[:n_avail] > 0
+                )
+                if numpy.any(active_sched) and bool(numpy.all(temperature_cpu[:n_avail][active_sched] <= 0.0)):
+                    fast_spmd_greedy_host = True
+                    if wait_for_outputs or return_valid_mask:
+                        seq_lens_avail = num_computed_tokens_cpu[:n_avail] + scheduled_full_cpu[:n_avail]
+                        valid_mask_padded_cpu = numpy.zeros((n_pad,), dtype=numpy.bool_)
+                        valid_mask_padded_cpu[:n_avail] = active_sched & (
+                            seq_lens_avail >= req_num_tokens_full_cpu[:n_avail]
+                        )
+                    if wait_for_outputs:
+                        sampler_total_tokens = int(numpy.sum(scheduled_full_cpu[:n_avail][active_sched]))
         if not fast_spmd_greedy_host:
             sampler_num_reqs, sampler_padded_num_reqs, sampler_total_tokens = self._prepare_compact_sampler_window(
                 padded_num_reqs=padded_num_reqs,
@@ -2283,19 +3186,27 @@ class ExecutionManager:
                 bool(use_pipeline_runtime_for_window),
             )
 
-        prep_phase_start = time.time()
-        inputs = StepFunctionInputs(
-            kv_pages=self.kv_pages,
-            scheduled_full=scheduled_full,
-            req_num_tokens_full=self._req_num_tokens_placeholder,
-            active_mask_full=active_mask_full,
-            rng_key=self.rng_key,
-            batch_metadata=batch_metadata,
+        can_run_flat_spmd = (
+            not is_mpmd
+            and not self._debug_mode
+            and bool(getattr(self._model_executor, "_flat_kv_args", False))
+            and self._uses_default_execute_model()
         )
-        # Syncing inputs here improves `prep_time` accuracy but adds a device
-        # round-trip; keep it behind an explicit env flag.
-        if self._verbose and SYNC_INPUTS_FOR_TIMING:
-            inputs = jax.block_until_ready(inputs)
+        prep_phase_start = time.time()
+        inputs: StepFunctionInputs | None = None
+        if not can_run_flat_spmd:
+            inputs = StepFunctionInputs(
+                kv_pages=self.kv_pages,
+                scheduled_full=scheduled_full,
+                req_num_tokens_full=self._req_num_tokens_placeholder,
+                active_mask_full=active_mask_full,
+                rng_key=self.rng_key,
+                batch_metadata=batch_metadata,
+            )
+            # Syncing inputs here improves `prep_time` accuracy but adds a device
+            # round-trip; keep it behind an explicit env flag.
+            if self._verbose and SYNC_INPUTS_FOR_TIMING:
+                inputs = jax.block_until_ready(inputs)
         prep_pack_inputs_took = time.time() - prep_phase_start
         prep_took = time.time() - start_prep
         if self._debug_mode:
@@ -2342,24 +3253,52 @@ class ExecutionManager:
                     )
                 )
             )
-        start_exec = time.time()
-        if self._verbose and num_tokens > 0:
-            logger.info("[esurge-prof-exec] launching model tok=%d", int(num_tokens))
-        model_enqueue_start = time.time()
-        model_outputs = self.execute_model(
-            num_tokens=num_tokens,
-            padded_num_reqs=model_logits_padded_num_reqs,
-            inputs=inputs,
-            use_pipeline_runtime=use_pipeline_runtime_for_window,
-            decode_only=bool(
-                not self.model.mesh.is_mpmd
-                and self._is_decode_only_window(
+        decode_only = False
+        if not is_mpmd:
+            has_sep_decode = getattr(self._model_executor, "has_separate_decode_model_step", None)
+            if has_sep_decode is None or has_sep_decode(num_tokens, model_logits_padded_num_reqs):
+                decode_only = self._is_decode_only_window(
                     scheduled_full_cpu=scheduled_full_cpu,
                     active_mask_full_cpu=active_mask_full_cpu,
                     padded_num_reqs=padded_num_reqs,
                 )
-            ),
+        start_exec = time.time()
+        if self._verbose and num_tokens > 0:
+            logger.info("[esurge-prof-exec] launching model tok=%d", int(num_tokens))
+        model_enqueue_start = time.time()
+        flat_outputs = (
+            self._execute_model_spmd_flat(
+                num_tokens=num_tokens,
+                padded_num_reqs=model_logits_padded_num_reqs,
+                batch_metadata=batch_metadata,
+                decode_only=decode_only,
+                fast_meta_leaves=fast_meta_leaves,
+            )
+            if can_run_flat_spmd
+            else None
         )
+        if flat_outputs is not None:
+            model_hidden_states, model_logits, in_step_greedy = flat_outputs
+        else:
+            if inputs is None:
+                inputs = StepFunctionInputs(
+                    kv_pages=self.kv_pages,
+                    scheduled_full=scheduled_full,
+                    req_num_tokens_full=self._req_num_tokens_placeholder,
+                    active_mask_full=active_mask_full,
+                    rng_key=self.rng_key,
+                    batch_metadata=batch_metadata,
+                )
+            model_outputs = self.execute_model(
+                num_tokens=num_tokens,
+                padded_num_reqs=model_logits_padded_num_reqs,
+                inputs=inputs,
+                use_pipeline_runtime=use_pipeline_runtime_for_window,
+                decode_only=decode_only,
+            )
+            model_hidden_states = model_outputs.hidden_states
+            model_logits = model_outputs.logits
+            in_step_greedy = getattr(model_outputs, "greedy_tokens", None)
         model_enqueue_took = time.time() - model_enqueue_start
         if self._verbose and num_tokens > 0:
             logger.info("[esurge-prof-exec] model launched tok=%d", int(num_tokens))
@@ -2392,16 +3331,15 @@ class ExecutionManager:
         # then synchronize on logits to measure forward time without an extra
         # host-side dispatch gap between the two computations.
         token_indexed_logits = (
-            not self.model.mesh.is_mpmd
+            not is_mpmd
             and int(num_tokens) < int(model_logits_padded_num_reqs)
-            and int(model_outputs.logits.shape[0]) == int(num_tokens)
+            and int(model_logits.shape[0]) == int(num_tokens)
         )
-        in_step_greedy = getattr(model_outputs, "greedy_tokens", None)
         can_use_greedy_fastpath = bool(
             use_greedy_argmax_fastpath
             and (
                 in_step_greedy is not None
-                or (not token_indexed_logits and int(model_outputs.logits.shape[0]) >= int(padded_num_reqs))
+                or (not token_indexed_logits and int(model_logits.shape[0]) >= int(padded_num_reqs))
             )
         )
         use_greedy_argmax_fastpath = can_use_greedy_fastpath
@@ -2409,9 +3347,25 @@ class ExecutionManager:
         if can_use_greedy_fastpath:
             sampler_enqueue_took = 0.0
             greedy_argmax_start = time.time()
-            if valid_mask_padded_cpu is None:
+            if valid_mask_padded_cpu is None and (wait_for_outputs or return_valid_mask or in_step_greedy is None):
                 valid_mask_padded_cpu = numpy.zeros((int(padded_num_reqs),), dtype=numpy.bool_)
-                if int(sampler_num_reqs) > 0:
+                if fast_spmd_greedy_host:
+                    n_avail = min(
+                        int(padded_num_reqs),
+                        len(scheduled_full_cpu),
+                        len(active_mask_full_cpu),
+                        len(num_computed_tokens_cpu),
+                        len(req_num_tokens_full_cpu),
+                    )
+                    if n_avail > 0:
+                        active_sched = active_mask_full_cpu[:n_avail].astype(numpy.bool_, copy=False) & (
+                            scheduled_full_cpu[:n_avail] > 0
+                        )
+                        seq_lens_avail = num_computed_tokens_cpu[:n_avail] + scheduled_full_cpu[:n_avail]
+                        valid_mask_padded_cpu[:n_avail] = active_sched & (
+                            seq_lens_avail >= req_num_tokens_full_cpu[:n_avail]
+                        )
+                elif int(sampler_num_reqs) > 0:
                     valid_mask_padded_cpu[live_gather_positions] = valid_mask_cpu[: int(sampler_num_reqs)]
             if in_step_greedy is not None and not wait_for_outputs:
                 # Fused SPMD model_step already computed vocab-sharded greedy argmax
@@ -2419,7 +3373,7 @@ class ExecutionManager:
                 # valid_mask per row on host and uses the full max_num_reqs vector
                 # for zero-copy handoff.
                 out_tokens_full = in_step_greedy
-                valid_mask_full = self._greedy_valid_mask_device(valid_mask_padded_cpu)
+                valid_mask_full = self._greedy_valid_mask_device(valid_mask_padded_cpu) if return_valid_mask else None
                 rng_key_out = self.rng_key
             elif in_step_greedy is not None:
                 valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
@@ -2433,7 +3387,7 @@ class ExecutionManager:
             else:
                 valid_mask_dev = self._greedy_valid_mask_device(valid_mask_padded_cpu)
                 rng_key_out, out_tokens_full, valid_mask_full = _greedy_argmax_tokens(
-                    model_outputs.logits,
+                    model_logits,
                     valid_mask_dev,
                     self.rng_key,
                     self._greedy_total_tokens_device(int(sampler_total_tokens)),
@@ -2494,7 +3448,7 @@ class ExecutionManager:
                 sampler_num_reqs=sampler_num_reqs,
                 sampler_total_tokens=sampler_total_tokens,
                 req_num_tokens_full_cpu=req_num_tokens_full_cpu,
-                logits=model_outputs.logits,
+                logits=model_logits,
                 rng_key=self.rng_key,
                 gather_positions_cpu=self._sampler_gather_positions_cpu,
                 sampling_seeds_cpu=self._sampler_sampling_seeds_cpu,
@@ -2522,18 +3476,27 @@ class ExecutionManager:
         self._sampler_token_counts = token_counts_out
         logits_wait_took = 0.0
         if wait_for_outputs:
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] waiting model logits tok=%d", int(num_tokens))
-            logits_wait_start = time.time()
-            jax.block_until_ready(model_outputs.logits)
-            logits_wait_took = time.time() - logits_wait_start
-            exec_took = time.time() - start_exec
+            if self._verbose:
+                if num_tokens > 0:
+                    logger.info("[esurge-prof-exec] waiting model logits tok=%d", int(num_tokens))
+                logits_wait_start = time.time()
+                jax.block_until_ready(model_logits)
+                logits_wait_took = time.time() - logits_wait_start
+                exec_took = time.time() - start_exec
 
-            start_sample = time.time()
-            if self._verbose and num_tokens > 0:
-                logger.info("[esurge-prof-exec] waiting sampler tok=%d", int(num_tokens))
-            jax.block_until_ready(out_tokens_full)
-            sample_took = time.time() - start_sample
+                start_sample = time.time()
+                if num_tokens > 0:
+                    logger.info("[esurge-prof-exec] waiting sampler tok=%d", int(num_tokens))
+                jax.block_until_ready(out_tokens_full)
+                sample_took = time.time() - start_sample
+            else:
+                # Single device sync: out_tokens_full data-depends on logits (or is
+                # fused greedy_tokens), so waiting once avoids a redundant host stall.
+                logits_wait_start = time.time()
+                jax.block_until_ready(out_tokens_full)
+                logits_wait_took = time.time() - logits_wait_start
+                exec_took = time.time() - start_exec
+                sample_took = 0.0
         else:
             exec_took = time.time() - start_exec
             sample_took = 0.0
@@ -2541,7 +3504,11 @@ class ExecutionManager:
         execute_total_took = time.time() - start_prep
         execute_overhead_took = execute_total_took - (prep_took + exec_took + sample_took)
         execute_overhead_took = max(0.0, float(execute_overhead_took))
-        buckets_processed = batch_metadata.input_ids_buf.shape[-1]
+        buckets_processed = int(
+            batch_metadata.num_token_slots
+            if hasattr(batch_metadata, "num_token_slots")
+            else batch_metadata.input_ids_buf.shape[-1]
+        )
         metrics = {
             "exec_time": exec_took,
             "model_enqueue_time": model_enqueue_took,
@@ -2588,10 +3555,10 @@ class ExecutionManager:
                 execute_total_took * 1e3,
             )
 
-        hidden_states = model_outputs.hidden_states
-        logits = model_outputs.logits
+        hidden_states = model_hidden_states
+        logits = model_logits
         self.last_logits_layout = "tokens" if token_indexed_logits else "requests"
-        if self.model.mesh.is_mpmd:
+        if is_mpmd:
             self.last_hidden_layout = (
                 "requests"
                 if (use_pipeline_runtime_for_window and self._model_executor.supports_pipeline_model_step)
@@ -2617,13 +3584,36 @@ class ExecutionManager:
     # helper structurally updates handoff leaves without dropping cache groups.
     _apply_device_token_handoff = staticmethod(BatchMetadataPreparer._apply_device_token_handoff)
 
+    def _uses_default_execute_model(self) -> bool:
+        """Return whether ``self.execute_model`` has not been overridden or monkeypatched.
+
+        :class:`~easydel.inference.esurge.runners.pipeline_execution_manager.RunnerExecutionManager`
+        overrides :meth:`execute_model` solely to delegate to ``super().execute_model``
+        and record ``_last_model_request_bucket``. Treating that unmodified wrapper as
+        equivalent to :meth:`ExecutionManager.execute_model` enables the flat-KV SPMD
+        fastpath on real runners while still respecting any instance override, subclass
+        override, or ``monkeypatch.setattr`` on either class.
+        """
+        if "execute_model" in self.__dict__:
+            return False
+        if ExecutionManager.execute_model is not _DEFAULT_EXECUTION_MANAGER_EXECUTE_MODEL:
+            return False
+        cls_exec = type(self).execute_model
+        if cls_exec is _DEFAULT_EXECUTION_MANAGER_EXECUTE_MODEL:
+            return True
+        return (
+            getattr(cls_exec, "__module__", None) == "easydel.inference.esurge.runners.pipeline_execution_manager"
+            and getattr(cls_exec, "__qualname__", None) == "RunnerExecutionManager.execute_model"
+        )
+
     def _greedy_valid_mask_device(self, valid_mask_cpu) -> jax.Array:
         """Device copy of the greedy valid mask, cached by content when broadcast is not needed.
 
-        Steady-state decode presents the same mask every step; keying on the
-        raw bytes skips the per-step ``device_put`` dispatch while staying
-        correct the moment membership changes. Bypassed whenever multi-host
-        broadcast is required so every process participates symmetrically.
+        Steady-state decode presents the same mask every step (or alternates
+        between a small set of window masks); keying a bounded cache on the raw
+        bytes skips the per-step ``device_put`` dispatch while staying correct
+        the moment membership changes. Bypassed whenever multi-host broadcast is
+        required so every process participates symmetrically.
         """
         replicated = getattr(self, "host_payloads_replicated", False)
         if host_payload_broadcast_needed(replicated):
@@ -2632,11 +3622,17 @@ class ExecutionManager:
             broadcast_mask = multihost_utils.broadcast_one_to_all(numpy.asarray(valid_mask_cpu, dtype=numpy.bool_))
             return put_host_payload(broadcast_mask, self._empty_sharding, host_payloads_replicated=True)
         key = valid_mask_cpu.tobytes()
-        cached = getattr(self, "_greedy_mask_cache", None)
-        if cached is not None and cached[0] == key:
-            return cached[1]
+        cache = getattr(self, "_greedy_mask_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._greedy_mask_cache = cache
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         device_mask = put_host_payload(valid_mask_cpu, self._empty_sharding, host_payloads_replicated=replicated)
-        self._greedy_mask_cache = (key, device_mask)
+        if len(cache) >= 64:
+            cache.pop(next(iter(cache)))
+        cache[key] = device_mask
         return device_mask
 
     def _greedy_total_tokens_device(self, total_tokens: int) -> jax.Array:
@@ -2665,6 +3661,101 @@ class ExecutionManager:
             )
             cache[total_tokens] = cached
         return cached
+
+    def _execute_model_spmd_flat(
+        self,
+        *,
+        num_tokens: int,
+        padded_num_reqs: int,
+        batch_metadata: BatchMetadata,
+        decode_only: bool = False,
+        fast_meta_leaves: tuple[typing.Any, ...] | None = None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array | None] | None:
+        """Run the flat-KV SPMD model step without per-step HybridCache flatten/unflatten."""
+        get_flat = getattr(self._model_executor, "get_compiled_flat", None)
+        if get_flat is None:
+            return None
+        entry = get_flat(
+            num_tokens=num_tokens,
+            padded_num_reqs=padded_num_reqs,
+            decode_only=decode_only,
+        )
+        if entry is None:
+            return None
+        flat_fn, step_key = entry
+        kv_treedef = getattr(self._model_executor, "_kv_pages_treedef", None)
+        if kv_treedef is None:
+            return None
+        active_indices = getattr(self._model_executor, "_kv_active_indices", ())
+        ro_indices = getattr(self._model_executor, "_kv_readonly_indices", ())
+        kv_leaves = self.__dict__.get("_kv_pages_flat")
+        ro_leaves = self.__dict__.get("_kv_pages_readonly")
+        cache_matches = (
+            kv_leaves is not None
+            and self.__dict__.get("_kv_pages_treedef") == kv_treedef
+            and self.__dict__.get("_kv_pages_active_indices", ()) == active_indices
+            and self.__dict__.get("_kv_pages_readonly_indices", ()) == ro_indices
+            and (not ro_indices or ro_leaves is not None)
+        )
+        if not cache_matches:
+            kv_obj = self.kv_pages
+            if kv_obj is None:
+                return None
+            leaves, actual_treedef = jax.tree_util.tree_flatten(kv_obj)
+            if actual_treedef != kv_treedef:
+                return None
+            if ro_indices:
+                kv_leaves, ro_leaves = self._model_executor.split_flat_kv_leaves(leaves)
+            else:
+                kv_leaves = tuple(leaves)
+                ro_leaves = None
+            kv_verified = False
+        else:
+            kv_verified = self.__dict__.get("_kv_pages_flat_source") is flat_fn
+        self.last_model_step_key = step_key
+        graphstate_arg, graphother_arg = self._model_executor.runtime_graph_args()
+        self._kv_pages_obj = None
+        self._kv_pages_flat = None
+        self._kv_pages_flat_source = None
+        if self.use_aot_forward:
+            call_fast = getattr(flat_fn, "call_fast", None)
+            if call_fast is not None:
+                kv_leaves_out, hidden_states, logits, greedy_tokens = call_fast(
+                    graphstate_arg,
+                    graphother_arg,
+                    kv_leaves,
+                    batch_metadata,
+                    ro_kv_leaves=ro_leaves if ro_indices else None,
+                    fast_meta_leaves=fast_meta_leaves,
+                    graph_args_gen=getattr(self._model_executor, "_graph_args_gen", 0),
+                    kv_verified=kv_verified,
+                )
+            elif ro_indices:
+                kv_leaves_out, hidden_states, logits, greedy_tokens = flat_fn(
+                    graphstate_arg, graphother_arg, kv_leaves, ro_leaves, batch_metadata
+                )
+            else:
+                kv_leaves_out, hidden_states, logits, greedy_tokens = flat_fn(
+                    graphstate_arg, graphother_arg, kv_leaves, batch_metadata
+                )
+        else:
+            with forward_autotune_only():
+                if ro_indices:
+                    kv_leaves_out, hidden_states, logits, greedy_tokens = flat_fn(
+                        graphstate_arg, graphother_arg, kv_leaves, ro_leaves, batch_metadata
+                    )
+                else:
+                    kv_leaves_out, hidden_states, logits, greedy_tokens = flat_fn(
+                        graphstate_arg, graphother_arg, kv_leaves, batch_metadata
+                    )
+        self._kv_pages_flat = kv_leaves_out
+        self._kv_pages_readonly = ro_leaves if ro_indices else None
+        self._kv_pages_active_indices = active_indices
+        self._kv_pages_readonly_indices = ro_indices
+        self._kv_pages_treedef = kv_treedef
+        self._kv_pages_flat_source = flat_fn
+        self._last_model_request_bucket = int(padded_num_reqs)
+        return hidden_states, logits, greedy_tokens
 
     def execute_model(
         self,
@@ -2783,6 +3874,12 @@ class ExecutionManager:
             self._model_executor = None
         if hasattr(self, "_sampler_executor"):
             self._sampler_executor = None
+        maint_callers = self.__dict__.pop("_recurrent_maint_callers", None)
+        if isinstance(maint_callers, dict):
+            maint_callers.clear()
+        self._recurrent_flat_slot_plan = None
+        self._recurrent_flat_slot_plan_key = None
+        self._recurrent_flat_bucket_callers = None
 
     def clear_recurrent_slots(self, slot_indices: list[int]) -> None:
         """Zero recurrent/SSM state in freed slots before slot reuse.
@@ -2821,6 +3918,63 @@ class ExecutionManager:
                     by_slot[idx] = 0
                 if pending_deltas is not None:
                     pending_deltas.pop(idx, None)
+        slot_indices_to_clear = list(slot_indices)
+        candidate_count = max(0, int(getattr(self, "speculative_recurrent_state_tokens", 0) or 0))
+        if candidate_count > 0:
+            base_slots = int(self.max_num_reqs)
+            for slot in slot_indices:
+                if 0 <= int(slot) < base_slots:
+                    # Prefix-major candidate layout: base + prefix * base_slots + slot.
+                    slot_indices_to_clear.extend(base_slots + k * base_slots + int(slot) for k in range(candidate_count))
+
+        replicated = getattr(self, "host_payloads_replicated", False)
+        flat_plan = _ensure_flat_recurrent_plan(self)
+        if flat_plan is not None:
+            if not flat_plan.buckets:
+                return
+            d = self.__dict__
+            active_leaves = d["_kv_pages_flat"]
+            ro_leaves = d.get("_kv_pages_readonly")
+            active_list: list[tp.Any] | None = None
+            ro_list: list[tp.Any] | None = None
+            all_formats_preserved = True
+            for bucket_idx, bucket in enumerate(flat_plan.buckets):
+                n_slots = bucket.n_slots
+                filtered_slots = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
+                if not filtered_slots:
+                    continue
+                if active_list is None:
+                    active_list = list(active_leaves)
+                    ro_list = list(ro_leaves) if ro_leaves is not None else None
+                    # Release stale lazy HybridCache wrapper before donating buffers.
+                    d["_kv_pages_obj"] = None
+                arrays = tuple(_read_flat_leaf(active_leaves, ro_leaves, loc) for loc in bucket.read_locs)
+                can_donate = len({id(a) for a in arrays}) == len(arrays)
+                keep_np = numpy.ones((n_slots,), dtype=bool)
+                keep_np[numpy.asarray(filtered_slots, dtype=numpy.int64)] = False
+                caller, is_direct = _get_recurrent_maint_caller(
+                    self,
+                    op="zero",
+                    arrays=arrays,
+                    fill_values=bucket.fill_values,
+                    n_slots=n_slots,
+                    donate=can_donate,
+                    flat_bucket_key=("zero", id(flat_plan), bucket_idx, can_donate),
+                )
+                keep_dev = _place_recurrent_host_payload(keep_np, arrays[0], host_payloads_replicated=replicated)
+                cleared, formats_ok = _apply_recurrent_maint_caller(caller, is_direct, arrays, (keep_dev,))
+                if not formats_ok:
+                    all_formats_preserved = False
+                for write_locs, out_val in zip(bucket.write_locs, cleared, strict=True):
+                    _write_flat_leaf(active_list, ro_list, write_locs, out_val)
+            if active_list is not None:
+                d["_kv_pages_flat"] = tuple(active_list)
+                if ro_list is not None:
+                    d["_kv_pages_readonly"] = tuple(ro_list)
+                if not all_formats_preserved:
+                    d["_kv_pages_flat_source"] = None
+            return
+
         cache = self.kv_pages
         from easydel.caching import CompressedWindowCache
         from easydel.caching.compressed_window import SharedCompressedWindowCache
@@ -2831,51 +3985,31 @@ class ExecutionManager:
         if not isinstance(cache, HybridCache):
             return
 
-        changed = False
         new_views = list(cache.views)
-        slot_indices_to_clear = list(slot_indices)
-        candidate_count = max(0, int(getattr(self, "speculative_recurrent_state_tokens", 0) or 0))
-        if candidate_count > 0:
-            base_slots = int(self.max_num_reqs)
-            for slot in slot_indices:
-                if 0 <= int(slot) < base_slots:
-                    # Prefix-major candidate layout: base + prefix * base_slots + slot.
-                    slot_indices_to_clear.extend(base_slots + k * base_slots + int(slot) for k in range(candidate_count))
-        # Collect every recurrent leaf first, then zero the masked rows of all
-        # of them in ONE fused dispatch per distinct pool size (a python loop of
-        # eager wheres cost ~100 host dispatches per slot-clear event). KDA
-        # layers contribute four leaves (q/k/v conv windows + recurrent state):
-        # all four must be zeroed or the next slot occupant inherits them.
-        entries = _recurrent_leaf_entries(new_views)
-        by_pool = _bucket_leaf_arrays(entries)
-        cleared_by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
-        replicated = getattr(self, "host_payloads_replicated", False)
-        for key, arrays in by_pool.items():
-            n_slots = key[0]
+        updates: dict[int, dict[str, tp.Any]] = {}
+        for (n_slots, _devices), entries in _collect_unified_per_slot_buckets(new_views).items():
             filtered_slots = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
             if not filtered_slots:
                 continue
+            arrays = tuple(entry[2] for entry in entries)
+            fill_values = tuple(entry[3] for entry in entries)
             keep_np = numpy.ones((n_slots,), dtype=bool)
             keep_np[numpy.asarray(filtered_slots, dtype=numpy.int64)] = False
-            transform = _jit_zero_rows(tuple(array.sharding for array in arrays))
+            caller, is_direct = _get_recurrent_maint_caller(
+                self,
+                op="zero",
+                arrays=arrays,
+                fill_values=fill_values,
+                n_slots=n_slots,
+                donate=False,
+            )
             keep_dev = _place_recurrent_host_payload(keep_np, arrays[0], host_payloads_replicated=replicated)
-            cleared_by_pool[key] = list(transform(arrays, keep_dev))
+            cleared, _ = _apply_recurrent_maint_caller(caller, is_direct, arrays, (keep_dev,))
+            for (view_idx, name, _arr, _fill), value in zip(entries, cleared, strict=True):
+                updates.setdefault(view_idx, {})[name] = value
 
-        changed = _write_back_leaf_results(new_views, entries, cleared_by_pool) or changed
-
-        def sidecar_clear_indices(n_slots):
-            selected = sorted({int(s) for s in slot_indices_to_clear if 0 <= int(s) < n_slots})
-            if not selected:
-                return None
-            keep = numpy.ones((n_slots,), dtype=bool)
-            keep[numpy.asarray(selected, dtype=numpy.int32)] = False
-            return numpy.arange(n_slots, dtype=numpy.int32), keep
-
-        changed = (
-            _transform_recurrent_sidecars(new_views, sidecar_clear_indices, host_payloads_replicated=replicated)
-            or changed
-        )
-        if changed:
+        if updates:
+            _replace_per_slot_leaves(new_views, updates)
             self.kv_pages = HybridCache(views=new_views)
 
     def reset_recurrent_bases(self) -> None:
@@ -3077,10 +4211,24 @@ class ExecutionManager:
             rows: Recurrent-state rows (sequence-buffer rows on the plain recurrent path).
             slots: Snapshot slots to write, aligned with ``rows``.
         """
-        cache = self.kv_pages
-        if not rows or not isinstance(cache, HybridCache):
+        if not rows:
             return
-        leaves = _per_slot_state_leaves(list(cache.views))
+        flat_plan = _ensure_flat_recurrent_plan(self)
+        if flat_plan is not None:
+            if not flat_plan.snapshot_leaves:
+                return
+            d = self.__dict__
+            active_leaves = d["_kv_pages_flat"]
+            ro_leaves = d.get("_kv_pages_readonly")
+            leaves = [
+                (leaf.view_idx, leaf.field_name, _read_flat_leaf(active_leaves, ro_leaves, leaf.read_loc))
+                for leaf in flat_plan.snapshot_leaves
+            ]
+        else:
+            cache = self.kv_pages
+            if not isinstance(cache, HybridCache):
+                return
+            leaves = _per_slot_state_leaves(list(cache.views))
         if not leaves:
             return
         store = list(self._recurrent_snapshot_store(leaves))
@@ -3131,21 +4279,46 @@ class ExecutionManager:
             rows: Recurrent-state rows to overwrite.
             slots: Snapshot slots to read, aligned with ``rows``.
         """
-        cache = self.kv_pages
-        if not rows or not isinstance(cache, HybridCache):
+        if not rows:
             return
-        views = list(cache.views)
-        leaves = _per_slot_state_leaves(views)
+        flat_plan = _ensure_flat_recurrent_plan(self)
+        views: list[tp.Any] | None = None
+        if flat_plan is not None:
+            if not flat_plan.snapshot_leaves:
+                return
+            d = self.__dict__
+            active_leaves = d["_kv_pages_flat"]
+            ro_leaves = d.get("_kv_pages_readonly")
+            leaves = [
+                (leaf.view_idx, leaf.field_name, _read_flat_leaf(active_leaves, ro_leaves, leaf.read_loc))
+                for leaf in flat_plan.snapshot_leaves
+            ]
+        else:
+            cache = self.kv_pages
+            if not isinstance(cache, HybridCache):
+                return
+            views = list(cache.views)
+            leaves = _per_slot_state_leaves(views)
         if not leaves:
             return
         store = self._recurrent_snapshot_store(leaves)
         global_indices: tuple[numpy.ndarray, numpy.ndarray] | None = None
         replicated = getattr(self, "host_payloads_replicated", False)
+        active_list: list[tp.Any] | None = None
+        ro_list: list[tp.Any] | None = None
         updates: dict[int, dict[str, jax.Array]] = {}
+        if flat_plan is not None:
+            d = self.__dict__
+            active_list = list(d["_kv_pages_flat"])
+            ro_leaves_cur = d.get("_kv_pages_readonly")
+            ro_list = list(ro_leaves_cur) if ro_leaves_cur is not None else None
+            # Release stale lazy HybridCache wrapper before donating buffers.
+            d["_kv_pages_obj"] = None
         for positions in _group_by_devices(leaves).values():
             for dp_key, sub_positions in self._group_snapshot_positions(leaves, positions, store).items():
                 pools = [leaves[i][2] for i in sub_positions]
                 snapshots = [store[i] for i in sub_positions]
+                can_donate = flat_plan is not None and len({id(p) for p in pools}) == len(pools)
                 if dp_key is not None:
                     mesh, slot_axis, dp_size, rows_per_rank, slots_per_rank = dp_key
                     packed = _pack_dp_local_snapshot_indices(
@@ -3161,27 +4334,43 @@ class ExecutionManager:
                             tuple(array.sharding for array in pools),
                             tuple(array.sharding for array in snapshots),
                             slot_axis,
+                            donate=can_donate,
                         )
                         rows_dev, slots_dev = self._place_dp_snapshot_indices(
                             packed[0], packed[1], mesh, slot_axis, replicated=replicated
                         )
                         restored = transform(pools, snapshots, rows_dev, slots_dev)
-                        for i, value in zip(sub_positions, restored, strict=True):
-                            idx, name, _array = leaves[i]
-                            updates.setdefault(idx, {})[name] = value
+                        if flat_plan is not None and active_list is not None:
+                            for i, value in zip(sub_positions, restored, strict=True):
+                                _write_flat_leaf(active_list, ro_list, flat_plan.snapshot_leaves[i].write_locs, value)
+                        else:
+                            for i, value in zip(sub_positions, restored, strict=True):
+                                idx, name, _array = leaves[i]
+                                updates.setdefault(idx, {})[name] = value
                         continue
                 if global_indices is None:
                     global_indices = self._recurrent_snapshot_index_arrays(rows, slots, pad_rows=True)
-                transform = _jit_snapshot_restore(tuple(array.sharding for array in pools))
+                transform = _jit_snapshot_restore(tuple(array.sharding for array in pools), donate=can_donate)
                 rows_dev, slots_dev = _place_recurrent_host_payload(
                     global_indices, pools[0], host_payloads_replicated=replicated
                 )
                 restored = transform(pools, snapshots, rows_dev, slots_dev)
-                for i, value in zip(sub_positions, restored, strict=True):
-                    idx, name, _array = leaves[i]
-                    updates.setdefault(idx, {})[name] = value
-        _replace_per_slot_leaves(views, updates)
-        self.kv_pages = HybridCache(views=views)
+                if flat_plan is not None and active_list is not None:
+                    for i, value in zip(sub_positions, restored, strict=True):
+                        _write_flat_leaf(active_list, ro_list, flat_plan.snapshot_leaves[i].write_locs, value)
+                else:
+                    for i, value in zip(sub_positions, restored, strict=True):
+                        idx, name, _array = leaves[i]
+                        updates.setdefault(idx, {})[name] = value
+        if flat_plan is not None and active_list is not None:
+            d = self.__dict__
+            d["_kv_pages_flat"] = tuple(active_list)
+            if ro_list is not None:
+                d["_kv_pages_readonly"] = tuple(ro_list)
+            d["_kv_pages_flat_source"] = None
+        elif views is not None:
+            _replace_per_slot_leaves(views, updates)
+            self.kv_pages = HybridCache(views=views)
 
     def drop_recurrent_snapshots(self) -> None:
         """Release the snapshot store, reset verify-contract bases, and clear stale PP prepare cache."""
@@ -3222,9 +4411,6 @@ class ExecutionManager:
                 its own prefill). Any speculative-candidate rows follow their
                 owning base row automatically.
         """
-        cache = self.kv_pages
-        if not isinstance(cache, HybridCache):
-            return
         base_slots = int(self.max_num_reqs)
         perm = numpy.asarray(perm, dtype=numpy.int32).reshape(-1)
         if perm.shape[0] < base_slots:
@@ -3233,19 +4419,10 @@ class ExecutionManager:
             perm = perm[:base_slots]
         candidate_count = max(0, int(getattr(self, "speculative_recurrent_state_tokens", 0) or 0))
 
-        changed = False
-        new_views = list(cache.views)
-        # Collect every recurrent leaf first, then apply the whole permutation
-        # in ONE fused dispatch per distinct pool size (the previous per-view
-        # python loop cost ~100 eager gather+where dispatches per row-move
-        # event, which scales with request churn and thus with concurrency).
-        # KDA layers contribute their q/k/v conv windows + recurrent state so
-        # all four leaves move in lockstep with the row permutation.
-        entries = _recurrent_leaf_entries(new_views)
-
         def _gather_keep(n_slots: int) -> tuple[numpy.ndarray, numpy.ndarray] | None:
             """Full-pool gather index + keep mask for one pool size (or None if identity)."""
-            gather = numpy.arange(n_slots, dtype=numpy.int32)
+            arange_n = numpy.arange(n_slots, dtype=numpy.int32)
+            gather = arange_n.copy()
             keep = numpy.ones((n_slots,), dtype=bool)
             upper = min(base_slots, n_slots)
             base = perm[:upper]
@@ -3265,30 +4442,91 @@ class ExecutionManager:
                     valid = (seg_base >= 0) & (src < n_slots)
                     gather[lo:hi] = numpy.where(valid, src, 0)
                     keep[lo:hi] = valid
-            if keep.all() and numpy.array_equal(gather, numpy.arange(n_slots, dtype=numpy.int32)):
+            if keep.all() and numpy.array_equal(gather, arange_n):
                 return None
             return gather, keep
 
         replicated = getattr(self, "host_payloads_replicated", False)
-        by_pool = _bucket_leaf_arrays(entries)
-        moved_by_pool: dict[tuple[int, tuple[int, ...]], list[jax.Array]] = {}
-        for key, arrays in by_pool.items():
-            gk = _gather_keep(key[0])
+        flat_plan = _ensure_flat_recurrent_plan(self)
+        if flat_plan is not None:
+            if not flat_plan.buckets:
+                return
+            d = self.__dict__
+            active_leaves = d["_kv_pages_flat"]
+            ro_leaves = d.get("_kv_pages_readonly")
+            active_list: list[tp.Any] | None = None
+            ro_list: list[tp.Any] | None = None
+            all_formats_preserved = True
+            for bucket_idx, bucket in enumerate(flat_plan.buckets):
+                gk = _gather_keep(bucket.n_slots)
+                if gk is None:
+                    continue
+                if active_list is None:
+                    active_list = list(active_leaves)
+                    ro_list = list(ro_leaves) if ro_leaves is not None else None
+                    # Release stale lazy HybridCache wrapper before donating buffers.
+                    d["_kv_pages_obj"] = None
+                gather, keep = gk
+                arrays = tuple(_read_flat_leaf(active_leaves, ro_leaves, loc) for loc in bucket.read_locs)
+                can_donate = len({id(a) for a in arrays}) == len(arrays)
+                caller, is_direct = _get_recurrent_maint_caller(
+                    self,
+                    op="permute",
+                    arrays=arrays,
+                    fill_values=bucket.fill_values,
+                    n_slots=bucket.n_slots,
+                    donate=can_donate,
+                    flat_bucket_key=("permute", id(flat_plan), bucket_idx, can_donate),
+                )
+                gather_dev, keep_dev = _place_recurrent_host_payload(
+                    (numpy.ascontiguousarray(gather, dtype=numpy.int32), numpy.ascontiguousarray(keep, dtype=bool)),
+                    arrays[0],
+                    host_payloads_replicated=replicated,
+                )
+                moved, formats_ok = _apply_recurrent_maint_caller(caller, is_direct, arrays, (gather_dev, keep_dev))
+                if not formats_ok:
+                    all_formats_preserved = False
+                for write_locs, out_val in zip(bucket.write_locs, moved, strict=True):
+                    _write_flat_leaf(active_list, ro_list, write_locs, out_val)
+            if active_list is not None:
+                d["_kv_pages_flat"] = tuple(active_list)
+                if ro_list is not None:
+                    d["_kv_pages_readonly"] = tuple(ro_list)
+                if not all_formats_preserved:
+                    d["_kv_pages_flat_source"] = None
+            return
+
+        cache = self.kv_pages
+        if not isinstance(cache, HybridCache):
+            return
+        new_views = list(cache.views)
+        updates: dict[int, dict[str, tp.Any]] = {}
+        for (n_slots, _devices), entries in _collect_unified_per_slot_buckets(new_views).items():
+            gk = _gather_keep(n_slots)
             if gk is None:
                 continue
             gather, keep = gk
-            transform = _jit_permute_rows(tuple(array.sharding for array in arrays))
+            arrays = tuple(entry[2] for entry in entries)
+            fill_values = tuple(entry[3] for entry in entries)
+            caller, is_direct = _get_recurrent_maint_caller(
+                self,
+                op="permute",
+                arrays=arrays,
+                fill_values=fill_values,
+                n_slots=n_slots,
+                donate=False,
+            )
             gather_dev, keep_dev = _place_recurrent_host_payload(
-                (numpy.asarray(gather, dtype=numpy.int32), keep),
+                (numpy.ascontiguousarray(gather, dtype=numpy.int32), numpy.ascontiguousarray(keep, dtype=bool)),
                 arrays[0],
                 host_payloads_replicated=replicated,
             )
-            moved_by_pool[key] = list(transform(arrays, gather_dev, keep_dev))
+            moved, _ = _apply_recurrent_maint_caller(caller, is_direct, arrays, (gather_dev, keep_dev))
+            for (view_idx, name, _arr, _fill), value in zip(entries, moved, strict=True):
+                updates.setdefault(view_idx, {})[name] = value
 
-        changed = _write_back_leaf_results(new_views, entries, moved_by_pool) or changed
-
-        changed = _transform_recurrent_sidecars(new_views, _gather_keep, host_payloads_replicated=replicated) or changed
-        if changed:
+        if updates:
+            _replace_per_slot_leaves(new_views, updates)
             self.kv_pages = HybridCache(views=new_views)
 
     def sample_tokens(
@@ -3364,6 +4602,23 @@ class ExecutionManager:
         check_sampler: bool = True,
     ) -> None:
         """Validate that ``compile()`` already prepared the exact runtime bucket."""
+        verified_cache = getattr(self, "_verified_variants_cache", None)
+        if verified_cache is not None:
+            mc = getattr(self._model_executor, "_cache", None)
+            sc = getattr(self._sampler_executor, "_cache", None)
+            cache_key = (
+                int(num_tokens),
+                int(padded_num_reqs),
+                int(sampler_padded_num_reqs),
+                bool(use_pipeline_runtime),
+                bool(check_sampler),
+                len(mc) if mc is not None else -1,
+                len(sc) if sc is not None else -1,
+            )
+            if cache_key in verified_cache:
+                return
+        else:
+            cache_key = None
         missing: list[str] = []
         if not self.model.mesh.is_mpmd:
             if not self._model_executor.has_model_step(int(num_tokens), int(padded_num_reqs)):
@@ -3406,6 +4661,8 @@ class ExecutionManager:
                 + ", ".join(missing)
                 + ". Runtime compilation is disabled; include these buckets in compile()."
             )
+        if verified_cache is not None:
+            verified_cache.add(cache_key)
 
     def _compile_model_step_variant(self, **kwargs) -> None:
         """Delegate to :meth:`CompileOrchestrator._compile_model_step_variant`."""
@@ -3494,35 +4751,66 @@ class ExecutionManager:
         time a request finishes, moves or hits the prefix cache. They are lowered here from abstract shapes and
         shardings (with host index vectors where serving passes host arrays): nothing is allocated, read or written.
         """
-        cache = self.kv_pages
-        if not isinstance(cache, HybridCache):
-            return
+        flat_plan = _ensure_flat_recurrent_plan(self)
+        if flat_plan is not None:
+            d = self.__dict__
+            active_leaves = d["_kv_pages_flat"]
+            ro_leaves = d.get("_kv_pages_readonly")
+            for bucket_idx, bucket in enumerate(flat_plan.buckets):
+                arrays = tuple(_read_flat_leaf(active_leaves, ro_leaves, loc) for loc in bucket.read_locs)
+                can_donate = len({id(a) for a in arrays}) == len(arrays)
+                _get_recurrent_maint_caller(
+                    self,
+                    op="zero",
+                    arrays=arrays,
+                    fill_values=bucket.fill_values,
+                    n_slots=bucket.n_slots,
+                    donate=can_donate,
+                    flat_bucket_key=("zero", id(flat_plan), bucket_idx, can_donate),
+                )
+                _get_recurrent_maint_caller(
+                    self,
+                    op="permute",
+                    arrays=arrays,
+                    fill_values=bucket.fill_values,
+                    n_slots=bucket.n_slots,
+                    donate=can_donate,
+                    flat_bucket_key=("permute", id(flat_plan), bucket_idx, can_donate),
+                )
+            leaves = [
+                (leaf.view_idx, leaf.field_name, _read_flat_leaf(active_leaves, ro_leaves, leaf.read_loc))
+                for leaf in flat_plan.snapshot_leaves
+            ]
+        else:
+            cache = self.kv_pages
+            if not isinstance(cache, HybridCache):
+                return
+            views = list(cache.views)
+            for (n_slots, _devices), entries in _collect_unified_per_slot_buckets(views).items():
+                arrays = tuple(entry[2] for entry in entries)
+                fill_values = tuple(entry[3] for entry in entries)
+                _get_recurrent_maint_caller(
+                    self,
+                    op="zero",
+                    arrays=arrays,
+                    fill_values=fill_values,
+                    n_slots=n_slots,
+                    donate=False,
+                )
+                _get_recurrent_maint_caller(
+                    self,
+                    op="permute",
+                    arrays=arrays,
+                    fill_values=fill_values,
+                    n_slots=n_slots,
+                    donate=False,
+                )
+            leaves = _per_slot_state_leaves(views)
 
         def abstract(array: jax.Array) -> jax.ShapeDtypeStruct:
             return jax.ShapeDtypeStruct(array.shape, array.dtype, sharding=array.sharding)
 
-        views = list(cache.views)
-        for (n_slots, _devices), arrays in _bucket_leaf_arrays(_recurrent_leaf_entries(views)).items():
-            shardings = tuple(array.sharding for array in arrays)
-            pool_sharding = _pool_replicated_sharding(arrays[0])
-            leaves = [abstract(array) for array in arrays]
-            index = jax.ShapeDtypeStruct((n_slots,), jnp.int32, sharding=pool_sharding)
-            keep = jax.ShapeDtypeStruct((n_slots,), jnp.bool_, sharding=pool_sharding)
-            _jit_zero_rows(shardings).lower(leaves, keep).compile()
-            _jit_permute_rows(shardings).lower(leaves, index, keep).compile()
-        for (n_slots, _devices), entries in _recurrent_sidecar_pools(views).items():
-            arrays = [entry[2] for entry in entries]
-            pool_sharding = _pool_replicated_sharding(arrays[0])
-            transform = _jit_slot_sidecar_rows(
-                tuple(array.sharding for array in arrays), tuple(entry[3] for entry in entries)
-            )
-            transform.lower(
-                [abstract(array) for array in arrays],
-                jax.ShapeDtypeStruct((n_slots,), jnp.int32, sharding=pool_sharding),
-                jax.ShapeDtypeStruct((n_slots,), jnp.bool_, sharding=pool_sharding),
-            ).compile()
         num_slots = int(getattr(self, "recurrent_snapshot_slots", 0) or 0)
-        leaves = _per_slot_state_leaves(views)
         if num_slots <= 0 or not leaves or not all(isinstance(leaf[2], jax.Array) for leaf in leaves):
             return
         for positions in _group_by_devices(leaves).values():
@@ -3539,7 +4827,9 @@ class ExecutionManager:
                 key = _dp_snapshot_leaf_key(pool.sharding, snap.sharding, int(pool.shape[0]), int(snap.shape[0]))
                 subgroups.setdefault(key, []).append(i)
             for dp_key, sub_positions in subgroups.items():
-                pools = [abstract(leaves[i][2]) for i in sub_positions]
+                raw_pools = [leaves[i][2] for i in sub_positions]
+                can_donate_restore = flat_plan is not None and len({id(p) for p in raw_pools}) == len(raw_pools)
+                pools = [abstract(p) for p in raw_pools]
                 snapshots = [abstract_snaps[i] for i in sub_positions]
                 pool_shs = tuple(pool.sharding for pool in pools)
                 snap_shs = tuple(snap.sharding for snap in snapshots)
@@ -3553,7 +4843,7 @@ class ExecutionManager:
                     _jit_dp_snapshot_save(pool_shs, snap_shs, slot_axis).lower(
                         pools, snapshots, idx_struct, idx_struct
                     ).compile()
-                    _jit_dp_snapshot_restore(pool_shs, snap_shs, slot_axis).lower(
+                    _jit_dp_snapshot_restore(pool_shs, snap_shs, slot_axis, donate=can_donate_restore).lower(
                         pools, snapshots, idx_struct, idx_struct
                     ).compile()
                 else:
@@ -3564,7 +4854,9 @@ class ExecutionManager:
                         (int(self.max_num_reqs),), jnp.int32, sharding=_pool_replicated_sharding(pools[0])
                     )
                     _jit_snapshot_save(snap_shs).lower(pools, snapshots, save_rows, save_rows).compile()
-                    _jit_snapshot_restore(pool_shs).lower(pools, snapshots, restore_rows, restore_rows).compile()
+                    _jit_snapshot_restore(pool_shs, donate=can_donate_restore).lower(
+                        pools, snapshots, restore_rows, restore_rows
+                    ).compile()
 
     def get_compile_configurations(
         self,
@@ -3753,3 +5045,6 @@ class ExecutionManager:
         )
 
         return [self.graphdef, self.graphstate, self.graphother, inputs]
+
+
+_DEFAULT_EXECUTION_MANAGER_EXECUTE_MODEL = ExecutionManager.execute_model

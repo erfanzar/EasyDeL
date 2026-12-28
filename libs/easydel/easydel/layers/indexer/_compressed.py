@@ -606,6 +606,14 @@ class CompressedIndexer(BaseIndexer):
             idx = jnp.broadcast_to(jnp.arange(top_k, dtype=jnp.int32), (*visible.shape[:-1], top_k))
             return jnp.where(visible[..., :top_k], idx, -1)
 
+        if n_slots <= self.index_topk:
+            return _by_prefix(None), cache_view
+
         live = jnp.max((cache_view.cache_position.astype(jnp.int32) + 1) // rate)
-        top_k_indices = jax.lax.cond(live <= top_k, _by_prefix, _by_score, operand=None)
+        if jax.default_backend() == "gpu":
+            # Avoid per-layer device-predicated ``lax.cond`` D2H ``cuStreamSynchronize``
+            # stalls on XLA:GPU while keeping bit-identical prefix vs scored indices.
+            top_k_indices = jnp.where(live <= top_k, _by_prefix(None), _by_score(None))
+        else:
+            top_k_indices = jax.lax.cond(live <= top_k, _by_prefix, _by_score, operand=None)
         return top_k_indices, cache_view

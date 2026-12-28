@@ -72,20 +72,24 @@ import typing as tp
 from collections import OrderedDict
 
 import jax
+import numpy as np
 import spectrax as spx
 from eformer.loggings import get_logger
 from jax import numpy as jnp
 from jax.experimental.layout import Format, Layout
-from jax.sharding import NamedSharding, PartitionSpec
+from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
 
 from easydel.caching import (
     HybridCache,
+    KDACacheView,
     RaggedPagesCache,
     RaggedPagesCacheConfig,
     RaggedPagesMetadata,
+    RecurrentCacheView,
     UnifiedAttentionCache,
     UnifiedAttentionCacheConfig,
 )
+from easydel.caching._abstracts import BaseCache
 from easydel.infra.sharding import (
     MeshLike,
     decode_mode_specs,
@@ -96,12 +100,1069 @@ from easydel.infra.sharding import (
 )
 from easydel.utils import set_inference_mode
 
-from ..execution_types import BackboneOutputs, BatchMetadata, ModelStepOutputs, StepFunctionInputs
+from ..execution_types import BackboneOutputs, BatchMetadata, ModelStepOutputs, StepFunctionInputs, StepI32SlabLayout
 from ..pipeline_plan import PipelineInferencePlan
 from ..pipeline_runtime import PipelineStageRuntime
-from .state_packing import StatePacker
+from .batch_preparer import compute_v2_slab_tail_layout
+from .state_packing import _DEFAULT_MAX_PACKED_BYTES, StatePacker
 
 logger = get_logger("eSurge-ModelExecutor")
+
+_GPU_MAX_PACKED_BYTES = 4 * 1024**3
+_GPU_MAX_LEAF_PACK_BYTES = 64 * 1024**2
+"""Cap per-leaf byte size packed on GPU (256B-aligned flat slabs) so <=64 MiB dense projections pack while giant MoE/vocab tables stay passthrough."""
+
+
+class _ReadonlyKvMutatedError(RuntimeError):
+    """Raised during trace if a model mutates a candidate readonly KV sidecar leaf."""
+
+
+def _partition_kv_sidecar_leaves(kv_pages_template: tp.Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Split flattened KV cache leaf indices into ``(active_indices, readonly_indices)``.
+
+    ``RecurrentCacheView.{positions, seqlen_offset}`` and ``KDACacheView.positions``
+    are never read or written by eSurge ragged/decode kernels. Passing them as
+    separate non-donated, non-returned inputs lets JAX dead-input-eliminate them
+    from ``kept_var_idx`` and output handlers while preserving 100% in-place
+    donation on every mutated cache buffer and automatic trace-time fallback if
+    any model ever mutates them.
+    """
+    views = getattr(kv_pages_template, "views", None)
+    if not isinstance(views, (list, tuple)) or not views:
+        return (), ()
+    try:
+        path_leaves, _ = jax.tree_util.tree_flatten_with_path(kv_pages_template)
+    except Exception:
+        return (), ()
+    active: list[int] = []
+    readonly: list[int] = []
+    for idx, (path, _leaf) in enumerate(path_leaves):
+        is_readonly = False
+        if len(path) == 3 and getattr(path[0], "name", None) == "views":
+            view_idx = getattr(path[1], "idx", None)
+            attr_name = getattr(path[2], "name", None)
+            if isinstance(view_idx, int) and 0 <= view_idx < len(views) and isinstance(attr_name, str):
+                view = views[view_idx]
+                if (isinstance(view, RecurrentCacheView) and attr_name in ("positions", "seqlen_offset")) or (
+                    isinstance(view, KDACacheView) and attr_name == "positions"
+                ):
+                    is_readonly = True
+        if is_readonly:
+            readonly.append(idx)
+        else:
+            active.append(idx)
+    if not readonly:
+        return (), ()
+    return tuple(active), tuple(readonly)
+
+
+class _DirectAotFlatCaller:
+    """Direct PJRT execution fastpath over an AOT-compiled flat-KV SPMD model step.
+
+    A normal ``compiled(gs_arg, go_arg, kv_leaves, batch_metadata)`` call pays
+    C++ ``pjit`` PyTree flattening, ``CallSignature`` hashing/equality, and
+    ``shard_arg`` validation across all ~150-350 leaves on every decode step
+    even though ``gs_arg`` and ``go_arg`` are static between weight updates and
+    ``kv_leaves`` arrive directly from the previous step's own outputs.
+
+    Pre-binds ``const_args`` once and static ``gs_arg``/``go_arg`` leaves once
+    per ``graph_args_gen``, splices verified ``kv_leaves`` via a single slice
+    assignment, caches pointer-identical non-donated metadata leaves, and calls
+    ``xla_executable.execute_sharded(bufs).consume_with_handlers(handlers)``
+    directly. Falls back transparently to ``compiled(...)`` on any precondition
+    or argument mismatch.
+    """
+
+    __slots__ = (
+        "_array_impl_type",
+        "_bound_go_ref",
+        "_bound_graph_gen",
+        "_bound_gs_ref",
+        "_bound_ro_ref",
+        "_bufs",
+        "_compiled",
+        "_dispatch_flatten",
+        "_exec_name",
+        "_expected_layer_map",
+        "_expected_layout",
+        "_expected_meta_num_leaves",
+        "_expected_num_cache_groups",
+        "_expected_side_input_keys",
+        "_fallback_calls",
+        "_fallback_logged",
+        "_fast_slab_meta",
+        "_go_slots",
+        "_gs_slots",
+        "_handlers",
+        "_in_dtypes",
+        "_in_layouts",
+        "_in_shapes",
+        "_in_shardings",
+        "_jax_config",
+        "_jax_core",
+        "_jax_dispatch",
+        "_kv_buf_end",
+        "_kv_buf_start",
+        "_kv_contiguous",
+        "_kv_out_matches_in",
+        "_kv_reshard_calls",
+        "_kv_reshard_logged",
+        "_kv_slot_info",
+        "_kv_slots",
+        "_meta_buf_end",
+        "_meta_buf_start",
+        "_meta_contiguous",
+        "_meta_slot_info",
+        "_meta_slots",
+        "_meta_treedef",
+        "_n_go",
+        "_n_gs",
+        "_n_kv",
+        "_n_ro",
+        "_none_kv",
+        "_none_meta",
+        "_none_ro",
+        "_ok_kv_shardings",
+        "_ok_meta_shardings",
+        "_ok_ro_shardings",
+        "_prev_meta_bufs",
+        "_prev_meta_leaves",
+        "_prev_ro_bufs",
+        "_prev_ro_leaves",
+        "_reuse_semantics",
+        "_ro_buf_end",
+        "_ro_buf_start",
+        "_ro_contiguous",
+        "_ro_slot_info",
+        "_ro_slots",
+        "_shard_args",
+        "_static_layouts",
+        "_static_positions",
+        "_static_reuse",
+        "_static_shardings",
+        "_xla_executable",
+    )
+
+    @classmethod
+    def try_wrap(
+        cls,
+        compiled: tp.Any,
+        *,
+        n_gs: int,
+        n_go: int,
+        n_kv: int,
+        n_ro: int = 0,
+        sample_metadata: tp.Any = None,
+    ) -> tp.Any:
+        """Wrap an AOT ``jax.stages.Compiled`` executable when all fastpath preconditions hold."""
+
+        def _reject(reason: str) -> tp.Any:
+            logger.debug("eSurge _DirectAotFlatCaller skipped (%s); using compiled() fallback.", reason)
+            return compiled
+
+        try:
+            from jax._src import config as jax_config
+            from jax._src import core as jax_core
+            from jax._src import dispatch as jax_dispatch
+            from jax._src import tree_util as jax_tree_util
+            from jax._src.interpreters import pxla
+            from jax._src.lib import xla_client as xc
+        except Exception as exc:
+            return _reject(f"jax_imports:{exc}")
+
+        params = getattr(compiled, "_params", None)
+        mesh_exe = getattr(compiled, "_executable", None)
+        if params is None or mesh_exe is None or getattr(params, "is_high", False):
+            return _reject("missing_params_or_high")
+
+        unsafe_call = getattr(mesh_exe, "unsafe_call", None)
+        if not isinstance(unsafe_call, pxla.ExecuteReplicated):
+            return _reject(f"unsafe_call_type:{type(unsafe_call).__name__}")
+        if (
+            unsafe_call.ordered_effects
+            or unsafe_call.has_unordered_effects
+            or unsafe_call.has_host_callbacks
+            or unsafe_call.mut is not None
+            or unsafe_call.pgle_profiler is not None
+        ):
+            return _reject(
+                "effects_or_mut:"
+                f"ord={bool(unsafe_call.ordered_effects)},"
+                f"unord={bool(unsafe_call.has_unordered_effects)},"
+                f"hcb={bool(unsafe_call.has_host_callbacks)},"
+                f"mut={unsafe_call.mut is not None},"
+                f"pgle={unsafe_call.pgle_profiler is not None}"
+            )
+
+        xla_executable = getattr(unsafe_call, "xla_executable", None)
+        in_handler = getattr(unsafe_call, "in_handler", None)
+        out_handler = getattr(unsafe_call, "out_handler", None)
+        if xla_executable is None or in_handler is None or out_handler is None:
+            return _reject("missing_xla_or_handlers")
+
+        handlers = getattr(out_handler, "handlers", None)
+        if handlers is None or len(handlers) != int(n_kv) + 3:
+            return _reject(f"out_handlers_len:{None if handlers is None else len(handlers)}!={int(n_kv) + 3}")
+
+        expected_out_tree = jax.tree_util.tree_structure((tuple([0] * int(n_kv)), 0, 0, 0))
+        if getattr(params, "out_tree", None) != expected_out_tree:
+            return _reject("out_tree_mismatch")
+
+        in_tree = getattr(params, "in_tree", None)
+        if in_tree is None:
+            return _reject("missing_in_tree")
+        top_children = in_tree.children()
+        if len(top_children) != 2:
+            return _reject(f"top_children_len:{len(top_children)}")
+        n_ro_int = int(n_ro)
+        expected_n_args = 5 if n_ro_int > 0 else 4
+        args_children = top_children[0].children()
+        if len(args_children) != expected_n_args:
+            return _reject(f"args_children_len:{len(args_children)}!={expected_n_args}")
+        if (
+            args_children[0] != jax.tree_util.tree_structure(tuple([0] * int(n_gs)))
+            or args_children[1] != jax.tree_util.tree_structure(tuple([0] * int(n_go)))
+            or args_children[2] != jax.tree_util.tree_structure(tuple([0] * int(n_kv)))
+        ):
+            return _reject("arg_treedef_mismatch")
+        if n_ro_int > 0:
+            if args_children[3] != jax.tree_util.tree_structure(tuple([0] * n_ro_int)):
+                return _reject("ro_treedef_mismatch")
+            meta_treedef = args_children[4]
+        else:
+            meta_treedef = args_children[3]
+
+        kept_var_idx = getattr(unsafe_call, "kept_var_idx", None)
+        if kept_var_idx is None:
+            return _reject("missing_kept_var_idx")
+        kept_sorted = sorted(int(i) for i in kept_var_idx)
+        in_avals = getattr(mesh_exe, "in_avals", None)
+        in_shardings = getattr(in_handler, "in_shardings", None)
+        in_layouts = getattr(in_handler, "in_layouts", None)
+        if (
+            in_avals is None
+            or in_shardings is None
+            or in_layouts is None
+            or not (len(kept_sorted) == len(in_avals) == len(in_shardings) == len(in_layouts))
+        ):
+            return _reject("in_metadata_len_mismatch")
+
+        const_args = list(getattr(params, "const_args", ()))
+        n_const = len(const_args)
+        gs_start = n_const
+        go_start = gs_start + int(n_gs)
+        kv_start = go_start + int(n_go)
+        ro_start = kv_start + int(n_kv)
+        meta_start = ro_start + n_ro_int
+        meta_end = meta_start + int(meta_treedef.num_leaves)
+
+        const_slots: list[tuple[int, int]] = []
+        gs_slots: list[tuple[int, int]] = []
+        go_slots: list[tuple[int, int]] = []
+        kv_slots: list[tuple[int, int]] = []
+        ro_slots: list[tuple[int, int]] = []
+        meta_slots: list[tuple[int, int]] = []
+        for pos, raw_idx in enumerate(kept_sorted):
+            if raw_idx < n_const:
+                const_slots.append((pos, raw_idx))
+            elif raw_idx < go_start:
+                gs_slots.append((pos, raw_idx - gs_start))
+            elif raw_idx < kv_start:
+                go_slots.append((pos, raw_idx - go_start))
+            elif raw_idx < ro_start:
+                kv_slots.append((pos, raw_idx - kv_start))
+            elif raw_idx < meta_start:
+                ro_slots.append((pos, raw_idx - ro_start))
+            elif raw_idx < meta_end:
+                meta_slots.append((pos, raw_idx - meta_start))
+            else:
+                return _reject(f"raw_idx_oob:{raw_idx}>={meta_end}")
+
+        bufs: list[tp.Any] = [None] * len(kept_sorted)
+        reuse_semantics = xc.ArrayCopySemantics.REUSE_INPUT
+        if const_slots:
+            try:
+                sharded_consts = mesh_exe.shard_const_args(const_args)
+                c_vals = [sharded_consts[raw_idx] for _, raw_idx in const_slots]
+                c_shardings = [in_shardings[pos] for pos, _ in const_slots]
+                c_layouts = [in_layouts[pos] for pos, _ in const_slots]
+                c_bufs = pxla.shard_args(c_shardings, c_layouts, [reuse_semantics] * len(const_slots), c_vals)
+                for (pos, _), c_buf in zip(const_slots, c_bufs, strict=True):
+                    bufs[pos] = c_buf
+            except Exception as exc:
+                return _reject(f"const_shard_failed:{exc}")
+
+        kv_contiguous = len(kv_slots) == int(n_kv) and (
+            n_kv == 0 or all(kv_slots[i] == (kv_slots[0][0] + i, i) for i in range(int(n_kv)))
+        )
+        kv_buf_start = kv_slots[0][0] if (kv_contiguous and n_kv > 0) else 0
+        kv_buf_end = kv_buf_start + int(n_kv)
+
+        meta_contiguous = bool(meta_slots) and all(
+            meta_slots[i][0] == meta_slots[0][0] + i for i in range(len(meta_slots))
+        )
+        meta_buf_start = meta_slots[0][0] if meta_contiguous else 0
+        meta_buf_end = meta_buf_start + len(meta_slots)
+
+        ro_contiguous = bool(ro_slots) and all(ro_slots[i][0] == ro_slots[0][0] + i for i in range(len(ro_slots)))
+        ro_buf_start = ro_slots[0][0] if ro_contiguous else 0
+        ro_buf_end = ro_buf_start + len(ro_slots)
+
+        out_avals = getattr(mesh_exe, "out_avals", None)
+        out_shardings = getattr(out_handler, "out_shardings", None)
+        xla_in_layouts = getattr(mesh_exe, "_xla_in_layouts", None)
+        xla_out_layouts = getattr(mesh_exe, "_xla_out_layouts", None)
+        kv_out_matches_in = False
+        if (
+            out_avals is not None
+            and out_shardings is not None
+            and len(out_avals) >= int(n_kv)
+            and len(out_shardings) >= int(n_kv)
+        ):
+            kv_out_matches_in = all(
+                tuple(out_avals[k_idx].shape) == tuple(in_avals[pos].shape)
+                and out_avals[k_idx].dtype == in_avals[pos].dtype
+                and out_shardings[k_idx] == in_shardings[pos]
+                and (
+                    (
+                        in_layouts[pos] is None
+                        and (
+                            xla_in_layouts is None
+                            or xla_out_layouts is None
+                            or (
+                                pos < len(xla_in_layouts)
+                                and k_idx < len(xla_out_layouts)
+                                and xla_out_layouts[k_idx] == xla_in_layouts[pos]
+                            )
+                        )
+                    )
+                    or (
+                        in_layouts[pos] is not None
+                        and xla_out_layouts is not None
+                        and k_idx < len(xla_out_layouts)
+                        and xla_out_layouts[k_idx] == in_layouts[pos]
+                    )
+                )
+                for pos, k_idx in kv_slots
+            )
+
+        fast_slab_meta = False
+        expected_layout = None
+        expected_layer_map: tuple[int, ...] = ()
+        expected_meta_num_leaves = 0
+        expected_num_cache_groups = 0
+        expected_side_input_keys: tuple[str, ...] = ()
+        dispatch_flatten = jax_tree_util.dispatch_registry.flatten
+        if (
+            type(sample_metadata) is BatchMetadata
+            and sample_metadata.packed_step_i32 is not None
+            and sample_metadata.step_i32_layout is not None
+            and sample_metadata.step_i32_layout.includes_tokens
+            and sample_metadata.pages_tables is not None
+            and sample_metadata.input_token_handoff_positions is not None
+            and sample_metadata.input_token_handoff_ids is not None
+            and sample_metadata.input_token_handoff_count is not None
+            and sample_metadata.input_token_handoff_offset is not None
+            and (
+                sample_metadata.model_side_inputs is None
+                or (type(sample_metadata.model_side_inputs) is dict and len(sample_metadata.model_side_inputs) > 0)
+            )
+        ):
+            side_keys: tuple[str, ...] = ()
+            side_leaves: tuple[tp.Any, ...] = ()
+            if sample_metadata.model_side_inputs is not None:
+                side_keys = tuple(sorted(sample_metadata.model_side_inputs.keys()))
+                side_leaves = tuple(sample_metadata.model_side_inputs[k] for k in side_keys)
+            group_pages = tuple(
+                g.pages_tables for g in sample_metadata.cache_groups if getattr(g, "pages_tables", None) is not None
+            )
+            if len(group_pages) == len(sample_metadata.cache_groups):
+                direct_leaves = (
+                    sample_metadata.pages_tables,
+                    sample_metadata.packed_step_i32,
+                    sample_metadata.input_token_handoff_positions,
+                    sample_metadata.input_token_handoff_ids,
+                    sample_metadata.input_token_handoff_count,
+                    sample_metadata.input_token_handoff_offset,
+                    *side_leaves,
+                    *group_pages,
+                )
+                flat_leaves, flat_treedef = dispatch_flatten(sample_metadata)
+                if (
+                    flat_treedef == meta_treedef
+                    and len(flat_leaves) == len(direct_leaves)
+                    and all(a is b for a, b in zip(flat_leaves, direct_leaves, strict=True))
+                ):
+                    fast_slab_meta = True
+                    expected_layout = sample_metadata.step_i32_layout
+                    expected_layer_map = sample_metadata.layer_to_cache_group
+                    expected_meta_num_leaves = len(direct_leaves)
+                    expected_num_cache_groups = len(sample_metadata.cache_groups)
+                    expected_side_input_keys = side_keys
+
+        in_shapes_t = tuple(tuple(a.shape) for a in in_avals)
+        in_dtypes_t = tuple(a.dtype for a in in_avals)
+        in_shardings_t = tuple(in_shardings)
+        in_layouts_t = tuple(in_layouts)
+
+        self = cls.__new__(cls)
+        self._compiled = compiled
+        self._xla_executable = xla_executable
+        self._handlers = handlers
+        self._bufs = bufs
+        self._n_gs = int(n_gs)
+        self._n_go = int(n_go)
+        self._n_kv = int(n_kv)
+        self._n_ro = n_ro_int
+        self._gs_slots = tuple(gs_slots)
+        self._go_slots = tuple(go_slots)
+        self._kv_slots = tuple(kv_slots)
+        self._ro_slots = tuple(ro_slots)
+        self._meta_slots = tuple(meta_slots)
+        self._kv_slot_info = tuple(
+            (k, pos, k_idx, in_shapes_t[pos], in_dtypes_t[pos], in_shardings_t[pos], in_layouts_t[pos])
+            for k, (pos, k_idx) in enumerate(kv_slots)
+        )
+        self._ro_slot_info = tuple(
+            (k, pos, r_idx, in_shapes_t[pos], in_dtypes_t[pos], in_shardings_t[pos], in_layouts_t[pos])
+            for k, (pos, r_idx) in enumerate(ro_slots)
+        )
+        _CACHEABLE_META_LEAF_NAMES = frozenset(
+            {
+                "pages_tables",
+                "input_token_handoff_positions",
+                "input_token_handoff_count",
+                "input_token_handoff_offset",
+            }
+        )
+        meta_path_leaves, _ = jax.tree_util.tree_flatten_with_path(sample_metadata)
+        meta_leaf_cacheable = tuple(
+            bool(path and getattr(path[-1], "name", None) in _CACHEABLE_META_LEAF_NAMES)
+            for path, _leaf in meta_path_leaves
+        )
+        self._meta_slot_info = tuple(
+            (
+                k,
+                pos,
+                m_idx,
+                in_shapes_t[pos],
+                in_dtypes_t[pos],
+                in_shardings_t[pos],
+                in_layouts_t[pos],
+                meta_leaf_cacheable[m_idx] if m_idx < len(meta_leaf_cacheable) else False,
+            )
+            for k, (pos, m_idx) in enumerate(meta_slots)
+        )
+        self._ok_kv_shardings = [in_shardings_t[pos] for pos, _ in kv_slots]
+        self._ok_ro_shardings = [in_shardings_t[pos] for pos, _ in ro_slots]
+        self._ok_meta_shardings = [in_shardings_t[pos] for pos, _ in meta_slots]
+        self._fallback_calls = 0
+        self._fallback_logged = False
+        self._kv_reshard_calls = 0
+        self._kv_reshard_logged = False
+        self._exec_name = str(getattr(unsafe_call, "name", "model_step"))
+        self._kv_contiguous = kv_contiguous
+        self._kv_buf_start = kv_buf_start
+        self._kv_buf_end = kv_buf_end
+        self._meta_contiguous = meta_contiguous
+        self._meta_buf_start = meta_buf_start
+        self._meta_buf_end = meta_buf_end
+        self._ro_contiguous = ro_contiguous
+        self._ro_buf_start = ro_buf_start
+        self._ro_buf_end = ro_buf_end
+        self._none_kv = [None] * int(n_kv)
+        self._none_meta = [None] * len(meta_slots)
+        self._none_ro = [None] * len(ro_slots)
+        self._kv_out_matches_in = kv_out_matches_in
+        self._meta_treedef = meta_treedef
+        self._fast_slab_meta = fast_slab_meta
+        self._expected_layout = expected_layout
+        self._expected_layer_map = expected_layer_map
+        self._expected_meta_num_leaves = expected_meta_num_leaves
+        self._expected_num_cache_groups = expected_num_cache_groups
+        self._expected_side_input_keys = expected_side_input_keys
+        self._in_shapes = in_shapes_t
+        self._in_dtypes = in_dtypes_t
+        self._in_shardings = in_shardings_t
+        self._in_layouts = in_layouts_t
+        static_positions = [pos for pos, _ in gs_slots] + [pos for pos, _ in go_slots]
+        self._static_positions = tuple(static_positions)
+        self._static_shardings = [in_shardings[pos] for pos in static_positions]
+        self._static_layouts = [in_layouts[pos] for pos in static_positions]
+        self._static_reuse = [reuse_semantics] * len(static_positions)
+        self._prev_meta_leaves = [None] * len(meta_slots)
+        self._prev_meta_bufs = [None] * len(meta_slots)
+        self._prev_ro_leaves = [None] * len(ro_slots)
+        self._prev_ro_bufs = [None] * len(ro_slots)
+        self._bound_graph_gen = -1
+        self._bound_gs_ref = None
+        self._bound_go_ref = None
+        self._bound_ro_ref = None
+        self._shard_args = pxla.shard_args
+        self._reuse_semantics = reuse_semantics
+        self._array_impl_type = xc.ArrayImpl
+        self._dispatch_flatten = dispatch_flatten
+        self._jax_core = jax_core
+        self._jax_dispatch = jax_dispatch
+        self._jax_config = jax_config
+        return self
+
+    def clear_bound_graph_args(self) -> None:
+        """Release cached static weight, readonly KV, and metadata device references from ``_bufs``."""
+        bufs = self._bufs
+        for pos in self._static_positions:
+            bufs[pos] = None
+        for i in range(len(self._ok_kv_shardings)):
+            self._ok_kv_shardings[i] = self._kv_slot_info[i][5]
+        for i in range(len(self._prev_meta_leaves)):
+            self._prev_meta_leaves[i] = None
+            self._prev_meta_bufs[i] = None
+            self._ok_meta_shardings[i] = self._meta_slot_info[i][5]
+        for i in range(len(self._prev_ro_leaves)):
+            self._prev_ro_leaves[i] = None
+            self._prev_ro_bufs[i] = None
+            self._ok_ro_shardings[i] = self._ro_slot_info[i][5]
+        self._bound_graph_gen = -1
+        self._bound_gs_ref = None
+        self._bound_go_ref = None
+        self._bound_ro_ref = None
+
+    def _clear_dynamic_bufs(self) -> None:
+        bufs = self._bufs
+        if self._kv_contiguous:
+            bufs[self._kv_buf_start : self._kv_buf_end] = self._none_kv
+        else:
+            for pos, _ in self._kv_slots:
+                bufs[pos] = None
+        if self._ro_slots:
+            if self._ro_contiguous:
+                bufs[self._ro_buf_start : self._ro_buf_end] = self._none_ro
+            else:
+                for pos, _ in self._ro_slots:
+                    bufs[pos] = None
+        if self._meta_contiguous:
+            bufs[self._meta_buf_start : self._meta_buf_end] = self._none_meta
+        else:
+            for pos, _ in self._meta_slots:
+                bufs[pos] = None
+
+    def _call_fallback(
+        self,
+        gs_arg: tp.Any,
+        go_arg: tp.Any,
+        kv_leaves: tp.Any,
+        ro_kv_leaves: tp.Any,
+        batch_metadata: tp.Any,
+        reason: str = "mismatch",
+    ) -> tuple[tuple[tp.Any, ...], tp.Any, tp.Any, tp.Any]:
+        self._fallback_calls += 1
+        if not self._fallback_logged:
+            self._fallback_logged = True
+            logger.warning("eSurge _DirectAotFlatCaller[%s] fell back to compiled() (%s).", self._exec_name, reason)
+        if self._n_ro > 0:
+            return self._compiled(gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata)
+        return self._compiled(gs_arg, go_arg, kv_leaves, batch_metadata)
+
+    def _bind_static_graph_args(self, gs_arg: tp.Any, go_arg: tp.Any, graph_args_gen: int) -> bool:
+        if (
+            type(gs_arg) is not tuple
+            or len(gs_arg) != self._n_gs
+            or type(go_arg) is not tuple
+            or len(go_arg) != self._n_go
+        ):
+            return False
+        if not self._static_positions:
+            self._bound_graph_gen = graph_args_gen
+            self._bound_gs_ref = gs_arg
+            self._bound_go_ref = go_arg
+            return True
+        arr_t = self._array_impl_type
+        in_shapes = self._in_shapes
+        in_dtypes = self._in_dtypes
+        static_leaves: list[tp.Any] = []
+        for pos, idx in self._gs_slots:
+            leaf = gs_arg[idx]
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != in_shapes[pos]
+                or leaf.dtype != in_dtypes[pos]
+            ):
+                return False
+            static_leaves.append(leaf)
+        for pos, idx in self._go_slots:
+            leaf = go_arg[idx]
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != in_shapes[pos]
+                or leaf.dtype != in_dtypes[pos]
+            ):
+                return False
+            static_leaves.append(leaf)
+        try:
+            sharded = self._shard_args(
+                self._static_shardings,
+                self._static_layouts,
+                self._static_reuse,
+                static_leaves,
+            )
+        except Exception:
+            return False
+        bufs = self._bufs
+        for pos, buf in zip(self._static_positions, sharded, strict=True):
+            bufs[pos] = buf
+        self._bound_graph_gen = graph_args_gen
+        self._bound_gs_ref = gs_arg
+        self._bound_go_ref = go_arg
+        return True
+
+    def call_fast(
+        self,
+        gs_arg: tp.Any,
+        go_arg: tp.Any,
+        kv_leaves: tp.Any,
+        batch_metadata: tp.Any,
+        *,
+        ro_kv_leaves: tp.Any = None,
+        fast_meta_leaves: tuple[tp.Any, ...] | None = None,
+        graph_args_gen: int = -1,
+        kv_verified: bool = False,
+    ) -> tuple[tuple[tp.Any, ...], tp.Any, tp.Any, tp.Any]:
+        """Dispatch directly to PJRT ``execute_sharded``, falling back to ``compiled`` on mismatch."""
+        if (
+            not self._jax_core.trace_state_clean()
+            or self._jax_dispatch.needs_check_special()
+            or self._jax_config.no_execution.value
+        ):
+            return self._call_fallback(
+                gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="trace_or_check_special"
+            )
+
+        if (
+            graph_args_gen < 0
+            or graph_args_gen != self._bound_graph_gen
+            or gs_arg is not self._bound_gs_ref
+            or go_arg is not self._bound_go_ref
+        ):
+            if not self._bind_static_graph_args(gs_arg, go_arg, graph_args_gen):
+                return self._call_fallback(
+                    gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="bind_static_failed"
+                )
+
+        if type(kv_leaves) is not tuple or len(kv_leaves) != self._n_kv:
+            return self._call_fallback(
+                gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="kv_tuple_mismatch"
+            )
+        if self._n_ro > 0 and (type(ro_kv_leaves) is not tuple or len(ro_kv_leaves) != self._n_ro):
+            return self._call_fallback(
+                gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="ro_tuple_mismatch"
+            )
+
+        expected_side_keys = self._expected_side_input_keys
+        meta_leaves: tp.Sequence[tp.Any]
+        if (
+            fast_meta_leaves is not None
+            and self._fast_slab_meta
+            and type(batch_metadata) is BatchMetadata
+            and batch_metadata.step_i32_layout == self._expected_layout
+            and batch_metadata.layer_to_cache_group == self._expected_layer_map
+            and len(batch_metadata.cache_groups) == self._expected_num_cache_groups
+            and len(fast_meta_leaves) == self._expected_meta_num_leaves
+            and (
+                batch_metadata.model_side_inputs is None
+                if not expected_side_keys
+                else (
+                    type(batch_metadata.model_side_inputs) is dict
+                    and len(batch_metadata.model_side_inputs) == len(expected_side_keys)
+                    and all(k in batch_metadata.model_side_inputs for k in expected_side_keys)
+                )
+            )
+        ):
+            meta_leaves = fast_meta_leaves
+        elif (
+            self._fast_slab_meta
+            and self._expected_num_cache_groups == 0
+            and not expected_side_keys
+            and type(batch_metadata) is BatchMetadata
+            and batch_metadata.step_i32_layout == self._expected_layout
+            and batch_metadata.layer_to_cache_group == self._expected_layer_map
+            and not batch_metadata.cache_groups
+            and batch_metadata.input_ids_buf is None
+            and batch_metadata.position_ids_buf is None
+            and batch_metadata.packed_qsl_seqlens is None
+            and batch_metadata.packed_i32_padded is None
+            and batch_metadata.packed_f32_padded is None
+            and batch_metadata.packed_misc_i32 is None
+            and batch_metadata.dp_query_start_loc is None
+            and batch_metadata.dp_request_distribution is None
+            and batch_metadata.dp_context_lens is None
+            and batch_metadata.dp_recurrent_state_indices is None
+            and batch_metadata.num_tokens is None
+            and batch_metadata.slot_mapping is None
+            and batch_metadata.num_kv_update_slices is None
+            and batch_metadata.pixel_values is None
+            and batch_metadata.image_grid_thw is None
+            and batch_metadata.pixel_values_videos is None
+            and batch_metadata.video_grid_thw is None
+            and batch_metadata.mrope_position_ids is None
+            and batch_metadata.prefill_embeds is None
+            and batch_metadata.prefill_embeds_mask is None
+            and batch_metadata.visual_pos_masks is None
+            and batch_metadata.deepstack_visual_embeds is None
+            and batch_metadata.model_side_inputs is None
+            and batch_metadata.spec_recurrent_commit is None
+            and batch_metadata.pages_tables is not None
+            and batch_metadata.packed_step_i32 is not None
+            and batch_metadata.input_token_handoff_positions is not None
+            and batch_metadata.input_token_handoff_ids is not None
+            and batch_metadata.input_token_handoff_count is not None
+            and batch_metadata.input_token_handoff_offset is not None
+        ):
+            meta_leaves = (
+                batch_metadata.pages_tables,
+                batch_metadata.packed_step_i32,
+                batch_metadata.input_token_handoff_positions,
+                batch_metadata.input_token_handoff_ids,
+                batch_metadata.input_token_handoff_count,
+                batch_metadata.input_token_handoff_offset,
+            )
+        else:
+            meta_leaves, meta_treedef = self._dispatch_flatten(batch_metadata)
+            if meta_treedef != self._meta_treedef:
+                return self._call_fallback(
+                    gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="meta_treedef_mismatch"
+                )
+
+        bufs = self._bufs
+        arr_t = self._array_impl_type
+
+        if self._ro_slot_info:
+            prev_ro_leaves = self._prev_ro_leaves
+            prev_ro_bufs = self._prev_ro_bufs
+            if ro_kv_leaves is self._bound_ro_ref and all(b is not None and not b.is_deleted() for b in prev_ro_bufs):
+                if self._ro_contiguous:
+                    bufs[self._ro_buf_start : self._ro_buf_end] = prev_ro_bufs
+                else:
+                    for k, (pos, _) in enumerate(self._ro_slots):
+                        bufs[pos] = prev_ro_bufs[k]
+            else:
+                ok_ro_shardings = self._ok_ro_shardings
+                for k, pos, r_idx, exp_shape, exp_dtype, exp_sharding, exp_layout in self._ro_slot_info:
+                    leaf = ro_kv_leaves[r_idx]
+                    if leaf is prev_ro_leaves[k] and not prev_ro_bufs[k].is_deleted():
+                        bufs[pos] = prev_ro_bufs[k]
+                        continue
+                    if (
+                        (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                        or leaf.is_deleted()
+                        or leaf.shape != exp_shape
+                        or leaf.dtype != exp_dtype
+                    ):
+                        self._bound_ro_ref = None
+                        self._clear_dynamic_bufs()
+                        return self._call_fallback(
+                            gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="ro_shape_dtype"
+                        )
+                    leaf_sharding = leaf.sharding
+                    if leaf_sharding is ok_ro_shardings[k] or leaf_sharding is exp_sharding:
+                        sharding_ok = True
+                    elif leaf_sharding == exp_sharding:
+                        ok_ro_shardings[k] = leaf_sharding
+                        sharding_ok = True
+                    else:
+                        sharding_ok = False
+                    if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                        buf = leaf
+                    else:
+                        try:
+                            buf = self._shard_args([exp_sharding], [exp_layout], [self._reuse_semantics], [leaf])[0]
+                        except Exception:
+                            self._bound_ro_ref = None
+                            self._clear_dynamic_bufs()
+                            return self._call_fallback(
+                                gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="ro_shard_failed"
+                            )
+                    prev_ro_leaves[k] = leaf
+                    prev_ro_bufs[k] = buf
+                    bufs[pos] = buf
+                self._bound_ro_ref = ro_kv_leaves
+
+        prev_leaves = self._prev_meta_leaves
+        prev_bufs = self._prev_meta_bufs
+        ok_meta_shardings = self._ok_meta_shardings
+        for k, pos, m_idx, exp_shape, exp_dtype, exp_sharding, exp_layout, cacheable in self._meta_slot_info:
+            leaf = meta_leaves[m_idx]
+            if cacheable and leaf is prev_leaves[k] and not prev_bufs[k].is_deleted():
+                bufs[pos] = prev_bufs[k]
+                continue
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != exp_shape
+                or leaf.dtype != exp_dtype
+            ):
+                self._clear_dynamic_bufs()
+                return self._call_fallback(
+                    gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="meta_shape_dtype"
+                )
+            leaf_sharding = leaf.sharding
+            if leaf_sharding is ok_meta_shardings[k] or leaf_sharding is exp_sharding:
+                sharding_ok = True
+            elif leaf_sharding == exp_sharding:
+                ok_meta_shardings[k] = leaf_sharding
+                sharding_ok = True
+            else:
+                sharding_ok = False
+            if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                buf = leaf
+            else:
+                try:
+                    buf = self._shard_args([exp_sharding], [exp_layout], [self._reuse_semantics], [leaf])[0]
+                except Exception:
+                    self._clear_dynamic_bufs()
+                    return self._call_fallback(
+                        gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata, reason="meta_shard_failed"
+                    )
+            if cacheable:
+                prev_leaves[k] = leaf
+                prev_bufs[k] = buf
+            bufs[pos] = buf
+
+        if kv_verified and self._kv_out_matches_in:
+            if self._kv_contiguous:
+                bufs[self._kv_buf_start : self._kv_buf_end] = kv_leaves
+            else:
+                for pos, k_idx in self._kv_slots:
+                    bufs[pos] = kv_leaves[k_idx]
+        else:
+            ok_kv_shardings = self._ok_kv_shardings
+            miss_positions: list[int] | None = None
+            miss_shardings: list[tp.Any] | None = None
+            miss_layouts: list[tp.Any] | None = None
+            miss_leaves: list[tp.Any] | None = None
+            first_miss_detail: str | None = None
+            for k, pos, k_idx, exp_shape, exp_dtype, exp_sharding, exp_layout in self._kv_slot_info:
+                leaf = kv_leaves[k_idx]
+                if (
+                    (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                    or leaf.is_deleted()
+                    or leaf.shape != exp_shape
+                    or leaf.dtype != exp_dtype
+                ):
+                    self._clear_dynamic_bufs()
+                    return self._call_fallback(
+                        gs_arg,
+                        go_arg,
+                        kv_leaves,
+                        ro_kv_leaves,
+                        batch_metadata,
+                        reason=(
+                            f"kv_shape_dtype[k_idx={k_idx},got=({getattr(leaf, 'shape', None)},"
+                            f"{getattr(leaf, 'dtype', None)}),exp=({exp_shape},{exp_dtype})]"
+                        ),
+                    )
+                leaf_sharding = leaf.sharding
+                if leaf_sharding is ok_kv_shardings[k] or leaf_sharding is exp_sharding:
+                    sharding_ok = True
+                elif leaf_sharding == exp_sharding:
+                    ok_kv_shardings[k] = leaf_sharding
+                    sharding_ok = True
+                else:
+                    sharding_ok = False
+                if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                    bufs[pos] = leaf
+                    continue
+                if miss_positions is None:
+                    miss_positions = [pos]
+                    miss_shardings = [exp_sharding]
+                    miss_layouts = [exp_layout]
+                    miss_leaves = [leaf]
+                    if not self._kv_reshard_logged:
+                        first_miss_detail = (
+                            f"k_idx={k_idx},shape={exp_shape},sharding_ok={sharding_ok},"
+                            f"got_sh={leaf_sharding},exp_sh={exp_sharding},"
+                            f"got_layout={getattr(getattr(leaf, 'format', None), 'layout', None)},"
+                            f"exp_layout={exp_layout},kv_out_matches_in={self._kv_out_matches_in}"
+                        )
+                else:
+                    miss_positions.append(pos)
+                    miss_shardings.append(exp_sharding)
+                    miss_layouts.append(exp_layout)
+                    miss_leaves.append(leaf)
+            if miss_positions is not None:
+                try:
+                    resharded = self._shard_args(
+                        miss_shardings,
+                        miss_layouts,
+                        [self._reuse_semantics] * len(miss_positions),
+                        miss_leaves,
+                    )
+                except Exception as exc:
+                    self._clear_dynamic_bufs()
+                    return self._call_fallback(
+                        gs_arg,
+                        go_arg,
+                        kv_leaves,
+                        ro_kv_leaves,
+                        batch_metadata,
+                        reason=f"kv_shard_failed:{exc}",
+                    )
+                for pos, buf in zip(miss_positions, resharded, strict=True):
+                    bufs[pos] = buf
+                self._kv_reshard_calls += 1
+                if not self._kv_reshard_logged:
+                    self._kv_reshard_logged = True
+                    logger.warning(
+                        "eSurge _DirectAotFlatCaller[%s] rewrapped %d/%d KV leaves via shard_args (%s).",
+                        self._exec_name,
+                        len(miss_positions),
+                        len(self._kv_slot_info),
+                        first_miss_detail,
+                    )
+
+        try:
+            results = self._xla_executable.execute_sharded(bufs)
+            out = results.consume_with_handlers(self._handlers)
+        finally:
+            self._clear_dynamic_bufs()
+
+        n_kv = self._n_kv
+        return tuple(out[:n_kv]), out[n_kv], out[n_kv + 1], out[n_kv + 2]
+
+    def __call__(self, *args: tp.Any) -> tuple[tuple[tp.Any, ...], tp.Any, tp.Any, tp.Any]:
+        if self._n_ro > 0 and len(args) == 5:
+            gs_arg, go_arg, kv_leaves, ro_kv_leaves, batch_metadata = args
+            return self.call_fast(
+                gs_arg,
+                go_arg,
+                kv_leaves,
+                batch_metadata,
+                ro_kv_leaves=ro_kv_leaves,
+                graph_args_gen=-1,
+                kv_verified=False,
+            )
+        if self._n_ro == 0 and len(args) == 4:
+            gs_arg, go_arg, kv_leaves, batch_metadata = args
+            return self.call_fast(gs_arg, go_arg, kv_leaves, batch_metadata, graph_args_gen=-1, kv_verified=False)
+        return self._compiled(*args)
+
+    def __getattr__(self, name: str) -> tp.Any:
+        return getattr(self._compiled, name)
+
+
+class _FlatKVModelStepProxy:
+    """Public ``ModelStepOutputs`` adapter over a flat-KV compiled executable.
+
+    Forwards attribute lookups (e.g. ``as_text()``, ``cost_analysis()``,
+    ``memory_analysis()``, ``input_formats``) directly to the wrapped
+    ``jax.stages.Compiled`` executable so introspection callers remain
+    transparently compatible with the non-flat path.
+    """
+
+    __slots__ = ("_active_indices", "_compiled", "_kv_treedef", "_readonly_indices", "_readonly_shardings")
+
+    def __init__(
+        self,
+        compiled: tp.Any,
+        kv_treedef: tp.Any,
+        *,
+        active_indices: tuple[int, ...] = (),
+        readonly_indices: tuple[int, ...] = (),
+        readonly_shardings: tuple[tp.Any, ...] = (),
+    ) -> None:
+        self._compiled = compiled
+        self._kv_treedef = kv_treedef
+        self._active_indices = active_indices
+        self._readonly_indices = readonly_indices
+        self._readonly_shardings = readonly_shardings
+
+    def __call__(
+        self,
+        graphstate_: tp.Any,
+        graphother_: tp.Any,
+        kv_pages_: tp.Any,
+        metadata_: tp.Any,
+    ) -> ModelStepOutputs:
+        all_leaves = jax.tree_util.tree_leaves(kv_pages_)
+        if self._readonly_indices:
+            active_leaves = tuple(all_leaves[i] for i in self._active_indices)
+            readonly_leaves_raw = [all_leaves[i] for i in self._readonly_indices]
+            readonly_leaves = tuple(
+                (
+                    jax.device_put(leaf, sh)
+                    if getattr(sh, "is_fully_addressable", True)
+                    else jax.make_array_from_process_local_data(sh, np.asarray(leaf))
+                )
+                if sh is not None
+                and isinstance(getattr(leaf, "sharding", None), SingleDeviceSharding)
+                and not isinstance(sh, SingleDeviceSharding)
+                else leaf
+                for leaf, sh in zip(readonly_leaves_raw, self._readonly_shardings, strict=True)
+            )
+            active_out, hidden_states_, logits_, greedy_tokens_ = self._compiled(
+                graphstate_,
+                graphother_,
+                active_leaves,
+                readonly_leaves,
+                metadata_,
+            )
+            merged: list[tp.Any] = [None] * len(all_leaves)
+            for idx, leaf in zip(self._active_indices, active_out, strict=True):
+                merged[idx] = leaf
+            for idx, leaf in zip(self._readonly_indices, readonly_leaves, strict=True):
+                merged[idx] = leaf
+            kv_out_leaves: tp.Sequence[tp.Any] = merged
+        else:
+            kv_out_leaves, hidden_states_, logits_, greedy_tokens_ = self._compiled(
+                graphstate_,
+                graphother_,
+                tuple(all_leaves),
+                metadata_,
+            )
+        return ModelStepOutputs(
+            kv_pages=jax.tree_util.tree_unflatten(self._kv_treedef, kv_out_leaves),
+            hidden_states=hidden_states_,
+            logits=logits_,
+            greedy_tokens=greedy_tokens_,
+        )
+
+    def __getattr__(self, name: str) -> tp.Any:
+        return getattr(self._compiled, name)
+
+
+def _resolve_state_packer_budget_bytes() -> int:
+    """Resolve the per-device HBM budget for :class:`StatePacker` copies.
+
+    On large-HBM GPUs (e.g. B300/H200/H100), scaling the per-device packing
+    budget up to 15% of currently free allocator memory (capped at 4 GiB) packs
+    nearly all per-layer projections across 48-92+ layers, cutting the flat
+    ``graphstate`` argument count from hundreds of leaves down to a few dozen.
+    Falls back cleanly to :data:`_DEFAULT_MAX_PACKED_BYTES` on TPU or when
+    device memory stats are unavailable.
+    """
+    try:
+        if jax.default_backend() != "gpu":
+            return _DEFAULT_MAX_PACKED_BYTES
+        if jax.process_count() > 1:
+            # Multi-host GPU collectives require every host to construct an
+            # identical StatePacker plan; avoid process-local memory_stats().
+            return _DEFAULT_MAX_PACKED_BYTES
+        devices = jax.local_devices()
+        if not devices:
+            return _DEFAULT_MAX_PACKED_BYTES
+        stats = devices[0].memory_stats()
+        if not isinstance(stats, dict):
+            return _DEFAULT_MAX_PACKED_BYTES
+        bytes_limit = int(stats.get("bytes_limit", 0) or 0)
+        bytes_in_use = int(stats.get("bytes_in_use", 0) or 0)
+        if bytes_limit <= 0:
+            return _DEFAULT_MAX_PACKED_BYTES
+        free_bytes = max(0, bytes_limit - bytes_in_use)
+        return min(_GPU_MAX_PACKED_BYTES, int(free_bytes * 0.15))
+    except Exception:
+        return _DEFAULT_MAX_PACKED_BYTES
+
 
 if tp.TYPE_CHECKING:
     from easydel.infra import EasyDeLBaseModule
@@ -388,6 +1449,9 @@ class ModelStepExecutor:
         recurrent_slot_group_size: int = 1,
         cache_group_configs: tuple[RaggedPagesCacheConfig | UnifiedAttentionCacheConfig, ...] = (),
         layer_to_cache_group: tuple[int, ...] = (),
+        pack_step_i32: bool = False,
+        max_num_tokens: int | None = None,
+        pack_v2_step_i32: bool = False,
     ) -> None:
         """Initialize the ModelStepExecutor.
 
@@ -424,6 +1488,7 @@ class ModelStepExecutor:
         self.mesh = mesh
         self.metadata = metadata
         self.max_num_reqs = int(max_num_reqs)
+        self.max_num_tokens = None if max_num_tokens is None else int(max_num_tokens)
         self.graphdef = graphdef
         self.cache_group_configs = tuple(cache_group_configs)
         self.layer_to_cache_group = tuple(layer_to_cache_group)
@@ -436,6 +1501,22 @@ class ModelStepExecutor:
             raise ValueError("layer_to_cache_group requires cache_group_configs")
         self._metadata_version = metadata.version
         self._use_slot_mapping = self._metadata_version == "v2"
+        self._pack_step_i32 = (
+            bool(pack_step_i32)
+            and not self._uses_mpmd_mesh()
+            and not self._use_slot_mapping
+            and all(getattr(cfg, "version", "v3") != "v2" for cfg in self.cache_group_configs)
+        )
+        self._pack_v2_step_i32 = (
+            bool(pack_v2_step_i32)
+            and self.max_num_tokens is not None
+            and not self._uses_mpmd_mesh()
+            and not self._pack_step_i32
+            and (
+                self._use_slot_mapping or any(getattr(cfg, "version", "v3") == "v2" for cfg in self.cache_group_configs)
+            )
+        )
+        self._use_step_i32_slab = self._pack_step_i32 or self._pack_v2_step_i32
         self._empty_sharding = empty_sharding
         self.use_aot_forward = bool(use_aot_forward)
         self.full_hidden_state_max_tokens = max(0, int(full_hidden_state_max_tokens))
@@ -451,29 +1532,60 @@ class ModelStepExecutor:
         self.main_hidden_enabled = False
         self._input_sharding = input_sharding if input_sharding is not None else empty_sharding
         self._flat_state_args = not self._uses_mpmd_mesh()
+        self._flat_kv_args = False
+        self._kv_pages_treedef: tp.Any = None
+        self._kv_active_indices: tuple[int, ...] = ()
+        self._kv_readonly_indices: tuple[int, ...] = ()
+        self._kv_readonly_shardings: tuple[tp.Any, ...] = ()
+        self._kv_all_leaf_count: int = 0
+        self._init_flat_kv_plan(kv_pages_template)
         self._graphstate_treedef = jax.tree_util.tree_structure(graphstate_template)
         self._graphother_treedef = jax.tree_util.tree_structure(graphother_template)
         self._graphstate_packer: StatePacker | None = None
         self._graphother_packer: StatePacker | None = None
         self._packed_source_leaves: tuple[tuple[tp.Any, ...], tuple[tp.Any, ...]] | None = None
         if self._flat_state_args:
-            gs_packer = StatePacker(tuple(jax.tree_util.tree_leaves(graphstate_template)))
-            go_packer = StatePacker(tuple(jax.tree_util.tree_leaves(graphother_template)))
+            packer_budget = _resolve_state_packer_budget_bytes()
+            max_leaf_bytes = _GPU_MAX_LEAF_PACK_BYTES if jax.default_backend() == "gpu" else None
+            gs_packer = StatePacker(
+                tuple(jax.tree_util.tree_leaves(graphstate_template)),
+                max_packed_bytes=packer_budget,
+                max_leaf_bytes=max_leaf_bytes,
+                pack_flat_slabs=True,
+                replicated_sharding=self._empty_sharding,
+            )
+            go_packer = StatePacker(
+                tuple(jax.tree_util.tree_leaves(graphother_template)),
+                max_packed_bytes=max(0, packer_budget - gs_packer.packed_bytes),
+                max_leaf_bytes=max_leaf_bytes,
+                pack_flat_slabs=True,
+                replicated_sharding=self._empty_sharding,
+            )
             self._graphstate_packer = gs_packer if gs_packer.is_effective else None
             self._graphother_packer = go_packer if go_packer.is_effective else None
             if self._graphstate_packer is not None or self._graphother_packer is not None:
                 logger.info(
-                    "eSurge packed-args: graphstate %d->%d leaves, graphother %d->%d leaves (%.1f MB packed copies)",
+                    "eSurge packed-args: graphstate %d->%d leaves (%d stacked, %d flat slabs, %d sharded slabs), "
+                    "graphother %d->%d leaves (%d stacked, %d flat slabs, %d sharded slabs) (%.1f MB packed copies)",
                     gs_packer.num_leaves,
                     gs_packer.packed_arg_count if gs_packer.is_effective else gs_packer.num_leaves,
+                    len(gs_packer.groups) if gs_packer.is_effective else 0,
+                    len(gs_packer.flat_slabs) if gs_packer.is_effective else 0,
+                    len(gs_packer.sharded_flat_slabs) if gs_packer.is_effective else 0,
                     go_packer.num_leaves,
                     go_packer.packed_arg_count if go_packer.is_effective else go_packer.num_leaves,
+                    len(go_packer.groups) if go_packer.is_effective else 0,
+                    len(go_packer.flat_slabs) if go_packer.is_effective else 0,
+                    len(go_packer.sharded_flat_slabs) if go_packer.is_effective else 0,
                     (
                         (gs_packer.packed_bytes if gs_packer.is_effective else 0)
                         + (go_packer.packed_bytes if go_packer.is_effective else 0)
                     )
                     / 1024**2,
                 )
+        self._cached_gs_in_sharding = self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer)
+        self._cached_go_in_sharding = self._graph_arg_sharding(graphother_template, packer=self._graphother_packer)
+        self._graph_args_gen: int = 0
         self._runtime_graphstate_arg: tp.Any = graphstate_template
         self._runtime_graphother_arg: tp.Any = graphother_template
         # Per flat graph argument: the ``Format`` the compiled programs expect, or ``None`` (default layout). ``None``
@@ -551,6 +1663,9 @@ class ModelStepExecutor:
         )
         # Legacy combined cache (kept for backward compat with tests)
         self._cache: OrderedDict[tuple[int, int, str, str], tp.Any] = OrderedDict()
+        # Flat-KV SPMD model-step cache: maps (num_tokens, padded_num_reqs, kind, mode) ->
+        # callable(gs_arg, go_arg, kv_leaves_tuple, metadata) -> (kv_leaves_out, hidden, logits, greedy_tokens).
+        self._flat_cache: OrderedDict[tuple[int, int, str, str], tp.Any] = OrderedDict()
         # (num_tokens, padded_num_reqs) pairs whose general SPMD trace asked for the single-token promise. A property
         # of the model's code, so it survives ``clear_cache`` (a later lowering may reuse the trace and not ask again).
         self._single_token_pairs: set[tuple[int, int]] = set()
@@ -609,6 +1724,7 @@ class ModelStepExecutor:
         else:
             self._runtime_graphstate_arg = graphstate
             self._runtime_graphother_arg = graphother
+        self._graph_args_gen = int(getattr(self, "_graph_args_gen", 0)) + 1
 
     def runtime_graph_args(self) -> tuple[tp.Any, tp.Any]:
         """Return cached graph-state arguments for hot-path dispatch."""
@@ -717,7 +1833,7 @@ class ModelStepExecutor:
             (gs_arg, arg_formats[0], self._graphstate_packer),
             (go_arg, arg_formats[1], self._graphother_packer),
         ):
-            owned = len(packer.groups) if packer is not None else 0
+            owned = packer.num_packed_buffers if packer is not None else 0
             targets: list[tp.Any] = []
             for idx, (leaf, fmt) in enumerate(zip(arg, formats, strict=True)):
                 current = getattr(leaf, "format", None)
@@ -751,6 +1867,7 @@ class ModelStepExecutor:
             self._runtime_graphstate_arg, self._runtime_graphother_arg = self._apply_graph_arg_formats(
                 self._runtime_graphstate_arg, self._runtime_graphother_arg
             )
+            self._graph_args_gen = int(getattr(self, "_graph_args_gen", 0)) + 1
         logger.info(
             "eSurge graph-argument layouts: %d integer leaves re-laid out for the decode program (%.1f MB/device of "
             "copies shared with the model state; %d over budget)",
@@ -811,7 +1928,9 @@ class ModelStepExecutor:
             The cache metadata consumed by the paged attention layers.
         """
         use_spmd_dp = self._uses_spmd_dp()
-        spec_recurrent_commit = metadata.spec_recurrent_commit
+        spec_recurrent_commit = getattr(
+            metadata, "effective_spec_recurrent_commit", getattr(metadata, "spec_recurrent_commit", None)
+        )
         group = int(getattr(self, "recurrent_slot_group_size", 1) or 1)
         read_offset = commit_lens = None
         if group > 1 and spec_recurrent_commit is not None and not use_spmd_dp:
@@ -826,6 +1945,38 @@ class ModelStepExecutor:
             read_offset = jnp.where(before > 0, jnp.clip(before - base, 0, group - 1), 0).astype(jnp.int32)
             commit_lens = jnp.ones((rows,), jnp.int32)
             spec_recurrent_commit = None
+        slot_mapping = metadata.slot_mapping
+        num_kv_update_slices = metadata.num_kv_update_slices
+        cache_groups = getattr(metadata, "effective_cache_groups", getattr(metadata, "cache_groups", ()))
+        if (
+            getattr(self, "_pack_v2_step_i32", False)
+            and metadata.packed_step_i32 is not None
+            and metadata.step_i32_layout is not None
+            and getattr(self, "max_num_tokens", None) is not None
+        ):
+            v2_tail = compute_v2_slab_tail_layout(
+                metadata.step_i32_layout,
+                metadata=self.metadata,
+                cache_group_configs=getattr(self, "cache_group_configs", ()),
+                max_num_tokens=int(self.max_num_tokens),
+                max_num_reqs=self.max_num_reqs,
+            )
+            slab = metadata.packed_step_i32
+            if self._use_slot_mapping and slot_mapping is None and v2_tail.slot_off >= 0:
+                slot_mapping = slab[v2_tail.slot_off : v2_tail.slot_off + 3 * v2_tail.slot_slices].reshape(
+                    (3, v2_tail.slot_slices)
+                )
+                num_kv_update_slices = slab[v2_tail.nkv_off : v2_tail.nkv_off + 1]
+            if cache_groups and v2_tail.group_tails:
+                unpacked_groups: list[RaggedPagesMetadata] = []
+                for g_meta, (g_slot_off, g_slices, g_nkv_off) in zip(cache_groups, v2_tail.group_tails, strict=True):
+                    if g_slot_off >= 0 and g_meta.slot_mapping is None:
+                        g_meta = g_meta.replace(
+                            slot_mapping=slab[g_slot_off : g_slot_off + 3 * g_slices].reshape((3, g_slices)),
+                            num_kv_update_slices=slab[g_nkv_off : g_nkv_off + 1],
+                        )
+                    unpacked_groups.append(g_meta)
+                cache_groups = tuple(unpacked_groups)
         return RaggedPagesMetadata(
             pages_tables=metadata.pages_tables,
             context_lens=(
@@ -836,12 +1987,16 @@ class ModelStepExecutor:
             query_start_loc=(
                 metadata.rank_query_start_loc if use_spmd_dp else metadata.query_start_loc[: num_reqs_max_model_len + 1]
             ),
-            num_seqs=jnp.array([metadata.num_requests], dtype=jnp.int32),
+            num_seqs=(
+                metadata.num_requests_1d
+                if hasattr(metadata, "num_requests_1d")
+                else jnp.array([metadata.num_requests], dtype=jnp.int32)
+            ),
             num_slices_per_kv_cache_update_page=self.metadata.num_slices_per_kv_cache_update_page,
             page_size=self.metadata.page_size,
             request_distribution=metadata.rank_request_distribution,
-            slot_mapping=metadata.slot_mapping,
-            num_kv_update_slices=metadata.num_kv_update_slices,
+            slot_mapping=slot_mapping,
+            num_kv_update_slices=num_kv_update_slices,
             spec_recurrent_commit=spec_recurrent_commit,
             recurrent_state_indices=(
                 metadata.rank_recurrent_state_indices if (use_spmd_dp or self._plain_recurrent_slots) else None
@@ -850,7 +2005,7 @@ class ModelStepExecutor:
             recurrent_commit_lens=commit_lens,
             recurrent_slot_group_size=group if read_offset is not None else 1,
             version=self._metadata_version,
-            cache_groups=metadata.cache_groups,
+            cache_groups=cache_groups,
             layer_to_cache_group=metadata.layer_to_cache_group,
         )
 
@@ -908,7 +2063,7 @@ class ModelStepExecutor:
             dp_size = int(getattr(self.metadata, "data_parallel_size", 1))
             position_ids = positions.reshape((positions.shape[0], dp_size, positions.shape[1] // dp_size))
         else:
-            position_ids = self._as_model_batch(metadata.position_ids_buf)
+            position_ids = self._as_model_batch(getattr(metadata, "effective_position_ids", metadata.position_ids_buf))
 
         with jax.named_scope(f"{scope}/prepare_inputs"):
             model_inputs: dict[str, tp.Any]
@@ -931,6 +2086,13 @@ class ModelStepExecutor:
         self._runtime_graphstate_arg = None
         self._runtime_graphother_arg = None
         self._packed_source_leaves = None
+        self._graph_args_gen = int(getattr(self, "_graph_args_gen", 0)) + 1
+        flat_cache = getattr(self, "_flat_cache", None)
+        if flat_cache is not None:
+            for entry in flat_cache.values():
+                clear_bound = getattr(entry, "clear_bound_graph_args", None)
+                if callable(clear_bound):
+                    clear_bound()
         self._lm_head_state = None
         self._lm_head_graphdef = None
         self._lm_head_postprocess = None
@@ -1008,6 +2170,13 @@ class ModelStepExecutor:
         self._pipeline_model_step_fn_cache.clear()
         self._pipeline_lm_head_cache.clear()
         self._cache.clear()
+        flat_cache = getattr(self, "_flat_cache", None)
+        if flat_cache is not None:
+            for entry in flat_cache.values():
+                clear_bound = getattr(entry, "clear_bound_graph_args", None)
+                if callable(clear_bound):
+                    clear_bound()
+            flat_cache.clear()
         self._pipeline_kv_carry_map_cache.clear()
         self._lm_head_hidden_sharding_cache.clear()
         if self._pipeline_runtime is not None:
@@ -1065,6 +2234,46 @@ class ModelStepExecutor:
         _, graphstate_template, graphother_template = templates
         kv_sharding = self._resolve_sharding_structure(kv_pages_template)
         self._pipeline_model_step_templates = (kv_sharding, graphstate_template, graphother_template)
+        if (
+            getattr(self, "_flat_state_args", False)
+            and not bool(getattr(getattr(self, "mesh", None), "is_mpmd", False))
+            and kv_pages_template is not None
+            and isinstance(kv_pages_template, BaseCache)
+            and not self._is_sharding_structure(kv_pages_template)
+        ):
+            old_sig = (
+                getattr(self, "_flat_kv_args", False),
+                getattr(self, "_kv_pages_treedef", None),
+                getattr(self, "_kv_active_indices", ()),
+                getattr(self, "_kv_readonly_indices", ()),
+            )
+            self._init_flat_kv_plan(kv_pages_template)
+            new_sig = (
+                getattr(self, "_flat_kv_args", False),
+                getattr(self, "_kv_pages_treedef", None),
+                getattr(self, "_kv_active_indices", ()),
+                getattr(self, "_kv_readonly_indices", ()),
+            )
+            if new_sig != old_sig:
+                self._cache.clear()
+                flat_cache = getattr(self, "_flat_cache", None)
+                if flat_cache is not None:
+                    for entry in flat_cache.values():
+                        clear_bound = getattr(entry, "clear_bound_graph_args", None)
+                        if callable(clear_bound):
+                            clear_bound()
+                    flat_cache.clear()
+                if getattr(self, "_model_step_fn", None) is not None:
+                    self._model_step_fn = self._build_model_step_fn(
+                        kv_pages_template=kv_pages_template,
+                        graphstate_template=None,
+                        graphother_template=None,
+                    )
+                    self._model_step_fn_decode = self._build_model_step_fn(
+                        kv_pages_template=kv_pages_template,
+                        graphstate_template=None,
+                        graphother_template=None,
+                    )
 
     def refresh_graph_templates(
         self,
@@ -1149,7 +2358,7 @@ class ModelStepExecutor:
             tuple(sorted(leaf_sigs)),
         )
 
-    def _metadata_sharding_template(self) -> BatchMetadata:
+    def _metadata_sharding_template(self) -> BatchMetadata | jax.sharding.Sharding:
         """Build the BatchMetadata sharding tree for compiled model steps.
 
         Materializes a :class:`BatchMetadata` whose array leaves are filled
@@ -1160,10 +2369,74 @@ class ModelStepExecutor:
         ``None`` since they are not part of the compiled signature for
         text-only buckets.
 
+        When consolidated int32 slab packing (``_pack_step_i32``) is active on
+        non-DP SPMD meshes, every metadata leaf is replicated, so returning the
+        single prefix sharding ``self._empty_sharding`` broadcasts cleanly
+        across every per-bucket :class:`StepI32SlabLayout` and optional VLM
+        field. Under SPMD DP, the DP :class:`StepI32SlabLayout` is invariant
+        across token buckets (``num_tokens=0, includes_tokens=False``) while
+        ``input_ids_buf`` and ``position_ids_buf`` keep ``self._input_sharding``.
+
         Returns:
-            BatchMetadata pytree populated with sharding placeholders.
+            BatchMetadata pytree populated with sharding placeholders, or a
+            single replicated sharding prefix for non-DP slab metadata.
         """
         use_spmd_dp = self._uses_spmd_dp()
+        if getattr(self, "_use_step_i32_slab", getattr(self, "_pack_step_i32", False)):
+            if not use_spmd_dp:
+                return self._empty_sharding
+            dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
+            num_reqs_max = max(
+                1,
+                min(int(self.metadata.get_max_num_seqs()), self.max_num_reqs)
+                if self.metadata is not None
+                else self.max_num_reqs,
+            )
+            dp_query_rows = (num_reqs_max // dp_size) + 1 if dp_size > 0 and num_reqs_max % dp_size == 0 else 1
+            dp_rows_per_rank = max(1, dp_query_rows - 1)
+            group_cfgs = getattr(self, "cache_group_configs", ())
+            group_caps = tuple(min(int(cfg.get_max_num_seqs()), self.max_num_reqs) for cfg in group_cfgs)
+            dp_layout = StepI32SlabLayout.build(
+                num_tokens=0,
+                max_num_reqs=self.max_num_reqs,
+                includes_tokens=False,
+                dp_size=dp_size,
+                dp_query_rows=dp_query_rows,
+                dp_rows_per_rank=dp_rows_per_rank,
+                has_recurrent_slots=self._plain_recurrent_slots,
+                enable_spec_recurrent_commit=self.enable_spec_recurrent_commit,
+                group_caps=group_caps,
+            )
+            return BatchMetadata(
+                pages_tables=self._empty_sharding,
+                input_ids_buf=self._input_sharding,
+                position_ids_buf=self._input_sharding,
+                packed_step_i32=self._empty_sharding,
+                step_i32_layout=dp_layout,
+                input_token_handoff_positions=self._empty_sharding,
+                input_token_handoff_ids=self._empty_sharding,
+                input_token_handoff_count=self._empty_sharding,
+                input_token_handoff_offset=self._empty_sharding,
+                cache_groups=tuple(
+                    RaggedPagesMetadata(
+                        pages_tables=self._empty_sharding,
+                        context_lens=None,
+                        query_start_loc=None,
+                        num_seqs=None,
+                        slot_mapping=None,
+                        position_ids=self._input_sharding,
+                        request_distribution=None,
+                        num_kv_update_slices=None,
+                        spec_recurrent_commit=None,
+                        recurrent_state_indices=None,
+                        version=config.version,
+                        num_slices_per_kv_cache_update_page=config.num_slices_per_kv_cache_update_page,
+                        page_size=config.page_size,
+                    )
+                    for config in group_cfgs
+                ),
+                layer_to_cache_group=getattr(self, "layer_to_cache_group", ()),
+            )
         return BatchMetadata(
             packed_qsl_seqlens=self._empty_sharding,
             packed_i32_padded=self._empty_sharding,
@@ -1734,6 +3007,10 @@ class ModelStepExecutor:
         """
         return frozenset(getattr(self, "_single_token_pairs", ()))
 
+    def has_separate_decode_model_step(self, num_tokens: int, padded_num_reqs: int) -> bool:
+        """Return whether a separate ``"model_step_decode"`` variant is cached for this bucket pair."""
+        return (int(num_tokens), int(padded_num_reqs), "model_step_decode", self._compile_mode()) in self._cache
+
     def has_decode_model_step(self, num_tokens: int, padded_num_reqs: int) -> bool:
         """Whether pure-decode windows of this bucket pair have the program they need.
 
@@ -1855,6 +3132,32 @@ class ModelStepExecutor:
             return any(key[1] == int(padded_num_reqs) and key[2] == "model_step" for key in self._cache)
         mode = self._compile_mode()
         return (int(padded_num_reqs), "lm_head", mode) in self._lm_head_cache
+
+    def get_compiled_flat(
+        self,
+        *,
+        num_tokens: int,
+        padded_num_reqs: int,
+        decode_only: bool = False,
+    ) -> tuple[tp.Any, tuple] | None:
+        """Look up the flat-KV SPMD model-step executable and its cache key.
+
+        Returns ``(flat_fn, key)`` when flat KV-leaf execution is active and
+        cached for ``(num_tokens, padded_num_reqs)``, else ``None``. The flat
+        callable accepts ``(gs_arg, go_arg, kv_leaves_tuple, metadata)`` and
+        returns ``(kv_leaves_out, hidden_states, logits, greedy_tokens)``
+        without per-step PyTree flatten/unflatten of ``HybridCache``.
+        """
+        flat_cache = getattr(self, "_flat_cache", None)
+        if not getattr(self, "_flat_kv_args", False) or flat_cache is None or self._uses_mpmd_mesh():
+            return None
+        key = self.model_step_key(num_tokens, padded_num_reqs, decode_only=decode_only)
+        fn = flat_cache.get(key)
+        if fn is None:
+            return None
+        if len(flat_cache) > 1 and next(reversed(flat_cache)) != key:
+            flat_cache.move_to_end(key)
+        return fn, key
 
     def get_compiled(
         self,
@@ -2228,87 +3531,230 @@ class ModelStepExecutor:
         step_fn = self._model_step_fn_decode if separate_decode else self._model_step_fn
 
         graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
-        # Buckets with few tokens per request (``traces_decode_layout``) and
-        # decode twins are traced under the decode-layout scope: the residual
-        # stream stays replicated over TP, removing the per-layer
-        # norm/qkv/router collectives self-inflicted by tp-sharded activations.
-        # The condition is derivable from the bucket key itself, so the
-        # compiled cache stays consistent (a given (num_tokens,
-        # padded_num_reqs) shape always traces in the same mode). The
-        # pure-decode twin also traces under the single-token promise; the
-        # general trace records whether the model asked for it.
-        with (
-            decode_mode_specs(decode_only),
-            single_token_rows(separate_decode),
-            record_single_token_rows_queries() as queries,
-        ):
-            if self.use_aot_forward:
-                compiled = None
-                if not self._graph_arg_formats_resolved:
-                    # Once per executor, before any program exists: only the decode layout's preferences are
-                    # adopted (the first pair compiled is the smallest token bucket).
-                    self._graph_arg_formats_resolved = True
-                    auto_fn = (
-                        self._build_model_step_fn(
-                            kv_pages_template=inputs.kv_pages,
-                            graphstate_template=graphstate,
-                            graphother_template=graphother,
-                            auto_graph_layouts=True,
-                        )
-                        if decode_only and self._flat_state_args and not self._cache
-                        else None
-                    )
-                    if auto_fn is not None:
-                        compiled = self._adopt_decode_graph_layouts(
-                            auto_fn,
+        for _attempt in range(2):
+            step_fn = self._model_step_fn_decode if separate_decode else self._model_step_fn
+            flat_kv = bool(
+                getattr(self, "_flat_kv_args", False) and getattr(self, "_kv_pages_treedef", None) is not None
+            )
+            kv_treedef = self._kv_pages_treedef if flat_kv else None
+            active_indices = getattr(self, "_kv_active_indices", ()) if flat_kv else ()
+            readonly_indices = getattr(self, "_kv_readonly_indices", ()) if flat_kv else ()
+            readonly_shardings = getattr(self, "_kv_readonly_shardings", ()) if flat_kv else ()
+            if flat_kv:
+                all_kv_leaves = tuple(jax.tree_util.tree_leaves(inputs.kv_pages))
+                if readonly_indices:
+                    kv_arg, ro_kv_arg = self.split_flat_kv_leaves(all_kv_leaves)
+                else:
+                    kv_arg = all_kv_leaves
+                    ro_kv_arg = ()
+            else:
+                kv_arg = inputs.kv_pages
+                ro_kv_arg = ()
+            # Buckets with few tokens per request (``traces_decode_layout``) and
+            # decode twins are traced under the decode-layout scope: the residual
+            # stream stays replicated over TP, removing the per-layer
+            # norm/qkv/router collectives self-inflicted by tp-sharded activations.
+            # The condition is derivable from the bucket key itself, so the
+            # compiled cache stays consistent (a given (num_tokens,
+            # padded_num_reqs) shape always traces in the same mode). The
+            # pure-decode twin also traces under the single-token promise; the
+            # general trace records whether the model asked for it.
+            prev_formats_resolved = self._graph_arg_formats_resolved
+            try:
+                with (
+                    decode_mode_specs(decode_only),
+                    single_token_rows(separate_decode),
+                    record_single_token_rows_queries() as queries,
+                ):
+                    if self.use_aot_forward:
+                        compiled = None
+                        lower_args = (
                             (
                                 graphdef,
                                 graphstate_arg,
                                 graphother_arg,
-                                inputs.kv_pages,
+                                kv_arg,
+                                ro_kv_arg,
                                 inputs.batch_metadata,
                                 int(padded_num_reqs),
-                            ),
+                            )
+                            if readonly_indices
+                            else (
+                                graphdef,
+                                graphstate_arg,
+                                graphother_arg,
+                                kv_arg,
+                                inputs.batch_metadata,
+                                int(padded_num_reqs),
+                            )
                         )
-                        graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
-                if compiled is None:
-                    compiled = step_fn.lower(  # pyright: ignore[reportFunctionMemberAccess]
-                        *(
-                            graphdef,
-                            graphstate_arg,
-                            graphother_arg,
-                            inputs.kv_pages,
-                            inputs.batch_metadata,
-                            int(padded_num_reqs),
+                        if not self._graph_arg_formats_resolved:
+                            # Once per executor, before any program exists: only the decode layout's preferences are
+                            # adopted (the first pair compiled is the smallest token bucket).
+                            self._graph_arg_formats_resolved = True
+                            auto_fn = (
+                                self._build_model_step_fn(
+                                    kv_pages_template=inputs.kv_pages,
+                                    graphstate_template=graphstate,
+                                    graphother_template=graphother,
+                                    auto_graph_layouts=True,
+                                )
+                                if decode_only and self._flat_state_args and not self._cache
+                                else None
+                            )
+                            if auto_fn is not None:
+                                compiled = self._adopt_decode_graph_layouts(auto_fn, lower_args)
+                                graphstate_arg, graphother_arg = self._graph_call_args(graphstate, graphother)
+                                lower_args = (
+                                    (
+                                        graphdef,
+                                        graphstate_arg,
+                                        graphother_arg,
+                                        kv_arg,
+                                        ro_kv_arg,
+                                        inputs.batch_metadata,
+                                        int(padded_num_reqs),
+                                    )
+                                    if readonly_indices
+                                    else (
+                                        graphdef,
+                                        graphstate_arg,
+                                        graphother_arg,
+                                        kv_arg,
+                                        inputs.batch_metadata,
+                                        int(padded_num_reqs),
+                                    )
+                                )
+                        if compiled is None:
+                            compiled = step_fn.lower(*lower_args).compile()  # pyright: ignore[reportFunctionMemberAccess]
+                        if queries.asked and not separate_decode:
+                            self._single_token_pairs.add(pair)
+                        if flat_kv:
+                            fast_compiled = _DirectAotFlatCaller.try_wrap(
+                                compiled,
+                                n_gs=len(graphstate_arg),
+                                n_go=len(graphother_arg),
+                                n_kv=len(kv_arg),
+                                n_ro=len(ro_kv_arg),
+                                sample_metadata=inputs.batch_metadata,
+                            )
+                            self._cache_store(self._flat_cache, key, fast_compiled)
+                            self._cache_store(
+                                self._cache,
+                                key,
+                                _FlatKVModelStepProxy(
+                                    fast_compiled,
+                                    kv_treedef,
+                                    active_indices=active_indices,
+                                    readonly_indices=readonly_indices,
+                                    readonly_shardings=readonly_shardings,
+                                ),
+                            )
+                        else:
+                            self._cache_store(self._cache, key, compiled)
+                        return None
+
+                    if flat_kv:
+                        if readonly_indices:
+
+                            def wrapped_flat_model_step(
+                                graphstate_,
+                                graphother_,
+                                kv_leaves_,
+                                ro_leaves_,
+                                metadata_,
+                                _step_fn=step_fn,
+                            ):
+                                return _step_fn(
+                                    self.graphdef,
+                                    graphstate_,
+                                    graphother_,
+                                    kv_leaves_,
+                                    ro_leaves_,
+                                    metadata_,
+                                    padded_num_reqs,
+                                )
+
+                        else:
+
+                            def wrapped_flat_model_step(
+                                graphstate_,
+                                graphother_,
+                                kv_leaves_,
+                                metadata_,
+                                _step_fn=step_fn,
+                            ):
+                                return _step_fn(
+                                    self.graphdef,
+                                    graphstate_,
+                                    graphother_,
+                                    kv_leaves_,
+                                    metadata_,
+                                    padded_num_reqs,
+                                )
+
+                        wrapped_model_step = _FlatKVModelStepProxy(
+                            wrapped_flat_model_step,
+                            kv_treedef,
+                            active_indices=active_indices,
+                            readonly_indices=readonly_indices,
+                            readonly_shardings=readonly_shardings,
                         )
-                    ).compile()
+
+                        out = wrapped_model_step(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
+                        if queries.asked and not separate_decode:
+                            self._single_token_pairs.add(pair)
+                        self._cache_store(self._flat_cache, key, wrapped_flat_model_step)
+                        self._cache_store(self._cache, key, wrapped_model_step)
+                        return out
+
+                    def wrapped_model_step(graphstate_, graphother_, kv_pages_, metadata_, _step_fn=step_fn):
+                        """JIT-mode SPMD model-step wrapper that re-injects the live ``graphdef``.
+
+                        Captures ``self`` so the AOT-bypass path always traces against the
+                        most recent graphdef set by :meth:`update_graphs`, while keeping
+                        the wrapper's ``(graphstate, graphother, kv_pages, metadata)``
+                        signature symmetric with the AOT-compiled variant.
+                        """
+                        return _step_fn(
+                            self.graphdef,
+                            graphstate_,
+                            graphother_,
+                            kv_pages_,
+                            metadata_,
+                            padded_num_reqs,
+                        )
+
+                    out = wrapped_model_step(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
                 if queries.asked and not separate_decode:
                     self._single_token_pairs.add(pair)
-                self._cache_store(self._cache, key, compiled)
-                return None
-
-            def wrapped_model_step(graphstate_, graphother_, kv_pages_, metadata_):
-                """JIT-mode SPMD model-step wrapper that re-injects the live ``graphdef``.
-
-                Captures ``self`` so the AOT-bypass path always traces against the
-                most recent graphdef set by :meth:`update_graphs`, while keeping
-                the wrapper's ``(graphstate, graphother, kv_pages, metadata)``
-                signature symmetric with the AOT-compiled variant.
-                """
-                return step_fn(
-                    self.graphdef,
-                    graphstate_,
-                    graphother_,
-                    kv_pages_,
-                    metadata_,
-                    padded_num_reqs,
+                self._cache_store(self._cache, key, wrapped_model_step)
+                return out
+            except _ReadonlyKvMutatedError:
+                if not readonly_indices or _attempt > 0:
+                    raise
+                logger.info(
+                    "Model mutated a readonly KV sidecar leaf during trace; falling back to full donated flat-KV leaves."
                 )
-
-            out = wrapped_model_step(graphstate_arg, graphother_arg, inputs.kv_pages, inputs.batch_metadata)
-        if queries.asked and not separate_decode:
-            self._single_token_pairs.add(pair)
-        self._cache_store(self._cache, key, wrapped_model_step)
-        return out
+                self._graph_arg_formats_resolved = prev_formats_resolved
+                self._kv_active_indices = ()
+                self._kv_readonly_indices = ()
+                self._kv_readonly_shardings = ()
+                self._cache.clear()
+                self._flat_cache.clear()
+                if self._extract_kv_leaf_shardings(inputs.kv_pages, readonly_indices=()) is None:
+                    self._flat_kv_args = False
+                self._model_step_fn = self._build_model_step_fn(
+                    kv_pages_template=inputs.kv_pages,
+                    graphstate_template=graphstate,
+                    graphother_template=graphother,
+                )
+                self._model_step_fn_decode = self._build_model_step_fn(
+                    kv_pages_template=inputs.kv_pages,
+                    graphstate_template=graphstate,
+                    graphother_template=graphother,
+                )
+        return None
 
     def compile_pipeline_model_step(
         self,
@@ -2520,7 +3966,11 @@ class ModelStepExecutor:
             metadata_,
             prepare_cache_key=(
                 "backbone",
-                int(metadata_.input_ids_buf.shape[0]),
+                int(
+                    metadata_.num_token_slots
+                    if hasattr(metadata_, "num_token_slots")
+                    else metadata_.input_ids_buf.shape[0]
+                ),
                 self._kv_prepare_signature(kv_pages_, metadata_),
                 id(self.graphdef),
                 int(getattr(self, "_weight_generation", 0)),
@@ -2561,7 +4011,11 @@ class ModelStepExecutor:
             metadata_,
             prepare_cache_key=(
                 "model_step",
-                int(metadata_.input_ids_buf.shape[0]),
+                int(
+                    metadata_.num_token_slots
+                    if hasattr(metadata_, "num_token_slots")
+                    else metadata_.input_ids_buf.shape[0]
+                ),
                 int(padded_num_reqs),
                 self._kv_prepare_signature(kv_pages_, metadata_),
                 id(self.graphdef),
@@ -2752,6 +4206,8 @@ class ModelStepExecutor:
             inclusion in the runner's per-step metrics dict.
         """
         if self._pipeline_runtime is None:
+            if not self._uses_mpmd_mesh():
+                return {}
             state = getattr(self._backbone_fn, "_mpmd_state", {})
             state_decode = getattr(self._backbone_fn_decode, "_mpmd_state", {})
             launches = int(state.get("forward_stage_launches", 0) or 0) + int(
@@ -3254,6 +4710,145 @@ class ModelStepExecutor:
             return self._empty_sharding, None
         return NamedSharding(jax_mesh, PartitionSpec(None, vocab_axis)), vocab_axis
 
+    def _init_flat_kv_plan(self, kv_pages_template: tp.Any) -> None:
+        """Analyze ``kv_pages_template`` for flat-KV dispatch and readonly sidecar elision."""
+        self._flat_kv_args = False
+        self._kv_pages_treedef = None
+        self._kv_active_indices = ()
+        self._kv_readonly_indices = ()
+        self._kv_readonly_shardings = ()
+        self._kv_all_leaf_count = 0
+        if not getattr(self, "_flat_state_args", False) or kv_pages_template is None:
+            return
+        if not isinstance(kv_pages_template, BaseCache):
+            return
+        try:
+            kv_leaves, kv_treedef = jax.tree_util.tree_flatten(kv_pages_template)
+            if not kv_leaves or not all(hasattr(leaf, "shape") and hasattr(leaf, "dtype") for leaf in kv_leaves):
+                return
+            active_indices, readonly_indices = _partition_kv_sidecar_leaves(kv_pages_template)
+            kv_sharding_leaves = self._extract_kv_leaf_shardings(
+                kv_pages_template,
+                readonly_indices=readonly_indices,
+            )
+            if kv_sharding_leaves is None or len(kv_sharding_leaves) != len(kv_leaves):
+                return
+            self._flat_kv_args = True
+            self._kv_pages_treedef = kv_treedef
+            self._kv_all_leaf_count = len(kv_leaves)
+            if readonly_indices:
+                self._kv_active_indices = active_indices
+                self._kv_readonly_indices = readonly_indices
+                self._kv_readonly_shardings = tuple(kv_sharding_leaves[i] for i in readonly_indices)
+                logger.info(
+                    "eSurge flat-KV: %d->%d active donated leaves (%d readonly sidecars elided)",
+                    len(kv_leaves),
+                    len(active_indices),
+                    len(readonly_indices),
+                )
+        except Exception:
+            self._flat_kv_args = False
+            self._kv_pages_treedef = None
+            self._kv_active_indices = ()
+            self._kv_readonly_indices = ()
+            self._kv_readonly_shardings = ()
+            self._kv_all_leaf_count = 0
+
+    def split_flat_kv_leaves(self, all_leaves: tp.Sequence[tp.Any]) -> tuple[tuple[tp.Any, ...], tuple[tp.Any, ...]]:
+        """Split flattened KV cache leaves into ``(active_leaves, readonly_leaves)``.
+
+        Promotes any multi-device-incompatible ``SingleDeviceSharding`` readonly
+        sidecar (such as ``RecurrentCacheView.seqlen_offset``) onto its target
+        mesh sharding once so the compiled step never sees a device-set mismatch.
+        """
+        readonly_indices = getattr(self, "_kv_readonly_indices", ())
+        if not readonly_indices:
+            return tuple(all_leaves), ()
+        active_indices = self._kv_active_indices
+        readonly_shardings = getattr(self, "_kv_readonly_shardings", ())
+        active = tuple(all_leaves[i] for i in active_indices)
+        readonly: list[tp.Any] = []
+        for idx, sh in zip(readonly_indices, readonly_shardings, strict=True):
+            leaf = all_leaves[idx]
+            if (
+                sh is not None
+                and isinstance(getattr(leaf, "sharding", None), SingleDeviceSharding)
+                and not isinstance(sh, SingleDeviceSharding)
+            ):
+                if getattr(sh, "is_fully_addressable", True):
+                    leaf = jax.device_put(leaf, sh)
+                else:
+                    leaf = jax.make_array_from_process_local_data(sh, np.asarray(leaf))
+            readonly.append(leaf)
+        return active, tuple(readonly)
+
+    def merge_flat_kv_leaves(
+        self,
+        active_leaves: tp.Sequence[tp.Any],
+        readonly_leaves: tp.Sequence[tp.Any],
+    ) -> tuple[tp.Any, ...]:
+        """Reassemble the full flattened KV leaf tuple from ``(active_leaves, readonly_leaves)``."""
+        readonly_indices = getattr(self, "_kv_readonly_indices", ())
+        if not readonly_indices:
+            return tuple(active_leaves)
+        active_indices = self._kv_active_indices
+        merged: list[tp.Any] = [None] * (len(active_indices) + len(readonly_indices))
+        for idx, leaf in zip(active_indices, active_leaves, strict=True):
+            merged[idx] = leaf
+        for idx, leaf in zip(readonly_indices, readonly_leaves, strict=True):
+            merged[idx] = leaf
+        return tuple(merged)
+
+    def _extract_kv_leaf_shardings(
+        self,
+        kv_pages_template: tp.Any,
+        *,
+        readonly_indices: tuple[int, ...] = (),
+    ) -> tuple[tp.Any, ...] | None:
+        """Extract one concrete sharding entry per flattened leaf of ``kv_pages_template``.
+
+        Preserves every sanitized ``NamedSharding`` produced by
+        ``spx.extract_sharding_structure`` via ``treedef.flatten_up_to``,
+        falling back per-leaf (not wholesale) when a leaf mapped to ``None``
+        (e.g. ``SingleDeviceSharding`` on ``RecurrentCacheView.seqlen_offset``).
+        On multi-device meshes, readonly sidecar leaves carrying
+        ``SingleDeviceSharding`` are promoted to ``self._empty_sharding``.
+        """
+        leaves, treedef = jax.tree_util.tree_flatten(kv_pages_template)
+        if not leaves:
+            return None
+        sharding_tree = spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh)
+        per_leaf: list[tp.Any] | None = None
+        try:
+            per_leaf = list(treedef.flatten_up_to(sharding_tree))
+        except Exception:
+            extracted = jax.tree_util.tree_leaves(sharding_tree)
+            if len(extracted) == len(leaves):
+                return tuple(extracted)
+            per_leaf = [None] * len(leaves)
+
+        empty_sh = getattr(self, "_empty_sharding", None)
+        is_multi_device = (
+            isinstance(empty_sh, NamedSharding) and int(getattr(getattr(empty_sh, "mesh", None), "size", 1) or 1) > 1
+        )
+        ro_set = frozenset(readonly_indices)
+        resolved: list[tp.Any] = []
+        for idx, (leaf, extracted_sh) in enumerate(zip(leaves, per_leaf, strict=True)):
+            if extracted_sh is not None:
+                resolved.append(extracted_sh)
+                continue
+            leaf_sh = getattr(leaf, "sharding", None)
+            if leaf_sh is None:
+                return None
+            if isinstance(leaf_sh, SingleDeviceSharding) and is_multi_device:
+                if idx in ro_set:
+                    resolved.append(empty_sh)
+                else:
+                    return None
+            else:
+                resolved.append(leaf_sh)
+        return tuple(resolved)
+
     def _build_model_step_fn(
         self,
         *,
@@ -3279,25 +4874,84 @@ class ModelStepExecutor:
         metadata_sharding = self._metadata_sharding_template()
 
         kv_pages_sharding = spx.extract_sharding_structure(kv_pages_template, mesh=self.mesh)
+        kv_readonly_indices = (
+            getattr(self, "_kv_readonly_indices", ())
+            if getattr(self, "_flat_kv_args", False) and getattr(self, "_kv_pages_treedef", None) is not None
+            else ()
+        )
+        kv_active_indices = getattr(self, "_kv_active_indices", ()) if kv_readonly_indices else ()
+        kv_leaf_shardings = (
+            self._extract_kv_leaf_shardings(kv_pages_template, readonly_indices=kv_readonly_indices)
+            if getattr(self, "_flat_kv_args", False) and getattr(self, "_kv_pages_treedef", None) is not None
+            else None
+        )
         logits_out_sharding, tp_vocab_axis = self._resolve_spmd_logits_sharding()
-        model_step_out_shardings = ModelStepOutputs(
-            kv_pages=kv_pages_sharding,
-            hidden_states=self._empty_sharding,
-            logits=logits_out_sharding,
-            greedy_tokens=self._empty_sharding,
+        flat_kv_args = bool(kv_leaf_shardings is not None)
+        kv_pages_treedef = getattr(self, "_kv_pages_treedef", None) if flat_kv_args else None
+        if not flat_kv_args:
+            kv_readonly_indices = ()
+            kv_active_indices = ()
+
+        gs_sharding_in = (
+            self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer)
+            if graphstate_template is not None
+            else getattr(self, "_cached_gs_in_sharding", None)
+        )
+        go_sharding_in = (
+            self._graph_arg_sharding(graphother_template, packer=self._graphother_packer)
+            if graphother_template is not None
+            else getattr(self, "_cached_go_in_sharding", None)
         )
 
-        jit_kwargs = {
-            "static_argnums": (0, 5),
-            "donate_argnums": (3,),
-            "in_shardings": (
-                self._graph_arg_sharding(graphstate_template, packer=self._graphstate_packer),
-                self._graph_arg_sharding(graphother_template, packer=self._graphother_packer),
-                kv_pages_sharding,
-                metadata_sharding,
-            ),
-            "out_shardings": model_step_out_shardings,
-        }
+        if flat_kv_args and kv_readonly_indices:
+            active_kv_shardings = tuple(kv_leaf_shardings[i] for i in kv_active_indices)
+            readonly_kv_shardings = tuple(kv_leaf_shardings[i] for i in kv_readonly_indices)
+            model_step_out_shardings: tp.Any = (
+                active_kv_shardings,
+                self._empty_sharding,
+                logits_out_sharding,
+                self._empty_sharding,
+            )
+            jit_kwargs = {
+                "static_argnums": (0, 6),
+                "donate_argnums": (3,),
+                "in_shardings": (
+                    gs_sharding_in,
+                    go_sharding_in,
+                    active_kv_shardings,
+                    readonly_kv_shardings,
+                    metadata_sharding,
+                ),
+                "out_shardings": model_step_out_shardings,
+            }
+        else:
+            if flat_kv_args:
+                kv_pages_in_sharding = kv_leaf_shardings
+                model_step_out_shardings = (
+                    kv_pages_in_sharding,
+                    self._empty_sharding,
+                    logits_out_sharding,
+                    self._empty_sharding,
+                )
+            else:
+                kv_pages_in_sharding = kv_pages_sharding
+                model_step_out_shardings = ModelStepOutputs(
+                    kv_pages=kv_pages_sharding,
+                    hidden_states=self._empty_sharding,
+                    logits=logits_out_sharding,
+                    greedy_tokens=self._empty_sharding,
+                )
+            jit_kwargs = {
+                "static_argnums": (0, 5),
+                "donate_argnums": (3,),
+                "in_shardings": (
+                    gs_sharding_in,
+                    go_sharding_in,
+                    kv_pages_in_sharding,
+                    metadata_sharding,
+                ),
+                "out_shardings": model_step_out_shardings,
+            }
         if auto_graph_layouts:
             gs_sharding, go_sharding, *other_shardings = jit_kwargs["in_shardings"]
             if not isinstance(gs_sharding, tuple) or not isinstance(go_sharding, tuple):
@@ -3313,24 +4967,14 @@ class ModelStepExecutor:
         graphstate_packer = self._graphstate_packer
         graphother_packer = self._graphother_packer
 
-        @jax.jit(**jit_kwargs)
-        def _model_step(
+        def _run_model_step_body(
             graphdef,
             graphstate,
             graphother,
-            kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache,
+            kv_pages_obj,
             metadata: BatchMetadata,
             padded_num_reqs: int,
-        ) -> ModelStepOutputs:
-            """Fused SPMD backbone + LM-head step compiled per token/request bucket.
-
-            The same transformer forward as :func:`_backbone_step`, but instead
-            of returning the raw hidden states it gathers the per-request last-
-            token rows via ``metadata.logits_indices[:padded_num_reqs]`` and
-            applies the LM head inline. Keeping the gather and projection in
-            one SPMD executable removes the per-token dispatch / host
-            materialization that a split path would incur.
-            """
+        ):
             with self.model.mesh:
                 with jax.named_scope("easydel/esurge/spmd_model_step"):
                     if flat_state_args:
@@ -3357,7 +5001,7 @@ class ModelStepExecutor:
                             output = model(
                                 **model_inputs,
                                 position_ids=position_ids,
-                                past_key_values=kv_pages,
+                                past_key_values=kv_pages_obj,
                                 cache_metadata=cache_metadata,
                                 apply_lm_head=False,
                                 **external_inputs,
@@ -3458,12 +5102,92 @@ class ModelStepExecutor:
                         returned_hidden_states = gathered_hidden_states
                     else:
                         returned_hidden_states = jnp.zeros((1, 1), dtype=hidden_states.dtype)
-                    return ModelStepOutputs(
-                        kv_pages=output.past_key_values,
-                        hidden_states=returned_hidden_states,
-                        logits=logits,
-                        greedy_tokens=greedy_tokens,
+                    return output.past_key_values, returned_hidden_states, logits, greedy_tokens
+
+        if flat_kv_args and kv_readonly_indices:
+            total_kv_leaves = len(kv_active_indices) + len(kv_readonly_indices)
+
+            @jax.jit(**jit_kwargs)
+            def _model_step_ro(
+                graphdef,
+                graphstate,
+                graphother,
+                active_kv_leaves,
+                readonly_kv_leaves,
+                metadata: BatchMetadata,
+                padded_num_reqs: int,
+            ):
+                """Fused SPMD model step with readonly KV sidecar leaves split from donated args."""
+                merged_in: list[tp.Any] = [None] * total_kv_leaves
+                for idx, leaf in zip(kv_active_indices, active_kv_leaves, strict=True):
+                    merged_in[idx] = leaf
+                for idx, leaf in zip(kv_readonly_indices, readonly_kv_leaves, strict=True):
+                    merged_in[idx] = leaf
+                kv_pages_obj = jax.tree_util.tree_unflatten(kv_pages_treedef, merged_in)
+                out_kv, returned_hidden_states, logits, greedy_tokens = _run_model_step_body(
+                    graphdef, graphstate, graphother, kv_pages_obj, metadata, padded_num_reqs
+                )
+                out_kv_leaves, out_kv_treedef = jax.tree_util.tree_flatten(out_kv)
+                if out_kv_treedef != kv_pages_treedef:
+                    raise ValueError(
+                        "Model step returned a past_key_values PyTree structure different from its "
+                        "input kv_pages template."
                     )
+                for ro_idx, ro_in_leaf in zip(kv_readonly_indices, readonly_kv_leaves, strict=True):
+                    if out_kv_leaves[ro_idx] is not ro_in_leaf:
+                        raise _ReadonlyKvMutatedError(
+                            f"KV sidecar leaf at index {ro_idx} was mutated during model forward."
+                        )
+                return (
+                    tuple(out_kv_leaves[i] for i in kv_active_indices),
+                    returned_hidden_states,
+                    logits,
+                    greedy_tokens,
+                )
+
+            return _model_step_ro
+
+        @jax.jit(**jit_kwargs)
+        def _model_step(
+            graphdef,
+            graphstate,
+            graphother,
+            kv_pages: HybridCache | RaggedPagesCache | UnifiedAttentionCache,
+            metadata: BatchMetadata,
+            padded_num_reqs: int,
+        ) -> ModelStepOutputs:
+            """Fused SPMD backbone + LM-head step compiled per token/request bucket.
+
+            The same transformer forward as :func:`_backbone_step`, but instead
+            of returning the raw hidden states it gathers the per-request last-
+            token rows via ``metadata.logits_indices[:padded_num_reqs]`` and
+            applies the LM head inline. Keeping the gather and projection in
+            one SPMD executable removes the per-token dispatch / host
+            materialization that a split path would incur.
+            """
+            kv_pages_obj = jax.tree_util.tree_unflatten(kv_pages_treedef, kv_pages) if flat_kv_args else kv_pages
+            out_kv, returned_hidden_states, logits, greedy_tokens = _run_model_step_body(
+                graphdef, graphstate, graphother, kv_pages_obj, metadata, padded_num_reqs
+            )
+            if flat_kv_args:
+                out_kv_leaves, out_kv_treedef = jax.tree_util.tree_flatten(out_kv)
+                if out_kv_treedef != kv_pages_treedef:
+                    raise ValueError(
+                        "Model step returned a past_key_values PyTree structure different from its "
+                        "input kv_pages template."
+                    )
+                return (
+                    tuple(out_kv_leaves),
+                    returned_hidden_states,
+                    logits,
+                    greedy_tokens,
+                )
+            return ModelStepOutputs(
+                kv_pages=out_kv,
+                hidden_states=returned_hidden_states,
+                logits=logits,
+                greedy_tokens=greedy_tokens,
+            )
 
         return _model_step
 

@@ -103,6 +103,8 @@ def packed_segment_ids_from_mask_info(mask_info: MaskInfo | None, target_length:
     """Return normalized packed segment ids from ``MaskInfo`` when present."""
     if mask_info is None:
         return None
+    if getattr(mask_info, "all_valid", False):
+        return None
     q_segment_ids = getattr(mask_info, "_q_segment_ids", None)
     if q_segment_ids is None:
         return None

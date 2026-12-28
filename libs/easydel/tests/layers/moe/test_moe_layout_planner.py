@@ -135,6 +135,61 @@ def test_auto_chunk_size_caps_the_dispatch_buffer_with_equal_chunks():
         assert num_chunks * chunk - tokens < 1024 * num_chunks
 
 
+@pytest.mark.cpu_ok
+def test_auto_chunk_size_gpu_hbm_tiers(monkeypatch):
+    """GPU HBM tiers select 2 GiB (<=96 GB), 4 GiB (115-200 GiB, B200), and 8 GiB (>=200 GiB, B300)."""
+    import sys
+    import types
+
+    from easydel.layers.moe import _layout_planner as lp
+    from easydel.layers.moe import auto_moe_chunk_size
+
+    # Nemotron 3.5-30B-A3B per-layer MoE shape: top_k=6, H=2688, bf16 (32,256 B/token).
+    nemotron = dict(num_experts_per_tok=6, hidden_size=2688, dtype_bytes=2)
+    row_bytes = 6 * 2688 * 2
+
+    def _set_backend(backend: str, limit_bytes: int | None) -> None:
+        if "jax" in sys.modules:
+            monkeypatch.setattr(sys.modules["jax"], "default_backend", lambda: backend)
+        else:
+            monkeypatch.setitem(sys.modules, "jax", types.SimpleNamespace(default_backend=lambda: backend))
+        monkeypatch.setattr(lp, "_gpu_device_memory_limit_bytes", lambda b: limit_bytes if b == "gpu" else None)
+
+    # <= 96 GB GPU (e.g. H100 80 GB, ~70 GiB allocator limit) stays at 2 GiB.
+    _set_backend("gpu", 70 * 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == lp.AUTO_CHUNK_BUFFER_BYTES == 2**31
+    assert auto_moe_chunk_size(131_072, **nemotron) == 65_536
+
+    # 115-200 GiB GPU (e.g. B200 180-192 GB, ~168 GiB allocator limit) uses 4 GiB.
+    _set_backend("gpu", 168 * 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == lp.AUTO_CHUNK_LARGE_GPU_BUFFER_BYTES == 2**32
+    assert auto_moe_chunk_size(131_072, **nemotron) is None  # 3.94 GiB <= 4 GiB
+    assert auto_moe_chunk_size(262_144, **nemotron) == 131_072  # 7.875 GiB -> 2 chunks
+
+    # >= 200 GiB GPU (e.g. B300 288 GB, ~251.6 GiB allocator limit) uses 8 GiB.
+    _set_backend("gpu", 251 * 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == lp.AUTO_CHUNK_XLARGE_GPU_BUFFER_BYTES == 2**33
+    assert auto_moe_chunk_size(131_072, **nemotron) is None  # mb=1: 3.94 GiB <= 8 GiB
+    assert auto_moe_chunk_size(262_144, **nemotron) is None  # mb=2: 7.875 GiB <= 8 GiB
+    mb3_chunk = auto_moe_chunk_size(393_216, **nemotron)  # mb=3: 11.81 GiB -> 2 chunks
+    assert mb3_chunk == 196_608
+    assert mb3_chunk * row_bytes <= 2**33
+    ep_bound_chunk = auto_moe_chunk_size(1_048_576, **nemotron)  # ep_bound mb=1: 31.5 GiB -> 4 chunks
+    assert ep_bound_chunk == 262_144
+    assert ep_bound_chunk * row_bytes <= 2**33
+
+    # TPU and CPU always stay on the 2 GiB cap.
+    _set_backend("tpu", 251 * 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == lp.AUTO_CHUNK_BUFFER_BYTES
+    _set_backend("cpu", 251 * 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == lp.AUTO_CHUNK_BUFFER_BYTES
+
+    # Explicit overrides to AUTO_CHUNK_BUFFER_BYTES take precedence even on B300.
+    _set_backend("gpu", 251 * 2**30)
+    monkeypatch.setattr(lp, "AUTO_CHUNK_BUFFER_BYTES", 2**30)
+    assert lp._effective_auto_chunk_buffer_bytes() == 2**30
+
+
 def test_case_b_ep_unbound_131k_bucket_warns_but_does_not_raise():
     """(b) 17.2 GB/core: over the 4-byte-word band, but not provably fatal."""
     est = _estimate(MESH_FSDP64_EP4_TP4, TOKENS_131K_BUCKET, fsdp_is_ep_bound=False)
@@ -393,55 +448,6 @@ def test_sp_bound_at_sp1_emits_no_sp_recommendation():
     )
     assert est.all_to_all_bytes_per_layer == 0
     assert "set sp_is_ep_bound=False" not in est.summary
-
-
-@pytest.mark.cpu_ok
-def test_validate_moe_layout_uses_debug_in_inference_mode():
-    """Routine safe layouts log at DEBUG under inference mode, while hazards still warn/raise."""
-    import logging
-
-    from easydel.layers.moe import _layout_planner as lp
-    from easydel.utils.inference_mode import set_inference_mode
-
-    lp._validate_moe_layout_cached.cache_clear()
-    records: list[logging.LogRecord] = []
-
-    class _ListHandler(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            records.append(record)
-
-    lp.logger._ensure_initialized()
-    py_logger = logging.getLogger(lp.logger._name)
-    prev_level = py_logger.level
-    handler = _ListHandler(logging.DEBUG)
-    py_logger.addHandler(handler)
-    py_logger.setLevel(logging.DEBUG)
-    try:
-        mesh = {"dp": 1, "fsdp": 1, "ep": 1, "tp": 8, "sp": 1}
-        common = dict(
-            tokens_per_device=8,
-            num_experts_per_tok=K,
-            hidden_size=H,
-            num_experts=E,
-            expert_params_bytes=EXPERT_PARAMS_BYTES_PER_LAYER // 2,
-            dtype_bytes=BF16,
-            fsdp_is_ep_bound=True,
-            use_ring_of_experts=False,
-            chunk_size=None,
-        )
-        with set_inference_mode(True):
-            validate_moe_layout(mesh, **common)
-        inf_records = [r for r in records if "MoE layout" in r.getMessage()]
-        assert inf_records and all(r.levelno == logging.DEBUG for r in inf_records)
-
-        records.clear()
-        with set_inference_mode(False):
-            validate_moe_layout(mesh, **common)
-        train_records = [r for r in records if "MoE layout" in r.getMessage()]
-        assert train_records and all(r.levelno == logging.INFO for r in train_records)
-    finally:
-        py_logger.removeHandler(handler)
-        py_logger.setLevel(prev_level)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ from spectrax import apply_logical_sharding, common_types, nn
 
 from easydel.caching import (
     HybridCache,
+    MLARaggedPagesCacheView,
     OperationsMetadata,
     RaggedPagesCache,
     RaggedPagesCacheView,
@@ -752,12 +753,21 @@ class GlmMoeDsaModel(_GlmMoeDsaIndexerCacheMixin, EasyDeLBaseModule):
                 f"Maximum Position Embedding Reached: {sequence_length} > {self.config.max_position_embeddings}."
             )
 
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info,
-            input_ids=input_ids,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+        input_views = past_key_values.views if past_key_values is not None else None
+        is_ragged_serving = (
+            mask_info is None
+            and position_ids is not None
+            and input_views is not None
+            and any(v is not None for v in input_views)
+            and all(v is None or isinstance(v, MLARaggedPagesCacheView) for v in input_views)
         )
+        if not is_ragged_serving:
+            mask_info = MaskInfo.dynamic_init(
+                mask_info=mask_info,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+            )
 
         if position_ids is None:
             position_ids = mask_info.q_position_ids
@@ -1043,6 +1053,11 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
         if is_mla_ragged:
             # Post-RoPE indexer keys live in pages sharing the KV page table, so the serving
             # path scores each request's real history and attends through the sparse MLA op.
+            # When the padded per-request page capacity never exceeds ``index_topk`` (and no
+            # layer relies on shared-indexer carry), top-k selection is mathematically vacuous
+            # and omitting indexer pages saves HBM and step-state leaves while attending densely.
+            max_paged_len = ((int(max_length) + int(page_size) - 1) // int(page_size)) * int(page_size)
+            needs_indexer_pages = max_paged_len > int(self.config.index_topk) or "shared" in self.config.indexer_types
             return self._create_mla_ragged_page_cache_config(
                 max_length=max_length,
                 page_size=page_size,
@@ -1050,8 +1065,10 @@ class GlmMoeDsaForCausalLM(_GlmMoeDsaIndexerCacheMixin, BaseCausalLMModule[GlmMo
                 hbm_utilization=hbm_utilization,
                 dtype=dtype,
                 reserved_bytes_per_device=reserved_bytes_per_device,
-                indexer_page_kwargs=dict(
-                    indexer_key_dim=int(self.config.index_head_dim), indexer_gate_dim=0, indexer_kpool=1
+                indexer_page_kwargs=(
+                    dict(indexer_key_dim=int(self.config.index_head_dim), indexer_gate_dim=0, indexer_kpool=1)
+                    if needs_indexer_pages
+                    else None
                 ),
             )
 

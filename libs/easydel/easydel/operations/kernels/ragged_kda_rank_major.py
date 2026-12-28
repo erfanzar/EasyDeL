@@ -63,6 +63,7 @@ def kda_ragged_rows_rank_major_forward(
     state_indices: Array | None = None,
     flat_forward: Callable[..., tuple[Array, KDACacheView]] = kda_ragged_rows_forward,
     head_axis: str | tuple[str, ...] | None = None,
+    fused_decode: bool | None = None,
 ) -> tuple[Float[Array, "dp tokens_per_rank num_heads d_state"], KDACacheView]:
     """:func:`kda_rows_forward` for eSurge rank-major SPMD data parallelism."""
     if query_start_loc.ndim != 2:
@@ -111,6 +112,7 @@ def kda_ragged_rows_rank_major_forward(
         head_axis = None
     local_metadata = _meshless_metadata(metadata)
     view_metadata, layer_index = cache_view.metadata, cache_view.layer_index
+    use_fused_decode = (jax.default_backend() == "gpu") if fused_decode is None else bool(fused_decode)
 
     def rank_body(q, k, v, b, g, kernels, rank_pools, qsl, *rank_rows):
         rows_iter = iter(rank_rows)
@@ -142,6 +144,7 @@ def kda_ragged_rows_rank_major_forward(
             decay_lower_bound=decay_lower_bound,
             precision=precision,
             state_indices=rank_slots,
+            fused_decode=use_fused_decode,
         )
         return out, (new_view.q_conv_state, new_view.k_conv_state, new_view.v_conv_state, new_view.recurrent_state)
 

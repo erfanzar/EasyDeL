@@ -295,22 +295,46 @@ class BlockTopKIndexer(BaseIndexer):
         Returns:
             Float32 scores in logical block order ``[tokens, blocks]``.
 
-        Heads accumulate sequentially; the dense path deliberately retains its
-        own reduction order.
+        Heads accumulate sequentially on TPU to avoid ``[tokens, heads, physical_blocks]``
+        memory blowups; on GPU, vectorized head chunks (capped at 32 MiB fp32) avoid
+        ``fori_loop`` ``WhileThunk`` D2H host syncs while preserving exact fp32 math.
         """
         q_score = q.astype(jnp.float32)
         k_score = physical_keys.astype(jnp.float32)
+        precision = getattr(self, "precision", None)
 
-        def score_head(head, accum):
-            head_scores = jnp.einsum("td,pd->tp", q_score[:, head], k_score, precision=getattr(self, "precision", None))
-            return accum + jax.nn.relu(head_scores)
+        if jax.default_backend() == "gpu" and self.index_n_heads <= 64:
+            tokens = int(q.shape[0])
+            heads = int(self.index_n_heads)
+            phys_blocks = int(physical_keys.shape[0])
+            max_elems = 8_388_608
+            per_head_elems = max(1, tokens * phys_blocks)
+            head_chunk = max(1, min(heads, max_elems // per_head_elems))
+            if head_chunk >= heads:
+                head_scores = jnp.einsum("thd,pd->thp", q_score, k_score, precision=precision)
+                physical_scores = jnp.sum(jax.nn.relu(head_scores), axis=1)
+            else:
+                physical_scores = jnp.zeros((tokens, phys_blocks), dtype=jnp.float32)
+                for h0 in range(0, heads, head_chunk):
+                    h1 = min(h0 + head_chunk, heads)
+                    if h1 - h0 == 1:
+                        chunk_scores = jnp.einsum("td,pd->tp", q_score[:, h0], k_score, precision=precision)
+                        physical_scores = physical_scores + jax.nn.relu(chunk_scores)
+                    else:
+                        chunk_scores = jnp.einsum("thd,pd->thp", q_score[:, h0:h1, :], k_score, precision=precision)
+                        physical_scores = physical_scores + jnp.sum(jax.nn.relu(chunk_scores), axis=1)
+        else:
 
-        physical_scores = jax.lax.fori_loop(
-            0,
-            self.index_n_heads,
-            score_head,
-            jnp.zeros((q.shape[0], physical_keys.shape[0]), dtype=jnp.float32),
-        )
+            def score_head(head, accum):
+                head_scores = jnp.einsum("td,pd->tp", q_score[:, head], k_score, precision=precision)
+                return accum + jax.nn.relu(head_scores)
+
+            physical_scores = jax.lax.fori_loop(
+                0,
+                self.index_n_heads,
+                score_head,
+                jnp.zeros((q.shape[0], physical_keys.shape[0]), dtype=jnp.float32),
+            )
         scores = jnp.take_along_axis(physical_scores, physical_block, axis=1)
         return scores / math.sqrt(self.index_head_dim)
 
@@ -1027,9 +1051,14 @@ class BlockTopKIndexer(BaseIndexer):
 
         # Before the live prefix exceeds the token budget, QSA selection is
         # vacuous: every complete block plus the open tail is retained. Avoid
-        # scoring and top-k ranking the full max-context block buffer.
-        all_within_budget = jnp.all(jnp.maximum(rel + 1, 0) <= self.token_budget)
-        selected = jax.lax.cond(all_within_budget, select_all_blocks, rank_blocks, operand=None)
+        # scoring and top-k ranking the full max-context block buffer. When the
+        # allocated key buffer itself fits within token_budget, bypass lax.cond
+        # statically to avoid GPU ConditionalThunk D2H syncs.
+        if int(key_buffer.shape[1]) <= int(self.token_budget):
+            selected = select_all_blocks(None)
+        else:
+            all_within_budget = jnp.all(jnp.maximum(rel + 1, 0) <= self.token_budget)
+            selected = jax.lax.cond(all_within_budget, select_all_blocks, rank_blocks, operand=None)
         return selected, block_keys, blocks_complete
 
     def build_mask(

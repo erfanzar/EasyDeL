@@ -153,3 +153,60 @@ def test_auto_environment_emits_reduce_scatter_flag_once(monkeypatch):
         _linkup._apply_auto_environment()
         flags = _linkup._os.environ["XLA_FLAGS"].split()
     assert flags.count("--xla_gpu_enable_reduce_scatter_combine_by_dim=false") == 1
+
+
+def test_auto_environment_skips_gpu_flags_on_tpu_and_preserves_user_overrides(monkeypatch):
+    # TPU host: must not receive GPU XLA flags, collective-permute-motion disable, or NCCL overrides.
+    with monkeypatch.context() as context:
+        env = {
+            "EASYDEL_AUTO": "1",
+            "EASYDEL_TARGETED_TPU_GENERATION": "v5e",
+            "XLA_FLAGS": "--user_tpu_flag=1",
+        }
+        context.setattr(_linkup._os, "environ", env)
+        _linkup._apply_auto_environment()
+        assert env["XLA_FLAGS"] == "--user_tpu_flag=1"
+        assert "NCCL_PROTO" not in env
+        assert "CACHE_TRITON_KERNELS" not in env
+
+    # GPU host: applies defaults without clobbering explicit user XLA_FLAGS / NCCL / Triton cache settings.
+    with monkeypatch.context() as context:
+        env = {
+            "EASYDEL_AUTO": "1",
+            "EASYDEL_TARGETED_TPU_GENERATION": "none",
+            "JAX_PLATFORMS": "cuda,cpu",
+            "XLA_FLAGS": (
+                "--xla_gpu_all_gather_combine_threshold_bytes=1024 "
+                "--xla_gpu_enable_triton_gemm=true "
+                "--xla_disable_hlo_passes=custom-pass"
+            ),
+            "NCCL_PROTO": "SIMPLE",
+            "CACHE_TRITON_KERNELS": "0",
+        }
+        context.setattr(_linkup._os, "environ", env)
+        _linkup._apply_auto_environment()
+        flags = env["XLA_FLAGS"].split()
+        assert "--xla_gpu_all_gather_combine_threshold_bytes=1024" in flags
+        assert "--xla_gpu_all_gather_combine_threshold_bytes=268435456" not in flags
+        assert "--xla_gpu_enable_triton_gemm=true" in flags
+        assert "--xla_gpu_enable_triton_gemm=false" not in flags
+        assert "--xla_disable_hlo_passes=custom-pass" in flags
+        assert "--xla_disable_hlo_passes=collective-permute-motion" not in flags
+        assert any(f.startswith("--xla_gpu_enable_command_buffer=FUSION,") for f in flags)
+        assert env["NCCL_PROTO"] == "SIMPLE"
+        assert env["CACHE_TRITON_KERNELS"] == "0"
+
+    # GPU host with empty XLA_FLAGS gets collective-permute-motion and NCCL defaults.
+    with monkeypatch.context() as context:
+        env = {
+            "EASYDEL_AUTO": "1",
+            "EASYDEL_TARGETED_TPU_GENERATION": "none",
+            "JAX_PLATFORMS": "cuda,cpu",
+            "XLA_FLAGS": "",
+        }
+        context.setattr(_linkup._os, "environ", env)
+        _linkup._apply_auto_environment()
+        flags = env["XLA_FLAGS"].split()
+        assert "--xla_disable_hlo_passes=collective-permute-motion" in flags
+        assert env["CACHE_TRITON_KERNELS"] == "1"
+        assert env["NCCL_PROTO"] == "SIMPLE,LL,LL128"

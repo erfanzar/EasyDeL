@@ -288,7 +288,14 @@ def per_device_hbm_budget_bytes(
             usable = max(0, int(free * float(util)) - safety_margin)
             largest_free = s.get("largest_free_block_bytes")
             if largest_free is not None:
-                block = max(0, int(max(0, int(largest_free) - reserved) * float(util)) - safety_margin)
+                effective_largest_free = int(largest_free)
+                pool_bytes = s.get("pool_bytes")
+                if pool_bytes is not None and 0 <= int(pool_bytes) < int(limit):
+                    # Under dynamic GPU BFC growth (e.g. XLA_PYTHON_CLIENT_PREALLOCATE=false),
+                    # largest_free_block_bytes only reflects free chunks inside the currently
+                    # mapped pool arena (pool_bytes) and excludes unmapped device headroom.
+                    effective_largest_free = max(effective_largest_free, int(limit) - int(pool_bytes))
+                block = max(0, int(max(0, effective_largest_free - reserved) * float(util)) - safety_margin)
                 usable = (
                     min(usable, int(block / share)) if (share < 1.0 and block * 5 < usable * 4) else min(usable, block)
                 )

@@ -48,11 +48,12 @@ re-replicated and the output keeps the input's row sharding.
 
 from __future__ import annotations
 
+import math
 import typing as tp
 
 import jax
 import spectrax as spx
-from ejkernel.modules import resolve_mlp_combine
+from ejkernel.modules import direct_moe_decode, direct_moe_decode_tilelang_available, resolve_mlp_combine
 from ejkernel.modules.operations.fused_mlp import resolve_dense_sharded_plan
 from jax import numpy as jnp
 from jax.ad_checkpoint import checkpoint_name
@@ -147,6 +148,12 @@ _NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
         EasyDeLGradientCheckPointers.ATTN_LMHEAD_NOTSAVEABLE,
         EasyDeLGradientCheckPointers.MLP_LMHEAD_NOTSAVEABLE,
         EasyDeLGradientCheckPointers.SAVE_FROM_BOTH_POLICIES,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_FWD,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_FWD,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_FWD,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_PROJ_FWD,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_INPROJ_MOE_FWD,
+        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_DOWN_FWD,
     )
 )
 
@@ -521,6 +528,134 @@ def _legacy_composition(
     return checkpoint_name(down_proj(gate * up), "mlp_down")
 
 
+def _try_gpu_gated_direct_decode(
+    mlp,
+    config: EasyDeLBaseConfig,
+    hidden_states: jax.Array,
+    *,
+    activations_in_float32: bool = False,
+) -> jax.Array | None:
+    """Dispatch tiny-batch (``1 <= T <= 2``) GPU inference gated MLPs to TileLang ``direct_moe_decode`` (E=1, K=1).
+
+    Replaces XLA's ~1.8 TB/s ``input_reduce_fusion`` GEMV lowering on dense and
+    shared-expert gated MLPs (DeepSeek, Qwen, GLM-5, Kimi — including
+    ``clamped_swiglu``) with a ~6 TB/s Blackwell-tuned split-K TileLang GEMV
+    kernel; for ``T >= 4`` cuBLAS Tensor-Core GEMM reads weights once and wins.
+    """
+    del activations_in_float32  # direct_moe_decode always computes activation in fp32
+    if (
+        not is_inference_mode()
+        or jax.default_backend() != "gpu"
+        or hidden_states.ndim < 2
+        or check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        or _mlp_is_batch_or_jvp_tracer(hidden_states)
+    ):
+        return None
+
+    num_tokens = math.prod(int(d) for d in hidden_states.shape[:-1])
+    if not (1 <= num_tokens <= 2):
+        return None
+
+    act_limit: float | None = None
+    declared = _declared_combine(mlp)
+    if declared is not None:
+        decl_name, decl_params = declared
+        if decl_name == "clamped_swiglu" and len(decl_params) == 1:
+            limit_f = float(decl_params[0])
+            if math.isfinite(limit_f) and limit_f > 0.0:
+                direct_act = "clamped_swiglu"
+                act_limit = limit_f
+            else:
+                return None
+        else:
+            return None
+    else:
+        act = _act_name(config, mlp)
+        if act == "silu":
+            direct_act = "swiglu"
+        elif act == "gelu_tanh":
+            direct_act = "geglu"
+        else:
+            return None
+
+    gate_up_proj = getattr(mlp, getattr(mlp, "_gate_up_proj_name", "gate_up_proj"), None)
+    down_proj = getattr(mlp, getattr(mlp, "_down_proj_name", "down_proj"), None)
+    if gate_up_proj is None or down_proj is None:
+        return None
+    if isinstance(gate_up_proj, ParallelLinearQuantized) or isinstance(down_proj, ParallelLinearQuantized):
+        return None
+    if any(spx.quantization.rule_for(proj, "dot_general") is not None for proj in (gate_up_proj, down_proj)):
+        return None
+    if getattr(gate_up_proj, "lora_a", None) is not None or getattr(down_proj, "lora_a", None) is not None:
+        return None
+    if getattr(gate_up_proj, "quant_config", None) is not None or getattr(down_proj, "quant_config", None) is not None:
+        return None
+    if getattr(gate_up_proj, "output_scale", 1.0) != 1.0 or getattr(down_proj, "output_scale", 1.0) != 1.0:
+        return None
+    if getattr(gate_up_proj, "scale", None) is not None or getattr(down_proj, "scale", None) is not None:
+        return None
+
+    wf_param = getattr(gate_up_proj, "weight", None)
+    if wf_param is None:
+        wf_param = getattr(gate_up_proj, "kernel", None)
+    wd_param = getattr(down_proj, "weight", None)
+    if wd_param is None:
+        wd_param = getattr(down_proj, "kernel", None)
+    if wf_param is None or wd_param is None:
+        return None
+    wf = getattr(wf_param, "value", wf_param)
+    wd = getattr(wd_param, "value", wd_param)
+    if not isinstance(wf, jax.Array) or not isinstance(wd, jax.Array):
+        return None
+    if tensor_parallel_size(config, arr=wf) > 1:
+        return None
+    hidden_dim = int(hidden_states.shape[-1])
+    if wf.ndim != 2 or wd.ndim != 2:
+        return None
+    if int(wf.shape[0]) != hidden_dim or int(wd.shape[1]) != hidden_dim or int(wf.shape[1]) != 2 * int(wd.shape[0]):
+        return None
+
+    supported = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
+    if (
+        jnp.dtype(hidden_states.dtype) not in supported
+        or jnp.dtype(wf.dtype) not in supported
+        or jnp.dtype(wd.dtype) not in supported
+    ):
+        return None
+    if _mlp_is_batch_or_jvp_tracer(hidden_states, wf, wd) or _mlp_is_multi_device_sharded(
+        hidden_states, wf, wd, config=config
+    ):
+        return None
+    if not direct_moe_decode_tilelang_available():
+        return None
+
+    gu_b_param = getattr(gate_up_proj, "bias", None)
+    dn_b_param = getattr(down_proj, "bias", None)
+    gu_b = None if gu_b_param is None else getattr(gu_b_param, "value", gu_b_param)
+    dn_b = None if dn_b_param is None else getattr(dn_b_param, "value", dn_b_param)
+    if (gu_b is not None and not isinstance(gu_b, jax.Array)) or (dn_b is not None and not isinstance(dn_b, jax.Array)):
+        return None
+
+    compute_dtype = getattr(mlp, "dtype", None) or hidden_states.dtype
+    x2d = hidden_states.reshape(num_tokens, hidden_dim).astype(compute_dtype)
+    topk_ids = jnp.zeros((num_tokens, 1), dtype=jnp.int32)
+    topk_weights = jnp.ones((num_tokens, 1), dtype=jnp.float32)
+    out2d = direct_moe_decode(
+        x2d,
+        topk_ids,
+        topk_weights,
+        wf[None, :, :].astype(compute_dtype),
+        wd[None, :, :].astype(compute_dtype),
+        activation=direct_act,
+        act_limit=act_limit,
+        w_up_bias=None if gu_b is None else gu_b[None, :].astype(compute_dtype),
+        w_down_bias=None if dn_b is None else dn_b[None, :].astype(compute_dtype),
+        transpose_weights=False,
+        platform="tilelang",
+    )
+    return out2d.reshape(hidden_states.shape)
+
+
 def gated_mlp_forward(
     mlp,
     hidden_states: jax.Array,
@@ -597,6 +732,16 @@ def gated_mlp_forward(
             out2d = _quantized_fused_call(mlp, config, x2d)
         if out2d is not None:
             out = checkpoint_name(out2d.reshape(*lead, out2d.shape[-1]), "mlp_down")
+
+    if out is None and inference and config.use_fused_mlp:
+        direct_out = _try_gpu_gated_direct_decode(
+            mlp,
+            config,
+            hidden_states,
+            activations_in_float32=activations_in_float32,
+        )
+        if direct_out is not None:
+            out = checkpoint_name(direct_out, "mlp_down")
 
     if out is None:
         out = _legacy_composition(
@@ -843,6 +988,74 @@ class GatedMLP(spx.Module):
         return gated_mlp_forward(self, hidden_states, dropout=getattr(self, "dropout", None))
 
 
+def _canonical_ungated_direct_act(name: str | None) -> str | None:
+    """Map EasyDeL activation names to ``direct_moe_decode`` canonical ungated names."""
+    if not isinstance(name, str):
+        return None
+    low = name.strip().lower()
+    if low in ("relu2", "relu_squared", "squared_relu"):
+        return "relu2"
+    if low in ("silu", "swish"):
+        return "silu"
+    if low in ("gelu_new", "gelu_pytorch_tanh", "gelu_approx"):
+        return "gelu"
+    return None
+
+
+def _mlp_is_batch_or_jvp_tracer(*arrays: jax.Array | None) -> bool:
+    """Return True when any operand is inside ``jax.vmap`` or forward-mode ``jax.jvp``."""
+    from jax._src.interpreters import ad, batching
+
+    return any(isinstance(arr, (batching.BatchTracer, ad.JVPTracer)) for arr in arrays if arr is not None)
+
+
+def _mlp_is_multi_device_sharded(*arrays: jax.Array | None, config: tp.Any = None) -> bool:
+    """Return True if any array, tracer, or active non-manual mesh spans >1 device."""
+    ambient = jax.sharding.get_abstract_mesh()
+    in_full_manual = (
+        not ambient.empty
+        and bool(ambient.manual_axes)
+        and not any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+    )
+    if not in_full_manual:
+        if not ambient.empty and int(getattr(ambient, "size", 1)) > 1:
+            return True
+        stage_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+        if stage_mesh is not None and int(getattr(stage_mesh, "size", 1)) > 1:
+            return True
+        cfg_mesh = getattr(config, "mesh", None) if config is not None else None
+        if cfg_mesh is not None:
+            raw_mesh = getattr(cfg_mesh, "jax_mesh", cfg_mesh)
+            if int(getattr(raw_mesh, "size", 1)) > 1:
+                return True
+    for arr in arrays:
+        if arr is None:
+            continue
+        sharding = getattr(arr, "sharding", None)
+        if sharding is None:
+            sharding = getattr(getattr(arr, "aval", None), "sharding", None)
+        if sharding is None:
+            continue
+        mesh = getattr(sharding, "mesh", None)
+        mesh_size = getattr(mesh, "size", None)
+        if mesh_size is not None:
+            if int(mesh_size) > 1:
+                return True
+            continue
+        num_devices = getattr(sharding, "num_devices", None)
+        if num_devices is not None:
+            if int(num_devices) > 1:
+                return True
+            continue
+        try:
+            device_set = getattr(sharding, "device_set", None)
+        except ValueError:
+            device_set = None
+        if device_set is not None and len(device_set) > 1:
+            return True
+    return False
+
+
 class UngatedMLP(spx.Module):
     """Shared ungated two-layer feed-forward block (``down_proj(act_fn(up_proj(x)))``).
 
@@ -1008,8 +1221,111 @@ class UngatedMLP(spx.Module):
         if dropout_rate is not None:
             setattr(self, self._dropout_attr_name, spx.nn.Dropout(rate=dropout_rate, rngs=rngs))
 
-        resolved_act = act_fn if act_fn is not None else ACT2FN[hidden_act or getattr(config, self._hidden_act_attr)]
+        resolved_act_name = hidden_act or getattr(config, self._hidden_act_attr, None)
+        resolved_act = act_fn if act_fn is not None else ACT2FN[resolved_act_name]
         setattr(self, self._act_attr_name, resolved_act)
+        self._direct_decode_act: str | None = (
+            _canonical_ungated_direct_act(resolved_act_name) if act_fn is None else None
+        )
+        self._direct_decode_scale = scale
+
+    def _try_gpu_direct_decode(self, hidden_states: jax.Array) -> jax.Array | None:
+        """Dispatch tiny-batch (``1 <= T <= 2``) GPU inference to TileLang ``direct_moe_decode`` (E=1, K=1).
+
+        Avoids XLA's slow ``input_reduce_fusion`` GEMV lowering (~1.8 TB/s) on dense and
+        shared-expert MLPs during single/pair-token decode, saturating Blackwell HBM
+        bandwidth (~5.5-6.5 TB/s); ``T >= 4`` routes to cuBLAS Tensor Cores.
+        """
+        if (
+            not is_inference_mode()
+            or not getattr(self.config, "use_fused_mlp", True)
+            or jax.default_backend() != "gpu"
+            or self._direct_decode_act is None
+            or self._direct_decode_scale is not None
+            or getattr(self, self._dropout_attr_name, None) is not None
+            or hidden_states.ndim < 2
+            or check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            or tensor_parallel_size(self.config) > 1
+            or _mlp_is_batch_or_jvp_tracer(hidden_states)
+        ):
+            return None
+
+        num_tokens = math.prod(int(d) for d in hidden_states.shape[:-1])
+        if not (1 <= num_tokens <= 2):
+            return None
+
+        up_proj = getattr(self, self._up_proj_name)
+        down_proj = getattr(self, self._down_proj_name)
+        if isinstance(up_proj, ParallelLinearQuantized) or isinstance(down_proj, ParallelLinearQuantized):
+            return None
+        if any(spx.quantization.rule_for(proj, "dot_general") is not None for proj in (up_proj, down_proj)):
+            return None
+        if getattr(up_proj, "lora_a", None) is not None or getattr(down_proj, "lora_a", None) is not None:
+            return None
+        if getattr(up_proj, "quant_config", None) is not None or getattr(down_proj, "quant_config", None) is not None:
+            return None
+        if getattr(up_proj, "output_scale", 1.0) != 1.0 or getattr(down_proj, "output_scale", 1.0) != 1.0:
+            return None
+
+        up_k_param = getattr(up_proj, "weight", None)
+        if up_k_param is None:
+            up_k_param = getattr(up_proj, "kernel", None)
+        down_k_param = getattr(down_proj, "weight", None)
+        if down_k_param is None:
+            down_k_param = getattr(down_proj, "kernel", None)
+        if up_k_param is None or down_k_param is None:
+            return None
+        up_w = getattr(up_k_param, "value", up_k_param)
+        down_w = getattr(down_k_param, "value", down_k_param)
+        if not isinstance(up_w, jax.Array) or not isinstance(down_w, jax.Array):
+            return None
+        if up_w.ndim != 2 or down_w.ndim != 2:
+            return None
+        if int(up_w.shape[0]) != int(hidden_states.shape[-1]) or int(down_w.shape[0]) != int(up_w.shape[1]):
+            return None
+        if int(down_w.shape[1]) != int(hidden_states.shape[-1]):
+            return None
+
+        supported = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
+        if (
+            jnp.dtype(hidden_states.dtype) not in supported
+            or jnp.dtype(up_w.dtype) not in supported
+            or jnp.dtype(down_w.dtype) not in supported
+        ):
+            return None
+
+        if _mlp_is_batch_or_jvp_tracer(hidden_states, up_w, down_w) or _mlp_is_multi_device_sharded(
+            hidden_states, up_w, down_w, config=self.config
+        ):
+            return None
+        if not direct_moe_decode_tilelang_available():
+            return None
+
+        up_b_param = getattr(up_proj, "bias", None)
+        down_b_param = getattr(down_proj, "bias", None)
+        up_b = None if up_b_param is None else getattr(up_b_param, "value", up_b_param)
+        down_b = None if down_b_param is None else getattr(down_b_param, "value", down_b_param)
+        if (up_b is not None and not isinstance(up_b, jax.Array)) or (
+            down_b is not None and not isinstance(down_b, jax.Array)
+        ):
+            return None
+
+        x2d = hidden_states.reshape(num_tokens, int(hidden_states.shape[-1])).astype(self.dtype)
+        topk_ids = jnp.zeros((num_tokens, 1), dtype=jnp.int32)
+        topk_weights = jnp.ones((num_tokens, 1), dtype=jnp.float32)
+        out2d = direct_moe_decode(
+            x2d,
+            topk_ids,
+            topk_weights,
+            up_w[None, :, :].astype(self.dtype),
+            down_w[None, :, :].astype(self.dtype),
+            activation=self._direct_decode_act,
+            w_up_bias=None if up_b is None else up_b[None, :].astype(self.dtype),
+            w_down_bias=None if down_b is None else down_b[None, :].astype(self.dtype),
+            transpose_weights=False,
+            platform="tilelang",
+        )
+        return out2d.reshape(hidden_states.shape)
 
     def forward(self, hidden_states: jax.Array, deterministic: bool = True) -> jax.Array:
         """Apply ``down_proj(act_fn(up_proj(hidden_states)))`` with optional dropout.
@@ -1031,18 +1347,37 @@ class UngatedMLP(spx.Module):
                 dynamic_axes=common_types.HiddenStateSharding,
                 partition_manager=self.config.runtime_sharding_resolver,
             )
-        up = getattr(self, self._up_proj_name)(hidden_states)
-        if up_tag is not None:
-            up = checkpoint_name(up, up_tag)
-        act = getattr(self, self._act_attr_name)(up)
-        if act_tag is not None:
-            act = checkpoint_name(act, act_tag)
-        down = getattr(self, self._down_proj_name)(act)
-        if down_tag is not None:
-            down = checkpoint_name(down, down_tag)
-        dropout = getattr(self, self._dropout_attr_name, None)
-        if dropout is not None:
-            down = dropout(down)
+        direct_out = self._try_gpu_direct_decode(hidden_states)
+        if direct_out is not None:
+            down = checkpoint_name(direct_out, down_tag) if down_tag is not None else direct_out
+        else:
+            act_fn = getattr(self, self._act_attr_name)
+            # On GPU inference, EasyDeL sets ``--xla_gpu_triton_gemm_any=true``. Because cuBLASLt has no native
+            # ``relu2`` epilogue, XLA fuses ``up_proj + relu2`` (or ``relu2 + down_proj`` if only ``up`` is fenced)
+            # into a slow Triton ``gemm_fusion_dot`` (~419 us vs ~184 us cuBLAS on Blackwell B300). Fencing both
+            # sides of ``relu2`` during GPU inference keeps both dense GEMMs on cuBLASLt with zero effect on TPU,
+            # training, or activations with native cuBLASLt epilogues.
+            fence_gpu_relu2 = (
+                is_inference_mode()
+                and jax.default_backend() == "gpu"
+                and (self._direct_decode_act == "relu2" or getattr(act_fn, "__name__", None) == "relu2")
+            )
+            up = getattr(self, self._up_proj_name)(hidden_states)
+            if up_tag is not None:
+                up = checkpoint_name(up, up_tag)
+            if fence_gpu_relu2:
+                up = jax.lax.optimization_barrier(up)
+            act = act_fn(up)
+            if act_tag is not None:
+                act = checkpoint_name(act, act_tag)
+            if fence_gpu_relu2:
+                act = jax.lax.optimization_barrier(act)
+            down = getattr(self, self._down_proj_name)(act)
+            if down_tag is not None:
+                down = checkpoint_name(down, down_tag)
+            dropout = getattr(self, self._dropout_attr_name, None)
+            if dropout is not None:
+                down = dropout(down)
         if self.apply_logical_sharding_in_forward:
             down = apply_logical_sharding(
                 down,

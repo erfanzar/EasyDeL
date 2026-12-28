@@ -136,6 +136,255 @@ def _constrain_like(arr: Array, template: Array) -> Array:
     return arr
 
 
+def _packed_row_of_token_fast(
+    query_start_loc: Array,
+    token_index: Array,
+    *,
+    max_row: int | Array | None = None,
+) -> Array:
+    """Map packed token indices to request rows without ``jax.lax.while_loop`` ``WhileThunk`` stalls.
+
+    Bitwise identical to :func:`easydel.layers.compressed_window.packed_row_of_token`,
+    using ``compare_all`` on small products and ``scan_unrolled`` (``O(log R)`` unrolled
+    elementwise compares) on larger steps.
+    """
+    qsl = query_start_loc.astype(jnp.int32).reshape(-1)
+    upper = qsl.shape[0] - 2 if max_row is None else max_row
+    method = "compare_all" if int(token_index.shape[0]) * int(qsl.shape[0]) <= 16384 else "scan_unrolled"
+    rows = jnp.searchsorted(qsl, token_index, side="right", method=method).astype(jnp.int32) - 1
+    return jnp.clip(rows, 0, upper)
+
+
+def _paged_qsa_token_map_fast(
+    cache_metadata: RaggedPagesMetadata,
+    total_tokens: int,
+    num_pages: int,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Map packed current tokens to ``(row, logical, physical_page, page_offset, valid)`` without ``while_loop``."""
+    if cache_metadata.query_start_loc.ndim > 1:
+        raise NotImplementedError(
+            "Rank-major SPMD DP (query_start_loc.ndim > 1) is not yet supported for paged QSA caches."
+        )
+    qsl = cache_metadata.query_start_loc.astype(jnp.int32).reshape(-1)
+    num_rows = qsl.shape[0] - 1
+    token_idx = jnp.arange(total_tokens, dtype=jnp.int32)
+    row = _packed_row_of_token_fast(qsl, token_idx)
+    live_rows = jnp.clip(cache_metadata.num_seqs.reshape(-1)[0].astype(jnp.int32), 0, num_rows)
+    valid = token_idx < jnp.take(qsl, live_rows)
+    old_len = cache_metadata.context_lens.astype(jnp.int32)[:num_rows] - (qsl[1:] - qsl[:-1])
+    logical = jnp.take(old_len, row) + token_idx - jnp.take(qsl, row)
+    page_size = int(cache_metadata.page_size)
+    tables = cache_metadata.pages_tables.reshape(num_rows, -1)
+    physical_page = jnp.where(valid, tables[row, jnp.clip(logical // page_size, 0, tables.shape[1] - 1)], num_pages)
+    return row, logical, physical_page, logical % page_size, valid
+
+
+def _is_statically_within_budget(tables: Array, page_size: int, token_budget: int) -> bool:
+    """Return ``True`` when the page table capacity itself fits within ``token_budget``."""
+    return int(tables.shape[1]) * int(page_size) <= int(token_budget)
+
+
+# Below this packed token count on GPU inference, bypassing the per-layer
+# ``all_within_budget`` ``jax.lax.cond`` avoids 10-12 ConditionalThunk D2H
+# cuStreamSynchronize stalls per decode step while TileLang ``paged_pool_topk`` +
+# ``qsa_paged_attention`` handles in-budget sequences identically. At or above
+# this threshold (prefill buckets), the single ``lax.cond`` (<0.1 ms) lets
+# in-budget steps take ``_dense_rpa_branch`` (Q-tiled pipelined
+# ``ragged_page_attention_v3``) and skip ``paged_block_topk`` completely.
+_GPU_TILELANG_QSA_DIRECT_MAX_TOKENS: tp.Final[int] = 256
+
+
+def _gpu_tilelang_qsa_direct_enabled() -> bool:
+    """Return ``True`` when GPU inference should bypass the per-layer ``all_within_budget`` ``lax.cond``."""
+    from easydel.utils.helpers import check_bool_flag
+    from easydel.utils.inference_mode import is_inference_mode
+
+    if (
+        not is_inference_mode()
+        or jax.default_backend() not in ("gpu", "cuda")
+        or check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+    ):
+        return False
+    try:
+        from ejkernel.callib import has_tilelang_ffi_support
+    except Exception:
+        return False
+    return bool(has_tilelang_ffi_support())
+
+
+def _array_named_sharding(arr: Array) -> jax.sharding.NamedSharding | None:
+    """Return an array or tracer's ``NamedSharding`` when available."""
+    sharding = getattr(arr, "sharding", None)
+    if isinstance(sharding, jax.sharding.NamedSharding) and not sharding.mesh.empty:
+        return sharding
+    aval = getattr(arr, "aval", None)
+    aval_sharding = getattr(aval, "sharding", None)
+    if isinstance(aval_sharding, jax.sharding.NamedSharding) and not aval_sharding.mesh.empty:
+        return aval_sharding
+    return None
+
+
+def _spec_axis_size(mesh: jax.sharding.Mesh, axis: tp.Any) -> int:
+    """Return total shard factor for one PartitionSpec entry on ``mesh``."""
+    if axis is None:
+        return 1
+    names = axis if isinstance(axis, tuple) else (axis,)
+    size = 1
+    for name in names:
+        if name in mesh.shape:
+            size *= int(mesh.shape[name])
+    return size
+
+
+def _try_qsa_paged_attention_tilelang(
+    *,
+    queries: Array,
+    kv_pages: Array,
+    tables: Array,
+    block_ids: Array,
+    req: Array,
+    logical: Array,
+    valid: Array,
+    compress_ratio: int,
+    softmax_scale: float,
+    pair_in_head_dim: bool,
+    k_headdim: int,
+    kv_heads: int,
+    precision: jax.lax.PrecisionLike,
+) -> Array | None:
+    """Dispatch QSA block-aligned paged gather attention to TileLang on NVIDIA GPU when safe.
+
+    Returns ``None`` on non-GPU backends, when TileLang FFI is unavailable, or when
+    multi-device sharding is incompatible with zero-communication ``shard_map``.
+    """
+    from easydel.utils.helpers import check_bool_flag
+
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if kv_pages.ndim not in (4, 5):
+        return None
+    if queries.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
+        return None
+    if kv_pages.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
+        return None
+    num_q_heads = int(queries.shape[1])
+    head_dim = int(queries.shape[2])
+    max_d = 512 if jnp.dtype(kv_pages.dtype) == jnp.dtype(jnp.float32) else 256
+    if head_dim <= 0 or head_dim > max_d or kv_heads <= 0 or num_q_heads % kv_heads != 0:
+        return None
+
+    from ejkernel.callib import has_tilelang_ffi_support
+
+    if not has_tilelang_ffi_support():
+        return None
+
+    from ejkernel.modules.operations.qsa_paged_attention import qsa_paged_attention
+
+    call_kwargs: dict[str, tp.Any] = dict(
+        compress_ratio=int(compress_ratio),
+        softmax_scale=float(softmax_scale),
+        pair_in_head_dim=bool(pair_in_head_dim),
+        k_headdim=int(k_headdim),
+        precision=precision,
+        platform="tilelang",
+    )
+
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty and ambient.manual_axes:
+        auto = [n for n in ambient.axis_names if n not in ambient.manual_axes and ambient.shape[n] > 1]
+        if auto:
+            return None
+        return qsa_paged_attention(queries, kv_pages, tables, block_ids, req, logical, valid, **call_kwargs)
+
+    if jax.device_count() == 1:
+        return qsa_paged_attention(queries, kv_pages, tables, block_ids, req, logical, valid, **call_kwargs)
+
+    kv_sharding = _array_named_sharding(kv_pages)
+    q_sharding = _array_named_sharding(queries)
+    mesh = kv_sharding.mesh if kv_sharding is not None else (q_sharding.mesh if q_sharding is not None else None)
+    if mesh is None:
+        return None
+    if int(mesh.size) == 1:
+        return qsa_paged_attention(queries, kv_pages, tables, block_ids, req, logical, valid, **call_kwargs)
+
+    kv_spec = (
+        tuple(kv_sharding.spec) + (None,) * (kv_pages.ndim - len(kv_sharding.spec))
+        if kv_sharding is not None
+        else (None,) * kv_pages.ndim
+    )
+    q_spec = (
+        tuple(q_sharding.spec) + (None,) * (3 - len(q_sharding.spec)) if q_sharding is not None else (None, None, None)
+    )
+    if (
+        _spec_axis_size(mesh, kv_spec[0]) > 1
+        or _spec_axis_size(mesh, kv_spec[1]) > 1
+        or any(_spec_axis_size(mesh, ax) > 1 for ax in kv_spec[3:])
+        or _spec_axis_size(mesh, q_spec[2]) > 1
+    ):
+        return None
+
+    kv_head_ax = kv_spec[2] if _spec_axis_size(mesh, kv_spec[2]) > 1 else None
+    q_head_ax = q_spec[1] if _spec_axis_size(mesh, q_spec[1]) > 1 else None
+    rep = jax.sharding.PartitionSpec()
+
+    if kv_head_ax is not None and q_head_ax == kv_head_ax and _spec_axis_size(mesh, q_spec[0]) == 1:
+        shard_sz = _spec_axis_size(mesh, kv_head_ax)
+        kv_group_dim = int(kv_pages.shape[2])
+        if (
+            num_q_heads % shard_sz == 0
+            and kv_group_dim % shard_sz == 0
+            and kv_heads % shard_sz == 0
+            and (num_q_heads // shard_sz) % (kv_heads // shard_sz) == 0
+        ):
+            q_ps = jax.sharding.PartitionSpec(None, q_head_ax, None)
+            kv_ps = jax.sharding.PartitionSpec(None, None, kv_head_ax, *([None] * (kv_pages.ndim - 3)))
+            return qsa_paged_attention(
+                queries,
+                kv_pages,
+                tables,
+                block_ids,
+                req,
+                logical,
+                valid,
+                mesh=mesh,
+                in_specs=(q_ps, kv_ps, rep, rep, rep, rep, rep),
+                out_specs=q_ps,
+                **call_kwargs,
+            )
+        return None
+
+    if kv_head_ax is None and q_head_ax is None:
+        if int(queries.shape[0]) % int(mesh.size) == 0:
+            row = jax.sharding.PartitionSpec(tuple(mesh.axis_names))
+            return qsa_paged_attention(
+                queries,
+                kv_pages,
+                tables,
+                block_ids,
+                req,
+                logical,
+                valid,
+                mesh=mesh,
+                in_specs=(row, rep, rep, row, row, row, row),
+                out_specs=row,
+                **call_kwargs,
+            )
+        return qsa_paged_attention(
+            queries,
+            kv_pages,
+            tables,
+            block_ids,
+            req,
+            logical,
+            valid,
+            mesh=mesh,
+            in_specs=(rep,) * 7,
+            out_specs=rep,
+            **call_kwargs,
+        )
+    return None
+
+
 def _qsa_indexer_kernel_mesh(indexer: tp.Any, block_pages: Array) -> jax.sharding.Mesh | None:
     """Return a stage ``jax.sharding.Mesh`` for Pallas ``paged_pool_topk`` when ``block_pages`` is replicated on it."""
     mesh_source = getattr(indexer, "mesh_source", None)
@@ -171,6 +420,15 @@ def _has_custom_paged_constraints(mask_info: MaskInfo | None, bias: Array | None
     mask = getattr(mask_info, "_attention_mask", None)
     if mask is not None and not getattr(mask_info, "padding_only", False):
         return True
+    has_baked_mask = (
+        bool(getattr(mask_info, "sliding_window_baked_in", False))
+        or bool(getattr(mask_info, "chunked_mask_baked_in", False))
+        or bool(getattr(mask_info, "token_type_ids_baked_in", False))
+    )
+    if has_baked_mask:
+        return True
+    if getattr(mask_info, "all_valid", False):
+        return False
     if (
         getattr(mask_info, "_q_segment_ids", None) is not None
         and getattr(mask_info, "_kv_segment_ids", None) is not None
@@ -235,8 +493,6 @@ def qsa_paged_indexer_update(
     Raises:
         ValueError: If ``page_size`` is not divisible by ``indexer.compress_ratio``.
     """
-    from easydel.caching.qsa import paged_qsa_token_map
-
     meta = getattr(cache_metadata, "ragged", None) or cache_metadata
     ratio = indexer.compress_ratio
     page_size = int(meta.page_size)
@@ -248,7 +504,7 @@ def qsa_paged_indexer_update(
     block_pages = cache_view.indexer_block_pages
     num_pages = key_pages.shape[0]
 
-    req, logical, physical, offset, valid = paged_qsa_token_map(meta, total, num_pages)
+    req, logical, physical, offset, valid = _paged_qsa_token_map_fast(meta, total, num_pages)
     q, raw_k = indexer.project(hidden_states)
     raw_k = raw_k.reshape(total, -1)
     rows = position_ids
@@ -368,12 +624,16 @@ def qsa_paged_indexer_select(
         )
         return expanded[:, 0]
 
-    selected = jax.lax.cond(
-        ctx.all_within_budget,
-        _select_all,
-        _rank_blocks,
-        operand=None,
-    )
+    meta = getattr(cache_metadata, "ragged", None) or cache_metadata
+    if _is_statically_within_budget(ctx.tables, int(meta.page_size), indexer.token_budget):
+        selected = _select_all(None)
+    else:
+        selected = jax.lax.cond(
+            ctx.all_within_budget,
+            _select_all,
+            _rank_blocks,
+            operand=None,
+        )
     return selected[None], cache_view
 
 
@@ -775,7 +1035,6 @@ def qsa_write_v3_paged_kv(
         NotImplementedError: If ``cache_view.kv_pages`` is an :class:`ImplicitArray`.
         ValueError: If storage KV-head or head-dim widths cannot accommodate the input.
     """
-    from easydel.caching.qsa import paged_qsa_token_map
     from easydel.caching.ragged_page.cache import kv_pair_shares_head_dim_axis
 
     meta = getattr(cache_metadata, "ragged", None) or cache_metadata
@@ -789,7 +1048,7 @@ def qsa_write_v3_paged_kv(
         )
     total = key_states.shape[0] * key_states.shape[1]
     num_pages = kv_pages.shape[0]
-    _, _, physical, offset, valid = paged_qsa_token_map(meta, total, cache_view.indexer_key_pages.shape[0])
+    _, _, physical, offset, valid = _paged_qsa_token_map_fast(meta, total, cache_view.indexer_key_pages.shape[0])
     target_page = jnp.where(valid, physical, num_pages)
     key_flat = key_states.reshape(total, key_states.shape[2], key_states.shape[3])
     value_flat = value_states.reshape(total, value_states.shape[2], value_states.shape[3])
@@ -869,11 +1128,9 @@ def qsa_gather_attention_constraints(
     meta = None
     request_rows = None
     if cache_metadata is not None:
-        from easydel.layers.compressed_window import packed_row_of_token
-
         meta = getattr(cache_metadata, "ragged", None) or cache_metadata
         starts = meta.query_start_loc
-        request_rows = packed_row_of_token(starts, jnp.arange(queries, dtype=jnp.int32))
+        request_rows = _packed_row_of_token_fast(starts, jnp.arange(queries, dtype=jnp.int32))
         old_lengths = meta.context_lens[: starts.shape[0] - 1] - (starts[1:] - starts[:-1])
         packed_columns = selected + (starts[request_rows] - old_lengths[request_rows])[None, :, None]
 
@@ -904,10 +1161,15 @@ def qsa_gather_attention_constraints(
         kv_segments = getattr(mask_info, "_kv_segment_ids", None)
         if q_segments is not None and kv_segments is not None:
             indices, history = columns(kv_segments.shape[-1])
-            kv = jnp.take_along_axis(kv_segments[:, None, :], jnp.clip(indices, 0, kv_segments.shape[-1] - 1), axis=-1)
-            q = q_segments[:, :queries, None]
             within = history | ((indices >= 0) & (indices < kv_segments.shape[-1]))
-            valid = valid & (within & (q >= 0) & (history | (q == kv)))[:, None]
+            if getattr(mask_info, "all_valid", False):
+                valid = valid & within[:, None]
+            else:
+                kv = jnp.take_along_axis(
+                    kv_segments[:, None, :], jnp.clip(indices, 0, kv_segments.shape[-1] - 1), axis=-1
+                )
+                q = q_segments[:, :queries, None]
+                valid = valid & (within & (q >= 0) & (history | (q == kv)))[:, None]
     gathered_bias = None if bias is None else gather(bias, 0.0)[0].astype(jnp.float32)
     if gathered_bias is not None:
         # Bias-only callers can exclude entire rows. Such a row must yield zero
@@ -979,7 +1241,6 @@ def qsa_paged_gather_attention(
     Returns:
         Attention outputs of shape ``[1, total_tokens, H, D]``.
     """
-    from easydel.caching.qsa import paged_qsa_token_map
     from easydel.caching.ragged_page.cache import kv_pair_shares_head_dim_axis
 
     meta = getattr(cache_metadata, "ragged", None) or cache_metadata
@@ -991,7 +1252,7 @@ def qsa_paged_gather_attention(
     if total == 0:
         return jnp.zeros((1, 0, resolved_num_heads, resolved_head_dim), dtype=kv_pages.dtype)
 
-    req, _, _, _, current_valid = paged_qsa_token_map(meta, total, cache_view.indexer_key_pages.shape[0])
+    req, _, _, _, current_valid = _paged_qsa_token_map_fast(meta, total, cache_view.indexer_key_pages.shape[0])
     tables = meta.pages_tables.reshape(meta.query_start_loc.shape[0] - 1, -1)
     sel = selected[0]
     width = sel.shape[1]
@@ -1070,8 +1331,13 @@ def qsa_paged_gather_attention(
         ).astype(output_buf.dtype)
         return jax.lax.dynamic_update_slice(output_buf, out, (start, 0, 0, 0))
 
+    is_gpu = jax.default_backend() in ("gpu", "cuda")
+
     def _attend_chunk(index: Array, output_buf: Array) -> Array:
         start = index * chunk
+        if is_gpu:
+            # Avoid per-chunk ConditionalThunk D2H cuStreamSynchronize stalls on GPU.
+            return _compute_chunk(start, output_buf)
         valid_current = jax.lax.dynamic_slice(current_valid, (start,), (chunk,))
         return jax.lax.cond(
             jnp.any(valid_current),
@@ -1150,6 +1416,29 @@ def qsa_paged_block_gather_attention(
     flat_head_slots = math.prod(kv_pages.shape[2:-1])
     kv_heads = flat_head_slots if pair_in_head_dim else flat_head_slots // 2
     groups = resolved_num_heads // kv_heads
+    stored_k_dim = (
+        int(cache_view.metadata.k_headdim)
+        if pair_in_head_dim and getattr(cache_view, "metadata", None) is not None
+        else resolved_head_dim
+    )
+
+    tl_out = _try_qsa_paged_attention_tilelang(
+        queries=query_states[0],
+        kv_pages=kv_pages,
+        tables=tables,
+        block_ids=block_ids,
+        req=req,
+        logical=logical,
+        valid=valid,
+        compress_ratio=ratio,
+        softmax_scale=scale,
+        pair_in_head_dim=pair_in_head_dim,
+        k_headdim=stored_k_dim,
+        kv_heads=kv_heads,
+        precision=precision,
+    )
+    if tl_out is not None:
+        return tl_out[None]
 
     # Pure zero-copy reshape exposing contiguous blocks of ``ratio`` tokens inside each page.
     kv_blocks = kv_pages.reshape((num_pages, blocks_per_page, ratio, *kv_pages.shape[2:]))
@@ -1230,8 +1519,13 @@ def qsa_paged_block_gather_attention(
         ).astype(output_buf.dtype)
         return jax.lax.dynamic_update_slice(output_buf, out, (start, 0, 0, 0))
 
+    is_gpu = jax.default_backend() in ("gpu", "cuda")
+
     def _attend_chunk(index: Array, output_buf: Array) -> Array:
         start = index * chunk
+        if is_gpu:
+            # Avoid per-chunk ConditionalThunk D2H cuStreamSynchronize stalls on GPU.
+            return _compute_chunk(start, output_buf)
         valid_chunk = jax.lax.dynamic_slice(valid, (start,), (chunk,))
         return jax.lax.cond(
             jnp.any(valid_chunk),
@@ -1273,10 +1567,14 @@ def qsa_paged_v3_attention(
 
     When every live token's context is within ``indexer.token_budget`` (``all_within_budget``),
     QSA selects the full causal prefix, which is mathematically identical to dense causal
-    paged attention; this branch executes ``attention_performer.forward`` (Pallas TPU
-    ``ragged_page_attention_v3``) directly without allocating selection indices or running
-    gather attention. Above budget, it executes Pallas ``paged_block_topk``, zero-copy
-    in-place KV writes, and block-aligned sparse gather attention.
+    paged attention; this branch executes ``attention_performer.forward`` (``ragged_page_attention_v3``)
+    directly without allocating selection indices or running gather attention. On GPU prefill
+    buckets where only tokens inside the leading ``prefix_cap = min(total, max_num_seqs)`` window
+    exceed ``token_budget`` (mixed continuous-batching decode + in-budget prefill), a 3-way
+    ``jax.lax.switch`` runs dense ``ragged_page_attention_v3`` once for the full batch (updating
+    ``kv_pages`` once) and runs ``paged_block_topk`` + read-only ``qsa_paged_block_gather_attention``
+    solely on the ``[:prefix_cap]`` slice, overwriting only over-budget prefix tokens. When any
+    token at or past ``prefix_cap`` exceeds budget, it runs the full sparse QSA branch.
     """
     out_dtype = query_states.dtype
     total = query_states.shape[1]
@@ -1349,12 +1647,100 @@ def qsa_paged_v3_attention(
         paged_context.logical,
         paged_context.valid,
     )
-    attn_output, updated_kv_pages = jax.lax.cond(
-        paged_context.all_within_budget,
-        _dense_rpa_branch,
-        _sparse_qsa_branch,
-        operand,
+    meta = getattr(cache_metadata, "ragged", None) or cache_metadata
+    qsl = getattr(meta, "query_start_loc", None)
+    qsl_is_1d = qsl is not None and getattr(qsl, "ndim", 0) == 1
+    prefix_cap = min(int(total), int(paged_context.tables.shape[0]))
+    gpu_direct = _gpu_tilelang_qsa_direct_enabled()
+    use_prefix_switch = (
+        gpu_direct and int(total) >= _GPU_TILELANG_QSA_DIRECT_MAX_TOKENS and qsl_is_1d and 0 < prefix_cap < int(total)
     )
+
+    def _prefix_sparse_rpa_branch(operand):
+        q_b, _k_b, _v_b, _kv_pages_b, block_pages_b, q_idx_b, rows_b, tables_b, req_b, logical_b, valid_b = operand
+        dense_out, updated_kv = _dense_rpa_branch(operand)
+
+        rows_p = rows_b[:prefix_cap]
+        req_p = req_b[:prefix_cap]
+        logical_p = logical_b[:prefix_cap]
+        valid_p = valid_b[:prefix_cap]
+        over_p = valid_p & (logical_p + 1 > indexer.token_budget)
+
+        q_cos_p, q_sin_p = _compute_rotary_cos_sin(rotary, rows_p.transpose(1, 0)[:, :, None], dtype=jnp.float32)
+        q_flat_p = apply_partial_rope(
+            q_idx_b.reshape(total, indexer.index_n_heads, -1)[:prefix_cap],
+            q_cos_p,
+            q_sin_p,
+        )
+        # Skip block scoring and KV gathers on in-budget/invalid prefix slots.
+        reachable_p = jnp.where(over_p, jnp.maximum(logical_p + 1, 0) // ratio, jnp.int32(0))
+        block_ids_p = paged_block_topk(
+            q_flat_p,
+            block_pages_b,
+            tables_b,
+            req_p,
+            reachable_p,
+            indexer.block_topk,
+            precision=indexer.precision,
+            kernel_mesh=kernel_mesh,
+        )
+        # Read-only gather on already-updated kv_pages (no duplicate KV write).
+        updated_view = cache_view.replace(kv_pages=updated_kv)
+        sparse_prefix_out = qsa_paged_block_gather_attention(
+            q_b[:, :prefix_cap],
+            updated_view,
+            cache_metadata,
+            block_ids_p,
+            req=req_p,
+            logical=logical_p,
+            valid=over_p,
+            compress_ratio=ratio,
+            head_dim=head_dim,
+            num_heads=num_heads,
+            softmax_scale=softmax_scale,
+            precision=precision,
+            chunk_size=chunk_size,
+        ).astype(out_dtype)
+
+        merged_prefix = jnp.where(over_p[None, :, None, None], sparse_prefix_out, dense_out[:, :prefix_cap])
+        # Concatenate instead of dynamic-update-slice (.at[:, :prefix_cap].set): XLA's
+        # DynamicSliceFusion rejects a DUS targeting an in-place aliased TVM-FFI output.
+        merged_out = jnp.concatenate([merged_prefix, dense_out[:, prefix_cap:]], axis=1)
+        return merged_out.astype(out_dtype), updated_kv
+
+    if _is_statically_within_budget(paged_context.tables, int(meta.page_size), indexer.token_budget):
+        attn_output, updated_kv_pages = _dense_rpa_branch(operand)
+    elif gpu_direct and int(total) < _GPU_TILELANG_QSA_DIRECT_MAX_TOKENS:
+        # Avoid per-layer ConditionalThunk D2H cuStreamSynchronize stalls on GPU
+        # decode/small-batch steps (10-12 stalls/step); _sparse_qsa_branch handles
+        # seq_len <= token_budget identically via TileLang paged_pool_topk +
+        # qsa_paged_attention.
+        attn_output, updated_kv_pages = _sparse_qsa_branch(operand)
+    elif use_prefix_switch:
+        # Single 3-way switch (1 D2H sync, identical to 2-way cond):
+        #   0: all live tokens within budget -> full dense RPA v3
+        #   1: over-budget tokens strictly inside [:prefix_cap] (mixed decode +
+        #      in-budget prefill) -> dense RPA v3 once + sparse QSA on [:prefix_cap]
+        #   2: over-budget prefill tokens at >= prefix_cap -> full sparse QSA
+        over_budget = paged_context.valid & (paged_context.logical + 1 > indexer.token_budget)
+        tail_within_budget = ~jnp.any(over_budget[prefix_cap:])
+        branch_idx = jnp.where(
+            paged_context.all_within_budget,
+            jnp.int32(0),
+            jnp.where(tail_within_budget, jnp.int32(1), jnp.int32(2)),
+        )
+        attn_output, updated_kv_pages = jax.lax.switch(
+            branch_idx,
+            (_dense_rpa_branch, _prefix_sparse_rpa_branch, _sparse_qsa_branch),
+            operand,
+        )
+    else:
+        attn_output, updated_kv_pages = jax.lax.cond(
+            paged_context.all_within_budget,
+            _dense_rpa_branch,
+            _sparse_qsa_branch,
+            operand,
+        )
     return attn_output, cache_view.replace(kv_pages=updated_kv_pages)
 
 

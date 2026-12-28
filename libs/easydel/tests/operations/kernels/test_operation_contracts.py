@@ -53,6 +53,37 @@ def test_compressed_window_platform_configuration_and_call_override(config):
     assert resolve_platform("auto", default) is None
 
 
+def test_compressed_window_extend_registry_and_slot_sharding(monkeypatch):
+    from easydel.operations import OperationRegistry
+    from easydel.operations.kernels._compressed_window_common import head_parallel_shard_map
+
+    assert OperationRegistry.get("compressed_window_extend") is not None
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    mesh = SimpleNamespace(size=4, shape={"tp": 4}, axis_names=("tp",))
+    metadata = SimpleNamespace(mesh=mesh)
+    sharding = head_parallel_shard_map(
+        metadata,
+        mode="decode",
+        platform=None,
+        batch=64,
+        num_heads=64,
+        extra_ranks=(3, 3, 2),
+        slot_axes=("tp",),
+    )
+    assert sharding["mesh"] is mesh
+    assert sharding["in_specs"] == (
+        Ps("tp", None, None, None),
+        Ps("tp", None, None),
+        Ps("tp", None, None),
+        Ps(None),
+        Ps("tp", None, None),
+        Ps("tp", None, None),
+        Ps("tp", None),
+    )
+    assert sharding["out_specs"] == Ps("tp", None, None, None)
+
+
 @pytest.mark.parametrize("dp", [1, 2, 8])
 def test_dp_page_axis_and_mesh_products(dp):
     from easydel.axis import ATTN_DP

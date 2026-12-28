@@ -68,7 +68,14 @@ _EP_SPLIT_COMPACT_MIN_WINDOW = 64
 _EP_SPLIT_MIN_WINDOW = 4
 
 
-def _mla_kernel_call(dense_fn, ignore: dict, total_tokens: int, common_call_kwargs: dict):
+def _mla_kernel_call(
+    dense_fn,
+    ignore: dict,
+    total_tokens: int,
+    common_call_kwargs: dict,
+    *,
+    sparse_cfg=None,
+):
     """Return ``(selected, kernel)`` for dense or DSA sparse MLA calls."""
     selected = ignore.get("sparse_selected")
     if selected is None:
@@ -81,11 +88,29 @@ def _mla_kernel_call(dense_fn, ignore: dict, total_tokens: int, common_call_kwar
     chunk_size = int(ignore.get("sparse_chunk_size") or 1)
     sparse_kwargs = {k: v for k, v in common_call_kwargs.items() if k != "cfg"}
     dense_cfg = common_call_kwargs.get("cfg")
-    sparse_kwargs["cfg"] = SparseMultiLatentRaggedPageAttentionConfig(
-        num_queries_per_block=16 if jax.default_backend() == "tpu" else None,
-        vmem_limit_bytes=getattr(dense_cfg, "vmem_limit_bytes", None),
-        platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else "auto",
-    )
+    force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+    if jax.default_backend() == "tpu":
+        sparse_kwargs["cfg"] = SparseMultiLatentRaggedPageAttentionConfig(
+            num_queries_per_block=16,
+            vmem_limit_bytes=getattr(dense_cfg, "vmem_limit_bytes", None),
+            platform="xla" if force_xla else "auto",
+        )
+    elif force_xla:
+        sparse_kwargs["cfg"] = SparseMultiLatentRaggedPageAttentionConfig(
+            num_queries_per_block=None,
+            vmem_limit_bytes=getattr(dense_cfg, "vmem_limit_bytes", None),
+            platform="xla",
+            backend="any",
+        )
+    elif isinstance(sparse_cfg, SparseMultiLatentRaggedPageAttentionConfig):
+        sparse_kwargs["cfg"] = sparse_cfg
+    elif isinstance(sparse_cfg, dict):
+        sparse_kwargs["cfg"] = SparseMultiLatentRaggedPageAttentionConfig(**sparse_cfg)
+    else:
+        sparse_kwargs["cfg"] = None
+        dense_plat = cfg_value(dense_cfg, "platform")
+        if dense_plat is not None and str(dense_plat).lower() not in ("auto", "jax", ""):
+            sparse_kwargs["platform"] = str(dense_plat).lower()
     return selected, lambda *args, selected: sparse_multi_latent_ragged_page_attention(
         *args, selected, chunk_size=chunk_size, **sparse_kwargs
     )
@@ -173,6 +198,7 @@ def _ep_split_sparse_attention(
     distribution: jax.Array,
     selected: jax.Array,
     balanced: bool = False,
+    write_kv_cache: bool = True,
 ) -> tuple[jax.Array, jax.Array, int]:
     """Sparse MLA attention with query tokens split over expert-parallel ``axis_names``."""
     jax_mesh = getattr(mesh, "jax_mesh", mesh)
@@ -223,7 +249,7 @@ def _ep_split_sparse_attention(
             Ps(),
             Ps(token_entry, None),
         ),
-        out_specs=(q_nope_split, pages_spec),
+        out_specs=(q_nope_split, pages_spec) if write_kv_cache else q_nope_split,
         check_vma=False,
     )
     def _mapped_split(
@@ -260,7 +286,8 @@ def _ep_split_sparse_attention(
                 full_distribution,
                 selected=_widen(local_selected, -1),
             )
-            return jax.lax.dynamic_slice_in_dim(output, start, window, axis=0), local_kv_pages
+            sliced = jax.lax.dynamic_slice_in_dim(output, start, window, axis=0)
+            return (sliced, local_kv_pages) if write_kv_cache else sliced
 
         def window_call(index, window_queries_nope, window_queries_pe, window_selected, pages, size=window):
             start = index * jnp.int32(size)
@@ -286,12 +313,18 @@ def _ep_split_sparse_attention(
         if chunks:
             half = window // 2
             last = jnp.int32(chunks - 1)
-            for step in range(1, num_shards):
-                other = (own + step) % num_shards
-                for index in (other, last - other):
-                    _, local_kv_pages = window_call(
-                        index, no_queries_nope[:half], no_queries_pe[:half], no_selection[:half], local_kv_pages, half
-                    )
+            if write_kv_cache:
+                for step in range(1, num_shards):
+                    other = (own + step) % num_shards
+                    for index in (other, last - other):
+                        _, local_kv_pages = window_call(
+                            index,
+                            no_queries_nope[:half],
+                            no_queries_pe[:half],
+                            no_selection[:half],
+                            local_kv_pages,
+                            half,
+                        )
             out_early, local_kv_pages = window_call(
                 own, local_queries_nope[:half], local_queries_pe[:half], local_selected[:half], local_kv_pages, half
             )
@@ -303,14 +336,17 @@ def _ep_split_sparse_attention(
                 local_kv_pages,
                 half,
             )
-            return jnp.concatenate([out_early, out_late], axis=0), local_kv_pages
-        for step in range(1, num_shards):
-            _, local_kv_pages = window_call(
-                (own + step) % num_shards, no_queries_nope, no_queries_pe, no_selection, local_kv_pages
-            )
-        return window_call(own, local_queries_nope, local_queries_pe, local_selected, local_kv_pages)
+            merged = jnp.concatenate([out_early, out_late], axis=0)
+            return (merged, local_kv_pages) if write_kv_cache else merged
+        if write_kv_cache:
+            for step in range(1, num_shards):
+                _, local_kv_pages = window_call(
+                    (own + step) % num_shards, no_queries_nope, no_queries_pe, no_selection, local_kv_pages
+                )
+        out_own, local_kv_pages = window_call(own, local_queries_nope, local_queries_pe, local_selected, local_kv_pages)
+        return (out_own, local_kv_pages) if write_kv_cache else out_own
 
-    output, kv_pages = _mapped_split(
+    mapped_out = _mapped_split(
         queries_nope,
         queries_pe,
         keys_values,
@@ -322,9 +358,219 @@ def _ep_split_sparse_attention(
         distribution,
         selected,
     )
+    if write_kv_cache:
+        output, kv_pages = mapped_out
+    else:
+        output = mapped_out
     if padded != total:
         output = output[:total]
     return output, kv_pages, chunks
+
+
+def _scatter_mla_tokens_to_cache(
+    kv_cache: jax.Array,
+    keys_values: jax.Array,
+    keys_pe: jax.Array,
+    kv_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+) -> jax.Array:
+    """Scatter current-step MLA ``(keys_values, keys_pe)`` into ``kv_cache`` in place.
+
+    Matches ``mla_kv_write_and_meta``'s token-to-page layout bit-for-bit using a
+    single ``mode="drop"`` scatter directly onto the native rank-4 ``kv_cache`` so
+    XLA donates the buffer in place with zero full-cache copy.
+    """
+    num_pages, page_size_per_pack, kv_packing, cache_dim = kv_cache.shape
+    page_size = page_size_per_pack * kv_packing
+    total_tokens = int(keys_values.shape[0])
+    max_num_seqs = int(kv_lens.shape[0])
+    pages_per_seq = int(block_tables.shape[0]) // max_num_seqs
+    if not total_tokens or not pages_per_seq or not num_pages or not page_size:
+        return kv_cache
+
+    nope_actual = int(keys_values.shape[-1])
+    pe_actual = int(keys_pe.shape[-1])
+    nope_dim = ((nope_actual + 127) // 128) * 128
+    pe_dim = ((pe_actual + 127) // 128) * 128
+    if nope_dim + pe_dim != cache_dim:
+        raise ValueError(
+            f"MLA kv_cache last dim mismatch: expected {nope_dim + pe_dim} "
+            f"(nope={nope_actual}->{nope_dim}, pe={pe_actual}->{pe_dim}), got {cache_dim}."
+        )
+
+    num_seqs = jnp.clip(distribution[2], 0, max_num_seqs)
+    qsl_monotone = jnp.where(
+        jnp.arange(max_num_seqs + 1, dtype=jnp.int32) < num_seqs,
+        query_start_loc,
+        jnp.int32(0x7FFFFFFF),
+    )
+    tok = jnp.arange(total_tokens, dtype=jnp.int32)
+    seq_raw = jnp.searchsorted(qsl_monotone, tok, side="right").astype(jnp.int32) - 1
+    seq = jnp.clip(seq_raw, 0, max_num_seqs - 1)
+    q_start = query_start_loc[seq]
+    q_end = query_start_loc[seq + 1]
+    kv_len = kv_lens[seq]
+    pos = kv_len - (q_end - q_start) + (tok - q_start)
+    valid = (seq_raw >= 0) & (seq_raw < num_seqs) & (tok >= q_start) & (tok < q_end) & (pos >= 0) & (pos < kv_len)
+
+    logical_page = pos // page_size
+    logical_ok = (logical_page >= 0) & (logical_page < pages_per_seq)
+    physical_page = block_tables[seq * pages_per_seq + jnp.where(logical_ok, logical_page, 0)]
+    page_ok = logical_ok & (physical_page >= 0) & (physical_page < num_pages)
+    write_ok = valid & page_ok
+    target_page = jnp.where(write_ok, physical_page, num_pages)
+    safe_in_page = jnp.where(write_ok, pos % page_size, 0)
+
+    kv_payload = jnp.pad(keys_values, ((0, 0), (0, nope_dim - nope_actual)))
+    if pe_dim > 0:
+        pe_payload = jnp.pad(keys_pe, ((0, 0), (0, pe_dim - pe_actual)))
+        update = jnp.concatenate([kv_payload, pe_payload], axis=-1)
+    else:
+        update = kv_payload
+    return kv_cache.at[target_page, safe_in_page // kv_packing, safe_in_page % kv_packing].set(
+        update.astype(kv_cache.dtype),
+        mode="drop",
+    )
+
+
+def write_mla_ragged_kv_pages(
+    *,
+    keys_values: jax.Array,
+    keys_pe: jax.Array,
+    cache_view: MLARaggedPagesCacheView,
+    cache_metadata: RaggedPagesMetadata,
+    mesh,
+    runtime_sharding_resolver,
+) -> jax.Array:
+    """Write current-step MLA KV tokens into ``cache_view.kv_pages`` once in place.
+
+    Executes the same DP-local / replicated sharding plan as
+    :meth:`MultiLatentRaggedPageAttn.forward_core` so callers (such as paged DSA's
+    multi-branch ``jax.lax.switch``) can update ``kv_pages`` once before branching
+    and keep every attention branch strictly read-only on ``kv_pages``.
+    """
+    keys_values = _reshape_feature_tensor(keys_values, "keys_values")
+    keys_pe = _reshape_feature_tensor(keys_pe, "keys_pe")
+    kv_pages = cache_view.kv_pages
+    resolve = runtime_sharding_resolver.with_mesh(mesh).resolve
+    request_distribution = resolve_distribution(cache_metadata)
+    use_rank_major_dp = getattr(request_distribution, "ndim", 0) == 2
+    if use_rank_major_dp:
+        zeros = jnp.zeros_like(request_distribution[:, 2])
+        request_distribution = jnp.stack((zeros, zeros, request_distribution[:, 2]), axis=1).astype(jnp.int32)
+    else:
+        request_distribution = jnp.array([0, 0, request_distribution[2]], dtype=jnp.int32)
+
+    page_axis = dp_page_axis(cache_view)
+    q_token_axis = ATTN_DP if use_rank_major_dp else ct.EMPTY
+    kv_values_axes = resolve(
+        axes=[q_token_axis, ct.EMPTY] if keys_values.ndim == 2 else [q_token_axis, ct.EMPTY, ct.EMPTY],
+        mode=ct.MODE_PREFILL,
+        shape=keys_values.shape,
+    )
+    keys_pe_axes = resolve(axes=[q_token_axis, ct.EMPTY], mode=ct.MODE_PREFILL, shape=keys_pe.shape)
+    kv_pages_spec = resolve(axes=[page_axis, ct.EMPTY, ct.EMPTY, ct.EMPTY], mode=ct.MODE_PREFILL, shape=kv_pages.shape)
+    kv_pages_spec_replicated = resolve(
+        axes=[ct.EMPTY, ct.EMPTY, ct.EMPTY, ct.EMPTY], mode=ct.MODE_PREFILL, shape=kv_pages.shape
+    )
+    plan = prepare_ragged_paged_plan(
+        mesh=mesh,
+        kv_pages_spec=kv_pages_spec,
+        page_axis=page_axis,
+        context_lens=cache_metadata.context_lens,
+        use_rank_major_dp=use_rank_major_dp,
+        op_label="MLA ragged KV write",
+    )
+
+    if plan.can_use_dp_local:
+        max_pages_per_req = int(cache_metadata.pages_tables.shape[1])
+
+        @partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(kv_values_axes, keys_pe_axes, kv_pages_spec, Ps(), Ps(), Ps(), Ps()),
+            out_specs=kv_pages_spec,
+            check_vma=False,
+        )
+        def _mapped_write(
+            local_keys_values,
+            local_keys_pe,
+            local_kv_pages,
+            full_context_lens,
+            full_pages_tables,
+            full_query_start_loc,
+            full_distribution,
+        ):
+            _, _, local_context_lens, local_block_tables, local_query_start_loc, local_distribution = (
+                slice_dp_local_ragged_batch(
+                    plan.page_axis_names,
+                    full_context_lens,
+                    full_pages_tables,
+                    full_query_start_loc,
+                    full_distribution,
+                    rows_per_shard=plan.rows_per_shard,
+                    max_pages_per_req=max_pages_per_req,
+                    local_num_pages=jnp.int32(local_kv_pages.shape[0]),
+                    use_rank_major_dp=use_rank_major_dp,
+                )
+            )
+            return _scatter_mla_tokens_to_cache(
+                local_kv_pages,
+                local_keys_values,
+                local_keys_pe,
+                local_context_lens,
+                local_block_tables,
+                local_query_start_loc,
+                local_distribution,
+            )
+
+        return _mapped_write(
+            keys_values,
+            keys_pe,
+            kv_pages,
+            cache_metadata.context_lens,
+            cache_metadata.pages_tables,
+            cache_metadata.query_start_loc,
+            request_distribution,
+        )
+
+    @partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(kv_values_axes, keys_pe_axes, kv_pages_spec_replicated, Ps(), Ps(), Ps(), Ps()),
+        out_specs=kv_pages_spec_replicated,
+        check_vma=False,
+    )
+    def _mapped_global_write(
+        local_keys_values,
+        local_keys_pe,
+        local_kv_pages,
+        full_context_lens,
+        full_pages_tables,
+        full_query_start_loc,
+        full_distribution,
+    ):
+        return _scatter_mla_tokens_to_cache(
+            local_kv_pages,
+            local_keys_values,
+            local_keys_pe,
+            full_context_lens,
+            full_pages_tables.reshape(-1),
+            full_query_start_loc,
+            full_distribution,
+        )
+
+    return _mapped_global_write(
+        keys_values,
+        keys_pe,
+        kv_pages,
+        cache_metadata.context_lens,
+        cache_metadata.pages_tables,
+        cache_metadata.query_start_loc,
+        request_distribution,
+    )
 
 
 def _reshape_query_tensor(x, name: str):
@@ -507,34 +753,42 @@ class MultiLatentRaggedPageAttn(OperationImpl):
         )
 
         force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-        platform = "xla" if force_xla else ("pallas" if jax.default_backend() == "tpu" else "auto")
+        is_tpu = jax.default_backend() == "tpu"
+        platform = "xla" if force_xla else ("pallas" if is_tpu else "auto")
         cfg = self.metadata.get_operation_config(self.get_impl_name()) or self.metadata.get_operation_config(
             "multi_latent_ragged_page_attention"
         )
-        head_spec = resolve(axes=[ct.HEAD], mode=ct.MODE_PREFILL, shape=(queries_nope.shape[1],))
-        head_axis_size = (
-            mesh_axis_size(self.metadata.mesh, normalize_axis_names(head_spec[0] if len(head_spec) > 0 else None))
-            if not head_aware_kv
-            else 1
-        )
-        resolved_num_queries_per_block = _resolve_num_queries_per_block(
-            num_q_heads=queries_nope.shape[1],
-            requested=ignore.get("num_queries_per_block"),
-            cfg_requested=cfg_value(cfg, "num_queries_per_block"),
-            q_dtype=queries_nope.dtype,
-            head_axis_size=head_axis_size,
-            query_token_blocks=self._query_token_blocks,
-        )
-        ejkernel_cfg = self._config_type(
-            chunk_prefill_size=cfg_value(cfg, "chunk_prefill_size"),
-            num_kv_pages_per_block=cfg_value(cfg, "num_kv_pages_per_block"),
-            num_queries_per_block=resolved_num_queries_per_block,
-            vmem_limit_bytes=vmem_limit_bytes if vmem_limit_bytes is not None else cfg_value(cfg, "vmem_limit_bytes"),
-            platform="xla" if force_xla else (cfg_value(cfg, "platform") or platform),
-            backend=cfg_value(cfg, "backend") or "any",
-            num_warps=cfg_value(cfg, "num_warps") if cfg_value(cfg, "num_warps") is not None else 4,
-            num_stages=cfg_value(cfg, "num_stages") if cfg_value(cfg, "num_stages") is not None else 1,
-        )
+        sparse_cfg = self.metadata.get_operation_config("sparse_multi_latent_ragged_page_attention")
+        if not is_tpu and cfg is None and not force_xla and ignore.get("num_queries_per_block") is None:
+            ejkernel_cfg = None
+        else:
+            head_spec = resolve(axes=[ct.HEAD], mode=ct.MODE_PREFILL, shape=(queries_nope.shape[1],))
+            head_axis_size = (
+                mesh_axis_size(self.metadata.mesh, normalize_axis_names(head_spec[0] if len(head_spec) > 0 else None))
+                if not head_aware_kv
+                else 1
+            )
+            resolved_num_queries_per_block = _resolve_num_queries_per_block(
+                num_q_heads=queries_nope.shape[1],
+                requested=ignore.get("num_queries_per_block"),
+                cfg_requested=cfg_value(cfg, "num_queries_per_block"),
+                q_dtype=queries_nope.dtype,
+                head_axis_size=head_axis_size,
+                query_token_blocks=self._query_token_blocks,
+            )
+            ejkernel_cfg = self._config_type(
+                chunk_prefill_size=cfg_value(cfg, "chunk_prefill_size"),
+                num_kv_pages_per_block=cfg_value(cfg, "num_kv_pages_per_block"),
+                num_queries_per_block=resolved_num_queries_per_block,
+                vmem_limit_bytes=vmem_limit_bytes
+                if vmem_limit_bytes is not None
+                else cfg_value(cfg, "vmem_limit_bytes"),
+                platform="xla" if force_xla else (cfg_value(cfg, "platform") or platform),
+                backend=cfg_value(cfg, "backend") or "any",
+                num_warps=cfg_value(cfg, "num_warps") if cfg_value(cfg, "num_warps") is not None else 4,
+                num_stages=cfg_value(cfg, "num_stages") if cfg_value(cfg, "num_stages") is not None else 1,
+            )
+        write_kv_cache = bool(ignore.get("write_kv_cache", True))
         common_call_kwargs = dict(
             softmax_scale=softmax_scale,
             logits_soft_cap=logits_soft_cap,
@@ -545,6 +799,8 @@ class MultiLatentRaggedPageAttn(OperationImpl):
             cfg=ejkernel_cfg,
             mask_value=(mask_value if mask_value is not None else -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)),
         )
+        if not write_kv_cache:
+            common_call_kwargs["write_kv_cache"] = False
 
         plan = prepare_ragged_paged_plan(
             mesh=self.metadata.mesh,
@@ -555,7 +811,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
             op_label="MLA ragged attention",
         )
         sparse_selected, _kernel = _mla_kernel_call(
-            self._kernel_function, ignore, queries_nope.shape[0], common_call_kwargs
+            self._kernel_function, ignore, queries_nope.shape[0], common_call_kwargs, sparse_cfg=sparse_cfg
         )
         extra_specs = (
             (resolve(axes=[q_token_axis, ct.EMPTY], mode=ct.MODE_PREFILL, shape=sparse_selected.shape),)
@@ -590,7 +846,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                     Ps(),
                     *extra_specs,
                 ),
-                out_specs=(qaxes_nope, kv_pages_spec),
+                out_specs=(qaxes_nope, kv_pages_spec) if write_kv_cache else qaxes_nope,
                 check_vma=False,
             )
             def _mapped(
@@ -631,7 +887,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                     selected=extra[0] if extra else None,
                 )
                 if use_rank_major_dp:
-                    return local_output, local_kv_pages
+                    return (local_output, local_kv_pages) if write_kv_cache else local_output
                 output = reduce_dp_local_tokens(
                     local_output,
                     local_query_start_loc,
@@ -639,9 +895,9 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                     rows_per_shard=plan.rows_per_shard,
                     page_axis_names=plan.page_axis_names,
                 )
-                return output, local_kv_pages
+                return (output, local_kv_pages) if write_kv_cache else output
 
-            output, kv_pages = _mapped(
+            mapped_res = _mapped(
                 queries_nope,
                 queries_pe,
                 keys_values,
@@ -653,6 +909,10 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                 request_distribution,
                 *extra_args,
             )
+            if write_kv_cache:
+                output, kv_pages = mapped_res
+            else:
+                output = mapped_res
         elif ep_split_axes:
             token_order = ignore.get("sparse_token_order")
             output, kv_pages, chunks = _ep_split_sparse_attention(
@@ -671,6 +931,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                 distribution=request_distribution,
                 selected=sparse_selected,
                 balanced=isinstance(token_order, dict) and _serving(),
+                write_kv_cache=write_kv_cache,
             )
             if chunks:
                 token_order["shards"] = chunks // 2
@@ -691,7 +952,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                     Ps(),
                     *extra_specs,
                 ),
-                out_specs=(qaxes_nope, kv_pages_spec_replicated),
+                out_specs=(qaxes_nope, kv_pages_spec_replicated) if write_kv_cache else qaxes_nope,
                 check_vma=False,
             )
             def _mapped_global(
@@ -706,7 +967,7 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                 full_distribution,
                 *extra,
             ):
-                return _kernel(
+                local_out, local_kv_out = _kernel(
                     local_queries_nope,
                     local_queries_pe,
                     local_keys_values,
@@ -718,8 +979,9 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                     full_distribution,
                     selected=extra[0] if extra else None,
                 )
+                return (local_out, local_kv_out) if write_kv_cache else local_out
 
-            output, kv_pages = _mapped_global(
+            mapped_res = _mapped_global(
                 queries_nope,
                 queries_pe,
                 keys_values,
@@ -731,8 +993,13 @@ class MultiLatentRaggedPageAttn(OperationImpl):
                 request_distribution,
                 *extra_args,
             )
+            if write_kv_cache:
+                output, kv_pages = mapped_res
+            else:
+                output = mapped_res
 
-        cache_view.kv_pages = kv_pages
+        if write_kv_cache:
+            cache_view.kv_pages = kv_pages
         return AttentionOutput(attention_weights=None, attention_outputs=output, cache_view=cache_view)
 
     def forward_native(self, *args, **kwargs) -> AttentionOutput:

@@ -989,3 +989,86 @@ def test_qsa_paged_v3_attention_dispatches_under_and_over_budget():
         num_heads=1,
     )
     np.testing.assert_allclose(np.asarray(out_o), 3.0, rtol=1e-5, atol=1e-5)
+
+
+def test_qsa_prepare_cached_attention_accepts_dynamic_init_mask_info_on_v3():
+    """``MaskInfo.dynamic_init(input_ids=...)`` must route v3 paged QSA to ``paged_context``, not gather fallback."""
+    import spectrax as spx
+    from easydel.caching.qsa import PagedQSACacheView
+    from easydel.caching.ragged_page import RaggedPagesMetadata
+    from easydel.layers.indexer import BlockTopKIndexer, qsa_prepare_cached_attention
+    from easydel.layers.indexer._qsa_attention import _has_custom_paged_constraints, qsa_gather_attention_constraints
+    from ejkernel.types import MaskInfo
+
+    input_ids = jnp.ones((1, 4), dtype=jnp.int32)
+    auto_mask = MaskInfo.dynamic_init(input_ids=input_ids)
+    assert bool(auto_mask.all_valid)
+    assert not _has_custom_paged_constraints(auto_mask)
+
+    explicit_2d = MaskInfo.dynamic_init(input_ids=input_ids, attention_mask=jnp.array([[1, 1, 1, 0]], dtype=jnp.int32))
+    assert _has_custom_paged_constraints(explicit_2d)
+
+    packed_seg = MaskInfo.from_segments(jnp.array([[0, 0, 1, 1]], dtype=jnp.int32))
+    assert _has_custom_paged_constraints(packed_seg)
+
+    custom_4d = MaskInfo.from_attention_mask(jnp.tril(jnp.ones((1, 1, 4, 4), dtype=jnp.bool_)))
+    assert _has_custom_paged_constraints(custom_4d)
+
+    windowed = auto_mask.apply_sliding_window(2)
+    assert _has_custom_paged_constraints(windowed)
+    assert _has_custom_paged_constraints(auto_mask, bias=jnp.zeros((1, 1, 4, 4), dtype=jnp.float32))
+
+    # Parity check for qsa_gather_attention_constraints all_valid fast path.
+    selected = jnp.array([[[0, 1, -1, 5], [0, 1, 2, 3], [0, 1, 2, -1], [0, 1, 2, 3]]], dtype=jnp.int32)
+    valid_fast, bias_fast = qsa_gather_attention_constraints(selected, mask_info=auto_mask)
+    valid_ref, bias_ref = qsa_gather_attention_constraints(selected, mask_info=auto_mask.replace(all_valid=False))
+    assert bias_fast is None and bias_ref is None
+    np.testing.assert_array_equal(np.asarray(valid_fast), np.asarray(valid_ref))
+
+    class Rotary:
+        def compute_cos_sin(self, rows, dtype=jnp.float32):
+            shape = (*rows.shape[1:], 4)
+            return jnp.ones(shape, dtype), jnp.zeros(shape, dtype)
+
+    indexer = BlockTopKIndexer(
+        hidden_size=4,
+        index_n_heads=1,
+        index_kv_heads=1,
+        index_head_dim=4,
+        indexer_budget=4,
+        indexer_compress_ratio=2,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        rngs=spx.Rngs(11),
+    )
+    view = PagedQSACacheView(
+        metadata=SimpleNamespace(k_headdim=4, v_headdim=4),
+        layer_index=0,
+        kv_pages=jnp.zeros((2, 8, 1, 2, 4), jnp.float32),
+        indexer_key_pages=jnp.zeros((2, 8, 4), jnp.float32),
+        mrope_position_pages=jnp.zeros((2, 8, 3), jnp.int32),
+        indexer_block_pages=jnp.zeros((2, 4, 4), jnp.float32),
+    )
+    meta = RaggedPagesMetadata(
+        pages_tables=jnp.array([[0, 1]], jnp.int32),
+        context_lens=jnp.array([4], jnp.int32),
+        query_start_loc=jnp.array([0, 4], jnp.int32),
+        num_seqs=jnp.array([1], jnp.int32),
+        request_distribution=jnp.array([0, 0, 1], jnp.int32),
+        version="v3",
+        page_size=8,
+    )
+    hidden = jnp.ones((1, 4, 4), jnp.float32)
+    pos = jnp.arange(4, dtype=jnp.int32)[None]
+
+    state_auto = qsa_prepare_cached_attention(
+        indexer, Rotary(), 1, hidden, auto_mask, pos, cache_view=view, cache_metadata=meta
+    )
+    assert state_auto.paged_context is not None
+    assert state_auto.paged_selected is None
+
+    state_seg = qsa_prepare_cached_attention(
+        indexer, Rotary(), 1, hidden, packed_seg, pos, cache_view=view, cache_metadata=meta
+    )
+    assert state_seg.paged_context is None
+    assert state_seg.paged_selected is not None

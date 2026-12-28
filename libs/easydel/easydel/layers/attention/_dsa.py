@@ -148,6 +148,9 @@ def _with_rope(nope: Array, rope: Array) -> Array:
     return nope if rope.shape[-1] == 0 else jnp.concatenate([nope, rope], axis=-1)
 
 
+_RUNTIME_DENSE_PAGED_MIN_TOKENS: int = 256
+
+
 class DeepSeekSparseAttention(UnifiedAttention):
     """MLA attention whose queries attend only to the keys their indexer selects.
 
@@ -361,6 +364,127 @@ class DeepSeekSparseAttention(UnifiedAttention):
             # 1-D (single replica) or rank-major [dp, rows + 1] (data-parallel serving).
             and qsl.ndim in (1, 2)
         )
+
+    def _is_vacuous_paged_selection(
+        self,
+        attention_view,
+        cache_metadata,
+        *,
+        return_topk_indices: bool,
+    ) -> bool:
+        """Return whether the paged cache capacity never exceeds ``index_topk``.
+
+        When ``max_pages_per_req * page_size <= index_topk``, every causally visible
+        token (or pool, when ``select_tail`` is enabled) in every possible sequence
+        fits inside top-k selection, so dense MLA attention is mathematically identical
+        to sparse selection and running the indexer is vacuous.
+        """
+        if return_topk_indices or self.uses_shared_indexer:
+            return False
+        if not isinstance(attention_view, MLARaggedPagesCacheView) or cache_metadata is None:
+            return False
+        pages_tables = getattr(cache_metadata, "pages_tables", None)
+        if pages_tables is None:
+            return False
+        page_size = int(getattr(attention_view.metadata, "page_size", 0) or 0)
+        if page_size <= 0:
+            return False
+        max_paged_seq_len = int(pages_tables.shape[-1]) * page_size
+        if max_paged_seq_len <= 0 or max_paged_seq_len > int(self.index_topk):
+            return False
+        return int(self.indexer.selection_chunk_size) == 1 or bool(
+            getattr(getattr(self.indexer, "config", None), "select_tail", False)
+        )
+
+    def _can_use_runtime_dense_paged_mla(
+        self,
+        attention_view,
+        cache_metadata,
+        *,
+        total_tokens: int,
+        return_topk_indices: bool,
+        output_attentions: bool,
+    ) -> bool:
+        """Whether paged DSA on GPU can switch dynamically to dense MLA when all live ``kv_lens <= index_topk``.
+
+        Gated to GPU single-replica (1-D ``query_start_loc``) prefill / chunked-prefill
+        steps with ``total_tokens >= 256`` (matching ``_qsa_attention.py``'s
+        ``_GPU_TILELANG_QSA_DIRECT_MAX_TOKENS``): large prefills skip ``wq_b`` +
+        indexer scoring/top-k and hit Q-blocked pipelined dense FlashMLA when contexts
+        fit in ``index_topk``, while all decode buckets (``B=1..128``) stay off
+        ``jax.lax.cond`` to avoid per-layer ``ConditionalThunk`` D2H sync stalls and
+        preserve single-graph CUDA-Graph capture.
+        """
+        from eformer.jaximus import ImplicitArray
+
+        from easydel.utils.helpers import check_bool_flag
+
+        if (
+            return_topk_indices
+            or output_attentions
+            or self.uses_shared_indexer
+            or total_tokens < _RUNTIME_DENSE_PAGED_MIN_TOKENS
+            or bool(getattr(self.config, "dsa_serving_ep_balance", False))
+            or jax.default_backend() not in ("gpu", "cuda")
+            or check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        ):
+            return False
+        if not isinstance(attention_view, MLARaggedPagesCacheView) or cache_metadata is None:
+            return False
+        if isinstance(getattr(attention_view, "kv_pages", None), ImplicitArray):
+            return False
+        if not (hasattr(self.indexer, "update_pages") and hasattr(self.indexer, "score_and_select_from_pages")):
+            return False
+        qsl = getattr(cache_metadata, "query_start_loc", None)
+        if qsl is None or qsl.ndim != 1:
+            return False
+        return int(self.indexer.selection_chunk_size) == 1 or bool(
+            getattr(getattr(self.indexer, "config", None), "select_tail", False)
+        )
+
+    @staticmethod
+    def _classify_runtime_paged_dsa_branch(
+        kv_lens: Array,
+        qsl: Array,
+        num_live: Array,
+        *,
+        index_topk: int,
+        prefix_cap: int,
+    ) -> tuple[Array, Array, Array]:
+        """Classify a GPU paged-DSA step into dense (0), mixed decode-prefix (1), or full sparse (2).
+
+        Returns:
+            ``(branch_idx, num_prefix_seqs, prefix_tok_end)`` as scalar ``int32`` arrays:
+            - ``0`` (``all_within_budget``): every live sequence has ``kv_lens <= index_topk``.
+            - ``1`` (``decode_only_over_budget``): at least one live sequence exceeds ``index_topk``,
+              all over-budget sequences reside in the leading ``[0, num_prefix_seqs)`` rows whose
+              token ranges lie inside ``[0, prefix_cap)``, and all remaining live sequences fit
+              within ``index_topk`` (continuous-batching mixed decode + in-budget prefill).
+            - ``2`` (``full_sparse``): at least one prefill / post-prefix sequence exceeds ``index_topk``.
+        """
+        max_num_seqs = int(kv_lens.shape[0])
+        seq_idx = jnp.arange(max_num_seqs, dtype=jnp.int32)
+        live_mask = seq_idx < num_live
+        over_budget_live = live_mask & (kv_lens > int(index_topk))
+        all_within_budget = ~jnp.any(over_budget_live)
+
+        num_prefix_seqs = jnp.min(jnp.where(live_mask & (qsl[1:] > int(prefix_cap)), seq_idx, num_live))
+        prefix_qsl_valid = (qsl[0] == 0) & jnp.all(
+            jnp.where(seq_idx < num_prefix_seqs, (qsl[1:] >= qsl[:-1]) & (qsl[1:] <= int(prefix_cap)), True)
+        )
+        decode_only_over_budget = (
+            (~all_within_budget)
+            & (num_prefix_seqs > 0)
+            & prefix_qsl_valid
+            & jnp.all(jnp.where(over_budget_live, seq_idx < num_prefix_seqs, True))
+        )
+        branch_idx = jnp.where(
+            all_within_budget,
+            jnp.int32(0),
+            jnp.where(decode_only_over_budget, jnp.int32(1), jnp.int32(2)),
+        )
+        prefix_tok_end = jnp.minimum(qsl[jnp.minimum(num_prefix_seqs, max_num_seqs)], int(prefix_cap))
+        return branch_idx, num_prefix_seqs, prefix_tok_end
 
     def _indexer_distillation_loss(
         self,
@@ -863,11 +987,14 @@ class DeepSeekSparseAttention(UnifiedAttention):
             )
         q_nope, q_pe = self._postprocess_mla_queries(q_nope, q_pe, position_ids)
 
-        mask_info = MaskInfo.dynamic_init(
-            mask_info=mask_info, input_ids=None, inputs_embeds=hidden_states, attention_mask=None
+        if not ragged:
+            mask_info = MaskInfo.dynamic_init(
+                mask_info=mask_info, input_ids=None, inputs_embeds=hidden_states, attention_mask=None
+            )
+        causal_for_kernel = self.causal and not (mask_info is not None and getattr(mask_info, "_causal_baked", False))
+        sliding_window_for_kernel = (
+            None if (mask_info is not None and mask_info.sliding_window_baked_in) else self.sliding_window
         )
-        causal_for_kernel = self.causal and not getattr(mask_info, "_causal_baked", False)
-        sliding_window_for_kernel = None if mask_info.sliding_window_baked_in else self.sliding_window
 
         shared = self.uses_shared_indexer
         aux_coef = float(getattr(self.config, "indexer_aux_loss_coef", 0.0) or 0.0)
@@ -900,6 +1027,8 @@ class DeepSeekSparseAttention(UnifiedAttention):
             source = "uncached"
         elif isinstance(attention_view, TransformerCacheView):
             source = "cached"
+        elif self._is_vacuous_paged_selection(attention_view, cache_metadata, return_topk_indices=return_topk_indices):
+            source = "vacuous_dense"
         elif self._has_paged_indexer(attention_view, cache_metadata):
             source = "paged"
         else:
@@ -912,7 +1041,8 @@ class DeepSeekSparseAttention(UnifiedAttention):
                 self.index_topk,
             )
         selection = None
-        if source is not None and shared:
+        runtime_dense_paged = False
+        if source not in (None, "vacuous_dense") and shared:
             selection = self._shared_selection(previous_topk_indices)
         elif source == "uncached":
             selection = self.indexer.select_uncached(
@@ -936,10 +1066,22 @@ class DeepSeekSparseAttention(UnifiedAttention):
                 runtime_sharding_resolver=self.config.runtime_sharding_resolver,
             )
         elif source == "paged":
-            selected, attention_view = self.indexer.select_with_pages(
-                hidden_states, q_resid, table, attention_view, cache_metadata
+            runtime_dense_paged = self._can_use_runtime_dense_paged_mla(
+                attention_view,
+                cache_metadata,
+                total_tokens=bsz * q_len,
+                return_topk_indices=return_topk_indices,
+                output_attentions=output_attentions,
             )
-            selection = IndexerSelection(selected)
+            if runtime_dense_paged:
+                # Always update indexer pages unconditionally so historical keys/pools
+                # stay 100% populated the exact step any sequence grows past index_topk.
+                attention_view = self.indexer.update_pages(hidden_states, table, attention_view, cache_metadata)
+            else:
+                selected, attention_view = self.indexer.select_with_pages(
+                    hidden_states, q_resid, table, attention_view, cache_metadata
+                )
+                selection = IndexerSelection(selected)
         if source in ("cached", "paged") and not shared:
             cache_view = cache_view.replace(transformer=attention_view) if hybrid else attention_view
 
@@ -950,9 +1092,14 @@ class DeepSeekSparseAttention(UnifiedAttention):
             # The ragged-pages MLA kernel takes the weight-absorbed form (``q_nope @ W_k`` against the latent); the
             # cache stores the latent plus the rotary key component, padded to the cache's rotary width.
             w_k, w_v = self._split_kv_b(self.mla_kv_b_proj.weight.value)
-            query_states = jnp.einsum("bhsd,khd->bshk", q_nope.astype(jnp.float32), w_k.astype(jnp.float32)).astype(
-                q_nope.dtype
-            )
+            absorb_dtype = q_nope.dtype if jnp.dtype(q_nope.dtype).itemsize >= 2 else jnp.float32
+            query_states = jnp.einsum(
+                "bhsd,khd->bshk",
+                q_nope.astype(absorb_dtype),
+                w_k.astype(absorb_dtype),
+                precision=self.precision,
+                preferred_element_type=jnp.float32,
+            ).astype(q_nope.dtype)
             pad = self._mla_cache_rope_width() - self.qk_rope_head_dim
             queries_pe = q_pe.transpose(0, 2, 1, 3)
             keys_pe = k_pe[:, 0]
@@ -1071,6 +1218,215 @@ class DeepSeekSparseAttention(UnifiedAttention):
             )
             return (result, topk_indices) if return_topk_indices else result
 
+        if runtime_dense_paged:
+            from easydel.operations.kernels.multi_latent_ragged_page_attention import (
+                _resolve_distribution,
+                write_mla_ragged_kv_pages,
+            )
+
+            kv_lens = jnp.asarray(cache_metadata.context_lens, jnp.int32)
+            qsl = jnp.asarray(cache_metadata.query_start_loc, jnp.int32)
+            num_live = jnp.asarray(_resolve_distribution(cache_metadata)[..., 2], jnp.int32)
+            max_num_seqs = int(kv_lens.shape[0])
+            total_tokens = int(bsz * q_len)
+            branch_attn_view = cache_view.transformer if hybrid else cache_view
+            # Write the current step's KV tokens ONCE strictly before jax.lax.switch /
+            # jax.lax.cond so XLA donates kv_pages in place with zero full-cache copy,
+            # and every switch branch stays strictly read-only on kv_pages (returning
+            # only latent_out, never kv_pages).
+            kv_pages_updated = write_mla_ragged_kv_pages(
+                keys_values=mla_kwargs["keys_values"],
+                keys_pe=mla_kwargs["keys_pe"],
+                cache_view=branch_attn_view,
+                cache_metadata=cache_metadata,
+                mesh=self.attention_performer.metadata.mesh,
+                runtime_sharding_resolver=self.attention_performer.metadata.runtime_sharding_resolver,
+            )
+            # Rebind immediately so no branch closure can ever capture the pre-scatter
+            # kv_pages buffer (preserving guaranteed XLA in-place donation).
+            branch_attn_view = branch_attn_view.replace(kv_pages=kv_pages_updated)
+            cache_view = cache_view.replace(transformer=branch_attn_view) if hybrid else branch_attn_view
+
+            def _run_ragged_mla_readonly(
+                kv_pages_b: Array,
+                extra_mla_kwargs: dict[str, tp.Any],
+                *,
+                q_states: Array = query_states,
+                k_states: Array = key_states,
+                v_states: Array = value_states,
+                meta_b=cache_metadata,
+                mla_kw: dict[str, tp.Any] = mla_kwargs,
+                init_bias_b=init_attention_bias,
+                mask_info_b=mask_info,
+                n_toks: int = total_tokens,
+            ) -> Array:
+                view_b = branch_attn_view.replace(kv_pages=kv_pages_b)
+                wrapped_view_b = cache_view.replace(transformer=view_b) if hybrid else view_b
+                branch_attentions = self.attention_performer.forward(
+                    query_states=q_states,
+                    key_states=k_states,
+                    value_states=v_states,
+                    mode=mode,
+                    bias=None,
+                    cache_metadata=meta_b,
+                    cache_view=wrapped_view_b,
+                    init_bias=init_bias_b,
+                    mask_info=mask_info_b,
+                    causal=causal_for_kernel,
+                    sliding_window=sliding_window_for_kernel,
+                    softmax_aux=self._softmax_aux(),
+                    output_attentions=False,
+                    write_kv_cache=False,
+                    **mla_kw,
+                    **extra_mla_kwargs,
+                )
+                return branch_attentions.attention_outputs.reshape(n_toks, w_v.shape[1], self.kv_lora_rank).astype(
+                    query_states.dtype
+                )
+
+            def _dense_branch(operand):
+                kv_pages_b, _hidden_b, _q_resid_b = operand
+                return _run_ragged_mla_readonly(kv_pages_b, {})
+
+            def _sparse_branch(operand):
+                kv_pages_b, hidden_b, q_resid_b = operand
+                selected_b = self.indexer.score_and_select_from_pages(
+                    hidden_b, q_resid_b, table, branch_attn_view, cache_metadata
+                )
+                sparse_extra = {
+                    "sparse_selected": selected_b.reshape(total_tokens, -1),
+                    "sparse_chunk_size": self.indexer.selection_chunk_size,
+                    "sparse_ep_split": getattr(self.config, "dsa_serving_ep_split", None),
+                }
+                return _run_ragged_mla_readonly(kv_pages_b, sparse_extra)
+
+            can_split_decode_prefix = (
+                total_tokens > max_num_seqs and max_num_seqs > 0 and hasattr(cache_metadata, "replace")
+            )
+            if can_split_decode_prefix:
+                prefix_cap = max_num_seqs
+                branch_idx, num_prefix_seqs, prefix_tok_end = self._classify_runtime_paged_dsa_branch(
+                    kv_lens,
+                    qsl,
+                    num_live,
+                    index_topk=int(self.index_topk),
+                    prefix_cap=prefix_cap,
+                )
+
+                def _mixed_prefix_branch(operand):
+                    kv_pages_b, hidden_b, q_resid_b = operand
+                    # 1) Read-only full-batch dense MLA: runs Q-blocked 2-stage pipelined
+                    #    FlashMLA for all in-budget prefill tokens over pre-written kv_pages_b.
+                    dense_latent = _run_ragged_mla_readonly(kv_pages_b, {})
+
+                    # 2) Run indexer scoring + read-only sparse MLA ONLY on the [:prefix_cap]
+                    #    decode prefix (<= max_num_seqs tokens instead of total_tokens).
+                    prefix_qsl = jnp.where(
+                        jnp.arange(max_num_seqs + 1, dtype=jnp.int32) <= num_prefix_seqs,
+                        qsl,
+                        prefix_tok_end,
+                    )
+                    prefix_dist = jnp.stack([num_prefix_seqs, num_prefix_seqs, num_prefix_seqs]).astype(jnp.int32)
+                    prefix_meta_updates: dict[str, tp.Any] = {
+                        "query_start_loc": prefix_qsl,
+                        "request_distribution": prefix_dist,
+                    }
+                    orig_num_seqs = getattr(cache_metadata, "num_seqs", None)
+                    if orig_num_seqs is not None:
+                        prefix_meta_updates["num_seqs"] = jnp.broadcast_to(
+                            num_prefix_seqs, jnp.asarray(orig_num_seqs, jnp.int32).shape
+                        )
+                    if getattr(cache_metadata, "position_ids", None) is not None:
+                        prefix_meta_updates["position_ids"] = cache_metadata.position_ids[:prefix_cap]
+                    if getattr(cache_metadata, "num_kv_update_slices", None) is not None:
+                        prefix_meta_updates["num_kv_update_slices"] = jnp.zeros_like(cache_metadata.num_kv_update_slices)
+                    prefix_meta = cache_metadata.replace(**prefix_meta_updates)
+
+                    hidden_prefix = hidden_b.reshape(1, total_tokens, -1)[:, :prefix_cap]
+                    q_resid_prefix = (
+                        None if q_resid_b is None else q_resid_b.reshape(1, total_tokens, -1)[:, :prefix_cap]
+                    )
+                    selected_prefix = self.indexer.score_and_select_from_pages(
+                        hidden_prefix, q_resid_prefix, table, branch_attn_view, prefix_meta
+                    )
+
+                    q_states_prefix = query_states.reshape(1, total_tokens, *query_states.shape[2:])[:, :prefix_cap]
+                    k_states_prefix = key_states.reshape(1, total_tokens, *key_states.shape[2:])[:, :prefix_cap]
+                    v_states_prefix = value_states.reshape(1, total_tokens, *value_states.shape[2:])[:, :prefix_cap]
+                    prefix_mla_kwargs = {
+                        "queries_nope": mla_kwargs["queries_nope"].reshape(
+                            1, total_tokens, *mla_kwargs["queries_nope"].shape[2:]
+                        )[:, :prefix_cap],
+                        "queries_pe": mla_kwargs["queries_pe"].reshape(
+                            1, total_tokens, *mla_kwargs["queries_pe"].shape[2:]
+                        )[:, :prefix_cap],
+                        "keys_values": mla_kwargs["keys_values"].reshape(
+                            1, total_tokens, *mla_kwargs["keys_values"].shape[2:]
+                        )[:, :prefix_cap],
+                        "keys_pe": mla_kwargs["keys_pe"].reshape(1, total_tokens, *mla_kwargs["keys_pe"].shape[2:])[
+                            :, :prefix_cap
+                        ],
+                        "softmax_scale": mla_kwargs["softmax_scale"],
+                    }
+                    sparse_prefix_extra = {
+                        "sparse_selected": selected_prefix.reshape(prefix_cap, -1),
+                        "sparse_chunk_size": self.indexer.selection_chunk_size,
+                        "sparse_ep_split": getattr(self.config, "dsa_serving_ep_split", None),
+                    }
+                    sparse_prefix_latent = _run_ragged_mla_readonly(
+                        kv_pages_b,
+                        sparse_prefix_extra,
+                        q_states=q_states_prefix,
+                        k_states=k_states_prefix,
+                        v_states=v_states_prefix,
+                        meta_b=prefix_meta,
+                        mla_kw=prefix_mla_kwargs,
+                        init_bias_b=None,
+                        mask_info_b=None,
+                        n_toks=prefix_cap,
+                    )
+                    prefix_mask = (jnp.arange(prefix_cap, dtype=jnp.int32) < prefix_tok_end)[:, None, None]
+                    merged_prefix = jnp.where(prefix_mask, sparse_prefix_latent, dense_latent[:prefix_cap])
+                    # Concatenate instead of dynamic-update-slice (.at[:prefix_cap].set): XLA's
+                    # DynamicSliceFusion rejects a DUS targeting an in-place aliased TVM-FFI output.
+                    return jnp.concatenate([merged_prefix, dense_latent[prefix_cap:]], axis=0)
+
+                latent_out = jax.lax.switch(
+                    branch_idx,
+                    (_dense_branch, _mixed_prefix_branch, _sparse_branch),
+                    (kv_pages_updated, hidden_states, q_resid),
+                )
+            else:
+                all_within_budget = jnp.all(
+                    jnp.where(
+                        jnp.arange(max_num_seqs, dtype=jnp.int32) < num_live,
+                        kv_lens <= int(self.index_topk),
+                        True,
+                    )
+                )
+                latent_out = jax.lax.cond(
+                    all_within_budget,
+                    _dense_branch,
+                    _sparse_branch,
+                    (kv_pages_updated, hidden_states, q_resid),
+                )
+            absorb_v_dtype = latent_out.dtype if jnp.dtype(latent_out.dtype).itemsize >= 2 else jnp.float32
+            attn_output = jnp.einsum(
+                "thk,khv->thv",
+                latent_out.astype(absorb_v_dtype),
+                w_v.astype(absorb_v_dtype),
+                precision=self.precision,
+                preferred_element_type=jnp.float32,
+            ).astype(latent_out.dtype)
+            attn_output = attn_output.reshape(bsz, q_len, -1)
+            result = SparseAttentionLayerOutput(
+                attention_output=self._project_output(attn_output, self._serving_token_split_spec(attn_output)),
+                attention_weight=None,
+                cache_view=cache_view,
+                indexer_aux_loss=indexer_aux_loss,
+            )
+            return result
+
         attentions = self.attention_performer.forward(
             query_states=query_states,
             key_states=key_states,
@@ -1092,9 +1448,14 @@ class DeepSeekSparseAttention(UnifiedAttention):
         if ragged:
             # Native MLA kernels return [tokens, H, kv_lora_rank], the paged adapter [B, S, H, kv_lora_rank].
             latent_out = attentions.attention_outputs.reshape(bsz * q_len, w_v.shape[1], self.kv_lora_rank)
-            attn_output = jnp.einsum("thk,khv->thv", latent_out.astype(jnp.float32), w_v.astype(jnp.float32)).astype(
-                latent_out.dtype
-            )
+            absorb_v_dtype = latent_out.dtype if jnp.dtype(latent_out.dtype).itemsize >= 2 else jnp.float32
+            attn_output = jnp.einsum(
+                "thk,khv->thv",
+                latent_out.astype(absorb_v_dtype),
+                w_v.astype(absorb_v_dtype),
+                precision=self.precision,
+                preferred_element_type=jnp.float32,
+            ).astype(latent_out.dtype)
             attn_output = attn_output.reshape(bsz, q_len, -1)
         else:
             attn_output = self._merge_heads(attentions.attention_outputs)

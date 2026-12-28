@@ -236,24 +236,45 @@ class CompileOrchestrator:
         for reqs in compiled_reqs_by_tokens.values():
             reqs.sort()
         token_buckets = sorted(compiled_reqs_by_tokens)
+        sorted_reqs = sorted({int(r) for r in reqs_padds})
         pairs: list[tuple[int, int]] = []
         seen: set[tuple[int, int]] = set()
-        for reqs_padd in sorted({int(r) for r in reqs_padds}):
-            num_tokens = next((t for t in token_buckets if t >= reqs_padd), None)
-            if num_tokens is None:
-                continue
-            compiled_reqs = next((r for r in compiled_reqs_by_tokens[num_tokens] if r >= reqs_padd), None)
+        if not sorted_reqs:
+            return pairs
+        max_reqs_padd = sorted_reqs[-1]
+
+        def _maybe_add(num_tokens: int, target_reqs: int, *, allow_largest_fallback: bool = False) -> None:
+            reqs_for_t = compiled_reqs_by_tokens[num_tokens]
+            compiled_reqs = next((r for r in reqs_for_t if r >= target_reqs), None)
             if compiled_reqs is None:
-                continue
+                if not allow_largest_fallback or not reqs_for_t:
+                    return
+                compiled_reqs = reqs_for_t[-1]
             pair = (num_tokens, compiled_reqs)
             if pair in seen:
-                continue
+                return
             if (traces_decode_layout(num_tokens, compiled_reqs) or prefer_replicated_residual) and (
                 pair not in single_token_pairs
             ):
-                continue
+                return
             seen.add(pair)
             pairs.append(pair)
+
+        reqs_by_token_bucket: dict[int, list[int]] = {}
+        for reqs_padd in sorted_reqs:
+            num_tokens = next((t for t in token_buckets if t >= reqs_padd), None)
+            if num_tokens is not None:
+                reqs_by_token_bucket.setdefault(num_tokens, []).append(reqs_padd)
+
+        for num_tokens in token_buckets:
+            for reqs_padd in reqs_by_token_bucket.get(num_tokens, ()):
+                _maybe_add(num_tokens, reqs_padd)
+            if num_tokens <= max_reqs_padd:
+                # Any compiled token bucket <= max(sorted_reqs) can serve pure-decode
+                # steps of 1..num_tokens active requests (including intermediate token
+                # buckets like T=2 or T=16 when sorted_reqs is sparse, e.g. [1,4,8,32,64]).
+                target_reqs = next((r for r in sorted_reqs if r >= num_tokens), max_reqs_padd)
+                _maybe_add(num_tokens, target_reqs, allow_largest_fallback=True)
         return pairs
 
     def compile(
@@ -485,6 +506,14 @@ class CompileOrchestrator:
             logits_buckets=logits_buckets,
             sampler_buckets=[int(r) for r in sampler_reqs_padds_to_compile],
         )
+        if not self._manager.model.mesh.is_mpmd:
+            from easydel.caching import CompressedWindowCache
+            from easydel.caching.compressed_window import SharedCompressedWindowCache
+
+            if isinstance(self._manager.kv_pages, CompressedWindowCache | SharedCompressedWindowCache):
+                cw_views = [v for v in getattr(self._manager.kv_pages, "views", ()) if v is not None]
+                cw_slots = int(cw_views[0].cache_position.shape[0]) if cw_views else int(max_num_reqs)
+                self._manager.kv_pages = self._manager.kv_pages.reset_slots(numpy.arange(cw_slots, dtype=numpy.int32))
 
     def _compile_model_step_variant(
         self,

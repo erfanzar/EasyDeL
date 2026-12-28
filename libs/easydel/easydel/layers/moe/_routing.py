@@ -53,6 +53,14 @@ from spectrax.common_types import Replicated
 
 from easydel.infra.sharding import inference_mode_forces_decode, sharding_for_layout
 
+_GPU_TILELANG_SUPPORTED_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+
 ScoreFn = tp.Literal["sigmoid", "softmax", "none"]
 GroupScore = tp.Literal["topk_sum", "max"]
 
@@ -464,6 +472,161 @@ def _group_eligibility(
     return jnp.repeat(group_mask > 0, group_size, axis=1)
 
 
+def _in_shard_map_context() -> bool:
+    """Return whether execution is currently traced inside ``jax.shard_map``.
+
+    Checks ``jax.sharding.get_abstract_mesh().manual_axes`` (which works under
+    both ``jax.set_mesh`` and legacy ``with mesh:``, and avoids false positives
+    when inside a mesh context outside ``shard_map``). Requires every non-trivial
+    mesh axis to be manual so single-device TileLang FFI kernels never receive a
+    still-sharded tracer under partial ``shard_map``.
+    """
+    try:
+        mesh = jax.sharding.get_abstract_mesh()
+        if mesh is not None and not mesh.empty and len(mesh.manual_axes) > 0:
+            return all(ax in mesh.manual_axes or int(mesh.shape[ax]) <= 1 for ax in mesh.axis_names)
+        return False
+    except Exception:
+        pass
+    try:
+        axis_env = jax.core.thread_local_state.trace_state.axis_env
+        if getattr(axis_env, "names", None):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_multi_device_sharded(*arrays: Array | None) -> bool:
+    """Return whether any array/tracer is placed across more than one device."""
+    for arr in arrays:
+        if arr is None:
+            continue
+        sharding = getattr(arr, "sharding", None)
+        if sharding is None:
+            sharding = getattr(getattr(arr, "aval", None), "sharding", None)
+        if sharding is None:
+            continue
+        mesh = getattr(sharding, "mesh", None)
+        mesh_size = getattr(mesh, "size", None)
+        if mesh_size is not None:
+            if int(mesh_size) > 1:
+                return True
+            continue
+        num_devices = getattr(sharding, "num_devices", None)
+        if num_devices is not None:
+            if int(num_devices) > 1:
+                return True
+            continue
+        try:
+            device_set = getattr(sharding, "device_set", None)
+        except ValueError:
+            device_set = None
+        if device_set is not None and len(device_set) > 1:
+            return True
+    return False
+
+
+def _is_batch_or_jvp_tracer(*arrays: Array | None) -> bool:
+    """Return whether any array is a ``jax.vmap`` ``BatchTracer`` or forward-mode ``JVPTracer``."""
+    from jax._src.interpreters import ad, batching
+
+    return any(isinstance(arr, (batching.BatchTracer, ad.JVPTracer)) for arr in arrays if arr is not None)
+
+
+def _has_active_multi_device_mesh() -> bool:
+    """Return True when an active Auto/Explicit mesh spans >1 device outside manual ``shard_map``."""
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty and int(getattr(ambient, "size", 1)) > 1:
+        return True
+    stage_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+    if stage_mesh is not None and int(getattr(stage_mesh, "size", 1)) > 1:
+        return True
+    return False
+
+
+def _try_gpu_tilelang_group_topk_select(
+    gate_logits: Array,
+    e_score_correction_bias: Array | None,
+    *,
+    k: int,
+    n_routed_experts: int,
+    score_fn: ScoreFn,
+    n_group: int,
+    topk_group: int,
+    group_topk_k: int,
+    group_score: GroupScore,
+    norm_topk_prob: bool,
+    routed_scaling_factor: float,
+    norm_eps: float,
+) -> tuple[Array, Array] | None:
+    """Dispatch to the fused TileLang GPU router when shapes, dtypes, and sharding qualify."""
+    from easydel.utils.helpers import check_bool_flag
+
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if gate_logits.ndim != 2:
+        return None
+    tokens, experts = int(gate_logits.shape[0]), int(gate_logits.shape[1])
+    k_int = int(k)
+    n_group_int = int(n_group)
+    if (
+        experts != int(n_routed_experts)
+        or score_fn not in ("sigmoid", "softmax", "none")
+        or (n_group_int > 1 and group_score not in ("topk_sum", "max"))
+        or int(topk_group) < 1
+        or int(group_topk_k) < 1
+        or jnp.dtype(gate_logits.dtype) not in _GPU_TILELANG_SUPPORTED_DTYPES
+    ):
+        return None
+    if e_score_correction_bias is not None:
+        if jnp.dtype(e_score_correction_bias.dtype) not in _GPU_TILELANG_SUPPORTED_DTYPES:
+            return None
+        if tuple(int(d) for d in e_score_correction_bias.shape) not in ((experts,), (1, experts), (tokens, experts)):
+            return None
+    if _is_batch_or_jvp_tracer(gate_logits, e_score_correction_bias):
+        return None
+    if not _in_shard_map_context() and (
+        _has_active_multi_device_mesh() or _is_multi_device_sharded(gate_logits, e_score_correction_bias)
+    ):
+        return None
+
+    from ejkernel.modules.operations.moe_group_topk_select import (
+        TILELANG_MAX_EXPERTS,
+        TILELANG_MAX_GROUPS,
+        TILELANG_MAX_K,
+        moe_group_topk_select_tilelang_available,
+    )
+    from ejkernel.modules.operations.moe_group_topk_select import (
+        moe_group_topk_select as ejkernel_moe_group_topk_select,
+    )
+
+    if not (
+        1 <= experts <= TILELANG_MAX_EXPERTS
+        and 1 <= k_int <= TILELANG_MAX_K
+        and k_int <= experts
+        and 1 <= n_group_int <= TILELANG_MAX_GROUPS
+        and experts % n_group_int == 0
+        and moe_group_topk_select_tilelang_available()
+    ):
+        return None
+
+    return ejkernel_moe_group_topk_select(
+        gate_logits,
+        e_score_correction_bias,
+        k=k_int,
+        score_fn=score_fn,
+        n_group=n_group_int,
+        topk_group=int(topk_group),
+        group_topk_k=int(group_topk_k),
+        group_score=group_score,
+        norm_topk_prob=bool(norm_topk_prob),
+        routed_scaling_factor=float(routed_scaling_factor),
+        norm_eps=float(norm_eps),
+        platform="tilelang",
+    )
+
+
 def moe_group_topk_select(
     gate_logits: Float[Array, "tokens experts"],
     pre_bias_logits: Array | None,
@@ -528,6 +691,25 @@ def moe_group_topk_select(
     """
     del pre_bias_logits
 
+    is_gpu = jax.default_backend() == "gpu"
+    if is_gpu:
+        fused = _try_gpu_tilelang_group_topk_select(
+            gate_logits,
+            e_score_correction_bias,
+            k=k,
+            n_routed_experts=n_routed_experts,
+            score_fn=score_fn,
+            n_group=n_group,
+            topk_group=topk_group,
+            group_topk_k=group_topk_k,
+            group_score=group_score,
+            norm_topk_prob=norm_topk_prob,
+            routed_scaling_factor=routed_scaling_factor,
+            norm_eps=norm_eps,
+        )
+        if fused is not None:
+            return fused
+
     scores = _score(gate_logits, score_fn)
 
     if e_score_correction_bias is None:
@@ -547,9 +729,15 @@ def moe_group_topk_select(
         )
         scores_for_choice = jnp.where(eligible, scores_for_choice, -jnp.inf)
 
-    topk_indices = _topk_indices(scores_for_choice, k)
     combine = scores if eligible is None else jnp.where(eligible, scores, jnp.zeros((), scores.dtype))
-    topk_weights = _take_topk(combine, topk_indices)
+    if is_gpu:
+        # Avoid TPU k-loop argmax and O(T*K*E) one-hot broadcast on GPU fallback.
+        key = jnp.maximum(scores_for_choice, jnp.finfo(scores_for_choice.dtype).min)
+        topk_indices = jax.lax.top_k(key, k=k)[1].astype(jnp.int32)
+        topk_weights = jnp.take_along_axis(combine, topk_indices, axis=-1)
+    else:
+        topk_indices = _topk_indices(scores_for_choice, k)
+        topk_weights = _take_topk(combine, topk_indices)
 
     if norm_topk_prob:
         topk_weights = normalize_topk_weights(topk_weights, norm_eps)

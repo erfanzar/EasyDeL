@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 from collections.abc import Mapping
 from functools import lru_cache
 
@@ -154,7 +155,8 @@ def ep_carries_batch_inactive_reason(
     return None
 
 
-AUTO_CHUNK_BUFFER_BYTES = 2**31
+_DEFAULT_AUTO_CHUNK_BUFFER_BYTES: int = 2**31
+AUTO_CHUNK_BUFFER_BYTES: int = _DEFAULT_AUTO_CHUNK_BUFFER_BYTES
 """Largest per-core dispatch buffer the automatic ``moe_chunk_size`` keeps in one pass, and the most a chunk holds.
 
 Measured on GLM-5.3-Flash training on TPU v5p (hidden 4096, top-8, bf16 rows, 131072 tokens per core, 4-way tensor
@@ -163,8 +165,81 @@ per chip, against 13.02 s and 94.3 GB for the single pass. An earlier configurat
 with 4096-token chunks, 22.06-22.51 s with 16384 and 21.32-21.60 s with 32768.
 """
 
+AUTO_CHUNK_LARGE_GPU_BUFFER_BYTES: int = 2**32
+"""Larger 4 GiB dispatch-buffer cap automatically applied on high-HBM GPUs (115-200 GiB, e.g. H200 / B200 180-192 GB).
+
+Allows 131K single-microbatch runs such as Nemotron 3.5-30B-A3B (3.94 GiB single-pass dispatch buffer, ~12 GiB live
+across fwd+bwd) to run in a single pass without a 2-chunk loop, while keeping 80-96 GB GPUs (A100/H100/H100-NVL)
+safely at the 2 GiB cap.
+"""
+
+AUTO_CHUNK_XLARGE_GPU_BUFFER_BYTES: int = 2**33
+"""8 GiB dispatch-buffer cap automatically applied on ultra-high-HBM GPUs (>= 200 GiB, e.g. B300 288 GB).
+
+On 288 GB B300 (allocator limit ~251.6 GiB), an 8 GiB single-pass dispatch buffer (~24 GiB live across fwd+bwd, <10%
+of usable HBM) lets multi-microbatch 131K runs such as Nemotron 3.5-30B-A3B mb=2 (7.875 GiB single-pass dispatch
+buffer) run single-pass without chunk-loop overhead, while larger workloads (e.g. mb >= 3 or ``fsdp_is_ep_bound=True``
+at 31.5-63 GiB) still engage the anchored chunked dispatch automatically.
+"""
+
+_LARGE_GPU_HBM_THRESHOLD_BYTES: int = 115 * 2**30  # ~123.5 GB allocator limit (excludes 80-96 GB GPUs)
+_XLARGE_GPU_HBM_THRESHOLD_BYTES: int = 200 * 2**30  # ~214.7 GB allocator limit (excludes 180-192 GB B200; matches B300)
+
 AUTO_CHUNK_ALIGN = 1024
 """Automatic chunks hold a multiple of this many tokens, so ``tokens * top_k`` suits the row-gather kernels."""
+
+
+@lru_cache(maxsize=4)
+def _gpu_device_memory_limit_bytes(backend: str) -> int | None:
+    """Return the active GPU allocator memory limit in bytes, or ``None``."""
+    if backend != "gpu":
+        return None
+    try:
+        import jax
+
+        devices = jax.local_devices(backend="gpu")
+        if not devices:
+            return None
+        stats = devices[0].memory_stats()
+        if not isinstance(stats, dict):
+            return None
+        limit = stats.get("bytes_limit") or stats.get("bytes_reservable_limit") or stats.get("bytes_total")
+        return int(limit) if limit else None
+    except Exception:
+        return None
+
+
+def _effective_auto_chunk_buffer_bytes() -> int:
+    """Resolve the active dispatch-buffer cap for :func:`auto_moe_chunk_size`.
+
+    Honors explicit overrides/monkeypatches to :data:`AUTO_CHUNK_BUFFER_BYTES`;
+    otherwise selects:
+
+    * :data:`AUTO_CHUNK_XLARGE_GPU_BUFFER_BYTES` (8 GiB) when the active JAX
+      GPU exposes at least :data:`_XLARGE_GPU_HBM_THRESHOLD_BYTES` (200 GiB,
+      e.g. 288 GB B300),
+    * :data:`AUTO_CHUNK_LARGE_GPU_BUFFER_BYTES` (4 GiB) when the active JAX GPU
+      exposes at least :data:`_LARGE_GPU_HBM_THRESHOLD_BYTES` (115 GiB, e.g.
+      H200 / 180-192 GB B200),
+    * :data:`AUTO_CHUNK_BUFFER_BYTES` (2 GiB) on TPU, CPU, and <= 96 GB GPUs.
+    """
+    if AUTO_CHUNK_BUFFER_BYTES != _DEFAULT_AUTO_CHUNK_BUFFER_BYTES:
+        return int(AUTO_CHUNK_BUFFER_BYTES)
+    if "jax" not in sys.modules:
+        return AUTO_CHUNK_BUFFER_BYTES
+    try:
+        import jax
+
+        backend = jax.default_backend()
+    except Exception:
+        return AUTO_CHUNK_BUFFER_BYTES
+    gpu_limit = _gpu_device_memory_limit_bytes(backend)
+    if gpu_limit is not None:
+        if gpu_limit >= _XLARGE_GPU_HBM_THRESHOLD_BYTES:
+            return AUTO_CHUNK_XLARGE_GPU_BUFFER_BYTES
+        if gpu_limit >= _LARGE_GPU_HBM_THRESHOLD_BYTES:
+            return AUTO_CHUNK_LARGE_GPU_BUFFER_BYTES
+    return AUTO_CHUNK_BUFFER_BYTES
 
 
 def auto_moe_chunk_size(
@@ -177,9 +252,11 @@ def auto_moe_chunk_size(
     """Tokens per chunk of the automatic ``moe_chunk_size`` for one fused-MoE shard (``None``: a single pass).
 
     A shard whose single-pass dispatch buffer, ``dispatch_tokens * num_experts_per_tok * hidden_size * dtype_bytes``
-    bytes, fits in :data:`AUTO_CHUNK_BUFFER_BYTES` keeps the single pass. A larger one runs in the fewest chunks that
-    each fit, all of one size rounded up to :data:`AUTO_CHUNK_ALIGN` tokens, so the padded tail adds at most
-    ``AUTO_CHUNK_ALIGN`` tokens per chunk instead of most of a chunk.
+    bytes, fits in the effective buffer cap (:data:`AUTO_CHUNK_BUFFER_BYTES` 2 GiB,
+    :data:`AUTO_CHUNK_LARGE_GPU_BUFFER_BYTES` 4 GiB on 115-200 GiB GPUs such as H200/B200, or
+    :data:`AUTO_CHUNK_XLARGE_GPU_BUFFER_BYTES` 8 GiB on >= 200 GiB GPUs such as 288 GB B300) keeps the single pass.
+    A larger one runs in the fewest chunks that each fit, all of one size rounded up to :data:`AUTO_CHUNK_ALIGN`
+    tokens, so the padded tail adds at most ``AUTO_CHUNK_ALIGN`` tokens per chunk instead of most of a chunk.
 
     Args:
         dispatch_tokens: Tokens one shard dispatches, its share of the batch (every expert shard holds it under the ring).
@@ -190,11 +267,12 @@ def auto_moe_chunk_size(
     Returns:
         Tokens per chunk, or ``None`` for the single pass.
     """
+    buffer_bytes = _effective_auto_chunk_buffer_bytes()
     row_bytes = int(num_experts_per_tok) * int(hidden_size) * int(dtype_bytes)
     tokens = int(dispatch_tokens)
-    if tokens * row_bytes <= AUTO_CHUNK_BUFFER_BYTES:
+    if tokens * row_bytes <= buffer_bytes:
         return None
-    max_tokens = max(AUTO_CHUNK_ALIGN, AUTO_CHUNK_BUFFER_BYTES // row_bytes // AUTO_CHUNK_ALIGN * AUTO_CHUNK_ALIGN)
+    max_tokens = max(AUTO_CHUNK_ALIGN, buffer_bytes // row_bytes // AUTO_CHUNK_ALIGN * AUTO_CHUNK_ALIGN)
     num_chunks = -(-tokens // max_tokens)
     chunk = -(-tokens // num_chunks)
     return -(-chunk // AUTO_CHUNK_ALIGN) * AUTO_CHUNK_ALIGN

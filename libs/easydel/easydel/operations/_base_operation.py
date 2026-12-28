@@ -114,19 +114,25 @@ class BaseOperation(ABC):
         """Resolve eJKernel platform precedence honoring ``FORCE_NATIVE_RUNTIME=1``."""
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             return "xla"
+
+        def _normalize(value: tp.Any) -> str | None:
+            if value is None:
+                return None
+            raw = str(getattr(value, "value", value)).strip().lower()
+            if not raw or raw in ("auto", "jax"):
+                return None
+            return raw
+
         if explicit_platform is not None:
-            return explicit_platform
+            return _normalize(explicit_platform)
         if cfg is not None:
             cfg_platform = cfg.get("platform") if isinstance(cfg, dict) else getattr(cfg, "platform", None)
-            if cfg_platform is not None:
-                return cfg_platform
+            if (normalized := _normalize(cfg_platform)) is not None:
+                return normalized
         if use_metadata_platform and self.metadata is not None:
             meta_platform = getattr(self.metadata, "platform", None)
-            if (
-                meta_platform is not None
-                and str(getattr(meta_platform, "value", meta_platform)).strip().lower() != "jax"
-            ):
-                return meta_platform
+            if (normalized := _normalize(meta_platform)) is not None:
+                return normalized
         return None
 
     @abstractmethod

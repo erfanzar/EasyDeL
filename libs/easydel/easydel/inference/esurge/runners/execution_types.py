@@ -144,6 +144,196 @@ class MinimalDeviceState:
     num_tokens: jax.Array
 
 
+@dataclass(frozen=True)
+class StepI32GroupSlice:
+    """16-byte-aligned slice offsets of one cache group inside :attr:`BatchMetadata.packed_step_i32`.
+
+    Every offset is in ``int32`` elements and is guaranteed to be a multiple of 4
+    (16 bytes). Shapes are static compile-time metadata so slices fold into XLA
+    consumers with zero runtime overhead.
+    """
+
+    ctx_off: int
+    ctx_len: int
+    qsl_off: int
+    qsl_shape: tuple[int, ...]
+    nseq_off: int
+    rdist_off: int
+    rdist_shape: tuple[int, ...]
+    pos_off: int = -1
+
+
+def _align4(n: int) -> int:
+    """Round an ``int32`` element count up to a multiple of 4 (16-byte alignment)."""
+    return (int(n) + 3) & ~3
+
+
+@dataclass(frozen=True)
+class StepI32SlabLayout:
+    """Static 16-byte-aligned layout of :attr:`BatchMetadata.packed_step_i32`.
+
+    Packs all per-step ``int32`` metadata vectors into one contiguous 1D ``int32``
+    buffer so the host performs a single H2D transfer per step and PJRT tracks a
+    single metadata leaf instead of 7-20 separate arrays. Every slice offset is
+    aligned to 4 ``int32`` elements (16 bytes).
+    """
+
+    num_tokens: int
+    max_num_reqs: int
+    includes_tokens: bool
+    ids_off: int
+    pos_off: int
+    qsl_off: int
+    seq_off: int
+    sched_off: int
+    logits_off: int
+    topk_off: int
+    misc_off: int
+    rdist_off: int
+    dp_qsl_off: int
+    dp_qsl_shape: tuple[int, int]
+    dp_rdist_off: int
+    dp_rdist_shape: tuple[int, int]
+    dp_ctx_off: int
+    dp_ctx_shape: tuple[int, int]
+    rslot_off: int
+    rslot_shape: tuple[int, int]
+    scom0_off: int
+    scom1_off: int
+    groups: tuple[StepI32GroupSlice, ...]
+    total_len: int
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        num_tokens: int,
+        max_num_reqs: int,
+        includes_tokens: bool,
+        dp_size: int = 1,
+        dp_query_rows: int = 1,
+        dp_rows_per_rank: int = 1,
+        has_recurrent_slots: bool = False,
+        enable_spec_recurrent_commit: bool = False,
+        group_caps: tuple[int, ...] = (),
+    ) -> StepI32SlabLayout:
+        """Build a 16-byte-aligned slab layout for a fixed bucket configuration."""
+        cursor = 0
+
+        def alloc(count: int) -> int:
+            nonlocal cursor
+            off = cursor
+            cursor += _align4(count)
+            return off
+
+        t = int(num_tokens)
+        r = int(max_num_reqs)
+        dp = max(1, int(dp_size))
+        use_dp = dp > 1
+
+        if includes_tokens:
+            ids_off = alloc(t)
+            pos_off = alloc(t)
+        else:
+            ids_off = -1
+            pos_off = -1
+
+        qsl_off = alloc(r + 1)
+        seq_off = alloc(r)
+        sched_off = alloc(r)
+        logits_off = alloc(r)
+        topk_off = alloc(r)
+        misc_off = alloc(2)
+        rdist_off = alloc(3)
+
+        if use_dp:
+            dp_qsl_shape = (dp, int(dp_query_rows))
+            dp_rdist_shape = (dp, 3)
+            dp_ctx_shape = (dp, int(dp_rows_per_rank))
+            dp_qsl_off = alloc(dp_qsl_shape[0] * dp_qsl_shape[1])
+            dp_rdist_off = alloc(dp_rdist_shape[0] * dp_rdist_shape[1])
+            dp_ctx_off = alloc(dp_ctx_shape[0] * dp_ctx_shape[1])
+        else:
+            dp_qsl_shape = (0, 0)
+            dp_rdist_shape = (0, 0)
+            dp_ctx_shape = (0, 0)
+            dp_qsl_off = -1
+            dp_rdist_off = -1
+            dp_ctx_off = -1
+
+        if use_dp or has_recurrent_slots:
+            rslot_shape = (dp, int(dp_rows_per_rank))
+            rslot_off = alloc(rslot_shape[0] * rslot_shape[1])
+        else:
+            rslot_shape = (0, 0)
+            rslot_off = -1
+
+        if enable_spec_recurrent_commit:
+            scom0_off = alloc(r)
+            scom1_off = alloc(r)
+        else:
+            scom0_off = -1
+            scom1_off = -1
+
+        group_slices: list[StepI32GroupSlice] = []
+        for cap in group_caps:
+            cap_i = int(cap)
+            g_ctx_off = alloc(cap_i)
+            if use_dp:
+                g_qsl_shape: tuple[int, ...] = (dp, int(dp_query_rows))
+                g_rdist_shape: tuple[int, ...] = (dp, 3)
+                g_qsl_off = alloc(dp * int(dp_query_rows))
+                g_nseq_off = alloc(1)
+                g_rdist_off = alloc(dp * 3)
+                g_pos_off = -1
+            else:
+                g_qsl_shape = (cap_i + 1,)
+                g_rdist_shape = (3,)
+                g_qsl_off = alloc(cap_i + 1)
+                g_nseq_off = alloc(1)
+                g_rdist_off = alloc(3)
+                g_pos_off = alloc(t) if includes_tokens else -1
+            group_slices.append(
+                StepI32GroupSlice(
+                    ctx_off=g_ctx_off,
+                    ctx_len=cap_i,
+                    qsl_off=g_qsl_off,
+                    qsl_shape=g_qsl_shape,
+                    nseq_off=g_nseq_off,
+                    rdist_off=g_rdist_off,
+                    rdist_shape=g_rdist_shape,
+                    pos_off=g_pos_off,
+                )
+            )
+
+        return cls(
+            num_tokens=t if includes_tokens else 0,
+            max_num_reqs=r,
+            includes_tokens=bool(includes_tokens),
+            ids_off=ids_off,
+            pos_off=pos_off,
+            qsl_off=qsl_off,
+            seq_off=seq_off,
+            sched_off=sched_off,
+            logits_off=logits_off,
+            topk_off=topk_off,
+            misc_off=misc_off,
+            rdist_off=rdist_off,
+            dp_qsl_off=dp_qsl_off,
+            dp_qsl_shape=dp_qsl_shape,
+            dp_rdist_off=dp_rdist_off,
+            dp_rdist_shape=dp_rdist_shape,
+            dp_ctx_off=dp_ctx_off,
+            dp_ctx_shape=dp_ctx_shape,
+            rslot_off=rslot_off,
+            rslot_shape=rslot_shape,
+            scom0_off=scom0_off,
+            scom1_off=scom1_off,
+            groups=tuple(group_slices),
+            total_len=cursor,
+        )
+
+
 @auto_pytree(frozen=True)
 class BatchMetadata:
     """Precomputed tensors describing the current batch layout.
@@ -167,7 +357,7 @@ class BatchMetadata:
     """
 
     # Packed int32: [2, max_num_reqs+1] => (query_start_loc, seq_lens_padded)
-    packed_qsl_seqlens: jax.Array
+    packed_qsl_seqlens: jax.Array | None = None
 
     # Packed per-request parameters (padded to batch bucket):
     # - int32: [3, padded_num_reqs] => (scheduled, logits_indices, top_k)
@@ -175,14 +365,18 @@ class BatchMetadata:
     #       temperature, top_p, min_p,
     #       frequency_penalty, presence_penalty, repetition_penalty
     #   )
-    packed_i32_padded: jax.Array
-    packed_f32_padded: jax.Array
+    packed_i32_padded: jax.Array | None = None
+    packed_f32_padded: jax.Array | None = None
 
     # Packed int32: [5] => (num_requests, padded_num_reqs, request_distribution[0:3])
-    packed_misc_i32: jax.Array
-    pages_tables: jax.Array
-    input_ids_buf: jax.Array
-    position_ids_buf: jax.Array
+    packed_misc_i32: jax.Array | None = None
+    pages_tables: jax.Array | None = None
+    input_ids_buf: jax.Array | None = None
+    position_ids_buf: jax.Array | None = None
+    # Optional consolidated 16-byte-aligned 1D int32 slab holding all per-step int32
+    # metadata (and on non-DP, input_ids + positions + cache-group int32s) in one H2D put.
+    packed_step_i32: jax.Array | None = None
+    step_i32_layout: StepI32SlabLayout | None = field(pytree_node=False, default=None)
     # Optional int32[dp, rows_per_dp+1] rank-local query starts for rank-major DP batches.
     dp_query_start_loc: jax.Array | None = None
     # Optional int32[dp, 3] per-rank request distributions for rank-major DP model batches.
@@ -233,6 +427,37 @@ class BatchMetadata:
     layer_to_cache_group: tuple[int, ...] = field(pytree_node=False, default=())
 
     @property
+    def num_token_slots(self) -> int:
+        """Static token-bucket width without touching device arrays."""
+        if self.step_i32_layout is not None and self.step_i32_layout.includes_tokens:
+            return int(self.step_i32_layout.num_tokens)
+        return int(self.input_ids_buf.shape[-1])
+
+    @property
+    def effective_input_ids(self) -> jax.Array:
+        """Input token IDs ``[num_tokens]``, sliced from :attr:`packed_step_i32` when packed."""
+        if (
+            self.packed_step_i32 is not None
+            and self.step_i32_layout is not None
+            and self.step_i32_layout.includes_tokens
+        ):
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.ids_off : layout.ids_off + layout.num_tokens]
+        return self.input_ids_buf
+
+    @property
+    def effective_position_ids(self) -> jax.Array:
+        """Position IDs ``[num_tokens]``, sliced from :attr:`packed_step_i32` when packed."""
+        if (
+            self.packed_step_i32 is not None
+            and self.step_i32_layout is not None
+            and self.step_i32_layout.includes_tokens
+        ):
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.pos_off : layout.pos_off + layout.num_tokens]
+        return self.position_ids_buf
+
+    @property
     def model_input_ids(self) -> jax.Array:
         """Get input ids with any device-resident PP sampled-token handoff applied.
 
@@ -256,24 +481,33 @@ class BatchMetadata:
                 with placeholder positions replaced by the corresponding ids
                 from the device-resident handoff arrays when present.
         """
+        base_input_ids = self.effective_input_ids
         if (
             self.input_token_handoff_positions is None
             or self.input_token_handoff_ids is None
             or self.input_token_handoff_count is None
             or self.input_token_handoff_offset is None
         ):
-            return self.input_ids_buf
+            return base_input_ids
 
-        buf_len = int(self.input_ids_buf.shape[0])
+        buf_len = int(base_input_ids.shape[0])
         handoff_slots = jnp.arange(self.input_token_handoff_positions.shape[0], dtype=jnp.int32)
         offset = jnp.asarray(self.input_token_handoff_offset, dtype=jnp.int32).reshape(())
         count = jnp.asarray(self.input_token_handoff_count, dtype=jnp.int32).reshape(())
         live = (handoff_slots >= offset) & (handoff_slots < (offset + count))
         handoff_positions = self.input_token_handoff_positions - offset
         valid_pos = live & (handoff_positions >= 0) & (handoff_positions < buf_len)
+        if not hasattr(base_input_ids, "at"):
+            out_ids = np.array(base_input_ids, copy=True)
+            valid_np = np.asarray(valid_pos, dtype=bool)
+            if np.any(valid_np):
+                pos_np = np.asarray(handoff_positions, dtype=np.intp)[valid_np]
+                ids_np = np.asarray(self.input_token_handoff_ids, dtype=out_ids.dtype)[valid_np]
+                out_ids[pos_np] = ids_np
+            return out_ids
         target_positions = jnp.where(valid_pos, handoff_positions, buf_len)
-        return self.input_ids_buf.at[target_positions].set(
-            self.input_token_handoff_ids.astype(self.input_ids_buf.dtype),
+        return base_input_ids.at[target_positions].set(
+            self.input_token_handoff_ids.astype(base_input_ids.dtype),
             mode="drop",
         )
 
@@ -287,6 +521,9 @@ class BatchMetadata:
                 where request i's tokens begin. The last element contains the
                 total number of tokens across all requests.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.qsl_off : layout.qsl_off + layout.max_num_reqs + 1]
         return self.packed_qsl_seqlens[0]
 
     @property
@@ -302,6 +539,9 @@ class BatchMetadata:
             The packed row is padded to `max_num_reqs+1` to share a single
             buffer with query_start_loc, so we slice off the last element.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.seq_off : layout.seq_off + layout.max_num_reqs]
         return self.packed_qsl_seqlens[1, :-1]
 
     @property
@@ -313,6 +553,9 @@ class BatchMetadata:
                 Indicates how many tokens from each request are being processed
                 in this step. Zero means the request is not participating.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.sched_off : layout.sched_off + layout.max_num_reqs]
         return self.packed_i32_padded[0]
 
     @property
@@ -324,6 +567,9 @@ class BatchMetadata:
                 request, this is the index of the last token in the packed
                 batch, which is used to extract logits for next-token prediction.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.logits_off : layout.logits_off + layout.max_num_reqs]
         return self.packed_i32_padded[1]
 
     @property
@@ -334,6 +580,9 @@ class BatchMetadata:
             jax.Array: Top-k values with shape [padded_num_reqs]. Zero means
                 no top-k filtering is applied for that request.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            layout = self.step_i32_layout
+            return self.packed_step_i32[layout.topk_off : layout.topk_off + layout.max_num_reqs]
         return self.packed_i32_padded[2]
 
     @property
@@ -409,7 +658,17 @@ class BatchMetadata:
             jax.Array: Scalar containing the number of active requests in
                 this batch, excluding padding.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            return self.packed_step_i32[self.step_i32_layout.misc_off]
         return self.packed_misc_i32[0]
+
+    @property
+    def num_requests_1d(self) -> jax.Array:
+        """Return ``num_requests`` as a 16-byte-aligned 1-element int32 vector ``[1]``."""
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            off = self.step_i32_layout.misc_off
+            return self.packed_step_i32[off : off + 1]
+        return jnp.array([self.packed_misc_i32[0]], dtype=jnp.int32)
 
     @property
     def padded_num_reqs(self) -> jax.Array:
@@ -420,6 +679,8 @@ class BatchMetadata:
                 typically a power of 2 to reduce the number of unique
                 compiled function variants.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            return self.packed_step_i32[self.step_i32_layout.misc_off + 1]
         return self.packed_misc_i32[1]
 
     @property
@@ -431,6 +692,9 @@ class BatchMetadata:
                 Used by ragged page attention v3 to optimize memory access patterns
                 based on whether requests are in decode or prefill phase.
         """
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None:
+            off = self.step_i32_layout.rdist_off
+            return self.packed_step_i32[off : off + 3]
         return self.packed_misc_i32[2:5]
 
     @property
@@ -438,6 +702,14 @@ class BatchMetadata:
         """Get rank-local request distributions when rank-major DP is active."""
         if self.dp_request_distribution is not None:
             return self.dp_request_distribution
+        if (
+            self.packed_step_i32 is not None
+            and self.step_i32_layout is not None
+            and self.step_i32_layout.dp_rdist_off >= 0
+        ):
+            layout = self.step_i32_layout
+            n = layout.dp_rdist_shape[0] * layout.dp_rdist_shape[1]
+            return self.packed_step_i32[layout.dp_rdist_off : layout.dp_rdist_off + n].reshape(layout.dp_rdist_shape)
         return self.request_distribution
 
     @property
@@ -445,6 +717,14 @@ class BatchMetadata:
         """Get rank-local query starts when rank-major DP is active."""
         if self.dp_query_start_loc is not None:
             return self.dp_query_start_loc
+        if (
+            self.packed_step_i32 is not None
+            and self.step_i32_layout is not None
+            and self.step_i32_layout.dp_qsl_off >= 0
+        ):
+            layout = self.step_i32_layout
+            n = layout.dp_qsl_shape[0] * layout.dp_qsl_shape[1]
+            return self.packed_step_i32[layout.dp_qsl_off : layout.dp_qsl_off + n].reshape(layout.dp_qsl_shape)
         return self.query_start_loc
 
     @property
@@ -452,12 +732,87 @@ class BatchMetadata:
         """Get context lengths aligned with rank-major DP page tables."""
         if self.dp_context_lens is not None:
             return self.dp_context_lens.reshape(-1)
+        if (
+            self.packed_step_i32 is not None
+            and self.step_i32_layout is not None
+            and self.step_i32_layout.dp_ctx_off >= 0
+        ):
+            layout = self.step_i32_layout
+            n = layout.dp_ctx_shape[0] * layout.dp_ctx_shape[1]
+            return self.packed_step_i32[layout.dp_ctx_off : layout.dp_ctx_off + n]
         return self.seq_lens
 
     @property
     def rank_recurrent_state_indices(self) -> jax.Array | None:
         """Get physical recurrent-state slots aligned with rank-local request rows."""
-        return self.dp_recurrent_state_indices
+        if self.dp_recurrent_state_indices is not None:
+            return self.dp_recurrent_state_indices
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None and self.step_i32_layout.rslot_off >= 0:
+            layout = self.step_i32_layout
+            n = layout.rslot_shape[0] * layout.rslot_shape[1]
+            return self.packed_step_i32[layout.rslot_off : layout.rslot_off + n].reshape(layout.rslot_shape)
+        return None
+
+    @property
+    def effective_spec_recurrent_commit(self) -> jax.Array | None:
+        """Get speculative recurrent commit ``[2, max_num_reqs]``, unpacked from slab when packed."""
+        if self.spec_recurrent_commit is not None:
+            return self.spec_recurrent_commit
+        if self.packed_step_i32 is not None and self.step_i32_layout is not None and self.step_i32_layout.scom0_off >= 0:
+            layout = self.step_i32_layout
+            r = layout.max_num_reqs
+            row0 = self.packed_step_i32[layout.scom0_off : layout.scom0_off + r]
+            row1 = self.packed_step_i32[layout.scom1_off : layout.scom1_off + r]
+            return jnp.stack([row0, row1], axis=0)
+        return None
+
+    @property
+    def effective_cache_groups(self) -> tuple[RaggedPagesMetadata, ...]:
+        """Reconstruct complete cache-group metadata from :attr:`packed_step_i32` when slab-backed."""
+        if (
+            self.packed_step_i32 is None
+            or self.step_i32_layout is None
+            or not self.step_i32_layout.groups
+            or not self.cache_groups
+        ):
+            return self.cache_groups
+        slab = self.packed_step_i32
+        layout = self.step_i32_layout
+        shared_spec_commit = self.effective_spec_recurrent_commit
+        shared_rec_slots = self.rank_recurrent_state_indices
+        reconstructed: list[RaggedPagesMetadata] = []
+        for group_meta, g_slice in zip(self.cache_groups, layout.groups, strict=True):
+            ctx = slab[g_slice.ctx_off : g_slice.ctx_off + g_slice.ctx_len]
+            qsl_n = int(np.prod(g_slice.qsl_shape, dtype=np.int64))
+            qsl = slab[g_slice.qsl_off : g_slice.qsl_off + qsl_n].reshape(g_slice.qsl_shape)
+            nseq = slab[g_slice.nseq_off : g_slice.nseq_off + 1]
+            rdist_n = int(np.prod(g_slice.rdist_shape, dtype=np.int64))
+            rdist = slab[g_slice.rdist_off : g_slice.rdist_off + rdist_n].reshape(g_slice.rdist_shape)
+            pos = (
+                slab[g_slice.pos_off : g_slice.pos_off + layout.num_tokens]
+                if g_slice.pos_off >= 0
+                else group_meta.position_ids
+            )
+            reconstructed.append(
+                group_meta.replace(
+                    context_lens=ctx,
+                    query_start_loc=qsl,
+                    num_seqs=nseq,
+                    request_distribution=rdist,
+                    position_ids=pos,
+                    spec_recurrent_commit=(
+                        shared_spec_commit
+                        if group_meta.spec_recurrent_commit is None and shared_spec_commit is not None
+                        else group_meta.spec_recurrent_commit
+                    ),
+                    recurrent_state_indices=(
+                        shared_rec_slots
+                        if group_meta.recurrent_state_indices is None and shared_rec_slots is not None
+                        else group_meta.recurrent_state_indices
+                    ),
+                )
+            )
+        return tuple(reconstructed)
 
 
 @auto_pytree(frozen=True)
@@ -603,13 +958,14 @@ class StepFunctionInputs:
         lines.append(f"  padded_num_reqs:      {self.batch_metadata.padded_num_reqs.shape}")
         lines.append(f"  request_distribution: {self.batch_metadata.request_distribution.shape}")
         lines.append(f"  logits_indices:       {self.batch_metadata.logits_indices.shape}")
-        lines.append(f"  input_ids_buf:        {self.batch_metadata.input_ids_buf.shape}")
-        lines.append(f"  position_ids_buf:     {self.batch_metadata.position_ids_buf.shape}")
+        lines.append(f"  input_ids_buf:        {self.batch_metadata.effective_input_ids.shape}")
+        lines.append(f"  position_ids_buf:     {self.batch_metadata.effective_position_ids.shape}")
         lines.append(f"  num_requests:         {self.batch_metadata.num_requests.shape}")
-        lines.append(f"  temperature:          {self.batch_metadata.temperature.shape}")
-        lines.append(f"  top_p:                {self.batch_metadata.top_p.shape}")
-        lines.append(f"  top_k:                {self.batch_metadata.top_k.shape}")
-        lines.append(f"  min_p:                {self.batch_metadata.min_p.shape}")
+        if self.batch_metadata.packed_f32_padded is not None:
+            lines.append(f"  temperature:          {self.batch_metadata.temperature.shape}")
+            lines.append(f"  top_p:                {self.batch_metadata.top_p.shape}")
+            lines.append(f"  top_k:                {self.batch_metadata.top_k.shape}")
+            lines.append(f"  min_p:                {self.batch_metadata.min_p.shape}")
         if self.batch_metadata.slot_mapping is not None:
             lines.append(f"  slot_mapping:         {self.batch_metadata.slot_mapping.shape}")
         if self.batch_metadata.num_kv_update_slices is not None:

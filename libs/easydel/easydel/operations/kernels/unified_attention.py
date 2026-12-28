@@ -112,19 +112,20 @@ class UnifiedAttn(OperationImpl):
             axes=[ct.EMPTY, ct.EMPTY, ct.KV_HEAD, ct.EMPTY], mode=ct.MODE_PREFILL, shape=kv_pages.shape
         )
 
-        if cfg is None:
+        if cfg is None and resolved_platform == "xla":
             cfg = UnifiedAttentionConfig(
                 num_warps=8,
                 num_stages=2,
                 num_par_softmax_segments=4,
                 seq_threshold_3d=64,
+                platform="xla",
             )
         common_kwargs = dict(
             softmax_scale=softmax_scale,
             causal=causal,
             sliding_window=sliding_window,
             logits_soft_cap=logits_soft_cap,
-            platform=resolved_platform,
+            platform=None if resolved_platform == "auto" else resolved_platform,
             cfg=cfg,
         )
         plan = prepare_ragged_paged_plan(

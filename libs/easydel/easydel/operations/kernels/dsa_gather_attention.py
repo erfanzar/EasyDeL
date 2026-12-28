@@ -75,8 +75,8 @@ class GatherAttentionLayout:
 def gather_attention_layout(
     metadata, *, platform: str | None, batch: int, seq: int, num_heads: int
 ) -> GatherAttentionLayout | None:
-    """Return the ``shard_map`` layout for a TPU Mosaic gather DSA call, or ``None``."""
-    if platform == "xla" or jax.default_backend() != "tpu":
+    """Return the ``shard_map`` layout for a TPU Mosaic / GPU TileLang gather DSA call, or ``None``."""
+    if platform == "xla" or jax.default_backend() not in ("tpu", "gpu"):
         return None
     mesh = metadata.mesh
     jax_mesh = getattr(mesh, "jax_mesh", mesh)

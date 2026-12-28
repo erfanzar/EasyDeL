@@ -118,6 +118,251 @@ def _sampler_row_split(
     return row_sharding, jax.sharding.NamedSharding(row_sharding.mesh, jax.sharding.PartitionSpec())
 
 
+class _DirectAotSamplerCaller:
+    """Direct PJRT execution fastpath over an AOT-compiled sampler executable.
+
+    In steady-state stochastic decode, four of the six sampler inputs
+    (``packed_f32``, ``packed_i32``, ``packed_misc_i32``, ``token_counts_full``)
+    are pointer-identical step over step. Bypassing C++ ``pjit`` PyTree
+    flattening and ``CallSignature`` hashing avoids per-step Python/C++ dispatch
+    overhead on every stochastic decode step while falling back transparently
+    to ``compiled(*args)`` on any precondition or type mismatch (e.g. typed
+    PRNG keys or active tracing).
+    """
+
+    __slots__ = (
+        "_arg_slot_info",
+        "_arg_slots",
+        "_array_impl_type",
+        "_bufs",
+        "_compiled",
+        "_handlers",
+        "_in_dtypes",
+        "_in_layouts",
+        "_in_shapes",
+        "_in_shardings",
+        "_jax_config",
+        "_jax_core",
+        "_jax_dispatch",
+        "_n_inputs",
+        "_ok_shardings",
+        "_prev_bufs",
+        "_prev_leaves",
+        "_reuse_semantics",
+        "_shard_args",
+        "_single_output",
+        "_xla_executable",
+    )
+
+    @classmethod
+    def try_wrap(cls, compiled: tp.Any, *, num_inputs: int, num_outputs: int, single_output: bool = False) -> tp.Any:
+        """Wrap an AOT ``jax.stages.Compiled`` sampler executable when all fastpath preconditions hold."""
+        try:
+            from jax._src import config as jax_config
+            from jax._src import core as jax_core
+            from jax._src import dispatch as jax_dispatch
+            from jax._src.interpreters import pxla
+            from jax._src.lib import xla_client as xc
+        except Exception:
+            return compiled
+
+        params = getattr(compiled, "_params", None)
+        mesh_exe = getattr(compiled, "_executable", None)
+        if params is None or mesh_exe is None or getattr(params, "is_high", False):
+            return compiled
+
+        unsafe_call = getattr(mesh_exe, "unsafe_call", None)
+        if not isinstance(unsafe_call, pxla.ExecuteReplicated):
+            return compiled
+        if (
+            unsafe_call.ordered_effects
+            or unsafe_call.has_unordered_effects
+            or unsafe_call.has_host_callbacks
+            or unsafe_call.mut is not None
+            or unsafe_call.pgle_profiler is not None
+        ):
+            return compiled
+
+        xla_executable = getattr(unsafe_call, "xla_executable", None)
+        in_handler = getattr(unsafe_call, "in_handler", None)
+        out_handler = getattr(unsafe_call, "out_handler", None)
+        if xla_executable is None or in_handler is None or out_handler is None:
+            return compiled
+
+        handlers = getattr(out_handler, "handlers", None)
+        if handlers is None or len(handlers) != int(num_outputs):
+            return compiled
+
+        expected_out_tree = (
+            jax.tree_util.tree_structure(0)
+            if (single_output and int(num_outputs) == 1)
+            else jax.tree_util.tree_structure(tuple([0] * int(num_outputs)))
+        )
+        if getattr(params, "out_tree", None) != expected_out_tree:
+            return compiled
+
+        in_tree = getattr(params, "in_tree", None)
+        if in_tree is None:
+            return compiled
+        expected_in_tree = jax.tree_util.tree_structure((tuple([0] * int(num_inputs)), {}))
+        if in_tree != expected_in_tree:
+            return compiled
+
+        kept_var_idx = getattr(unsafe_call, "kept_var_idx", None)
+        if kept_var_idx is None:
+            return compiled
+        kept_sorted = sorted(int(i) for i in kept_var_idx)
+        in_avals = getattr(mesh_exe, "in_avals", None)
+        in_shardings = getattr(in_handler, "in_shardings", None)
+        in_layouts = getattr(in_handler, "in_layouts", None)
+        if (
+            in_avals is None
+            or in_shardings is None
+            or in_layouts is None
+            or not (len(kept_sorted) == len(in_avals) == len(in_shardings) == len(in_layouts))
+        ):
+            return compiled
+
+        const_args = list(getattr(params, "const_args", ()))
+        n_const = len(const_args)
+        const_slots: list[tuple[int, int]] = []
+        arg_slots: list[tuple[int, int]] = []
+        for pos, raw_idx in enumerate(kept_sorted):
+            if raw_idx < n_const:
+                const_slots.append((pos, raw_idx))
+            elif raw_idx < n_const + int(num_inputs):
+                arg_slots.append((pos, raw_idx - n_const))
+            else:
+                return compiled
+
+        bufs: list[tp.Any] = [None] * len(kept_sorted)
+        reuse_semantics = xc.ArrayCopySemantics.REUSE_INPUT
+        if const_slots:
+            try:
+                sharded_consts = mesh_exe.shard_const_args(const_args)
+                c_vals = [sharded_consts[raw_idx] for _, raw_idx in const_slots]
+                c_shardings = [in_shardings[pos] for pos, _ in const_slots]
+                c_layouts = [in_layouts[pos] for pos, _ in const_slots]
+                c_bufs = pxla.shard_args(c_shardings, c_layouts, [reuse_semantics] * len(const_slots), c_vals)
+                for (pos, _), c_buf in zip(const_slots, c_bufs, strict=True):
+                    bufs[pos] = c_buf
+            except Exception:
+                return compiled
+
+        in_shapes_t = tuple(tuple(a.shape) for a in in_avals)
+        in_dtypes_t = tuple(a.dtype for a in in_avals)
+        in_shardings_t = tuple(in_shardings)
+        in_layouts_t = tuple(in_layouts)
+
+        self = cls.__new__(cls)
+        self._compiled = compiled
+        self._xla_executable = xla_executable
+        self._handlers = handlers
+        self._bufs = bufs
+        self._n_inputs = int(num_inputs)
+        self._arg_slots = tuple(arg_slots)
+        self._arg_slot_info = tuple(
+            (
+                k,
+                pos,
+                a_idx,
+                in_shapes_t[pos],
+                in_dtypes_t[pos],
+                in_shardings_t[pos],
+                in_layouts_t[pos],
+                not (int(num_inputs) == 6 and a_idx in (3, 4)),
+            )
+            for k, (pos, a_idx) in enumerate(arg_slots)
+        )
+        self._ok_shardings = [in_shardings_t[pos] for pos, _ in arg_slots]
+        self._in_shapes = in_shapes_t
+        self._in_dtypes = in_dtypes_t
+        self._in_shardings = in_shardings_t
+        self._in_layouts = in_layouts_t
+        self._prev_leaves = [None] * len(arg_slots)
+        self._prev_bufs = [None] * len(arg_slots)
+        self._shard_args = pxla.shard_args
+        self._single_output = bool(single_output and int(num_outputs) == 1)
+        self._reuse_semantics = reuse_semantics
+        self._array_impl_type = xc.ArrayImpl
+        self._jax_core = jax_core
+        self._jax_dispatch = jax_dispatch
+        self._jax_config = jax_config
+        return self
+
+    def clear_bound_args(self) -> None:
+        """Release cached non-donated device references held across calls."""
+        for i in range(len(self._prev_leaves)):
+            self._prev_leaves[i] = None
+            self._prev_bufs[i] = None
+            self._ok_shardings[i] = self._arg_slot_info[i][5]
+        for pos, _ in self._arg_slots:
+            self._bufs[pos] = None
+
+    def _clear_arg_bufs(self) -> None:
+        bufs = self._bufs
+        for pos, _ in self._arg_slots:
+            bufs[pos] = None
+
+    def __call__(self, *args: tp.Any) -> tuple[tp.Any, ...]:
+        if (
+            len(args) != self._n_inputs
+            or not self._jax_core.trace_state_clean()
+            or self._jax_dispatch.needs_check_special()
+            or self._jax_config.no_execution.value
+        ):
+            return self._compiled(*args)
+
+        bufs = self._bufs
+        arr_t = self._array_impl_type
+        prev_leaves = self._prev_leaves
+        prev_bufs = self._prev_bufs
+        ok_shardings = self._ok_shardings
+        for k, pos, a_idx, exp_shape, exp_dtype, exp_sharding, exp_layout, cacheable in self._arg_slot_info:
+            leaf = args[a_idx]
+            if cacheable and leaf is prev_leaves[k] and not prev_bufs[k].is_deleted():
+                bufs[pos] = prev_bufs[k]
+                continue
+            if (
+                (type(leaf) is not arr_t and not isinstance(leaf, arr_t))
+                or leaf.is_deleted()
+                or leaf.shape != exp_shape
+                or leaf.dtype != exp_dtype
+            ):
+                self._clear_arg_bufs()
+                return self._compiled(*args)
+            leaf_sharding = leaf.sharding
+            if leaf_sharding is ok_shardings[k] or leaf_sharding is exp_sharding:
+                sharding_ok = True
+            elif leaf_sharding == exp_sharding:
+                ok_shardings[k] = leaf_sharding
+                sharding_ok = True
+            else:
+                sharding_ok = False
+            if sharding_ok and (exp_layout is None or leaf.format.layout == exp_layout):
+                buf = leaf
+            else:
+                try:
+                    buf = self._shard_args([exp_sharding], [exp_layout], [self._reuse_semantics], [leaf])[0]
+                except Exception:
+                    self._clear_arg_bufs()
+                    return self._compiled(*args)
+            if cacheable:
+                prev_leaves[k] = leaf
+                prev_bufs[k] = buf
+            bufs[pos] = buf
+
+        try:
+            results = self._xla_executable.execute_sharded(bufs)
+            out = results.consume_with_handlers(self._handlers)
+        finally:
+            self._clear_arg_bufs()
+        return out[0] if self._single_output else tuple(out)
+
+    def __getattr__(self, name: str) -> tp.Any:
+        return getattr(self._compiled, name)
+
+
 class SamplerExecutor:
     """Compile, cache, and execute the token sampling step.
 
@@ -205,6 +450,16 @@ class SamplerExecutor:
         # Plain top-p programs, compiled together with the general sampler of the same key (see ``compile``).
         self._top_p_cache: dict[tuple[int, int, str, str], tp.Any] = {}
 
+    def clear_bound_args(self) -> None:
+        """Release cached device references held inside AOT sampler wrappers."""
+        for cache in (self._cache, getattr(self, "_top_p_cache", None)):
+            if cache is None:
+                continue
+            for entry in cache.values():
+                clear_fn = getattr(entry, "clear_bound_args", None)
+                if callable(clear_fn):
+                    clear_fn()
+
     def clear_cache(self) -> None:
         """Clear all cached compiled functions.
 
@@ -212,6 +467,7 @@ class SamplerExecutor:
         on subsequent calls. Useful when model weights change or when memory
         needs to be freed.
         """
+        self.clear_bound_args()
         self._cache.clear()
         getattr(self, "_top_p_cache", {}).clear()
 
@@ -364,9 +620,17 @@ class SamplerExecutor:
         sampling_fn = self._greedy_sampling_fn if greedy else self._sampling_fn
         top_p_fn = getattr(self, "_top_p_sampling_fn", None)
         if self.use_aot_forward:
-            compiled = sampling_fn.lower(*sampler_args).compile()  # pyright: ignore[reportFunctionMemberAccess]
+            compiled = _DirectAotSamplerCaller.try_wrap(
+                sampling_fn.lower(*sampler_args).compile(),  # pyright: ignore[reportFunctionMemberAccess]
+                num_inputs=6,
+                num_outputs=4,
+            )
             if not greedy and top_p_fn is not None:
-                self._top_p_cache[key] = top_p_fn.lower(*sampler_args).compile()  # pyright: ignore
+                self._top_p_cache[key] = _DirectAotSamplerCaller.try_wrap(
+                    top_p_fn.lower(*sampler_args).compile(),  # pyright: ignore
+                    num_inputs=6,
+                    num_outputs=3,
+                )
             self._cache_put(key, compiled)
             return
 
@@ -743,6 +1007,61 @@ def _take_handoff_tokens(sampled: jax.Array, rows: jax.Array) -> jax.Array:
     return jnp.take(sampled.astype(jnp.int32), rows, axis=0, mode="fill", fill_value=0)
 
 
+_DEFAULT_TAKE_HANDOFF_TOKENS = _take_handoff_tokens
+_TAKE_HANDOFF_CALLERS: OrderedDict[tuple[tp.Any, ...], tp.Any] = OrderedDict()
+_MAX_TAKE_HANDOFF_CALLERS = 128
+
+try:
+    from jax._src import core as _handoff_jax_core
+    from jax._src.lib import xla_client as _handoff_xc
+
+    _HANDOFF_ARRAY_IMPL = _handoff_xc.ArrayImpl
+except Exception:
+    _handoff_jax_core = None
+    _HANDOFF_ARRAY_IMPL = None
+
+
+def _take_handoff_tokens_fast(sampled: jax.Array, rows: jax.Array) -> jax.Array:
+    """Direct-PJRT AOT fastpath over :func:`_take_handoff_tokens`.
+
+    Compiles and wraps each ``(sampled_shape, sampled_dtype, sampled_sharding,
+    rows_shape, rows_dtype, rows_sharding)`` variant on first call (during
+    ``_warm_step_programs``), bypassing per-step Python ``jax.jit`` dispatch on
+    staggered-finish decode handoffs while falling back cleanly when tracing or
+    when non-device inputs are passed.
+    """
+    if (
+        _take_handoff_tokens is not _DEFAULT_TAKE_HANDOFF_TOKENS
+        or _handoff_jax_core is None
+        or _HANDOFF_ARRAY_IMPL is None
+        or not _handoff_jax_core.trace_state_clean()
+        or not isinstance(sampled, _HANDOFF_ARRAY_IMPL)
+        or not isinstance(rows, _HANDOFF_ARRAY_IMPL)
+    ):
+        return _take_handoff_tokens(sampled, rows)
+    try:
+        key = (
+            tuple(sampled.shape),
+            sampled.dtype,
+            sampled.sharding,
+            tuple(rows.shape),
+            rows.dtype,
+            rows.sharding,
+        )
+        caller = _TAKE_HANDOFF_CALLERS.get(key)
+        if caller is None:
+            compiled = _take_handoff_tokens.lower(sampled, rows).compile()
+            caller = _DirectAotSamplerCaller.try_wrap(compiled, num_inputs=2, num_outputs=1, single_output=True)
+            _TAKE_HANDOFF_CALLERS[key] = caller
+            while len(_TAKE_HANDOFF_CALLERS) > _MAX_TAKE_HANDOFF_CALLERS:
+                _TAKE_HANDOFF_CALLERS.popitem(last=False)
+        else:
+            _TAKE_HANDOFF_CALLERS.move_to_end(key)
+        return caller(sampled, rows)
+    except Exception:
+        return _take_handoff_tokens(sampled, rows)
+
+
 @jax.jit
 def _add_handoff_tokens(tokens: jax.Array, more: jax.Array) -> jax.Array:
     """Sum of two row windows' handoff gathers (each one yields 0 on the rows the other owns)."""
@@ -769,9 +1088,13 @@ def gather_handoff_tokens(
         int32 tokens, one per entry of ``rows[0]``.
     """
     tokens = None
+    take_fn = _take_handoff_tokens_fast if _take_handoff_tokens is _DEFAULT_TAKE_HANDOFF_TOKENS else _take_handoff_tokens
     for part, part_rows in zip(parts, rows, strict=True):
-        taken = _take_handoff_tokens(part, part_rows)
+        taken = take_fn(part, part_rows)
         tokens = taken if tokens is None else _add_handoff_tokens(tokens, taken)
+    tok_sh = getattr(tokens, "sharding", None)
+    if tok_sh is sharding or tok_sh == sharding:
+        return tokens
     return jax.device_put(tokens, sharding)
 
 
@@ -948,7 +1271,8 @@ class SamplerRuntime:
         self._sampler_packed_f32_cpu_by_reqs: dict[int, numpy.ndarray] = {}
         self._sampler_packed_misc_i32_cpu = numpy.zeros((2,), dtype=numpy.int32)
         self._sampler_prefix_cpu_by_reqs: dict[int, numpy.ndarray] = {}
-        self._sampler_host_payload_cache: tuple[tuple, tuple[jax.Array, jax.Array, jax.Array]] | None = None
+        self._sampler_host_payload_cache: dict[int, tuple[tuple, jax.Array]] | None = None
+        self._sampler_index_payload_cache: dict[tuple, jax.Array] | None = None
 
         rebuild_vocab_size = self._sampler_vocab_size
 
@@ -1045,8 +1369,12 @@ class SamplerRuntime:
         self._sampler_token_counts = None
         self._sampler_zero_token_counts = None
         self._sampler_host_payload_cache = None
+        self._sampler_index_payload_cache = None
         self._sampler_penalty_state_dirty = True
         self._sampler_penalty_state_ready = False
+        clear_bound = getattr(self._sampler_executor, "clear_bound_args", None)
+        if callable(clear_bound):
+            clear_bound()
 
     def invalidate_sampler_penalty_state(
         self,
@@ -1342,28 +1670,20 @@ class SamplerRuntime:
         avoids burning top-k/top-p work on zero-token rows.
         """
         padded_num_reqs = int(padded_num_reqs)
-        scheduled_window = self._padded_cpu_window(
-            scheduled_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )
-        active_window = self._padded_cpu_window(
-            active_mask_full_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.bool_,
-            fill_value=False,
-        )
+        sched_arr = numpy.asarray(scheduled_full_cpu, dtype=numpy.int32).reshape(-1)
+        active_arr = numpy.asarray(active_mask_full_cpu, dtype=numpy.bool_).reshape(-1)
+        row_idx_arr = numpy.asarray(window_row_indices_cpu, dtype=numpy.int32).reshape(-1)
+        computed_arr = numpy.asarray(num_computed_tokens_cpu, dtype=numpy.int32).reshape(-1)
         available_count = min(
             padded_num_reqs,
-            self._cpu_vector_size(scheduled_full_cpu),
-            self._cpu_vector_size(active_mask_full_cpu),
-            self._cpu_vector_size(window_row_indices_cpu),
-            self._cpu_vector_size(num_computed_tokens_cpu),
+            int(sched_arr.shape[0]),
+            int(active_arr.shape[0]),
+            int(row_idx_arr.shape[0]),
+            int(computed_arr.shape[0]),
         )
-        if available_count < padded_num_reqs:
-            active_window[available_count:] = False
-        sample_positions = numpy.flatnonzero(active_window & (scheduled_window > 0))
+        sched_avail = sched_arr[:available_count]
+        active_avail = active_arr[:available_count]
+        sample_positions = numpy.flatnonzero(active_avail & (sched_avail > 0))
         sample_count = int(sample_positions.size)
         if sample_count <= 0:
             raise RuntimeError("Sampler compaction found no scheduled active rows for a non-empty execution window.")
@@ -1389,83 +1709,110 @@ class SamplerRuntime:
         presence_out = self._sampler_presence_penalties_cpu
         repetition_out = self._sampler_repetition_penalties_cpu
 
-        gather_positions[:sampler_padded_num_reqs] = 0
-        window_rows[:sampler_padded_num_reqs] = 0
-        scheduled_out[:sampler_padded_num_reqs] = 0
-        seq_lens_out[:sampler_padded_num_reqs] = 0
-        active_out[:sampler_padded_num_reqs] = False
-        temperature_out[:sampler_padded_num_reqs] = 1.0
-        top_p_out[:sampler_padded_num_reqs] = 1.0
-        top_k_out[:sampler_padded_num_reqs] = 0
-        min_p_out[:sampler_padded_num_reqs] = 0.0
-        frequency_out[:sampler_padded_num_reqs] = 0.0
-        presence_out[:sampler_padded_num_reqs] = 0.0
-        repetition_out[:sampler_padded_num_reqs] = 1.0
+        prefix_cache = getattr(self, "_sampler_prefix_cpu_by_reqs", None)
+        if prefix_cache is not None:
+            padding_range = prefix_cache.get(sampler_padded_num_reqs)
+            if padding_range is None:
+                padding_range = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
+                prefix_cache[sampler_padded_num_reqs] = padding_range
+        else:
+            padding_range = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
 
-        padding_range = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
-        sampling_seeds[:sampler_padded_num_reqs] = padded_num_reqs + padding_range
-        scatter_positions[:sampler_padded_num_reqs] = padded_num_reqs + padding_range
+        if sample_count < sampler_padded_num_reqs:
+            gather_positions[sample_count:sampler_padded_num_reqs] = 0
+            window_rows[sample_count:sampler_padded_num_reqs] = 0
+            scheduled_out[sample_count:sampler_padded_num_reqs] = 0
+            seq_lens_out[sample_count:sampler_padded_num_reqs] = 0
+            active_out[sample_count:sampler_padded_num_reqs] = False
+            temperature_out[sample_count:sampler_padded_num_reqs] = 1.0
+            top_p_out[sample_count:sampler_padded_num_reqs] = 1.0
+            top_k_out[sample_count:sampler_padded_num_reqs] = 0
+            min_p_out[sample_count:sampler_padded_num_reqs] = 0.0
+            frequency_out[sample_count:sampler_padded_num_reqs] = 0.0
+            presence_out[sample_count:sampler_padded_num_reqs] = 0.0
+            repetition_out[sample_count:sampler_padded_num_reqs] = 1.0
+            tail_ids = padded_num_reqs + padding_range[sample_count:sampler_padded_num_reqs]
+            sampling_seeds[sample_count:sampler_padded_num_reqs] = tail_ids
+            scatter_positions[sample_count:sampler_padded_num_reqs] = tail_ids
 
-        gather_positions[:sample_count] = sample_positions
-        sampling_seeds[:sample_count] = sample_positions
-        scatter_positions[:sample_count] = sample_positions
-        window_rows[:sample_count] = self._padded_cpu_window(
-            window_row_indices_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )[sample_positions]
-        scheduled_out[:sample_count] = scheduled_window[sample_positions]
-        computed_window = self._padded_cpu_window(
-            num_computed_tokens_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )
-        seq_lens_out[:sample_count] = computed_window[sample_positions] + scheduled_window[sample_positions]
-        active_out[:sample_count] = True
-        temperature_out[:sample_count] = self._padded_cpu_window(
-            temperature_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
-        top_p_out[:sample_count] = self._padded_cpu_window(
-            top_p_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
-        top_k_out[:sample_count] = self._padded_cpu_window(
-            top_k_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.int32,
-            fill_value=0,
-        )[sample_positions]
-        min_p_out[:sample_count] = self._padded_cpu_window(
-            min_p_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        frequency_out[:sample_count] = self._padded_cpu_window(
-            frequency_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        presence_out[:sample_count] = self._padded_cpu_window(
-            presence_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=0.0,
-        )[sample_positions]
-        repetition_out[:sample_count] = self._padded_cpu_window(
-            repetition_penalties_cpu,
-            padded_num_reqs=padded_num_reqs,
-            dtype=numpy.float32,
-            fill_value=1.0,
-        )[sample_positions]
+        # Fast contiguous-prefix path (steady decode): sample_positions == [0, ..., sample_count - 1].
+        # Eliminates 14 padded-copy allocations and 12 fancy-index temporary arrays per decode step.
+        is_dense_prefix = int(sample_positions[-1]) == sample_count - 1
+        if (
+            is_dense_prefix
+            and int(temperature_cpu.shape[0]) >= sample_count
+            and int(top_p_cpu.shape[0]) >= sample_count
+            and int(top_k_cpu.shape[0]) >= sample_count
+            and int(min_p_cpu.shape[0]) >= sample_count
+            and int(frequency_penalties_cpu.shape[0]) >= sample_count
+            and int(presence_penalties_cpu.shape[0]) >= sample_count
+            and int(repetition_penalties_cpu.shape[0]) >= sample_count
+        ):
+            dense_idx = padding_range[:sample_count]
+            gather_positions[:sample_count] = dense_idx
+            sampling_seeds[:sample_count] = dense_idx
+            scatter_positions[:sample_count] = dense_idx
+            window_rows[:sample_count] = row_idx_arr[:sample_count]
+            scheduled_out[:sample_count] = sched_avail[:sample_count]
+            numpy.add(computed_arr[:sample_count], sched_avail[:sample_count], out=seq_lens_out[:sample_count])
+            active_out[:sample_count] = True
+            temperature_out[:sample_count] = temperature_cpu[:sample_count]
+            top_p_out[:sample_count] = top_p_cpu[:sample_count]
+            top_k_out[:sample_count] = top_k_cpu[:sample_count]
+            min_p_out[:sample_count] = min_p_cpu[:sample_count]
+            frequency_out[:sample_count] = frequency_penalties_cpu[:sample_count]
+            presence_out[:sample_count] = presence_penalties_cpu[:sample_count]
+            repetition_out[:sample_count] = repetition_penalties_cpu[:sample_count]
+        else:
+            gather_positions[:sample_count] = sample_positions
+            sampling_seeds[:sample_count] = sample_positions
+            scatter_positions[:sample_count] = sample_positions
+            window_rows[:sample_count] = row_idx_arr[sample_positions]
+            scheduled_out[:sample_count] = sched_avail[sample_positions]
+            seq_lens_out[:sample_count] = computed_arr[sample_positions] + sched_avail[sample_positions]
+            active_out[:sample_count] = True
+            temperature_out[:sample_count] = self._padded_cpu_window(
+                temperature_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=1.0,
+            )[sample_positions]
+            top_p_out[:sample_count] = self._padded_cpu_window(
+                top_p_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=1.0,
+            )[sample_positions]
+            top_k_out[:sample_count] = self._padded_cpu_window(
+                top_k_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.int32,
+                fill_value=0,
+            )[sample_positions]
+            min_p_out[:sample_count] = self._padded_cpu_window(
+                min_p_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=0.0,
+            )[sample_positions]
+            frequency_out[:sample_count] = self._padded_cpu_window(
+                frequency_penalties_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=0.0,
+            )[sample_positions]
+            presence_out[:sample_count] = self._padded_cpu_window(
+                presence_penalties_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=0.0,
+            )[sample_positions]
+            repetition_out[:sample_count] = self._padded_cpu_window(
+                repetition_penalties_cpu,
+                padded_num_reqs=padded_num_reqs,
+                dtype=numpy.float32,
+                fill_value=1.0,
+            )[sample_positions]
         total_tokens = int(scheduled_out[:sample_count].sum())
         return sample_count, sampler_padded_num_reqs, total_tokens
 
@@ -1612,6 +1959,20 @@ class SamplerRuntime:
                     seed_words[0, local_row] = unsigned_seed & 0xFFFFFFFF
                     seed_words[1, local_row] = unsigned_seed >> 32
                     sampler_packed_i32[9, local_row] = 1
+            # Unseeded rows only consume ``seq_lens`` and ``req_num_tokens`` via
+            # ``seq_lens >= req_num_tokens`` across all compiled samplers. Normalize
+            # unseeded rows so steady-state decode keeps ``sampler_packed_i32``
+            # byte-identical across steps and hits the host payload cache (0 H2D puts),
+            # while seeded rows retain exact ``seq_lens`` for per-position RNG folding.
+            unseeded_mask = sampler_packed_i32[9] == 0
+            if unseeded_mask.any():
+                emits_next = sampler_packed_i32[2] >= sampler_packed_i32[6]
+                sampler_packed_i32[2, unseeded_mask] = emits_next[unseeded_mask].astype(numpy.int32)
+                sampler_packed_i32[6, unseeded_mask] = 1
+        else:
+            emits_next = sampler_packed_i32[2] >= sampler_packed_i32[6]
+            sampler_packed_i32[2] = emits_next.astype(numpy.int32)
+            sampler_packed_i32[6].fill(1)
         self._sampler_packed_misc_i32_cpu[0] = numpy.int32(sampler_num_reqs)
         self._sampler_packed_misc_i32_cpu[1] = numpy.int32(sampler_total_tokens)
 
@@ -1626,47 +1987,69 @@ class SamplerRuntime:
             )
         # Snapshot reused host scratch buffers before async device_put so an
         # overlapped next step cannot overwrite bytes while PJRT/CPU transfer
-        # or execution is still reading them. Content-cache the steady-state
-        # packed arrays to skip redundant H2D transfers when unchanged; disable
-        # the local cache whenever multi-host broadcast is required so every
-        # process enters broadcast_one_to_all symmetrically and never reuses
-        # stale host payloads.
+        # or execution is still reading them. Content-cache each of the three
+        # packed arrays independently so steady-state stochastic decode reuses
+        # unchanged ``packed_f32`` and ``packed_misc_i32`` even though
+        # ``packed_i32`` (seq_lens / req_num_tokens) increments every step.
+        # Disable the local cache whenever multi-host broadcast is required so
+        # every process enters broadcast_one_to_all symmetrically and never
+        # reuses stale host payloads.
         replicated = getattr(self, "host_payloads_replicated", False)
         broadcast_needed = host_payload_broadcast_needed(replicated)
-        payload_key = None
-        cached_payload = None
-        if not broadcast_needed:
-            payload_key = (
-                sampler_packed_f32.shape,
-                sampler_packed_f32.tobytes(),
-                sampler_packed_i32.tobytes(),
-                self._sampler_packed_misc_i32_cpu.tobytes(),
-                sampler_sharding,
-            )
-            cached_payload = getattr(self, "_sampler_host_payload_cache", None)
-        if cached_payload is not None and cached_payload[0] == payload_key:
-            packed_f32, packed_i32, packed_misc_i32 = cached_payload[1]
-        else:
+        if broadcast_needed:
             sampler_host_payload = (
                 sampler_packed_f32.copy(),
                 sampler_packed_i32.copy(),
                 self._sampler_packed_misc_i32_cpu.copy(),
             )
-            payload_replicated = replicated
-            if broadcast_needed:
-                sampler_host_payload = multihost_utils.broadcast_one_to_all(sampler_host_payload)
-                payload_replicated = True
+            sampler_host_payload = multihost_utils.broadcast_one_to_all(sampler_host_payload)
             with jax.named_scope("easydel/esurge/sampler/place_metadata"):
-                if device_put_equality_check_redundant(payload_replicated):
+                if device_put_equality_check_redundant(True):
                     packed_f32, packed_i32, packed_misc_i32 = put_host_payload(
-                        sampler_host_payload, sampler_sharding, host_payloads_replicated=payload_replicated
+                        sampler_host_payload, sampler_sharding, host_payloads_replicated=True
                     )
                 else:
                     packed_f32, packed_i32, packed_misc_i32 = _device_put_tree_uniform(
                         sampler_host_payload, sampler_sharding
                     )
-            if not broadcast_needed:
-                self._sampler_host_payload_cache = (payload_key, (packed_f32, packed_i32, packed_misc_i32))
+        else:
+            slot_cache = getattr(self, "_sampler_host_payload_cache", None)
+            if not isinstance(slot_cache, dict):
+                slot_cache = {}
+                self._sampler_host_payload_cache = slot_cache
+            raw_slots = (sampler_packed_f32, sampler_packed_i32, self._sampler_packed_misc_i32_cpu)
+            placed_slots: list[jax.Array | None] = [None, None, None]
+            miss_indices: list[int] = []
+            miss_keys: list[tuple] = []
+            miss_copies: list[numpy.ndarray] = []
+            for slot_idx, raw_arr in enumerate(raw_slots):
+                slot_key = (raw_arr.shape, raw_arr.tobytes(), sampler_sharding)
+                cached_slot = slot_cache.get(slot_idx)
+                if cached_slot is not None and cached_slot[0] == slot_key:
+                    placed_slots[slot_idx] = cached_slot[1]
+                else:
+                    miss_indices.append(slot_idx)
+                    miss_keys.append(slot_key)
+                    miss_copies.append(raw_arr.copy())
+            if miss_copies:
+                with jax.named_scope("easydel/esurge/sampler/place_metadata"):
+                    if len(miss_copies) == 1:
+                        if device_put_equality_check_redundant(replicated):
+                            miss_placed = (
+                                put_host_payload(miss_copies[0], sampler_sharding, host_payloads_replicated=replicated),
+                            )
+                        else:
+                            miss_placed = (jax.device_put(miss_copies[0], sampler_sharding),)
+                    elif device_put_equality_check_redundant(replicated):
+                        miss_placed = put_host_payload(
+                            tuple(miss_copies), sampler_sharding, host_payloads_replicated=replicated
+                        )
+                    else:
+                        miss_placed = _device_put_tree_uniform(tuple(miss_copies), sampler_sharding)
+                for slot_idx, slot_key, dev_arr in zip(miss_indices, miss_keys, miss_placed, strict=True):
+                    slot_cache[slot_idx] = (slot_key, dev_arr)
+                    placed_slots[slot_idx] = dev_arr
+            packed_f32, packed_i32, packed_misc_i32 = placed_slots[0], placed_slots[1], placed_slots[2]
         sampler_prefix = self._sampler_prefix_cpu_by_reqs.get(int(sampler_padded_num_reqs))
         if sampler_prefix is None:
             sampler_prefix = numpy.arange(sampler_padded_num_reqs, dtype=numpy.int32)
@@ -1697,18 +2080,41 @@ class SamplerRuntime:
                 compact_logits = logits if rows == int(logits.shape[0]) else _logit_rows_prefix(logits, rows=rows)
             else:
                 logits_sharding = logits.sharding
-                gather_positions = put_host_payload(
-                    logits_gather_cpu[:sampler_padded_num_reqs].copy(),
-                    sampler_sharding,
-                    host_payloads_replicated=replicated,
-                )
                 if isinstance(logits_sharding, jax.sharding.NamedSharding):
                     gather_sharding: jax.sharding.Sharding = jax.sharding.NamedSharding(
                         logits_sharding.mesh, jax.sharding.PartitionSpec()
                     )
                 else:
                     gather_sharding = logits_sharding
-                gather_positions_for_logits = jax.device_put(gather_positions, gather_sharding)
+                gather_slice = logits_gather_cpu[:sampler_padded_num_reqs]
+                gather_positions_for_logits = None
+                if not broadcast_needed:
+                    idx_cache = getattr(self, "_sampler_index_payload_cache", None)
+                    if not isinstance(idx_cache, dict):
+                        idx_cache = {}
+                        self._sampler_index_payload_cache = idx_cache
+                    gather_key = (
+                        "gather",
+                        gather_slice.shape,
+                        gather_slice.tobytes(),
+                        sampler_sharding,
+                        gather_sharding,
+                    )
+                    gather_positions_for_logits = idx_cache.get(gather_key)
+                if gather_positions_for_logits is None:
+                    gather_positions = put_host_payload(
+                        gather_slice.copy(),
+                        sampler_sharding,
+                        host_payloads_replicated=replicated,
+                    )
+                    if gather_sharding is sampler_sharding or gather_sharding == sampler_sharding:
+                        gather_positions_for_logits = gather_positions
+                    else:
+                        gather_positions_for_logits = jax.device_put(gather_positions, gather_sharding)
+                    if not broadcast_needed:
+                        if len(idx_cache) >= 64:
+                            idx_cache.pop(next(iter(idx_cache)))
+                        idx_cache[gather_key] = gather_positions_for_logits
                 compact_logits = _logit_rows_at(logits, gather_positions_for_logits)
 
         constraints = compact_sampling_constraints(gather_positions_cpu[:sampler_padded_num_reqs], sampling_constraints)
@@ -1720,7 +2126,8 @@ class SamplerRuntime:
                 compact_logits = apply_sparse_sampling_constraints(compact_logits, *placed)
 
         target_logits_sharding = getattr(self._sampler_executor, "_logits_sharding", sampler_sharding)
-        if getattr(compact_logits, "sharding", None) != target_logits_sharding:
+        compact_logits_sharding = getattr(compact_logits, "sharding", None)
+        if compact_logits_sharding is not target_logits_sharding and compact_logits_sharding != target_logits_sharding:
             compact_logits = jax.device_put(compact_logits, target_logits_sharding)
 
         with jax.named_scope("easydel/esurge/sampler/run_jit"):
@@ -1741,11 +2148,25 @@ class SamplerRuntime:
         if prefix_scatter_layout and int(sampler_padded_num_reqs) == int(padded_num_reqs):
             return rng_key, compact_tokens, compact_valid_mask, token_counts_full
         with jax.named_scope("easydel/esurge/sampler/scatter_to_model_rows"):
-            scatter_positions = put_host_payload(
-                scatter_positions_cpu[:sampler_padded_num_reqs].copy(),
-                sampler_sharding,
-                host_payloads_replicated=replicated,
-            )
+            scatter_slice = scatter_positions_cpu[:sampler_padded_num_reqs]
+            scatter_positions = None
+            if not broadcast_needed:
+                idx_cache = getattr(self, "_sampler_index_payload_cache", None)
+                if not isinstance(idx_cache, dict):
+                    idx_cache = {}
+                    self._sampler_index_payload_cache = idx_cache
+                scatter_key = ("scatter", scatter_slice.shape, scatter_slice.tobytes(), sampler_sharding)
+                scatter_positions = idx_cache.get(scatter_key)
+            if scatter_positions is None:
+                scatter_positions = put_host_payload(
+                    scatter_slice.copy(),
+                    sampler_sharding,
+                    host_payloads_replicated=replicated,
+                )
+                if not broadcast_needed:
+                    if len(idx_cache) >= 64:
+                        idx_cache.pop(next(iter(idx_cache)))
+                    idx_cache[scatter_key] = scatter_positions
             out_tokens_full, valid_mask_full = self._scatter_sampler_outputs(
                 compact_tokens,
                 compact_valid_mask,

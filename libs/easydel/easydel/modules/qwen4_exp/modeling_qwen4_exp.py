@@ -135,6 +135,7 @@ from easydel.modules._base import (
 from easydel.modules.qwen3_next.modeling_qwen3_next import (
     Qwen3NextFullAttention,
     Qwen3NextLinearAttention,
+    _precompute_single_token_slot_maps,
 )
 from easydel.modules.qwen3_vl.modeling_qwen3_vl import Qwen3VisionTransformerPretrainedModel
 
@@ -159,6 +160,35 @@ QWEN4_FULL = "qwen_sparse_attention"
 _dynamic_update_rows = dynamic_update_rows
 _dilated_depthwise_causal_conv = dilated_depthwise_causal_conv
 _packed_depthwise_causal_conv = packed_depthwise_causal_conv
+
+
+def _packed_ple_token_map(
+    packed_qsl: Array,
+    num_seqs: Array,
+    seq_len: int,
+) -> tuple[Array, Array, Array]:
+    """Compute ``(request_rows, packed_valid, packed_segments)`` for packed PLE layers.
+
+    Uses branchless ``jnp.searchsorted`` (``compare_all`` / ``scan_unrolled``) on
+    GPU to avoid ``while_loop`` D2H ``cuStreamSynchronize`` stalls while keeping
+    TPU/CPU on :func:`packed_row_of_token` untouched.
+    """
+    if packed_qsl.ndim > 1:
+        raise NotImplementedError(
+            "Rank-major SPMD DP (query_start_loc.ndim > 1) is not yet supported for PLE serving caches."
+        )
+    qsl = packed_qsl.astype(jnp.int32).reshape(-1)
+    token_index = jnp.arange(seq_len, dtype=jnp.int32)
+    live_rows = jnp.clip(num_seqs.reshape(-1)[0].astype(jnp.int32), 0, qsl.shape[0] - 1)
+    packed_valid = token_index < qsl[live_rows]
+    if jax.default_backend() in ("gpu", "cuda"):
+        method = "compare_all" if int(seq_len) * int(qsl.shape[0]) <= 262144 else "scan_unrolled"
+        rows = jnp.searchsorted(qsl, token_index, side="right", method=method).astype(jnp.int32) - 1
+        request_rows = jnp.clip(rows, 0, max(int(qsl.shape[0]) - 2, 0))
+    else:
+        request_rows = packed_row_of_token(packed_qsl, token_index)
+    packed_segments = jnp.where(packed_valid, request_rows, -1)[None, :]
+    return request_rows, packed_valid, packed_segments
 
 
 # ---------------------------------------------------------------------------
@@ -968,6 +998,8 @@ class Qwen4ExpDecoderLayer(spx.Module):
         ple_input_ids: Int[Array, "batch seq"] | None = None,
         conv_mask: Bool[Array, "batch seq"] | None = None,
         segment_ids: Int[Array, "batch seq"] | None = None,
+        packed_ple_token_map: tuple[Array, Array, Array] | None = None,
+        single_token_slot_maps: tuple[Array, Array] | None = None,
     ) -> DecoderLayerOutput:
         """Run the block over the residual streams."""
         new_cache_view = cache_view
@@ -981,15 +1013,14 @@ class Qwen4ExpDecoderLayer(spx.Module):
             segment_context = getattr(cache_view, "ple_segment_context", None)
             conv_state = getattr(cache_view, "ple_conv_state", None)
             if packed_qsl is not None:
-                if packed_qsl.ndim > 1:
-                    raise NotImplementedError(
-                        "Rank-major SPMD DP (query_start_loc.ndim > 1) is not yet supported for PLE serving caches."
+                if packed_ple_token_map is not None:
+                    request_rows, packed_valid, packed_segments = packed_ple_token_map
+                else:
+                    request_rows, packed_valid, packed_segments = _packed_ple_token_map(
+                        packed_qsl,
+                        meta.num_seqs,
+                        ple_input_ids.shape[1],
                     )
-                token_index = jnp.arange(ple_input_ids.shape[1], dtype=jnp.int32)
-                live_rows = jnp.clip(meta.num_seqs.reshape(-1)[0].astype(jnp.int32), 0, packed_qsl.shape[0] - 1)
-                packed_valid = token_index < packed_qsl[live_rows]
-                request_rows = packed_row_of_token(packed_qsl, token_index)
-                packed_segments = jnp.where(packed_valid, request_rows, -1)[None, :]
             if packed_qsl is not None and mode == common_types.MODE_DECODE:
                 # Decode carries one packed token per live request. Rebatch by
                 # request row so each token consumes its own persistent PLE
@@ -1091,6 +1122,7 @@ class Qwen4ExpDecoderLayer(spx.Module):
                 mask_info,
                 new_cache_view,
                 cache_metadata,
+                single_token_slot_maps=single_token_slot_maps,
             )
         new_cache_view = attn_outputs.cache_view
         hidden_states = inject_streams(hyper_input, attn_outputs.attention_output, injection)
@@ -1719,6 +1751,28 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
         views = past_key_values.views if past_key_values is not None else None
         frequencies = self.frequencies
 
+        packed_ple_token_map = None
+        if self.config.ple_layer_ids and ple_ids is not None and views is not None and cache_metadata is not None:
+            ple_meta = getattr(cache_metadata, "ragged", None) or cache_metadata
+            ple_packed_qsl = getattr(ple_meta, "query_start_loc", None)
+            if ple_packed_qsl is not None and any(
+                layer.ple is not None and isinstance(views[idx], Qwen4ExpOperationsLinearView)
+                for idx, layer in enumerate(self.layers)
+                if idx < len(views)
+            ):
+                packed_ple_token_map = _packed_ple_token_map(
+                    ple_packed_qsl,
+                    ple_meta.num_seqs,
+                    ple_ids.shape[1],
+                )
+        single_token_slot_maps = _precompute_single_token_slot_maps(
+            self.config,
+            views,
+            cache_metadata,
+            batch_size=int(batch_size),
+            seq_len=int(sequence_length),
+        )
+
         new_views: list = []
         indexer_aux_loss = None
         for idx, layer in enumerate(self.layers):
@@ -1738,6 +1792,8 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
                     ple_input_ids=ple_ids,
                     conv_mask=conv_mask,
                     segment_ids=ple_segment_ids,
+                    packed_ple_token_map=packed_ple_token_map,
+                    single_token_slot_maps=single_token_slot_maps,
                 )
             hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
             if output_attentions:

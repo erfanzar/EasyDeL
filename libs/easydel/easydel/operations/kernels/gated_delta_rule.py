@@ -85,7 +85,7 @@ class GatedDeltaRuleOp(OperationImpl):
             beta.astype(runtime_dtype),
             decay.astype(runtime_dtype) if decay is not None else None,
             recurrent_state,
-            platform="xla",
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
         )
 
     @staticmethod
@@ -166,7 +166,13 @@ class GatedDeltaRuleOp(OperationImpl):
         Float[Array, "num_slots conv_dim"],
     ]:
         """Fused conv-state shift, depthwise convolution, and SiLU activation via eJKernel."""
-        return _ejkernel_fused_conv_decode(conv_state, new_tokens, kernel, output_dtype=output_dtype, platform="xla")
+        return _ejkernel_fused_conv_decode(
+            conv_state,
+            new_tokens,
+            kernel,
+            output_dtype=output_dtype,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
+        )
 
     @staticmethod
     def fused_conv_decode_jax(
@@ -210,7 +216,8 @@ class GatedDeltaRuleOp(OperationImpl):
         kernel_cfg = self.metadata.get_operation_config("gated_delta_rule")
         seg_ids = kwargs.get("seg_ids", None)
         if kernel_cfg is None and seq_len != 1:
-            if not force_xla and jax.default_backend() == "tpu":
+            backend = jax.default_backend()
+            if not force_xla and backend == "tpu":
                 kernel_cfg = GatedDeltaRuleConfig(
                     platform="pallas",
                     backend="tpu",
@@ -218,6 +225,14 @@ class GatedDeltaRuleOp(OperationImpl):
                     use_chunked=True,
                     use_input_dtype_phase1_outputs=False,
                     use_input_dtype_state=False,
+                )
+            elif not force_xla and backend == "gpu":
+                adaptive = min(max(16, seq_len), 64)
+                kernel_cfg = GatedDeltaRuleConfig(
+                    platform="auto",
+                    backend="gpu",
+                    chunk_size=1 << (adaptive.bit_length() - 1),
+                    use_chunked=True,
                 )
             else:
                 adaptive = min(max(16, seq_len), 64)
@@ -314,26 +329,37 @@ class GatedDeltaRuleOp(OperationImpl):
         mesh = self.metadata.mesh
         platform = "xla" if force_xla else None
         in_specs = out_specs = None
-        if mesh is not None and jax.default_backend() == "tpu":
+        backend = jax.default_backend()
+        if mesh is not None and backend in ("tpu", "gpu"):
             mode = self.get_mode(query=jnp.expand_dims(query, 0), BTHD=False)
             shardings_bthd = self.metadata.get_shardings(mode, layout="bthd")
             head_axis = shardings_bthd.query[2] if shardings_bthd.query is not None else None
-            token_head_spec = PartitionSpec(None, head_axis, None)
-            beta_spec = PartitionSpec(None, head_axis)
-            state_spec = PartitionSpec(None, head_axis, None, None)
-            in_specs = (
-                token_head_spec,
-                token_head_spec,
-                token_head_spec,
-                beta_spec,
-                beta_spec,
-                state_spec,
-                PartitionSpec(),
-                PartitionSpec(),
-            )
-            out_specs = (token_head_spec, state_spec)
-            if not force_xla:
-                platform = "pallas"
+            mesh_shape = getattr(mesh, "shape", {}) or {}
+            head_shards = 1
+            if head_axis is not None and hasattr(mesh_shape, "get"):
+                axis_names = head_axis if isinstance(head_axis, tuple) else (head_axis,)
+                for nm in axis_names:
+                    if nm is not None:
+                        head_shards *= int(mesh_shape.get(nm, 1))
+            if backend == "tpu" or (head_axis is not None and head_shards > 1 and query.shape[1] % head_shards == 0):
+                token_head_spec = PartitionSpec(None, head_axis, None)
+                beta_spec = PartitionSpec(None, head_axis)
+                state_spec = PartitionSpec(None, head_axis, None, None)
+                in_specs = (
+                    token_head_spec,
+                    token_head_spec,
+                    token_head_spec,
+                    beta_spec,
+                    beta_spec,
+                    state_spec,
+                    PartitionSpec(),
+                    PartitionSpec(),
+                )
+                out_specs = (token_head_spec, state_spec)
+                if backend == "tpu" and not force_xla:
+                    platform = "pallas"
+            elif backend == "gpu" and int(getattr(mesh, "size", 1)) > 1:
+                platform = "xla"
 
         output, new_state = ragged_gated_delta_rule(
             query=query,

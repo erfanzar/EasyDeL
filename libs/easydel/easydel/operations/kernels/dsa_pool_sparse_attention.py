@@ -33,7 +33,7 @@ from ._compressed_window_common import configured_platform, head_parallel_shard_
 
 @OperationRegistry.register
 class DsaPoolSparseAttn(OperationImpl):
-    """Pool-bitmap block-sparse DSA attention (Pallas TPU kernel, XLA fallback)."""
+    """Pool-bitmap block-sparse DSA attention (Pallas TPU, TileLang GPU, XLA fallback)."""
 
     impl_name = "dsa_pool_sparse_attention"
     required_metadata = MetadataField.NONE

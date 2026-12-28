@@ -19,7 +19,13 @@ import numpy as np
 import pytest
 import spectrax as spx
 from easydel.infra.base_config import EasyDeLBaseConfig
-from easydel.layers.indexer import TokenIndexer, TokenIndexerConfig, paged_token_select
+from easydel.layers.indexer import (
+    TokenIndexer,
+    TokenIndexerConfig,
+    paged_token_score_and_select,
+    paged_token_select,
+    paged_token_update,
+)
 from jax import numpy as jnp
 
 
@@ -92,3 +98,89 @@ def test_paged_token_rope_cache_and_selection_match_reference(interleaved):
     )
     np.testing.assert_array_equal(np.asarray(selected), expected_ids)
     np.testing.assert_allclose(np.asarray(pages), expected_pages, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_paged_token_split_update_then_score_matches_combined_across_budget_transition(interleaved):
+    """Update-only step under budget preserves post-RoPE keys once context exceeds ``index_topk``."""
+    heads, dim, rotary = 2, 6, 4
+    indexer = TokenIndexer(
+        TokenIndexerConfig(6, 12, heads, dim, 2, rotary, rope_interleave=interleaved),
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
+        precision=jax.lax.Precision.HIGHEST,
+        rngs=spx.Rngs(0),
+        base_config=EasyDeLBaseConfig(sharding_axis_dims=(1, 1, 1, 1, 1, 1)),
+        norm_factory=IdentityNorm,
+    )
+    rng = np.random.default_rng(19)
+    hidden = jnp.asarray(rng.normal(size=(4, dim)).astype(np.float32))
+    q_resid = jnp.asarray(rng.normal(size=(4, heads * dim)).astype(np.float32))
+    angles = np.arange(8, dtype=np.float32).reshape(4, 2) * 0.3
+    freq = jnp.asarray(np.concatenate([np.cos(angles), np.sin(angles)], axis=-1))
+    tables = jnp.asarray([[1, 0]], jnp.int32)
+    pages_comb = jnp.zeros((2, 2, dim), jnp.float32)
+    pages_split = jnp.zeros_like(pages_comb)
+
+    # Step 0: 2 tokens (<= index_topk=2) — split runs update only.
+    _, pages_comb = paged_token_select(
+        indexer,
+        hidden[:2],
+        q_resid[:2],
+        freq,
+        pages_comb,
+        tables,
+        jnp.asarray([2], jnp.int32),
+        jnp.asarray([0, 2], jnp.int32),
+        jnp.asarray(1, jnp.int32),
+        key_chunk=2,
+    )
+    pages_split = paged_token_update(
+        indexer,
+        hidden[:2],
+        freq,
+        pages_split,
+        tables,
+        jnp.asarray([2], jnp.int32),
+        jnp.asarray([0, 2], jnp.int32),
+        jnp.asarray(1, jnp.int32),
+    )
+    np.testing.assert_array_equal(np.asarray(pages_split), np.asarray(pages_comb))
+
+    # Step 1: 2 more tokens (kv_len=4 > index_topk=2) — split updates then scores and selects.
+    sel_comb, pages_comb = paged_token_select(
+        indexer,
+        hidden[2:],
+        q_resid[2:],
+        freq,
+        pages_comb,
+        tables,
+        jnp.asarray([4], jnp.int32),
+        jnp.asarray([0, 2], jnp.int32),
+        jnp.asarray(1, jnp.int32),
+        key_chunk=2,
+    )
+    pages_split = paged_token_update(
+        indexer,
+        hidden[2:],
+        freq,
+        pages_split,
+        tables,
+        jnp.asarray([4], jnp.int32),
+        jnp.asarray([0, 2], jnp.int32),
+        jnp.asarray(1, jnp.int32),
+    )
+    sel_split = paged_token_score_and_select(
+        indexer,
+        hidden[2:],
+        q_resid[2:],
+        freq,
+        pages_split,
+        tables,
+        jnp.asarray([4], jnp.int32),
+        jnp.asarray([0, 2], jnp.int32),
+        jnp.asarray(1, jnp.int32),
+        key_chunk=2,
+    )
+    np.testing.assert_array_equal(np.asarray(pages_split), np.asarray(pages_comb))
+    np.testing.assert_array_equal(np.asarray(sel_split), np.asarray(sel_comb))

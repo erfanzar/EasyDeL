@@ -16,8 +16,18 @@
 from __future__ import annotations
 
 import pytest
-from easydel.inference.esurge.config import eSurgeCacheRuntimeConfig, eSurgeRuntimeConfig
+from easydel.inference.esurge import config as esurge_config_mod
+from easydel.inference.esurge.config import (
+    ESURGE_GPU_MIN_TOKEN_PAD,
+    ESURGE_MIN_TOKEN_PAD,
+    default_min_token_pad,
+    eSurgeCacheRuntimeConfig,
+    eSurgeRuntimeConfig,
+    token_bucket_floor,
+)
 from spectrax.common_types import NOT_GIVEN
+
+pytestmark = pytest.mark.cpu_ok
 
 
 class TestRuntimeConfig:
@@ -181,13 +191,42 @@ class TestCacheRuntimeConfig:
 
 
 def test_non_power_of_two_concurrency_uses_power_of_two_token_floor():
+    assert token_bucket_floor(6, limit=ESURGE_MIN_TOKEN_PAD) == 4
     config = eSurgeRuntimeConfig.from_dict(
         min_token_pad=1,
         max_num_seqs=6,
         max_num_batched_tokens=128,
         max_model_len=128,
     )
-    assert config.min_token_pad == 4
+    assert config.min_token_pad == token_bucket_floor(6)
+
+
+def test_default_min_token_pad_and_runtime_config_gpu_vs_tpu(monkeypatch):
+    assert default_min_token_pad("gpu") == ESURGE_GPU_MIN_TOKEN_PAD == 1
+    assert default_min_token_pad("tpu") == ESURGE_MIN_TOKEN_PAD == 16
+    assert default_min_token_pad("cpu") == ESURGE_MIN_TOKEN_PAD == 16
+
+    monkeypatch.setattr(esurge_config_mod, "default_min_token_pad", lambda backend=None: 1)
+    for explicit in (1, 4, 8, 16):
+        cfg = eSurgeRuntimeConfig.from_dict(
+            min_token_pad=explicit,
+            max_num_seqs=64,
+            max_num_batched_tokens=2048,
+            max_model_len=8192,
+        )
+        assert cfg.min_token_pad == explicit
+    assert eSurgeRuntimeConfig.from_dict(min_token_pad=1, max_num_seqs=6, max_model_len=128).min_token_pad == 1
+
+    monkeypatch.setattr(esurge_config_mod, "default_min_token_pad", lambda backend=None: 16)
+    for explicit in (1, 4, 8, 16):
+        cfg = eSurgeRuntimeConfig.from_dict(
+            min_token_pad=explicit,
+            max_num_seqs=64,
+            max_num_batched_tokens=2048,
+            max_model_len=8192,
+        )
+        assert cfg.min_token_pad == 16
+    assert eSurgeRuntimeConfig.from_dict(min_token_pad=1, max_num_seqs=6, max_model_len=128).min_token_pad == 4
 
 
 def test_non_power_of_two_explicit_token_pad_is_normalized():

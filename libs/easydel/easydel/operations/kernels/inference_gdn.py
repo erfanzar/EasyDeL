@@ -49,9 +49,9 @@ def _normalize_ejkernel_platform(platform: object | None, *, keep_auto: bool = F
     raw = str(getattr(platform, "value", platform)).strip().lower()
     if not raw:
         return None
-    if raw == "auto":
+    if raw in ("auto", "jax"):
         return "auto" if keep_auto else None
-    return "xla" if raw == "jax" else raw
+    return raw
 
 
 @OperationRegistry.register
@@ -65,7 +65,13 @@ class RaggedGatedDeltaRule(OperationImpl):
     optional_metadata = MetadataField.LOGITS_INDICES
     supported_cache = CacheType.RECURRENT | CacheType.HYBRID
 
-    def _resolve_runtime(self, tensor: jnp.ndarray, mesh: object, head_axis: object, platform: str | None = None):
+    def _resolve_runtime(
+        self,
+        tensor: jnp.ndarray,
+        mesh: object,
+        head_axis: object,
+        platform: str | None = None,
+    ):
         resolved_mesh = self.metadata.mesh if mesh is _UNSET else mesh
         if head_axis is _UNSET:
             mode = self.get_mode(query=jnp.expand_dims(tensor, 0), BTHD=False)
@@ -74,10 +80,10 @@ class RaggedGatedDeltaRule(OperationImpl):
         else:
             resolved_head_axis = head_axis
         cfg = self.metadata.get_operation_config("ragged_gated_delta_rule_v2")
-        if platform is not None:
-            resolved_platform = _normalize_ejkernel_platform(platform, keep_auto=True)
-        elif check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             resolved_platform = "xla"
+        elif platform is not None:
+            resolved_platform = _normalize_ejkernel_platform(platform, keep_auto=True)
         elif _normalize_ejkernel_platform(getattr(cfg, "platform", None)) is not None:
             resolved_platform = None
         else:

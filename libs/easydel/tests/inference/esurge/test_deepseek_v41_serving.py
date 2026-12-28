@@ -112,28 +112,36 @@ def _make_tiny_v41():
 
 
 class _ServingHarness:
-    def __init__(self, model, *, long_prefill_token_threshold: int | None = None):
+    def __init__(
+        self,
+        model,
+        *,
+        long_prefill_token_threshold: int | None = None,
+        max_num_batched_tokens: int = 64,
+        max_num_seqs: int = 2,
+        min_token_pad: int = 16,
+    ):
         self.runner = eSurgeRunner(
             model=model,
             hbm_utilization=0.02,
             page_size=16,
             max_cache_tokens=2048,
             max_model_len=128,
-            max_num_batched_tokens=64,
+            max_num_batched_tokens=max_num_batched_tokens,
             min_input_pad=1,
-            min_token_pad=16,
-            max_num_seqs=2,
-            max_num_seq_buckets=[2],
+            min_token_pad=min_token_pad,
+            max_num_seqs=max_num_seqs,
+            max_num_seq_buckets=[max_num_seqs],
             async_scheduling=False,
             use_aot_forward=False,
             verbose=False,
             enable_overlap_execution=False,
             enable_sampler_metrics=False,
         )
-        self.runner.compile(max_num_batched_tokens=64)
+        self.runner.compile(max_num_batched_tokens=max_num_batched_tokens)
         self.scheduler = make_core_for_runner(
             self.runner,
-            max_num_batched_tokens=64,
+            max_num_batched_tokens=max_num_batched_tokens,
             enable_prefix_caching=True,  # the compressed-window guard must force this off
             async_scheduling=False,
             long_prefill_token_threshold=long_prefill_token_threshold,
@@ -244,5 +252,241 @@ def test_deepseek_v41_esurge_chunked_prefill_parity(tiny_v41_model):
         served = harness.generate_greedy([{"prompt_token_ids": p} for p in TEXT_PROMPTS])
         for prompt, generated in zip(TEXT_PROMPTS, served, strict=True):
             _assert_matches_stateless_reference(model, list(prompt), generated)
+    finally:
+        harness.close()
+
+
+def test_deepseek_v41_esurge_mixed_decode_and_prefill_chunks_parity(tiny_v41_model):
+    """Continuous batching mixing 1-token decode slots and multi-token prefill slots matches stateless reference."""
+    model = tiny_v41_model
+    harness = _ServingHarness(model, max_num_batched_tokens=128, max_num_seqs=8)
+    try:
+        wave1_prompts = [
+            [(3 * i + 7) % (VOCAB - 4) + 1 for i in range(33)],
+            [(5 * i + 11) % (VOCAB - 4) + 1 for i in range(29)],
+            [(7 * i + 13) % (VOCAB - 4) + 1 for i in range(31)],
+            [(11 * i + 17) % (VOCAB - 4) + 1 for i in range(27)],
+        ]
+        wave2_prompts = [
+            [(13 * i + 19) % (VOCAB - 4) + 1 for i in range(35)],
+            [(17 * i + 23) % (VOCAB - 4) + 1 for i in range(37)],
+        ]
+        all_reqs = []
+        for p in wave1_prompts:
+            req = served_request(
+                request_id=f"mix-w1-{harness._req_counter}",
+                prompt_token_ids=list(p),
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, ignore_eos=True),
+                eos_token_id=None,
+            )
+            harness._req_counter += 1
+            harness.scheduler.add_request(req)
+            all_reqs.append((p, req))
+
+        # Prefill wave1 in bucket 128 (_multi_slot_chunks) and run 2 decode steps.
+        for _ in range(3):
+            out_sched = harness.scheduler.schedule()
+            out_exec = harness.runner.execute_model(out_sched)
+            harness.scheduler.commit(out_sched, out_exec)
+
+        # Inject wave2 mid-decode -> bucket 128 mixes 4 decode slots + 2 prefill slots
+        # (_mixed_decode_and_prefill_chunks across sliding, KV-source, shared-topk, and candidate layers).
+        for p in wave2_prompts:
+            req = served_request(
+                request_id=f"mix-w2-{harness._req_counter}",
+                prompt_token_ids=list(p),
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, ignore_eos=True),
+                eos_token_id=None,
+            )
+            harness._req_counter += 1
+            harness.scheduler.add_request(req)
+            all_reqs.append((p, req))
+
+        for _ in range(128):
+            out_sched = harness.scheduler.schedule()
+            out_exec = harness.runner.execute_model(out_sched)
+            harness.scheduler.commit(out_sched, out_exec)
+            if all(r.is_finished() for _, r in all_reqs):
+                break
+        else:
+            raise AssertionError("mixed decode+prefill generation did not finish within step budget")
+
+        for prompt, req in all_reqs:
+            generated = list(req.output_token_ids)
+            assert len(generated) == 8
+            _assert_matches_stateless_reference(model, list(prompt), generated)
+    finally:
+        harness.close()
+
+
+def test_deepseek_v41_esurge_single_slot_ced_compact_tail_parity(tiny_v41_model):
+    """Regression: ``max_num_seqs=1`` compiling ``T=2`` triggers CED ``compact_len=1`` (``_single_col``)
+    with full-width ``shared['topk']`` / ``shared['candidates']`` ``[1, 2, w]``; ``_single_col`` must slice column 0.
+
+    Also exercises ``_skip_tail``, ``_compact_tail`` (``n_live=1``, ``col_offset=1`` at ``p=[4, 5]`` with ``reach=15``
+    on a 20-token prompt chunked at 2 tokens/step), and ``_full_tail`` at runtime with full greedy parity.
+    """
+    model = tiny_v41_model
+    prompt = [3 + (i * 7) % (VOCAB - 8) for i in range(20)]
+    harness = _ServingHarness(
+        model,
+        long_prefill_token_threshold=2,
+        max_num_batched_tokens=16,
+        max_num_seqs=1,
+        min_token_pad=1,
+    )
+    try:
+        served = harness.generate_greedy([{"prompt_token_ids": prompt}])
+        _assert_matches_stateless_reference(model, prompt, served[0])
+    finally:
+        harness.close()
+
+
+def _poison_cache_view(
+    view,
+    *,
+    rng: np.random.Generator,
+    slots_to_poison: tuple[int, ...],
+    include_stream_state: bool,
+    cache_position_value: int = 99,
+):
+    if view is None:
+        return None
+    updates = {}
+    for name in ("window_kv", "compressed_kv", "index_k"):
+        arr = getattr(view, name)
+        if arr is None:
+            continue
+        buf = np.asarray(arr, dtype=np.float32).copy()
+        for s in slots_to_poison:
+            junk = rng.standard_normal(buf[s].shape).astype(np.float32) * 1e3
+            junk[..., ::4] = np.nan
+            buf[s] = junk
+        updates[name] = jnp.asarray(buf, dtype=arr.dtype)
+    if include_stream_state:
+        for name in ("compressor_kv_state", "compressor_score_state"):
+            arr = getattr(view, name)
+            if arr is None:
+                continue
+            buf = np.asarray(arr, dtype=np.float32).copy()
+            for s in slots_to_poison:
+                buf[s] = np.nan
+            updates[name] = jnp.asarray(buf, dtype=arr.dtype)
+        pos = np.asarray(view.cache_position, dtype=np.int32).copy()
+        for s in slots_to_poison:
+            pos[s] = cache_position_value
+        updates["cache_position"] = jnp.asarray(pos, dtype=view.cache_position.dtype)
+    return view.replace(**updates)
+
+
+def test_deepseek_v41_esurge_poisoned_stale_cache_parity(tiny_v41_model):
+    """Poisoned physical cache buffers (garbage + NaN on Slot 0) must never leak across reset_slots or prefill/decode."""
+    model = tiny_v41_model
+    harness = _ServingHarness(model, max_num_batched_tokens=64, max_num_seqs=2, min_token_pad=16)
+    try:
+        rng = np.random.default_rng(12345)
+        cache = harness.runner.executor_manager.kv_pages
+
+        # Phase 1: poison all slots with NaN + garbage, then verify reset_slots clears every buffer cleanly.
+        poisoned_all = type(cache)(
+            views=[
+                _poison_cache_view(v, rng=rng, slots_to_poison=(0, 1), include_stream_state=True) for v in cache.views
+            ]
+        )
+        cleaned = poisoned_all.reset_slots(np.asarray([0, 1], dtype=np.int32))
+        for view in cleaned.views:
+            if view is None:
+                continue
+            for name in ("window_kv", "compressed_kv", "index_k", "compressor_kv_state", "compressor_score_state"):
+                arr = getattr(view, name)
+                if arr is not None:
+                    assert np.all(np.asarray(arr, dtype=np.float32) == 0.0)
+            assert np.all(np.asarray(view.cache_position, dtype=np.int32) == 0)
+
+        # Phase 2: poison Slot 0's physical buffers WITHOUT reset_slots (Slot 1 clean zeros), relying strictly on
+        # stream_state_only reset + kernel masking during packed B=2 prefill + decode.
+        poisoned_slot0 = type(cleaned)(
+            views=[
+                _poison_cache_view(v, rng=rng, slots_to_poison=(0,), include_stream_state=True) for v in cleaned.views
+            ]
+        )
+        harness.runner.executor_manager.kv_pages = poisoned_slot0
+
+        prompts = [
+            [3 + (i * 5) % (VOCAB - 8) for i in range(32)],
+            [7 + (i * 11) % (VOCAB - 8) for i in range(24)],
+        ]
+        served = harness.generate_greedy([{"prompt_token_ids": p} for p in prompts])
+        for prompt, generated in zip(prompts, served, strict=True):
+            _assert_matches_stateless_reference(model, prompt, generated)
+    finally:
+        harness.close()
+
+
+def test_deepseek_v41_esurge_zero_gather_decode_inactive_and_poisoned_slots_parity(tiny_v41_model):
+    """Zero-gather GPU decode (``_single_col`` -> ``_decode`` -> ``compressed_window_extend`` BLK=1) matches
+    stateless reference for B=1 and B=4 active requests inside an 8-slot cache with NaN-poisoned inactive slots.
+
+    Exercises both ``total == 1`` / decode-twin ``_single_col(out_width=1)`` and ``1 < total <= sliding_window``
+    single-column ``_single_col(out_width=total)`` across sliding, KV-source, shared-topk, and candidate layers.
+    """
+    model = tiny_v41_model
+    harness = _ServingHarness(model, max_num_batched_tokens=64, max_num_seqs=8, min_token_pad=1)
+    try:
+        rng = np.random.default_rng(67890)
+        cache = harness.runner.executor_manager.kv_pages
+
+        # Phase 1: B=1 active in 8-slot cache; poison inactive slots 1..7 (keeping cache_position=0) and poison
+        # active slot 0's physical buffers to verify zero NaN leakage across unwritten ring/entry/inactive slots.
+        poisoned_b1 = type(cache)(
+            views=[
+                _poison_cache_view(
+                    v,
+                    rng=rng,
+                    slots_to_poison=tuple(range(8)),
+                    include_stream_state=True,
+                    cache_position_value=0,
+                )
+                for v in cache.views
+            ]
+        )
+        harness.runner.executor_manager.kv_pages = poisoned_b1
+        prompt_b1 = [5 + (i * 13) % (VOCAB - 8) for i in range(19)]
+        served_b1 = harness.generate_greedy([{"prompt_token_ids": prompt_b1, "max_tokens": MAX_NEW_TOKENS}])
+        _assert_matches_stateless_reference(model, prompt_b1, served_b1[0])
+        for view in harness.runner.executor_manager.kv_pages.views:
+            if view is not None:
+                pos = np.asarray(view.cache_position, dtype=np.int32)
+                assert int(np.sum(pos > 0)) <= 1, f"inactive slots mutated during B=1 decode: {pos}"
+
+        # Phase 2: B=4 staggered requests inside 8 slots with all 8 slots starting NaN-poisoned; active count drops
+        # 4 -> 3 -> 2 -> 1 as requests finish at different steps, hitting T=4, 2, 1 decode buckets.
+        cleaned = harness.runner.executor_manager.kv_pages.reset_slots(np.arange(8, dtype=np.int32))
+        poisoned_b4 = type(cleaned)(
+            views=[
+                _poison_cache_view(
+                    v,
+                    rng=rng,
+                    slots_to_poison=tuple(range(8)),
+                    include_stream_state=True,
+                    cache_position_value=0,
+                )
+                for v in cleaned.views
+            ]
+        )
+        harness.runner.executor_manager.kv_pages = poisoned_b4
+        specs_b4 = [
+            {"prompt_token_ids": [3 + (i * 3) % (VOCAB - 8) for i in range(9)], "max_tokens": 6},
+            {"prompt_token_ids": [7 + (i * 5) % (VOCAB - 8) for i in range(13)], "max_tokens": 10},
+            {"prompt_token_ids": [11 + (i * 7) % (VOCAB - 8) for i in range(17)], "max_tokens": 14},
+            {"prompt_token_ids": [17 + (i * 11) % (VOCAB - 8) for i in range(21)], "max_tokens": 18},
+        ]
+        served_b4 = harness.generate_greedy(specs_b4)
+        for spec, generated in zip(specs_b4, served_b4, strict=True):
+            _assert_matches_stateless_reference(model, list(spec["prompt_token_ids"]), generated)
+        for view in harness.runner.executor_manager.kv_pages.views:
+            if view is not None:
+                pos = np.asarray(view.cache_position, dtype=np.int32)
+                assert int(np.sum(pos > 0)) <= 4, f"inactive slots mutated during B=4 decode: {pos}"
     finally:
         harness.close()

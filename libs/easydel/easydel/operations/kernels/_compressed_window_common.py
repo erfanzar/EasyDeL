@@ -14,10 +14,10 @@
 
 """Shared platform and head-parallel ``shard_map`` plumbing for the compressed-window adapters.
 
-The Mosaic custom call behind the TPU compressed-window kernels cannot be auto-partitioned by GSPMD on a multi-device
-mesh, so the adapters wrap it in ``shard_map``. Queries/outputs are split over the resolved ``HEAD`` axis, every
-batch-indexed operand over the resolved ``BATCH`` axis, and the single shared KV head is replicated over heads. The
-XLA reference path is left to GSPMD (correct on any mesh).
+The TPU Mosaic and GPU TileLang FFI custom calls behind these kernels cannot be auto-partitioned by GSPMD on a
+multi-device mesh, so the adapters wrap them in ``shard_map``. Queries/outputs are split over the resolved ``HEAD``
+axis, every batch-indexed operand over the resolved ``BATCH`` axis, and the single shared KV head is replicated over
+heads. The XLA reference path is left to GSPMD (correct on any mesh).
 """
 
 from __future__ import annotations
@@ -82,11 +82,19 @@ def head_parallel_shard_map(
     num_heads: int,
     token_valid: bool = False,
     entry_topk: bool = False,
+    extra_ranks: tuple[int, ...] = (),
+    slot_axes: tuple[str, ...] = (),
 ) -> dict[str, tp.Any]:
     """Return ``mesh`` / ``in_specs`` / ``out_specs`` kwargs for the ejkernel op, or ``{}`` when not needed.
 
-    ``shard_map`` is only built when the op will resolve to the TPU Mosaic kernel (TPU backend and the platform is
-    not forced to ``"xla"``) on a mesh with more than one device.
+    ``shard_map`` is built when the op may resolve to a TPU Mosaic or GPU TileLang/Triton custom call (TPU or GPU
+    backend and the platform is not forced to ``"xla"``) on a mesh with more than one device.
+
+    When ``slot_axes`` is non-empty and its mesh axes cleanly divide ``batch``,
+    operands are partitioned along the slot/batch axis (keeping slot-sharded
+    compressed entry pools 100% local with zero all-gather) and heads remain
+    local inside each shard. Otherwise queries/outputs/sinks shard along
+    ``HEAD`` and batch-indexed operands shard along ``BATCH``.
 
     Args:
         metadata: The adapter's :class:`~easydel.operations.OperationMetadata`.
@@ -96,29 +104,51 @@ def head_parallel_shard_map(
         num_heads: Global query-head count (used to sanitize an indivisible head spec).
         token_valid: Append a spec for a per-key ``[batch, token_kv_len]`` validity operand.
         entry_topk: Append a spec for a ``[batch, q_len, k]`` selected-entry id operand (after ``token_valid``).
+        extra_ranks: Ranks of additional batch-major operands (each sharded on axis 0 with the same row spec).
+        slot_axes: Optional mesh axes along which cache slots (axis 0) are already sharded.
 
     Returns:
-        Keyword arguments for ``(query, kv, bias, softmax_aux[, token_valid][, entry_topk])`` ejkernel calls.
+        Keyword arguments for ``(query, kv, bias, softmax_aux, ...)`` ejkernel calls.
     """
-    if platform == "xla" or jax.default_backend() != "tpu":
+    if platform == "xla" or jax.default_backend() not in ("tpu", "gpu", "cuda"):
         return {}
     mesh = metadata.mesh
     jax_mesh = getattr(mesh, "jax_mesh", mesh)
     if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
         return {}
-    resolver = metadata.runtime_sharding_resolver.with_mesh(mesh)
-    head = resolver.resolve(axes=[common_types.HEAD], mode=mode, shape=(num_heads,))[0]
-    rows = resolver.resolve(axes=[common_types.BATCH], mode=mode, shape=(batch,))[0]
-    if _axis_names(rows) & _axis_names(head):
-        rows = None
+
+    mesh_shape = getattr(jax_mesh, "shape", None) or {}
+    use_slot_sharding = False
+    if slot_axes:
+        prod = 1
+        valid_axes = True
+        for ax in slot_axes:
+            if ax not in mesh_shape:
+                valid_axes = False
+                break
+            prod *= int(mesh_shape[ax])
+        use_slot_sharding = valid_axes and prod > 1 and (batch % prod == 0)
+
+    if use_slot_sharding:
+        rows: tp.Any = slot_axes[0] if len(slot_axes) == 1 else tuple(slot_axes)
+        head: tp.Any = None
+    else:
+        resolver = metadata.runtime_sharding_resolver.with_mesh(mesh)
+        head = resolver.resolve(axes=[common_types.HEAD], mode=mode, shape=(num_heads,))[0]
+        rows = resolver.resolve(axes=[common_types.BATCH], mode=mode, shape=(batch,))[0]
+        if _axis_names(rows) & _axis_names(head):
+            rows = None
+
     in_specs = (
         Ps(rows, head, None, None),  # query: batch + heads sharded
-        Ps(rows, None, None),  # kv: shared head replicated over heads
-        Ps(rows, None, None),  # bias: head-broadcast
+        Ps(rows, None, None),  # kv / token_keys: shared head replicated over heads
+        Ps(rows, None, None),  # bias / token_bias: head-broadcast
         Ps(head),  # sinks: per head
     )
     if token_valid:
         in_specs = (*in_specs, Ps(rows, None))  # per-key token validity
     if entry_topk:
         in_specs = (*in_specs, Ps(rows, None, None))  # selected entry ids
+    for rank in extra_ranks:
+        in_specs = (*in_specs, Ps(rows, *(None,) * max(0, int(rank) - 1)))
     return dict(mesh=jax_mesh, in_specs=in_specs, out_specs=Ps(rows, head, None, None))

@@ -46,8 +46,125 @@ import typing as tp
 
 import jax
 import numpy as np
+from jax.sharding import NamedSharding, SingleDeviceSharding
 
 _HOST_PAYLOADS_REPLICATED = False
+_DEFAULT_JAX_DEVICE_PUT = jax.device_put
+_UNHANDLED = object()
+
+try:
+    from jax._src import config as _jax_config
+    from jax._src import core as _jax_core
+    from jax._src.lib import _jax as _jax_cpp
+    from jax._src.lib import xla_client as _jax_xc
+
+    _FAST_SHARD_ARGS = getattr(_jax_cpp, "shard_args", None)
+    _FAST_BATCHED_DEVICE_PUT = getattr(_jax_xc, "batched_device_put", None)
+    _ShapedArray = getattr(_jax_core, "ShapedArray", None)
+    _FAST_REUSE_SEMANTICS = _jax_xc.ArrayCopySemantics.REUSE_INPUT
+    _FAST_COPY_SEMANTICS = _jax_xc.ArrayCopySemantics.ALWAYS_COPY
+except Exception:
+    _jax_config = None
+    _jax_core = None
+    _FAST_SHARD_ARGS = None
+    _FAST_BATCHED_DEVICE_PUT = None
+    _ShapedArray = None
+    _FAST_REUSE_SEMANTICS = None
+    _FAST_COPY_SEMANTICS = None
+
+_FAST_CANONICAL_DTYPES = frozenset(
+    (
+        np.dtype(np.int32),
+        np.dtype(np.uint32),
+        np.dtype(np.int16),
+        np.dtype(np.uint16),
+        np.dtype(np.int8),
+        np.dtype(np.uint8),
+        np.dtype(np.bool_),
+        np.dtype(np.float32),
+        np.dtype(np.float16),
+    )
+)
+_FAST_AVAL_CACHE: dict[tuple[tuple[int, ...], np.dtype], tp.Any] = {}
+_FAST_SHARDING_DEVICES_CACHE: dict[int, tuple[tp.Any, list[tp.Any], int]] = {}
+
+
+def _is_fast_replicated_np(arr: tp.Any) -> bool:
+    return type(arr) is np.ndarray and arr.dtype in _FAST_CANONICAL_DTYPES and arr.flags.c_contiguous
+
+
+def _fast_put_replicated_np_list(
+    items: list[np.ndarray],
+    sharding: tp.Any,
+    *,
+    assume_immutable: bool = False,
+) -> list[jax.Array] | None:
+    """Place 1..N contiguous canonical NumPy arrays onto a single-host replicated sharding via C++ PJRT."""
+    n = len(items)
+    semantics = _FAST_REUSE_SEMANTICS if assume_immutable else _FAST_COPY_SEMANTICS
+    if (
+        _FAST_SHARD_ARGS is not None
+        and semantics is not None
+        and _jax_config is not None
+        and _jax_config.use_cpp_shard_args.value
+    ):
+        try:
+            return list(_FAST_SHARD_ARGS([sharding] * n, [None] * n, [semantics] * n, items))
+        except Exception:
+            return None
+    if _FAST_BATCHED_DEVICE_PUT is not None and _ShapedArray is not None:
+        try:
+            sh_id = id(sharding)
+            dev_entry = _FAST_SHARDING_DEVICES_CACHE.get(sh_id)
+            if dev_entry is None or dev_entry[0] is not sharding:
+                devices = list(sharding._addressable_device_assignment)
+                if len(_FAST_SHARDING_DEVICES_CACHE) >= 32:
+                    _FAST_SHARDING_DEVICES_CACHE.clear()
+                dev_entry = (sharding, devices, len(devices))
+                _FAST_SHARDING_DEVICES_CACHE[sh_id] = dev_entry
+            _, devices, n_dev = dev_entry
+            out: list[jax.Array] = []
+            for arr in items:
+                aval_key = (arr.shape, arr.dtype)
+                aval = _FAST_AVAL_CACHE.get(aval_key)
+                if aval is None:
+                    aval = _ShapedArray(arr.shape, arr.dtype)
+                    if len(_FAST_AVAL_CACHE) >= 256:
+                        _FAST_AVAL_CACHE.clear()
+                    _FAST_AVAL_CACHE[aval_key] = aval
+                out.append(_FAST_BATCHED_DEVICE_PUT(aval, sharding, [arr] * n_dev, devices, True))
+            return out
+        except Exception:
+            return None
+    return None
+
+
+def _try_fast_single_host_put(
+    values: tp.Any,
+    shardings: tp.Any,
+    *,
+    assume_immutable: bool = False,
+) -> tp.Any:
+    """Fast C++ placement for single-host replicated contiguous NumPy arrays (single or flat tuple/list)."""
+    if (
+        _jax_core is None
+        or jax.device_put is not _DEFAULT_JAX_DEVICE_PUT
+        or jax.process_count() != 1
+        or not _jax_core.trace_state_clean()
+        or not isinstance(shardings, (NamedSharding, SingleDeviceSharding))
+        or not getattr(shardings, "is_fully_replicated", False)
+        or not getattr(shardings, "is_fully_addressable", False)
+    ):
+        return _UNHANDLED
+    if _is_fast_replicated_np(values):
+        placed = _fast_put_replicated_np_list([values], shardings, assume_immutable=assume_immutable)
+        return placed[0] if placed is not None else _UNHANDLED
+    val_type = type(values)
+    if (val_type is tuple or val_type is list) and values and all(_is_fast_replicated_np(v) for v in values):
+        placed = _fast_put_replicated_np_list(list(values), shardings, assume_immutable=assume_immutable)
+        if placed is not None:
+            return tuple(placed) if val_type is tuple else placed
+    return _UNHANDLED
 
 
 def mark_host_payloads_replicated(enabled: bool = True) -> None:
@@ -141,7 +258,13 @@ def _place_identical_host_tree(values: tp.Any, shardings: tp.Any) -> tp.Any:
     return _place_identical_host_value(values, shardings)
 
 
-def put_host_payload(values: tp.Any, shardings: tp.Any, *, host_payloads_replicated: bool | None = None) -> tp.Any:
+def put_host_payload(
+    values: tp.Any,
+    shardings: tp.Any,
+    *,
+    host_payloads_replicated: bool | None = None,
+    assume_immutable: bool = False,
+) -> tp.Any:
     """``jax.device_put`` for per-step host payloads, without the redundant cross-process equality check.
 
     On a multi-process run, ``jax.device_put`` of a host (NumPy) array onto a sharding that spans every process
@@ -167,5 +290,8 @@ def put_host_payload(values: tp.Any, shardings: tp.Any, *, host_payloads_replica
         The placed value(s), preserving container structure.
     """
     if not device_put_equality_check_redundant(host_payloads_replicated):
+        fast = _try_fast_single_host_put(values, shardings, assume_immutable=assume_immutable)
+        if fast is not _UNHANDLED:
+            return fast
         return jax.device_put(values, shardings)
     return _place_identical_host_tree(values, shardings)

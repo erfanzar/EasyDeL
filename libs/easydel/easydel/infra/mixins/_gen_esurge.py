@@ -26,6 +26,7 @@ import uuid
 from eformer.loggings import get_logger
 
 from ._gen_cache import (
+    _detect_chunked_local_attention,
     _detect_mla_attention_mix,
     _detect_relative_bias_attention,
     _gen_attr,
@@ -195,6 +196,7 @@ class _GenESurgeMixin:
                 recursive_update=True, esurge_decoding_engine=explicit_engine, **dict.fromkeys(fields, target)
             )
 
+        is_chunked_local = _detect_chunked_local_attention(self, text_config)
         is_mla_model = has_mla_attention and int(getattr(text_config, "num_attention_heads", 0) or 0) > 0
         if is_relative_bias:
             target_attn = "relative_bias_ragged_page_attention"
@@ -205,6 +207,9 @@ class _GenESurgeMixin:
                 allowed |= {"unified_attention", "paged_flash_attention"}
             compatible = attn_mechanism in allowed
             target_attn = "multi_latent_ragged_page_attention_v2"
+        elif is_chunked_local and backend == "gpu":
+            target_attn = "ragged_page_attention_v3"
+            compatible = attn_mechanism == target_attn
         elif backend == "gpu":
             compatible = attn_mechanism in (
                 "ragged_page_attention_v2",
@@ -218,7 +223,7 @@ class _GenESurgeMixin:
             target_attn = "ragged_page_attention_v3"
 
         update_kwargs: dict[str, tp.Any] = dict(attn_mechanism=target_attn, recursive_update=True)
-        if is_relative_bias:
+        if is_relative_bias or (is_chunked_local and backend == "gpu"):
             update_kwargs["decode_attn_mechanism"] = target_attn
         elif is_mla_model:
             if not compatible and has_non_mla_attention:

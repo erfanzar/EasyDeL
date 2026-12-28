@@ -77,11 +77,11 @@ from easydel.caching.compressed_window import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import MoeCausalLMOutput, MoeModelOutput, VLMCausalLMOutput
+from easydel.infra.sharding import inference_mode_single_token_rows
 from easydel.infra.utils import ArrayParam, auto_remat
 from easydel.layers import Embed, RMSNorm
 from easydel.layers.attention import CompressedWindowAttention
 from easydel.layers.compressed_window import (
-    DECODE_ATTEND_PLATFORM,
     TRAIN_ATTEND_PLATFORM,
     GatedPoolCompressor,
     GatedPoolCompressorConfig,
@@ -96,11 +96,14 @@ from easydel.layers.compressed_window import (
     packed_row_of_token,
     raise_if_runtime_true,
     reject_packed_or_padded_batch,
+    resolve_decode_attend_platform,
+    resolve_extend_attend_platform,
     ring_prefill_write,
     ring_slot_positions,
     ring_visibility_bias,
     run_column_blocks,
     tokens_to_grid,
+    use_fused_extend_attend,
     window_token_bias,
 )
 from easydel.layers.engram import ENGRAM_TABLE_KEY_RE, EngramModelMixin, GatedEngram
@@ -117,7 +120,6 @@ from easydel.layers.residual import (
     ManifoldHyperConnection,
     ManifoldHyperConnectionConfig,
     manifold_collapse,
-    manifold_residual_write,
 )
 from easydel.layers.rotary import apply_rope_interleaved_partial, labeled_rope_cos_sin
 from easydel.modules._base import BaseCausalLMModule, BaseVisionLanguageModule
@@ -140,10 +142,40 @@ from .modeling_deepseek_v41_vision import (
 )
 
 # Attend platforms (shared defaults in ``easydel.layers.compressed_window``); module globals so tests can pin a
-# backend per family.
-_DECODE_KERNEL_PLATFORM = DECODE_ATTEND_PLATFORM
+# backend per family. ``None`` resolves via ``resolve_decode_attend_platform`` (auto -> priority=100 Triton on GPU
+# unless ``FORCE_NATIVE_RUNTIME=1``, ``"xla"`` on TPU/CPU).
+_DECODE_KERNEL_PLATFORM: str | None = None
+_EXTEND_KERNEL_PLATFORM: str | None = None
 _TRAIN_KERNEL_ENABLED = True
 _TRAIN_KERNEL_PLATFORM = TRAIN_ATTEND_PLATFORM
+
+
+def _packed_multi_chunk_spec(total_tokens: int) -> tuple[int, int] | None:
+    """Return ``(chunk_len, max_chunks)`` for active-slot chunked GPU prefill, or ``None``."""
+    total = int(total_tokens)
+    if total >= 1024 and (total % 512) == 0:
+        return 512, max(4, 2 * (total // 512))
+    if total == 512:
+        return 256, 4
+    if total == 256:
+        return 128, 4
+    if total == 128:
+        return 64, 4
+    return None
+
+
+def _gpu_tilelang_cwa_enabled() -> bool:
+    """Return whether TileLang ``compressed_window_attention`` is active for GPU packed prefill."""
+    from ejkernel.callib import has_tilelang_ffi_support
+
+    from easydel.utils.helpers import check_bool_flag
+
+    if not _TRAIN_KERNEL_ENABLED or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    if jax.default_backend() not in ("gpu", "cuda"):
+        return False
+    return bool(has_tilelang_ffi_support())
+
 
 _SharedState = dict[str, Array | None]
 _SHARED_KEYS = ("compress_kv", "index_k", "topk", "candidates", "indexer_aux")
@@ -220,12 +252,19 @@ def _ced_compact_plan(
     qsl = query_start_loc.astype(jnp.int32).reshape(-1)
     num_rows = qsl.shape[0] - 1
     token_idx = jnp.arange(total, dtype=jnp.int32)
-    row_of_token = packed_row_of_token(qsl, token_idx)
+    if total * int(qsl.shape[0]) <= 262144:
+        rows = jnp.searchsorted(qsl, token_idx, side="right", method="compare_all").astype(jnp.int32) - 1
+        row_of_token = jnp.clip(rows, 0, max(num_rows - 1, 0))
+    else:
+        row_of_token = packed_row_of_token(qsl, token_idx)
     live_per_row = jax.ops.segment_sum(live.astype(jnp.int32), row_of_token, num_segments=num_rows)
     new_qsl = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(live_per_row).astype(jnp.int32)])
     index = jnp.flatnonzero(live, size=length, fill_value=total).astype(jnp.int32)
     positions = jnp.take(position_ids.astype(jnp.int32).reshape(-1), index, mode="clip")[None]
-    meta = build_packed_slot_meta(
+    meta_builder = (
+        _build_packed_slot_meta_branchless if length * int(new_qsl.shape[0]) <= 262144 else build_packed_slot_meta
+    )
+    meta = meta_builder(
         query_start_loc=new_qsl,
         num_seqs=num_seqs,
         recurrent_state_indices=recurrent_state_indices,
@@ -248,6 +287,54 @@ def _ced_shift_grid(grid: Array, col_offset: Array) -> Array:
     width = grid.shape[1]
     cols = jnp.clip(jnp.arange(width, dtype=jnp.int32)[None, :] + col_offset[:, None], 0, width - 1)
     return jax.vmap(lambda g, c: jnp.take(g, c, axis=0))(grid, cols)
+
+
+def _build_packed_slot_meta_branchless(
+    *,
+    query_start_loc: Array,
+    num_seqs: Array,
+    recurrent_state_indices: Array | None,
+    position_ids: Array,
+    num_slots: int,
+) -> PackedSlotMeta:
+    """Build :class:`PackedSlotMeta` without ``searchsorted(..., method="scan")`` ``while_loop`` host syncs.
+
+    Bit-identical to :func:`build_packed_slot_meta`, using ``method="compare_all"``
+    for decode and prefill packed batches where ``T * (R + 1) <= 262144``.
+    """
+    qsl = query_start_loc.astype(jnp.int32).reshape(-1)
+    num_rows = qsl.shape[0] - 1
+    total_tokens = position_ids.shape[-1]
+    token_idx = jnp.arange(total_tokens, dtype=jnp.int32)
+    rows = jnp.searchsorted(qsl, token_idx, side="right", method="compare_all").astype(jnp.int32) - 1
+    row_of_token = jnp.clip(rows, 0, max(num_rows - 1, 0))
+    live_rows = jnp.clip(num_seqs.reshape(-1)[0].astype(jnp.int32), 0, num_rows)
+    total_real_tokens = jnp.take(qsl, live_rows)
+    valid_token = token_idx < total_real_tokens
+    if recurrent_state_indices is None:
+        slots_by_row = jnp.arange(num_rows, dtype=jnp.int32)
+    else:
+        slots_by_row = recurrent_state_indices.astype(jnp.int32).reshape(-1)[:num_rows]
+    slot_of_token = jnp.take(slots_by_row, row_of_token, mode="clip")
+    slot_of_token = jnp.where(valid_token, slot_of_token, num_slots)
+    col_of_token = token_idx - jnp.take(qsl, row_of_token)
+
+    valid_grid = (
+        jnp.zeros((num_slots, total_tokens), dtype=jnp.bool_)
+        .at[slot_of_token, col_of_token]
+        .set(valid_token, mode="drop")
+    )
+    positions_grid = (
+        jnp.zeros((num_slots, total_tokens), dtype=jnp.int32)
+        .at[slot_of_token, col_of_token]
+        .set(position_ids.astype(jnp.int32).reshape(-1), mode="drop")
+    )
+    return PackedSlotMeta(
+        slot_of_token=slot_of_token,
+        col_of_token=col_of_token,
+        valid_grid=valid_grid,
+        positions_grid=positions_grid,
+    )
 
 
 class DeepseekV41Compressor(GatedPoolCompressor):
@@ -681,8 +768,8 @@ class DeepseekV41Attention(CompressedWindowAttention):
         view = view.replace(window_kv=ring)
         # Slot s of the ring holds the latest stream position congruent to s; negative = not written yet.
         slot_positions = ring_slot_positions(position, window)
-        keys = ring.astype(kv.dtype)
         bias = ring_visibility_bias(slot_positions)  # [B, W]
+        entries = topk_3d = None
         if self.ratio > 0:
             shared = dict(shared)
             if self.compressor is not None:
@@ -690,6 +777,9 @@ class DeepseekV41Attention(CompressedWindowAttention):
                 shared["compress_kv"] = view.compressed_kv
                 shared["index_k"] = view.index_k
             if self.indexer is not None:
+                # Inactive slots carry position -1 so entry_reach(-1, ratio) == 0:
+                # bounded selectors skip scoring/radix work and emit -1 without reading stale index_k.
+                indexer_positions = jnp.where(live[:, None], position_ids, jnp.int32(-1))
                 topk, published = self.indexer(
                     hidden_states,
                     q_residual,
@@ -697,19 +787,45 @@ class DeepseekV41Attention(CompressedWindowAttention):
                     cos,
                     sin,
                     shared["candidates"],
-                    position_ids,
+                    indexer_positions,
                     slot_axes=self._slot_axes(view),
                 )
                 shared["topk"] = topk
                 if published is not None:
                     shared["candidates"] = published
             entries = shared["compress_kv"]
-            topk = shared["topk"][:, 0]  # [B, k]
-            if entries is not None and topk.shape[-1] > 0:
-                gathered, gathered_bias = gather_selected_entries(entries, topk)  # [B, k, D], [B, k]
+            topk_3d = shared["topk"]  # [B, 1, k]
+        has_sparse_entries = (
+            entries is not None and entries.shape[1] > 0 and topk_3d is not None and topk_3d.shape[-1] > 0
+        )
+        if _DECODE_KERNEL_PLATFORM is None and use_fused_extend_attend():
+            # Zero-gather, valid-skipping GPU decode via TileLang compressed_window_extend (BLK=1):
+            # skips jnp.where(ring), gather_selected_entries ([B, k, D]), and jnp.concatenate, skips
+            # all work on inactive slots (valid=live[:, None]), and reuses the compiled prefill cubin.
+            attn_output = self.fused_extend_attend(
+                q,
+                ring.astype(kv.dtype),
+                bias[:, None, :],
+                entries=entries if has_sparse_entries else None,
+                top_k=topk_3d if has_sparse_entries else None,
+                valid=live[:, None],
+                platform=resolve_extend_attend_platform(_EXTEND_KERNEL_PLATFORM),
+                precision=self.precision,
+                slot_axes=self._slot_axes(view),
+            )
+        else:
+            keys = jnp.where(
+                (slot_positions >= 0)[..., None],
+                ring.astype(kv.dtype),
+                jnp.zeros((), dtype=kv.dtype),
+            )
+            if has_sparse_entries:
+                gathered, gathered_bias = gather_selected_entries(entries, topk_3d[:, 0])  # [B, k, D], [B, k]
                 keys = jnp.concatenate([keys, gathered.astype(kv.dtype)], axis=1)
                 bias = jnp.concatenate([bias, gathered_bias], axis=-1)
-        attn_output = self.fused_decode_attend(q, keys, bias[:, None, :], platform=_DECODE_KERNEL_PLATFORM)
+            attn_output = self.fused_decode_attend(
+                q, keys, bias[:, None, :], platform=resolve_decode_attend_platform(_DECODE_KERNEL_PLATFORM)
+            )
         view = view.replace(cache_position=jnp.where(live, position + 1, old_position))
         return attn_output, shared, view
 
@@ -762,6 +878,61 @@ class DeepseekV41Attention(CompressedWindowAttention):
             updates["index_k"] = self._slot(view.index_k.at[rows, target].set(keys, mode="drop"), view)
         return view.replace(**updates)
 
+    def _extend_attend_tilelang(
+        self,
+        q: Array,
+        ring: Array,
+        kv: Array,
+        positions: Array,
+        valid: Array,
+        entries: Array | None,
+        topk: Array | None,
+    ) -> Array:
+        """TileLang ``compressed_window_attention`` attend for a packed block (zero ``gather_selected_entries``).
+
+        Linearizes each slot's pre-block sliding-window ring chronologically ``[pos0 - W, ..., pos0 - 1]``
+        followed by the block's own ``kv`` tokens ``[pos0, ..., pos0 + blk - 1]``, prepending ``W`` dummy
+        leading queries (with ``entry_topk = -1`` so Phase 2 executes zero entry iterations) to satisfy
+        ``token_kv_len == q_len``. The implicit sliding-window causal visibility over ``[ring_ordered | kv]``
+        is mathematically identical to ``block_token_bias`` for every valid query, including ``blk > W``.
+        """
+        slots, block = positions.shape
+        window = self.sliding_window
+        positions = positions.astype(jnp.int32)
+        n_valid = jnp.sum(valid, axis=1).astype(jnp.int32)
+        pos0 = positions[:, 0]
+
+        w_idx = jnp.arange(window, dtype=jnp.int32)
+        ring_pos = pos0[:, None] - window + w_idx[None, :]
+        ring_slot_idx = jnp.mod(pos0[:, None] + w_idx[None, :], window)
+        ring_ordered = jnp.take_along_axis(ring.astype(kv.dtype), ring_slot_idx[:, :, None], axis=1)
+        ring_valid = (n_valid[:, None] > 0) & (ring_pos >= 0)
+        ring_ordered = jnp.where(ring_valid[..., None], ring_ordered, jnp.zeros((), dtype=kv.dtype))
+        kv_clean = jnp.where(valid[..., None], kv, jnp.zeros((), dtype=kv.dtype))
+
+        tok_valid = jnp.concatenate([ring_valid, valid.astype(bool)], axis=1)
+        tok_kv = jnp.concatenate([ring_ordered, kv_clean], axis=1)
+        q_pad = jnp.pad(q, ((0, 0), (0, 0), (window, 0), (0, 0)))
+
+        has_entries = entries is not None and entries.shape[1] > 0 and topk is not None and topk.shape[-1] > 0
+        if has_entries:
+            kv_all = jnp.concatenate([tok_kv, entries.astype(kv.dtype)], axis=1)
+            eff_topk = jnp.where(valid[:, :, None], topk.astype(jnp.int32), jnp.int32(-1))
+            topk_pad = jnp.pad(eff_topk, ((0, 0), (window, 0), (0, 0)), constant_values=jnp.int32(-1))
+        else:
+            kv_all = tok_kv
+            topk_pad = None
+
+        out = self.fused_full_attend(
+            q_pad,
+            kv_all,
+            jnp.zeros((slots, window + block, 0), jnp.float32),
+            platform=_TRAIN_KERNEL_PLATFORM,
+            token_valid=tok_valid,
+            entry_topk=topk_pad,
+        )
+        return out[:, :, window:, :]
+
     def _extend(
         self,
         hidden_states: Array,
@@ -805,12 +976,11 @@ class DeepseekV41Attention(CompressedWindowAttention):
         pos0 = positions[:, 0]
 
         ring = view.window_kv
-        token_bias = block_token_bias(positions, valid, window)  # [S, blk, W + blk]
-        token_keys = jnp.concatenate([ring.astype(kv.dtype), kv], axis=1)  # [S, W + blk, D]
         write_slot = jnp.where(valid, positions % window, window)
         view = view.replace(window_kv=ring.at[rows, write_slot].set(kv.astype(ring.dtype), mode="drop"))
 
-        gathered = gathered_bias = None
+        entries = topk = None
+        k = 0
         if self.ratio > 0:
             shared = dict(shared)
             if self.compressor is not None:
@@ -818,6 +988,7 @@ class DeepseekV41Attention(CompressedWindowAttention):
                 shared["compress_kv"] = view.compressed_kv
                 shared["index_k"] = view.index_k
             if self.indexer is not None:
+                indexer_positions = jnp.where(valid, positions, jnp.int32(-1))
                 topk, published = self.indexer(
                     hidden_states,
                     q_residual,
@@ -825,7 +996,7 @@ class DeepseekV41Attention(CompressedWindowAttention):
                     cos,
                     sin,
                     shared["candidates"],
-                    positions,
+                    indexer_positions,
                     slot_axes=self._slot_axes(view),
                 )
                 shared["topk"] = topk
@@ -834,21 +1005,48 @@ class DeepseekV41Attention(CompressedWindowAttention):
             entries = shared["compress_kv"]
             topk = shared["topk"]  # [S, blk, k]
             k = topk.shape[-1]
-            if entries is not None and k > 0:
+
+        token_bias = block_token_bias(positions, valid, window)  # [S, blk, W + blk]
+        ring_slot_pos = ring_slot_positions(pos0 - 1, window)
+        ring_clean = jnp.where(
+            (ring_slot_pos >= 0)[..., None],
+            ring.astype(kv.dtype),
+            jnp.zeros((), dtype=kv.dtype),
+        )
+        kv_clean = jnp.where(valid[..., None], kv, jnp.zeros((), dtype=kv.dtype))
+        token_keys = jnp.concatenate([ring_clean, kv_clean], axis=1)  # [S, W + blk, D]
+        has_sparse_entries = entries is not None and topk is not None and k > 0
+        if use_fused_extend_attend():
+            # Zero-gather, slot-skipping BF16 Tensor-Core TileLang block extend:
+            # handles all layers (sliding, ratio=2, ratio=1, arbitrary E_max) with
+            # zero [S, blk, K_sel, D] HBM gather and zero entries concat copies.
+            out = self.fused_extend_attend(
+                q,
+                token_keys,
+                token_bias,
+                entries=entries if has_sparse_entries else None,
+                top_k=topk if has_sparse_entries else None,
+                valid=valid,
+                platform=resolve_extend_attend_platform(_EXTEND_KERNEL_PLATFORM),
+                precision=self.precision,
+                slot_axes=self._slot_axes(view),
+            )
+        else:
+            gathered = gathered_bias = None
+            if has_sparse_entries:
                 flat, flat_bias = gather_selected_entries(entries, topk.reshape(slots, block * k))
                 gathered = flat.reshape(slots, block, k, -1).astype(kv.dtype)
                 gathered_bias = flat_bias.reshape(slots, block, k)
-
-        out = block_sink_attention(
-            q,
-            token_keys,
-            token_bias,
-            self.sinks.value,
-            scaling=self.scaling,
-            gathered=gathered,
-            gathered_bias=gathered_bias,
-            precision=self.precision,
-        )
+            out = block_sink_attention(
+                q,
+                token_keys,
+                token_bias,
+                self.sinks.value,
+                scaling=self.scaling,
+                gathered=gathered,
+                gathered_bias=gathered_bias,
+                precision=self.precision,
+            )
         new_position = jnp.where(n_valid > 0, pos0 + n_valid, view.cache_position)
         return out, shared, view.replace(cache_position=new_position)
 
@@ -922,7 +1120,6 @@ class DeepseekV41Attention(CompressedWindowAttention):
             cand_width = self.indexer.candidate_width(entries) if publishes else 0
             cand_grid = jnp.full((num_slots, width, cand_width), -1, dtype=jnp.int32)
 
-            num_used = occupied_columns(valid_grid)
             acc = jnp.zeros((width, num_slots, self.num_heads, self.head_dim), dtype=view.window_kv.dtype)
 
             def column(grid: Array, col: Array) -> Array:
@@ -989,11 +1186,13 @@ class DeepseekV41Attention(CompressedWindowAttention):
                         cgrid = jax.lax.dynamic_update_slice_in_dim(cgrid, out_shared["candidates"], col, axis=1)
                 return v, acc, tgrid, cgrid
 
+            num_used = occupied_columns(valid_grid)
             view, acc, topk_grid, cand_grid = run_column_blocks(
                 block_step if block > 1 else column_step,
                 (view, acc, topk_grid, cand_grid),
                 num_used=num_used,
                 block=block,
+                max_columns=width,
             )
             if self.ratio > 0:
                 if self.compressor is not None:
@@ -1006,20 +1205,639 @@ class DeepseekV41Attention(CompressedWindowAttention):
             attn = grid_to_tokens(acc, slot_tok, col_tok, num_slots)[None]  # [1, T, H, D]
             return attn.transpose(0, 2, 1, 3), shared, view
 
+        def _single_col(view: SharedCompressedWindowCacheView, *, out_width: int = 1):
+            """Zero-sync pure-decode fast path (every live slot has at most one token at col 0).
+
+            Avoids both the per-layer ``jax.lax.cond`` / ``jax.lax.while_loop``
+            host-sync stalls on XLA:GPU and the ``[num_slots, total, H, D]``
+            zero-padded grid allocations (``total``x smaller at ``B=64``).
+
+            When ``out_width > 1`` (used as branch 0 of a runtime switch alongside
+            ``_single_slot`` / ``_grid`` on width-``total`` buckets), only the tiny
+            int32 ``topk`` / ``candidates`` grids are right-padded with ``-1`` to
+            ``out_width`` so all switch branches share identical output shapes.
+            """
+            hidden_col = tokens_to_grid(hidden_states[0], slot_tok, col_tok, num_slots, 1)
+            qres_col = tokens_to_grid(q_residual[0], slot_tok, col_tok, num_slots, 1)
+            q_col = tokens_to_grid(q[0].transpose(1, 0, 2), slot_tok, col_tok, num_slots, 1)[:, 0, :, None, :]
+            kv_col = tokens_to_grid(kv[0], slot_tok, col_tok, num_slots, 1)
+            cos_col = tokens_to_grid(cos[0], slot_tok, col_tok, num_slots, 1)
+            sin_col = tokens_to_grid(sin[0], slot_tok, col_tok, num_slots, 1)
+            pos_col = meta.positions_grid[:, :1]
+            valid_col = meta.valid_grid[:, 0]
+
+            shared = dict(shared_in)
+            if self.ratio > 0 and self.compressor is not None:
+                shared["compress_kv"] = view.compressed_kv
+                shared["index_k"] = view.index_k
+            col_shared = dict(shared)
+            if self.ratio > 0:
+                if self.indexer is None and shared.get("topk") is not None:
+                    col_shared["topk"] = shared["topk"][:, :1, :]
+                elif self.indexer is not None and self.indexer.uses_candidates and shared.get("candidates") is not None:
+                    col_shared["candidates"] = shared["candidates"][:, :1, :]
+            attn, out_shared, view = self._decode(
+                hidden_col,
+                q_col,
+                kv_col,
+                qres_col,
+                cos_col,
+                sin_col,
+                pos_col,
+                col_shared,
+                view,
+                valid=valid_col,
+            )
+            if self.ratio > 0:
+                if self.compressor is not None:
+                    shared["compress_kv"] = view.compressed_kv
+                    shared["index_k"] = view.index_k
+                if self.indexer is not None:
+                    topk_out = out_shared["topk"]
+                    if out_width > 1:
+                        topk_out = jnp.pad(topk_out, ((0, 0), (0, out_width - 1), (0, 0)), constant_values=jnp.int32(-1))
+                    shared["topk"] = topk_out
+                    if self.indexer.is_candidate_source:
+                        cand_out = out_shared["candidates"]
+                        if out_width > 1:
+                            cand_out = jnp.pad(
+                                cand_out, ((0, 0), (0, out_width - 1), (0, 0)), constant_values=jnp.int32(-1)
+                            )
+                        shared["candidates"] = cand_out
+            slot_out = attn[:, :, 0, :].astype(view.window_kv.dtype)  # [S, H, D]
+            tok_out = jnp.where(
+                (slot_tok < num_slots)[:, None, None],
+                slot_out[jnp.minimum(slot_tok, num_slots - 1)],
+                jnp.zeros((), dtype=slot_out.dtype),
+            )[None]  # [1, T, H, D]
+            return tok_out.transpose(0, 2, 1, 3), shared, view
+
+        def _extend_slot_chunk(
+            view: SharedCompressedWindowCacheView,
+            s0: Array,
+            h_1: Array,
+            q_1: Array,
+            kv_1: Array,
+            qres_1: Array,
+            cos_1: Array,
+            sin_1: Array,
+            pos_1: Array,
+            valid_1: Array,
+            topk_in_1: Array | None,
+            cand_in_1: Array | None,
+        ) -> tuple[Array, Array | None, Array | None, SharedCompressedWindowCacheView]:
+            """Advance a single cache slot ``s0`` by one contiguous ``[1, chunk_len]`` block."""
+            chunk_len = h_1.shape[1]
+            window = self.sliding_window
+            n_valid_1 = jnp.sum(valid_1, axis=1).astype(jnp.int32)
+            col_idx = jnp.arange(chunk_len, dtype=jnp.int32)[None, :]
+
+            ring_1 = jax.lax.dynamic_slice_in_dim(view.window_kv, s0, 1, axis=0)
+            in_ring = valid_1 & (col_idx >= (n_valid_1[:, None] - window))
+            write_slot = jnp.where(in_ring, pos_1 % window, window)
+            new_ring_1 = ring_1.at[jnp.int32(0), write_slot[0]].set(kv_1[0].astype(ring_1.dtype), mode="drop")
+            view = view.replace(window_kv=jax.lax.dynamic_update_slice_in_dim(view.window_kv, new_ring_1, s0, axis=0))
+
+            if self.ratio > 0 and self.compressor is not None:
+                ratio = self.ratio
+                if ratio > 1:
+                    kv_st_1 = jax.lax.dynamic_slice_in_dim(view.compressor_kv_state, s0, 1, axis=0)
+                    sc_st_1 = jax.lax.dynamic_slice_in_dim(view.compressor_score_state, s0, 1, axis=0)
+                    projections = self.compressor.project(h_1)
+                else:
+                    kv_st_1 = sc_st_1 = projections = None
+                latent, kv_st_1, sc_st_1, closed, entry = self.compressor.extend_step(
+                    h_1, kv_st_1, sc_st_1, pos_1, valid_1, projections=projections
+                )
+                updates: dict[str, Array] = {}
+                if ratio > 1:
+                    updates["compressor_kv_state"] = self._replicate(
+                        jax.lax.dynamic_update_slice_in_dim(view.compressor_kv_state, kv_st_1, s0, axis=0)
+                    )
+                    updates["compressor_score_state"] = self._replicate(
+                        jax.lax.dynamic_update_slice_in_dim(view.compressor_score_state, sc_st_1, s0, axis=0)
+                    )
+                    if view.compressor_trace_kv is not None:
+                        trace_len = view.compressor_trace_kv.shape[1]
+                        in_tr = valid_1 & (col_idx >= (n_valid_1[:, None] - trace_len))
+                        tr_slot = jnp.where(in_tr, pos_1 % trace_len, trace_len)
+                        kv_t, sc_t = projections
+                        updates["compressor_trace_kv"] = self._replicate(
+                            view.compressor_trace_kv.at[s0, tr_slot[0]].set(kv_t[0].astype(jnp.float32), mode="drop")
+                        )
+                        updates["compressor_trace_score"] = self._replicate(
+                            view.compressor_trace_score.at[s0, tr_slot[0]].set(sc_t[0].astype(jnp.float32), mode="drop")
+                        )
+                cos_g, sin_g = labeled_rope_cos_sin(self.config, "compress", entry * ratio, h_1.dtype)
+                target = jnp.where(closed, entry, view.compressed_kv.shape[1])
+                compressed = apply_rope_interleaved_partial(latent[:, None], cos_g, sin_g, unsqueeze_dim=1)[:, 0]
+                updates["compressed_kv"] = self._slot(
+                    view.compressed_kv.at[s0, target[0]].set(
+                        compressed[0].astype(view.compressed_kv.dtype), mode="drop"
+                    ),
+                    view,
+                )
+                if view.index_k is not None:
+                    keys = self.indexer.index_keys(latent, cos_g, sin_g)
+                    updates["index_k"] = self._slot(
+                        view.index_k.at[s0, target[0]].set(keys[0].astype(view.index_k.dtype), mode="drop"),
+                        view,
+                    )
+                view = view.replace(**updates)
+                cur_compress_kv = view.compressed_kv
+                cur_index_k = view.index_k
+            else:
+                cur_compress_kv = shared_in.get("compress_kv")
+                cur_index_k = shared_in.get("index_k")
+
+            entries_1 = topk_1 = topk_out_1 = pub_out_1 = None
+            if self.ratio > 0:
+                has_indexer = self.indexer is not None
+                publishes = has_indexer and self.indexer.is_candidate_source
+                if has_indexer:
+                    index_k_1 = None if cur_index_k is None else jax.lax.dynamic_slice_in_dim(cur_index_k, s0, 1, axis=0)
+                    pos_idx_1 = jnp.where(valid_1, pos_1, jnp.int32(-1))
+                    topk_1, pub_1 = self.indexer(
+                        h_1, qres_1, index_k_1, cos_1, sin_1, cand_in_1, pos_idx_1, slot_axes=()
+                    )
+                    topk_out_1 = jnp.where(valid_1[:, :, None], topk_1, jnp.int32(-1))
+                    if publishes:
+                        pub_out_1 = jnp.where(valid_1[:, :, None], pub_1, jnp.int32(-1))
+                else:
+                    topk_1 = topk_in_1
+                entries_1 = (
+                    None if cur_compress_kv is None else jax.lax.dynamic_slice_in_dim(cur_compress_kv, s0, 1, axis=0)
+                )
+
+            if chunk_len <= window and use_fused_extend_attend():
+                token_bias_1 = block_token_bias(pos_1, valid_1, window)
+                ring_slot_pos_1 = ring_slot_positions(pos_1[:, 0] - 1, window)
+                ring_clean_1 = jnp.where(
+                    (ring_slot_pos_1 >= 0)[..., None],
+                    ring_1.astype(kv_1.dtype),
+                    jnp.zeros((), dtype=kv_1.dtype),
+                )
+                kv_clean_1 = jnp.where(valid_1[..., None], kv_1, jnp.zeros((), dtype=kv_1.dtype))
+                token_keys_1 = jnp.concatenate([ring_clean_1, kv_clean_1], axis=1)
+                eff_topk_1 = topk_out_1 if (self.ratio > 0 and self.indexer is not None) else topk_1
+                has_ent_1 = (
+                    entries_1 is not None
+                    and entries_1.shape[1] > 0
+                    and eff_topk_1 is not None
+                    and eff_topk_1.shape[-1] > 0
+                )
+                out = self.fused_extend_attend(
+                    q_1,
+                    token_keys_1,
+                    token_bias_1,
+                    entries=entries_1 if has_ent_1 else None,
+                    top_k=eff_topk_1 if has_ent_1 else None,
+                    valid=valid_1,
+                    platform=resolve_extend_attend_platform(_EXTEND_KERNEL_PLATFORM),
+                    precision=self.precision,
+                )
+            else:
+                out = self._extend_attend_tilelang(q_1, ring_1, kv_1, pos_1, valid_1, entries_1, topk_1)
+            new_pos = jnp.where(n_valid_1[0] > 0, pos_1[0, 0] + n_valid_1[0], view.cache_position[s0]).astype(
+                view.cache_position.dtype
+            )
+            view = view.replace(cache_position=view.cache_position.at[s0].set(new_pos))
+            return out.astype(view.window_kv.dtype), topk_out_1, pub_out_1, view
+
+        def _single_slot(view: SharedCompressedWindowCacheView, s0: Array, width: int):
+            """GPU fast path when a packed prefill step occupies only one cache slot ``s0``.
+
+            Operates directly on the ``[1, total, ...]`` stream without scattering into a
+            ``[num_slots, width, ...]`` grid, skips the ``num_slots - 1`` empty rows in the
+            compressor and indexer, and runs a single TileLang ``compressed_window_attention``
+            launch over ``[ring_ordered | kv | entries[s0]]`` (zero ``gather_selected_entries``).
+            """
+            pos_1 = jax.lax.dynamic_slice_in_dim(meta.positions_grid, s0, 1, axis=0).astype(jnp.int32)
+            valid_1 = jax.lax.dynamic_slice_in_dim(meta.valid_grid, s0, 1, axis=0).astype(bool)
+            has_indexer = self.ratio > 0 and self.indexer is not None
+            publishes = has_indexer and self.indexer.is_candidate_source
+            topk_in_1 = (
+                None
+                if (self.ratio == 0 or has_indexer)
+                else jax.lax.dynamic_slice_in_dim(shared_in["topk"], s0, 1, axis=0)[:, :total, :]
+            )
+            cand_in_1 = (
+                None
+                if (not has_indexer or not self.indexer.uses_candidates or shared_in.get("candidates") is None)
+                else jax.lax.dynamic_slice_in_dim(shared_in["candidates"], s0, 1, axis=0)[:, :total, :]
+            )
+            out, topk_1, pub_1, view = _extend_slot_chunk(
+                view,
+                s0,
+                hidden_states,
+                q,
+                kv,
+                q_residual,
+                cos,
+                sin,
+                pos_1,
+                valid_1,
+                topk_in_1,
+                cand_in_1,
+            )
+            shared = dict(shared_in)
+            if self.ratio > 0:
+                if self.compressor is not None:
+                    shared["compress_kv"] = view.compressed_kv
+                    shared["index_k"] = view.index_k
+                if has_indexer:
+                    index_k = shared.get("index_k")
+                    n_entries = 0 if index_k is None else index_k.shape[1]
+                    k_w = min(self.indexer.index_topk, n_entries)
+                    shared["topk"] = jnp.full((num_slots, width, k_w), -1, dtype=jnp.int32).at[s0, :total].set(topk_1[0])
+                    if publishes:
+                        cand_w = self.indexer.candidate_width(n_entries)
+                        shared["candidates"] = (
+                            jnp.full((num_slots, width, cand_w), -1, dtype=jnp.int32).at[s0, :total].set(pub_1[0])
+                        )
+            return out, shared, view
+
+        def _multi_slot_chunks(
+            view: SharedCompressedWindowCacheView,
+            width: int,
+            chunk_len: int,
+            c_slot: Array,
+            c_col0: Array,
+            c_flat0: Array,
+            num_chunks: Array,
+            *,
+            init_out: Array | None = None,
+            init_topk: Array | None = None,
+            init_cand: Array | None = None,
+        ):
+            """Zero-grid active-slot chunked GPU prefill for multi-request packed buckets.
+
+            Eliminates the ``[num_slots, total, H, D]`` zero-padded grid allocations (up to
+            17 GiB/layer at ``S=64, T=4096``) and avoids running the compressor and indexer
+            over inactive slots. Walks only the ``num_chunks`` occupied ``[1, chunk_len]``
+            chunks via :func:`_extend_slot_chunk`, reusing the already-compiled ``batch=1``
+            TileLang ``compressed_window_attention`` / ``compressed_window_extend`` cubins.
+            """
+            has_indexer = self.ratio > 0 and self.indexer is not None
+            publishes = has_indexer and self.indexer.is_candidate_source
+            uses_cands = has_indexer and self.indexer.uses_candidates and shared_in.get("candidates") is not None
+            reads_topk = self.ratio > 0 and not has_indexer
+
+            index_k_ref = view.index_k if self.compressor is not None else shared_in.get("index_k")
+            n_entries = 0 if index_k_ref is None else index_k_ref.shape[1]
+            k_w = min(self.indexer.index_topk, n_entries) if has_indexer else 0
+            cand_w = self.indexer.candidate_width(n_entries) if publishes else 0
+
+            topk_init = (
+                init_topk
+                if init_topk is not None
+                else (jnp.full((num_slots, width, k_w), -1, dtype=jnp.int32) if has_indexer else None)
+            )
+            cand_init = (
+                init_cand
+                if init_cand is not None
+                else (jnp.full((num_slots, width, cand_w), -1, dtype=jnp.int32) if publishes else None)
+            )
+            out_init = (
+                init_out
+                if init_out is not None
+                else jnp.zeros((total, self.num_heads, self.head_dim), dtype=view.window_kv.dtype)
+            )
+
+            q_t = q[0].transpose(1, 0, 2)  # [T, H, D] for contiguous per-chunk gathers
+            h_flat = hidden_states[0]
+            kv_flat = kv[0]
+            qres_flat = q_residual[0]
+            cos_flat = cos[0]
+            sin_flat = sin[0]
+            chunk_arange = jnp.arange(chunk_len, dtype=jnp.int32)
+
+            def cond_fn(carry):
+                return carry[0] < num_chunks
+
+            def body_fn(carry):
+                ci, cur_view, out_buf, tgrid, cgrid = carry
+                s = c_slot[ci]
+                col0 = c_col0[ci]
+                flat0 = c_flat0[ci]
+
+                pos_1 = jax.lax.dynamic_slice(meta.positions_grid, (s, col0), (1, chunk_len)).astype(jnp.int32)
+                valid_1 = jax.lax.dynamic_slice(meta.valid_grid, (s, col0), (1, chunk_len)).astype(bool)
+                flat_idx = jnp.minimum(flat0 + chunk_arange, jnp.int32(total - 1))
+
+                h_1 = jnp.take(h_flat, flat_idx, axis=0)[None]
+                q_1 = jnp.take(q_t, flat_idx, axis=0).transpose(1, 0, 2)[None]
+                kv_1 = jnp.take(kv_flat, flat_idx, axis=0)[None]
+                qres_1 = jnp.take(qres_flat, flat_idx, axis=0)[None]
+                cos_1 = jnp.take(cos_flat, flat_idx, axis=0)[None]
+                sin_1 = jnp.take(sin_flat, flat_idx, axis=0)[None]
+
+                topk_in_1 = None
+                if reads_topk:
+                    k_in = shared_in["topk"].shape[2]
+                    topk_in_1 = (
+                        shared_in["topk"][:1, :chunk_len, :]
+                        if k_in == 0
+                        else jax.lax.dynamic_slice(shared_in["topk"], (s, col0, jnp.int32(0)), (1, chunk_len, k_in))
+                    )
+                cand_in_1 = None
+                if uses_cands:
+                    c_in = shared_in["candidates"].shape[2]
+                    cand_in_1 = (
+                        shared_in["candidates"][:1, :chunk_len, :]
+                        if c_in == 0
+                        else jax.lax.dynamic_slice(
+                            shared_in["candidates"], (s, col0, jnp.int32(0)), (1, chunk_len, c_in)
+                        )
+                    )
+
+                out_c, topk_out_1, pub_out_1, cur_view = _extend_slot_chunk(
+                    cur_view,
+                    s,
+                    h_1,
+                    q_1,
+                    kv_1,
+                    qres_1,
+                    cos_1,
+                    sin_1,
+                    pos_1,
+                    valid_1,
+                    topk_in_1,
+                    cand_in_1,
+                )
+
+                dst_idx = jnp.where(valid_1[0], flat0 + chunk_arange, jnp.int32(total))
+                out_buf = out_buf.at[dst_idx].set(out_c[0].transpose(1, 0, 2), mode="drop")
+                if has_indexer and k_w > 0:
+                    tgrid = jax.lax.dynamic_update_slice(tgrid, topk_out_1, (s, col0, jnp.int32(0)))
+                if publishes and cand_w > 0:
+                    cgrid = jax.lax.dynamic_update_slice(cgrid, pub_out_1, (s, col0, jnp.int32(0)))
+                return ci + jnp.int32(1), cur_view, out_buf, tgrid, cgrid
+
+            _, view, out_buf, topk_grid, cand_grid = jax.lax.while_loop(
+                cond_fn,
+                body_fn,
+                (jnp.int32(0), view, out_init, topk_init, cand_init),
+            )
+            shared = dict(shared_in)
+            if self.ratio > 0:
+                if self.compressor is not None:
+                    shared["compress_kv"] = view.compressed_kv
+                    shared["index_k"] = view.index_k
+                if has_indexer:
+                    shared["topk"] = topk_grid
+                    if publishes:
+                        shared["candidates"] = cand_grid
+            return out_buf.transpose(1, 0, 2)[None], shared, view
+
+        def _mixed_decode_and_prefill_chunks(
+            view: SharedCompressedWindowCacheView,
+            width: int,
+            chunk_len: int,
+            is_decode_slot: Array,
+            slot_start: Array,
+            c_slot: Array,
+            c_col0: Array,
+            c_flat0: Array,
+            num_prefill_chunks: Array,
+        ):
+            """Zero-grid continuous-batching path for mixed 1-token decode + multi-token prefill slots.
+
+            1-token decode slots (``slot_n == 1``) and multi-token prefill slots (``slot_n > 1``)
+            are strictly disjoint across cache rows, flat token indices, and ``shared`` grid rows:
+            Phase 1 runs one vectorized :meth:`_decode` pass over ``is_decode_slot`` (leaving
+            prefill slots untouched); Phase 2 runs :func:`_multi_slot_chunks` over ONLY the
+            ``num_prefill_chunks`` prefill chunks (0 iterations when no prefill slots are present).
+            Reuses existing single-column decode and ``batch=1`` chunk cubins (zero new compiles).
+            """
+            has_indexer = self.ratio > 0 and self.indexer is not None
+            publishes = has_indexer and self.indexer.is_candidate_source
+
+            dec_idx = jnp.clip(slot_start, 0, total - 1)
+            q_t = q[0].transpose(1, 0, 2)  # [T, H, D]
+            hidden_dec = jnp.take(hidden_states[0], dec_idx, axis=0)[:, None, :]
+            qres_dec = jnp.take(q_residual[0], dec_idx, axis=0)[:, None, :]
+            q_dec = jnp.take(q_t, dec_idx, axis=0)[:, :, None, :]
+            kv_dec = jnp.take(kv[0], dec_idx, axis=0)[:, None, :]
+            cos_dec = jnp.take(cos[0], dec_idx, axis=0)[:, None, :]
+            sin_dec = jnp.take(sin[0], dec_idx, axis=0)[:, None, :]
+            pos_dec = meta.positions_grid[:, :1]
+
+            col_shared = dict(shared_in)
+            if self.ratio > 0:
+                if self.compressor is not None:
+                    col_shared["compress_kv"] = view.compressed_kv
+                    col_shared["index_k"] = view.index_k
+                if self.indexer is None:
+                    col_shared["topk"] = shared_in["topk"][:, :1, :]
+                elif self.indexer.uses_candidates and shared_in.get("candidates") is not None:
+                    col_shared["candidates"] = shared_in["candidates"][:, :1, :]
+
+            dec_attn, dec_shared, view = self._decode(
+                hidden_dec,
+                q_dec,
+                kv_dec,
+                qres_dec,
+                cos_dec,
+                sin_dec,
+                pos_dec,
+                col_shared,
+                view,
+                valid=is_decode_slot,
+            )
+
+            out_init = jnp.zeros((total, self.num_heads, self.head_dim), dtype=view.window_kv.dtype)
+            dec_dst = jnp.where(is_decode_slot, slot_start, jnp.int32(total))
+            out_init = out_init.at[dec_dst].set(dec_attn[:, :, 0, :].astype(out_init.dtype), mode="drop")
+
+            index_k_ref = view.index_k if self.compressor is not None else shared_in.get("index_k")
+            n_entries = 0 if index_k_ref is None else index_k_ref.shape[1]
+            k_w = min(self.indexer.index_topk, n_entries) if has_indexer else 0
+            cand_w = self.indexer.candidate_width(n_entries) if publishes else 0
+
+            topk_init = None
+            if has_indexer:
+                topk_init = jnp.full((num_slots, width, k_w), -1, dtype=jnp.int32)
+                if k_w > 0:
+                    dec_topk = jnp.where(
+                        is_decode_slot[:, None, None],
+                        dec_shared["topk"].astype(jnp.int32),
+                        jnp.int32(-1),
+                    )
+                    topk_init = topk_init.at[:, :1, :].set(dec_topk)
+            cand_init = None
+            if publishes:
+                cand_init = jnp.full((num_slots, width, cand_w), -1, dtype=jnp.int32)
+                if cand_w > 0:
+                    dec_cand = jnp.where(
+                        is_decode_slot[:, None, None],
+                        dec_shared["candidates"].astype(jnp.int32),
+                        jnp.int32(-1),
+                    )
+                    cand_init = cand_init.at[:, :1, :].set(dec_cand)
+
+            return _multi_slot_chunks(
+                view,
+                width,
+                chunk_len,
+                c_slot,
+                c_col0,
+                c_flat0,
+                num_prefill_chunks,
+                init_out=out_init,
+                init_topk=topk_init,
+                init_cand=cand_init,
+            )
+
+        def _can_use_cwa_fastpath(view: SharedCompressedWindowCacheView) -> bool:
+            entries_buf = view.compressed_kv if self.compressor is not None else shared_in.get("compress_kv")
+            return not (
+                not _gpu_tilelang_cwa_enabled()
+                or num_slots <= 1
+                or self._slot_axes(view)
+                or (self.ratio > 0 and entries_buf is not None and entries_buf.shape[1] > 65536)
+            )
+
+        def _single_slot_predicate() -> tuple[Array, Array]:
+            slot_active = jnp.any(meta.valid_grid, axis=1)
+            n_active = jnp.sum(slot_active.astype(jnp.int32))
+            s0 = jnp.argmax(slot_active).astype(jnp.int32)
+            token_idx = jnp.arange(total, dtype=jnp.int32)
+            valid_tok = slot_tok < num_slots
+            pos_s0 = meta.positions_grid[s0]
+            valid_s0 = meta.valid_grid[s0]
+            is_single = (
+                (n_active == 1)
+                & jnp.all(jnp.where(valid_tok, (slot_tok == s0) & (col_tok == token_idx), True))
+                & jnp.all(jnp.where(valid_s0, pos_s0 == (pos_s0[0] + token_idx), True))
+            )
+            return is_single, s0
+
+        def _maybe_single_slot(view: SharedCompressedWindowCacheView, blk: int):
+            if not _can_use_cwa_fastpath(view):
+                return _grid(view, blk)
+            width = -(-total // blk) * blk
+            is_single, s0 = _single_slot_predicate()
+            chunk_spec = _packed_multi_chunk_spec(total)
+            if chunk_spec is None or width < total:
+                return jax.lax.cond(
+                    is_single,
+                    lambda v: _single_slot(v, s0, width),
+                    lambda v: _grid(v, blk),
+                    view,
+                )
+
+            chunk_len, max_chunks = chunk_spec
+            token_idx = jnp.arange(total, dtype=jnp.int32)
+            valid_tok = slot_tok < num_slots
+            safe_slot = jnp.where(valid_tok, slot_tok, jnp.int32(0))
+            slot_n = jnp.sum(meta.valid_grid.astype(jnp.int32), axis=1)
+            is_col0 = valid_tok & (col_tok == 0)
+            slot_start = (
+                jnp.zeros((num_slots,), dtype=jnp.int32)
+                .at[jnp.where(is_col0, slot_tok, jnp.int32(num_slots))]
+                .set(token_idx, mode="drop")
+            )
+            contiguous_ok = jnp.all(
+                jnp.where(valid_tok, token_idx == (slot_start[safe_slot] + col_tok), True)
+            ) & jnp.all(jnp.where(slot_n > 0, meta.valid_grid[:, 0], True))
+            pos_ok = jnp.all(
+                jnp.where(
+                    meta.valid_grid,
+                    meta.positions_grid == (meta.positions_grid[:, :1] + token_idx[None, :]),
+                    True,
+                )
+            )
+            is_decode_slot = slot_n == 1
+            num_decode_slots = jnp.sum(is_decode_slot.astype(jnp.int32))
+            prefill_slot_n = jnp.where(slot_n > 1, slot_n, jnp.int32(0))
+            prefill_chunks_per_slot = (prefill_slot_n + jnp.int32(chunk_len - 1)) // jnp.int32(chunk_len)
+            prefill_chunk_ends = jnp.cumsum(prefill_chunks_per_slot)
+            num_prefill_chunks = prefill_chunk_ends[-1]
+            c_idx = jnp.arange(max_chunks, dtype=jnp.int32)
+            c_slot = jnp.clip(
+                jnp.searchsorted(prefill_chunk_ends, c_idx, side="right", method="compare_all").astype(jnp.int32),
+                0,
+                num_slots - 1,
+            )
+            c_prev_end = jnp.where(c_slot > 0, prefill_chunk_ends[jnp.maximum(c_slot - 1, 0)], jnp.int32(0))
+            c_col0 = (c_idx - c_prev_end) * jnp.int32(chunk_len)
+            c_flat0 = slot_start[c_slot] + c_col0
+            use_multi = (
+                (~is_single)
+                & contiguous_ok
+                & pos_ok
+                & (num_decode_slots == 0)
+                & (num_prefill_chunks > 0)
+                & (num_prefill_chunks <= jnp.int32(max_chunks))
+            )
+            use_mixed = (
+                (~is_single)
+                & contiguous_ok
+                & pos_ok
+                & (num_decode_slots > 0)
+                & (num_prefill_chunks <= jnp.int32(max_chunks))
+            )
+            branch = jnp.where(
+                is_single,
+                jnp.int32(0),
+                jnp.where(use_multi, jnp.int32(1), jnp.where(use_mixed, jnp.int32(2), jnp.int32(3))),
+            )
+            return jax.lax.switch(
+                branch,
+                (
+                    lambda v: _single_slot(v, s0, width),
+                    lambda v: _multi_slot_chunks(v, width, chunk_len, c_slot, c_col0, c_flat0, num_prefill_chunks),
+                    lambda v: _mixed_decode_and_prefill_chunks(
+                        v,
+                        width,
+                        chunk_len,
+                        is_decode_slot,
+                        slot_start,
+                        c_slot,
+                        c_col0,
+                        c_flat0,
+                        num_prefill_chunks,
+                    ),
+                    lambda v: _grid(v, blk),
+                ),
+                view,
+            )
+
+        # Check the single-token-per-row decode promise BEFORE ``block == 1``:
+        # when ``total > num_slots`` (e.g. small ``max_num_seqs`` with padded token
+        # buckets), gating on ``block == 1`` short-circuited the query so eSurge
+        # never compiled a pure-decode twin and ran ``_extend`` + ``while_loop``.
+        if total == 1 or inference_mode_single_token_rows():
+            return _single_col(view)
         block = packed_block_size(total, num_slots, self.sliding_window, cap_by_slot_share=True)
         if block == 1 and 1 < total <= self.sliding_window:
             # A bucket with no more tokens than slots is usually pure decode (one token per slot: the single-column
             # path). A speculative verify window puts 1 + k tokens on ONE slot of such a bucket, and walking those
             # columns one at a time ran `_decode` (with its per-layer gathers and all-to-alls) 1 + k times over every
-            # slot. Choose at run time: the column path when at most one column is occupied, else one block of all
-            # columns. Both branches use grid width `total`, so the selections they publish have the same shape.
+            # slot. Choose at run time in ONE switch (avoiding nested `lax.cond` D2H syncs on GPU): single-column
+            # decode when at most one column is occupied, single-slot fast path when one slot owns all tokens, else
+            # one block of all columns. All branches use grid width `total`.
+            is_single_col = occupied_columns(meta.valid_grid) <= 1
+            if _can_use_cwa_fastpath(view):
+                is_single, s0 = _single_slot_predicate()
+                branch = jnp.where(is_single_col, jnp.int32(0), jnp.where(is_single, jnp.int32(1), jnp.int32(2)))
+                return jax.lax.switch(
+                    branch,
+                    (
+                        lambda v: _single_col(v, out_width=total),
+                        lambda v: _single_slot(v, s0, total),
+                        lambda v: _grid(v, total),
+                    ),
+                    view,
+                )
             return jax.lax.cond(
-                occupied_columns(meta.valid_grid) <= 1,
-                lambda v: _grid(v, 1),
+                is_single_col,
+                lambda v: _single_col(v, out_width=total),
                 lambda v: _grid(v, total),
                 view,
             )
-        return _grid(view, block)
+        return _maybe_single_slot(view, block)
 
     def forward(
         self,
@@ -1233,9 +2051,7 @@ class DeepseekV41DecoderLayer(spx.Module):
             cache_view=cache_view,
             packed_meta=packed_meta,
         )
-        hidden_streams = manifold_residual_write(
-            hidden_streams, attn_output, attn_post, attn_comb, precision=self.precision
-        )
+        hidden_streams = self.attn_hc.residual_write(hidden_streams, attn_output, attn_post, attn_comb)
 
         ffn_pre, ffn_post, ffn_comb = self.ffn_hc.coefficients(hidden_streams)
         mlp_input = self.post_attention_layernorm(manifold_collapse(attn_pre, hidden_streams))
@@ -1245,9 +2061,7 @@ class DeepseekV41DecoderLayer(spx.Module):
             if image_mask is None
             else self.mlp(mlp_input, image_mask=image_mask, post_write_gate=post_write_gate)
         )
-        hidden_streams = manifold_residual_write(
-            hidden_streams, mlp_output, ffn_post, ffn_comb, precision=self.precision
-        )
+        hidden_streams = self.ffn_hc.residual_write(hidden_streams, mlp_output, ffn_post, ffn_comb)
         return hidden_streams, ffn_pre, shared, router_logits if output_router_logits else None, cache_view, main_hidden
 
 
@@ -1428,7 +2242,12 @@ class DeepseekV41Model(EngramModelMixin, EasyDeLBaseModule):
             # eSurge packed multi-request stream against per-slot cache rows.
             if position_ids is None:
                 raise ValueError("Packed eSurge serving requires explicit position_ids for the token stream.")
-            packed_meta = build_packed_slot_meta(
+            meta_builder = (
+                _build_packed_slot_meta_branchless
+                if seq * int(jnp.size(packed_qsl)) <= 262144
+                else build_packed_slot_meta
+            )
+            packed_meta = meta_builder(
                 query_start_loc=packed_qsl,
                 num_seqs=packed_num_seqs,
                 recurrent_state_indices=getattr(cache_metadata, "recurrent_state_indices", None),
@@ -1525,6 +2344,7 @@ class DeepseekV41Model(EngramModelMixin, EasyDeLBaseModule):
             and not output_router_logits
             and self._pipeline_stage_count() <= 1
             and seq > num_slots
+            and not inference_mode_single_token_rows()
         ):
             tail = _ced_decoder_tail(config)
             if tail is not None:

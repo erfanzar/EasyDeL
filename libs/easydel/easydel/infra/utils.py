@@ -55,6 +55,210 @@ _ATTN_CHECKPOINT_NAME_PATTERN = re.compile(r"^attn_")
 _LMHEAD_CHECKPOINT_NAME_PATTERN = re.compile(r"^lm_head_")
 _MLP_CHECKPOINT_NAME_PATTERN = re.compile(r"^mlp_")
 
+_SAVE_ATTN_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "attn_fwd_out",
+        "attn_fwd_lse",
+    }
+)
+_SAVE_ATTN_FWD_PRIMITIVES: frozenset[str] = frozenset(
+    {
+        "dot_product_attention_fwd",
+        "dot_product_attention_fwd_wrapper",
+        "dot_product_attention_fp8_fwd",
+        "dot_product_attention_fp8_fwd_wrapper",
+        "flash_attention_fwd",
+    }
+)
+_SAVE_SSM_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "ssm_fwd_out",
+        "ssm_fwd_dA_cumsum",
+        "ssm_fwd_prev_states",
+        "ssm_fwd_chunk_gates",
+    }
+)
+_SAVE_MOE_UP_FWD_NAMES: frozenset[str] = frozenset({"moe_up_fwd"})
+_SAVE_ATTN_PROJ_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "attn_qkv",
+        "attn_query",
+        "attn_key",
+        "attn_value",
+    }
+)
+_SAVE_MOE_SHARED_UP_FWD_NAMES: frozenset[str] = frozenset({"moe_shared_up"})
+_SAVE_SSM_INPROJ_FWD_NAMES: frozenset[str] = frozenset({"ssm_input_proj"})
+_SAVE_MOE_DOWN_FWD_NAMES: frozenset[str] = frozenset({"mlp_down"})
+_SAVE_ATTN_TILELANG_PREFIXES: tuple[str, ...] = (
+    "flash_attn_fwd",
+    "cwa_fwd",
+)
+
+
+def _tilelang_prim_func_name(prim_func: tp.Any) -> str:
+    """Return the global symbol name of a TileLang ``@T.prim_func`` (or callable stub)."""
+    if prim_func is None:
+        return ""
+    attrs = getattr(prim_func, "attrs", None)
+    if attrs is not None:
+        try:
+            if "global_symbol" in attrs:
+                sym = attrs["global_symbol"]
+                return str(getattr(sym, "value", sym))
+        except Exception:
+            pass
+    return str(getattr(prim_func, "__name__", ""))
+
+
+def _save_attn_fwd_policy(prim, *avals, **params) -> bool:
+    """Save only attention forward outputs/LSE and recompute everything else.
+
+    Matches both explicit ``checkpoint_name`` tags (``"attn_fwd_out"`` and
+    ``"attn_fwd_lse"``) used by block-causal cuDNN SDPA so JAX DCE retains only
+    the merged ``(out, lse)`` rather than raw per-chunk sub-block outputs (and
+    remains compatible with both ``remat2`` and ``remat3``), as well as raw
+    cuDNN/Flash attention forward primitives for single-chunk paths.
+    """
+    del avals
+    prim_name = getattr(prim, "name", "")
+    if prim_name == "name":
+        return params.get("name") in _SAVE_ATTN_FWD_NAMES
+    if prim_name == "ejkernel_tilelang_kernel_call":
+        return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_ATTN_TILELANG_PREFIXES)
+    return prim_name in _SAVE_ATTN_FWD_PRIMITIVES
+
+
+def _save_ssm_fwd_policy(prim, *avals, **params) -> bool:
+    """Save only chunked SSM-2 forward outputs and compact chunk boundary states.
+
+    Matches the explicit ``checkpoint_name`` tags emitted inside ``_ssm2_fwd`` /
+    ``_ssm2_seg_fwd`` (``"ssm_fwd_out"``, ``"ssm_fwd_dA_cumsum"``,
+    ``"ssm_fwd_prev_states"``, ``"ssm_fwd_chunk_gates"``) so JAX DCE removes all
+    three chunked SSD forward stages from the backward remat body while
+    recomputing cheap elementwise/projection steps.
+    """
+    del avals
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_SSM_FWD_NAMES
+    return False
+
+
+def _save_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save only routed MoE up-projection grouped-matmul outputs (never down-projection).
+
+    Matches the explicit ``checkpoint_name(..., "moe_up_fwd")`` tag emitted by
+    both Triton and TileLang fused-activation ``grouped_matmul`` forward rules
+    (``fuse_act is not None``) so JAX saves only the narrow intermediate up-proj
+    output while leaving the wider down-projection output (even when read by
+    ``moe_row_gather_sum``'s weight-gradient backward) and token permute buffers
+    recomputed on demand.
+    """
+    del avals
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_MOE_UP_FWD_NAMES
+    return False
+
+
+def _save_attn_ssm_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention forward outputs/LSE plus chunked SSM-2 forward outputs/states."""
+    return _save_attn_fwd_policy(prim, *avals, **params) or _save_ssm_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_ssm_moe_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd, chunked SSM-2 fwd, and routed MoE up-projection GMM fwd."""
+    return (
+        _save_attn_fwd_policy(prim, *avals, **params)
+        or _save_ssm_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_attn_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention forward outputs/LSE plus QKV input projection residuals."""
+    if _save_attn_fwd_policy(prim, *avals, **params):
+        return True
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_ATTN_PROJ_FWD_NAMES
+    return False
+
+
+def _save_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save routed MoE up-projection GMM outputs plus shared-expert up-projection residuals."""
+    if _save_moe_up_fwd_policy(prim, *avals, **params):
+        return True
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_MOE_SHARED_UP_FWD_NAMES
+    return False
+
+
+def _save_attn_ssm_moe_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV projections, chunked SSM-2 fwd, and routed + shared MoE up projections."""
+    return (
+        _save_attn_proj_fwd_policy(prim, *avals, **params)
+        or _save_ssm_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_ssm_inproj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save chunked SSM-2 forward outputs/states plus Mamba-2 ``in_proj`` split residuals."""
+    if _save_ssm_fwd_policy(prim, *avals, **params):
+        return True
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_SSM_INPROJ_FWD_NAMES
+    return False
+
+
+def _save_moe_up_down_fwd_policy(prim, *avals, **params) -> bool:
+    """Save routed MoE up-projection and down-projection GMM outputs.
+
+    JAX DCE retains only routed ``mlp_down`` (consumed by weighted unpermute's
+    router-weight gradient) and automatically drops shared-expert ``mlp_down``
+    (whose additive combine backward never reads the forward output).
+    """
+    if _save_moe_up_fwd_policy(prim, *avals, **params):
+        return True
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_MOE_DOWN_FWD_NAMES
+    return False
+
+
+def _save_attn_ssm_inproj_moe_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV, SSM-2 fwd + ``in_proj``, and routed MoE up-projection GMM."""
+    return (
+        _save_attn_proj_fwd_policy(prim, *avals, **params)
+        or _save_ssm_inproj_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_attn_ssm_moe_down_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV, SSM-2 fwd, and routed MoE up + down GMM outputs."""
+    return (
+        _save_attn_proj_fwd_policy(prim, *avals, **params)
+        or _save_ssm_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_down_fwd_policy(prim, *avals, **params)
+    )
+
+
+_SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
+    {
+        _save_attn_fwd_policy,
+        _save_ssm_fwd_policy,
+        _save_moe_up_fwd_policy,
+        _save_attn_ssm_fwd_policy,
+        _save_attn_ssm_moe_fwd_policy,
+        _save_attn_proj_fwd_policy,
+        _save_moe_up_proj_fwd_policy,
+        _save_attn_ssm_moe_proj_fwd_policy,
+        _save_ssm_inproj_fwd_policy,
+        _save_moe_up_down_fwd_policy,
+        _save_attn_ssm_inproj_moe_fwd_policy,
+        _save_attn_ssm_moe_down_fwd_policy,
+    }
+)
+
 
 def _select_checkpoint_names_by_regex(
     *,
@@ -173,6 +377,24 @@ def get_gradient_checkpoint_policy(
         if exclude_names is None:
             raise ValueError("exclude_names must be provided when using exclude-based policies")
         return jax.checkpoint_policies.save_any_names_but_these(*exclude_names)
+
+    elif name == "save_attn_fwd":
+        return _save_attn_fwd_policy
+
+    elif name == "save_attn_ssm_fwd":
+        return _save_attn_ssm_fwd_policy
+
+    elif name == "save_attn_ssm_moe_fwd":
+        return _save_attn_ssm_moe_fwd_policy
+
+    elif name == "save_attn_ssm_moe_proj_fwd":
+        return _save_attn_ssm_moe_proj_fwd_policy
+
+    elif name == "save_attn_ssm_inproj_moe_fwd":
+        return _save_attn_ssm_inproj_moe_fwd_policy
+
+    elif name == "save_attn_ssm_moe_down_fwd":
+        return _save_attn_ssm_moe_down_fwd_policy
 
     gradients = dict(
         everything_saveable=jax.checkpoint_policies.everything_saveable,
@@ -484,6 +706,15 @@ def auto_remat(
     outs = ()
     for module in modules:
         assert issubclass(module, spx.Module)
+        # ParallelLinear (e.g. ColumnParallelLinear passed by BaseCausalLMModule for
+        # lm_head) contains no attention/SSM/MoE primitives, and mutating its shared
+        # class method globally injects nested remat2 + optimization_barrier wrappers
+        # into every block projection (Mamba in_proj, MoE shared_experts.up_proj,
+        # Attention q/k/v_proj) and chunked FLCE loops. Match ``nothing_saveable`` by
+        # leaving ParallelLinear unwrapped under selective forward policies.
+        if policy in _SELECTIVE_FWD_POLICIES and issubclass(module, ParallelLinear):
+            outs += (module,)
+            continue
         if getattr(module.forward, "_easydel_auto_remat_wrapped", False):
             outs += (module,)
             continue

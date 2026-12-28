@@ -33,7 +33,7 @@ from easydel.layers.linears import ColumnParallelLinear
 
 from ._config import IndexerConfig, IndexerKind
 from ._distill import indexer_distillation_loss
-from ._paged import paged_pool_select
+from ._paged import paged_pool_score_and_select, paged_pool_select, paged_pool_update
 from ._primitives import (
     CompactLayout,
     SegmentPoolLayout,
@@ -852,6 +852,66 @@ class SparseIndexer(BaseIndexer):
         )
         return selected, cache_view.replace(indexer_token_pages=token_pages, indexer_pool_pages=pool_pages)
 
+    def update_pages(
+        self,
+        hidden_states: Array,
+        frequencies: Array | None,
+        cache_view: tp.Any,
+        cache_metadata: tp.Any,
+    ) -> tp.Any:
+        """Update paged indexer token and pool pages without running query projections or top-k."""
+        from easydel.operations.kernels.multi_latent_ragged_page_attention import _resolve_distribution
+
+        del frequencies
+        if self.config.rope_style != "none":
+            raise ValueError("Paged pool selection supports indexers with rope_style='none' only.")
+        tokens = hidden_states.shape[0] * hidden_states.shape[1]
+        token_pages, pool_pages = paged_pool_update(
+            self,
+            hidden_states.reshape(tokens, hidden_states.shape[-1]),
+            cache_view.indexer_token_pages,
+            cache_view.indexer_pool_pages,
+            jnp.asarray(cache_metadata.pages_tables, jnp.int32),
+            jnp.asarray(cache_metadata.context_lens, jnp.int32),
+            jnp.asarray(cache_metadata.query_start_loc, jnp.int32),
+            _resolve_distribution(cache_metadata)[..., 2],
+            constrain_rows=cache_view.constrain_indexer_rows,
+            constrain_pages=cache_view.constrain_indexer_pages,
+            kernel_mesh=cache_view.indexer_kernel_mesh(),
+            dp_sharding=cache_view.indexer_dp_sharding(),
+        )
+        return cache_view.replace(indexer_token_pages=token_pages, indexer_pool_pages=pool_pages)
+
+    def score_and_select_from_pages(
+        self,
+        hidden_states: Array,
+        q_resid: Array | None,
+        frequencies: Array | None,
+        cache_view: tp.Any,
+        cache_metadata: tp.Any,
+    ) -> Array:
+        """Score and select pools from already-updated ``cache_view.indexer_pool_pages``."""
+        from easydel.operations.kernels.multi_latent_ragged_page_attention import _resolve_distribution
+
+        del frequencies
+        if self.config.rope_style != "none":
+            raise ValueError("Paged pool selection supports indexers with rope_style='none' only.")
+        tokens = hidden_states.shape[0] * hidden_states.shape[1]
+        return paged_pool_score_and_select(
+            self,
+            hidden_states.reshape(tokens, hidden_states.shape[-1]),
+            None if q_resid is None else q_resid.reshape(tokens, q_resid.shape[-1]),
+            cache_view.indexer_pool_pages,
+            jnp.asarray(cache_metadata.pages_tables, jnp.int32),
+            jnp.asarray(cache_metadata.context_lens, jnp.int32),
+            jnp.asarray(cache_metadata.query_start_loc, jnp.int32),
+            _resolve_distribution(cache_metadata)[..., 2],
+            constrain_rows=cache_view.constrain_indexer_rows,
+            kernel_mesh=cache_view.indexer_kernel_mesh(),
+            dp_sharding=cache_view.indexer_dp_sharding(),
+            constrain_heads=getattr(cache_view, "constrain_indexer_heads", None),
+        )
+
     def distillation_loss(
         self,
         hidden_states: Array,
@@ -1404,6 +1464,15 @@ class SparseIndexer(BaseIndexer):
             )
             return indices, (mask if compute_mask else None)
 
+        if query.shape[1] == 1 and jax.default_backend() == "gpu":
+            # Single-token decode on GPU: avoid a per-layer device-predicated
+            # ``lax.cond`` D2H host sync while preserving bit-identical output.
+            idx_1d, mask_1d = _run_1d(None)
+            idx_fb, mask_fb = _fallback(None)
+            indices = jnp.where(is_ordered, idx_1d, idx_fb)
+            mask = None if not compute_mask else jnp.where(is_ordered, mask_1d, mask_fb)
+            return indices, mask
+
         return jax.lax.cond(is_ordered, _run_1d, _fallback, operand=None)
 
     def _select_storage_pools_1d(
@@ -1521,6 +1590,19 @@ class SparseIndexer(BaseIndexer):
             if visibility is None
             else visibility & valid_keys[:, None, :]
         )
+        if query.shape[1] == 1:
+            # Single-token decode: masking packed_state directly to the one query's
+            # visibility handles both prefix and non-prefix (window/custom) masks
+            # identically without ``lax.cond`` or ``lax.map``.
+            local_state = packed_state.at[..., -1].set(visible[:, 0].astype(packed_state.dtype))
+            return self._select_storage_pools(
+                hidden_states,
+                query,
+                local_state,
+                attention_mask,
+                key_segment_ids=key_segment_ids,
+            )
+
         positions = jnp.arange(packed_state.shape[1])
         last_visible = jnp.max(jnp.where(visible, positions, -1), axis=-1)
         prefix = valid_keys[:, None, :] & (positions <= last_visible[..., None])

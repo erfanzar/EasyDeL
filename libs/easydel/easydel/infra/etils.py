@@ -228,6 +228,32 @@ class EasyDeLGradientCheckPointers(StrEnum):
             Implemented via SAVE_ONLY_THESE_NAMES over the known checkpoint targets.
         SAVE_FROM_BOTH_POLICIES: Combines inclusion and exclusion policies.
             Uses both include and exclude lists for maximum flexibility.
+        SAVE_ATTN_FWD: Save only attention forward outputs and log-sum-exp (``attn_fwd_out``,
+            ``attn_fwd_lse``, and raw cuDNN/Flash forward primitives) while recomputing
+            everything else.
+        SAVE_ATTN_SSM_FWD: Save attention forward outputs/LSE plus chunked SSM-2 forward
+            outputs and compact chunk boundary states (``ssm_fwd_out``, ``ssm_fwd_dA_cumsum``,
+            ``ssm_fwd_prev_states``, ``ssm_fwd_chunk_gates``) to eliminate both attention and
+            SSM-2 forward recomputation.
+        SAVE_ATTN_SSM_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 forward
+            outputs/chunk boundary states, and routed MoE up-projection grouped-matmul
+            outputs (while leaving MoE down-projection outputs DCE'd and dense projections
+            recomputed) to maximize long-context hybrid MoE training throughput within HBM
+            budget.
+        SAVE_ATTN_SSM_MOE_PROJ_FWD: Save everything in ``SAVE_ATTN_SSM_MOE_FWD`` plus
+            attention QKV projections (``attn_qkv`` / ``attn_{query,key,value}``) and
+            shared-expert up projections (``moe_shared_up``).
+        SAVE_ATTN_SSM_INPROJ_MOE_FWD: Save attention forward outputs/LSE + QKV projections,
+            chunked SSM-2 forward outputs/states plus Mamba-2 ``in_proj`` projections
+            (``ssm_input_proj``, strided across Mamba-2 layers on deep stacks), and routed
+            MoE up-projection grouped-matmul outputs (``moe_up_fwd``), trading away
+            FSDP-overlapped ``moe_shared_up`` for higher-ROI critical-path Mamba-2
+            ``in_proj`` and 5-way split elimination.
+        SAVE_ATTN_SSM_MOE_DOWN_FWD: Save attention forward outputs/LSE + QKV projections,
+            chunked SSM-2 forward outputs/states, and routed MoE up-projection plus
+            down-projection grouped-matmul outputs (``moe_up_fwd`` and routed
+            ``mlp_down``, strided across MoE layers on deep stacks) to eliminate both
+            routed MoE GMM forward recomputations on the critical path.
 
     Example:
         >>> from easydel.infra.etils import EasyDeLGradientCheckPointers
@@ -254,6 +280,12 @@ class EasyDeLGradientCheckPointers(StrEnum):
     ATTN_LMHEAD_NOTSAVEABLE = "attn_lmhead_notsaveable"
     MLP_LMHEAD_NOTSAVEABLE = "mlp_lmhead_notsaveable"
     SAVE_FROM_BOTH_POLICIES = "save_from_both_policies"
+    SAVE_ATTN_FWD = "save_attn_fwd"
+    SAVE_ATTN_SSM_FWD = "save_attn_ssm_fwd"
+    SAVE_ATTN_SSM_MOE_FWD = "save_attn_ssm_moe_fwd"
+    SAVE_ATTN_SSM_MOE_PROJ_FWD = "save_attn_ssm_moe_proj_fwd"
+    SAVE_ATTN_SSM_INPROJ_MOE_FWD = "save_attn_ssm_inproj_moe_fwd"
+    SAVE_ATTN_SSM_MOE_DOWN_FWD = "save_attn_ssm_moe_down_fwd"
 
 
 class EasyDeLPlatforms(StrEnum):
@@ -343,6 +375,12 @@ AVAILABLE_GRADIENT_CHECKPOINTS = tp.Literal[
     "attn_lmhead_notsaveable",
     "mlp_lmhead_notsaveable",
     "save_from_both_policies",
+    "save_attn_fwd",
+    "save_attn_ssm_fwd",
+    "save_attn_ssm_moe_fwd",
+    "save_attn_ssm_moe_proj_fwd",
+    "save_attn_ssm_inproj_moe_fwd",
+    "save_attn_ssm_moe_down_fwd",
 ]
 
 # Type alias for valid scheduler options.
@@ -423,6 +461,8 @@ AVAILABLE_SPARSE_MODULE_TYPES = tp.Literal["bcoo", "bcsr", "coo", "csr"]
 # checkpointing can be applied. Used with name-based checkpoint policies.
 AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "attn_dense",
+    "attn_fwd_lse",
+    "attn_fwd_out",
     "attn_gate",
     "attn_key",
     "attn_key_value",
@@ -457,7 +497,9 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "moe_gate_logits",
     "moe_output",
     "moe_router_logits",
+    "moe_shared_up",
     "moe_up",
+    "moe_up_fwd",
     "mtp_attn_residual",
     "mtp_fused",
     "mtp_mlp_residual",
@@ -469,8 +511,14 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "residual",
     "residual_attn",
     "residual_mlp",
+    "ssm_conv_out",
     "ssm_dt_proj",
+    "ssm_fwd_chunk_gates",
+    "ssm_fwd_dA_cumsum",
+    "ssm_fwd_out",
+    "ssm_fwd_prev_states",
     "ssm_input_proj",
+    "ssm_norm_out",
     "ssm_output_proj",
     "ssm_x_proj",
     "text_projection_output",

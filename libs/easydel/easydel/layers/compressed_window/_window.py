@@ -37,11 +37,14 @@ __all__ = (
     "entry_reach",
     "entry_visibility",
     "gather_selected_entries",
+    "resolve_decode_attend_platform",
+    "resolve_extend_attend_platform",
     "ring_decode_write",
     "ring_prefill_write",
     "ring_slot_positions",
     "ring_visibility_bias",
     "sink_attention",
+    "use_fused_extend_attend",
     "window_token_bias",
     "window_visible",
 )
@@ -50,14 +53,68 @@ MASK_MIN = float(jnp.finfo(jnp.float32).min)
 """Additive fp32 bias for keys a query may not see (shared by ring, entry and selection masks)."""
 
 # Platform of the compressed-window decode attend, passed per call to the registered ``CompressedWindowDecodeAttn``
-# adapter. "xla" is the GSPMD-partitionable, numerically exact reference; the adapter builds the head-parallel
-# ``shard_map`` itself whenever a Pallas kernel is selected on a multi-device mesh.
+# adapter. "xla" is the GSPMD-partitionable, numerically exact reference on TPU/CPU; call
+# :func:`resolve_decode_attend_platform` for accelerator-aware dispatch (auto -> priority=100 Triton on GPU unless
+# ``FORCE_NATIVE_RUNTIME=1``, ``"xla"`` on TPU/CPU).
 DECODE_ATTEND_PLATFORM = "xla"
 
 # Platform of the training / prefill (full-sequence) attend through ``CompressedWindowAttn``: ``None`` lets the
 # adapter choose (tiled-flash Pallas on TPU -- KV streaming, online softmax, sliding-window band skip -- and the
 # differentiable XLA reference elsewhere, identical f32 math).
 TRAIN_ATTEND_PLATFORM: str | None = None
+
+
+def resolve_decode_attend_platform(platform: str | None = None) -> str | None:
+    """Resolve the compressed-window decode platform for the active accelerator.
+
+    An explicit ``platform`` override is preserved verbatim unless ``FORCE_NATIVE_RUNTIME=1``
+    is set (which always forces ``"xla"``). When ``platform`` is ``None``, GPU backends return
+    ``None`` (letting the registered adapter/``ejkernel`` auto-dispatch to the ``priority=100``
+    Triton ``compressed_window_decode`` kernel with automatic XLA fallback for unsupported
+    shapes/dtypes), while TPU and CPU stay on ``"xla"``.
+    """
+    from easydel.utils.helpers import check_bool_flag
+
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "xla"
+    if platform is not None:
+        return platform
+    if jax.default_backend() in ("gpu", "cuda"):
+        return None
+    return DECODE_ATTEND_PLATFORM
+
+
+def resolve_extend_attend_platform(platform: str | None = None) -> str | None:
+    """Resolve the compressed-window block-extend platform for the active accelerator.
+
+    An explicit ``platform`` override is preserved verbatim unless
+    ``FORCE_NATIVE_RUNTIME=1`` is set (which always forces ``"xla"``). When
+    ``platform`` is ``None``, GPU backends return ``None`` (auto-dispatching to
+    the ``priority=200`` zero-gather TileLang ``compressed_window_extend``
+    kernel), while TPU and CPU stay on ``"xla"``.
+    """
+    from easydel.utils.helpers import check_bool_flag
+
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "xla"
+    if platform is not None:
+        return platform
+    if jax.default_backend() in ("gpu", "cuda"):
+        return None
+    return "xla"
+
+
+def use_fused_extend_attend() -> bool:
+    """Return whether the zero-gather TileLang ``compressed_window_extend`` path is active on GPU."""
+    from ejkernel.callib import has_tilelang_ffi_support
+
+    from easydel.utils.helpers import check_bool_flag
+
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    if jax.default_backend() not in ("gpu", "cuda"):
+        return False
+    return bool(has_tilelang_ffi_support())
 
 
 def entry_reach(positions: Int[Array, "..."], rate: int) -> Int[Array, "..."]:
@@ -323,5 +380,6 @@ def gather_selected_entries(
     valid = topk >= 0
     spread = jnp.broadcast_to(jnp.arange(topk.shape[-1], dtype=topk.dtype) % entries.shape[1], topk.shape)
     gathered = jnp.take_along_axis(entries, jnp.where(valid, topk, spread)[..., None], axis=1)
+    gathered = jnp.where(valid[..., None], gathered, jnp.zeros((), dtype=entries.dtype))
     bias = jnp.where(valid, 0.0, MASK_MIN).astype(jnp.float32)
     return gathered, bias

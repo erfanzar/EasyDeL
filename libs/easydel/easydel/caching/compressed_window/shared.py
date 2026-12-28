@@ -29,7 +29,15 @@ from .._abstracts import BaseCache, BaseCacheConfig, BaseCacheView, BaseRunTimeM
 from .cache import _reset_slots_compiled
 
 _STREAM_FIELDS = ("compressor_kv_state", "compressor_score_state")
-_ALL_RESET_FIELDS = ("window_kv", "compressor_kv_state", "compressor_score_state", "compressed_kv", "index_k")
+_ALL_RESET_FIELDS = (
+    "window_kv",
+    "compressor_kv_state",
+    "compressor_score_state",
+    "compressed_kv",
+    "index_k",
+    "compressor_trace_kv",
+    "compressor_trace_score",
+)
 _REP_PIN_FIELDS = (
     "window_kv",
     "cache_position",

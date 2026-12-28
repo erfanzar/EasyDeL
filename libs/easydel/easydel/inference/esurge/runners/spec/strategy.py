@@ -313,10 +313,33 @@ def _place_host_for_array(
     return put_host_payload(values, sharding, host_payloads_replicated=host_payloads_replicated)
 
 
-@jax.jit
+@functools.lru_cache(maxsize=64)
+def _jit_copy_tuple_sharded(shardings: tuple[typing.Any, ...]) -> typing.Callable:
+    """Compile a fused copy of ``arrays`` that preserves every leaf's exact ``Sharding``.
+
+    Without explicit ``out_shardings``, JAX's ``maybe_recover_user_shardings`` only
+    preserves ``arrays[0].sharding`` for outputs sharing ``arrays[0].ndim``; leaves
+    with a different rank (for example 4D ``recurrent_state`` alongside 3D
+    ``conv_state``) degrade to ``PartitionSpec()`` on 1-device meshes, causing
+    downstream AOT executables to see a sharding mismatch after snapshot restore.
+    """
+    use_shardings = bool(shardings) and all(isinstance(s, jax.sharding.Sharding) for s in shardings)
+    jit_kwargs = {"out_shardings": shardings} if use_shardings else {}
+
+    def _copy(arrays: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+        return tuple(jnp.array(a, copy=True) for a in arrays)
+
+    return jax.jit(_copy, **jit_kwargs)
+
+
 def _jit_copy_tuple(arrays: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
     """Copy a homogeneous-device-set tuple of arrays in a single fused dispatch."""
-    return tuple(jnp.array(a, copy=True) for a in arrays)
+    shardings = tuple(getattr(a, "sharding", None) for a in arrays)
+    try:
+        copy_fn = _jit_copy_tuple_sharded(shardings)
+    except TypeError:
+        copy_fn = _jit_copy_tuple_sharded(())
+    return copy_fn(arrays)
 
 
 def _jit_copy_arrays(arrays: list[jax.Array]) -> list[jax.Array]:
@@ -2606,7 +2629,7 @@ class DrafterSpeculation:
             context_lens=batch.seq_lens,
             query_start_loc=batch.query_start_loc,
             num_seqs=batch.num_requests,
-            position_ids=batch.position_ids_buf,
+            position_ids=getattr(batch, "effective_position_ids", batch.position_ids_buf),
         )
         shorten = getattr(self._runner.model, "_nextn_metadata", None)
         if shorten is not None:
@@ -2984,6 +3007,17 @@ class DrafterSpeculation:
             spec_delta = np.zeros((n,), dtype=np.int32)
 
         cache_view, cache_metadata = self._drafter_cache_io()
+        last_bm = getattr(getattr(self._runner, "executor_manager", None), "last_batch_metadata", None)
+        step_input_ids = (
+            last_bm.effective_input_ids
+            if (
+                last_bm is not None
+                and last_bm.packed_step_i32 is not None
+                and last_bm.step_i32_layout is not None
+                and last_bm.step_i32_layout.includes_tokens
+            )
+            else getattr(self._runner, "input_ids_buf", None)
+        )
         arg_mat, accepted, seed_positions, spec_out = self.drafter.spec_step(
             gathered_hidden=gathered_hidden,
             row_offsets=row_offsets,
@@ -2995,9 +3029,7 @@ class DrafterSpeculation:
             collected_mask=collected_mask,
             num_draft_tokens=k_live,
             output_rows=output_rows,
-            input_ids=fixed_width_ids(
-                getattr(self._runner, "input_ids_buf", None), getattr(self._runner, "max_num_tokens", None)
-            ),
+            input_ids=fixed_width_ids(step_input_ids, getattr(self._runner, "max_num_tokens", None)),
             draft_indices=draft_indices,
             spec_delta=spec_delta,
             cache_view=cache_view,

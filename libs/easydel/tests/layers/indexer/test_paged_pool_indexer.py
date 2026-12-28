@@ -28,7 +28,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import spectrax as spx
-from easydel.layers.indexer import IndexerConfig, IndexerKind, SparseIndexer, paged_pool_select, paged_token_layout
+from easydel.layers.indexer import (
+    IndexerConfig,
+    IndexerKind,
+    SparseIndexer,
+    paged_pool_score_and_select,
+    paged_pool_select,
+    paged_pool_update,
+    paged_token_layout,
+)
 from jax.sharding import NamedSharding, PartitionSpec
 
 HID, H, D = 64, 4, 16
@@ -447,3 +455,53 @@ def test_paged_token_layout_matches_row_loop(kv_lens, query_start_loc, num_seqs,
     np.testing.assert_array_equal(seq[valid], ref_seq[valid])
     np.testing.assert_array_equal(pos[valid], ref_pos[valid])
     assert seq.min() >= 0 and seq.max() < len(kv_lens)
+
+
+def test_paged_pool_split_update_then_score_matches_combined_across_budget_transition():
+    """Update-only steps under budget keep pages exact once context crosses ``index_topk``."""
+    kpool, topk = 4, 12
+    indexer = _indexer(kpool, topk, D)
+    # Step 0 stays <= topk (update only); steps 1..3 cross topk and invoke score_and_select.
+    steps = [[8, 12, 4], [12, 1, 8], [1, 1, 1], [1, 1, 1]]
+    lengths = [sum(s[i] for s in steps) for i in range(3)]
+    max_seqs, pages_per_seq = 4, -(-max(lengths) // PAGE)
+    num_pages = max_seqs * pages_per_seq + 2
+    rng = np.random.default_rng(7)
+    block_tables = jnp.asarray(
+        rng.permutation(num_pages)[: max_seqs * pages_per_seq].reshape(max_seqs, pages_per_seq), jnp.int32
+    )
+    streams_h = [jnp.asarray(rng.standard_normal((n, HID)), jnp.float32) for n in lengths]
+    streams_q = [jnp.asarray(rng.standard_normal((n, HID)), jnp.float32) for n in lengths]
+
+    with jax.default_matmul_precision("highest"):
+        tok_comb = jnp.zeros((num_pages, PAGE, 2 * D), jnp.float32)
+        pool_comb = jnp.zeros((num_pages, PAGE // kpool, D), jnp.float32)
+        tok_split = jnp.zeros_like(tok_comb)
+        pool_split = jnp.zeros_like(pool_comb)
+        done = [0, 0, 0]
+        for step in steps:
+            hs, qs = [], []
+            for s, n in enumerate(step):
+                hs.append(streams_h[s][done[s] : done[s] + n])
+                qs.append(streams_q[s][done[s] : done[s] + n])
+                done[s] += n
+            hs.append(jnp.asarray(rng.standard_normal((PAD_TOKENS, HID)), jnp.float32))
+            qs.append(jnp.asarray(rng.standard_normal((PAD_TOKENS, HID)), jnp.float32))
+            h_cat, q_cat = jnp.concatenate(hs), jnp.concatenate(qs)
+            kv_lens = jnp.asarray([*done, 0], jnp.int32)
+            qsl = jnp.asarray(np.concatenate([[0], np.cumsum([*step, 0])]), jnp.int32)
+            nseq = jnp.int32(3)
+
+            sel_comb, tok_comb, pool_comb = paged_pool_select(
+                indexer, h_cat, q_cat, tok_comb, pool_comb, block_tables, kv_lens, qsl, nseq
+            )
+            tok_split, pool_split = paged_pool_update(
+                indexer, h_cat, tok_split, pool_split, block_tables, kv_lens, qsl, nseq
+            )
+            np.testing.assert_array_equal(np.asarray(tok_split), np.asarray(tok_comb))
+            np.testing.assert_array_equal(np.asarray(pool_split), np.asarray(pool_comb))
+            if max(done) > topk:
+                sel_split = paged_pool_score_and_select(
+                    indexer, h_cat, q_cat, pool_split, block_tables, kv_lens, qsl, nseq
+                )
+                np.testing.assert_array_equal(np.asarray(sel_split), np.asarray(sel_comb))

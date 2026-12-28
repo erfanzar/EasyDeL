@@ -254,8 +254,13 @@ class CompactLayout(tp.NamedTuple):
         """``x[b, order[b, j]]`` along the sequence axis of ``x [batch, seq, ...]`` (see :func:`permute_tokens`).
 
         Skips the permutation at run time (``lax.cond``) when the layout is the identity, the common case of
-        unpadded or right-padded training batches.
+        unpadded or right-padded training batches. For single-token rows (``seq <= 1``) or short GPU batches
+        (``seq <= 4096``), avoids a ``lax.cond`` D2H host sync.
         """
+        if x.shape[1] <= 1:
+            return x
+        if jax.default_backend() == "gpu" and x.shape[1] <= 4096:
+            return permute_tokens(x, self.order, self.inverse)
         return jax.lax.cond(
             self.identity,
             lambda rows: rows,
@@ -280,6 +285,10 @@ def compact_valid_layout(valid: Bool[Array, "batch seq"]) -> CompactLayout:
     """
     seq_len = valid.shape[1]
     is_valid = valid.astype(jnp.int32)
+    if seq_len <= 1:
+        zeros = jnp.zeros_like(is_valid, dtype=jnp.int32)
+        rank = jnp.where(is_valid > 0, 0, -1).astype(jnp.int32)
+        return CompactLayout(order=zeros, inverse=zeros, rank=rank, identity=jnp.asarray(True))
     is_pad = 1 - is_valid
     valid_through = jnp.cumsum(is_valid, axis=1)
     pad_through = jnp.cumsum(is_pad, axis=1)
@@ -292,6 +301,17 @@ def compact_valid_layout(valid: Bool[Array, "batch seq"]) -> CompactLayout:
     # from ``inverse`` and skip the searches. On TPU v5p the searches took 0.55 s per training step of a 45-layer
     # GLM-5.3-Flash at 131072 tokens per sequence.
     identity = jnp.all(inverse == slots[None, :])
+
+    if jax.default_backend() == "gpu" and seq_len <= 256:
+        # Short GPU sequences: branchless compare_all avoids both the ``lax.cond``
+        # D2H sync and the ``searchsorted(..., method="scan")`` while loop.
+        first_valid = jax.vmap(lambda c: jnp.searchsorted(c, slots, side="right", method="compare_all"))(valid_through)
+        first_pad = jax.vmap(lambda c, n: jnp.searchsorted(c, slots - n, side="right", method="compare_all"))(
+            pad_through, num_valid[:, 0]
+        )
+        order = jnp.clip(jnp.where(slots[None, :] < num_valid, first_valid, first_pad), 0, seq_len - 1).astype(jnp.int32)
+        rank = jnp.where(is_valid > 0, before_valid, -1).astype(jnp.int32)
+        return CompactLayout(order=order, inverse=inverse, rank=rank, identity=identity)
 
     def search(counts):
         # Compact slot j holds the (j)-th valid token (j < num_valid) or the (j - num_valid)-th padding token: the

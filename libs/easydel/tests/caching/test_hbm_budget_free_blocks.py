@@ -122,3 +122,20 @@ def test_a_single_array_pool_keeps_the_largest_block_bound(monkeypatch):
     assert ragged_cache_mod.per_device_hbm_budget_bytes(_UTIL, mode="free") == int((1 << 30) * _UTIL) - _MARGIN
     with pytest.raises(ValueError, match="largest_allocation_share"):
         ragged_cache_mod.per_device_hbm_budget_bytes(_UTIL, mode="free", largest_allocation_share=0.0)
+
+
+def test_dynamic_gpu_bfc_pool_uses_unmapped_headroom(monkeypatch):
+    class _DynamicBfcDevice:
+        @staticmethod
+        def memory_stats():
+            return {
+                "bytes_limit": _LIMIT,
+                "pool_bytes": 2 << 30,
+                "bytes_in_use": 1 << 30,
+                "largest_free_block_bytes": 128 << 20,
+            }
+
+    monkeypatch.setattr(jax, "local_devices", lambda: [_DynamicBfcDevice()])
+    budget = ragged_cache_mod.per_device_hbm_budget_bytes(_UTIL, mode="free")
+    expected = int((_LIMIT - (2 << 30)) * _UTIL) - _MARGIN
+    assert budget == expected

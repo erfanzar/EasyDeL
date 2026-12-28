@@ -58,6 +58,7 @@ Example:
 
 from __future__ import annotations
 
+import logging
 import time
 import typing
 import weakref
@@ -76,6 +77,7 @@ from jax.experimental import multihost_utils
 
 from easydel.inference.esurge.config import (
     KernelTilePolicy,
+    default_min_token_pad,
     normalize_draft_schedule,
     normalize_token_bucket_minimum,
     resolve_num_draft_tokens,
@@ -97,6 +99,7 @@ from ..metrics import get_metrics_collector, split_phase_tokens
 from ..multimodal.cache import VisionEncoderCache
 from ..multimodal.side_inputs import (
     TOKEN_TYPES,
+    TOKENS_TO_END,
     build_side_input_provider,
     model_has_side_inputs,
     model_side_input_specs,
@@ -112,7 +115,7 @@ from .async_types import (
     SpecWindowCarry,
 )
 from .execution_types import CacheGroupInputs
-from .executors.sampler_executor import gather_handoff_tokens
+from .executors.sampler_executor import _take_handoff_tokens, _take_handoff_tokens_fast, gather_handoff_tokens
 from .host_sync import host_payload_broadcast_needed, put_host_payload
 from .perf import RunnerPerfSample, RunnerPerfTracker
 from .pipeline_execution_manager import PipelineExecutionManager
@@ -144,6 +147,8 @@ from .states import CachedRequestState
 from .vlm_prefill import VlmPrefillHelper
 from .window_planner import WindowPlanner
 
+_DEFAULT_MODEL_HAS_SIDE_INPUTS = model_has_side_inputs
+_DEFAULT_TAKE_HANDOFF_TOKENS = _take_handoff_tokens
 _DEFAULT_SCORE_SAMPLED_TOKENS = score_sampled_tokens
 
 if typing.TYPE_CHECKING:
@@ -390,24 +395,31 @@ class _AsyncExecutionHandle:
         token_logprobs: dict[str, float] = {}
 
         for window in self._windows:
-            tokens_cpu = np.asarray(window.sampled_token_ids)
+            tokens_list = np.asarray(window.sampled_token_ids).tolist()
             logprobs_cpu = np.asarray(window.token_logprobs) if window.token_logprobs is not None else None
-            for row_pos, req_id, is_valid in zip(
-                window.row_positions,
-                window.req_ids,
-                window.valid_mask,
-                strict=False,
-            ):
-                if not is_valid:
-                    sampled_token_ids.append([])
-                    continue
+            if logprobs_cpu is None:
+                row_positions = window.row_positions
+                valid_mask = window.valid_mask
+                for row_pos, is_valid in zip(row_positions, valid_mask, strict=False):
+                    sampled_token_ids.append([int(tokens_list[row_pos])] if is_valid else [])
+            else:
+                lp_len = logprobs_cpu.shape[0]
+                for row_pos, req_id, is_valid in zip(
+                    window.row_positions,
+                    window.req_ids,
+                    window.valid_mask,
+                    strict=False,
+                ):
+                    if not is_valid:
+                        sampled_token_ids.append([])
+                        continue
 
-                sampled_token_ids.append([int(tokens_cpu[row_pos])])
-                if logprobs_cpu is not None and row_pos < logprobs_cpu.shape[0]:
-                    try:
-                        token_logprobs[req_id] = float(logprobs_cpu[row_pos])
-                    except Exception:
-                        pass
+                    sampled_token_ids.append([int(tokens_list[row_pos])])
+                    if row_pos < lp_len:
+                        try:
+                            token_logprobs[req_id] = float(logprobs_cpu[row_pos])
+                        except Exception:
+                            pass
 
         for out_idx, tokens in self._host_rows.items():
             if 0 <= out_idx < len(sampled_token_ids):
@@ -736,57 +748,38 @@ class eSurgeRunner:
         self.page_size = int(self.metadata.page_size)
         self.max_pages_per_req = int(self.metadata.max_num_pages_per_req)
 
-        if min_token_pad is None:
-            # Request-count padding and token-count padding are independent.
-            # A non-power-of-two request floor (for example CC=6) must not be
-            # forwarded to WindowPlanner's power-of-two token ladder.
-            min_token_pad_i = token_bucket_floor(max_num_seqs)
-        else:
-            min_token_pad_i = int(min_token_pad)
-        token_floor = token_bucket_floor(max_num_seqs)
-        min_token_pad_i = normalize_token_bucket_minimum(max(min_token_pad_i, token_floor), self.max_model_len)
-        self.num_tokens_paddings = self._get_token_paddings(
-            min_token_size=min_token_pad_i,
+        dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
+        spec_buckets_fn = (
+            (
+                lambda min_pad: derive_spec_token_buckets(
+                    seq_buckets=self.max_num_seq_buckets,
+                    num_draft_tokens=self.num_draft_tokens,
+                    draft_schedule=self.draft_schedule,
+                    min_token_pad=min_pad,
+                    max_bucket=max(int(self.max_model_len), int(self.max_num_batched_tokens)),
+                )
+            )
+            if (self.drafter is not None and int(self.num_draft_tokens) > 0)
+            else None
+        )
+        self.num_tokens_paddings = self._build_token_paddings(
+            backend=backend,
+            max_num_seqs=max_num_seqs,
+            max_model_len=self.max_model_len,
             # Compile token buckets up to the per-step batched-token budget, not
             # just one sequence's length, so a multi-prefill step (sum of tokens
             # > max_token_size) still has a bucket and doesn't overflow the
             # scheduler's static budget. Under rank-major SPMD DP every rank scheduler gets the whole budget and a
             # step's bucket is its busiest rank's tokens times the DP size, so the ladder reaches budget x DP size.
-            max_token_size=max(
-                int(self.max_model_len),
-                int(self.max_num_batched_tokens) * max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1)),
-            ),
-            padding_gap=0,
+            max_token_size=max(int(self.max_model_len), int(self.max_num_batched_tokens) * dp_size),
+            min_token_pad=min_token_pad,
+            seq_buckets=self.max_num_seq_buckets,
+            uses_spmd_dp=self._uses_spmd_dp(),
+            dp_size=dp_size,
+            spec_buckets_fn=spec_buckets_fn,
         )
-        if self.drafter is not None and int(self.num_draft_tokens) > 0:
-            # Speculative steady-state verify windows schedule EXACTLY
-            # n_active * (1 + k) tokens. With power-of-two buckets those windows
-            # pad 64->40, 128->80, 256->160 (~60% utilization), and most of the
-            # verify forward's cost scales with the token bucket. Add an exact
-            # spec bucket per request bucket so verify windows run tight. With a
-            # dynamic schedule only the k values reachable at each request
-            # bucket's concurrency contribute (k=0 ranges add nothing).
-            spec_buckets = derive_spec_token_buckets(
-                seq_buckets=self.max_num_seq_buckets,
-                num_draft_tokens=self.num_draft_tokens,
-                draft_schedule=self.draft_schedule,
-                min_token_pad=min_token_pad_i,
-                max_bucket=max(int(self.max_model_len), int(self.max_num_batched_tokens)),
-            )
-            self.num_tokens_paddings = sorted(set(self.num_tokens_paddings) | spec_buckets)
-        # A full decode step pads to its request bucket, so that bucket must be a token bucket as well, or a
-        # max_num_seqs that is not a power of two never runs the decode-layout program.
-        self.num_tokens_paddings = WindowPlanner.add_request_token_buckets(
-            self.num_tokens_paddings, self.max_num_seq_buckets
-        )
-        if self._uses_spmd_dp():
-            dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
-            self.num_tokens_paddings = [int(bucket) for bucket in self.num_tokens_paddings if int(bucket) % dp_size == 0]
-            if not self.num_tokens_paddings:
-                raise ValueError(
-                    f"Rank-major SPMD DP requires at least one token bucket divisible by DP size {dp_size}."
-                )
         self.max_num_tokens = self.num_tokens_paddings[-1]
+        self._allow_sub_request_token_buckets = bool(backend == "gpu" and not self.pipeline_plan.is_enabled)
         self.window_planner = WindowPlanner(
             num_tokens_paddings=self.num_tokens_paddings,
             max_num_seq_buckets=self.max_num_seq_buckets,
@@ -803,7 +796,11 @@ class eSurgeRunner:
         )
         spec_full_hidden_max_tokens = 0
         if drafter is not None:
-            spec_window_tokens = max(1, int(self.num_draft_tokens) + 1)
+            resolved_min_token_pad = int(self.num_tokens_paddings[0]) if min_token_pad is None else int(min_token_pad)
+            spec_window_tokens = max(
+                resolved_min_token_pad,
+                max(1, int(self.max_num_seq_buckets[0])) * (int(self.num_draft_tokens) + 1),
+            )
             if bool(getattr(drafter, "supports_prefix_draft", False)):
                 spec_window_tokens = max(spec_window_tokens, int(self.max_num_batched_tokens))
             spec_full_hidden_max_tokens = int(
@@ -1714,6 +1711,95 @@ class eSurgeRunner:
         """
         return WindowPlanner.get_token_paddings(min_token_size, max_token_size, padding_gap)
 
+    @classmethod
+    def _build_token_paddings(
+        cls,
+        *,
+        backend: str,
+        max_num_seqs: int,
+        max_model_len: int,
+        max_token_size: int,
+        min_token_pad: int | None,
+        seq_buckets: list[int],
+        uses_spmd_dp: bool = False,
+        dp_size: int = 1,
+        spec_buckets_fn: typing.Callable[[int], set[int]] | None = None,
+    ) -> list[int]:
+        """Build the sorted token compile-bucket ladder for the runner.
+
+        On TPU/CPU the floor remains :data:`ESURGE_MIN_TOKEN_PAD` (16); on GPU
+        the floor drops to 1 and auto-sized single-replica ladders use the
+        compact sub-16 prefix ``[1, 4, 8, 16, ...]``.
+        """
+        token_floor = token_bucket_floor(max_num_seqs, limit=default_min_token_pad(backend))
+        if min_token_pad is None:
+            # Request-count padding and token-count padding are independent.
+            # A non-power-of-two request floor (for example CC=6) must not be
+            # forwarded to WindowPlanner's power-of-two token ladder.
+            min_token_pad_i = token_floor
+        else:
+            min_token_pad_i = int(min_token_pad)
+        min_token_pad_i = normalize_token_bucket_minimum(max(min_token_pad_i, token_floor), max_model_len)
+        paddings = cls._get_token_paddings(
+            min_token_size=min_token_pad_i,
+            max_token_size=max_token_size,
+            padding_gap=0,
+        )
+        # On single-replica GPU with auto-sized token buckets, use the compact
+        # sub-16 decode ladder [1, 4, 8, 16, ...] (skipping 2 unless requested
+        # as a sequence bucket or needed by DP divisibility) so B=1/4/8 decode
+        # hits small-batch GPU kernels without paying an extra T=2 compilation.
+        if (
+            backend == "gpu"
+            and min_token_pad is None
+            and not uses_spmd_dp
+            and 2 in paddings
+            and 2 not in seq_buckets
+            and len(paddings) > 2
+        ):
+            paddings = [b for b in paddings if b != 2]
+        if spec_buckets_fn is not None:
+            # Speculative steady-state verify windows schedule EXACTLY
+            # n_active * (1 + k) tokens. Add exact spec buckets so verify
+            # windows run tight without power-of-two padding waste.
+            paddings = sorted(set(paddings) | set(spec_buckets_fn(min_token_pad_i)))
+        # A full decode step pads to its request bucket, so that bucket must be a token bucket as well, or a
+        # max_num_seqs that is not a power of two never runs the decode-layout program.
+        paddings = WindowPlanner.add_request_token_buckets(paddings, seq_buckets)
+        if uses_spmd_dp:
+            dp_i = max(1, int(dp_size or 1))
+            paddings = [int(bucket) for bucket in paddings if int(bucket) % dp_i == 0]
+            if not paddings:
+                raise ValueError(f"Rank-major SPMD DP requires at least one token bucket divisible by DP size {dp_i}.")
+        return paddings
+
+    def _select_token_bucket(self, token_bucket_target: int, padded_num_reqs: int) -> int:
+        """Select the compiled token bucket for a scheduled window.
+
+        On SPMD GPU, when sub-request token buckets (e.g. ``1, 4, 8`` below
+        default ``min_input_pad=16``) are compiled, the lowest request bucket
+        selects the tightest token bucket rather than clamping ``B=1..8``
+        decode steps back up to ``padded_num_reqs``. Higher request buckets
+        keep the request-bucket floor so speculative buckets compiled for a
+        smaller request bucket are never selected for a wider window.
+        """
+        active_seq_buckets = getattr(self, "active_num_seq_buckets", None) or getattr(self, "max_num_seq_buckets", ())
+        min_req_bucket = int(active_seq_buckets[0]) if active_seq_buckets else int(padded_num_reqs)
+        use_request_bucket_floor = not (
+            getattr(self, "_allow_sub_request_token_buckets", False)
+            and self.num_tokens_paddings
+            and int(padded_num_reqs) <= min_req_bucket
+            and int(self.num_tokens_paddings[0]) < int(padded_num_reqs)
+            and int(token_bucket_target) < int(padded_num_reqs)
+        )
+        return int(
+            self.window_planner.get_token_bucket(
+                token_bucket_target,
+                active_buckets=self.num_tokens_paddings,
+                request_bucket=padded_num_reqs if use_request_bucket_floor else None,
+            )
+        )
+
     def _init_seq_buckets(
         self,
         user_buckets: list[int] | None,
@@ -1846,6 +1932,7 @@ class eSurgeRunner:
             spec_recurrent_commit_cpu=self._spec_recurrent_commit_cpu,
             pending_spec_recurrent_commit_by_req=self._pending_spec_recurrent_commit_by_req,
             defer_row_clears=self._plain_recurrent_row_sync_enabled(),
+            is_vlm_model=self._model_uses_vlm_inputs(),
         )
 
     def _get_vlm_cpu_buffers(
@@ -1919,37 +2006,45 @@ class eSurgeRunner:
         presence_penalties_window_cpu = self._window_presence_penalties_cpu
         repetition_penalties_window_cpu = self._window_repetition_penalties_cpu
 
-        temperature_window_cpu.fill(0)
-        top_p_window_cpu.fill(1.0)
-        top_k_window_cpu.fill(0)
-        min_p_window_cpu.fill(0)
-        frequency_penalties_window_cpu.fill(0.0)
-        presence_penalties_window_cpu.fill(0.0)
-        repetition_penalties_window_cpu.fill(1.0)
+        layout_version = getattr(self.sequence_buffer, "layout_version", None)
+        sampling_cache_key = (
+            (id(self.sequence_buffer), layout_version, start_index, row_count)
+            if row_indices is None and layout_version is not None
+            else None
+        )
+        if sampling_cache_key is None or sampling_cache_key != getattr(self, "_window_sampling_cache_key", None):
+            temperature_window_cpu.fill(0)
+            top_p_window_cpu.fill(1.0)
+            top_k_window_cpu.fill(0)
+            min_p_window_cpu.fill(0)
+            frequency_penalties_window_cpu.fill(0.0)
+            presence_penalties_window_cpu.fill(0.0)
+            repetition_penalties_window_cpu.fill(1.0)
 
-        if row_count > 0:
-            if row_indices is not None:
-                temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[row_indices]
-                top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[row_indices]
-                top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[row_indices]
-                min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[row_indices]
-                frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[row_indices]
-                presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[row_indices]
-                repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[row_indices]
-            else:
-                temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[start_index:end_index]
-                top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[start_index:end_index]
-                top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[start_index:end_index]
-                min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[start_index:end_index]
-                frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[
-                    start_index:end_index
-                ]
-                presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[
-                    start_index:end_index
-                ]
-                repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[
-                    start_index:end_index
-                ]
+            if row_count > 0:
+                if row_indices is not None:
+                    temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[row_indices]
+                    top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[row_indices]
+                    top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[row_indices]
+                    min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[row_indices]
+                    frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[row_indices]
+                    presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[row_indices]
+                    repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[row_indices]
+                else:
+                    temperature_window_cpu[:row_count] = self.sequence_buffer.temperature[start_index:end_index]
+                    top_p_window_cpu[:row_count] = self.sequence_buffer.top_p[start_index:end_index]
+                    top_k_window_cpu[:row_count] = self.sequence_buffer.top_k[start_index:end_index]
+                    min_p_window_cpu[:row_count] = self.sequence_buffer.min_p[start_index:end_index]
+                    frequency_penalties_window_cpu[:row_count] = self.sequence_buffer.frequency_penalties[
+                        start_index:end_index
+                    ]
+                    presence_penalties_window_cpu[:row_count] = self.sequence_buffer.presence_penalties[
+                        start_index:end_index
+                    ]
+                    repetition_penalties_window_cpu[:row_count] = self.sequence_buffer.repetition_penalties[
+                        start_index:end_index
+                    ]
+            self._window_sampling_cache_key = sampling_cache_key
 
         # The batch-preparer page-table cache key must distinguish different
         # row windows that share the same underlying page-table version.
@@ -2278,10 +2373,13 @@ class eSurgeRunner:
             spmd_bucket_map = getattr(manager, "_spmd_model_req_bucket_by_tokens", None)
             for num_tokens in sorted({int(t) for t in num_tokens_paddings}):
                 feasible = [b for b in req_buckets if b <= num_tokens]
-                if not feasible and self._allow_sparse_window_packing:
+                has_spmd_bucket = bool(
+                    not self.pipeline_plan.is_enabled and spmd_bucket_map and int(num_tokens) in spmd_bucket_map
+                )
+                if not feasible and self._allow_sparse_window_packing and not has_spmd_bucket:
                     continue
                 padded = max(feasible, default=req_buckets[0])
-                if not self.pipeline_plan.is_enabled and spmd_bucket_map and int(num_tokens) in spmd_bucket_map:
+                if has_spmd_bucket:
                     padded = int(spmd_bucket_map[int(num_tokens)])
                 if callable(has_compiled) and not has_compiled(num_tokens, padded):
                     continue
@@ -2315,6 +2413,18 @@ class eSurgeRunner:
                 manager._reset_kv_pages_after_compile_warmup(force=True)
             else:
                 manager.kv_pages = _restore_recurrent_state(manager.kv_pages, saved)
+                from easydel.caching import CompressedWindowCache
+                from easydel.caching.compressed_window import SharedCompressedWindowCache
+
+                if isinstance(manager.kv_pages, CompressedWindowCache | SharedCompressedWindowCache):
+                    # ``_snapshot_compressed_window`` intentionally skips the multi-GB
+                    # ``compressed_kv`` / ``index_k`` (or ``compressor_entries`` / ``indexer_entries``)
+                    # buffers, and ``_reset_kv_pages_after_compile_warmup()`` is an MPMD-only no-op on
+                    # SPMD meshes. Reset every slot after timing warm-up so dummy writes never leak
+                    # into the first serving request.
+                    cw_views = [v for v in getattr(manager.kv_pages, "views", ()) if v is not None]
+                    cw_slots = int(cw_views[0].cache_position.shape[0]) if cw_views else int(self.max_num_reqs)
+                    manager.kv_pages = manager.kv_pages.reset_slots(np.arange(cw_slots, dtype=np.int32))
                 manager._reset_kv_pages_after_compile_warmup()
         if not table:
             return None
@@ -2915,13 +3025,37 @@ class eSurgeRunner:
 
     def _model_uses_vlm_inputs(self) -> bool:
         """Return whether the loaded model has multimodal prefill side inputs."""
-        cfg = getattr(self.model, "config", None)
-        task_type = getattr(self.model, "_task_type", None)
-        return task_type == "image-text-to-text" or (
+        model = self.model
+        model_id = id(model)
+        cached = getattr(self, "_cached_model_uses_vlm_inputs", None)
+        if cached is not None and cached[0] == model_id:
+            return cached[1]
+        cfg = getattr(model, "config", None)
+        task_type = getattr(model, "_task_type", None)
+        uses_vlm = task_type == "image-text-to-text" or (
             cfg is not None
             and (getattr(cfg, "image_token_id", None) is not None or getattr(cfg, "video_token_id", None) is not None)
-            and callable(getattr(self.model, "get_image_features", None))
+            and callable(getattr(model, "get_image_features", None))
         )
+        self._cached_model_uses_vlm_inputs = (model_id, uses_vlm)
+        return uses_vlm
+
+    def _model_side_input_specs_cached(self):
+        """Return cached ``model_side_input_specs(self.model)`` keyed by model identity."""
+        model = self.model
+        model_id = id(model)
+        cached = getattr(self, "_cached_model_side_input_specs", None)
+        if cached is not None and cached[0] == model_id:
+            return cached[1]
+        specs = model_side_input_specs(model)
+        self._cached_model_side_input_specs = (model_id, specs)
+        return specs
+
+    def _model_has_side_inputs_cached(self) -> bool:
+        """Return cached ``model_has_side_inputs(self.model)``, honoring monkeypatches."""
+        if model_has_side_inputs is not _DEFAULT_MODEL_HAS_SIDE_INPUTS:
+            return bool(model_has_side_inputs(self.model))
+        return bool(self._model_side_input_specs_cached())
 
     def _has_default_sampling_penalties(self) -> bool:
         """Return whether device-token handoff can ignore penalty state updates.
@@ -2932,10 +3066,13 @@ class eSurgeRunner:
         penalties must keep the older repair-before-dispatch path until those
         penalty buffers are also made device-resident.
         """
+        sb = self.sequence_buffer
+        if hasattr(sb, "no_penalties"):
+            return bool(sb.no_penalties)
         return (
-            not bool(np.any(self.sequence_buffer.frequency_penalties != 0.0))
-            and not bool(np.any(self.sequence_buffer.presence_penalties != 0.0))
-            and not bool(np.any(self.sequence_buffer.repetition_penalties != 1.0))
+            not bool(np.any(sb.frequency_penalties != 0.0))
+            and not bool(np.any(sb.presence_penalties != 0.0))
+            and not bool(np.any(sb.repetition_penalties != 1.0))
         )
 
     def _step_requires_sync_vlm_or_side_inputs(self, scheduler_output: SchedulerOutput) -> bool:
@@ -2943,11 +3080,14 @@ class eSurgeRunner:
 
         Pure-text steps on non-mRoPE VLMs (such as Gemma-4) use zeroed ``prefill_embeds_mask``
         and do not depend on host token history, so they can safely overlap execution via
-        :class:`DeviceInputTokenHandoff`. Any step with active vision prompts, mRoPE, or
-        non-``token_types`` side inputs stays synchronous.
+        :class:`DeviceInputTokenHandoff`. Likewise, ``tokens_to_end`` (DeepSeek-V4.1 CED prefill
+        skip) depends only on per-request window offsets and ``num_tokens_no_spec``, never on
+        host ``token_ids``, so optimistic decode placeholders produce identical ``0`` distances.
+        Any step with active vision prompts, mRoPE, or host-token-history side inputs (such as
+        ``engram_hash_ids``) stays synchronous.
         """
-        side_specs = model_side_input_specs(self.model)
-        if any(name != TOKEN_TYPES for name in side_specs):
+        side_specs = eSurgeRunner._model_side_input_specs_cached(self)
+        if any(name not in (TOKEN_TYPES, TOKENS_TO_END) for name in side_specs):
             return True
         uses_vlm = self._model_uses_vlm_inputs()
         needs_token_types = TOKEN_TYPES in side_specs
@@ -2960,7 +3100,7 @@ class eSurgeRunner:
                 getattr(new_req, "pixel_values", None) is not None
                 or getattr(new_req, "pixel_values_videos", None) is not None
                 or bool(getattr(new_req, "mm_features", None))
-                or getattr(new_req, "prompt_token_types", None) is not None
+                or getattr(new_req, "token_types", None) is not None
             ):
                 return True
         requests_map = getattr(self, "requests", None) or {}
@@ -2973,7 +3113,7 @@ class eSurgeRunner:
                 or getattr(req_state, "prefill_inputs_embeds", None) is not None
                 or getattr(req_state, "prefill_position_ids", None) is not None
                 or getattr(req_state, "prefill_rope_deltas", None) is not None
-                or getattr(req_state, "prompt_token_types", None) is not None
+                or getattr(req_state, "token_types", None) is not None
             ):
                 return True
         return False
@@ -3043,7 +3183,7 @@ class eSurgeRunner:
                     return False
         if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
             return False
-        if self._uses_spmd_dp() or self._model_uses_vlm_inputs() or model_has_side_inputs(self.model):
+        if self._uses_spmd_dp() or self._model_uses_vlm_inputs() or self._model_has_side_inputs_cached():
             return False
         configs = (self.metadata, *tuple(getattr(self.executor_manager, "cache_group_configs", ()) or ()))
         if any(getattr(config, "version", None) == "v2" for config in configs):
@@ -3169,13 +3309,27 @@ class eSurgeRunner:
             return False
         if bool(getattr(scheduler_output, "pending_structured_output_tokens", False)):
             return False
-        if (is_vlm_model or model_has_side_inputs(self.model)) and eSurgeRunner._step_requires_sync_vlm_or_side_inputs(
-            self, scheduler_output
-        ):
+        if (
+            is_vlm_model or self._model_has_side_inputs_cached()
+        ) and eSurgeRunner._step_requires_sync_vlm_or_side_inputs(self, scheduler_output):
             return False
         if getattr(self.sequence_buffer, "bad_words_token_ids", None):
             # Bad-word masks match against the host token history, whose last slot may still hold a placeholder.
             return False
+        sb = self.sequence_buffer
+        if getattr(sb, "no_penalties", False) and (
+            (
+                frequency_penalties_cpu is getattr(self, "_window_frequency_penalties_cpu", None)
+                and presence_penalties_cpu is getattr(self, "_window_presence_penalties_cpu", None)
+                and repetition_penalties_cpu is getattr(self, "_window_repetition_penalties_cpu", None)
+            )
+            or (
+                frequency_penalties_cpu is getattr(sb, "frequency_penalties", None)
+                and presence_penalties_cpu is getattr(sb, "presence_penalties", None)
+                and repetition_penalties_cpu is getattr(sb, "repetition_penalties", None)
+            )
+        ):
+            return True
         if bool(np.any(frequency_penalties_cpu != 0.0)):
             return False
         if bool(np.any(presence_penalties_cpu != 0.0)):
@@ -3206,13 +3360,70 @@ class eSurgeRunner:
         Returning ``None`` means the caller must use the old path and repair CPU
         state before building/launching the next step.
         """
+        use_spmd_dp = self._uses_spmd_dp()
+        # Fast steady-state single-window non-DP dense-prefix check: skips building the
+        # per-request dict and scalar NumPy indexing loops on every decode step.
+        n_win_reqs = len(req_ids_window)
+        if not use_spmd_dp and n_win_reqs > 0 and len(pre_results.windows) == 1:
+            win0 = pre_results.windows[0]
+            if (
+                len(win0.req_ids) == n_win_reqs
+                and len(win0.valid_mask) == n_win_reqs
+                and len(win0.row_positions) == n_win_reqs
+                and req_ids_window == win0.req_ids
+                and all(win0.valid_mask)
+                and all(int(s) == 1 for s in scheduled_list)
+                and all(int(rp) == i for i, rp in enumerate(win0.row_positions))
+            ):
+                g_rows = window_row_indices[:n_win_reqs]
+                if bool(
+                    np.array_equal(
+                        self.sequence_buffer.num_computed_tokens[g_rows],
+                        self.sequence_buffer.num_tokens_no_spec[g_rows] - 1,
+                    )
+                ):
+                    max_handoff = int(getattr(self.executor_manager, "max_num_reqs", n_win_reqs) or n_win_reqs)
+                    if n_win_reqs > max_handoff:
+                        return None
+                    count = self._get_handoff_scalar(n_win_reqs)
+                    offset = self._get_handoff_scalar(0)
+                    first_handoff_src = (
+                        win0.device_handoff_token_ids
+                        if win0.device_handoff_token_ids is not None
+                        else win0.sampled_token_ids
+                    )
+                    input_positions = self._get_handoff_positions(max_handoff)
+                    src_len = int(first_handoff_src.shape[0])
+                    if src_len >= max_handoff:
+                        token_ids = first_handoff_src[:max_handoff] if src_len > max_handoff else first_handoff_src
+                    else:
+                        take_fn = (
+                            _take_handoff_tokens_fast
+                            if _take_handoff_tokens is _DEFAULT_TAKE_HANDOFF_TOKENS
+                            else _take_handoff_tokens
+                        )
+                        token_ids = take_fn(first_handoff_src, input_positions)
+                        sharding = self.executor_manager._empty_sharding
+                        tok_sh = getattr(token_ids, "sharding", None)
+                        if tok_sh is not sharding and tok_sh != sharding:
+                            token_ids = jax.device_put(token_ids, sharding)
+                    return DeviceInputTokenHandoff(
+                        input_positions=input_positions,
+                        token_ids=token_ids,
+                        count=count,
+                        offset=offset,
+                    )
+
         sampled_by_req: dict[str, tuple[int, jax.Array, int]] = {}
         for window_idx, window in enumerate(pre_results.windows):
             for row_pos, req_id, is_valid in zip(window.row_positions, window.req_ids, window.valid_mask, strict=False):
                 if is_valid:
-                    sampled_by_req[str(req_id)] = (window_idx, window.sampled_token_ids, int(row_pos))
+                    sampled_by_req[req_id if type(req_id) is str else str(req_id)] = (
+                        window_idx,
+                        window.sampled_token_ids,
+                        int(row_pos),
+                    )
 
-        use_spmd_dp = self._uses_spmd_dp()
         if use_spmd_dp:
             dp_size = max(1, int(getattr(self.metadata, "data_parallel_size", 1) or 1))
             if int(num_tokens_static) % dp_size != 0:
@@ -3231,6 +3442,10 @@ class eSurgeRunner:
         patch_positions: list[int] = []
         patch_token_sources: list[tuple[jax.Array, int]] = []
         patch_sources: list[tuple[int, int]] = []
+        dense_prefix_ok = True
+        dense_positions_ok = True
+        dense_window_idx = -1
+        single_window_idx = -2
         flat_offset = 0
         for local_row, rid in enumerate(req_ids_window):
             scheduled = int(scheduled_list[local_row])
@@ -3253,7 +3468,7 @@ class eSurgeRunner:
 
             # Only a request the previous step sampled for has a placeholder, at its last token. Every other row, such
             # as a prefill chunk (the final one ends on a real prompt token), feeds host tokens unpatched.
-            sampled = sampled_by_req.get(str(rid))
+            sampled = sampled_by_req.get(rid if type(rid) is str else str(rid))
             start_tok = int(self.sequence_buffer.num_computed_tokens[global_row])
             placeholder_pos = int(self.sequence_buffer.num_tokens_no_spec[global_row]) - 1
             touches_placeholder = sampled is not None and start_tok <= placeholder_pos < start_tok + scheduled
@@ -3266,7 +3481,20 @@ class eSurgeRunner:
                 return None
 
             sampled_window_idx, sampled_tokens, sampled_row_pos = sampled
-            patch_positions.append(packed_row_offset + (placeholder_pos - start_tok))
+            patch_idx = len(patch_positions)
+            patch_pos = packed_row_offset + (placeholder_pos - start_tok)
+            if dense_positions_ok and patch_pos != patch_idx:
+                dense_positions_ok = False
+            if single_window_idx == -2:
+                single_window_idx = sampled_window_idx
+            elif single_window_idx != sampled_window_idx:
+                single_window_idx = -1
+            if dense_prefix_ok:
+                if patch_idx == 0:
+                    dense_window_idx = sampled_window_idx
+                if patch_pos != patch_idx or sampled_window_idx != dense_window_idx or sampled_row_pos != patch_idx:
+                    dense_prefix_ok = False
+            patch_positions.append(patch_pos)
             patch_token_sources.append((sampled_tokens, sampled_row_pos))
             patch_sources.append((sampled_window_idx, sampled_row_pos))
             if use_spmd_dp:
@@ -3288,38 +3516,80 @@ class eSurgeRunner:
             if first_win.device_handoff_token_ids is not None
             else first_win.sampled_token_ids
         )
-        fast_dense_handoff = (
-            patch_positions == list(range(len(patch_positions)))
-            and patch_sources == [(patch_sources[0][0], idx) for idx in range(len(patch_sources))]
-            and int(first_handoff_src.shape[0]) >= max_handoff
-        )
+        fast_dense_handoff = dense_prefix_ok and int(first_handoff_src.shape[0]) >= max_handoff
         if fast_dense_handoff:
             input_positions = self._get_handoff_positions(max_handoff)
             token_ids = (
                 first_handoff_src[:max_handoff] if int(first_handoff_src.shape[0]) > max_handoff else first_handoff_src
             )
+        elif dense_prefix_ok:
+            # Dense prefix whose sampled_token_ids vector is shorter than max_handoff
+            # (e.g. stochastic decode when padded_num_reqs < max_num_reqs): reuse the
+            # cached [0..max_handoff-1] device vector with _take_handoff_tokens
+            # (mode="fill", fill_value=0, already pre-warmed) for zero H2D transfers.
+            input_positions = self._get_handoff_positions(max_handoff)
+            take_fn = (
+                _take_handoff_tokens_fast
+                if _take_handoff_tokens is _DEFAULT_TAKE_HANDOFF_TOKENS
+                else _take_handoff_tokens
+            )
+            token_ids = take_fn(first_handoff_src, input_positions)
+            sharding = self.executor_manager._empty_sharding
+            tok_sh = getattr(token_ids, "sharding", None)
+            if tok_sh is not sharding and tok_sh != sharding:
+                token_ids = jax.device_put(token_ids, sharding)
         else:
             # One gather per row window for every patched row, with its row index built on the host: indexing each
             # request's sampled token separately launched one device program per row (one per request under
             # rank-major DP, whose positions are never the dense prefix above), each coordinated across every host
             # of the mesh. A window's gather yields 0 on the rows other windows own, so the sum is each row's token.
-            window_ids = sorted({window_idx for window_idx, _ in patch_sources})
-            parts = [pre_results.windows[window_idx].sampled_token_ids for window_idx in window_ids]
-            rows_by_window = []
-            for window_idx, part in zip(window_ids, parts, strict=True):
-                rows_np = np.full((max_handoff,), int(part.shape[0]), dtype=np.int32)
-                for i, (source_window, row_pos) in enumerate(patch_sources):
-                    if source_window == window_idx:
-                        rows_np[i] = row_pos
-                rows_by_window.append(rows_np)
-            input_positions_np = np.zeros((max_handoff,), dtype=np.int32)
-            input_positions_np[: len(patch_positions)] = patch_positions
             sharding = self.executor_manager._empty_sharding
-            input_positions, *rows = put_host_payload(
-                (input_positions_np, *rows_by_window),
-                sharding,
-                host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
-            )
+            host_replicated = getattr(self, "host_payloads_replicated", None)
+            if single_window_idx >= 0:
+                part = pre_results.windows[single_window_idx].sampled_token_ids
+                parts = [part]
+                rows_np = np.full((max_handoff,), int(part.shape[0]), dtype=np.int32)
+                for i, (_source_window, row_pos) in enumerate(patch_sources):
+                    rows_np[i] = row_pos
+                rows_by_window = [rows_np]
+            else:
+                window_ids = sorted({window_idx for window_idx, _ in patch_sources})
+                parts = [pre_results.windows[window_idx].sampled_token_ids for window_idx in window_ids]
+                rows_by_window = []
+                for window_idx, part in zip(window_ids, parts, strict=True):
+                    rows_np = np.full((max_handoff,), int(part.shape[0]), dtype=np.int32)
+                    for i, (source_window, row_pos) in enumerate(patch_sources):
+                        if source_window == window_idx:
+                            rows_np[i] = row_pos
+                    rows_by_window.append(rows_np)
+            if dense_positions_ok:
+                # Reordered/condensed decode rows still occupy contiguous [0..n-1] token slots:
+                # reuse the cached [0..max_handoff-1] device vector and skip transferring input_positions.
+                input_positions = self._get_handoff_positions(max_handoff)
+                if len(rows_by_window) == 1:
+                    rows = [
+                        put_host_payload(
+                            rows_by_window[0],
+                            sharding,
+                            host_payloads_replicated=host_replicated,
+                        )
+                    ]
+                else:
+                    rows = list(
+                        put_host_payload(
+                            tuple(rows_by_window),
+                            sharding,
+                            host_payloads_replicated=host_replicated,
+                        )
+                    )
+            else:
+                input_positions_np = np.zeros((max_handoff,), dtype=np.int32)
+                input_positions_np[: len(patch_positions)] = patch_positions
+                input_positions, *rows = put_host_payload(
+                    (input_positions_np, *rows_by_window),
+                    sharding,
+                    host_payloads_replicated=host_replicated,
+                )
             token_ids = gather_handoff_tokens(parts, rows, sharding)
         return DeviceInputTokenHandoff(input_positions=input_positions, token_ids=token_ids, count=count, offset=offset)
 
@@ -3376,10 +3646,10 @@ class eSurgeRunner:
             sequence buffer, and appends placeholder (0) to output_token_ids.
         """
         placeholder_req_id_to_index: dict[str, int] = {}
-        discard_set = set(discard_sampled_tokens_req_indices)
+        discard_set = set(discard_sampled_tokens_req_indices) if discard_sampled_tokens_req_indices else None
 
         for out_idx, seq_row_idx, req_state, placeholder_idx in request_seq_lens:
-            if out_idx in discard_set:
+            if discard_set is not None and out_idx in discard_set:
                 continue
 
             # Honor the placeholder position recorded at schedule time
@@ -3399,7 +3669,7 @@ class eSurgeRunner:
             self.sequence_buffer.num_tokens[seq_row_idx] = end_idx
 
             # Add placeholder (0) to output
-            req_state.output_token_ids.extend([0])
+            req_state.output_token_ids.append(0)
             placeholder_req_id_to_index[req_state.req_id] = seq_row_idx
 
         return placeholder_req_id_to_index
@@ -3779,6 +4049,14 @@ class eSurgeRunner:
             The window rows' :class:`SamplingConstraints`, or ``None`` when no request in the window carries one.
             Tokens outside the vocabulary are dropped.
         """
+        sb = getattr(self, "sequence_buffer", None)
+        if (
+            sb is not None
+            and hasattr(sb, "sampling_constraints_reqs")
+            and not sb.sampling_constraints_reqs
+            and len(sb.req_id_to_index) == len(self.requests)
+        ):
+            return None
         vocab: int | None = None
         bias: list[tuple[int, int, float]] = []
         restricted: list[int] = []
@@ -3867,7 +4145,10 @@ class eSurgeRunner:
         if self.drafter is not None and return_async_output and not self._can_defer_spec_step(scheduler_output):
             return_async_output = False
         updating_states_time = time.time() - updating_states_start
-        step_prefill_tokens, step_decode_tokens = self._phase_token_split(scheduler_output)
+        metrics_collector_active = get_metrics_collector() is not None
+        step_prefill_tokens, step_decode_tokens = (
+            self._phase_token_split(scheduler_output) if metrics_collector_active else (0, 0)
+        )
 
         # Apply previous async results if available. For safe PP decode windows,
         # this repair is delayed until after the next device dispatch is queued:
@@ -3886,6 +4167,7 @@ class eSurgeRunner:
             else:
                 self._reorder_decode_first_per_shard(scheduler_output, dp_size)
 
+        recurrent_sync_time = 0.0
         if self.sequence_buffer.layout_version != layout_version_before:
             self.executor_manager.invalidate_sampler_penalty_state(
                 self.sequence_buffer.token_ids,
@@ -3893,10 +4175,12 @@ class eSurgeRunner:
             )
             # Keep the plain-recurrent conv/GDR/SSM device state (indexed by
             # physical buffer row) in lockstep with condense/reorder row moves.
+            rec_sync_start = time.time()
             self._sync_recurrent_rows(
                 prev_recurrent_row_owner,
                 set(scheduler_output.finished_req_ids) | set(scheduler_output.preempted_req_ids),
             )
+            recurrent_sync_time += time.time() - rec_sync_start
         if self.drafter is not None:
             self._spec_recorded_this_step = False
             self.spec.last_spec_emitted = None
@@ -3905,7 +4189,9 @@ class eSurgeRunner:
             # Rows are final for this step: rewrite the sampler's device token counts of penalised speculative
             # requests that now take the plain sampler path (their counts drift during verify steps).
             self.spec.sync_penalty_counts(scheduler_output)
+        rec_restore_start = time.time()
         self._apply_recurrent_snapshot_restores(scheduler_output)
+        recurrent_sync_time += time.time() - rec_restore_start
 
         if not scheduler_output.total_num_scheduled_tokens:
             if pending_pre_async_results is not None and pre_async_repair_pending:
@@ -3931,7 +4217,10 @@ class eSurgeRunner:
             and bool(scheduler_output.async_scheduling)
             and self.can_dispatch_next_before_async_drain(scheduler_output)
         )
-        needs_async_output = return_async_output or can_defer_async_output
+        # Always use the non-blocking copy_to_host_async + single-sync drain path
+        # when no speculative drafter is attached: skips the extra _mask_greedy_tokens
+        # kernel and collapses 3 host syncs into 1 D2H transfer even on sync steps.
+        needs_async_output = return_async_output or can_defer_async_output or self.drafter is None
         if self.drafter is not None and return_async_output and not callable(getattr(self.drafter, "spec_step", None)):
             raise ValueError("This drafter requires synchronous scheduling because it has no spec_step program.")
         if self.drafter is not None:
@@ -3952,6 +4241,8 @@ class eSurgeRunner:
         total_post_proc_time = 0.0
 
         req_ids_all: list[str] = []
+        req_id_to_row_index: dict[str, int] = {}
+        req_id_to_out_index: dict[str, int] = {}
         sampled_token_ids_all: list[list[int]] = []
         # Output index -> tokens of a verify row the host settled this step (accepted drafts plus one). Their buffer
         # rows and output lists are already final, so a deferred output reports them verbatim and skips placeholders.
@@ -3961,7 +4252,13 @@ class eSurgeRunner:
         hidden_states_by_req: dict[str, typing.Any] | None = {} if self.drafter is not None else None
         token_logprobs: dict[str, float] = {}
         logprob_payloads: dict[str, tuple[typing.Any, typing.Any, typing.Any]] = {}
-        requested_logprobs = {rid for rid, state in self.requests.items() if state.sampling_params.logprobs is not None}
+        _sb = self.sequence_buffer
+        if hasattr(_sb, "num_logprobs") and not _sb.num_logprobs and len(_sb.req_id_to_index) == len(self.requests):
+            requested_logprobs: set[str] = set()
+        else:
+            requested_logprobs = {
+                rid for rid, state in self.requests.items() if state.sampling_params.logprobs is not None
+            }
         async_windows: list[AsyncWindowResult] = []
         sync_finalize_entries: list[tuple[CachedRequestState | None, int | None, int | None]] = []
 
@@ -4092,8 +4389,9 @@ class eSurgeRunner:
                 start_index = next_start_index
                 continue
 
-            original_scheduled_list = [int(n) for n in scheduled_list]
-            model_scheduled_list = list(original_scheduled_list)
+            model_scheduled_list = (
+                scheduled_list if all(type(n) is int for n in scheduled_list) else [int(n) for n in scheduled_list]
+            )
             total_scheduled = sum(model_scheduled_list)
             token_bucket_target = total_scheduled
             if self._uses_spmd_dp():
@@ -4110,11 +4408,7 @@ class eSurgeRunner:
             # This determines which compiled function to use
             current_bucket = self._get_current_bucket(num_reqs)
             padded_num_reqs = current_bucket  # Use bucket size for compilation lookup
-            num_tokens_static = int(
-                self.window_planner.get_token_bucket(
-                    token_bucket_target, active_buckets=self.num_tokens_paddings, request_bucket=padded_num_reqs
-                )
-            )
+            num_tokens_static = self._select_token_bucket(token_bucket_target, padded_num_reqs)
 
             scheduled_full_cpu = self._scheduled_full_cpu
             active_mask_full_cpu = self._active_mask_full_cpu
@@ -4129,34 +4423,49 @@ class eSurgeRunner:
                 # Packed view of the per-request target lengths for the current window.
                 # Avoid per-step dict lookups; SequenceBuffer keeps this aligned with its ordering.
                 req_num_tokens_np.fill(0)
-                req_num_tokens_np[:num_reqs] = self.sequence_buffer.num_tokens[window_row_indices]
+                if not packed_window_rows:
+                    req_num_tokens_np[:num_reqs] = self.sequence_buffer.num_tokens[start_index : start_index + num_reqs]
+                else:
+                    req_num_tokens_np[:num_reqs] = self.sequence_buffer.num_tokens[window_row_indices]
 
+                has_no_holes = None not in req_ids_window
                 active_mask_full_cpu = self._active_mask_full_cpu
                 active_mask_full_cpu.fill(False)
-                for i, rid in enumerate(req_ids_window):
-                    if rid is not None:
-                        active_mask_full_cpu[i] = True
+                if has_no_holes:
+                    active_mask_full_cpu[:num_reqs] = True
+                else:
+                    for i, rid in enumerate(req_ids_window):
+                        if rid is not None:
+                            active_mask_full_cpu[i] = True
 
                 window_row_indices_cpu.fill(0)
                 window_row_indices_cpu[:num_reqs] = window_row_indices
 
                 recurrent_slot_indices_cpu.fill(0)
-                for row_pos, rid in enumerate(req_ids_window):
-                    if rid is None:
-                        continue
-                    slot = self._recurrent_slot_by_req.get(str(rid))
-                    if slot is None:
-                        if self._uses_spmd_dp():
-                            rank = self._request_dp_rank_by_req.get(str(rid))
-                            if rank is None:
-                                rows_per_rank = self._recurrent_rows_per_dp_rank()
-                                rank = min(max(int(window_row_indices[row_pos]), 0) // rows_per_rank, dp_size - 1)
-                            slot = self._assign_recurrent_slot(str(rid), int(rank))
-                        elif self.slot_pool.is_enabled():
-                            slot = self._assign_recurrent_slot(str(rid), None)
-                        else:
-                            slot = int(window_row_indices[row_pos])
-                    recurrent_slot_indices_cpu[row_pos] = int(slot)
+                if (
+                    not self._uses_spmd_dp()
+                    and not self.slot_pool.is_enabled()
+                    and not self._recurrent_slot_by_req
+                    and has_no_holes
+                ):
+                    recurrent_slot_indices_cpu[:num_reqs] = window_row_indices
+                else:
+                    for row_pos, rid in enumerate(req_ids_window):
+                        if rid is None:
+                            continue
+                        slot = self._recurrent_slot_by_req.get(str(rid))
+                        if slot is None:
+                            if self._uses_spmd_dp():
+                                rank = self._request_dp_rank_by_req.get(str(rid))
+                                if rank is None:
+                                    rows_per_rank = self._recurrent_rows_per_dp_rank()
+                                    rank = min(max(int(window_row_indices[row_pos]), 0) // rows_per_rank, dp_size - 1)
+                                slot = self._assign_recurrent_slot(str(rid), int(rank))
+                            elif self.slot_pool.is_enabled():
+                                slot = self._assign_recurrent_slot(str(rid), None)
+                            else:
+                                slot = int(window_row_indices[row_pos])
+                        recurrent_slot_indices_cpu[row_pos] = int(slot)
 
                 if host_payload_broadcast_needed(self.host_payloads_replicated):
                     req_num_tokens_np = multihost_utils.broadcast_one_to_all(req_num_tokens_np)
@@ -4377,7 +4686,7 @@ class eSurgeRunner:
             # Built after the async repair above so host token history is final; ``None`` for models that do not
             # declare ``esurge_side_input_specs``.
             model_side_inputs_cpu = None
-            if model_has_side_inputs(self.model):
+            if self._model_has_side_inputs_cached():
                 model_side_inputs_cpu = self._build_model_side_inputs(
                     req_ids_window=req_ids_window,
                     scheduled_list=model_scheduled_list,
@@ -4504,7 +4813,9 @@ class eSurgeRunner:
                 device_token_handoff=device_token_handoff,
                 spec_window_handoff=self._spec_window_handoff_for(scheduler_output, req_ids_window),
                 wait_for_outputs=not needs_async_output,
+                return_valid_mask=False,
                 model_side_inputs_cpu=model_side_inputs_cpu,
+                no_penalties_hint=self._has_default_sampling_penalties(),
             )
             if self.spec_decode_recurrent_candidates:
                 self._spec_recurrent_commit_cpu.fill(0)
@@ -4537,160 +4848,171 @@ class eSurgeRunner:
             total_exec_enqueue_time += float(window_metrics.get("exec_enqueue_time", 0.0))
             total_exec_wait_time += float(window_metrics.get("exec_wait_time", 0.0))
             total_sampler_wait_time += float(window_metrics.get("sampler_wait_time", 0.0))
-            total_pp_stage_dispatch_time += float(window_metrics.get("pp_stage_dispatch_time", 0.0))
-            total_pp_queue_wait_time += float(window_metrics.get("pp_queue_wait_time", 0.0))
-            total_pp_stage_launches += int(window_metrics.get("pp_stage_launches", 0))
-            total_pp_stage_compute_time += float(window_metrics.get("pp_stage_compute_time", 0.0))
-            total_pp_stage_max_time = max(
-                total_pp_stage_max_time,
-                float(window_metrics.get("pp_stage_max_time", 0.0)),
-            )
-            total_pp_prepare_time += float(window_metrics.get("pp_prepare_time", 0.0))
-            total_pp_submit_time += float(window_metrics.get("pp_submit_time", 0.0))
-            total_pp_assemble_time += float(window_metrics.get("pp_assemble_time", 0.0))
-            total_pp_backbone_time += float(window_metrics.get("pp_backbone_time", 0.0))
-            total_pp_combine_time += float(window_metrics.get("pp_combine_time", 0.0))
-            total_pp_lm_head_time += float(window_metrics.get("pp_lm_head_time", 0.0))
-            total_pp_sampler_enqueue_time += float(window_metrics.get("pp_sampler_enqueue_time", 0.0))
-            total_pp_microbatch_scratch_time += float(window_metrics.get("pp_microbatch_scratch_time", 0.0))
-            total_pp_microbatch_metadata_time += float(window_metrics.get("pp_microbatch_metadata_time", 0.0))
-            total_pp_microbatch_handoff_time += float(window_metrics.get("pp_microbatch_handoff_time", 0.0))
-            total_pp_sampler_window_time += float(window_metrics.get("pp_sampler_window_time", 0.0))
-            total_pp_ensure_variants_time += float(window_metrics.get("pp_ensure_variants_time", 0.0))
-            for stage_idx in range(8):
-                key = f"pp_stage_{stage_idx}_time"
-                if key in window_metrics:
-                    pp_stage_times_by_index[stage_idx] = pp_stage_times_by_index.get(stage_idx, 0.0) + float(
-                        window_metrics[key]
-                    )
-                submit_key = f"pp_stage_{stage_idx}_submit_time"
-                if submit_key in window_metrics:
-                    pp_stage_submit_times_by_index[stage_idx] = pp_stage_submit_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[submit_key])
-                assemble_key = f"pp_stage_{stage_idx}_assemble_time"
-                if assemble_key in window_metrics:
-                    pp_stage_assemble_times_by_index[stage_idx] = pp_stage_assemble_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[assemble_key])
-                execute_key = f"pp_stage_{stage_idx}_execute_time"
-                if execute_key in window_metrics:
-                    pp_stage_execute_times_by_index[stage_idx] = pp_stage_execute_times_by_index.get(
-                        stage_idx, 0.0
-                    ) + float(window_metrics[execute_key])
+            if getattr(self, "pipeline_plan", None) is not None and self.pipeline_plan.is_enabled:
+                total_pp_stage_dispatch_time += float(window_metrics.get("pp_stage_dispatch_time", 0.0))
+                total_pp_queue_wait_time += float(window_metrics.get("pp_queue_wait_time", 0.0))
+                total_pp_stage_launches += int(window_metrics.get("pp_stage_launches", 0))
+                total_pp_stage_compute_time += float(window_metrics.get("pp_stage_compute_time", 0.0))
+                total_pp_stage_max_time = max(
+                    total_pp_stage_max_time,
+                    float(window_metrics.get("pp_stage_max_time", 0.0)),
+                )
+                total_pp_prepare_time += float(window_metrics.get("pp_prepare_time", 0.0))
+                total_pp_submit_time += float(window_metrics.get("pp_submit_time", 0.0))
+                total_pp_assemble_time += float(window_metrics.get("pp_assemble_time", 0.0))
+                total_pp_backbone_time += float(window_metrics.get("pp_backbone_time", 0.0))
+                total_pp_combine_time += float(window_metrics.get("pp_combine_time", 0.0))
+                total_pp_lm_head_time += float(window_metrics.get("pp_lm_head_time", 0.0))
+                total_pp_sampler_enqueue_time += float(window_metrics.get("pp_sampler_enqueue_time", 0.0))
+                total_pp_microbatch_scratch_time += float(window_metrics.get("pp_microbatch_scratch_time", 0.0))
+                total_pp_microbatch_metadata_time += float(window_metrics.get("pp_microbatch_metadata_time", 0.0))
+                total_pp_microbatch_handoff_time += float(window_metrics.get("pp_microbatch_handoff_time", 0.0))
+                total_pp_sampler_window_time += float(window_metrics.get("pp_sampler_window_time", 0.0))
+                total_pp_ensure_variants_time += float(window_metrics.get("pp_ensure_variants_time", 0.0))
+                for stage_idx in range(8):
+                    key = f"pp_stage_{stage_idx}_time"
+                    if key in window_metrics:
+                        pp_stage_times_by_index[stage_idx] = pp_stage_times_by_index.get(stage_idx, 0.0) + float(
+                            window_metrics[key]
+                        )
+                    submit_key = f"pp_stage_{stage_idx}_submit_time"
+                    if submit_key in window_metrics:
+                        pp_stage_submit_times_by_index[stage_idx] = pp_stage_submit_times_by_index.get(
+                            stage_idx, 0.0
+                        ) + float(window_metrics[submit_key])
+                    assemble_key = f"pp_stage_{stage_idx}_assemble_time"
+                    if assemble_key in window_metrics:
+                        pp_stage_assemble_times_by_index[stage_idx] = pp_stage_assemble_times_by_index.get(
+                            stage_idx, 0.0
+                        ) + float(window_metrics[assemble_key])
+                    execute_key = f"pp_stage_{stage_idx}_execute_time"
+                    if execute_key in window_metrics:
+                        pp_stage_execute_times_by_index[stage_idx] = pp_stage_execute_times_by_index.get(
+                            stage_idx, 0.0
+                        ) + float(window_metrics[execute_key])
             token_buckets_used.add(int(window_metrics.get("token_bucket", num_tokens_static)))
             req_buckets_used.add(int(window_metrics.get("padded_num_reqs", padded_num_reqs)))
 
             up_wtime = time.time()
+            need_window_entries = bool(
+                requested_logprobs or self.enable_sampler_metrics or not needs_async_output or self.drafter is not None
+            )
             window_entries: list[tuple[int, str, CachedRequestState | None, int | None, int | None, bool]] = []
+            row_positions: list[int] = []
+            win_req_ids: list[str] = []
+            win_valid_mask: list[bool] = []
+            requests_get = self.requests.get
+            req_id_to_index_get = self.sequence_buffer.req_id_to_index.get
+            target_lens = (
+                self.sequence_buffer.num_tokens[start_index : start_index + num_reqs].tolist()
+                if not packed_window_rows
+                else self.sequence_buffer.num_tokens[window_row_indices].tolist()
+            )
+            async_sched = bool(scheduler_output.async_scheduling)
             for i, rid in enumerate(req_ids_window):
                 if rid is None:
                     continue
 
                 out_idx = len(req_ids_all)
                 req_ids_all.append(rid)
+                req_id_to_out_index[rid] = out_idx
 
-                req_state = self.requests.get(rid)
-                req_idx = self.sequence_buffer.req_id_to_index.get(rid) if req_state is not None else None
+                req_state = requests_get(rid)
+                req_idx = req_id_to_index_get(rid)
+                if req_idx is not None:
+                    req_id_to_row_index[rid] = int(req_idx)
                 seq_len: int | None = None
                 is_valid = False
 
                 if req_state is not None:
-                    seq_len = req_state.num_computed_tokens + scheduler_output.num_scheduled_tokens.get(rid, 0)
-                    global_row_index = int(window_row_indices[i])
-                    target_len = int(self.sequence_buffer.num_tokens[global_row_index])
-                    is_valid = int(scheduled_list[i]) > 0 and seq_len >= target_len
+                    sched_tok = model_scheduled_list[i]
+                    seq_len = req_state.num_computed_tokens + sched_tok
+                    is_valid = sched_tok > 0 and seq_len >= target_lens[i]
 
-                window_entries.append((i, rid, req_state, req_idx, seq_len, is_valid))
+                if need_window_entries:
+                    window_entries.append(
+                        (i, rid, req_state, req_idx if req_state is not None else None, seq_len, is_valid)
+                    )
+                if needs_async_output:
+                    row_positions.append(i)
+                    win_req_ids.append(rid)
+                    win_valid_mask.append(is_valid)
 
-                if scheduler_output.async_scheduling:
+                if async_sched:
                     if is_valid:
                         if req_state is None or req_idx is None or seq_len is None:
                             raise RuntimeError(f"Missing runner state for async request {rid!r}")
-                        # The token sampled by this step lands right after the tokens
-                        # computed in this step: ``num_computed_tokens + scheduled``
-                        # (== ``seq_len``). ``num_tokens_no_spec`` is only maintained
-                        # by the async placeholder path itself, so it goes stale one
-                        # slot behind whenever the previous step for this request was
-                        # finalized synchronously (e.g. the prefill step). Using the
-                        # stale counter made the next async finalize overwrite the
-                        # previous token and left the real append slot as a 0
-                        # placeholder that was then fed back into the model.
                         placeholder_idx = int(seq_len)
                         request_seq_lens.append((out_idx, req_idx, req_state, placeholder_idx))
                     else:
                         discard_sampled_tokens_req_indices.append(out_idx)
-                elif return_async_output:
-                    sync_finalize_entries.append((req_state, req_idx, seq_len))
+                elif needs_async_output:
+                    sync_finalize_entries.append((req_state, req_idx if req_state is not None else None, seq_len))
 
             window_metric_scores = None
-            if (
-                _logits is not None
-                and (requested_logprobs or self.enable_sampler_metrics)
-                and getattr(self.executor_manager, "last_logits_layout", "requests") == "tokens"
-            ):
-                _last_bm = getattr(self.executor_manager, "last_batch_metadata", None)
-                if _last_bm is not None:
-                    _logits_idx = _last_bm.logits_indices[: int(padded_num_reqs)]
-                    _logits = _logits[_logits_idx]
-            use_batched_scoring = (
-                "_score_output_row" not in self.__dict__
-                and type(self)._score_output_row is eSurgeRunner._score_output_row
-            )
-            if use_batched_scoring:
-                window_payloads, window_metric_scores = self._score_output_window(
-                    logits=_logits,
-                    sampled_tokens=out_tokens_win,
-                    token_ids_window_cpu=token_ids_window_cpu,
-                    window_entries=window_entries,
-                    requested_logprobs=requested_logprobs,
-                    sampling_constraints=sampling_constraints,
-                    padded_num_reqs=int(padded_num_reqs),
+            if requested_logprobs or self.enable_sampler_metrics:
+                if _logits is not None and getattr(self.executor_manager, "last_logits_layout", "requests") == "tokens":
+                    _last_bm = getattr(self.executor_manager, "last_batch_metadata", None)
+                    if _last_bm is not None:
+                        _logits_idx = _last_bm.logits_indices[: int(padded_num_reqs)]
+                        _logits = _logits[_logits_idx]
+                use_batched_scoring = (
+                    "_score_output_row" not in self.__dict__
+                    and type(self)._score_output_row is eSurgeRunner._score_output_row
                 )
-                if window_payloads:
-                    logprob_payloads.update(window_payloads)
-            else:
-                _logits_sharding = getattr(_logits, "sharding", None)
-                _metric_sharding = (
-                    jax.sharding.NamedSharding(_logits_sharding.mesh, jax.sharding.PartitionSpec())
-                    if isinstance(_logits_sharding, jax.sharding.NamedSharding)
-                    else None
-                )
-                for row_pos, rid, req_state, _req_idx, seq_len, is_valid in window_entries:
-                    if not is_valid or req_state is None:
-                        continue
-                    if rid not in requested_logprobs and not self.enable_sampler_metrics:
-                        continue
-                    payload = self._score_output_row(
-                        logits=_logits[row_pos : row_pos + 1],
-                        sampled_tokens=out_tokens_win[row_pos : row_pos + 1],
-                        history=token_ids_window_cpu[row_pos],
-                        seq_len=int(seq_len),
-                        sampling_params=req_state.sampling_params,
+                if use_batched_scoring:
+                    window_payloads, window_metric_scores = self._score_output_window(
+                        logits=_logits,
+                        sampled_tokens=out_tokens_win,
+                        token_ids_window_cpu=token_ids_window_cpu,
+                        window_entries=window_entries,
+                        requested_logprobs=requested_logprobs,
                         sampling_constraints=sampling_constraints,
-                        row_pos=int(row_pos),
+                        padded_num_reqs=int(padded_num_reqs),
                     )
-                    logprob_payloads[rid] = payload
-                    if self.enable_sampler_metrics:
-                        if window_metric_scores is None:
-                            zeros = np.zeros((padded_num_reqs,), dtype=np.float32)
-                            window_metric_scores = (
-                                put_host_payload(
-                                    zeros,
-                                    _metric_sharding,
-                                    host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+                    if window_payloads:
+                        logprob_payloads.update(window_payloads)
+                else:
+                    _logits_sharding = getattr(_logits, "sharding", None)
+                    _metric_sharding = (
+                        jax.sharding.NamedSharding(_logits_sharding.mesh, jax.sharding.PartitionSpec())
+                        if isinstance(_logits_sharding, jax.sharding.NamedSharding)
+                        else None
+                    )
+                    for row_pos, rid, req_state, _req_idx, seq_len, is_valid in window_entries:
+                        if not is_valid or req_state is None:
+                            continue
+                        if rid not in requested_logprobs and not self.enable_sampler_metrics:
+                            continue
+                        payload = self._score_output_row(
+                            logits=_logits[row_pos : row_pos + 1],
+                            sampled_tokens=out_tokens_win[row_pos : row_pos + 1],
+                            history=token_ids_window_cpu[row_pos],
+                            seq_len=int(seq_len),
+                            sampling_params=req_state.sampling_params,
+                            sampling_constraints=sampling_constraints,
+                            row_pos=int(row_pos),
+                        )
+                        logprob_payloads[rid] = payload
+                        if self.enable_sampler_metrics:
+                            if window_metric_scores is None:
+                                zeros = np.zeros((padded_num_reqs,), dtype=np.float32)
+                                window_metric_scores = (
+                                    put_host_payload(
+                                        zeros,
+                                        _metric_sharding,
+                                        host_payloads_replicated=getattr(self, "host_payloads_replicated", None),
+                                    )
+                                    if _metric_sharding is not None
+                                    else jnp.zeros((padded_num_reqs,), dtype=jnp.float32)
                                 )
-                                if _metric_sharding is not None
-                                else jnp.zeros((padded_num_reqs,), dtype=jnp.float32)
-                            )
-                        score_val = payload[1][0, 0]
-                        if _metric_sharding is not None and getattr(score_val, "sharding", None) != _metric_sharding:
-                            score_val = jax.device_put(score_val, _metric_sharding)
-                        window_metric_scores = window_metric_scores.at[row_pos].set(score_val)
+                            score_val = payload[1][0, 0]
+                            if _metric_sharding is not None and getattr(score_val, "sharding", None) != _metric_sharding:
+                                score_val = jax.device_put(score_val, _metric_sharding)
+                            window_metric_scores = window_metric_scores.at[row_pos].set(score_val)
 
             if needs_async_output:
                 copy_enqueue_start = time.time()
-                row_positions = [row_pos for row_pos, *_rest in window_entries]
                 out_tokens_len = int(out_tokens_win.shape[0])
                 handoff_dev = out_tokens_win if out_tokens_len >= int(self.max_num_reqs) else None
                 # Avoid launching a device slice program on a tiny 1 KB int32 token
@@ -4700,12 +5022,18 @@ class eSurgeRunner:
                 )
                 async_windows.append(
                     AsyncWindowResult(
-                        req_ids=[rid for _, rid, *_rest in window_entries],
+                        req_ids=win_req_ids,
                         row_positions=row_positions,
-                        sampled_token_ids=jax.copy_to_host_async(tokens_for_host),
-                        valid_mask=[is_valid for *_, is_valid in window_entries],
+                        sampled_token_ids=(
+                            jax.copy_to_host_async(tokens_for_host)
+                            if isinstance(tokens_for_host, jax.Array)
+                            else tokens_for_host
+                        ),
+                        valid_mask=win_valid_mask,
                         token_logprobs=(
-                            jax.copy_to_host_async(window_metric_scores) if window_metric_scores is not None else None
+                            jax.copy_to_host_async(window_metric_scores)
+                            if isinstance(window_metric_scores, jax.Array)
+                            else window_metric_scores
                         ),
                         device_handoff_token_ids=handoff_dev,
                     )
@@ -5709,7 +6037,9 @@ class eSurgeRunner:
         pre_async_repair_pending = False
         pending_pre_async_results = None
 
+        rec_save_start = time.time()
         self._apply_recurrent_snapshot_saves(scheduler_output)
+        recurrent_sync_time += time.time() - rec_save_start
 
         # Draft every collected greedy inline-MTP request in ONE batched pass over
         # the pooled MTP cache (``k`` batched forwards for the whole running batch,
@@ -5782,13 +6112,6 @@ class eSurgeRunner:
                 spec_token_ids_all[spec_idx] = next_drafts
             total_spec_draft_time += time.time() - draft_timer_start
 
-        req_id_to_row_index = {
-            rid: int(req_idx)
-            for rid in req_ids_all
-            if (req_idx := self.sequence_buffer.req_id_to_index.get(rid)) is not None
-        }
-        req_id_to_out_index = {rid: i for i, rid in enumerate(req_ids_all)}
-
         if not self._spec_recorded_this_step:
             self._record_plain_spec_out(async_windows)
 
@@ -5839,8 +6162,12 @@ class eSurgeRunner:
                     if not sampled_ids or req_state is None or seq_len is None:
                         continue
                     tid = int(sampled_ids[-1])
-                    if req_idx is not None and 0 <= seq_len < self.max_model_len:
-                        self.sequence_buffer.token_ids[req_idx, seq_len] = tid
+                    if req_idx is not None:
+                        if 0 <= seq_len < self.max_model_len:
+                            self.sequence_buffer.token_ids[req_idx, seq_len] = tid
+                        known_len_now = min(int(seq_len) + 1, self.max_model_len)
+                        self.sequence_buffer.num_tokens_no_spec[req_idx] = known_len_now
+                        self.sequence_buffer.num_tokens[req_idx] = known_len_now
                     req_state.output_token_ids.append(tid)
 
             async_output = _AsyncExecutionHandle(
@@ -5970,6 +6297,7 @@ class eSurgeRunner:
 
         misc_time = total_time - (
             updating_states_time
+            + recurrent_sync_time
             + prev_async_time
             + total_runner_host_time
             + total_async_copy_enqueue_time
@@ -6027,6 +6355,7 @@ class eSurgeRunner:
                 "step_time": total_step_time,
                 "step_gap_time": step_gap_time,
                 "sync_time": updating_states_time,
+                "recurrent_sync_time": recurrent_sync_time,
                 "post_time": total_post_proc_time,
                 "spec_project_time": total_spec_project_time,
                 "spec_argmax_sync_time": total_spec_argmax_sync_time,
@@ -6057,112 +6386,113 @@ class eSurgeRunner:
             }
         )
 
-        prep_detail = ""
-        if (total_prep_host_time + total_prep_put_time + total_prep_extra_put_time) > 0:
-            prep_detail = (
-                f"(host={total_prep_host_time * 1e3:.2f}ms put={total_prep_put_time * 1e3:.2f}ms "
-                f"extra={total_prep_extra_put_time * 1e3:.2f}ms) "
-            )
-        if (
-            total_prep_batch_metadata_time
-            + total_prep_handoff_time
-            + total_prep_sampler_window_time
-            + total_prep_ensure_variants_time
-            + total_prep_pack_inputs_time
-        ) > 0:
-            prep_detail += (
-                f"(batch={total_prep_batch_metadata_time * 1e3:.2f}ms "
-                f"handoff={total_prep_handoff_time * 1e3:.2f}ms "
-                f"samplerwin={total_prep_sampler_window_time * 1e3:.2f}ms "
-                f"ensure={total_prep_ensure_variants_time * 1e3:.2f}ms "
-                f"pack={total_prep_pack_inputs_time * 1e3:.2f}ms) "
-            )
+        if self.log_it is not logger.debug or logger.isEnabledFor(logging.DEBUG):
+            prep_detail = ""
+            if (total_prep_host_time + total_prep_put_time + total_prep_extra_put_time) > 0:
+                prep_detail = (
+                    f"(host={total_prep_host_time * 1e3:.2f}ms put={total_prep_put_time * 1e3:.2f}ms "
+                    f"extra={total_prep_extra_put_time * 1e3:.2f}ms) "
+                )
+            if (
+                total_prep_batch_metadata_time
+                + total_prep_handoff_time
+                + total_prep_sampler_window_time
+                + total_prep_ensure_variants_time
+                + total_prep_pack_inputs_time
+            ) > 0:
+                prep_detail += (
+                    f"(batch={total_prep_batch_metadata_time * 1e3:.2f}ms "
+                    f"handoff={total_prep_handoff_time * 1e3:.2f}ms "
+                    f"samplerwin={total_prep_sampler_window_time * 1e3:.2f}ms "
+                    f"ensure={total_prep_ensure_variants_time * 1e3:.2f}ms "
+                    f"pack={total_prep_pack_inputs_time * 1e3:.2f}ms) "
+                )
 
-        queue_detail = (
-            f"q(run={int(getattr(scheduler_output, 'num_running_reqs', 0))},"
-            f"wait={int(getattr(scheduler_output, 'num_waiting_reqs', 0))},"
-            f"freep={getattr(scheduler_output, 'free_pages', '?')},"
-            f"budget={getattr(scheduler_output, 'token_budget_remaining', '?')}/"
-            f"{getattr(scheduler_output, 'token_budget_initial', '?')}) "
-        )
-        pp_detail = (
-            f"pp(stage={total_pp_stage_launches},dispatch={total_pp_stage_dispatch_time * 1e3:.2f}ms,"
-            f"queue={total_pp_queue_wait_time * 1e3:.2f}ms)"
-        )
-        if (
-            total_pp_prepare_time
-            + total_pp_submit_time
-            + total_pp_assemble_time
-            + total_pp_backbone_time
-            + total_pp_combine_time
-            + total_pp_lm_head_time
-            + total_pp_sampler_enqueue_time
-        ) > 0:
-            pp_detail += (
-                f" ppd(prep={total_pp_prepare_time * 1e3:.1f}ms,submit={total_pp_submit_time * 1e3:.1f}ms,"
-                f"asm={total_pp_assemble_time * 1e3:.1f}ms,bb={total_pp_backbone_time * 1e3:.1f}ms,"
-                f"comb={total_pp_combine_time * 1e3:.1f}ms,lm={total_pp_lm_head_time * 1e3:.1f}ms,"
-                f"sampq={total_pp_sampler_enqueue_time * 1e3:.1f}ms)"
-            )
-        if pp_stage_submit_times_by_index:
-            submit_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_submit_times_by_index.items())
-            )
-            pp_detail += f" pp_submit({submit_detail})"
-        if pp_stage_assemble_times_by_index or pp_stage_execute_times_by_index:
-            assemble_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_assemble_times_by_index.items())
-            )
-            execute_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_execute_times_by_index.items())
-            )
-            pp_detail += f" pp_split(asm=[{assemble_detail}],jit=[{execute_detail}])"
-        if (
-            total_pp_microbatch_scratch_time
-            + total_pp_microbatch_metadata_time
-            + total_pp_microbatch_handoff_time
-            + total_pp_sampler_window_time
-            + total_pp_ensure_variants_time
-        ) > 0:
-            pp_detail += (
-                f" ppmb(scratch={total_pp_microbatch_scratch_time * 1e3:.1f}ms,"
-                f"meta={total_pp_microbatch_metadata_time * 1e3:.1f}ms,"
-                f"handoff={total_pp_microbatch_handoff_time * 1e3:.1f}ms,"
-                f"samplerwin={total_pp_sampler_window_time * 1e3:.1f}ms,"
-                f"ensure={total_pp_ensure_variants_time * 1e3:.1f}ms)"
-            )
-        if total_pp_stage_compute_time > 0:
-            stage_detail = ",".join(
-                f"s{stage_idx}={stage_time * 1e3:.1f}ms"
-                for stage_idx, stage_time in sorted(pp_stage_times_by_index.items())
+            queue_detail = (
+                f"q(run={int(getattr(scheduler_output, 'num_running_reqs', 0))},"
+                f"wait={int(getattr(scheduler_output, 'num_waiting_reqs', 0))},"
+                f"freep={getattr(scheduler_output, 'free_pages', '?')},"
+                f"budget={getattr(scheduler_output, 'token_budget_remaining', '?')}/"
+                f"{getattr(scheduler_output, 'token_budget_initial', '?')}) "
             )
             pp_detail = (
-                f"pp(stage={total_pp_stage_launches},compute={total_pp_stage_compute_time * 1e3:.2f}ms,"
-                f"max={total_pp_stage_max_time * 1e3:.2f}ms" + (f",{stage_detail}" if stage_detail else "") + ")"
+                f"pp(stage={total_pp_stage_launches},dispatch={total_pp_stage_dispatch_time * 1e3:.2f}ms,"
+                f"queue={total_pp_queue_wait_time * 1e3:.2f}ms)"
             )
+            if (
+                total_pp_prepare_time
+                + total_pp_submit_time
+                + total_pp_assemble_time
+                + total_pp_backbone_time
+                + total_pp_combine_time
+                + total_pp_lm_head_time
+                + total_pp_sampler_enqueue_time
+            ) > 0:
+                pp_detail += (
+                    f" ppd(prep={total_pp_prepare_time * 1e3:.1f}ms,submit={total_pp_submit_time * 1e3:.1f}ms,"
+                    f"asm={total_pp_assemble_time * 1e3:.1f}ms,bb={total_pp_backbone_time * 1e3:.1f}ms,"
+                    f"comb={total_pp_combine_time * 1e3:.1f}ms,lm={total_pp_lm_head_time * 1e3:.1f}ms,"
+                    f"sampq={total_pp_sampler_enqueue_time * 1e3:.1f}ms)"
+                )
+            if pp_stage_submit_times_by_index:
+                submit_detail = ",".join(
+                    f"s{stage_idx}={stage_time * 1e3:.1f}ms"
+                    for stage_idx, stage_time in sorted(pp_stage_submit_times_by_index.items())
+                )
+                pp_detail += f" pp_submit({submit_detail})"
+            if pp_stage_assemble_times_by_index or pp_stage_execute_times_by_index:
+                assemble_detail = ",".join(
+                    f"s{stage_idx}={stage_time * 1e3:.1f}ms"
+                    for stage_idx, stage_time in sorted(pp_stage_assemble_times_by_index.items())
+                )
+                execute_detail = ",".join(
+                    f"s{stage_idx}={stage_time * 1e3:.1f}ms"
+                    for stage_idx, stage_time in sorted(pp_stage_execute_times_by_index.items())
+                )
+                pp_detail += f" pp_split(asm=[{assemble_detail}],jit=[{execute_detail}])"
+            if (
+                total_pp_microbatch_scratch_time
+                + total_pp_microbatch_metadata_time
+                + total_pp_microbatch_handoff_time
+                + total_pp_sampler_window_time
+                + total_pp_ensure_variants_time
+            ) > 0:
+                pp_detail += (
+                    f" ppmb(scratch={total_pp_microbatch_scratch_time * 1e3:.1f}ms,"
+                    f"meta={total_pp_microbatch_metadata_time * 1e3:.1f}ms,"
+                    f"handoff={total_pp_microbatch_handoff_time * 1e3:.1f}ms,"
+                    f"samplerwin={total_pp_sampler_window_time * 1e3:.1f}ms,"
+                    f"ensure={total_pp_ensure_variants_time * 1e3:.1f}ms)"
+                )
+            if total_pp_stage_compute_time > 0:
+                stage_detail = ",".join(
+                    f"s{stage_idx}={stage_time * 1e3:.1f}ms"
+                    for stage_idx, stage_time in sorted(pp_stage_times_by_index.items())
+                )
+                pp_detail = (
+                    f"pp(stage={total_pp_stage_launches},compute={total_pp_stage_compute_time * 1e3:.2f}ms,"
+                    f"max={total_pp_stage_max_time * 1e3:.2f}ms" + (f",{stage_detail}" if stage_detail else "") + ")"
+                )
 
-        self.log_it(
-            f"[perf] it={self._perf_iteration:06d} "
-            f"win={num_windows} "
-            f"reqs={len(req_ids_all)}(new={num_new},cached={num_cached},fin={num_finished},pad={_fmt_bucket(req_buckets_used)}) "
-            f"tok={total_tokens}/b{_fmt_bucket(token_buckets_used)} "
-            f"{queue_detail}"
-            f"agg_tps={agg_tps:,.0f} req_tps={req_tps:,.1f} ema={self._perf_tps_ema:,.0f} "
-            f"{pp_detail} "
-            f"runner={total_runner_host_time * 1e3:.2f}ms "
-            f"copyq={total_async_copy_enqueue_time * 1e3:.2f}ms "
-            f"token_wait={total_token_materialize_time * 1e3:.2f}ms "
-            f"prep={total_prep_time * 1e3:.2f}ms {prep_detail}"
-            f"fwd={total_exec_time * 1e3:.2f}ms samp={total_sample_time * 1e3:.2f}ms "
-            f"ovh={total_execute_overhead_time * 1e3:.2f}ms metrics={metrics_time * 1e3:.2f}ms "
-            f"async={prev_async_time * 1e3:.2f}ms "
-            f"step={total_step_time * 1e3:.2f}ms gap={step_gap_time * 1e3:.2f}ms "
-            f"sync={updating_states_time * 1e3:.2f}ms post={total_post_proc_time * 1e3:.2f}ms misc={misc_time * 1e3:.2f}ms "
-            f"total={total_time * 1e3:.2f}ms"
-        )
+            self.log_it(
+                f"[perf] it={self._perf_iteration:06d} "
+                f"win={num_windows} "
+                f"reqs={len(req_ids_all)}(new={num_new},cached={num_cached},fin={num_finished},pad={_fmt_bucket(req_buckets_used)}) "
+                f"tok={total_tokens}/b{_fmt_bucket(token_buckets_used)} "
+                f"{queue_detail}"
+                f"agg_tps={agg_tps:,.0f} req_tps={req_tps:,.1f} ema={self._perf_tps_ema:,.0f} "
+                f"{pp_detail} "
+                f"runner={total_runner_host_time * 1e3:.2f}ms "
+                f"copyq={total_async_copy_enqueue_time * 1e3:.2f}ms "
+                f"token_wait={total_token_materialize_time * 1e3:.2f}ms "
+                f"prep={total_prep_time * 1e3:.2f}ms {prep_detail}"
+                f"fwd={total_exec_time * 1e3:.2f}ms samp={total_sample_time * 1e3:.2f}ms "
+                f"ovh={total_execute_overhead_time * 1e3:.2f}ms metrics={metrics_time * 1e3:.2f}ms "
+                f"async={prev_async_time * 1e3:.2f}ms "
+                f"step={total_step_time * 1e3:.2f}ms gap={step_gap_time * 1e3:.2f}ms "
+                f"sync={updating_states_time * 1e3:.2f}ms post={total_post_proc_time * 1e3:.2f}ms misc={misc_time * 1e3:.2f}ms "
+                f"total={total_time * 1e3:.2f}ms"
+            )
 
         return final_output
 

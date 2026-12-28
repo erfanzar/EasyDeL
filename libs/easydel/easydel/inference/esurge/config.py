@@ -50,12 +50,33 @@ else:
     MpMdSchedulers: type[object] = object
 
 ESURGE_MIN_TOKEN_PAD: int = 16
+ESURGE_GPU_MIN_TOKEN_PAD: int = 1
 PPMicrobatchPolicy: TypeAlias = int | Literal["auto"] | None
 
 
-def token_bucket_floor(max_num_seqs: int, limit: int = ESURGE_MIN_TOKEN_PAD) -> int:
-    """Largest power-of-two decode bucket not exceeding concurrency or limit."""
-    capped = min(int(max_num_seqs), int(limit))
+def default_min_token_pad(backend: str | None = None) -> int:
+    """Return the backend-appropriate minimum decode token-bucket floor.
+
+    TPU MXU tiles need at least 16 tokens (:data:`ESURGE_MIN_TOKEN_PAD`),
+    whereas GPUs benefit from sub-16 decode buckets (``1, 4, 8, 16, ...``) so
+    small-batch decode avoids wasted GEMM/norm/SSM compute and activates
+    ``1 <= T <= 8`` fused decode kernels (``direct_moe_decode``, FlashMLA
+    tiny-batch Split-K, and ``T == 1`` conv/GDN/KDA fast paths).
+    """
+    if backend is None:
+        try:
+            import jax
+
+            backend = jax.default_backend()
+        except Exception:
+            backend = "cpu"
+    return ESURGE_GPU_MIN_TOKEN_PAD if str(backend).lower() == "gpu" else ESURGE_MIN_TOKEN_PAD
+
+
+def token_bucket_floor(max_num_seqs: int, limit: int | None = None) -> int:
+    """Largest power-of-two decode bucket not exceeding concurrency or backend limit."""
+    resolved_limit = default_min_token_pad() if limit is None else int(limit)
+    capped = min(int(max_num_seqs), resolved_limit)
     if capped <= 0:
         raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}")
     return 1 << (capped.bit_length() - 1)
@@ -269,11 +290,13 @@ class eSurgeRuntimeConfig(TypedDict, total=False):
             looking up a compiled executable; raising it reduces the number
             of compiled buckets but increases padding overhead.
         min_token_pad: Optional floor on the *token-count* bucket ladder.
-            ``None`` defers to ``min_input_pad``. Set this explicitly when the
-            request-count floor and token-count floor should differ. Must be
-            positive when set. Decode token buckets are clamped to at least
-            16 tokens for normal model lengths, matching the TPU serving path
-            used by decode benchmarks.
+            ``None`` selects the backend default (``1`` on GPU for the sub-16
+            decode ladder ``1, 4, 8, 16, ...``; ``16`` on TPU/CPU, capped by
+            ``max_num_seqs``). Set this explicitly when the request-count floor
+            and token-count floor should differ. Must be positive when set. On
+            TPU/CPU, decode token buckets are clamped to at least 16 tokens for
+            normal model lengths, matching the TPU MXU serving path; on GPU,
+            explicit sub-16 values (``1, 2, 4, 8``) are preserved.
         max_num_seqs: Hard ceiling on concurrent in-flight sequences. The
             actual runtime concurrency may be smaller when KV pages are
             scarce.

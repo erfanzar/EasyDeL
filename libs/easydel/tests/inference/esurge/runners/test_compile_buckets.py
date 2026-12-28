@@ -487,3 +487,169 @@ def test_compile_reaches_the_token_budget_times_the_dp_size(data_parallel_size, 
     compiled: list[list[int]] = []
     _bare_runner(data_parallel_size=data_parallel_size, compiled=compiled).compile(max_num_batched_tokens=budget)
     assert compiled == [[bucket for bucket in _LADDER if bucket <= largest]]
+
+
+def test_gpu_sub16_token_bucket_ladder_and_tpu_cpu_preservation():
+    """GPU defaults to the compact sub-16 ladder [1, 4, 8, 16, ...], while TPU/CPU stay floored at 16."""
+    gpu_auto = eSurgeRunner._build_token_paddings(
+        backend="gpu",
+        max_num_seqs=64,
+        max_model_len=128,
+        max_token_size=128,
+        min_token_pad=None,
+        seq_buckets=[16, 32, 64],
+    )
+    assert gpu_auto == [1, 4, 8, 16, 32, 64, 128]
+
+    # Explicit min_token_pad=1 keeps full power-of-two [1, 2, 4, 8, ...]; explicit 16 disables sub-16.
+    assert eSurgeRunner._build_token_paddings(
+        backend="gpu",
+        max_num_seqs=64,
+        max_model_len=64,
+        max_token_size=64,
+        min_token_pad=1,
+        seq_buckets=[16, 32, 64],
+    ) == [1, 2, 4, 8, 16, 32, 64]
+    assert eSurgeRunner._build_token_paddings(
+        backend="gpu",
+        max_num_seqs=64,
+        max_model_len=64,
+        max_token_size=64,
+        min_token_pad=16,
+        seq_buckets=[16, 32, 64],
+    ) == [16, 32, 64]
+
+    # Explicit sequence bucket 2 or DP=2 retains bucket 2 cleanly.
+    assert eSurgeRunner._build_token_paddings(
+        backend="gpu",
+        max_num_seqs=2,
+        max_model_len=32,
+        max_token_size=32,
+        min_token_pad=None,
+        seq_buckets=[2],
+    ) == [1, 2, 4, 8, 16, 32]
+    assert eSurgeRunner._build_token_paddings(
+        backend="gpu",
+        max_num_seqs=64,
+        max_model_len=64,
+        max_token_size=64,
+        min_token_pad=None,
+        seq_buckets=[16, 32, 64],
+        uses_spmd_dp=True,
+        dp_size=2,
+    ) == [2, 4, 8, 16, 32, 64]
+
+    # TPU and CPU preserve the 16-token floor even when min_token_pad < 16 is requested.
+    for non_gpu in ("tpu", "cpu"):
+        assert eSurgeRunner._build_token_paddings(
+            backend=non_gpu,
+            max_num_seqs=64,
+            max_model_len=128,
+            max_token_size=128,
+            min_token_pad=None,
+            seq_buckets=[16, 32, 64],
+        ) == [16, 32, 64, 128]
+        assert eSurgeRunner._build_token_paddings(
+            backend=non_gpu,
+            max_num_seqs=64,
+            max_model_len=128,
+            max_token_size=128,
+            min_token_pad=1,
+            seq_buckets=[16, 32, 64],
+        ) == [16, 32, 64, 128]
+
+
+def test_gpu_sub16_runtime_token_selection_and_spec_bucket_safety():
+    """SPMD GPU selects 1/4/8 below min_input_pad=16 while protecting higher req buckets and TPU/MPMD."""
+    ladder = [1, 4, 8, 16, 20, 32, 64]
+    seq_buckets = [16, 32, 64]
+
+    gpu_runner = eSurgeRunner.__new__(eSurgeRunner)
+    gpu_runner.num_tokens_paddings = ladder
+    gpu_runner.max_num_seq_buckets = seq_buckets
+    gpu_runner.active_num_seq_buckets = seq_buckets
+    gpu_runner._allow_sub_request_token_buckets = True
+    gpu_runner.window_planner = WindowPlanner(num_tokens_paddings=ladder, max_num_seq_buckets=seq_buckets)
+
+    # Lowest request bucket (16): B=1->1, B=2..4->4, B=5..8->8, B=9..16->16.
+    assert gpu_runner._select_token_bucket(1, 16) == 1
+    assert gpu_runner._select_token_bucket(2, 16) == 4
+    assert gpu_runner._select_token_bucket(4, 16) == 4
+    assert gpu_runner._select_token_bucket(5, 16) == 8
+    assert gpu_runner._select_token_bucket(8, 16) == 8
+    assert gpu_runner._select_token_bucket(9, 16) == 16
+    assert gpu_runner._select_token_bucket(16, 16) == 16
+
+    # Higher request bucket (32): keeps request-bucket floor so B=17..20 does NOT pick spec bucket 20.
+    assert gpu_runner._select_token_bucket(17, 32) == 32
+    assert gpu_runner._select_token_bucket(20, 32) == 32
+    assert gpu_runner._select_token_bucket(32, 32) == 32
+
+    # TPU / CPU / MPMD (_allow_sub_request_token_buckets=False): stays floored at padded_num_reqs.
+    gpu_runner._allow_sub_request_token_buckets = False
+    for tokens in (1, 4, 8, 16):
+        assert gpu_runner._select_token_bucket(tokens, 16) == 16
+
+
+def test_decode_layout_pairs_includes_sub_request_gpu_buckets_when_single_token_queried():
+    """Sub-16 GPU token buckets get model_step_decode twins for recurrent/Mamba/GDN/KDA models, not pure attention."""
+    model_compile_pairs = [(1, 64), (4, 64), (8, 64), (16, 64), (32, 64), (64, 64), (128, 64)]
+    reqs_padds = [16, 32, 64]
+
+    # Pure attention/MoE models (empty single_token_pairs): 0 extra decode twins.
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, reqs_padds) == []
+
+    # Recurrent/Mamba/GDN/KDA models querying single_token_rows: decode twins include (1, 64), (4, 64), (8, 64).
+    asked = frozenset(model_compile_pairs)
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, reqs_padds, asked) == [
+        (1, 64),
+        (4, 64),
+        (8, 64),
+        (16, 64),
+        (32, 64),
+        (64, 64),
+    ]
+
+    # Also verify pruned SPMD grid (prune_infeasible_pairs=True -> sub-16 pairs use min_reqs_padd=16).
+    pruned_pairs = [(1, 16), (4, 16), (8, 16), (16, 16), (32, 32), (64, 64), (128, 64)]
+    assert CompileOrchestrator._decode_layout_pairs(pruned_pairs, reqs_padds, frozenset(pruned_pairs)) == [
+        (1, 16),
+        (4, 16),
+        (8, 16),
+        (16, 16),
+        (32, 32),
+        (64, 64),
+    ]
+
+
+def test_decode_layout_pairs_includes_intermediate_token_buckets_with_sparse_seq_buckets():
+    """Intermediate token buckets <= max(reqs_padds) (e.g. T=2, T=16) must get decode twins when reqs_padds is sparse."""
+    model_compile_pairs = [(1, 64), (2, 64), (4, 64), (8, 64), (16, 64), (32, 64), (64, 64), (128, 64)]
+    sparse_reqs = [1, 4, 8, 32, 64]
+
+    # Pure attention/MoE models never query single_token_rows -> 0 extra decode twins.
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, sparse_reqs) == []
+
+    # Hybrid/recurrent models querying single_token_rows -> (2, 64) and (16, 64) MUST be included!
+    asked = frozenset(model_compile_pairs)
+    assert CompileOrchestrator._decode_layout_pairs(model_compile_pairs, sparse_reqs, asked) == [
+        (1, 64),
+        (2, 64),
+        (4, 64),
+        (8, 64),
+        (16, 64),
+        (32, 64),
+        (64, 64),
+    ]
+
+    # Pruned sparse grid also retains intermediate decode twins without dropping T=2 or T=16.
+    pruned_sparse = [(1, 1), (2, 1), (4, 4), (8, 8), (16, 8), (32, 32), (64, 64), (128, 64)]
+    assert CompileOrchestrator._decode_layout_pairs(pruned_sparse, sparse_reqs, frozenset(pruned_sparse)) == [
+        (1, 1),
+        (2, 1),
+        (4, 4),
+        (8, 8),
+        (16, 8),
+        (32, 32),
+        (64, 64),
+    ]

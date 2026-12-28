@@ -26,6 +26,7 @@ from .collectives import (
 )
 from .compressed_window_attention import CompressedWindowAttn
 from .compressed_window_decode import CompressedWindowDecodeAttn
+from .compressed_window_extend import CompressedWindowExtendAttn
 from .decode_attention import AutoRegressiveDecodeAttn
 from .dsa_gather_attention import DsaGatherAttn
 from .dsa_pool_sparse_attention import DsaPoolSparseAttn
@@ -72,6 +73,7 @@ from .mhc import (
 )
 from .moe_kernels import (
     MoeLocalFfnOp,
+    MoeRouteSortOp,
     MoeRowGatherOp,
     MoeRowGatherQuantizedOp,
     MoeRowGatherSumOp,
@@ -112,6 +114,7 @@ __all__ = (
     "ChannelwiseQuantizedMatmulOp",
     "CompressedWindowAttn",
     "CompressedWindowDecodeAttn",
+    "CompressedWindowExtendAttn",
     "DsaGatherAttn",
     "DsaPoolSparseAttn",
     "DualStreamAttn",
@@ -149,6 +152,7 @@ __all__ = (
     "MeanPoolingOp",
     "MoeDecodeFusedW8A8Op",
     "MoeLocalFfnOp",
+    "MoeRouteSortOp",
     "MoeRowGatherOp",
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",

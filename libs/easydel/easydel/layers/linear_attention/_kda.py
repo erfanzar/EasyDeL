@@ -104,7 +104,8 @@ def resolve_kda_chunk_impl(
         return setting
     cs = int(chunk_size)
     tileable = int(head_k_dim) % 128 == 0 and int(head_v_dim) % 128 == 0 and 8 <= cs <= 128 and cs & (cs - 1) == 0
-    if decay_lower_bound is not None and tileable and jax.default_backend() == "tpu":
+    backend = jax.default_backend()
+    if tileable and ((backend == "tpu" and decay_lower_bound is not None) or backend == "gpu"):
         return "kda_chunk"
     return "scan"
 
@@ -726,6 +727,7 @@ class KernelDeltaAttention(spx.Module):
             state_indices=getattr(cache_metadata, "recurrent_state_indices", None),
             flat_forward=kda_ragged_rows_forward,
             head_axis=None if split is None else split.axes,
+            fused_decode=bool(getattr(self.config, "kda_fused_decode_kernel", False)) or jax.default_backend() == "gpu",
         )
         output = self._gated_output_projection(out, gate_low_rank, hidden_states.dtype, split)
         return AttentionLayerOutput(attention_output=output, attention_weight=None, cache_view=new_cache_view)
@@ -1215,7 +1217,8 @@ class KernelDeltaAttention(spx.Module):
                 precision=chunk_precision,
                 state_indices=recurrent_state_indices,
                 head_axis=None if split is None else split.axes,
-                fused_decode=bool(getattr(self.config, "kda_fused_decode_kernel", False)),
+                fused_decode=bool(getattr(self.config, "kda_fused_decode_kernel", False))
+                or jax.default_backend() == "gpu",
             )
         else:
             if recurrent_state_indices is None or context_lens is None:

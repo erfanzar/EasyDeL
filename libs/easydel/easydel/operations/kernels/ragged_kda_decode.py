@@ -20,8 +20,11 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+from ejkernel.callib import has_tilelang_ffi_support  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules.operations import (  # pyright: ignore[reportMissingTypeStubs]
     ragged_kda_conv_decode_head_sharded,
+    ragged_kda_conv_decode_tilelang_unsupported_reason,
+    ragged_kda_conv_decode_triton_unsupported_reason,
     ragged_kda_conv_decode_unsupported_reason,
     ragged_kda_decode_head_sharded,
 )
@@ -136,6 +139,12 @@ class RaggedKDADecodeOp(OperationImpl):
         use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
         return self._run(*args, **kwargs, num_tokens=num_tokens, use_qk_l2norm=use_qk_l2norm, platform=None)
 
+    @jax.named_scope("easydel-ragged-kda-decode")
+    def forward_gpu(self, *args, **kwargs) -> tuple[Array, Array]:
+        num_tokens = kwargs.pop("num_tokens", None)
+        use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
+        return self._run(*args, **kwargs, num_tokens=num_tokens, use_qk_l2norm=use_qk_l2norm, platform=None)
+
 
 @OperationRegistry.register
 class RaggedKDAConvDecodeOp(OperationImpl):
@@ -166,8 +175,8 @@ class RaggedKDAConvDecodeOp(OperationImpl):
         """Why this call would not run the fused Pallas TPU kernel, or ``None`` when it would."""
         metadata = self.get_impl_metadata()
         backend = getattr(metadata.backend, "value", metadata.backend)
-        if backend != "tpu":
-            return f"backend {backend} is not TPU"
+        if backend not in ("tpu", "gpu"):
+            return f"backend {backend} is not TPU or GPU"
         if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
             return "FORCE_NATIVE_RUNTIME selects the native path"
         cfg = metadata.get_operation_config("ragged_kda_conv_decode")
@@ -175,6 +184,42 @@ class RaggedKDAConvDecodeOp(OperationImpl):
             return "the operation config selects the XLA platform"
         if not all(isinstance(leaf, jax.Array) for leaf in (*conv_pools, recurrent_state)):
             return "implicit (quantized) pool leaves"
+        if backend == "gpu":
+            cfg_platform = (
+                str(getattr(getattr(cfg, "platform", None), "value", getattr(cfg, "platform", "auto"))).strip().lower()
+                if cfg is not None
+                else "auto"
+            )
+            meta_raw = getattr(metadata, "platform", None)
+            meta_platform = str(getattr(meta_raw, "value", meta_raw)).strip().lower() if meta_raw is not None else "auto"
+            effective_platform = cfg_platform if cfg_platform not in ("", "auto", "jax", "none") else meta_platform
+            if effective_platform != "triton" and has_tilelang_ffi_support():
+                return ragged_kda_conv_decode_tilelang_unsupported_reason(
+                    query,
+                    key,
+                    value,
+                    beta,
+                    decay,
+                    conv_weights,
+                    conv_pools,
+                    recurrent_state,
+                    conv_dtype=conv_dtype,
+                    mesh=metadata.mesh,
+                    head_axis=head_axis,
+                )
+            return ragged_kda_conv_decode_triton_unsupported_reason(
+                query,
+                key,
+                value,
+                beta,
+                decay,
+                conv_weights,
+                conv_pools,
+                recurrent_state,
+                conv_dtype=conv_dtype,
+                mesh=metadata.mesh,
+                head_axis=head_axis,
+            )
         return ragged_kda_conv_decode_unsupported_reason(
             query,
             key,
@@ -241,6 +286,15 @@ class RaggedKDAConvDecodeOp(OperationImpl):
 
     @jax.named_scope("easydel-ragged-kda-conv-decode")
     def forward_tpu(self, *args, **kwargs) -> tuple[Array, tuple[Array, Array, Array, Array]]:
+        conv_dtype = kwargs.pop("conv_dtype", jnp.bfloat16)
+        use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
+        head_axis = kwargs.pop("head_axis", None)
+        return self._run(
+            *args, **kwargs, conv_dtype=conv_dtype, use_qk_l2norm=use_qk_l2norm, platform=None, head_axis=head_axis
+        )
+
+    @jax.named_scope("easydel-ragged-kda-conv-decode")
+    def forward_gpu(self, *args, **kwargs) -> tuple[Array, tuple[Array, Array, Array, Array]]:
         conv_dtype = kwargs.pop("conv_dtype", jnp.bfloat16)
         use_qk_l2norm = kwargs.pop("use_qk_l2norm", True)
         head_axis = kwargs.pop("head_axis", None)
