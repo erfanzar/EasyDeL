@@ -136,6 +136,8 @@ from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import (
     apply_conv_with_state,
     apply_mask_to_padding_states,
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
 )
 from easydel.layers.linears import tp_sharded_column_linear, tp_sharded_column_matmul
 from easydel.layers.norms import RMSNorm, lowfloats
@@ -3305,27 +3307,70 @@ class Qwen3NextLinearAttention(spx.Module):
             if cache_metadata is not None:
                 raise NotImplementedError("Prefix-shared linear attention does not take cache metadata.")
         expand_ratio = self.num_v_heads // self.num_k_heads
-        pre_sharded_conv = self.uses_merged_split_proj and _qwen3_next_tp_size(self.config) > 1
+        active_tp_size = _qwen3_next_tp_size(self.config)
+        pre_sharded_conv = self.uses_merged_split_proj and active_tp_size > 1
         if self.uses_merged_split_proj:
-            projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
+            merged_projs = (self.in_proj_qkvz, self.in_proj_ba)
+            if (
+                not pre_sharded_conv
+                and cache_view is None
+                and can_fuse_column_linears(
+                    merged_projs,
+                    hidden_states,
+                    config=self.config,
+                    tp_size=active_tp_size,
+                )
+            ):
+                projected_qkvz, mixed_ba = fused_column_projections_and_split(
+                    merged_projs,
+                    hidden_states,
+                    checkpoint_tag="ssm_input_proj",
+                )
+            else:
+                projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
+                mixed_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
             if pre_sharded_conv:
                 conv_input, z_flat = self.linear_attention_layout.split_projected_qkvz_pre_sharded(projected_qkvz)
             else:
                 conv_input, z_flat = self.linear_attention_layout.split_projected_qkvz(projected_qkvz)
             z = z_flat.reshape(batch_size, seq_len, self.num_v_heads, self.head_v_dim)
-            mixed_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
             beta, alpha = self.linear_attention_layout.split_projected_ba(mixed_ba, self.num_v_heads)
         elif self.uses_split_proj:
-            projected_qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "ssm_input_proj")
-            z = checkpoint_name(self.in_proj_z(hidden_states), "ssm_input_proj").reshape(
-                batch_size, seq_len, self.num_v_heads, self.head_v_dim
-            )
-            beta = checkpoint_name(self.in_proj_b(hidden_states), "ssm_input_proj")
-            alpha = checkpoint_name(self.in_proj_a(hidden_states), "ssm_input_proj")
+            split_projs = (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a)
+            if cache_view is None and can_fuse_column_linears(
+                split_projs,
+                hidden_states,
+                config=self.config,
+                tp_size=active_tp_size,
+            ):
+                projected_qkv, z_flat, beta, alpha = fused_column_projections_and_split(
+                    split_projs,
+                    hidden_states,
+                    checkpoint_tag="ssm_input_proj",
+                )
+            else:
+                projected_qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "ssm_input_proj")
+                z_flat = checkpoint_name(self.in_proj_z(hidden_states), "ssm_input_proj")
+                beta = checkpoint_name(self.in_proj_b(hidden_states), "ssm_input_proj")
+                alpha = checkpoint_name(self.in_proj_a(hidden_states), "ssm_input_proj")
+            z = z_flat.reshape(batch_size, seq_len, self.num_v_heads, self.head_v_dim)
             conv_input = projected_qkv
         else:
-            projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
-            projected_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
+            packed_projs = (self.in_proj_qkvz, self.in_proj_ba)
+            if cache_view is None and can_fuse_column_linears(
+                packed_projs,
+                hidden_states,
+                config=self.config,
+                tp_size=active_tp_size,
+            ):
+                projected_qkvz, projected_ba = fused_column_projections_and_split(
+                    packed_projs,
+                    hidden_states,
+                    checkpoint_tag="ssm_input_proj",
+                )
+            else:
+                projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
+                projected_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
             query, key, value, z, beta, alpha = self.fix_query_key_value_ordering(projected_qkvz, projected_ba)
             query_flat = query.reshape(batch_size, seq_len, -1)
             key_flat = key.reshape(batch_size, seq_len, -1)
@@ -4107,6 +4152,7 @@ class Qwen3NextLinearAttention(spx.Module):
                 conv_output = jax.nn.silu(self.conv1d(conv_input))
             else:
                 conv_output = jax.nn.silu(self._stage_replicated_depthwise_conv(conv_input))
+            conv_output = checkpoint_name(conv_output, "ssm_conv_out")
 
         deinterleaved_conv = (
             split_interleaved_segments_last_axis(
@@ -4213,6 +4259,8 @@ class Qwen3NextLinearAttention(spx.Module):
             partition_manager=self.config.runtime_sharding_resolver,
         )
         output = self.norm(output, z)
+        if cache_view is None:
+            output = checkpoint_name(output, "ssm_norm_out")
         output = output.reshape(batch_size, seq_len, -1)
         output = _apply_tp_last_axis_sharding(output, self.config)
         output = self.out_proj(output)
@@ -4513,12 +4561,21 @@ class Qwen3NextModel(EasyDeLBaseModule):
                 rngs=rngs,
             )
 
+        linear_ordinals: dict[int, int] = {}
+        _lin_ord = 0
+        for _idx in range(config.num_hidden_layers):
+            if not config.is_full_attention_layer(_idx):
+                linear_ordinals[_idx] = _lin_ord
+                _lin_ord += 1
+
         def _build_layer(layer_idx: int) -> Qwen3NextDecoderLayer:
             remat_layer_block = resolve_hybrid_remat_layer_cls(
                 Qwen3NextDecoderLayer,
                 policy=config.gradient_checkpointing,
                 is_full_attention=config.is_full_attention_layer(layer_idx),
                 is_moe=config.is_moe_layer(layer_idx),
+                layer_idx=layer_idx,
+                linear_idx=linear_ordinals.get(layer_idx),
                 save_names=config.gradient_checkpointing_targets,
                 exclude_names=config.gradient_checkpointing_targets,
             )

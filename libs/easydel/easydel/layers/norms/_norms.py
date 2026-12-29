@@ -193,6 +193,48 @@ def _pspec_divides_shape(mesh: tp.Any, spec: PartitionSpec, shape: tuple[int, ..
     return True
 
 
+def _flatten_axis_names(entry: tp.Any) -> tuple[str, ...]:
+    """Flatten a PartitionAxis or logical-axis entry into physical axis names."""
+    if entry is None:
+        return ()
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, (tuple, list)):
+        out: list[str] = []
+        for item in entry:
+            out.extend(_flatten_axis_names(item))
+        return tuple(out)
+    return ()
+
+
+def _ep_carries_batch_in_active_context() -> bool:
+    """Return whether ``"ep"`` is bound to the activation batch axis in the active scope.
+
+    Checks EasyDeL's active operation config (set by ``EasyDeLBaseModule.__call__``)
+    first, then SpectraX's active ``logical_axis_rules``. When neither context is
+    active (a standalone multi-device Auto mesh call with ``ep > 1``), returns
+    ``True`` so callers with batch-divisible ``ep`` meshes still use TileLang.
+    """
+    try:
+        from easydel.operations.runtime import _ACTIVE_OP_CONFIG
+
+        active_cfg = _ACTIVE_OP_CONFIG.get()
+    except Exception:
+        active_cfg = None
+    if active_cfg is not None:
+        paxis = getattr(active_cfg, "partition_axis", None)
+        if paxis is not None:
+            return "ep" in _flatten_axis_names(getattr(paxis, "batch_axis", None))
+
+    try:
+        rules = spx.sharding.current_axis_rules()
+    except Exception:
+        rules = None
+    if rules and "batch" in rules:
+        return "ep" in _flatten_axis_names(rules["batch"])
+    return True
+
+
 def _resolve_tilelang_norm_sharding(
     x: Array,
     weight: Array | None = None,
@@ -201,7 +243,7 @@ def _resolve_tilelang_norm_sharding(
     """Resolve safe single-device / ``shard_map`` placement for TileLang GPU norms.
 
     Custom TVM-FFI calls cannot be automatically GSPMD-partitioned without
-    ``jax.shard_map``. This helper enforces multi-GPU FSDP/DP/SP/TP safety:
+    ``jax.shard_map``. This helper enforces multi-GPU FSDP/DP/EP/SP/TP safety:
 
     1. Rejects ``jax.vmap`` ``BatchTracer`` and forward-mode ``JVPTracer``
        inputs (TVM-FFI ``custom_vjp`` kernels have no vmap or jvp rules).
@@ -215,8 +257,10 @@ def _resolve_tilelang_norm_sharding(
        then returns explicit ``shard_map`` specs.
     5. On a multi-device Auto (GSPMD) mesh, wraps rank >= 3 activations in
        ``shard_map`` ONLY when active (>1) mesh axes are restricted to
-       ``("dp", "fsdp", "sp")`` and divide ``(B, S)`` cleanly; whenever ``tp``
-       or ``ep`` is active or shapes are not divisible, falls back safely to XLA.
+       ``("dp", "fsdp", "ep", "sp")`` (with ``"ep"`` allowed when it carries
+       batch in the active config/rules or standalone mesh) and divide ``(B, S)``
+       cleanly; whenever ``tp`` is active, ``ep`` is non-batch, or shapes are
+       not divisible, falls back safely to XLA.
 
     Returns:
         Tuple ``(eligible, mesh, x_spec, gate_spec, weight_spec)``. When
@@ -318,7 +362,13 @@ def _resolve_tilelang_norm_sharding(
         return True, active_mesh, x_spec, g_spec, w_spec
 
     # Auto (GSPMD) multi-device mesh: only shard_map when active axes are pure
-    # row-sharding ("dp", "fsdp", "sp") and divide (B, S) cleanly on rank >= 3.
+    # row-sharding ("dp", "fsdp", "ep", "sp") and divide (B, S) cleanly on rank >= 3.
+    # Every active mesh axis (size > 1) must appear in ``x_spec`` so ``shard_map``
+    # VJP reduces ``d_weight`` across disjoint row partitions without duplicating
+    # gradients. Include ``"ep"`` in ``batch_axes`` only when the active EasyDeL
+    # config / logical axis rules bind ``"ep"`` to the batch axis
+    # (``moe_ep_carries_batch=True``), or on a standalone mesh with no active
+    # config/rules context.
     all_auto = bool(
         axis_types is None
         or all(
@@ -328,11 +378,16 @@ def _resolve_tilelang_norm_sharding(
     if not all_auto or x.ndim < 3:
         return False, None, None, None, None
 
-    other_axes = [nm for nm, sz in mesh_shape.items() if int(sz) > 1 and nm not in ("dp", "fsdp", "sp")]
+    other_axes = [nm for nm, sz in mesh_shape.items() if int(sz) > 1 and nm not in ("dp", "fsdp", "ep", "sp")]
     if other_axes:
         return False, None, None, None, None
 
-    batch_axes = tuple(nm for nm in ("dp", "fsdp") if int(mesh_shape.get(nm, 1)) > 1)
+    has_ep = int(mesh_shape.get("ep", 1)) > 1
+    if has_ep and not _ep_carries_batch_in_active_context():
+        return False, None, None, None, None
+
+    batch_candidates = ("dp", "fsdp", "ep") if has_ep else ("dp", "fsdp")
+    batch_axes = tuple(nm for nm in batch_candidates if int(mesh_shape.get(nm, 1)) > 1)
     sp_axes = tuple(nm for nm in ("sp",) if int(mesh_shape.get(nm, 1)) > 1)
     b_prod = math.prod(int(mesh_shape[nm]) for nm in batch_axes) if batch_axes else 1
     s_prod = math.prod(int(mesh_shape[nm]) for nm in sp_axes) if sp_axes else 1

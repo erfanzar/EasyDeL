@@ -1323,6 +1323,9 @@ class Mamba2Mixer(spx.Module):
         conv_mesh = None
         conv_in_specs = None
         conv_out_specs = None
+        ambient = jax.sharding.get_abstract_mesh()
+        if not ambient.empty and ambient.manual_axes:
+            return conv_mesh, conv_in_specs, conv_out_specs
         raw_mesh = getattr(self.config, "mesh", None)
         if raw_mesh is not None:
             stage_mesh = resolve_stage_mesh(raw_mesh, arr=sample_input)
@@ -1389,7 +1392,7 @@ class Mamba2Mixer(spx.Module):
             and dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
         )
         if use_fused_conv:
-            from ejkernel.modules import causal_conv1d
+            from ejkernel.modules import causal_conv1d_split3
 
             kernel_all = jnp.asarray(self.conv1d.weight.value)[:, 0, :].T
             bias_all = self.conv1d.bias.value if self.use_conv_bias else None
@@ -1398,22 +1401,19 @@ class Mamba2Mixer(spx.Module):
                 batch_size=batch_size,
                 want_state=False,
             )
-            conv_parts: list[Array] = []
-            for start, end, seg_in in segments:
-                seg_out = causal_conv1d(
-                    seg_in,
-                    kernel_all[start:end],
-                    bias_all[start:end] if bias_all is not None else None,
-                    None,
-                    segment_ids,
-                    activation=self.activation,
-                    return_conv_state=False,
-                    mesh=conv_mesh,
-                    in_specs=conv_in_specs,
-                    out_specs=conv_out_specs,
-                )
-                conv_parts.append(seg_out.astype(dtype))
-            return conv_parts[0], conv_parts[1], conv_parts[2]
+            y0, y1, y2 = causal_conv1d_split3(
+                x_raw,
+                b_raw,
+                c_raw,
+                kernel_all,
+                bias_all,
+                segment_ids,
+                activation=self.activation,
+                mesh=conv_mesh,
+                in_specs=conv_in_specs,
+                out_specs=conv_out_specs,
+            )
+            return y0.astype(dtype), y1.astype(dtype), y2.astype(dtype)
 
         if segment_ids is None:
             conv_dtype = self.conv1d.dtype

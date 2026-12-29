@@ -172,6 +172,175 @@ class PLELayer(spx.Module):
             },
         }
 
+    def _resolve_gpu_conv_sharding(
+        self,
+        hidden_states: Array,
+        *,
+        batch_size: int,
+        channels: int,
+        segment_ids: Array | None = None,
+    ) -> tuple[bool, tp.Any, tuple[tp.Any, ...] | None, tp.Any]:
+        """Resolve safe single-GPU or ``shard_map`` placement for public ``causal_conv1d``."""
+        from jax.sharding import AxisType, NamedSharding, PartitionSpec
+        from spectrax import common_types
+
+        from easydel.infra.sharding import mesh_axis_size, resolve_stage_mesh
+
+        check_arrs = (
+            (hidden_states, self.conv1d.value)
+            if segment_ids is None
+            else (hidden_states, self.conv1d.value, segment_ids)
+        )
+        for arr in check_arrs:
+            if isinstance(arr, jax.core.Tracer) and type(arr).__name__ in ("BatchTracer", "JVPTracer"):
+                return False, None, None, None
+
+        def _get_sharding(arr: tp.Any) -> tp.Any:
+            sh = getattr(arr, "sharding", None)
+            if sh is None:
+                aval = getattr(arr, "aval", None)
+                sh = getattr(aval, "sharding", None) if aval is not None else None
+            return sh
+
+        def _pad_entries(sharding: tp.Any, ndim: int) -> tuple[tp.Any, ...] | None:
+            if not isinstance(sharding, NamedSharding):
+                return None
+            entries = tuple(sharding.spec)
+            if len(entries) < ndim:
+                entries = entries + (None,) * (ndim - len(entries))
+            return entries[:ndim]
+
+        ambient = jax.sharding.get_abstract_mesh()
+        if not ambient.empty and ambient.manual_axes:
+            has_live_auto = any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+            if has_live_auto:
+                return False, None, None, None
+            return True, None, None, None
+
+        raw_mesh = getattr(self.config, "mesh", None)
+        stage_mesh = resolve_stage_mesh(raw_mesh, arr=hidden_states) if raw_mesh is not None else None
+        jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh) if stage_mesh is not None else None
+        x_sharding = _get_sharding(hidden_states)
+
+        active_mesh = jax_mesh if (jax_mesh is not None and int(getattr(jax_mesh, "size", 1)) > 1) else None
+        if active_mesh is None and isinstance(x_sharding, NamedSharding):
+            cand = getattr(x_sharding, "mesh", None)
+            if cand is not None and int(getattr(cand, "size", 1)) > 1:
+                active_mesh = cand
+        if active_mesh is None and not ambient.empty and int(getattr(ambient, "size", 1)) > 1:
+            active_mesh = ambient
+
+        if active_mesh is None or int(getattr(active_mesh, "size", 1)) <= 1:
+            num_devs = getattr(x_sharding, "num_devices", 1) if x_sharding is not None else 1
+            if int(num_devs) > 1:
+                return False, None, None, None
+            return True, None, None, None
+
+        axis_types = getattr(active_mesh, "axis_types", None)
+        axis_names = getattr(active_mesh, "axis_names", ())
+        mesh_shape = getattr(active_mesh, "shape", {})
+        all_explicit = bool(
+            axis_types is not None
+            and all(
+                at in (AxisType.Explicit, AxisType.Manual)
+                for nm, at in zip(axis_names, axis_types, strict=True)
+                if int(mesh_shape.get(nm, 1)) > 1
+            )
+        )
+        is_concrete_named = (
+            isinstance(hidden_states, jax.Array)
+            and not isinstance(hidden_states, jax.core.Tracer)
+            and isinstance(x_sharding, NamedSharding)
+        )
+
+        w_sharding = _get_sharding(self.conv1d.value)
+        w_entries = _pad_entries(w_sharding, 3)  # conv1d kernel is [K, 1, C] -> transposed [C, K]
+        seg_sharding = _get_sharding(segment_ids) if segment_ids is not None else None
+        seg_entries = _pad_entries(seg_sharding, 2) if segment_ids is not None else None
+
+        axis_type_map = dict(zip(axis_names, axis_types, strict=True)) if axis_types is not None else {}
+
+        def _entry_is_explicit(entry: tp.Any) -> bool:
+            if entry is None:
+                return False
+            names = entry if isinstance(entry, tuple) else (entry,)
+            return any(axis_type_map.get(nm) in (AxisType.Explicit, AxisType.Manual) for nm in names)
+
+        def _aux_shardings_compatible(b_ax: tp.Any, c_ax: tp.Any) -> bool:
+            c_explicit = all_explicit or _entry_is_explicit(c_ax)
+            b_explicit = all_explicit or _entry_is_explicit(b_ax)
+            if w_entries is not None:
+                # Kernel dim 0 (K) and dim 1 (1) must stay replicated; dim 2 (C) feeds axis 0 of weight_cw.
+                if w_entries[0] is not None or w_entries[1] is not None:
+                    return False
+                if c_explicit or _entry_is_explicit(w_entries[2]):
+                    if w_entries[2] != c_ax:
+                        return False
+                elif c_ax is not None and w_entries[2] is not None and w_entries[2] != c_ax:
+                    return False
+            elif c_explicit and c_ax is not None:
+                return False
+
+            if segment_ids is not None:
+                if seg_entries is not None:
+                    if seg_entries[1] is not None:
+                        return False
+                    if b_explicit or _entry_is_explicit(seg_entries[0]):
+                        if seg_entries[0] != b_ax:
+                            return False
+                    elif seg_entries[0] is not None and seg_entries[0] != b_ax:
+                        return False
+                elif b_explicit and b_ax is not None:
+                    return False
+            return True
+
+        if isinstance(x_sharding, NamedSharding) and (all_explicit or is_concrete_named):
+            entries = tuple(x_sharding.spec)
+            if len(entries) < 3:
+                entries = entries + (None,) * (3 - len(entries))
+            x_spec = PartitionSpec(*entries[:3])
+            if x_spec[1] is not None:
+                return False, None, None, None
+            for dim_sz, entry in zip((batch_size, int(hidden_states.shape[1]), channels), x_spec, strict=True):
+                if entry is None:
+                    continue
+                names = entry if isinstance(entry, tuple) else (entry,)
+                prod = 1
+                for nm in names:
+                    if nm not in mesh_shape:
+                        return False, None, None, None
+                    prod *= int(mesh_shape[nm])
+                if prod > 1 and dim_sz % prod != 0:
+                    return False, None, None, None
+            b_ax, c_ax = x_spec[0], x_spec[2]
+            if not _aux_shardings_compatible(b_ax, c_ax):
+                return False, None, None, None
+            in_specs = (x_spec, PartitionSpec(c_ax, None), None, None, PartitionSpec(b_ax, None))
+            return True, active_mesh, in_specs, x_spec
+
+        resolver = getattr(self.config, "runtime_sharding_resolver", None)
+        if resolver is None or stage_mesh is None:
+            return False, None, None, None
+
+        h_spec = resolver.with_mesh(stage_mesh).resolve(
+            dynamic_axes=common_types.HiddenStateSharding,
+            shape=hidden_states.shape,
+        )
+        if len(h_spec) != 3 or int(mesh_axis_size(stage_mesh, h_spec[1])) > 1:
+            return False, None, None, None
+        cand_b_ax, cand_c_ax = h_spec[0], h_spec[2]
+        b_size = int(mesh_axis_size(stage_mesh, cand_b_ax))
+        c_size = int(mesh_axis_size(stage_mesh, cand_c_ax))
+        if (b_size > 1 and batch_size % b_size != 0) or (c_size > 1 and channels % c_size != 0):
+            return False, None, None, None
+        b_ax = cand_b_ax if b_size > 1 else None
+        c_ax = cand_c_ax if c_size > 1 else None
+        if not _aux_shardings_compatible(b_ax, c_ax):
+            return False, None, None, None
+        x_spec = PartitionSpec(b_ax, None, c_ax)
+        in_specs = (x_spec, PartitionSpec(c_ax, None), None, None, PartitionSpec(b_ax, None))
+        return True, active_mesh, in_specs, x_spec
+
     def _short_conv(
         self,
         hidden_states: Float[Array, "batch seq channels"],
@@ -194,22 +363,74 @@ class PLELayer(spx.Module):
             ``[batch, seq, channels]`` and the trailing float32 state window
             ``[batch, channels, state_len]``.
         """
-        # Lazy import: easydel.layers.linear_attention imports easydel.operations -> easydel.caching.
-        from easydel.layers.linear_attention import dilated_depthwise_causal_conv, packed_depthwise_causal_conv
-
         batch, seq_len, channels = hidden_states.shape
         state_len = self.short_conv_state_len
-        kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
 
         if conv_state is None:
             # Stateless training/prefill path: keep ``hidden_states`` in its
             # native activation dtype, preserve sequence length across SP
             # ranks via 1-hop ``ppermute`` left-halo exchange, and slice only
-            # the trailing ``state_len`` window for ``new_state``.
-            if segment_ids is not None:
-                out = packed_depthwise_causal_conv(hidden_states, kernel, segment_ids, self.conv_dilation)
-            else:
-                out = dilated_depthwise_causal_conv(hidden_states, kernel, dilation=self.conv_dilation)
+            # the trailing ``state_len`` window for ``new_state``. On NVIDIA
+            # GPU without active SP, dispatch to public ``ejkernel.modules.causal_conv1d``
+            # to fuse dilated depthwise conv + SiLU in native dtype without an
+            # intermediate fp32 copy.
+            from easydel.infra.sequence_packing import resolve_sp_halo_context
+
+            extra_seq = ((segment_ids, 1),) if segment_ids is not None else ()
+            _, active_sp, _, _ = resolve_sp_halo_context(
+                hidden_states,
+                seq_len,
+                state_len,
+                seq_dim=1,
+                sp_axis="sp",
+                extra_seq_arrays=extra_seq,
+            )
+            conv_activated: Array | None = None
+            if (
+                active_sp is None
+                and jax.default_backend() == "gpu"
+                and self.conv_kernel_size >= 1
+                and self.conv_dilation >= 1
+                and hidden_states.dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+            ):
+                eligible, conv_mesh, conv_in_specs, conv_out_specs = self._resolve_gpu_conv_sharding(
+                    hidden_states,
+                    batch_size=batch,
+                    channels=channels,
+                    segment_ids=segment_ids,
+                )
+                if eligible:
+                    from ejkernel.modules import causal_conv1d
+
+                    weight_cw = self.conv1d.value[:, 0, :].T
+                    if weight_cw.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
+                        weight_cw = weight_cw.astype(jnp.float32)
+                    conv_activated = causal_conv1d(
+                        hidden_states,
+                        weight_cw,
+                        bias=None,
+                        conv_state=None,
+                        segment_ids=segment_ids,
+                        dilation=self.conv_dilation,
+                        activation="silu",
+                        return_conv_state=False,
+                        mesh=conv_mesh,
+                        in_specs=conv_in_specs,
+                        out_specs=conv_out_specs,
+                    )
+            if conv_activated is None:
+                # Lazy import: easydel.layers.linear_attention imports easydel.operations -> easydel.caching.
+                from easydel.layers.linear_attention import (
+                    dilated_depthwise_causal_conv,
+                    packed_depthwise_causal_conv,
+                )
+
+                kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
+                if segment_ids is not None:
+                    out = packed_depthwise_causal_conv(hidden_states, kernel, segment_ids, self.conv_dilation)
+                else:
+                    out = dilated_depthwise_causal_conv(hidden_states, kernel, dilation=self.conv_dilation)
+                conv_activated = jax.nn.silu(out).astype(hidden_states.dtype)
             if state_len == 0:
                 new_state = jnp.zeros((batch, channels, 0), dtype=jnp.float32)
             elif seq_len >= state_len:
@@ -236,7 +457,9 @@ class PLELayer(spx.Module):
                     new_state,
                     0.0,
                 )
-            return jax.nn.silu(out).astype(hidden_states.dtype), new_state
+            return conv_activated, new_state
+
+        kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
 
         x = hidden_states.transpose(0, 2, 1).astype(jnp.float32)  # [B, C, S]
         x_full = jnp.concatenate([conv_state.astype(jnp.float32), x], axis=-1)

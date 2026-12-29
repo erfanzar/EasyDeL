@@ -235,7 +235,7 @@ class RecurrentCacheView(BaseCacheView):
     )
     recurrent_state: Float[Array, "batch ..."] | ImplicitArray | None
     positions: Int[Array, "batch"] | None  # noqa: F821
-    seqlen_offset: Int[Array, ""] = field(default_factory=lambda: jnp.array(0, dtype=jnp.int32))
+    seqlen_offset: Int[Array, ""] = field(default_factory=lambda: allocate_sharded_zeros((), jnp.int32, PartitionSpec()))
     metadata: RecurrentCacheConfig = field(default=None)
     layer_index: int | None = field(pytree_node=False, default=None)
 
@@ -275,11 +275,15 @@ class RecurrentCacheView(BaseCacheView):
             rec_spec = partition_specs or PartitionSpec(paxis.batch_axis, paxis.head_axis, paxis.sequence_axis)
             recurrent_state = allocate_sharded_zeros((config.batch_size, *config.recurrent_state_shape), dtype, rec_spec)
 
+        seqlen_offset = allocate_sharded_zeros((), jnp.int32, PartitionSpec())
+        if config.seqlen_offset:
+            seqlen_offset = seqlen_offset + int(config.seqlen_offset)
+
         return cls(
             conv_state=conv_state,
             recurrent_state=recurrent_state,
             positions=allocate_sharded_zeros((config.batch_size,), jnp.int32, PartitionSpec()),
-            seqlen_offset=jnp.array(config.seqlen_offset, dtype=jnp.int32),
+            seqlen_offset=seqlen_offset,
             metadata=config,
             layer_index=layer_index,
         )
@@ -329,9 +333,7 @@ class RecurrentCacheView(BaseCacheView):
 
     def reset(self) -> RecurrentCacheView:
         """Zero conv, recurrent, position, and sequence-offset state."""
-        return zero_fields(self, ("conv_state", "recurrent_state", "positions")).replace(
-            seqlen_offset=jnp.array(0, dtype=jnp.int32)
-        )
+        return zero_fields(self, ("conv_state", "recurrent_state", "positions", "seqlen_offset"))
 
     def __repr__(self) -> str:
         cs = (

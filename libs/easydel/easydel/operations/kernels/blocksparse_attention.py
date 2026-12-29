@@ -21,6 +21,7 @@ import typing as tp
 import jax
 from eformer.loggings import get_logger
 from ejkernel.callib import has_tilelang_ffi_support  # pyright: ignore[reportMissingTypeStubs]
+from ejkernel.callib._cute_ffi import has_cute_ffi_support  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules import BlockSparseAttentionConfig, blocksparse_attention  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.ops import BwdParams, FwdParams  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.types import MaskInfo  # pyright: ignore[reportMissingTypeStubs]
@@ -36,6 +37,55 @@ from ._dense_common import BaseDenseAttentionOp, cfg_field_str
 from .vanilla_attention import VanillaAttn
 
 logger = get_logger("EasyDeL-BlockSparseAttn")
+
+
+def _is_cute_fa4_blocksparse_ok(
+    *,
+    query: Array,
+    key: Array,
+    value: Array,
+    eff_dtype: tp.Any,
+    mask_info: MaskInfo | None,
+    sliding_window: int | tuple[int, int] | None,
+    logits_soft_cap: float | None,
+    softmax_aux: Array | None,
+    require_large_dim: bool,
+) -> bool:
+    """Return True iff this call genuinely qualifies for Blackwell SM100 CuTe FA4."""
+    if not has_cute_ffi_support():
+        return False
+    query_length, key_length = int(query.shape[1]), int(key.shape[1])
+    query_dim, value_dim = int(query.shape[-1]), int(value.shape[-1])
+    if require_large_dim and max(query_dim, value_dim) <= 128:
+        return False
+    if mask_info is not None:
+        is_trivial_all_valid = (
+            getattr(mask_info, "_attention_mask", None) is None
+            and bool(getattr(mask_info, "all_valid", False))
+            and not bool(getattr(mask_info, "causal_mask_baked_in", False))
+            and not bool(getattr(mask_info, "sliding_window_baked_in", False))
+            and not bool(getattr(mask_info, "chunked_mask_baked_in", False))
+            and not bool(getattr(mask_info, "token_type_ids_baked_in", False))
+            and getattr(mask_info, "q_positions", None) is None
+            and getattr(mask_info, "kv_positions", None) is None
+            and query_length == key_length
+        )
+        if not is_trivial_all_valid:
+            return False
+    try:
+        from ejkernel.kernels._cute.flash_attention._sm100_fa4 import is_cute_fa4_eligible
+    except Exception:
+        return False
+    return is_cute_fa4_eligible(
+        dtype=eff_dtype,
+        head_dim_qk=query_dim,
+        head_dim_v=value_dim,
+        num_heads=int(query.shape[2]),
+        num_kv_heads=int(key.shape[2]),
+        sliding_window=sliding_window,
+        logits_soft_cap=logits_soft_cap,
+        softmax_aux=softmax_aux,
+    )
 
 
 def _extract_block_size(cfg_obj: tp.Any, *field_names: str) -> int | None:
@@ -102,7 +152,22 @@ class BlockSparseAttn(BaseDenseAttentionOp):
         blocksparse_cfg = self.metadata.get_operation_config("blocksparse")
         force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
         cfg_plat = "xla" if force_xla else cfg_field_str(blocksparse_cfg, "platform")
-        gpu_tilelang_ok = is_gpu and has_tilelang_ffi_support() and cfg_plat in ("auto", "tilelang")
+        gpu_cute_ok = (
+            is_gpu
+            and cfg_plat in ("auto", "cute")
+            and _is_cute_fa4_blocksparse_ok(
+                query=query,
+                key=key,
+                value=value,
+                eff_dtype=getattr(self.metadata, "runtime_dtype", query.dtype),
+                mask_info=mask_info,
+                sliding_window=sliding_window,
+                logits_soft_cap=logits_soft_cap,
+                softmax_aux=softmax_aux,
+                require_large_dim=(cfg_plat == "auto"),
+            )
+        )
+        gpu_tilelang_ok = is_gpu and ((has_tilelang_ffi_support() and cfg_plat in ("auto", "tilelang")) or gpu_cute_ok)
 
         # Native TileLang (and Triton/XLA) on GPU support ``query_dim != value_dim``
         # directly; only TPU Pallas and legacy CUDA C++ require matching Q/V dims.

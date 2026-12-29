@@ -139,6 +139,7 @@ def apply_conv_with_state(
     sp_axis: str = "sp",
     fused_mesh: tp.Any = None,
     fused_batch_axis: tp.Any = None,
+    return_state: bool = True,
 ) -> tuple[
     Float[Array, "batch seq_len dim"],
     Float[Array, "batch dim d_conv"] | None,
@@ -178,6 +179,9 @@ def apply_conv_with_state(
             the rightmost cached prefix instead of zero-padding.
         segment_ids: Optional packed segment ids. When provided, the prefill
             convolution resets its rolling window at segment boundaries.
+        return_state: When ``False``, skip extracting and transposing the
+            trailing ``d_conv`` state slice and return ``(output, None)``
+            (used on uncached training steps where conv state is discarded).
 
     Returns:
         A tuple of ``(output, new_state)`` where:
@@ -310,6 +314,9 @@ def apply_conv_with_state(
             output = activation(output).astype(output_dtype)
         if has_prefix:
             output = output[:, -seq_len:, :]
+
+    if not return_state:
+        return output, None
 
     if seq_len >= d_conv:
         new_state = x[:, -d_conv:, :].transpose(0, 2, 1)

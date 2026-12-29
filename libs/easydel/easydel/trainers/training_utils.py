@@ -2428,6 +2428,7 @@ def compile_trainer_step(
     # SPMD mesh. Honor TrainingArguments' contract: ignore it in that case.
     if mesh is not None and not bool(getattr(mesh, "is_mpmd", False)):
         schedule = None
+
     def _build_regular_jit() -> tp.Callable[..., tp.Any]:
         from .batch_placement import release_batch_slot, replicated_batch_slot_spec, wrap_batch_placed
 
@@ -2454,7 +2455,30 @@ def compile_trainer_step(
             kwargs["in_shardings"] = effective_in_shardings
         if out_shardings is not _UNSPECIFIED:
             kwargs["out_shardings"] = out_shardings
-        compiled = spx.jit(fn, **kwargs)
+        sync_mode = (
+            getattr(arguments, "gradient_sync_mode", "per_microbatch") or "per_microbatch"
+            if arguments is not None
+            else "per_microbatch"
+        )
+        target_fn = fn
+        if sync_mode != "per_microbatch":
+            from .grad_sync import active_gradient_sync_mode
+
+            bound_param_shardings = None
+            if (
+                effective_in_shardings is not _UNSPECIFIED
+                and isinstance(effective_in_shardings, (tuple, list))
+                and len(effective_in_shardings) > 0
+            ):
+                bound_param_shardings = getattr(effective_in_shardings[0], "graphstate", None)
+
+            @functools.wraps(fn)
+            def _wrapped_sync_fn(*a, **k):
+                with active_gradient_sync_mode(sync_mode, param_shardings=bound_param_shardings):
+                    return fn(*a, **k)
+
+            target_fn = _wrapped_sync_fn
+        compiled = spx.jit(target_fn, **kwargs)
         compiled.static_argnums_ = static_nums
         return wrap_batch_placed(compiled, batch_spec, mesh)
 
@@ -3453,6 +3477,57 @@ def finalize_accumulation(
     return grads, metrics
 
 
+_GRAD_SYNC_PACKED_EMBED_KEYS: tp.Final[frozenset[str]] = frozenset(
+    {"image_embeds", "image_embed_positions", "image_embed_mask", *PACKED_EMBED_PER_IMAGE_KEYS}
+)
+
+
+def _build_grad_sync_batch_pspecs(
+    batch: tp.Any,
+    batch_size: int,
+    batch_sync_axis: str | tuple[str, ...],
+    *,
+    prompt_group_size: int | None = None,
+) -> tuple[tp.Any, str | None]:
+    """Build per-leaf ``PartitionSpec``s for ``shard_map`` gradient sync, or return an incompatibility reason.
+
+    Matches :func:`infer_prompt_batch_axis` (handling mRoPE ``(3, B, S)`` position IDs
+    by sharding axis 1) and :func:`dp_sharding._batch_compatible_with_dp_vmap`
+    (replicating ``SHARED_GENERATION_MODEL_INPUT_KEYS`` and scalars, while rejecting
+    ``prompt_group_size > 1``, packed-embed leaves, and non-scalar leaves unaligned
+    with ``batch_size`` so callers fall back cleanly to ``"per_microbatch"``).
+    """
+    if prompt_group_size is not None and int(prompt_group_size) > 1:
+        return None, f"prompt_group_size={prompt_group_size} > 1"
+
+    incompatible: list[str] = []
+
+    def _leaf_pspec(path, x):
+        if x is None:
+            return jax.sharding.PartitionSpec()
+        shape = getattr(x, "shape", None)
+        if shape is None or len(shape) == 0:
+            return jax.sharding.PartitionSpec()
+        key = next((entry.key for entry in reversed(path) if isinstance(entry, tu.DictKey)), None)
+        if key in SHARED_GENERATION_MODEL_INPUT_KEYS:
+            return jax.sharding.PartitionSpec()
+        if key in _GRAD_SYNC_PACKED_EMBED_KEYS:
+            incompatible.append(f"packed-embed key {key!r}")
+            return jax.sharding.PartitionSpec()
+        axis = infer_prompt_batch_axis(x, batch_size, key=key)
+        if axis is None:
+            incompatible.append(f"unaligned leaf {key!r} with shape {tuple(shape)!r}")
+            return jax.sharding.PartitionSpec()
+        spec: list[tp.Any] = [None] * len(shape)
+        spec[axis] = batch_sync_axis
+        return jax.sharding.PartitionSpec(*spec)
+
+    pspecs = jax.tree_util.tree_map_with_path(_leaf_pspec, batch)
+    if incompatible:
+        return None, incompatible[0]
+    return pspecs, None
+
+
 def minibatch_call(
     state: EasyDeLState,
     batch: dict,
@@ -3460,6 +3535,8 @@ def minibatch_call(
     grad_fn: tp.Callable[[jax.Array, dict], tuple[jax.Array, LossMetrics]],
     microbatch_weight_fn: tp.Callable[[tp.Any, dict], jax.Array] | None = None,
     prompt_group_size: int | None = None,
+    gradient_sync_mode: str | None = None,
+    param_shardings: tp.Any = None,
 ) -> tuple[jax.Array, LossMetrics]:
     """
     Processes batch in smaller chunks for gradient accumulation using jax.lax.scan.
@@ -3512,6 +3589,378 @@ def minibatch_call(
             f"({minibatch_size}) for gradient accumulation."
         )
     if num_accum_steps > 1:
+        from .grad_sync import (
+            VALID_GRADIENT_SYNC_MODES,
+            all_gather_param_leaf_in_shard_map,
+            get_active_gradient_sync_mode,
+            get_active_gradient_sync_param_shardings,
+            reduce_grad_tree_in_shard_map,
+            resolve_grad_sync_plan,
+            unwrap_value_and_grad_loss_fn,
+            value_and_grad_zero2_streaming,
+        )
+
+        eff_sync_mode = get_active_gradient_sync_mode() if gradient_sync_mode is None else gradient_sync_mode
+        if eff_sync_mode not in VALID_GRADIENT_SYNC_MODES:
+            raise ValueError(f"`gradient_sync_mode` must be one of {VALID_GRADIENT_SYNC_MODES}, got {eff_sync_mode!r}.")
+
+        sync_plan = None
+        if eff_sync_mode != "per_microbatch":
+            active_mesh = spx.get_incontext_mesh(raise_error=False)
+            resolved_p_shardings = (
+                param_shardings if param_shardings is not None else get_active_gradient_sync_param_shardings()
+            )
+            if resolved_p_shardings is None:
+                leaf_shardings = jax.tree_util.tree_map(
+                    lambda x: getattr(x, "sharding", jax.sharding.PartitionSpec()),
+                    state.graphstate,
+                )
+                has_named = any(
+                    isinstance(sh, jax.sharding.NamedSharding) for sh in jax.tree_util.tree_leaves(leaf_shardings)
+                )
+                if has_named:
+                    resolved_p_shardings = leaf_shardings
+                elif hasattr(state, "model") and hasattr(state.model, "resolve_sharding_for_tree"):
+                    try:
+                        resolved_p_shardings = state.model.resolve_sharding_for_tree(state.graphstate)
+                    except Exception:
+                        resolved_p_shardings = leaf_shardings
+                else:
+                    resolved_p_shardings = leaf_shardings
+            if active_mesh is None:
+                for sh in jax.tree_util.tree_leaves(resolved_p_shardings):
+                    if hasattr(sh, "mesh"):
+                        active_mesh = sh.mesh
+                        break
+            sync_plan = resolve_grad_sync_plan(
+                eff_sync_mode,
+                active_mesh,
+                resolved_p_shardings,
+                param_shapes=state.graphstate,
+            )
+            if sync_plan is None:
+                logger.warn_once(
+                    f"minibatch_call: gradient_sync_mode={eff_sync_mode!r} is ineligible on the active mesh; "
+                    "falling back to 'per_microbatch'."
+                )
+            elif sync_plan.mode in ("zero1", "zero2", "ep_once") and minibatch_size % sync_plan.sync_size != 0:
+                logger.warn_once(
+                    f"minibatch_call: gradient_sync_mode={eff_sync_mode!r} requires minibatch_size "
+                    f"({minibatch_size}) divisible by sync_size ({sync_plan.sync_size}); "
+                    "falling back to 'per_microbatch'."
+                )
+                sync_plan = None
+
+        batch_pspecs = None
+        ep_once_unwrapped = None
+        if sync_plan is not None and sync_plan.mode in ("zero1", "zero2", "ep_once"):
+            batch_pspecs, batch_incompat = _build_grad_sync_batch_pspecs(
+                batch,
+                batch_size,
+                sync_plan.batch_sync_axis,
+                prompt_group_size=prompt_group_size,
+            )
+            if batch_incompat is not None:
+                logger.warn_once(
+                    f"minibatch_call: gradient_sync_mode={eff_sync_mode!r} is incompatible with batch "
+                    f"({batch_incompat}); falling back to 'per_microbatch'."
+                )
+                sync_plan = None
+        if sync_plan is not None and sync_plan.mode == "ep_once" and microbatch_weight_fn is not None:
+            ep_once_unwrapped = unwrap_value_and_grad_loss_fn(grad_fn)
+            if ep_once_unwrapped is None:
+                logger.warn_once(
+                    "minibatch_call: gradient_sync_mode='ep_once' with weighted microbatches requires "
+                    "an unwrappable jax.value_and_grad(..., has_aux=True) grad_fn so expert gradients "
+                    "are weighted before reverse all_to_all; falling back to 'per_microbatch'."
+                )
+                sync_plan = None
+
+        if sync_plan is not None and sync_plan.mode in ("zero1", "zero2", "ep_once"):
+            local_batch_size = batch_size // sync_plan.sync_size
+            local_minibatch_size = minibatch_size // sync_plan.sync_size
+
+            def _slice_local_minibatch(tree, start_index):
+                return _slice_batch_for_scheduled_step(
+                    tree,
+                    local_batch_size,
+                    start_index,
+                    local_minibatch_size,
+                    prompt_group_size=None,
+                )
+
+            def _shard_accum_body(p_local, batch_local):
+                p_work = (
+                    jax.tree_util.tree_map(
+                        lambda p, sp: all_gather_param_leaf_in_shard_map(p, sp, sync_axes=sync_plan.sync_axes),
+                        p_local,
+                        sync_plan.param_pspecs,
+                    )
+                    if sync_plan.mode in ("zero1", "zero2")
+                    else p_local
+                )
+                shape_mb_local = _slice_local_minibatch(batch_local, 0)
+                (_, metrics_shape_loc), grads_shape_loc = jax.eval_shape(grad_fn, p_work, shape_mb_local)
+                target_dtypes = jax.tree_util.tree_map(lambda s: s.dtype, grads_shape_loc)
+
+                def _loc_metric_zeros(x):
+                    return jnp.zeros(x.shape, jnp.float32)
+
+                # Under zero2, keep the gradient accumulator FSDP-sharded
+                # (matching ``p_local`` shapes, 1/N size) while preserving
+                # ``float0`` / non-inexact tangent dtypes from ``grads_shape_loc``.
+                grad_acc_shape_ref = (
+                    jax.tree_util.tree_map(
+                        lambda p_loc, g_sh: jax.ShapeDtypeStruct(p_loc.shape, g_sh.dtype),
+                        p_local,
+                        grads_shape_loc,
+                    )
+                    if sync_plan.mode == "zero2"
+                    else grads_shape_loc
+                )
+                init_acc_loc = {
+                    "grads": jax.tree_util.tree_map(_fp32_grad_zeros, grad_acc_shape_ref),
+                    "metrics": jax.tree_util.tree_map(_loc_metric_zeros, metrics_shape_loc),
+                }
+                has_ws = isinstance(metrics_shape_loc, LossMetrics) and metrics_shape_loc.weight_sum is not None
+                if has_ws:
+                    init_acc_loc["weight_sum"] = jnp.zeros(metrics_shape_loc.weight_sum.shape, dtype=jnp.float32)
+
+                loc_starts = jnp.arange(num_accum_steps, dtype=jnp.int32) * local_minibatch_size
+                psum_axis = sync_plan.sync_axes if len(sync_plan.sync_axes) > 1 else sync_plan.sync_axes[0]
+                zero2_unwrapped = unwrap_value_and_grad_loss_fn(grad_fn) if sync_plan.mode == "zero2" else None
+
+                if microbatch_weight_fn is None:
+
+                    def _acc_uniform(acc, start_idx):
+                        mb_loc = _slice_local_minibatch(batch_local, start_idx)
+                        if sync_plan.mode == "zero2" and zero2_unwrapped is not None:
+                            raw_loss_fn, allow_int = zero2_unwrapped
+                            (_, step_aux), step_grads = value_and_grad_zero2_streaming(
+                                raw_loss_fn,
+                                acc["grads"],
+                                p_work,
+                                sync_plan,
+                                mb_loc,
+                                has_aux=True,
+                                divisor=1.0,
+                                allow_int=allow_int,
+                            )
+                        else:
+                            (_, step_aux), step_grads = grad_fn(p_work, mb_loc)
+                            if sync_plan.mode == "zero2":
+                                step_grads = reduce_grad_tree_in_shard_map(
+                                    step_grads,
+                                    sync_plan,
+                                    divisor=1.0,
+                                    target_dtypes=jax.tree_util.tree_map(lambda a: a.dtype, acc["grads"]),
+                                    squeeze_leading=False,
+                                    reduce_all=True,
+                                )
+                        nxt = {
+                            "grads": jax.tree_util.tree_map(_add_grad_leaf, acc["grads"], step_grads),
+                            "metrics": jax.tree_util.tree_map(
+                                lambda a, m: a + jnp.asarray(m, jnp.float32), acc["metrics"], step_aux
+                            ),
+                        }
+                        if has_ws:
+                            nxt["weight_sum"] = acc["weight_sum"] + jnp.asarray(step_aux.weight_sum, jnp.float32)
+                        return nxt, None
+
+                    final_loc, _ = jax.lax.scan(_acc_uniform, init_acc_loc, loc_starts, length=num_accum_steps)
+                    global_div = float(sync_plan.sync_size * num_accum_steps)
+                    if sync_plan.mode == "zero2":
+
+                        def _div_and_cast(g, s):
+                            if (
+                                getattr(g, "dtype", None) == jax.dtypes.float0
+                                or getattr(s, "dtype", None) == jax.dtypes.float0
+                            ):
+                                return g
+                            return _cast_grad_leaf(g / global_div, s)
+
+                        grads_out = jax.tree_util.tree_map(_div_and_cast, final_loc["grads"], grads_shape_loc)
+                    else:
+                        grads_out = reduce_grad_tree_in_shard_map(
+                            final_loc["grads"],
+                            sync_plan,
+                            divisor=global_div,
+                            target_dtypes=target_dtypes,
+                            squeeze_leading=False,
+                        )
+                    metrics_out = jax.tree_util.tree_map(
+                        lambda x, s: (
+                            (jax.lax.psum(x, psum_axis) / global_div).astype(s.dtype)
+                            if jnp.issubdtype(s.dtype, jnp.inexact)
+                            else (jax.lax.psum(x, psum_axis) / global_div)
+                        ),
+                        final_loc["metrics"],
+                        metrics_shape_loc,
+                    )
+                else:
+                    raw_w = jax.lax.map(
+                        lambda s: jnp.asarray(
+                            microbatch_weight_fn(p_work, _slice_local_minibatch(batch_local, s)), jnp.float32
+                        ).reshape(()),
+                        loc_starts,
+                    )
+                    pos_w = jnp.where(raw_w > 0, raw_w, jnp.float32(0.0))
+                    global_total_w = jax.lax.psum(jnp.sum(pos_w), psum_axis)
+                    safe_total_w = jnp.where(global_total_w > 0, global_total_w, jnp.float32(1.0))
+
+                    def _w_add(a, x, w):
+                        if (
+                            getattr(a, "dtype", None) == jax.dtypes.float0
+                            or getattr(x, "dtype", None) == jax.dtypes.float0
+                        ):
+                            return a
+                        x_cast = jnp.asarray(x, a.dtype)
+                        return a + jnp.where(w > 0, x_cast * w.astype(a.dtype), jnp.zeros((), a.dtype))
+
+                    def _acc_weighted(acc, xs):
+                        start_idx, w = xs
+                        mb_loc = _slice_local_minibatch(batch_local, start_idx)
+                        if sync_plan.mode == "zero2" and zero2_unwrapped is not None:
+                            raw_loss_fn, allow_int = zero2_unwrapped
+                            (_, step_aux), red_grads = value_and_grad_zero2_streaming(
+                                raw_loss_fn,
+                                acc["grads"],
+                                p_work,
+                                sync_plan,
+                                mb_loc,
+                                has_aux=True,
+                                divisor=1.0,
+                                pre_scale=w,
+                                allow_int=allow_int,
+                            )
+                            next_grads = jax.tree_util.tree_map(_add_grad_leaf, acc["grads"], red_grads)
+                        elif sync_plan.mode == "ep_once" and ep_once_unwrapped is not None:
+                            # Weight the scalar loss BEFORE differentiating so each sending rank's
+                            # weight w_r scales its activation cotangents prior to reverse all_to_all
+                            # (avoiding mis-weighting expert gradients by the owning rank's weight).
+                            raw_loss_fn, allow_int = ep_once_unwrapped
+
+                            def _ep_weighted_loss(p_, mb_, w_):
+                                loss_v, aux_v = raw_loss_fn(p_, mb_)
+                                w_cast = jnp.where(w_ > 0, w_, jnp.float32(0.0)).astype(loss_v.dtype)
+                                scaled_loss = jnp.where(w_ > 0, loss_v * w_cast, jnp.zeros_like(loss_v))
+                                return scaled_loss, aux_v
+
+                            (_, step_aux), step_grads = jax.value_and_grad(
+                                _ep_weighted_loss,
+                                argnums=0,
+                                has_aux=True,
+                                allow_int=allow_int,
+                            )(p_work, mb_loc, w)
+                            next_grads = jax.tree_util.tree_map(_add_grad_leaf, acc["grads"], step_grads)
+                        else:
+                            (_, step_aux), step_grads = grad_fn(p_work, mb_loc)
+                            if sync_plan.mode == "zero2":
+
+                                def _scale_grad(g):
+                                    if getattr(g, "dtype", None) == jax.dtypes.float0:
+                                        return g
+                                    return jnp.where(w > 0, g.astype(jnp.float32) * w, jnp.zeros_like(g, jnp.float32))
+
+                                w_grads = jax.tree_util.tree_map(_scale_grad, step_grads)
+                                red_grads = reduce_grad_tree_in_shard_map(
+                                    w_grads,
+                                    sync_plan,
+                                    divisor=1.0,
+                                    target_dtypes=jax.tree_util.tree_map(lambda a: a.dtype, acc["grads"]),
+                                    squeeze_leading=False,
+                                    reduce_all=True,
+                                )
+                                next_grads = jax.tree_util.tree_map(_add_grad_leaf, acc["grads"], red_grads)
+                            else:
+                                next_grads = jax.tree_util.tree_map(
+                                    lambda a, g: _w_add(a, g, w), acc["grads"], step_grads
+                                )
+                        nxt = {
+                            "grads": next_grads,
+                            "metrics": jax.tree_util.tree_map(lambda a, m: _w_add(a, m, w), acc["metrics"], step_aux),
+                        }
+                        if has_ws:
+                            nxt["weight_sum"] = acc["weight_sum"] + jnp.asarray(step_aux.weight_sum, jnp.float32)
+                        return nxt, None
+
+                    final_loc, _ = jax.lax.scan(_acc_weighted, init_acc_loc, (loc_starts, pos_w), length=num_accum_steps)
+                    if sync_plan.mode == "zero2":
+
+                        def _w_div_and_cast(g, s):
+                            if (
+                                getattr(g, "dtype", None) == jax.dtypes.float0
+                                or getattr(s, "dtype", None) == jax.dtypes.float0
+                            ):
+                                return g
+                            return jnp.where(
+                                global_total_w > 0,
+                                _cast_grad_leaf(g / safe_total_w, s),
+                                jnp.zeros(g.shape, s.dtype),
+                            )
+
+                        grads_out = jax.tree_util.tree_map(_w_div_and_cast, final_loc["grads"], grads_shape_loc)
+                    else:
+                        grads_out = reduce_grad_tree_in_shard_map(
+                            final_loc["grads"],
+                            sync_plan,
+                            divisor=safe_total_w,
+                            target_dtypes=target_dtypes,
+                            squeeze_leading=False,
+                        )
+                        grads_out = jax.tree_util.tree_map(
+                            lambda g: (
+                                g
+                                if getattr(g, "dtype", None) == jax.dtypes.float0
+                                else jnp.where(global_total_w > 0, g, jnp.zeros_like(g))
+                            ),
+                            grads_out,
+                        )
+                    metrics_out = jax.tree_util.tree_map(
+                        lambda x, s: (
+                            jnp.where(
+                                global_total_w > 0,
+                                (jax.lax.psum(x, psum_axis) / safe_total_w).astype(s.dtype),
+                                jnp.zeros(s.shape, s.dtype),
+                            )
+                            if jnp.issubdtype(s.dtype, jnp.inexact)
+                            else jnp.where(
+                                global_total_w > 0,
+                                jax.lax.psum(x, psum_axis) / safe_total_w,
+                                jnp.zeros(s.shape, jnp.float32),
+                            )
+                        ),
+                        final_loc["metrics"],
+                        metrics_shape_loc,
+                    )
+
+                if has_ws:
+                    metrics_out = metrics_out.replace(weight_sum=jax.lax.psum(final_loc["weight_sum"], psum_axis))
+                return grads_out, metrics_out
+
+            # Resolve output metric PartitionSpec structure (replicated) via eval_shape.
+            (_, metrics_out_shape), _ = jax.eval_shape(
+                grad_fn,
+                state.graphstate,
+                _slice_batch_for_scheduled_step(
+                    batch,
+                    batch_size,
+                    0,
+                    minibatch_size,
+                    prompt_group_size=prompt_group_size,
+                ),
+            )
+            metrics_out_pspecs = jax.tree_util.tree_map(lambda _: jax.sharding.PartitionSpec(), metrics_out_shape)
+            gradients, metrics = jax.shard_map(
+                _shard_accum_body,
+                mesh=sync_plan.jax_mesh,
+                in_specs=(sync_plan.param_pspecs, batch_pspecs),
+                out_specs=(sync_plan.param_pspecs, metrics_out_pspecs),
+                check_vma=False,
+            )(state.graphstate, batch)
+            return gradients, metrics  # type: ignore[return-value]
+
+        graphstate_for_scan = state.graphstate
 
         def slice_minibatch(tree, start_index):
             """Extract one minibatch while leaving shared/global leaves untouched."""
@@ -3527,21 +3976,17 @@ def minibatch_call(
 
         (_, metrics_shape), grads_shape = jax.eval_shape(
             grad_fn,
-            state.graphstate,
+            graphstate_for_scan,
             shape_minibatch,
         )
-
-        def _fp32_zeros(x):
-            """Zero accumulator in fp32 for floating/inexact leaves to prevent low-precision swamping."""
-            dtype = jnp.float32 if jnp.issubdtype(x.dtype, jnp.inexact) else x.dtype
-            return jnp.zeros(x.shape, dtype)
 
         def _metric_zeros(x):
             """Zero accumulator in fp32 so weighted or uniform means never truncate."""
             return jnp.zeros(x.shape, jnp.float32)
 
+        init_grads = jax.tree_util.tree_map(_fp32_grad_zeros, grads_shape)
         init_acc = {
-            "grads": jax.tree_util.tree_map(_fp32_zeros, grads_shape),
+            "grads": init_grads,
             "metrics": jax.tree_util.tree_map(_metric_zeros, metrics_shape),
         }
         # LossMetrics.weight_sum is an additive token counter, not an intensive
@@ -3558,9 +4003,9 @@ def minibatch_call(
             def accumulate_gradients(acc, start_index):
                 """Accumulate gradients (in fp32) and metrics for each minibatch."""
                 minibatch = slice_minibatch(batch, start_index)
-                (_, step_aux), step_grads = grad_fn(state.graphstate, minibatch)
+                (_, step_aux), step_grads = grad_fn(graphstate_for_scan, minibatch)
                 new_acc = {
-                    "grads": jax.tree_util.tree_map(lambda a, g: a + g.astype(a.dtype), acc["grads"], step_grads),
+                    "grads": jax.tree_util.tree_map(_add_grad_leaf, acc["grads"], step_grads),
                     "metrics": jax.tree_util.tree_map(
                         lambda a, m: a + jnp.asarray(m, jnp.float32), acc["metrics"], step_aux
                     ),
@@ -3576,7 +4021,11 @@ def minibatch_call(
                 length=num_accum_steps,
             )
             gradients = jax.tree_util.tree_map(
-                lambda x, s: (x / num_accum_steps).astype(s.dtype), final_acc["grads"], grads_shape
+                lambda x, s: (
+                    x if getattr(x, "dtype", None) == jax.dtypes.float0 else _cast_grad_leaf(x / num_accum_steps, s)
+                ),
+                final_acc["grads"],
+                grads_shape,
             )
             metrics = jax.tree_util.tree_map(
                 lambda x, s: (
@@ -3594,7 +4043,7 @@ def minibatch_call(
             # and all-zero batches return zeros (matching execution-mode ``finalize_accumulation``).
             raw_weights = jax.lax.map(
                 lambda s: jnp.asarray(
-                    microbatch_weight_fn(state.graphstate, slice_minibatch(batch, s)), jnp.float32
+                    microbatch_weight_fn(graphstate_for_scan, slice_minibatch(batch, s)), jnp.float32
                 ).reshape(()),
                 start_indices,
             )
@@ -3607,6 +4056,8 @@ def minibatch_call(
             )
 
             def _weighted_add(a, x, w):
+                if getattr(a, "dtype", None) == jax.dtypes.float0 or getattr(x, "dtype", None) == jax.dtypes.float0:
+                    return a
                 x_cast = jnp.asarray(x, a.dtype)
                 return a + jnp.where(w > 0, x_cast * w.astype(a.dtype), jnp.zeros((), a.dtype))
 
@@ -3614,7 +4065,7 @@ def minibatch_call(
                 """Accumulate ``scale_i * (grads_i, metrics_i)`` in fp32 for one minibatch."""
                 start_index, scale = xs
                 minibatch = slice_minibatch(batch, start_index)
-                (_, step_aux), step_grads = grad_fn(state.graphstate, minibatch)
+                (_, step_aux), step_grads = grad_fn(graphstate_for_scan, minibatch)
                 new_acc = {
                     "grads": jax.tree_util.tree_map(lambda a, g: _weighted_add(a, g, scale), acc["grads"], step_grads),
                     "metrics": jax.tree_util.tree_map(lambda a, m: _weighted_add(a, m, scale), acc["metrics"], step_aux),
@@ -3629,7 +4080,7 @@ def minibatch_call(
                 (start_indices, scales),
                 length=num_accum_steps,
             )
-            gradients = jax.tree_util.tree_map(lambda g, s: g.astype(s.dtype), final_acc["grads"], grads_shape)
+            gradients = jax.tree_util.tree_map(_cast_grad_leaf, final_acc["grads"], grads_shape)
             metrics = jax.tree_util.tree_map(
                 lambda m, s: m.astype(s.dtype) if jnp.issubdtype(s.dtype, jnp.inexact) else m,
                 final_acc["metrics"],

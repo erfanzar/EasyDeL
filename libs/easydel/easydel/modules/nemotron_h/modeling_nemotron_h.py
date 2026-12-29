@@ -76,6 +76,8 @@ from easydel.infra.utils import (
     _save_moe_up_down_fwd_policy,
     _save_moe_up_fwd_policy,
     _save_moe_up_proj_fwd_policy,
+    _save_ssm_conv_fwd_policy,
+    _save_ssm_full_fwd_policy,
     _save_ssm_fwd_policy,
     _save_ssm_inproj_fwd_policy,
     auto_remat,
@@ -1036,6 +1038,74 @@ class _NemotronHRematSsmInProjFwdBlock(NemotronHBlock):
         )
 
 
+class _NemotronHRematSsmConvFwdBlock(NemotronHBlock):
+    """Mamba-2 :class:`NemotronHBlock` specialization saving SSM-2, ``in_proj``, conv1d, and gated norm."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under SSM-2 + conv/norm forward remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematSsmFullFwdBlock(NemotronHBlock):
+    """Mamba-2 :class:`NemotronHBlock` specialization saving full SSM-2 forward path."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under full SSM-2 forward remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
 class _NemotronHRematMoeUpDownFwdBlock(NemotronHBlock):
     """MoE :class:`NemotronHBlock` specialization saving routed up- and down-projection GMM outputs."""
 
@@ -1151,14 +1221,23 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
         gc_policy = config.gradient_checkpointing
         gc_policy_name = gc_policy.value if hasattr(gc_policy, "value") else gc_policy
         remat_ssm_inproj_block = None
+        remat_moe_half_block = None
+        remat_moe_most_block = None
         remat_moe_up_down_block = None
         if gc_policy_name in (
             "save_attn_fwd",
+            "save_attn_moe_fwd",
             "save_attn_ssm_fwd",
+            "save_attn_ssm_half_moe_fwd",
+            "save_attn_ssm_most_moe_fwd",
             "save_attn_ssm_moe_fwd",
+            "save_attn_ssm_moe_half_wy_fwd",
+            "save_attn_ssm_moe_wy_fwd",
             "save_attn_ssm_moe_proj_fwd",
             "save_attn_ssm_inproj_moe_fwd",
             "save_attn_ssm_moe_down_fwd",
+            "save_attn_ssm_conv_moe_fwd",
+            "save_attn_ssm_full_moe_fwd",
         ):
             remat_nothing_block = auto_remat(
                 _NemotronHRematNothingBlock,
@@ -1167,30 +1246,49 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
             remat_attn_block = (
                 auto_remat(_NemotronHRematAttnProjFwdBlock, policy=_save_attn_proj_fwd_policy)
                 if gc_policy_name
-                in ("save_attn_ssm_moe_proj_fwd", "save_attn_ssm_inproj_moe_fwd", "save_attn_ssm_moe_down_fwd")
-                else auto_remat(_NemotronHRematAttnFwdBlock, policy="save_attn_fwd")
-            )
-            remat_ssm_block = (
-                auto_remat(_NemotronHRematSsmFwdBlock, policy=_save_ssm_fwd_policy)
-                if gc_policy_name
                 in (
-                    "save_attn_ssm_fwd",
-                    "save_attn_ssm_moe_fwd",
                     "save_attn_ssm_moe_proj_fwd",
                     "save_attn_ssm_inproj_moe_fwd",
                     "save_attn_ssm_moe_down_fwd",
+                    "save_attn_ssm_conv_moe_fwd",
+                    "save_attn_ssm_full_moe_fwd",
                 )
-                else remat_nothing_block
+                else auto_remat(_NemotronHRematAttnFwdBlock, policy="save_attn_fwd")
             )
+            if gc_policy_name == "save_attn_ssm_conv_moe_fwd":
+                remat_ssm_block = auto_remat(_NemotronHRematSsmConvFwdBlock, policy=_save_ssm_conv_fwd_policy)
+            elif gc_policy_name == "save_attn_ssm_full_moe_fwd":
+                remat_ssm_block = auto_remat(_NemotronHRematSsmFullFwdBlock, policy=_save_ssm_full_fwd_policy)
+            elif gc_policy_name in (
+                "save_attn_ssm_fwd",
+                "save_attn_ssm_half_moe_fwd",
+                "save_attn_ssm_most_moe_fwd",
+                "save_attn_ssm_moe_fwd",
+                "save_attn_ssm_moe_half_wy_fwd",
+                "save_attn_ssm_moe_wy_fwd",
+                "save_attn_ssm_moe_proj_fwd",
+                "save_attn_ssm_inproj_moe_fwd",
+                "save_attn_ssm_moe_down_fwd",
+            ):
+                remat_ssm_block = auto_remat(_NemotronHRematSsmFwdBlock, policy=_save_ssm_fwd_policy)
+            else:
+                remat_ssm_block = remat_nothing_block
             if gc_policy_name == "save_attn_ssm_inproj_moe_fwd":
                 remat_ssm_inproj_block = auto_remat(
                     _NemotronHRematSsmInProjFwdBlock,
                     policy=_save_ssm_inproj_fwd_policy,
                 )
-            if gc_policy_name == "save_attn_ssm_moe_proj_fwd":
+            if gc_policy_name in (
+                "save_attn_ssm_moe_proj_fwd",
+                "save_attn_ssm_conv_moe_fwd",
+                "save_attn_ssm_full_moe_fwd",
+            ):
                 remat_moe_block = auto_remat(_NemotronHRematMoeUpProjFwdBlock, policy=_save_moe_up_proj_fwd_policy)
             elif gc_policy_name in (
+                "save_attn_moe_fwd",
                 "save_attn_ssm_moe_fwd",
+                "save_attn_ssm_moe_half_wy_fwd",
+                "save_attn_ssm_moe_wy_fwd",
                 "save_attn_ssm_inproj_moe_fwd",
                 "save_attn_ssm_moe_down_fwd",
             ):
@@ -1202,6 +1300,16 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                     )
             else:
                 remat_moe_block = remat_nothing_block
+                if gc_policy_name == "save_attn_ssm_half_moe_fwd":
+                    remat_moe_half_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_most_moe_fwd":
+                    remat_moe_most_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
             block_cls_by_type = {
                 "full_attention": remat_attn_block,
                 "linear_attention": remat_ssm_block,
@@ -1235,9 +1343,18 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                     block_cls = remat_ssm_inproj_block
                 mamba_ordinal += 1
             elif block_type == "moe":
+                # 14 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 2, 3})
+                # = +40.9 GiB over save_attn_ssm_fwd -> ~231 / 251.6 GiB under streaming ZeRO-2.
+                if remat_moe_half_block is not None and (moe_ordinal % 5) in (0, 2, 3):
+                    block_cls = remat_moe_half_block
+                # 19 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 != 4; skips 4, 9, 14, 19)
+                # saves 5 more MoE layers (~60-75 ms/mb) while keeping ~5-8 GiB headroom for
+                # 1-layer-pipelined ZeRO-2 RS on 251.6 GiB B300.
+                elif remat_moe_most_block is not None and (moe_ordinal % 5) != 4:
+                    block_cls = remat_moe_most_block
                 # 9 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 3})
                 # = +35.44 GiB plus +6.75 GiB for 6x attn_qkv -> ~243.0 / 251.6 GiB on B300 @ 131K.
-                if remat_moe_up_down_block is not None and (moe_ordinal % 5) in (0, 3):
+                elif remat_moe_up_down_block is not None and (moe_ordinal % 5) in (0, 3):
                     block_cls = remat_moe_up_down_block
                 moe_ordinal += 1
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):

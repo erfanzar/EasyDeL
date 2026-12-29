@@ -1309,17 +1309,17 @@ class Qwen4ExpMTPHead(spx.Module):
             precision=precision,
             rngs=rngs,
         )
-        remat = resolve_hybrid_remat_layer_cls(
-            Qwen4ExpMTPLayer,
-            policy=config.gradient_checkpointing,
-            is_full_attention=True,
-            is_moe=True,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
         self.layers = nn.ModuleList(
             [
-                remat(
+                resolve_hybrid_remat_layer_cls(
+                    Qwen4ExpMTPLayer,
+                    policy=config.gradient_checkpointing,
+                    is_full_attention=True,
+                    is_moe=True,
+                    layer_idx=i,
+                    save_names=config.gradient_checkpointing_targets,
+                    exclude_names=config.gradient_checkpointing_targets,
+                )(
                     config=config,
                     layer_idx=i,
                     dtype=dtype,
@@ -1522,12 +1522,19 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
             )
 
         self.layers = nn.ModuleList([])
+        linear_ordinal = 0
         for i in range(config.num_hidden_layers):
+            is_full = config.is_full_attention_layer(i)
+            lin_idx = None if is_full else linear_ordinal
+            if not is_full:
+                linear_ordinal += 1
             remat_layer = resolve_hybrid_remat_layer_cls(
                 Qwen4ExpDecoderLayer,
                 policy=config.gradient_checkpointing,
-                is_full_attention=config.is_full_attention_layer(i),
+                is_full_attention=is_full,
                 is_moe=True,
+                layer_idx=i,
+                linear_idx=lin_idx,
                 save_names=config.gradient_checkpointing_targets,
                 exclude_names=config.gradient_checkpointing_targets,
             )

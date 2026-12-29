@@ -1229,12 +1229,19 @@ class KimiLinearModel(EasyDeLBaseModule):
             )
 
         self.layers = nn.ModuleList([])
+        linear_ordinal = 0
         for layer_idx in range(config.num_hidden_layers):
+            is_full = not config.is_kda_layer(layer_idx)
+            lin_idx = None if is_full else linear_ordinal
+            if not is_full:
+                linear_ordinal += 1
             remat_layer_block = resolve_hybrid_remat_layer_cls(
                 KimiDecoderLayer,
                 policy=config.gradient_checkpointing,
-                is_full_attention=not config.is_kda_layer(layer_idx),
+                is_full_attention=is_full,
                 is_moe=config.is_moe_layer(layer_idx),
+                layer_idx=layer_idx,
+                linear_idx=lin_idx,
                 save_names=config.gradient_checkpointing_targets,
                 exclude_names=config.gradient_checkpointing_targets,
             )

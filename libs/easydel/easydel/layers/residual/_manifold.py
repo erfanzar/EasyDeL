@@ -951,11 +951,8 @@ class ManifoldHyperConnection(spx.Module):
                 in_specs=(spec, Ps(spec[0], spec[1], spec[3]), token, matrix),
                 out_specs=spec,
             )
-        from easydel.utils.inference_mode import is_inference_mode
-
         if (
-            is_inference_mode()
-            and _gpu_tilelang_available()
+            _gpu_tilelang_available()
             and hidden_streams.ndim == 4
             and not _is_batch_or_jvp_tracer(hidden_streams, sublayer_output, post, comb)
         ):

@@ -265,6 +265,17 @@ class OperationMetadata:
     @property
     def mesh(self) -> StageMesh:
         """Resolved stage mesh associated with this metadata."""
+        ambient = jax.sharding.get_abstract_mesh()
+        if (
+            not ambient.empty
+            and ambient.manual_axes
+            and not any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+        ):
+            # Inside a fully-manual ``jax.shard_map`` (e.g. ZeRO-1 / EP-once),
+            # activations are already per-device local; returning ``None`` lets
+            # ejkernel operations execute directly without attempting a nested
+            # Auto-mesh ``shard_map``.
+            return None
         mesh: MeshLike | None = None
         if self.base_config is not None:
             if not self.require_mesh and isinstance(getattr(type(self.base_config), "mesh", None), property):

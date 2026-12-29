@@ -360,6 +360,7 @@ def estimate_moe_layout(
     fsdp_shard_expert_weights: bool = False,
     ep_carries_batch: bool = False,
     sp_is_ep_bound: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Estimate the fused-MoE per-core memory and communication footprint.
 
@@ -411,6 +412,10 @@ def estimate_moe_layout(
             MoE layers, ``effective_ep`` multiplies by ``sp``, and
             ep-carries-batch is disqualified (see
             :func:`ep_carries_batch_inactive_reason`).
+        ep_capacity_factor: Optional capacity multiplier over balanced load
+            ``local_tokens * num_experts_per_tok`` for the ep-carries-batch
+            receive buffer (matches :func:`ep_batch_receive_buffer_rows`).
+            ``None`` accounts for the exact dropless worst-case buffer.
 
     Returns:
         A :class:`MoeLayoutEstimate` with per-core, per-layer byte counts
@@ -451,14 +456,24 @@ def estimate_moe_layout(
         chunk_tokens = min(int(chunk_size), dispatch_tokens)
 
     if ep_carries_batch_active:
-        # The binding allocation is the worst-case a2a receive buffer: every
-        # source shard could route all its rows here, capped by the fact a
-        # token's k experts are distinct so it contributes at most
-        # min(k, E/ep) rows to one shard. Chunking cannot cap this buffer -
-        # the dispatch a2a happens before the chunk scan (the scan only
-        # bounds grouped-matmul live buffers).
+        # The binding allocation is the a2a receive buffer: in the dropless
+        # worst case every source shard could route all its rows here, capped
+        # by distinct top-k selection to ep * local_tokens * min(k, E/ep). An
+        # explicit ``ep_capacity_factor`` bounds this to
+        # min(worst_case, align_256(ceil(local_tokens * k * capacity_factor))).
+        # Chunking cannot cap this buffer - the dispatch a2a happens before
+        # the chunk scan (the scan only bounds grouped-matmul live buffers).
         local_expert_size = max(1, int(num_experts) // ep)
-        buffer_rows = ep * local_tokens * min(int(num_experts_per_tok), local_expert_size)
+        worst_case_rows = ep * local_tokens * min(int(num_experts_per_tok), local_expert_size)
+        if ep_capacity_factor is not None:
+            cf = float(ep_capacity_factor)
+            if not math.isfinite(cf) or cf <= 0.0:
+                raise ValueError(f"ep_capacity_factor must be a positive finite number, got {ep_capacity_factor!r}.")
+            bounded_rows = max(1, math.ceil(local_tokens * int(num_experts_per_tok) * cf))
+            bounded_rows = ((bounded_rows + 255) // 256) * 256
+            buffer_rows = min(worst_case_rows, bounded_rows)
+        else:
+            buffer_rows = worst_case_rows
     else:
         buffer_rows = (chunk_tokens if chunk_tokens is not None else dispatch_tokens) * int(num_experts_per_tok)
     dispatch_buffer_bytes = buffer_rows * int(hidden_size) * int(dtype_bytes)
@@ -592,6 +607,7 @@ def _validate_moe_layout_cached(
     ep_carries_batch: bool,
     sp_is_ep_bound: bool,
     inference_mode: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Cached estimate + logging + hard failure for one hashable layout.
 
@@ -639,6 +655,7 @@ def _validate_moe_layout_cached(
         fsdp_shard_expert_weights=fsdp_shard_expert_weights,
         ep_carries_batch=ep_carries_batch,
         sp_is_ep_bound=sp_is_ep_bound,
+        ep_capacity_factor=ep_capacity_factor,
     )
     if inference_mode:
         logger.debug(estimate.summary)
@@ -685,6 +702,7 @@ def validate_moe_layout(
     fsdp_shard_expert_weights: bool = False,
     ep_carries_batch: bool = False,
     sp_is_ep_bound: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Estimate an MoE layout, log it at INFO, and hard-fail impossible ones.
 
@@ -717,4 +735,5 @@ def validate_moe_layout(
         bool(ep_carries_batch),
         bool(sp_is_ep_bound),
         bool(is_inference_mode()),
+        None if ep_capacity_factor is None else float(ep_capacity_factor),
     )

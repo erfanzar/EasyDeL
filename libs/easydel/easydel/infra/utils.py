@@ -24,9 +24,10 @@ import typing as tp
 import warnings
 from collections.abc import Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import partial
+from functools import partial, wraps
 
 import jax
 import jax.extend
@@ -96,6 +97,26 @@ _SAVE_ATTN_PROJ_FWD_NAMES: frozenset[str] = frozenset(
 )
 _SAVE_MOE_SHARED_UP_FWD_NAMES: frozenset[str] = frozenset({"moe_shared_up"})
 _SAVE_SSM_INPROJ_FWD_NAMES: frozenset[str] = frozenset({"ssm_input_proj"})
+_SAVE_SSM_CONV_NORM_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "ssm_conv_out",
+        "ssm_norm_out",
+        "conv_fwd",
+        "norm_fwd",
+    }
+)
+_SAVE_SSM_WY_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "gdr_fwd_wy",
+        "kda_fwd_wy",
+    }
+)
+_SAVE_MHC_FWD_NAMES: frozenset[str] = frozenset(
+    {
+        "mhc_coefficients",
+        "mhc_logits",
+    }
+)
 _SAVE_MOE_DOWN_FWD_NAMES: frozenset[str] = frozenset({"mlp_down"})
 _SAVE_ATTN_TILELANG_PREFIXES: tuple[str, ...] = (
     "flash_attn_fwd",
@@ -106,15 +127,38 @@ _SAVE_ATTN_TILELANG_PREFIXES: tuple[str, ...] = (
     "dsa_sparse_fwd",
     "dsa_gather_fwd",
     "qsa_block_sparse_fwd",
+    "qsa_block_topk_select_fwd",
+)
+_SAVE_SSM_CONV_NORM_TILELANG_PREFIXES: tuple[str, ...] = (
+    "causal_conv1d_fwd",
+    "rms_norm_gated_fwd",
+)
+_SAVE_SSM_WY_TILELANG_PREFIXES: tuple[str, ...] = (
+    "gdr_chunk_wy_prep",
+    "kda_chunk_wy_prep",
+    "ssm2_chunk_cumsum_and_states",
+)
+_SAVE_MHC_TILELANG_PREFIXES: tuple[str, ...] = (
+    "mhc_coefficients_fwd",
+    "mhc_expand_",
+    "mhc_collapse_",
+    "mhc_prefill_",
 )
 SELECTIVE_FWD_REMAT_POLICIES: frozenset[str] = frozenset(
     {
         "save_attn_fwd",
         "save_attn_ssm_fwd",
+        "save_attn_moe_fwd",
+        "save_attn_ssm_half_moe_fwd",
+        "save_attn_ssm_most_moe_fwd",
         "save_attn_ssm_moe_fwd",
+        "save_attn_ssm_moe_half_wy_fwd",
+        "save_attn_ssm_moe_wy_fwd",
         "save_attn_ssm_moe_proj_fwd",
         "save_attn_ssm_inproj_moe_fwd",
         "save_attn_ssm_moe_down_fwd",
+        "save_attn_ssm_conv_moe_fwd",
+        "save_attn_ssm_full_moe_fwd",
     }
 )
 
@@ -234,6 +278,41 @@ def _save_ssm_inproj_fwd_policy(prim, *avals, **params) -> bool:
     return False
 
 
+def _save_mhc_fwd_policy(prim, *avals, **params) -> bool:
+    """Save manifold hyper-connection (mHC) forward coefficients and stream ops."""
+    del avals
+    prim_name = getattr(prim, "name", "")
+    if prim_name == "name":
+        return params.get("name") in _SAVE_MHC_FWD_NAMES
+    if prim_name == "ejkernel_tilelang_kernel_call":
+        return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_MHC_TILELANG_PREFIXES)
+    return False
+
+
+def _save_ssm_conv_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM / GDN / KDA forward outputs/states, ``in_proj``, causal conv1d, and gated RMSNorm."""
+    if _save_ssm_inproj_fwd_policy(prim, *avals, **params):
+        return True
+    prim_name = getattr(prim, "name", "")
+    if prim_name == "name":
+        return params.get("name") in _SAVE_SSM_CONV_NORM_FWD_NAMES
+    if prim_name == "ejkernel_tilelang_kernel_call":
+        return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_SSM_CONV_NORM_TILELANG_PREFIXES)
+    return False
+
+
+def _save_ssm_full_fwd_policy(prim, *avals, **params) -> bool:
+    """Save full SSM / GDN / KDA forward path including Stage-1 WY prep, conv1d, gated norm, and mHC."""
+    if _save_ssm_conv_fwd_policy(prim, *avals, **params) or _save_mhc_fwd_policy(prim, *avals, **params):
+        return True
+    prim_name = getattr(prim, "name", "")
+    if prim_name == "name":
+        return params.get("name") in _SAVE_SSM_WY_FWD_NAMES
+    if prim_name == "ejkernel_tilelang_kernel_call":
+        return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_SSM_WY_TILELANG_PREFIXES)
+    return False
+
+
 def _save_moe_up_down_fwd_policy(prim, *avals, **params) -> bool:
     """Save routed MoE up-projection and down-projection GMM outputs.
 
@@ -263,6 +342,24 @@ def _save_attn_ssm_moe_down_fwd_policy(prim, *avals, **params) -> bool:
         _save_attn_proj_fwd_policy(prim, *avals, **params)
         or _save_ssm_fwd_policy(prim, *avals, **params)
         or _save_moe_up_down_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_attn_ssm_conv_moe_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV, SSM/GDN/KDA fwd + in_proj + conv1d + gated norm, and routed + shared MoE up."""
+    return (
+        _save_attn_proj_fwd_policy(prim, *avals, **params)
+        or _save_ssm_conv_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_attn_ssm_full_moe_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV, full SSM/GDN/KDA (incl. Stage-1 WY prep/conv/norm/mHC), and routed + shared MoE up."""
+    return (
+        _save_attn_proj_fwd_policy(prim, *avals, **params)
+        or _save_ssm_full_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
     )
 
 
@@ -306,28 +403,86 @@ def _save_ssm_moe_up_down_fwd_policy(prim, *avals, **params) -> bool:
     return _save_ssm_fwd_policy(prim, *avals, **params) or _save_moe_up_down_fwd_policy(prim, *avals, **params)
 
 
+def _save_ssm_conv_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM / GDN / KDA fwd + in_proj + conv1d + gated norm plus routed and shared MoE up projections."""
+    return _save_ssm_conv_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_proj_mhc_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV projections plus mHC forward outputs."""
+    return _save_attn_proj_fwd_policy(prim, *avals, **params) or _save_mhc_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_proj_mhc_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV + mHC plus routed and shared MoE up projections."""
+    return _save_attn_proj_mhc_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_wy_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM / GDN / KDA forward outputs/states plus Stage-1 WY prep only (no in_proj/conv/norm)."""
+    if _save_ssm_fwd_policy(prim, *avals, **params):
+        return True
+    prim_name = getattr(prim, "name", "")
+    if prim_name == "name":
+        return params.get("name") in _SAVE_SSM_WY_FWD_NAMES
+    if prim_name == "ejkernel_tilelang_kernel_call":
+        return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_SSM_WY_TILELANG_PREFIXES)
+    return False
+
+
+def _save_attn_ssm_moe_wy_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd, SSM / GDN / KDA fwd + Stage-1 WY prep, and routed MoE up-projection GMM."""
+    return (
+        _save_attn_fwd_policy(prim, *avals, **params)
+        or _save_ssm_wy_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_ssm_wy_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM / GDN / KDA fwd + Stage-1 WY prep plus routed MoE up-projection GMM outputs."""
+    return _save_ssm_wy_fwd_policy(prim, *avals, **params) or _save_moe_up_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_full_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save full SSM / GDN / KDA (incl. Stage-1 WY prep/conv/norm/mHC) plus routed and shared MoE up projections."""
+    return _save_ssm_full_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+
+
 _SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
     {
         _save_attn_fwd_policy,
         _save_ssm_fwd_policy,
+        _save_ssm_wy_fwd_policy,
         _save_moe_up_fwd_policy,
         _save_attn_ssm_fwd_policy,
         _save_attn_ssm_moe_fwd_policy,
+        _save_attn_ssm_moe_wy_fwd_policy,
         _save_attn_proj_fwd_policy,
         _save_moe_up_proj_fwd_policy,
         _save_attn_ssm_moe_proj_fwd_policy,
         _save_ssm_inproj_fwd_policy,
+        _save_mhc_fwd_policy,
+        _save_ssm_conv_fwd_policy,
+        _save_ssm_full_fwd_policy,
         _save_moe_up_down_fwd_policy,
         _save_attn_ssm_inproj_moe_fwd_policy,
         _save_attn_ssm_moe_down_fwd_policy,
+        _save_attn_ssm_conv_moe_fwd_policy,
+        _save_attn_ssm_full_moe_fwd_policy,
         _save_attn_moe_up_fwd_policy,
         _save_ssm_moe_up_fwd_policy,
+        _save_ssm_wy_moe_up_fwd_policy,
         _save_attn_proj_moe_up_proj_fwd_policy,
         _save_ssm_moe_up_proj_fwd_policy,
         _save_attn_proj_moe_up_fwd_policy,
         _save_ssm_inproj_moe_up_fwd_policy,
         _save_attn_proj_moe_up_down_fwd_policy,
         _save_ssm_moe_up_down_fwd_policy,
+        _save_ssm_conv_moe_up_proj_fwd_policy,
+        _save_attn_proj_mhc_fwd_policy,
+        _save_attn_proj_mhc_moe_up_proj_fwd_policy,
+        _save_ssm_full_moe_up_proj_fwd_policy,
     }
 )
 
@@ -456,8 +611,14 @@ def get_gradient_checkpoint_policy(
     elif name == "save_attn_ssm_fwd":
         return _save_attn_ssm_fwd_policy
 
-    elif name == "save_attn_ssm_moe_fwd":
+    elif name == "save_attn_moe_fwd":
+        return _save_attn_moe_up_fwd_policy
+
+    elif name in ("save_attn_ssm_half_moe_fwd", "save_attn_ssm_most_moe_fwd", "save_attn_ssm_moe_fwd"):
         return _save_attn_ssm_moe_fwd_policy
+
+    elif name in ("save_attn_ssm_moe_half_wy_fwd", "save_attn_ssm_moe_wy_fwd"):
+        return _save_attn_ssm_moe_wy_fwd_policy
 
     elif name == "save_attn_ssm_moe_proj_fwd":
         return _save_attn_ssm_moe_proj_fwd_policy
@@ -467,6 +628,12 @@ def get_gradient_checkpoint_policy(
 
     elif name == "save_attn_ssm_moe_down_fwd":
         return _save_attn_ssm_moe_down_fwd_policy
+
+    elif name == "save_attn_ssm_conv_moe_fwd":
+        return _save_attn_ssm_conv_moe_fwd_policy
+
+    elif name == "save_attn_ssm_full_moe_fwd":
+        return _save_attn_ssm_full_moe_fwd_policy
 
     gradients = dict(
         everything_saveable=jax.checkpoint_policies.everything_saveable,
@@ -716,6 +883,36 @@ def extract_static_parameters(module):
 
 M = tp.TypeVar("M", bound=spx.Module)
 
+_ACTIVE_REMAT_MODULE_REBINDER: ContextVar[tp.Callable[..., tp.Any] | None] = ContextVar(
+    "easydel_active_remat_module_rebinder",
+    default=None,
+)
+
+
+@contextmanager
+def active_remat_module_rebinder(rebinder: tp.Callable[..., tp.Any] | None):
+    """Bind an optional per-layer wrapper invoked around ``auto_remat`` forward calls."""
+    tok = _ACTIVE_REMAT_MODULE_REBINDER.set(rebinder)
+    try:
+        yield rebinder
+    finally:
+        _ACTIVE_REMAT_MODULE_REBINDER.reset(tok)
+
+
+def _wrap_auto_remat_forward(raw_forward: tp.Callable, rematted_forward: tp.Callable) -> tp.Callable:
+    """Wrap ``rematted_forward`` with the optional per-layer remat rebinder hook."""
+
+    @wraps(raw_forward)
+    def _auto_remat_forward(self, *args, **kwargs):
+        rebinder = _ACTIVE_REMAT_MODULE_REBINDER.get()
+        if rebinder is not None:
+            return rebinder(rematted_forward, self, *args, **kwargs)
+        return rematted_forward(self, *args, **kwargs)
+
+    setattr(_auto_remat_forward, "_easydel_auto_remat_wrapped", True)  # noqa
+    setattr(_auto_remat_forward, "_easydel_auto_remat_raw_forward", raw_forward)  # noqa
+    return _auto_remat_forward
+
 
 @tp.overload
 def auto_remat(  # pyright: ignore[reportOverlappingOverload]
@@ -802,9 +999,7 @@ def auto_remat(
             policy=policy,
             mutable=["rng"],
         )
-        setattr(rematted_forward, "_easydel_auto_remat_wrapped", True)  # noqa
-        setattr(rematted_forward, "_easydel_auto_remat_raw_forward", raw_forward)  # noqa
-        module.forward = rematted_forward
+        module.forward = _wrap_auto_remat_forward(raw_forward, rematted_forward)
 
         outs += (module,)
 
@@ -862,6 +1057,8 @@ def resolve_hybrid_remat_layer_cls(
     policy: EasyDeLGradientCheckPointers | str | tp.Callable,
     is_full_attention: bool,
     is_moe: bool,
+    layer_idx: int | None = None,
+    linear_idx: int | None = None,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
     prevent_cse: bool = True,
@@ -872,7 +1069,8 @@ def resolve_hybrid_remat_layer_cls(
     etc.), delegates directly to :func:`auto_remat` on ``base_cls`` with unchanged
     behavior. For selective forward policies (``save_attn_fwd``, ``save_attn_ssm_fwd``,
     ``save_attn_ssm_moe_fwd``, ``save_attn_ssm_moe_proj_fwd``,
-    ``save_attn_ssm_inproj_moe_fwd``, ``save_attn_ssm_moe_down_fwd``), returns a cached
+    ``save_attn_ssm_inproj_moe_fwd``, ``save_attn_ssm_moe_down_fwd``,
+    ``save_attn_ssm_conv_moe_fwd``, ``save_attn_ssm_full_moe_fwd``), returns a cached
     remat subclass tailored to ``(is_full_attention, is_moe)`` so:
 
     * ``save_attn_fwd`` remats linear-attention layers with ``nothing_saveable``;
@@ -898,6 +1096,41 @@ def resolve_hybrid_remat_layer_cls(
         )
     elif gc_name == "save_attn_ssm_fwd":
         key, fn = ("attn_fwd", _save_attn_fwd_policy) if is_full_attention else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_moe_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("moe_up_fwd", _save_moe_up_fwd_policy)
+                if is_moe
+                else ("nothing", jax.checkpoint_policies.nothing_saveable)
+            )
+    elif gc_name == "save_attn_ssm_half_moe_fwd":
+        save_moe_here = is_moe and (layer_idx is None or (int(layer_idx) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_most_moe_fwd":
+        save_moe_here = is_moe and (layer_idx is None or (int(layer_idx) % 5 != 4))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
     elif gc_name == "save_attn_ssm_moe_fwd":
         if is_full_attention:
             key, fn = (
@@ -905,6 +1138,32 @@ def resolve_hybrid_remat_layer_cls(
             )
         else:
             key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_half_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_wy_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
     elif gc_name == "save_attn_ssm_moe_proj_fwd":
         if is_full_attention:
             key, fn = (
@@ -931,7 +1190,7 @@ def resolve_hybrid_remat_layer_cls(
                 if is_moe
                 else ("ssm_inproj_fwd", _save_ssm_inproj_fwd_policy)
             )
-    else:  # "save_attn_ssm_moe_down_fwd"
+    elif gc_name == "save_attn_ssm_moe_down_fwd":
         if is_full_attention:
             key, fn = (
                 ("attn_proj_moe_up_down_fwd", _save_attn_proj_moe_up_down_fwd_policy)
@@ -943,6 +1202,32 @@ def resolve_hybrid_remat_layer_cls(
                 ("ssm_moe_up_down_fwd", _save_ssm_moe_up_down_fwd_policy)
                 if is_moe
                 else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_conv_moe_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_proj_moe_up_proj_fwd", _save_attn_proj_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("attn_proj_fwd", _save_attn_proj_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_conv_moe_up_proj_fwd", _save_ssm_conv_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("ssm_conv_fwd", _save_ssm_conv_fwd_policy)
+            )
+    else:  # "save_attn_ssm_full_moe_fwd"
+        if is_full_attention:
+            key, fn = (
+                ("attn_proj_mhc_moe_up_proj_fwd", _save_attn_proj_mhc_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("attn_proj_mhc_fwd", _save_attn_proj_mhc_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_full_moe_up_proj_fwd", _save_ssm_full_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("ssm_full_fwd", _save_ssm_full_fwd_policy)
             )
 
     return _remat_subclass_for_policy(base_cls, key, fn, prevent_cse=prevent_cse)

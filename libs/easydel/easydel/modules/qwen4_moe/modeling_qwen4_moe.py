@@ -1316,6 +1316,7 @@ class Qwen4MoeMTPHead(spx.Module):
                     policy=config.gradient_checkpointing,
                     is_full_attention=self.mtp_layer_types[i] == QWEN4_MOE_INDEXED_ATTENTION,
                     is_moe=True,
+                    layer_idx=i,
                     save_names=config.gradient_checkpointing_targets,
                     exclude_names=config.gradient_checkpointing_targets,
                 )(
@@ -1481,12 +1482,19 @@ class Qwen4MoeTextModel(_Qwen4MoeOperationsCacheMixin, EasyDeLBaseModule):
             )
 
         self.layers = nn.ModuleList([])
+        linear_ordinal = 0
         for i in range(config.num_hidden_layers):
+            is_full = config.is_full_attention_layer(i)
+            lin_idx = None if is_full else linear_ordinal
+            if not is_full:
+                linear_ordinal += 1
             remat_layer = resolve_hybrid_remat_layer_cls(
                 Qwen4MoeDecoderLayer,
                 policy=config.gradient_checkpointing,
-                is_full_attention=config.is_full_attention_layer(i),
+                is_full_attention=is_full,
                 is_moe=config.is_moe_layer(i),
+                layer_idx=i,
+                linear_idx=lin_idx,
                 save_names=config.gradient_checkpointing_targets,
                 exclude_names=config.gradient_checkpointing_targets,
             )

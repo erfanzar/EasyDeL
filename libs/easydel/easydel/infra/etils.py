@@ -235,6 +235,11 @@ class EasyDeLGradientCheckPointers(StrEnum):
             SSM forward outputs and compact chunk boundary states (``ssm_fwd_*``,
             ``gdr_fwd_*``, ``kda_fwd_*``) to eliminate both attention and SSM-2 / GDN / KDA
             forward recomputation across hybrid architectures.
+        SAVE_ATTN_MOE_FWD: Save attention forward outputs/LSE (including QSA block-sparse
+            attention and top-k selection) plus routed MoE up-projection grouped-matmul
+            outputs (``moe_up_fwd``) while recomputing linear-attention / SSM states and
+            dense projections — an HBM-lean high-ROI tier for large hybrid MoEs (e.g.
+            Qwen4-Exp 126B and microbatch 2-4 regimes).
         SAVE_ATTN_SSM_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 / GDN / KDA
             forward outputs/chunk boundary states, and routed MoE up-projection grouped-matmul
             outputs (while leaving MoE down-projection outputs DCE'd and dense projections
@@ -254,6 +259,19 @@ class EasyDeLGradientCheckPointers(StrEnum):
             plus down-projection grouped-matmul outputs (``moe_up_fwd`` and routed
             ``mlp_down``, strided across MoE layers on deep stacks) to eliminate both
             routed MoE GMM forward recomputations on the critical path.
+        SAVE_ATTN_SSM_CONV_MOE_FWD: Save everything in ``SAVE_ATTN_SSM_INPROJ_MOE_FWD``
+            plus depthwise causal convolutions (``causal_conv1d_fwd*`` / ``ssm_conv_out`` /
+            ``conv_fwd``), gated output norms (``rms_norm_gated_fwd*`` / ``ssm_norm_out`` /
+            ``norm_fwd``), and shared-expert up projections (``moe_shared_up``) to exploit
+            free HBM on 180-288 GB GPUs while still recomputing Stage-1 WY prep and MoE
+            token permutation buffers.
+        SAVE_ATTN_SSM_FULL_MOE_FWD: High-HBM zero-linear-attention-recompute policy for
+            251+ GB accelerators (e.g. NVIDIA B300): saves everything in
+            ``SAVE_ATTN_SSM_CONV_MOE_FWD`` plus Stage-1 linear-attention / SSM WY-prep
+            kernels (``gdr_chunk_wy_prep*``, ``kda_chunk_wy_prep*``,
+            ``ssm2_chunk_cumsum_and_states*``, ``gdr_fwd_wy``, ``kda_fwd_wy``) and
+            manifold hyper-connection (mHC) forward outputs, leaving only the large MoE
+            token permutation buffer recomputed on demand.
 
     Example:
         >>> from easydel.infra.etils import EasyDeLGradientCheckPointers
@@ -282,10 +300,17 @@ class EasyDeLGradientCheckPointers(StrEnum):
     SAVE_FROM_BOTH_POLICIES = "save_from_both_policies"
     SAVE_ATTN_FWD = "save_attn_fwd"
     SAVE_ATTN_SSM_FWD = "save_attn_ssm_fwd"
+    SAVE_ATTN_MOE_FWD = "save_attn_moe_fwd"
+    SAVE_ATTN_SSM_HALF_MOE_FWD = "save_attn_ssm_half_moe_fwd"
+    SAVE_ATTN_SSM_MOST_MOE_FWD = "save_attn_ssm_most_moe_fwd"
     SAVE_ATTN_SSM_MOE_FWD = "save_attn_ssm_moe_fwd"
+    SAVE_ATTN_SSM_MOE_HALF_WY_FWD = "save_attn_ssm_moe_half_wy_fwd"
+    SAVE_ATTN_SSM_MOE_WY_FWD = "save_attn_ssm_moe_wy_fwd"
     SAVE_ATTN_SSM_MOE_PROJ_FWD = "save_attn_ssm_moe_proj_fwd"
     SAVE_ATTN_SSM_INPROJ_MOE_FWD = "save_attn_ssm_inproj_moe_fwd"
     SAVE_ATTN_SSM_MOE_DOWN_FWD = "save_attn_ssm_moe_down_fwd"
+    SAVE_ATTN_SSM_CONV_MOE_FWD = "save_attn_ssm_conv_moe_fwd"
+    SAVE_ATTN_SSM_FULL_MOE_FWD = "save_attn_ssm_full_moe_fwd"
 
 
 class EasyDeLPlatforms(StrEnum):
@@ -377,10 +402,17 @@ AVAILABLE_GRADIENT_CHECKPOINTS = tp.Literal[
     "save_from_both_policies",
     "save_attn_fwd",
     "save_attn_ssm_fwd",
+    "save_attn_moe_fwd",
+    "save_attn_ssm_half_moe_fwd",
+    "save_attn_ssm_most_moe_fwd",
     "save_attn_ssm_moe_fwd",
+    "save_attn_ssm_moe_half_wy_fwd",
+    "save_attn_ssm_moe_wy_fwd",
     "save_attn_ssm_moe_proj_fwd",
     "save_attn_ssm_inproj_moe_fwd",
     "save_attn_ssm_moe_down_fwd",
+    "save_attn_ssm_conv_moe_fwd",
+    "save_attn_ssm_full_moe_fwd",
 ]
 
 # Type alias for valid scheduler options.
@@ -473,14 +505,17 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "attn_receptance",
     "attn_value",
     "attn_weights",
+    "conv_fwd",
     "embeddings",
     "gdr_fwd_out",
     "gdr_fwd_prev_h",
     "gdr_fwd_v_new",
+    "gdr_fwd_wy",
     "indexer_topk",
     "kda_fwd_out",
     "kda_fwd_prev_h",
     "kda_fwd_v_new",
+    "kda_fwd_wy",
     "layer_output",
     "lm_head_output",
     "mhc_coefficients",
@@ -510,6 +545,7 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "mtp_fused",
     "mtp_mlp_residual",
     "mtp_output",
+    "norm_fwd",
     "normed_input",
     "projector_linear",
     "projector_linear1",

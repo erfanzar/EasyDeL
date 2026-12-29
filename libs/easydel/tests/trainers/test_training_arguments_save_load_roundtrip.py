@@ -78,6 +78,7 @@ def _full_training_arguments_kwargs() -> dict[str, Any]:
         "eval_batch_size": 16,
         "gradient_accumulation_steps": 4,
         "gradient_accumulation_mode": "execution",
+        "gradient_sync_mode": "zero1",
         "warmup_steps": 250,
         "weight_decay": 0.05,
         "param_lr_multipliers": {"loop_gates": 10.0, "loop_iter_embeddings": 10.0},
@@ -573,6 +574,7 @@ def test_save_load_preserves_randomized_yarn_and_ga_mode(tmp_path, full_args):
     assert isinstance(loaded.randomized_yarn, RandomizedYaRNConfig)
     assert loaded.randomized_yarn == full_args.randomized_yarn
     assert loaded.gradient_accumulation_mode == "execution"
+    assert loaded.gradient_sync_mode == "zero1"
     assert loaded.pose.gap_mode == "log_uniform" and loaded.pose.gap_min == 64
 
     enabled = TrainingArguments(

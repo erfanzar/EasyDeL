@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import math
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -613,6 +614,64 @@ def sort_activations_valid_prefix(
     )
 
 
+@jax.custom_vjp
+def _kernel_sort_full(
+    inputs: jax.Array,
+    sort_indices: jax.Array,
+    inverse_indices: jax.Array,
+) -> jax.Array:
+    """Full-buffer permutation ``inputs[sort_indices]`` via ``moe_row_gather`` without prefix clamping."""
+    gather, _ = _moe_row_gather_kernels()
+    return gather(inputs, sort_indices)[0]
+
+
+def _kernel_sort_full_fwd(inputs, sort_indices, inverse_indices):
+    out = _kernel_sort_full(inputs, sort_indices, inverse_indices)
+    return out, (sort_indices, inverse_indices)
+
+
+def _kernel_sort_full_bwd(residuals, ct):
+    sort_indices, inverse_indices = residuals
+    gather, _ = _moe_row_gather_kernels()
+    d_inputs = gather(ct, inverse_indices)[0]
+    return (
+        d_inputs,
+        _float0_zeros(sort_indices),
+        _float0_zeros(inverse_indices),
+    )
+
+
+_kernel_sort_full.defvjp(_kernel_sort_full_fwd, _kernel_sort_full_bwd)
+
+
+def sort_activations_kernel(
+    inputs: jax.Array,
+    sort_indices: jax.Array,
+    inverse_indices: jax.Array | None = None,
+    *,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Full-buffer ``inputs[sort_indices]`` via ``moe_row_gather`` when eligible, else :func:`sort_activations`.
+
+    Unlike :func:`sort_activations_valid_prefix`, this never clamps source row
+    indices to ``valid_rows``, making it safe when valid rows are scattered
+    across non-contiguous per-peer slots (such as after fixed-shape
+    ``jax.lax.all_to_all`` EP dispatch).
+    """
+    sort_i32 = sort_indices.astype(jnp.int32)
+    inv_i32 = inverse_indices.astype(jnp.int32) if inverse_indices is not None else _inverse_permutation(sort_i32)
+    if (
+        (row_gather_kernel is None or row_gather_kernel)
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and inputs.ndim == 2
+    ):
+        from ejkernel.modules import row_gather_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+        if row_gather_unsupported_reason(inputs, sort_i32) is None:
+            return _kernel_sort_full(inputs, sort_i32, inv_i32)
+    return sort_activations(inputs, sort_i32, use_custom_vjp=True, inverse_indices=inv_i32)
+
+
 def row_gather_dispatch_unsupported_reason(inputs: jax.Array, repeats: int) -> str | None:
     """Why :func:`kernel_repeat_sort_activations` cannot run its accelerator kernels here (``None``: it can).
 
@@ -691,7 +750,7 @@ def _prefer_xla_row_gather(tokens: int, hidden: int, dtype: jnp.dtype) -> bool:
     On GPU, the TileLang ``moe_row_gather`` kernel has no pack pass and fuses
     scale + row dot in one 128-bit pass, so it is always preferred over XLA.
     """
-    if jax.default_backend() != "tpu":
+    if jax.default_backend() in ("gpu", "cuda"):
         return False
     return (
         int(hidden) <= _XLA_ROW_GATHER_MAX_HIDDEN
@@ -1059,6 +1118,7 @@ def get_all_to_all_params(
     num_expert_parallelism: int,
     is_batch_sharded: bool,
     is_dispatch: bool = True,
+    raw_all_shards_group_sizes: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute send/receive offsets and sizes for a ragged expert-parallel all-to-all.
 
@@ -1066,6 +1126,15 @@ def get_all_to_all_params(
     when expert-parallel ranks redistribute tokens that were assigned to
     experts owned by different shards. Handles the two layouts of
     ``all_shards_group_sizes`` (per-(batch_shard, expert) vs per-expert).
+
+    When ``raw_all_shards_group_sizes`` is provided alongside a capacity-clipped
+    ``all_shards_group_sizes`` (see :func:`clip_ep_group_sizes`) in the
+    batch-sharded regime, sender-side source offsets on dispatch
+    (``INPUT_OFFSET``) and receiver-side home offsets on combine
+    (``OUTPUT_OFFSET``) are computed from the unclipped ``raw`` matrix so every
+    transmitted row is read from and returned to its exact original sorted
+    position while capacity-dropped tail rows remain zero and every write stays
+    strictly within ``recv_rows``.
 
     Args:
         all_shards_group_sizes: Array containing the number of tokens assigned to each
@@ -1085,6 +1154,10 @@ def get_all_to_all_params(
             shard *j* at dispatch - becomes the rows *j* returns to *i*.
             Transposition is a no-op for the 1-D replicated-batch layout, so
             this flag only matters when ``is_batch_sharded=True``.
+        raw_all_shards_group_sizes: Optional unclipped ``[ep, ep]`` traffic matrix
+            when ``all_shards_group_sizes`` was capacity-clipped to a bounded
+            receive buffer. ``None`` uses ``all_shards_group_sizes`` for all
+            four vectors.
 
     Returns:
         A tuple containing four arrays:
@@ -1146,9 +1219,13 @@ def get_all_to_all_params(
         raise ValueError("Unknown transform")
 
     matrix = all_shards_group_sizes if is_dispatch else jnp.transpose(all_shards_group_sizes)
-    in_off = transform(matrix, shard_id, _Transform.INPUT_OFFSET, is_batch_sharded)
+    raw_src = all_shards_group_sizes if raw_all_shards_group_sizes is None else raw_all_shards_group_sizes
+    raw_matrix = raw_src if is_dispatch else jnp.transpose(raw_src)
+    in_off_matrix = raw_matrix if (is_batch_sharded and is_dispatch) else matrix
+    out_off_matrix = raw_matrix if (is_batch_sharded and not is_dispatch) else matrix
+    in_off = transform(in_off_matrix, shard_id, _Transform.INPUT_OFFSET, is_batch_sharded)
     send = transform(matrix, shard_id, _Transform.SEND_SIZE, is_batch_sharded)
-    out_off = transform(matrix, shard_id, _Transform.OUTPUT_OFFSET, is_batch_sharded)
+    out_off = transform(out_off_matrix, shard_id, _Transform.OUTPUT_OFFSET, is_batch_sharded)
     recv = transform(matrix, shard_id, _Transform.RECV_SIZE, is_batch_sharded)
     return in_off, send, out_off, recv
 
@@ -1187,6 +1264,82 @@ def replicated_expert_combine(inputs, counts, *, axis_name, output_rows):
     return combine(inputs, counts)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6,))
+def _kernel_local_psum_unpermute(
+    local_rows: jax.Array,
+    weights: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    start: jax.Array,
+    local_count: jax.Array,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Fused shard-local ``moe_row_gather_sum(..., skip_negative=True)`` with zero-copy VJP on GPU.
+
+    Eliminates the full ``[tokens * k, H]`` ``placed`` buffer allocation and
+    backward scatter-add in :func:`replicated_expert_psum_unpermute` by reading
+    only this shard's ``[0, local_count)`` rows directly from ``local_rows``.
+    """
+    _, gather_sum = _moe_row_gather_kernels()
+    inv_2d = inv_indices.reshape(weights.shape)
+    end = start + local_count
+    local_slots = jnp.where((inv_2d >= start) & (inv_2d < end), inv_2d - start, -1)
+    return gather_sum(local_rows, local_slots, weights.astype(jnp.float32), out_dtype, skip_negative=True)
+
+
+def _kernel_local_psum_unpermute_fwd(
+    local_rows: jax.Array,
+    weights: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    start: jax.Array,
+    local_count: jax.Array,
+    out_dtype: jnp.dtype,
+):
+    out = _kernel_local_psum_unpermute(
+        local_rows,
+        weights,
+        sorted_selected_experts,
+        inv_indices,
+        start,
+        local_count,
+        out_dtype,
+    )
+    return out, (local_rows, weights, sorted_selected_experts, inv_indices, start, local_count)
+
+
+def _kernel_local_psum_unpermute_bwd(out_dtype, residuals, d_out):
+    del out_dtype
+    local_rows, weights, sorted_selected_experts, inv_indices, start, local_count = residuals
+    total = int(sorted_selected_experts.shape[0])
+    k = int(weights.shape[1])
+    local_idx = jnp.arange(total, dtype=jnp.int32)
+    valid_local = local_idx < local_count
+    global_idx = jnp.clip(start + local_idx, 0, total - 1)
+    routes = sorted_selected_experts[global_idx]
+    tok_rows = jax.lax.div(routes, jnp.asarray(k, dtype=jnp.int32))
+    w_flat = weights.reshape(-1).astype(jnp.float32)
+    scale = jnp.where(valid_local, w_flat[routes], jnp.float32(0.0))
+    gather, _ = _moe_row_gather_kernels()
+    d_local_rows, d_dot = gather(d_out, tok_rows, scale, local_rows, out_dtype=local_rows.dtype)
+    d_local_rows = jnp.where(valid_local[:, None], d_local_rows, jnp.zeros_like(d_local_rows))
+    end = start + local_count
+    in_shard = (inv_indices >= start) & (inv_indices < end)
+    local_pos = jnp.clip(inv_indices - start, 0, total - 1)
+    d_weights = jnp.where(in_shard, d_dot[local_pos], jnp.float32(0.0)).reshape(weights.shape).astype(weights.dtype)
+    return (
+        d_local_rows.astype(local_rows.dtype),
+        d_weights,
+        _float0_zeros(sorted_selected_experts),
+        _float0_zeros(inv_indices),
+        _float0_zeros(start),
+        _float0_zeros(local_count),
+    )
+
+
+_kernel_local_psum_unpermute.defvjp(_kernel_local_psum_unpermute_fwd, _kernel_local_psum_unpermute_bwd)
+
+
 def replicated_expert_psum_unpermute(
     local_rows: jax.Array,
     counts: jax.Array,
@@ -1213,6 +1366,10 @@ def replicated_expert_psum_unpermute(
     ``[tokens, H]`` partial, and one ``psum`` over ``axis_name`` sums the disjoint partials. The
     payload is ``[tokens, H]`` fp32 instead of ``[tokens * k, H]`` rows.
 
+    On NVIDIA GPU with ``row_gather_kernel`` enabled (``True`` or ``None``), the TileLang
+    ``moe_row_gather_sum(..., skip_negative=True)`` path reads each shard's local rows directly
+    without materializing the ``[tokens * k, H]`` ``placed`` copy or backward scatter-add.
+
     Differentiable as written: every shard's partial is a linear function of its own rows, so the
     ``psum`` transpose returns each shard exactly its rows' cotangents (input, router and expert-weight
     gradients match the ragged combine and a dense reference; see
@@ -1232,17 +1389,46 @@ def replicated_expert_psum_unpermute(
         num_experts_per_tok: ``k``.
         dtype: Output dtype.
         weight_modif_fn: Optional weight post-processing, as in :func:`unpermute`.
-        row_gather_kernel: Forwarded to :func:`unpermute` (``moe_row_gather_kernel``); the fp32 partial combine is
-            outside the kernels' bfloat16 contract, so :func:`unpermute` warns once and keeps the XLA combine.
+        row_gather_kernel: Forwarded to :func:`unpermute` (``moe_row_gather_kernel``); on TPU the fp32 partial
+            combine is outside the Pallas kernels' bfloat16 contract, while on GPU TileLang supports fp32
+            accumulation natively.
 
     Returns:
         Combined outputs ``[batch_size, sequence_length, H]`` in ``dtype``, identical on every shard.
     """
     total = int(sorted_selected_experts.shape[0])
     rank = jax.lax.axis_index(axis_name)
-    start = jnp.sum(jnp.where(jnp.arange(counts.shape[0]) < rank, counts, 0))
-    index = jnp.arange(total, dtype=jnp.int32) - start.astype(jnp.int32)
-    valid = (index >= 0) & (index < counts[rank])
+    start = jnp.sum(jnp.where(jnp.arange(counts.shape[0]) < rank, counts, 0)).astype(jnp.int32)
+    local_count = counts[rank].astype(jnp.int32)
+    if (
+        jax.default_backend() in ("gpu", "cuda")
+        and (row_gather_kernel is None or row_gather_kernel)
+        and local_rows.ndim == 2
+        and int(local_rows.shape[0]) == total
+    ):
+        kernel_weights = jnp.reshape(weights, (-1, num_experts_per_tok))
+        if weight_modif_fn is not None:
+            kernel_weights = weight_modif_fn(kernel_weights)
+        if row_gather_combine_unsupported_reason(local_rows, kernel_weights, jnp.float32) is None:
+            sort_i32 = sorted_selected_experts.astype(jnp.int32)
+            inv_i32 = (
+                inverse_selected_experts.astype(jnp.int32)
+                if inverse_selected_experts is not None
+                else _inverse_permutation(sort_i32)
+            )
+            partial_2d = _kernel_local_psum_unpermute(
+                local_rows,
+                kernel_weights,
+                sort_i32,
+                inv_i32,
+                start,
+                local_count,
+                jnp.dtype(jnp.float32),
+            )
+            partial = partial_2d.reshape(batch_size, sequence_length, -1)
+            return jax.lax.psum(partial, axis_name).astype(dtype)
+    index = jnp.arange(total, dtype=jnp.int32) - start
+    valid = (index >= 0) & (index < local_count)
     placed = jnp.take(local_rows, jnp.clip(index, 0, local_rows.shape[0] - 1), axis=0)
     placed = jnp.where(valid[:, None], placed, jnp.zeros_like(placed))
     partial = unpermute(
@@ -1283,39 +1469,882 @@ def build_ep_traffic_matrix(global_group_sizes: jax.Array, ep_size: int, local_e
     return jnp.sum(global_group_sizes.reshape(ep_size, ep_size, local_expert_size), axis=2)
 
 
+def clip_ep_group_sizes(
+    global_group_sizes: jax.Array,
+    ep_size: int,
+    local_expert_size: int,
+    recv_rows: int,
+) -> jax.Array:
+    """Clip per-shard expert counts so every EP shard receives at most ``recv_rows`` rows.
+
+    Operates in the exact arrival order of the batch-sharded dispatch
+    ``ragged_all_to_all`` on each destination shard ``dst``:
+    ``(src=0, local_e=0..L-1), (src=1, local_e=0..L-1), ...``. When every
+    destination shard's total incoming rows fit within ``recv_rows`` (the
+    standard case for balanced routing with ``capacity_factor >= 1.5``), the
+    output is bit-identical to ``global_group_sizes`` and zero tokens are
+    dropped. Under pathological routing skew, trailing incoming rows past
+    ``recv_rows`` are truncated cleanly so neither forward nor backward
+    ``ragged_all_to_all`` can ever write out of bounds, while keeping
+    :func:`local_permute` counts strictly consistent with the transmitted
+    prefix.
+
+    Args:
+        global_group_sizes: Per-source-shard token counts per global expert,
+            shape ``[ep_size, ep_size * local_expert_size]``.
+        ep_size: Number of expert-parallel shards.
+        local_expert_size: Experts owned by each shard.
+        recv_rows: Static row capacity of each shard's receive buffer.
+
+    Returns:
+        Clipped counts with the same shape and dtype as ``global_group_sizes``
+        satisfying ``sum_{src, le} out[src, dst * L + le] <= recv_rows`` for
+        every destination shard ``dst``.
+    """
+    ep = int(ep_size)
+    les = int(local_expert_size)
+    cap = jnp.asarray(int(recv_rows), dtype=global_group_sizes.dtype)
+    # Arrival order on destination shard dst is (src, local_expert).
+    by_dst = jnp.swapaxes(global_group_sizes.reshape(ep, ep, les), 0, 1).reshape(ep, ep * les)
+    cum = jnp.cumsum(by_dst, axis=1, dtype=global_group_sizes.dtype)
+    clipped_cum = jnp.minimum(cum, cap)
+    prev_cum = jnp.concatenate([jnp.zeros((ep, 1), dtype=clipped_cum.dtype), clipped_cum[:, :-1]], axis=1)
+    clipped_by_dst = clipped_cum - prev_cum
+    return jnp.swapaxes(clipped_by_dst.reshape(ep, ep, les), 0, 1).reshape(ep, ep * les)
+
+
 def ep_batch_receive_buffer_rows(
     local_tokens: int,
     num_experts_per_tok: int,
     ep_size: int,
     local_expert_size: int,
+    *,
+    capacity_factor: float | None = None,
+    align: int = 256,
 ) -> int:
-    """Worst-case static row bound for the batch-sharded dispatch receive buffer.
+    """Static row bound for the batch-sharded dispatch receive buffer.
 
     ``jax.lax.ragged_all_to_all`` needs a statically-shaped receive buffer.
-    In the worst routing case every token in the EP group routes to a single
-    shard's experts, so the bound starts at ``ep_size * local_tokens * k``
-    rows (all ``ep_size`` source shards send all their replicated rows to
-    one destination). A token's ``k`` chosen experts are distinct, so a
-    single token can contribute at most ``min(k, local_expert_size)`` rows
-    to any one shard, which tightens the bound to
+    With ``capacity_factor=None`` (the default dropless worst-case bound),
+    every token in the EP group could route to a single shard's experts,
+    tightened by distinct top-k selection to
     ``ep_size * local_tokens * min(k, local_expert_size)`` - MaxText's
     ``min(ep, num_experts / k)`` worst-case factor expressed in integer
-    arithmetic. Balanced routing fills only ``local_tokens * k`` of these
-    rows; the slack tail is zero-filled and masked out of every grouped
-    matmul (a capacity-style ``ragged_buffer_factor`` truncation is a noted
-    follow-up, not implemented).
+    arithmetic.
+
+    With a positive ``capacity_factor`` (e.g. ``1.5`` or ``2.0``), bounds the
+    static buffer to ``min(worst_case, align_up(ceil(local_tokens * k * capacity_factor), align))``.
+    Balanced routing fills ``local_tokens * k`` rows (``capacity_factor=1.0``),
+    so ``capacity_factor=1.5..2.0`` cuts receive-buffer and ``moe_up_fwd`` HBM
+    by 4.0-5.3x at ``ep=8`` with zero dropped tokens under normal routing;
+    callers passing ``capacity_factor`` pair it with :func:`clip_ep_group_sizes`
+    and ``raw_all_shards_group_sizes`` in :func:`get_all_to_all_params` so
+    skewed routing stays strictly in-bounds.
 
     Args:
         local_tokens: Tokens resident on one shard (``batch_local * seq``).
         num_experts_per_tok: Routing top-k width.
         ep_size: Number of expert-parallel shards.
         local_expert_size: Experts owned by each shard.
+        capacity_factor: Optional multiplier over balanced load
+            ``local_tokens * num_experts_per_tok``. ``None`` keeps the exact
+            dropless worst-case bound.
+        align: Alignment multiple for capacity-bounded row counts (defaults to
+            ``256`` to match Blackwell 2-CTA ``bm_tile=256`` grouped-matmul
+            tiling). Ignored when ``capacity_factor is None``.
 
     Returns:
         Static row count for the receive buffer.
+
+    Raises:
+        ValueError: When ``capacity_factor`` is non-positive or non-finite.
     """
     per_source_rows = int(local_tokens) * min(int(num_experts_per_tok), int(local_expert_size))
-    return int(ep_size) * per_source_rows
+    worst_case = int(ep_size) * per_source_rows
+    if capacity_factor is None:
+        return worst_case
+    cf = float(capacity_factor)
+    if not math.isfinite(cf) or cf <= 0.0:
+        raise ValueError(f"capacity_factor must be a positive finite number, got {capacity_factor!r}.")
+    balanced = int(local_tokens) * int(num_experts_per_tok)
+    bounded = max(1, math.ceil(balanced * cf))
+    align_i = int(align)
+    if align_i > 1:
+        bounded = ((bounded + align_i - 1) // align_i) * align_i
+    return min(worst_case, bounded)
+
+
+def ep_batch_all_to_all_peer_capacity(
+    local_tokens: int,
+    num_experts_per_tok: int,
+    ep_size: int,
+    local_expert_size: int,
+    *,
+    capacity_factor: float | None = None,
+    align: int = 128,
+) -> int:
+    """Static per-peer row capacity ``cap_per_peer`` for fixed-shape GPU ``jax.lax.all_to_all``.
+
+    On NVIDIA GPUs (e.g. NVLink-5 B300), XLA:GPU's ``jax.lax.ragged_all_to_all``
+    currently drops to ~15 GB/s whereas fixed-shape ``jax.lax.all_to_all``
+    saturates multi-channel NVLink at 300-450 GB/s (~20x faster). Each EP shard
+    packs its sorted rows into a fixed ``[ep_size * cap_per_peer, H]`` buffer
+    (``cap_per_peer`` contiguous slots per destination peer) and calls
+    ``jax.lax.all_to_all(..., split_axis=0, concat_axis=0, tiled=True)``.
+
+    Args:
+        local_tokens: Tokens resident on one shard (``batch_local * seq``).
+        num_experts_per_tok: Routing top-k width.
+        ep_size: Number of expert-parallel shards.
+        local_expert_size: Experts owned by each shard.
+        capacity_factor: Optional multiplier over balanced per-peer load
+            ``(local_tokens * k) / ep_size``. ``None`` returns the exact
+            dropless worst-case bound ``local_tokens * min(k, local_expert_size)``.
+        align: Alignment multiple for ``cap_per_peer`` when ``capacity_factor``
+            is set (defaults to ``128`` so ``ep_size * cap_per_peer`` aligns to
+            Blackwell 2-CTA grouped-matmul tiles).
+
+    Returns:
+        Static per-peer slot count ``cap_per_peer``.
+
+    Raises:
+        ValueError: When ``capacity_factor`` is non-positive or non-finite.
+    """
+    worst_case_per_peer = int(local_tokens) * min(int(num_experts_per_tok), int(local_expert_size))
+    if capacity_factor is None:
+        return worst_case_per_peer
+    cf = float(capacity_factor)
+    if not math.isfinite(cf) or cf <= 0.0:
+        raise ValueError(f"capacity_factor must be a positive finite number, got {capacity_factor!r}.")
+    mean_per_peer = (int(local_tokens) * int(num_experts_per_tok)) / max(1, int(ep_size))
+    bounded = max(1, math.ceil(mean_per_peer * cf))
+    align_i = int(align)
+    if align_i > 1:
+        bounded = ((bounded + align_i - 1) // align_i) * align_i
+    return min(worst_case_per_peer, bounded)
+
+
+def clip_ep_per_peer_group_sizes(
+    group_sizes: jax.Array,
+    ep_size: int,
+    local_expert_size: int,
+    cap_per_peer: int,
+) -> jax.Array:
+    """Clip one source shard's ``[E]`` expert counts so each peer receives ``<= cap_per_peer`` rows.
+
+    Operates locally on one source shard without cross-rank communication:
+    within each destination peer ``d in 0..ep_size-1``, local-expert counts
+    ``group_sizes[d * L : (d + 1) * L]`` are prefix-clipped so their sum is at
+    most ``cap_per_peer``. Under balanced routing with ``capacity_factor >= 1.5``
+    this is bit-identical to ``group_sizes``; under extreme skew it cleanly drops
+    overflowing tail rows while keeping per-peer slices strictly contiguous and
+    in-bounds for ``jax.lax.all_to_all``.
+    """
+    ep = int(ep_size)
+    les = int(local_expert_size)
+    cap = jnp.asarray(int(cap_per_peer), dtype=group_sizes.dtype)
+    gs_2d = group_sizes.reshape(ep, les)
+    cum = jnp.cumsum(gs_2d, axis=1, dtype=group_sizes.dtype)
+    clipped_cum = jnp.minimum(cum, cap)
+    prev = jnp.concatenate([jnp.zeros((ep, 1), dtype=clipped_cum.dtype), clipped_cum[:, :-1]], axis=1)
+    return (clipped_cum - prev).reshape(ep * les)
+
+
+def build_ep_all_to_all_slot_maps(
+    group_sizes: jax.Array,
+    ep_size: int,
+    local_expert_size: int,
+    cap_per_peer: int,
+    local_rows: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Build local bijective pack/unpack index maps for fixed-shape ``jax.lax.all_to_all``.
+
+    Computes all five outputs locally on the source shard with zero cross-rank
+    communication:
+
+    * ``clipped_group_sizes`` (``[E]`` int32): per-expert counts clipped so each
+      peer receives ``<= cap_per_peer`` rows.
+    * ``pack_src_idx`` (``[ep * cap_per_peer]`` int32) and ``pack_valid``
+      (``[ep * cap_per_peer]`` bool): for each slot ``q = d * cap + j`` of the
+      send buffer, the source index ``r in [0, local_rows)`` in the global
+      expert-sorted token sequence.
+    * ``unpack_slot_idx`` (``[local_rows]`` int32) and ``unpack_valid``
+      (``[local_rows]`` bool): exact inverse map sending each kept sorted row
+      ``r`` back to its unique slot ``q = d * cap + j`` in the receive-combine
+      buffer.
+
+    Returns:
+        ``(clipped_group_sizes, pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid)``.
+    """
+    ep = int(ep_size)
+    les = int(local_expert_size)
+    cap = int(cap_per_peer)
+    m = int(local_rows)
+
+    raw_gs_2d = group_sizes.astype(jnp.int32).reshape(ep, les)
+    raw_send_sz = jnp.sum(raw_gs_2d, axis=1, dtype=jnp.int32)
+    raw_peer_ends = jnp.cumsum(raw_send_sz, dtype=jnp.int32)
+    raw_peer_off = raw_peer_ends - raw_send_sz
+
+    clipped_group_sizes = clip_ep_per_peer_group_sizes(group_sizes.astype(jnp.int32), ep, les, cap)
+    kept_send_sz = jnp.sum(clipped_group_sizes.reshape(ep, les), axis=1, dtype=jnp.int32)
+
+    slot_j = jnp.arange(cap, dtype=jnp.int32)[None, :]
+    pack_valid_2d = slot_j < kept_send_sz[:, None]
+    pack_src_idx_2d = jnp.where(
+        pack_valid_2d,
+        raw_peer_off[:, None] + slot_j,
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+    pack_valid = pack_valid_2d.reshape(-1)
+    pack_src_idx = pack_src_idx_2d.reshape(-1)
+
+    # Identify destination peer d in [0, ep) for every global-sorted row r in [0, m)
+    # without jnp.repeat, scattering only (ep - 1) boundary markers.
+    peer_markers = jnp.zeros((m,), dtype=jnp.int32).at[raw_peer_ends[:-1]].add(1, mode="drop")
+    peer_of_row = jnp.cumsum(peer_markers, dtype=jnp.int32)
+    pos_in_peer = jnp.arange(m, dtype=jnp.int32) - raw_peer_off[peer_of_row]
+    unpack_valid = pos_in_peer < jnp.asarray(cap, dtype=jnp.int32)
+    unpack_slot_idx = jnp.where(
+        unpack_valid,
+        peer_of_row * jnp.asarray(cap, dtype=jnp.int32) + pos_in_peer,
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+    return clipped_group_sizes, pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid
+
+
+def build_ep_all_to_all_recv_expert_indices(
+    global_group_sizes: jax.Array,
+    ep_size: int,
+    local_expert_size: int,
+    shard_index: jax.Array | int,
+    cap_per_peer: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Assign local expert IDs (or sentinel ``local_expert_size``) to every slot of an ``all_to_all`` receive buffer.
+
+    After ``jax.lax.all_to_all(..., split_axis=0, concat_axis=0, tiled=True)``,
+    destination shard ``shard_index`` holds ``ep_size`` contiguous peer blocks of
+    ``cap_per_peer`` rows each. Peer ``src``'s block contains valid rows
+    ``[0, sum_le counts[src, le])`` in local-expert-sorted order followed by
+    padding slots up to ``cap_per_peer``. This assigns each valid slot its local
+    expert ID in ``[0, local_expert_size)`` and every padding slot the sentinel
+    ``local_expert_size`` so a single ``moe_route_sort`` compacts all valid rows
+    into ``[0, valid_rows)`` grouped by local expert.
+
+    Returns:
+        ``(expert_indices [ep_size * cap_per_peer], local_group_sizes [local_expert_size])``.
+    """
+    ep = int(ep_size)
+    les = int(local_expert_size)
+    cap = int(cap_per_peer)
+
+    all_shard_local_sizes = jax.lax.dynamic_slice_in_dim(
+        global_group_sizes.astype(jnp.int32),
+        shard_index * les,
+        les,
+        axis=1,
+    )
+    local_group_sizes = jnp.sum(all_shard_local_sizes, axis=0, dtype=jnp.int32)
+    run_ends_2d = jnp.cumsum(all_shard_local_sizes, axis=1, dtype=jnp.int32)
+    recv_sz = run_ends_2d[:, -1]
+
+    if les > 1:
+        src_idx = jnp.broadcast_to(jnp.arange(ep, dtype=jnp.int32)[:, None], (ep, les - 1))
+        markers = jnp.zeros((ep, cap), dtype=jnp.int32).at[src_idx, run_ends_2d[:, :-1]].add(1, mode="drop")
+        run_idx = jnp.cumsum(markers, axis=1, dtype=jnp.int32)
+    else:
+        run_idx = jnp.zeros((ep, cap), dtype=jnp.int32)
+
+    slot_j = jnp.arange(cap, dtype=jnp.int32)[None, :]
+    expert_indices_2d = jnp.where(
+        slot_j < recv_sz[:, None],
+        run_idx,
+        jnp.asarray(les, dtype=jnp.int32),
+    )
+    return expert_indices_2d.reshape(-1), local_group_sizes
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(5,))
+def _bijective_masked_gather(
+    src: jax.Array,
+    fwd_idx: jax.Array,
+    fwd_valid: jax.Array,
+    bwd_idx: jax.Array,
+    bwd_valid: jax.Array,
+    use_kernel: bool,
+) -> jax.Array:
+    """Gather rows along a masked partial bijection whose exact transpose is the inverse masked gather."""
+    del bwd_idx, bwd_valid
+    if use_kernel:
+        _, gather_sum = _moe_row_gather_kernels()
+        signed_idx = jnp.where(fwd_valid, fwd_idx, jnp.asarray(-1, dtype=jnp.int32))[:, None]
+        ones = jnp.ones((fwd_idx.shape[0], 1), dtype=jnp.float32)
+        return gather_sum(src, signed_idx, ones, src.dtype, skip_negative=True)
+    gathered = jnp.take(src, fwd_idx, axis=0)
+    return jnp.where(fwd_valid[:, None], gathered, jnp.zeros_like(gathered))
+
+
+def _bijective_masked_gather_fwd(src, fwd_idx, fwd_valid, bwd_idx, bwd_valid, use_kernel):
+    out = _bijective_masked_gather(src, fwd_idx, fwd_valid, bwd_idx, bwd_valid, use_kernel)
+    return out, (fwd_idx, fwd_valid, bwd_idx, bwd_valid)
+
+
+def _bijective_masked_gather_bwd(use_kernel, residuals, ct):
+    fwd_idx, fwd_valid, bwd_idx, bwd_valid = residuals
+    d_src = _bijective_masked_gather(ct, bwd_idx, bwd_valid, fwd_idx, fwd_valid, use_kernel)
+    return (
+        d_src,
+        _float0_zeros(fwd_idx),
+        _float0_zeros(fwd_valid),
+        _float0_zeros(bwd_idx),
+        _float0_zeros(bwd_valid),
+    )
+
+
+_bijective_masked_gather.defvjp(_bijective_masked_gather_fwd, _bijective_masked_gather_bwd)
+
+
+def ep_all_to_all_pack(
+    x: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    *,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Pack sorted local rows ``[local_rows, H]`` into fixed per-peer slots ``[ep * cap, H]`` with gather-only VJP."""
+    use_kernel = False
+    if (
+        (row_gather_kernel is None or row_gather_kernel)
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and x.ndim == 2
+    ):
+        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+        n_slots = int(pack_src_idx.shape[0])
+        m_rows = int(x.shape[0])
+        fwd_ok = (
+            row_gather_sum_unsupported_reason(
+                x,
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
+                x.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        bwd_ok = (
+            row_gather_sum_unsupported_reason(
+                jax.ShapeDtypeStruct((n_slots, x.shape[1]), x.dtype),
+                jax.ShapeDtypeStruct((m_rows, 1), jnp.int32),
+                jax.ShapeDtypeStruct((m_rows, 1), jnp.float32),
+                x.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        use_kernel = fwd_ok and bwd_ok
+    return _bijective_masked_gather(
+        x,
+        pack_src_idx.astype(jnp.int32),
+        pack_valid,
+        unpack_slot_idx.astype(jnp.int32),
+        unpack_valid,
+        use_kernel,
+    )
+
+
+def ep_all_to_all_unpack(
+    recv_combine: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    *,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Unpack fixed per-peer combine slots ``[ep * cap, H]`` back to ``[local_rows, H]`` with gather-only VJP."""
+    use_kernel = False
+    if (
+        (row_gather_kernel is None or row_gather_kernel)
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and recv_combine.ndim == 2
+    ):
+        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+        n_slots = int(recv_combine.shape[0])
+        m_rows = int(unpack_slot_idx.shape[0])
+        fwd_ok = (
+            row_gather_sum_unsupported_reason(
+                recv_combine,
+                jax.ShapeDtypeStruct((m_rows, 1), jnp.int32),
+                jax.ShapeDtypeStruct((m_rows, 1), jnp.float32),
+                recv_combine.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        bwd_ok = (
+            row_gather_sum_unsupported_reason(
+                jax.ShapeDtypeStruct((m_rows, recv_combine.shape[1]), recv_combine.dtype),
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
+                recv_combine.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        use_kernel = fwd_ok and bwd_ok
+    return _bijective_masked_gather(
+        recv_combine,
+        unpack_slot_idx.astype(jnp.int32),
+        unpack_valid,
+        pack_src_idx.astype(jnp.int32),
+        pack_valid,
+        use_kernel,
+    )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(7, 8, 9))
+def _kernel_ep_permute_and_pack(
+    inputs_2d: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    repeats: int,
+    in_dtype: jnp.dtype,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Fused token permute + fixed per-peer slot pack via ``moe_row_gather_sum(..., skip_negative=True)``.
+
+    Gathers directly from ``inputs_2d [local_tokens, H]`` into the fixed
+    ``[ep * cap_per_peer, H]`` send buffer without materializing the intermediate
+    ``[local_tokens * k, H]`` permuted copy in either forward or backward.
+    """
+    del unpack_slot_idx, unpack_valid, inv_indices, in_dtype
+    _, gather_sum = _moe_row_gather_kernels()
+    tok_of_slot = jax.lax.div(sorted_selected_experts[pack_src_idx], jnp.asarray(repeats, dtype=jnp.int32))
+    signed_idx = jnp.where(pack_valid, tok_of_slot, jnp.asarray(-1, dtype=jnp.int32))[:, None]
+    ones = jnp.ones((pack_src_idx.shape[0], 1), dtype=jnp.float32)
+    return gather_sum(inputs_2d, signed_idx, ones, out_dtype, skip_negative=True)
+
+
+def _kernel_ep_permute_and_pack_fwd(
+    inputs_2d,
+    pack_src_idx,
+    pack_valid,
+    unpack_slot_idx,
+    unpack_valid,
+    sorted_selected_experts,
+    inv_indices,
+    repeats,
+    in_dtype,
+    out_dtype,
+):
+    out = _kernel_ep_permute_and_pack(
+        inputs_2d,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        sorted_selected_experts,
+        inv_indices,
+        repeats,
+        in_dtype,
+        out_dtype,
+    )
+    return out, (pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid, sorted_selected_experts, inv_indices)
+
+
+def _kernel_ep_permute_and_pack_bwd(repeats, in_dtype, out_dtype, residuals, ct):
+    del out_dtype
+    pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid, sorted_selected_experts, inv_indices = residuals
+    _, gather_sum = _moe_row_gather_kernels()
+    local_tokens = inv_indices.shape[0] // repeats
+    inv_2d = inv_indices.reshape(local_tokens, repeats)
+    slot_2d = jnp.where(unpack_valid[inv_2d], unpack_slot_idx[inv_2d], jnp.asarray(-1, dtype=jnp.int32))
+    ones = jnp.ones((local_tokens, repeats), dtype=jnp.float32)
+    d_inputs = gather_sum(ct, slot_2d, ones, in_dtype, skip_negative=True)
+    return (
+        d_inputs,
+        _float0_zeros(pack_src_idx),
+        _float0_zeros(pack_valid),
+        _float0_zeros(unpack_slot_idx),
+        _float0_zeros(unpack_valid),
+        _float0_zeros(sorted_selected_experts),
+        _float0_zeros(inv_indices),
+    )
+
+
+_kernel_ep_permute_and_pack.defvjp(_kernel_ep_permute_and_pack_fwd, _kernel_ep_permute_and_pack_bwd)
+
+
+def ep_permute_and_pack(
+    inputs: jax.Array,
+    gate_logits: jax.Array,
+    *,
+    ep_size: int,
+    local_expert_size: int,
+    cap_per_peer: int,
+    num_experts_per_tok: int,
+    num_experts: int,
+    dtype: jnp.dtype,
+    layer_idx: int | None = None,
+    select_hook: typing.Callable[[jax.Array, jax.Array, int], tuple[jax.Array, jax.Array]] | None = None,
+    refine_weights_hook: typing.Callable[[jax.Array], jax.Array] | None = None,
+    refine_inputs_hook: typing.Callable[[jax.Array, jax.Array, tuple[int]], jax.Array] | None = None,
+    scale_replicated_inputs: typing.Callable[[jax.Array, jax.Array], jax.Array] | None = None,
+    record_replica_id: jax.Array | int | None = None,
+    row_gather_kernel: bool | None = None,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """Route local tokens and pack them directly into ``[ep_size * cap_per_peer, H]`` for ``jax.lax.all_to_all``.
+
+    When ``scale_replicated_inputs is None`` and ``moe_row_gather_sum`` is
+    eligible (the standard GPU training fast path across all 5 target MoE
+    architectures), fuses token gather and per-peer slot packing into one
+    ``moe_row_gather_sum(..., skip_negative=True)`` kernel (forward) and one
+    ``moe_row_gather_sum(..., skip_negative=True)`` kernel (backward), eliminating
+    the ``[local_tokens * k, H]`` intermediate buffer entirely. Falls back to
+    :func:`permute` + :func:`ep_all_to_all_pack` when hooks or shapes require it.
+
+    Returns:
+        ``(send_buf, sorted_selected_experts, inverse_selected_experts, weights,
+        clipped_group_sizes, pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid)``.
+    """
+    inputs_shape = inputs.shape
+    local_tokens = int(inputs_shape[0]) * int(inputs_shape[1])
+    local_rows = local_tokens * int(num_experts_per_tok)
+    n_slots = int(ep_size) * int(cap_per_peer)
+
+    if scale_replicated_inputs is None and (row_gather_kernel is None or row_gather_kernel):
+        inputs_2d = jnp.reshape(inputs, (local_tokens, inputs_shape[2]))
+        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+        can_fuse = (
+            not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and row_gather_sum_unsupported_reason(
+                inputs_2d,
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
+                jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
+                dtype,
+                skip_negative=True,
+            )
+            is None
+            and row_gather_sum_unsupported_reason(
+                jax.ShapeDtypeStruct((n_slots, inputs_shape[2]), dtype),
+                jax.ShapeDtypeStruct((local_tokens, int(num_experts_per_tok)), jnp.int32),
+                jax.ShapeDtypeStruct((local_tokens, int(num_experts_per_tok)), jnp.float32),
+                inputs_2d.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        if can_fuse:
+            weights, selected_experts = get_experts_location(
+                gate_logits=gate_logits,
+                pre_bias_logits=None,
+                select_hook=select_hook,
+                refine_weights_hook=refine_weights_hook,
+                num_experts_per_tok=num_experts_per_tok,
+            )
+            if refine_inputs_hook is not None:
+                inputs_2d = refine_inputs_hook(inputs_2d, weights, inputs_shape)
+            flatten_selected_experts = jnp.ravel(selected_experts)
+            route_sorted = _try_gpu_moe_route_sort(flatten_selected_experts, num_experts)
+            if route_sorted is not None:
+                sorted_selected_experts, inverse_selected_experts, group_size = route_sorted
+            else:
+                sorted_selected_experts = jnp.argsort(flatten_selected_experts).astype(jnp.int32)
+                inverse_selected_experts = _inverse_permutation(sorted_selected_experts)
+                group_size = jnp.bincount(flatten_selected_experts, length=num_experts)
+            maybe_record_group_sizes(
+                group_size,
+                num_experts=num_experts,
+                roll_to_expert_id=None,
+                layer_idx=layer_idx,
+                replica_id=record_replica_id,
+            )
+            clipped_gs, pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid = build_ep_all_to_all_slot_maps(
+                group_size,
+                ep_size,
+                local_expert_size,
+                cap_per_peer,
+                local_rows,
+            )
+            send_buf = _kernel_ep_permute_and_pack(
+                inputs_2d,
+                pack_src_idx,
+                pack_valid,
+                unpack_slot_idx,
+                unpack_valid,
+                sorted_selected_experts.astype(jnp.int32),
+                inverse_selected_experts.astype(jnp.int32),
+                int(num_experts_per_tok),
+                jnp.dtype(inputs_2d.dtype),
+                jnp.dtype(dtype),
+            )
+            return (
+                send_buf,
+                sorted_selected_experts,
+                inverse_selected_experts,
+                weights,
+                clipped_gs,
+                pack_src_idx,
+                pack_valid,
+                unpack_slot_idx,
+                unpack_valid,
+            )
+
+    x_sorted, sorted_selected_experts, weights, group_size, _selected_experts, inverse_selected_experts = permute(
+        inputs=inputs,
+        gate_logits=gate_logits,
+        pre_bias_logits=None,
+        use_custom_sort_vjp=True,
+        row_gather_kernel=row_gather_kernel,
+        roll_to_expert_id=None,
+        num_experts_per_tok=num_experts_per_tok,
+        num_experts=num_experts,
+        dtype=dtype,
+        select_hook=select_hook,
+        refine_weights_hook=refine_weights_hook,
+        refine_inputs_hook=refine_inputs_hook,
+        scale_replicated_inputs=scale_replicated_inputs,
+        layer_idx=layer_idx,
+        record_replica_id=record_replica_id,
+        return_inverse=True,
+    )
+    if inverse_selected_experts is None:
+        inverse_selected_experts = _inverse_permutation(sorted_selected_experts.astype(jnp.int32))
+    clipped_gs, pack_src_idx, pack_valid, unpack_slot_idx, unpack_valid = build_ep_all_to_all_slot_maps(
+        group_size,
+        ep_size,
+        local_expert_size,
+        cap_per_peer,
+        local_rows,
+    )
+    send_buf = ep_all_to_all_pack(
+        x_sorted,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        row_gather_kernel=row_gather_kernel,
+    )
+    return (
+        send_buf,
+        sorted_selected_experts,
+        inverse_selected_experts,
+        weights,
+        clipped_gs,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+    )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(8,))
+def _kernel_ep_unpack_and_unpermute(
+    recv_combine: jax.Array,
+    weights: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    out_dtype: jnp.dtype,
+) -> jax.Array:
+    """Fused per-peer slot unpack + weighted top-k unpermute via ``moe_row_gather_sum(..., skip_negative=True)``.
+
+    Eliminates the ``[local_tokens * k, H]`` unpacked combine buffer in both
+    forward (one ``moe_row_gather_sum``) and backward (one ``moe_row_gather``
+    with fused row dot for ``d_weights``).
+    """
+    del pack_src_idx, pack_valid, sorted_selected_experts
+    _, gather_sum = _moe_row_gather_kernels()
+    inv_2d = inv_indices.reshape(weights.shape)
+    slot_2d = jnp.where(unpack_valid[inv_2d], unpack_slot_idx[inv_2d], jnp.asarray(-1, dtype=jnp.int32))
+    return gather_sum(recv_combine, slot_2d, weights, out_dtype, skip_negative=True)
+
+
+def _kernel_ep_unpack_and_unpermute_fwd(
+    recv_combine,
+    weights,
+    pack_src_idx,
+    pack_valid,
+    unpack_slot_idx,
+    unpack_valid,
+    sorted_selected_experts,
+    inv_indices,
+    out_dtype,
+):
+    out = _kernel_ep_unpack_and_unpermute(
+        recv_combine,
+        weights,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        sorted_selected_experts,
+        inv_indices,
+        out_dtype,
+    )
+    return out, (
+        recv_combine,
+        weights,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        sorted_selected_experts,
+        inv_indices,
+    )
+
+
+def _kernel_ep_unpack_and_unpermute_bwd(out_dtype, residuals, d_out):
+    del out_dtype
+    (
+        recv_combine,
+        weights,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        sorted_selected_experts,
+        inv_indices,
+    ) = residuals
+    k = int(weights.shape[1])
+    routes = sorted_selected_experts[pack_src_idx]
+    tok_of_slot = jax.lax.div(routes, jnp.asarray(k, dtype=jnp.int32))
+    w_flat = weights.reshape(-1).astype(jnp.float32)
+    scale_of_slot = jnp.where(pack_valid, w_flat[routes], jnp.float32(0.0))
+    gather, _ = _moe_row_gather_kernels()
+    d_recv, d_dot = gather(d_out, tok_of_slot, scale_of_slot, recv_combine, out_dtype=recv_combine.dtype)
+    d_recv = jnp.where(pack_valid[:, None], d_recv, jnp.zeros_like(d_recv))
+    d_weights = (
+        jnp.where(unpack_valid[inv_indices], d_dot[unpack_slot_idx[inv_indices]], jnp.float32(0.0))
+        .reshape(weights.shape)
+        .astype(weights.dtype)
+    )
+    return (
+        d_recv.astype(recv_combine.dtype),
+        d_weights,
+        _float0_zeros(pack_src_idx),
+        _float0_zeros(pack_valid),
+        _float0_zeros(unpack_slot_idx),
+        _float0_zeros(unpack_valid),
+        _float0_zeros(sorted_selected_experts),
+        _float0_zeros(inv_indices),
+    )
+
+
+_kernel_ep_unpack_and_unpermute.defvjp(_kernel_ep_unpack_and_unpermute_fwd, _kernel_ep_unpack_and_unpermute_bwd)
+
+
+def ep_unpack_and_unpermute(
+    recv_combine: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inverse_selected_experts: jax.Array,
+    weights: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    weight_modif_fn: typing.Callable[[jax.Array], jax.Array] | None = None,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Unpack ``[ep * cap_per_peer, H_out]`` combine slots and weighted-sum into ``[batch_size, sequence_length, H_out]``.
+
+    Uses the fused single-kernel :func:`_kernel_ep_unpack_and_unpermute` path
+    whenever ``moe_row_gather_sum`` and ``moe_row_gather`` are eligible, falling
+    back cleanly to :func:`ep_all_to_all_unpack` + :func:`unpermute` otherwise.
+    """
+    if (row_gather_kernel is None or row_gather_kernel) and not check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        kernel_weights = jnp.reshape(weights, (-1, num_experts_per_tok))
+        if weight_modif_fn is not None:
+            kernel_weights = weight_modif_fn(kernel_weights)
+        tokens, k = int(kernel_weights.shape[0]), int(kernel_weights.shape[1])
+        n_slots, hidden_out = int(recv_combine.shape[0]), int(recv_combine.shape[1])
+        from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
+            row_gather_sum_unsupported_reason,
+            row_gather_unsupported_reason,
+        )
+
+        fwd_ok = (
+            row_gather_sum_unsupported_reason(
+                recv_combine,
+                jax.ShapeDtypeStruct((tokens, k), jnp.int32),
+                kernel_weights,
+                dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        bwd_ok = (
+            row_gather_unsupported_reason(
+                jax.ShapeDtypeStruct((tokens, hidden_out), jnp.dtype(dtype)),
+                jax.ShapeDtypeStruct((n_slots,), jnp.int32),
+                jax.ShapeDtypeStruct((n_slots,), jnp.float32),
+                recv_combine,
+                recv_combine.dtype,
+            )
+            is None
+        )
+        if fwd_ok and bwd_ok:
+            out_2d = _kernel_ep_unpack_and_unpermute(
+                recv_combine,
+                kernel_weights,
+                pack_src_idx.astype(jnp.int32),
+                pack_valid,
+                unpack_slot_idx.astype(jnp.int32),
+                unpack_valid,
+                sorted_selected_experts.astype(jnp.int32),
+                inverse_selected_experts.astype(jnp.int32),
+                jnp.dtype(dtype),
+            )
+            return out_2d.reshape(batch_size, sequence_length, -1)
+
+    unpacked = ep_all_to_all_unpack(
+        recv_combine,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        row_gather_kernel=row_gather_kernel,
+    )
+    return unpermute(
+        unpacked,
+        sorted_selected_experts,
+        weights,
+        batch_size=batch_size,
+        sequence_length=sequence_length,
+        use_custom_sort_vjp=True,
+        row_gather_kernel=row_gather_kernel,
+        weight_modif_fn=weight_modif_fn,
+        num_experts_per_tok=num_experts_per_tok,
+        dtype=dtype,
+        inverse_selected_experts=inverse_selected_experts,
+    )
 
 
 def chunk_group_sizes(

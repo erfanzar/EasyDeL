@@ -36,6 +36,7 @@ from easydel.infra.loss_utils import LossConfig, LossMetrics
 from easydel.infra.sharding import replicated_named_sharding, strip_axis_from_spec
 
 from .dp_sharding import can_use_dp_spmd_vmap, dp_spmd_step_gradients
+from .grad_sync import get_active_gradient_sync_mode
 from .model_loading import (
     apply_chat_template_path,
     apply_tokenizer_overrides,
@@ -116,6 +117,7 @@ class StepEngine:
         learning_rate_fn: optax.Schedule | None = None,
         partition_spec: PartitionSpec | None = None,
         gradient_accumulation_steps: int = 1,
+        gradient_sync_mode: str | None = None,
         straight_through_emulator: tp.Callable[[tp.Any], tp.Any] | None = None,
         objective_kwargs: dict[str, tp.Any] | None = None,
     ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
@@ -128,6 +130,7 @@ class StepEngine:
             learning_rate_fn=learning_rate_fn,
             partition_spec=partition_spec,
             gradient_accumulation_steps=gradient_accumulation_steps,
+            gradient_sync_mode=gradient_sync_mode,
             straight_through_emulator=straight_through_emulator,
             objective_kwargs=objective_kwargs,
         )
@@ -143,6 +146,7 @@ class StepEngine:
         learning_rate_fn: optax.Schedule | None = None,
         partition_spec: PartitionSpec | None = None,
         gradient_accumulation_steps: int = 1,
+        gradient_sync_mode: str | None = None,
         straight_through_emulator: tp.Callable[[tp.Any], tp.Any] | None = None,
         objective_kwargs: dict[str, tp.Any] | None = None,
     ) -> tuple[EasyDeLState, LossMetrics] | LossMetrics:
@@ -171,9 +175,11 @@ class StepEngine:
                 objective.validate_batch(batch, minibatch_size, is_training, **obj_kwargs)
             batch = _apply_batch_sharding(batch, partition_spec, state.model.mesh, objective.sharding_mode)
 
+        effective_sync_mode = get_active_gradient_sync_mode() if gradient_sync_mode is None else gradient_sync_mode
         use_dp_spmd = (
             is_training
             and objective.use_dp_spmd
+            and not (effective_sync_mode != "per_microbatch" and gradient_accumulation_steps > 1)
             and can_use_dp_spmd_vmap(
                 state=state,
                 batch_size=batch_size,
@@ -265,6 +271,7 @@ class StepEngine:
                     minibatch_size=minibatch_size,
                     grad_fn=jax.value_and_grad(train_loss_fn, has_aux=True),
                     microbatch_weight_fn=microbatch_weight_fn,
+                    gradient_sync_mode=gradient_sync_mode,
                 )
 
         with jax.named_scope(f"{scope_root}/update_state"):

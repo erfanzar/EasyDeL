@@ -41,15 +41,390 @@ checkpoint exactly so state-dict conversion needs no renaming.
 
 from __future__ import annotations
 
+import functools
+import math
+import typing as tp
+
 import jax
 import spectrax as spx
 from jax import numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from jaxtyping import Array, Float
 
-from ..linears import ColumnParallelLinear, RowParallelLinear
+from easydel.utils.helpers import check_bool_flag
+
+from ..linears import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    can_fuse_parallel_linears,
+    fused_parallel_projections_and_split,
+)
 from ..norms import RMSNorm
 
 __all__ = ("GatedResidual", "expand_streams", "inject_streams")
+
+_TILELANG_GATED_RESIDUAL_DTYPES = frozenset(
+    {
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float32),
+    }
+)
+_TILELANG_GATED_RESIDUAL_MIN_ROWS: int = 256
+
+
+@functools.lru_cache(maxsize=1)
+def _ejkernel_gated_residual_ops():
+    """Lazily load public ejkernel gated-residual operation helpers without triggering backend init."""
+    try:
+        from ejkernel.modules.operations.gated_residual import (
+            TILELANG_MAX_HC,
+            gated_residual_inject,
+            gated_residual_mix_mean,
+            gated_residual_tilelang_available,
+        )
+
+        return (
+            gated_residual_mix_mean,
+            gated_residual_inject,
+            gated_residual_tilelang_available,
+            int(TILELANG_MAX_HC),
+        )
+    except Exception:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _batch_and_jvp_tracer_types() -> tuple[type, ...]:
+    """Return ``(BatchTracer, JVPTracer)`` classes available in the installed JAX build."""
+    tracer_types: list[type] = []
+    batch_cls = getattr(getattr(jax, "interpreters", None), "batching", None)
+    batch_cls = getattr(batch_cls, "BatchTracer", None)
+    if batch_cls is None:
+        try:
+            from jax._src.interpreters import batching as _jax_batching
+
+            batch_cls = getattr(_jax_batching, "BatchTracer", None)
+        except Exception:
+            batch_cls = None
+    if batch_cls is not None:
+        tracer_types.append(batch_cls)
+
+    jvp_cls = getattr(getattr(jax, "interpreters", None), "ad", None)
+    jvp_cls = getattr(jvp_cls, "JVPTracer", None)
+    if jvp_cls is None:
+        try:
+            from jax._src.interpreters import ad as _jax_ad
+
+            jvp_cls = getattr(_jax_ad, "JVPTracer", None)
+        except Exception:
+            jvp_cls = None
+    if jvp_cls is not None:
+        tracer_types.append(jvp_cls)
+    return tuple(tracer_types)
+
+
+def _is_batch_or_jvp_tracer(*arrays: Array | None) -> bool:
+    """Return whether any array is a ``jax.vmap`` ``BatchTracer`` or forward-mode ``JVPTracer``."""
+    tracer_types = _batch_and_jvp_tracer_types()
+    if not tracer_types:
+        return False
+    return any(isinstance(arr, tracer_types) for arr in arrays if arr is not None)
+
+
+def _get_array_sharding(arr: Array | None) -> tp.Any:
+    """Return concrete or traced sharding metadata for ``arr``, or ``None``."""
+    if arr is None:
+        return None
+    sharding = getattr(arr, "sharding", None)
+    if sharding is not None:
+        return sharding
+    try:
+        return jax.typeof(arr).sharding
+    except Exception:
+        return getattr(getattr(arr, "aval", None), "sharding", None)
+
+
+def _sharding_num_devices(sharding: tp.Any) -> int:
+    """Return the device count spanned by ``sharding`` (1 when unknown/single)."""
+    if sharding is None:
+        return 1
+    mesh = getattr(sharding, "mesh", None)
+    mesh_size = getattr(mesh, "size", None)
+    if mesh_size is not None:
+        return int(mesh_size)
+    num_devices = getattr(sharding, "num_devices", None)
+    if num_devices is not None:
+        return int(num_devices)
+    try:
+        device_set = getattr(sharding, "device_set", None)
+        if device_set is not None:
+            return len(device_set)
+    except Exception:
+        pass
+    return 1
+
+
+def _normalize_pspec(spec: PartitionSpec, ndim: int) -> PartitionSpec:
+    """Pad a ``PartitionSpec`` with trailing ``None`` entries to length ``ndim``."""
+    entries = tuple(spec)
+    if len(entries) < ndim:
+        entries = entries + (None,) * (ndim - len(entries))
+    return PartitionSpec(*entries[:ndim])
+
+
+def _pspec_entry_prod(mesh: tp.Any, entry: tp.Any) -> int:
+    """Return the product of mesh axis sizes referenced by a ``PartitionSpec`` entry."""
+    if entry is None:
+        return 1
+    names = entry if isinstance(entry, tuple) else (entry,)
+    prod = 1
+    mesh_shape = getattr(mesh, "shape", {})
+    for nm in names:
+        if nm in mesh_shape:
+            prod *= int(mesh_shape[nm])
+    return prod
+
+
+def _pspec_axes_in_mesh(mesh: tp.Any, spec: PartitionSpec) -> bool:
+    """Return whether every non-``None`` axis name in ``spec`` exists on ``mesh``."""
+    mesh_shape = getattr(mesh, "shape", {})
+    for entry in spec:
+        if entry is None:
+            continue
+        names = entry if isinstance(entry, tuple) else (entry,)
+        for nm in names:
+            if nm not in mesh_shape:
+                return False
+    return True
+
+
+def _pspec_divides_shape(mesh: tp.Any, spec: PartitionSpec, shape: tuple[int, ...]) -> bool:
+    """Return whether every dimension in ``shape`` is divisible by its ``spec`` axis product."""
+    for dim, entry in zip(shape, spec, strict=True):
+        div = _pspec_entry_prod(mesh, entry)
+        if div > 1 and int(dim) % div != 0:
+            return False
+    return True
+
+
+def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, PartitionSpec | None]:
+    """Resolve safe single-device or ``shard_map`` placement for TileLang gated-residual kernels.
+
+    Enforces multi-GPU FSDP/DP/SP/EP/TP safety:
+
+    1. Rejects ``vmap`` ``BatchTracer`` and forward-mode ``JVPTracer`` inputs.
+    2. Inside a fully manual ``jax.shard_map``, runs TileLang directly (local).
+    3. On a single device, runs TileLang directly.
+    4. On a multi-device Explicit mesh (or concrete ``NamedSharding`` arrays),
+       verifies every operand's trailing feature axis is unsharded
+       (``spec[-1] is None`` — rejecting TP-sharded streams cleanly to XLA)
+       and all operands share the same leading token-axis ``PartitionSpec``.
+    5. On a multi-device Auto (GSPMD) mesh, wraps rank >= 3 tensors in
+       ``shard_map`` only when active (>1) mesh axes are restricted to
+       ``("dp", "fsdp", "sp")`` and divide ``(B, S)`` cleanly.
+    """
+    if _is_batch_or_jvp_tracer(*arrays):
+        return False, None, None
+
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty and ambient.manual_axes:
+        has_live_auto = any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+        if has_live_auto:
+            return False, None, None
+        return True, None, None
+
+    shardings = tuple(_get_array_sharding(arr) for arr in arrays)
+    incontext_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+    jax_mesh = getattr(incontext_mesh, "jax_mesh", incontext_mesh) if incontext_mesh is not None else None
+
+    max_arr_devs = max(_sharding_num_devices(sh) for sh in shardings)
+    incontext_size = int(getattr(jax_mesh, "size", 1)) if jax_mesh is not None else 1
+    ambient_size = int(getattr(ambient, "size", 1)) if not ambient.empty else 1
+
+    if max_arr_devs <= 1 and incontext_size <= 1 and ambient_size <= 1:
+        return True, None, None
+
+    active_mesh = jax_mesh if incontext_size > 1 else None
+    if active_mesh is None:
+        for sh in shardings:
+            arr_mesh = getattr(sh, "mesh", None) if isinstance(sh, NamedSharding) else None
+            if arr_mesh is not None and int(getattr(arr_mesh, "size", 1)) > 1:
+                active_mesh = arr_mesh
+                break
+    if active_mesh is None and ambient_size > 1:
+        active_mesh = ambient
+    if active_mesh is None or int(getattr(active_mesh, "size", 1)) <= 1:
+        if max_arr_devs > 1:
+            return False, None, None
+        return True, None, None
+
+    axis_types = getattr(active_mesh, "axis_types", None)
+    axis_names = getattr(active_mesh, "axis_names", ())
+    mesh_shape = getattr(active_mesh, "shape", {})
+    all_explicit = bool(
+        axis_types is not None
+        and all(
+            at in (AxisType.Explicit, AxisType.Manual)
+            for nm, at in zip(axis_names, axis_types, strict=True)
+            if int(mesh_shape.get(nm, 1)) > 1
+        )
+    )
+    primary = arrays[0]
+    primary_sharding = shardings[0]
+    is_concrete_named = (
+        isinstance(primary, jax.Array)
+        and not isinstance(primary, jax.core.Tracer)
+        and isinstance(primary_sharding, NamedSharding)
+    )
+
+    if isinstance(primary_sharding, NamedSharding) and (all_explicit or is_concrete_named):
+        active_mesh_size = int(getattr(active_mesh, "size", 1))
+        row_spec = _normalize_pspec(primary_sharding.spec, primary.ndim)
+        if row_spec[-1] is not None or not _pspec_axes_in_mesh(active_mesh, row_spec):
+            return False, None, None
+        if not _pspec_divides_shape(active_mesh, row_spec, primary.shape):
+            return False, None, None
+
+        for arr, sh in zip(arrays[1:], shardings[1:], strict=True):
+            if is_concrete_named and isinstance(arr, jax.Array) and _sharding_num_devices(sh) != active_mesh_size:
+                return False, None, None
+            if not isinstance(sh, NamedSharding):
+                return False, None, None
+            arr_spec = _normalize_pspec(sh.spec, arr.ndim)
+            if (
+                arr_spec[-1] is not None
+                or arr_spec[:-1] != row_spec[:-1]
+                or not _pspec_axes_in_mesh(active_mesh, arr_spec)
+                or not _pspec_divides_shape(active_mesh, arr_spec, arr.shape)
+            ):
+                return False, None, None
+
+        return True, active_mesh, row_spec
+
+    all_auto = bool(
+        axis_types is None
+        or all(
+            at == AxisType.Auto for nm, at in zip(axis_names, axis_types, strict=True) if int(mesh_shape.get(nm, 1)) > 1
+        )
+    )
+    if not all_auto or primary.ndim < 3:
+        return False, None, None
+
+    other_axes = [nm for nm, sz in mesh_shape.items() if int(sz) > 1 and nm not in ("dp", "fsdp", "sp")]
+    if other_axes:
+        return False, None, None
+
+    batch_axes = tuple(nm for nm in ("dp", "fsdp") if int(mesh_shape.get(nm, 1)) > 1)
+    sp_axes = tuple(nm for nm in ("sp",) if int(mesh_shape.get(nm, 1)) > 1)
+    b_prod = math.prod(int(mesh_shape[nm]) for nm in batch_axes) if batch_axes else 1
+    s_prod = math.prod(int(mesh_shape[nm]) for nm in sp_axes) if sp_axes else 1
+
+    if (b_prod == 1 and s_prod == 1) or int(primary.shape[0]) % b_prod != 0 or int(primary.shape[1]) % s_prod != 0:
+        return False, None, None
+
+    b_entry: str | tuple[str, ...] | None = (
+        batch_axes[0] if len(batch_axes) == 1 else (batch_axes if batch_axes else None)
+    )
+    s_entry: str | None = sp_axes[0] if len(sp_axes) == 1 else None
+    row_spec = PartitionSpec(b_entry, s_entry, *(None,) * (primary.ndim - 2))
+    return True, active_mesh, row_spec
+
+
+def _local_row_count(shape: tuple[int, ...], mesh: tp.Any, row_spec: PartitionSpec | None) -> int:
+    """Return local token row count per device after applying ``row_spec[:-1]``."""
+    n_rows = math.prod(shape[:-1])
+    if mesh is not None and row_spec is not None:
+        row_shards = math.prod(_pspec_entry_prod(mesh, entry) for entry in row_spec[:-1])
+        return n_rows // max(1, row_shards)
+    return n_rows
+
+
+def _try_gpu_tilelang_mix_mean(up_logits: Array, normed: Array, *, hc_count: int) -> Array | None:
+    """Dispatch ``mean_c(sigmoid(up_logits) * normed)`` to TileLang GPU when eligible, else ``None``."""
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    ops = _ejkernel_gated_residual_ops()
+    if ops is None:
+        return None
+    ejkernel_mix_mean, _, tl_available, max_hc = ops
+    if not tl_available():
+        return None
+    hc = int(hc_count)
+    if (
+        up_logits.ndim < 1
+        or int(up_logits.size) == 0
+        or tuple(int(s) for s in up_logits.shape) != tuple(int(s) for s in normed.shape)
+        or not (1 <= hc <= max_hc)
+        or int(up_logits.shape[-1]) % hc != 0
+        or jnp.dtype(up_logits.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+        or jnp.dtype(normed.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+    ):
+        return None
+
+    eligible, mesh, row_spec = _resolve_tilelang_gated_sharding(up_logits, normed)
+    if not eligible:
+        return None
+    if _local_row_count(up_logits.shape, mesh, row_spec) < _TILELANG_GATED_RESIDUAL_MIN_ROWS:
+        return None
+
+    return ejkernel_mix_mean(
+        up_logits,
+        normed,
+        hc_count=hc,
+        platform="tilelang",
+        mesh=mesh,
+        in_specs=(row_spec, row_spec) if mesh is not None else None,
+        out_specs=row_spec if mesh is not None else None,
+    )
+
+
+def _try_gpu_tilelang_inject(hyper_input: Array, sublayer_output: Array, injection_weights: Array) -> Array | None:
+    """Dispatch 3D ``inject_streams`` to TileLang GPU when eligible, else ``None``."""
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    ops = _ejkernel_gated_residual_ops()
+    if ops is None:
+        return None
+    _, ejkernel_inject, tl_available, max_hc = ops
+    if not tl_available():
+        return None
+    if (
+        hyper_input.ndim < 1
+        or sublayer_output.ndim != hyper_input.ndim
+        or injection_weights.ndim != hyper_input.ndim
+        or int(hyper_input.size) == 0
+    ):
+        return None
+    hc = int(injection_weights.shape[-1])
+    hidden = int(sublayer_output.shape[-1])
+    if (
+        not (1 <= hc <= max_hc)
+        or hidden <= 0
+        or int(hyper_input.shape[-1]) != hc * hidden
+        or tuple(int(s) for s in hyper_input.shape[:-1]) != tuple(int(s) for s in sublayer_output.shape[:-1])
+        or tuple(int(s) for s in hyper_input.shape[:-1]) != tuple(int(s) for s in injection_weights.shape[:-1])
+        or jnp.dtype(hyper_input.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+        or jnp.dtype(sublayer_output.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+        or jnp.dtype(injection_weights.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+    ):
+        return None
+
+    eligible, mesh, row_spec = _resolve_tilelang_gated_sharding(hyper_input, sublayer_output, injection_weights)
+    if not eligible:
+        return None
+    if _local_row_count(hyper_input.shape, mesh, row_spec) < _TILELANG_GATED_RESIDUAL_MIN_ROWS:
+        return None
+
+    return ejkernel_inject(
+        hyper_input,
+        sublayer_output,
+        injection_weights,
+        platform="tilelang",
+        mesh=mesh,
+        in_specs=(row_spec, row_spec, row_spec) if mesh is not None else None,
+        out_specs=row_spec if mesh is not None else None,
+    )
 
 
 def expand_streams(
@@ -91,6 +466,9 @@ def inject_streams(
     """
     if sublayer_output.ndim == hyper_input.ndim + 1:
         return hyper_input + sublayer_output.astype(hyper_input.dtype).reshape(hyper_input.shape)
+    tl_out = _try_gpu_tilelang_inject(hyper_input, sublayer_output, injection_weights)
+    if tl_out is not None:
+        return tl_out
     injection = sublayer_output[..., None, :] * injection_weights[..., None]
     return hyper_input + injection.reshape(hyper_input.shape)
 
@@ -219,14 +597,30 @@ class GatedResidual(spx.Module):
             raise ValueError(f"Expected {self.hc_hidden_size} hyper-connection features, got {hyper_input.shape[-1]}.")
         hc, hidden = self.hc_count, self.hidden_size
         normed = self.hc_norm(hyper_input)
-        mix = jax.nn.silu(self.input_mix_weight_down(normed) / hc)
-        mix = jax.nn.sigmoid(self.input_mix_weight_up(mix))
-        mix = mix.reshape(*mix.shape[:-1], hc, hidden)
-        gated = mix * normed.reshape(*normed.shape[:-1], hc, hidden)
-        mixed_input = jnp.mean(gated, axis=-2)
+        inject_logits: Array | None = None
+        if self.block_inject_weight is not None and can_fuse_parallel_linears(
+            (self.input_mix_weight_down, self.block_inject_weight),
+            normed,
+        ):
+            mix_down_out, inject_logits = fused_parallel_projections_and_split(
+                (self.input_mix_weight_down, self.block_inject_weight),
+                normed,
+            )
+        else:
+            mix_down_out = self.input_mix_weight_down(normed)
+        mix = jax.nn.silu(mix_down_out / hc)
+        up_logits = self.input_mix_weight_up(mix)
+        mixed_input = _try_gpu_tilelang_mix_mean(up_logits, normed, hc_count=hc)
+        if mixed_input is None:
+            gated = jax.nn.sigmoid(up_logits).reshape(*up_logits.shape[:-1], hc, hidden) * normed.reshape(
+                *normed.shape[:-1], hc, hidden
+            )
+            mixed_input = jnp.mean(gated, axis=-2)
         if self.block_inject_weight is None:
             return mixed_input
-        injection_weights = 2.0 * jax.nn.sigmoid(self.block_inject_weight(normed) / hc)
+        if inject_logits is None:
+            inject_logits = self.block_inject_weight(normed)
+        injection_weights = 2.0 * jax.nn.sigmoid(inject_logits / hc)
         return mixed_input, hyper_input, injection_weights
 
     def fused_post_write_gate(

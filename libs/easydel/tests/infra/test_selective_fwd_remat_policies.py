@@ -32,13 +32,16 @@ from easydel.infra.utils import (
     _save_attn_ssm_moe_down_fwd_policy,
     _save_attn_ssm_moe_fwd_policy,
     _save_attn_ssm_moe_proj_fwd_policy,
+    _save_attn_ssm_moe_wy_fwd_policy,
     _save_moe_up_down_fwd_policy,
     _save_moe_up_fwd_policy,
     _save_moe_up_proj_fwd_policy,
     _save_ssm_fwd_policy,
     _save_ssm_inproj_fwd_policy,
+    _save_ssm_wy_fwd_policy,
     auto_remat,
     get_gradient_checkpoint_policy,
+    resolve_hybrid_remat_layer_cls,
 )
 from easydel.layers.linears import ColumnParallelLinear, ParallelLinear
 from easydel.modules.nemotron_h import modeling_nemotron_h
@@ -70,7 +73,27 @@ def _collect_primitives(jaxpr) -> list[tuple[str, dict]]:
     [
         (EasyDeLGradientCheckPointers.SAVE_ATTN_FWD, "save_attn_fwd", _save_attn_fwd_policy),
         (EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_FWD, "save_attn_ssm_fwd", _save_attn_ssm_fwd_policy),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_HALF_MOE_FWD,
+            "save_attn_ssm_half_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOST_MOE_FWD,
+            "save_attn_ssm_most_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
         (EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_FWD, "save_attn_ssm_moe_fwd", _save_attn_ssm_moe_fwd_policy),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_HALF_WY_FWD,
+            "save_attn_ssm_moe_half_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_WY_FWD,
+            "save_attn_ssm_moe_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
         (
             EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_PROJ_FWD,
             "save_attn_ssm_moe_proj_fwd",
@@ -807,3 +830,435 @@ def test_nemotron_h_topk_router_avoids_bf16_to_fp32_activation_cast():
         )
     )
     assert router_mixed.input_cast_mode == "compute_dtype"
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize(
+    ("policy_name", "expected_nemotron_saved", "expected_hybrid_saved"),
+    [
+        ("save_attn_ssm_half_moe_fwd", 14, 20),
+        ("save_attn_ssm_most_moe_fwd", 19, 32),
+    ],
+)
+def test_partial_moe_remat_policies_layer_selection(
+    policy_name: str,
+    expected_nemotron_saved: int,
+    expected_hybrid_saved: int,
+):
+    cfg = NemotronHConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=52,
+        hybrid_override_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        mamba_num_heads=4,
+        mamba_head_dim=16,
+        ssm_state_size=16,
+        n_groups=2,
+        chunk_size=16,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=32,
+        n_group=1,
+        topk_group=1,
+        gradient_checkpointing=policy_name,
+    )
+    model = modeling_nemotron_h.NemotronHModel.lazy_init(
+        config=cfg, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(0)
+    )
+    moe_types = [type(model.layers[i]).__name__ for i in range(52) if cfg.layers_block_type[i] == "moe"]
+    assert len(moe_types) == 23
+    assert sum("MoeUpFwd" in name for name in moe_types) == expected_nemotron_saved
+    assert sum("Nothing" in name for name in moe_types) == 23 - expected_nemotron_saved
+
+    class _DummyHybridLayer(spx.Module):
+        def forward(self, x):
+            return x
+
+    hybrid_saved = sum(
+        "moe_up_fwd"
+        in resolve_hybrid_remat_layer_cls(
+            _DummyHybridLayer,
+            policy=policy_name,
+            is_full_attention=(i % 4 == 3),
+            is_moe=True,
+            layer_idx=i,
+        ).__name__
+        for i in range(40)
+    )
+    assert hybrid_saved == expected_hybrid_saved
+
+
+@pytest.mark.cpu_ok
+def test_zero2_streaming_coalesced_rs_and_one_layer_pipeline_dag_symbolic():
+    """Symbolic HLO lowering proof: 1 coalesced RS/layer and 1-layer-delayed overlap DAG."""
+    import re
+
+    import numpy as np
+    from easydel.trainers.grad_sync import resolve_grad_sync_plan, value_and_grad_zero2_streaming
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip("Requires >=4 host devices for symbolic FSDP HLO lowering")
+    mesh = Mesh(np.array(devs[:4]), ("fsdp",))
+
+    class _TwoWeightLayer(spx.Module):
+        def __init__(self):
+            self.w0 = spx.Parameter(jnp.zeros((16, 32), jnp.bfloat16))
+            self.w1 = spx.Parameter(jnp.zeros((32, 16), jnp.bfloat16))
+            self.scale = spx.Parameter(jnp.ones((16,), jnp.bfloat16))
+
+        def forward(self, x):
+            return (x @ self.w0.value) @ self.w1.value * self.scale.value
+
+    RematLayer = auto_remat(_TwoWeightLayer, policy="nothing_saveable")
+
+    class _TinyStack(spx.Module):
+        def __init__(self):
+            self.layers = spx.nn.ModuleList([RematLayer() for _ in range(4)])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    stack = jax.eval_shape(_TinyStack)
+    gdef, state = spx.export(stack)
+    spec_map = {"w0": PartitionSpec("fsdp", None), "w1": PartitionSpec(None, "fsdp"), "scale": PartitionSpec(None)}
+    p_sh = jax.tree_util.tree_map_with_path(lambda path, _: NamedSharding(mesh, spec_map[path[-1].key]), state)
+    plan = resolve_grad_sync_plan("zero2", mesh, p_sh)
+    assert plan is not None
+    p_full_sh = plan.named_sharding_tree(plan.full_param_pspecs)
+    p_av = jax.tree.map(lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s), state, p_sh)
+    p_full_av = jax.tree.map(lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s), state, p_full_sh)
+    x_sh = NamedSharding(mesh, PartitionSpec("fsdp", None))
+    x_av = jax.ShapeDtypeStruct((8, 16), jnp.bfloat16, sharding=x_sh)
+    rep = NamedSharding(mesh, PartitionSpec())
+
+    def _step(p_anc, p_full, x_in):
+        def _local(p_a, p_f, x_l):
+            def _lfn(p_s):
+                m = spx.bind(gdef, p_s)
+                return jnp.mean(m(x_l).astype(jnp.float32))
+
+            l_val, g_sh = value_and_grad_zero2_streaming(
+                _lfn,
+                p_a,
+                p_f,
+                plan,
+                divisor=plan.sync_size,
+                has_aux=False,
+                pipeline_depth=1,
+                barrier_min_bytes=0,
+            )
+            return jax.lax.pmean(l_val, axis_name=plan.sync_axes), g_sh
+
+        return jax.shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=(plan.param_pspecs, plan.full_param_pspecs, PartitionSpec("fsdp", None)),
+            out_specs=(PartitionSpec(), plan.param_pspecs),
+            check_vma=False,
+        )(p_anc, p_full, x_in)
+
+    hlo_pre = (
+        jax.jit(_step, in_shardings=(p_sh, p_full_sh, x_sh), out_shardings=(rep, p_sh))
+        .lower(p_av, p_full_av, x_av)
+        .as_text("hlo")
+    )
+
+    # 4 layers * 2 zero-copy FSDP weights (axis-0 + axis-1) emit 8 direct reduce-scatter ops, 0 concat, 0 all-gather.
+    rs_names = re.findall(r"^\s*([A-Za-z0-9_.\-]+)\s*=\s*[^\n]*\breduce-scatter\(", hlo_pre, flags=re.MULTILINE)
+    assert len(rs_names) == 8
+    assert len(re.findall(r"\ball-gather(?:-start)?\(", hlo_pre)) == 0
+
+    # Verify 1-layer-delayed overlap DAG in the shard_map computation:
+    # backward remat2 calls appear in reverse order (L3, L2, L1, L0).
+    smap = next(comp for comp in hlo_pre.split("\n\n") if rs_names[0] in comp)
+    defs: dict[str, str] = {}
+    remat_bwd_nodes: list[str] = []
+    for ln in smap.splitlines():
+        m = re.match(r"\s*(?:ROOT\s+)?([A-Za-z0-9_.\-]+)\s*=\s*(.+)", ln)
+        if not m:
+            continue
+        name, rhs = m.group(1), m.group(2)
+        defs[name] = rhs
+        # remat2 opt-barrier markers produced by jax.checkpoint during backward carry the layer's params+act tuple
+        if name.startswith("remat2.") and "opt-barrier(" in rhs:
+            remat_bwd_nodes.append(name)
+
+    def _ancestors(node: str) -> set[str]:
+        vis: set[str] = set()
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur in vis:
+                continue
+            vis.add(cur)
+            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", defs.get(cur, "")):
+                if tok in defs and tok != cur and tok not in vis:
+                    stack.append(tok)
+        return vis
+
+    assert len(remat_bwd_nodes) == 4
+    # Pick one RS belonging strictly to each layer (L3, L2, L1) and verify zero concat + D=1 overlap DAG.
+    rs_by_layer = [
+        next(
+            r
+            for r in rs_names
+            if remat_bwd_nodes[i] in _ancestors(r)
+            and all(remat_bwd_nodes[j] not in _ancestors(r) for j in range(i + 1, 4))
+        )
+        for i in range(3)
+    ]
+    for r in rs_by_layer:
+        assert "concatenate" not in defs[r]
+    # Layer L-1 backward must NOT wait on layer L's RS (100% overlap);
+    # Layer L-2 backward MUST wait on layer L's RS (bounded O(1) unreduced grad memory).
+    assert rs_by_layer[0] not in _ancestors(remat_bwd_nodes[1])
+    assert rs_by_layer[0] in _ancestors(remat_bwd_nodes[2])
+    assert rs_by_layer[1] not in _ancestors(remat_bwd_nodes[2])
+    assert rs_by_layer[1] in _ancestors(remat_bwd_nodes[3])
+    assert rs_by_layer[2] not in _ancestors(remat_bwd_nodes[3])
+
+    # Also verify pipeline_depth=2 (RS_L3 overlaps BOTH L2 and L1 before L0, zero concat, no false RS-to-RS chain).
+    def _step_d2(p_anc, p_full, x_in):
+        def _local(p_a, p_f, x_l):
+            def _lfn(p_s):
+                m = spx.bind(gdef, p_s)
+                return jnp.mean(m(x_l).astype(jnp.float32))
+
+            l_val, g_sh = value_and_grad_zero2_streaming(
+                _lfn,
+                p_a,
+                p_f,
+                plan,
+                divisor=plan.sync_size,
+                has_aux=False,
+                pipeline_depth=2,
+                barrier_min_bytes=0,
+            )
+            return jax.lax.pmean(l_val, axis_name=plan.sync_axes), g_sh
+
+        return jax.shard_map(
+            _local,
+            mesh=mesh,
+            in_specs=(plan.param_pspecs, plan.full_param_pspecs, PartitionSpec("fsdp", None)),
+            out_specs=(PartitionSpec(), plan.param_pspecs),
+            check_vma=False,
+        )(p_anc, p_full, x_in)
+
+    hlo_d2 = (
+        jax.jit(_step_d2, in_shardings=(p_sh, p_full_sh, x_sh), out_shardings=(rep, p_sh))
+        .lower(p_av, p_full_av, x_av)
+        .as_text("hlo")
+    )
+    rs_d2 = re.findall(r"^\s*([A-Za-z0-9_.\-]+)\s*=\s*[^\n]*\breduce-scatter\(", hlo_d2, flags=re.MULTILINE)
+    assert len(rs_d2) == 8  # 4 layers * 2 zero-copy leaves (no concat!)
+    assert len(re.findall(r"\ball-gather(?:-start)?\(", hlo_d2)) == 0
+    smap2 = next(comp for comp in hlo_d2.split("\n\n") if rs_d2[0] in comp)
+    defs2: dict[str, str] = {}
+    remat_bwd2: list[str] = []
+    for ln in smap2.splitlines():
+        m = re.match(r"\s*(?:ROOT\s+)?([A-Za-z0-9_.\-]+)\s*=\s*(.+)", ln)
+        if not m:
+            continue
+        defs2[m.group(1)] = m.group(2)
+        if m.group(1).startswith("remat2.") and "opt-barrier(" in m.group(2):
+            remat_bwd2.append(m.group(1))
+    assert "concatenate" not in defs2[rs_d2[0]]
+
+    def _anc2(node: str) -> set[str]:
+        vis: set[str] = set()
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if cur in vis:
+                continue
+            vis.add(cur)
+            for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_.]*\b", defs2.get(cur, "")):
+                if tok in defs2 and tok != cur and tok not in vis:
+                    stack.append(tok)
+        return vis
+
+    rs_l3 = next(r for r in rs_d2 if remat_bwd2[0] in _anc2(r) and remat_bwd2[1] not in _anc2(r))
+    assert "concatenate" not in defs2[rs_l3]
+    assert rs_l3 not in _anc2(remat_bwd2[1])
+    assert rs_l3 not in _anc2(remat_bwd2[2])
+    assert rs_l3 in _anc2(remat_bwd2[3])
+
+
+@pytest.mark.cpu_ok
+def test_hybrid_models_wire_layer_idx_and_linear_idx_for_partial_moe_and_wy_remat():
+    """Verify hybrid decoders pass ``layer_idx`` and ``linear_idx`` into ``resolve_hybrid_remat_layer_cls``."""
+    from easydel.modules.kimi_linear import KimiLinearConfig, KimiLinearForCausalLM
+    from easydel.modules.qwen3_5_moe import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+    from easydel.modules.qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
+    from easydel.modules.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    # 1. Partial MoE (save_attn_ssm_half_moe_fwd): must NOT collapse to 100% saved.
+    q35_half = Qwen3_5MoeForCausalLM.lazy_init(
+        config=Qwen3_5MoeTextConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            full_attention_interval=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            gradient_checkpointing="save_attn_ssm_half_moe_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in q35_half.model.layers) == 4
+
+    kimi_half = KimiLinearForCausalLM.lazy_init(
+        config=KimiLinearConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=9,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=32,
+            kv_lora_rank=32,
+            qk_nope_head_dim=32,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+            mla_use_nope=True,
+            num_experts=8,
+            num_experts_per_token=2,
+            num_shared_experts=1,
+            moe_intermediate_size=64,
+            first_k_dense_replace=1,
+            moe_layer_freq=1,
+            linear_attn_config={"num_heads": 4, "head_dim": 32, "short_conv_kernel_size": 4, "full_attn_layers": [4, 8]},
+            gradient_checkpointing="save_attn_ssm_half_moe_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    # Layers 1..8 are 8 MoE layers -> even layer_idx in {2, 4, 6, 8} = 4 saved (not 8).
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in kimi_half.model.layers) == 4
+
+    q4m_half = Qwen4MoeForCausalLM.lazy_init(
+        config=Qwen4MoeTextConfig(
+            vocab_size=256,
+            hidden_size=128,
+            num_hidden_layers=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=256,
+            full_attention_interval=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=64,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            hc_count=4,
+            hc_lowrank=64,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            bos_token_id=1,
+            eos_token_id=2,
+            gradient_checkpointing="save_attn_ssm_half_moe_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in q4m_half.model.layers) == 4
+
+    q4e_half = Qwen4ExpForCausalLM.lazy_init(
+        config=Qwen4ExpTextConfig(
+            vocab_size=256,
+            hidden_size=128,
+            num_hidden_layers=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=256,
+            full_attention_interval=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=64,
+            indexer_budget=64,
+            indexer_compress_ratio=4,
+            hc_count=4,
+            hc_lowrank=64,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            bos_token_id=1,
+            eos_token_id=2,
+            gradient_checkpointing="save_attn_ssm_half_moe_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in q4e_half.model.layers) == 4
+
+    # 2. Pure WY policy (save_attn_ssm_moe_half_wy_fwd): 8/8 MoE + exact 3/6 linear-attention WY layers.
+    q35_wy = Qwen3_5MoeForCausalLM.lazy_init(
+        config=Qwen3_5MoeTextConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            full_attention_interval=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=8,
+            num_experts_per_tok=2,
+            gradient_checkpointing="save_attn_ssm_moe_half_wy_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in q35_wy.model.layers) == 8
+    assert sum("ssm_wy_moe_up_fwd" in type(layer).__name__ for layer in q35_wy.model.layers) == 3
+
+    # Verify _save_ssm_wy_fwd_policy saves pure WY names without bundling ssm_input_proj/conv/norm.
+    name_prim = Primitive("name")
+    assert _save_ssm_wy_fwd_policy(name_prim, name="gdr_fwd_wy")
+    assert _save_ssm_wy_fwd_policy(name_prim, name="kda_fwd_wy")
+    assert _save_ssm_wy_fwd_policy(name_prim, name="gdr_fwd_out")
+    assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_input_proj")
+    assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_conv_out")
+    assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_norm_out")

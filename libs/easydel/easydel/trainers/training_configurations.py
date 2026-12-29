@@ -655,6 +655,19 @@ class TrainingArguments:
             "step supports it (distillation) accept 'execution'."
         },
     )
+    gradient_sync_mode: str = field(
+        default="per_microbatch",
+        metadata={
+            "help": "Controls when DP/FSDP/EP weights and gradients synchronize across gradient accumulation "
+            "microbatches when gradient_accumulation_steps > 1. "
+            "'per_microbatch' (default): standard per-microbatch GSPMD synchronization. "
+            "'zero1': AllGather FSDP weights once per step, accumulate unreduced local gradients across "
+            "microbatches inside shard_map with zero per-microbatch collectives, and ReduceScatter once at step end. "
+            "'zero2': AllGather FSDP weights once per step while keeping ReduceScatter per microbatch. "
+            "'ep_once': under EP > 1 with ep-carries-batch, keep MoE AllToAll per microbatch and defer "
+            "replicated dense-parameter AllReduce to once per optimizer step."
+        },
+    )
     ids_to_pop_from_dataset: list[str] | None = field(
         default_factory=list,
         metadata={"help": "A list of dataset columns to remove before training."},
@@ -1708,6 +1721,11 @@ class TrainingArguments:
         if self.gradient_accumulation_mode not in ("scan", "execution"):
             raise ValueError(
                 f"`gradient_accumulation_mode` must be 'scan' or 'execution', got {self.gradient_accumulation_mode!r}."
+            )
+        if self.gradient_sync_mode not in ("per_microbatch", "zero1", "zero2", "ep_once"):
+            raise ValueError(
+                "`gradient_sync_mode` must be one of ('per_microbatch', 'zero1', 'zero2', 'ep_once'), "
+                f"got {self.gradient_sync_mode!r}."
             )
         if self.gradient_accumulation_mode == "execution" and getattr(self, "mpmd_scheduler", None) is not None:
             raise ValueError("`gradient_accumulation_mode='execution'` is not supported with `mpmd_scheduler`.")

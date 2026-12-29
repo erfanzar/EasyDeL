@@ -50,6 +50,8 @@ from easydel.infra.utils import ArrayParam
 from easydel.layers.linears import (
     ColumnParallelLinear,
     RowParallelLinear,
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
     gather_shared_input,
     resolve_gather_shared_projection_input,
 )
@@ -509,7 +511,11 @@ class KernelDeltaAttention(spx.Module):
         rank_major = serving and getattr(query_start_loc, "ndim", 1) == 2
         # eSurge KDA cache views created under ``kda_serving_ep_split`` split the heads over (head axis, ep axis).
         split = self._serving_head_split(cache_view, rank_major) if serving else None
-        query, key, value, beta, decay, gate_low_rank = self._input_projections(hidden_states, split=split)
+        query, key, value, beta, decay, gate_low_rank = self._input_projections(
+            hidden_states,
+            split=split,
+            cache_view=cache_view,
+        )
 
         if rank_major:
             # eSurge rank-major SPMD data parallelism (data_parallel_size > 1): [dp, T / dp, D] with per-rank rows.
@@ -570,7 +576,7 @@ class KernelDeltaAttention(spx.Module):
         conv_states = {}
         convolved = {}
         for name, stream in (("q", query), ("k", key), ("v", value)):
-            convolved[name], conv_states[name] = apply_conv_with_state(
+            conv_out, conv_states[name] = apply_conv_with_state(
                 stream,
                 getattr(self, f"{name}_conv1d"),
                 getattr(cache_view, f"{name}_conv_state") if cache_view is not None else None,
@@ -581,7 +587,9 @@ class KernelDeltaAttention(spx.Module):
                 segment_ids=segment_ids,
                 fused_mesh=conv_mesh,
                 fused_batch_axis=conv_b_ax,
+                return_state=cache_view is not None,
             )
+            convolved[name] = checkpoint_name(conv_out, name="ssm_conv_out") if cache_view is None else conv_out
 
         query = apply_logical_sharding(
             convolved["q"].reshape(batch_size, seq_len, self.num_heads, self.head_k_dim),
@@ -634,6 +642,8 @@ class KernelDeltaAttention(spx.Module):
         )
 
         output = self.o_norm(kda_output.attention_outputs, output_gate)
+        if cache_view is None:
+            output = checkpoint_name(output, name="ssm_norm_out")
         output = apply_logical_sharding(
             output.reshape(batch_size, seq_len, -1),
             dynamic_axes=common_types.HiddenStateSharding,
@@ -1114,7 +1124,10 @@ class KernelDeltaAttention(spx.Module):
         return linear(x, w=with_sharding_constraint(weight, spec, mesh=self.config.mesh))
 
     def _input_projections(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"], split: _ServingHeadSplit | None = None
+        self,
+        hidden_states: Float[Array, "batch seq_len hidden_dim"],
+        split: _ServingHeadSplit | None = None,
+        cache_view: KDACacheView | None = None,
     ) -> tuple[Array, Array, Array, Array, Array, Array]:
         """The six projections of the layer input: ``q/k/v``, beta, the log-decay and the output-gate low rank.
 
@@ -1145,12 +1158,31 @@ class KernelDeltaAttention(spx.Module):
                 return linear(x)
             return self._constrain_heads(self._split_projection(linear, x, split, dim=1), split)
 
-        query = project(self.q_proj, hidden_states)
-        key = project(self.k_proj, hidden_states)
-        value = project(self.v_proj, hidden_states)
-        b_logits = project(self.b_proj, hidden_states)
-        gate_low_rank = self.g_a_proj(hidden_states)
-        forget_low_rank = self.f_a_proj(hidden_states)
+        input_projs = (self.q_proj, self.k_proj, self.v_proj, self.b_proj, self.g_a_proj, self.f_a_proj)
+        if (
+            split is None
+            and cache_view is None
+            and can_fuse_column_linears(input_projs, hidden_states, config=self.config)
+        ):
+            query, key, value, b_logits, gate_low_rank, forget_low_rank = fused_column_projections_and_split(
+                input_projs,
+                hidden_states,
+                checkpoint_tag="ssm_input_proj",
+            )
+        else:
+            query = project(self.q_proj, hidden_states)
+            key = project(self.k_proj, hidden_states)
+            value = project(self.v_proj, hidden_states)
+            b_logits = project(self.b_proj, hidden_states)
+            gate_low_rank = self.g_a_proj(hidden_states)
+            forget_low_rank = self.f_a_proj(hidden_states)
+            if split is None and cache_view is None:
+                query = checkpoint_name(query, name="ssm_input_proj")
+                key = checkpoint_name(key, name="ssm_input_proj")
+                value = checkpoint_name(value, name="ssm_input_proj")
+                b_logits = checkpoint_name(b_logits, name="ssm_input_proj")
+                gate_low_rank = checkpoint_name(gate_low_rank, name="ssm_input_proj")
+                forget_low_rank = checkpoint_name(forget_low_rank, name="ssm_input_proj")
         if split is not None:
             # f_b / g_b read both low-rank inputs whole: one all-gather for the pair instead of one each.
             forget_low_rank, gate_low_rank = self._gather_low_rank_pair(forget_low_rank, gate_low_rank, split)
