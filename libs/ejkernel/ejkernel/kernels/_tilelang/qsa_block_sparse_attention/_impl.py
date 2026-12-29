@@ -24,16 +24,25 @@ import jax
 import jax.numpy as jnp
 
 from ejkernel.callib._tilelang_call import build_tilelang_call
-from ejkernel.callib._tilelang_ffi import get_gpu_smem_budget_bytes, has_tilelang_ffi_support
+from ejkernel.callib._tilelang_ffi import (
+    get_gpu_compute_capability,
+    get_gpu_smem_budget_bytes,
+    has_tilelang_ffi_support,
+)
 
 from ._bwd_split_kernel import (
     INV_MAX_TILES,
     INV_TILE_K,
+    INV_TILE_K_128,
     inv_index_layout,
+    make_qsa_block_sparse_bwd_dkv_d256_sm100_tmem_prim_func,
     make_qsa_block_sparse_bwd_dkv_prim_func,
+    make_qsa_block_sparse_bwd_dkv_tma_d256_sm100_tmem_prim_func,
     make_qsa_block_sparse_bwd_dq_dste_prim_func,
+    make_qsa_build_tile_mask_128_prim_func,
     make_qsa_inv_count_prim_func,
     make_qsa_inv_scan_prim_func,
+    make_qsa_inv_scatter_128_prim_func,
     make_qsa_inv_scatter_prim_func,
 )
 from ._kernel import (
@@ -59,6 +68,15 @@ _SPARSE_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
     "tl.disable_warp_specialized": True,
     "tl.enable_fast_math": True,
 }
+_SM100_TMEM_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.enable_fast_math": True,
+}
+
+
+def _is_sm100_tmem_gpu() -> bool:
+    """Return True on datacenter Blackwell SM100/SM103 GPUs supporting TMEM + ``tcgen05``."""
+    cc = get_gpu_compute_capability()
+    return cc is not None and 100 <= cc < 120
 
 
 def _pass_configs_for_dtype(dtype) -> dict[str, bool]:
@@ -74,11 +92,47 @@ _BWD_DQ_CACHE: dict[tuple, callable] = {}
 _INV_COUNT_CACHE: dict[tuple, callable] = {}
 _INV_SCAN_CACHE: dict[tuple, callable] = {}
 _INV_SCATTER_CACHE: dict[tuple, callable] = {}
+_INV_SCATTER_128_CACHE: dict[tuple, callable] = {}
+_BUILD_MASK_128_CACHE: dict[tuple, callable] = {}
 _BWD_DKV_CACHE: dict[tuple, callable] = {}
+_BWD_DKV_SM100_128_CACHE: dict[tuple, callable] = {}
+_BWD_DKV_TMA_SM100_128_CACHE: dict[tuple, callable] = {}
 _DELTA_CACHE: dict[tuple, callable] = {}
 _ZERO_FILL_CACHE: dict[tuple, callable] = {}
 _CAST_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
+
+
+def _get_cute_sm100_dkv_helpers():
+    """Lazily return Blackwell CuTe SM100 QSA ``bwd_dkv`` FFI builder when available."""
+    try:
+        from ..._cute.qsa_block_sparse_attention import (
+            get_cute_qsa_bwd_dkv_d256_ffi,
+            has_blackwell_cute_qsa_dkv_support,
+        )
+    except Exception:
+        return None
+    if not has_blackwell_cute_qsa_dkv_support():
+        return None
+    return get_cute_qsa_bwd_dkv_d256_ffi
+
+
+def _select_tma_dkv_g_splits(
+    *,
+    batch: int,
+    kv_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    idx_heads: int,
+) -> int:
+    """Select CTA head-group split count ``g_splits`` for TMA-direct SM100 ``bwd_dkv``."""
+    num_groups = math.lcm(int(idx_heads), int(num_kv_heads))
+    q_per_group = int(num_heads) // num_groups
+    tiles = (int(kv_len) + INV_TILE_K_128 - 1) // INV_TILE_K_128
+    base_ctas = int(batch) * num_groups * tiles
+    if base_ctas < 768 and (q_per_group % 2) == 0 and q_per_group >= 4:
+        return 2
+    return 1
 
 
 def _pow2_div(x: int) -> int:
@@ -98,9 +152,11 @@ def _select_fwd_schedule(
     head_dim: int,
     value_dim: int,
     dtype,
-) -> tuple[int, int, int, bool]:
-    """Select SMEM-safe ``(block_h, block_n, threads, use_pingpong)`` for forward."""
-    budget = get_gpu_smem_budget_bytes(hopper_blackwell=192 * 1024, ampere=152 * 1024, small_gpu=92 * 1024)
+    block_size: int = 4,
+    k_blocks: int = 1,
+) -> tuple[int, int, int, bool, int]:
+    """Select SMEM-safe ``(block_h, block_n, threads, use_pipelined, num_stages)`` for forward."""
+    budget = get_gpu_smem_budget_bytes(hopper_blackwell=208 * 1024, ampere=152 * 1024, small_gpu=92 * 1024)
     if jnp.dtype(dtype) == jnp.dtype(jnp.float32):
         d_pad = _align_to(head_dim, 16)
         dv_pad = _align_to(value_dim, 16)
@@ -114,30 +170,60 @@ def _select_fwd_schedule(
             bn //= 2
         while _f32_fwd_smem(bh, bn) > budget and bh > 8:
             bh //= 2
-        return bh, bn, 128, False
+        return bh, bn, 128, False, 1
 
     d_pad = _align_head_dim(head_dim)
     dv_pad = _align_head_dim(value_dim)
     bh = min(64, max(16, _next_pow2(q_per_group)))
-    bn = 64 if (max(d_pad, dv_pad) <= 256 and bh <= 32) else 32
+    bs = int(block_size)
+    bs_is_pow2 = bs > 0 and (bs & (bs - 1)) == 0
+    can_pipe_base = (
+        jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16)
+        and (int(head_dim) == d_pad)
+        and (int(value_dim) == dv_pad)
+        and (d_pad == dv_pad)
+        and (int(k_blocks) > 0)
+        and bs_is_pow2
+    )
+    # At D=256 and BH<=16 with aliased KV_rem_sh, BN=16 thr=64 stg=2 uses ~41 KiB SMEM
+    # (5 CTAs/SM x 2 warps = 10 warps/SM on 227 KiB B300, beating thr=32, BN=32, and BN=64
+    # on both Qwen4-MoE and Qwen4-Exp). Fall back to BN=32 when BS=32.
+    prefer_bn16_occ = can_pipe_base and (max(d_pad, dv_pad) > 128) and (bh <= 16) and (bs <= 16) and ((16 % bs) == 0)
+    prefer_bn32_occ = (
+        (not prefer_bn16_occ)
+        and can_pipe_base
+        and (max(d_pad, dv_pad) > 128)
+        and (bh <= 16)
+        and (bs <= 32)
+        and ((32 % bs) == 0)
+    )
+    bn = 16 if prefer_bn16_occ else (32 if (prefer_bn32_occ or max(d_pad, dv_pad) > 256 or bh > 32) else 64)
 
-    def _fwd_smem(h_t: int, n_t: int, pingpong: bool) -> int:
-        k_stages = 2 if pingpong else 1
-        return (h_t * d_pad + n_t * (k_stages * d_pad + dv_pad) + h_t * n_t) * 2 + 5 * 1024
+    def _fwd_smem(h_t: int, n_t: int, pipelined: bool, stages: int = 2) -> int:
+        if pipelined:
+            # Disjoint top-level loops alias KV_rem_sh onto freed K0_sh/V_sh SMEM.
+            return (h_t * d_pad + stages * n_t * (d_pad + dv_pad) + h_t * n_t) * 2 + 2 * 1024
+        return (h_t * d_pad + n_t * (d_pad + dv_pad) + h_t * n_t) * 2 + 6 * 1024
 
     while _fwd_smem(bh, bn, False) > budget and bn > 16:
         bn //= 2
     while _fwd_smem(bh, bn, False) > budget and bh > 16:
         bh //= 2
 
-    # Keep forward single-buffered (~78 KiB SMEM -> guaranteed 2 CTAs/SM on B300;
-    # 2-stage K ping-pong at ~111 KiB + alignments spilled past 2-CTA/SM to 1 CTA/SM).
-    use_pingpong = False
+    can_pipe_shape = can_pipe_base and (bs <= bn) and ((bn % bs) == 0)
+    num_stages = 2
+    use_pipelined = can_pipe_shape and (_fwd_smem(bh, bn, True, num_stages) <= budget)
 
-    max_warps = min(_max_mma_warps(bh, bn), _max_mma_warps(bh, dv_pad))
-    desired_warps = 4 if (bn >= 64 or bh >= 32) else 2
-    threads = max(32, min(desired_warps, max_warps) * 32)
-    return bh, bn, threads, use_pingpong
+    if use_pipelined and (bh == 16) and (bn == 16) and (max(d_pad, dv_pad) > 128):
+        # B300 sweep winner on both Qwen4-MoE (HQ=16) and Qwen4-Exp (HQ=24) at D=256:
+        # 2 warps (64 threads) halve O_acc reg pressure and double SM warp concurrency
+        # at 5 CTAs/SM (~41 KiB SMEM).
+        threads = 64
+    else:
+        max_warps = min(_max_mma_warps(bh, bn), _max_mma_warps(bh, dv_pad))
+        desired_warps = 4 if (bn >= 64 or bh >= 32) else 2
+        threads = max(32, min(desired_warps, max_warps) * 32)
+    return bh, bn, threads, use_pipelined, (num_stages if use_pipelined else 1)
 
 
 def _select_bwd_schedule(
@@ -200,59 +286,119 @@ def _select_bwd_dq_schedule(
     value_dim: int,
     has_ste: bool,
     has_tails: bool,
-) -> tuple[int, int, int]:
-    """Select SMEM-safe ``(block_h, block_n, threads)`` for race-free ``bwd_dq_dste``."""
-    budget = get_gpu_smem_budget_bytes(hopper_blackwell=192 * 1024, ampere=152 * 1024, small_gpu=92 * 1024)
+    dtype=jnp.bfloat16,
+    block_size: int = 4,
+    k_blocks: int = 1,
+) -> tuple[int, int, int, bool, int]:
+    """Select SMEM-safe ``(block_h, block_n, threads, use_pipelined, num_stages)`` for race-free ``bwd_dq_dste``."""
+    _ = has_ste
+    budget = get_gpu_smem_budget_bytes(hopper_blackwell=208 * 1024, ampere=152 * 1024, small_gpu=92 * 1024)
     d_pad = _align_head_dim(head_dim)
     dv_pad = _align_head_dim(value_dim)
     bh = min(32, max(16, _next_pow2(q_per_group)))
-    bn = 64 if (max(d_pad, dv_pad) <= 256 and bh <= 16) else 32
+    bs = int(block_size)
+    bs_is_pow2 = bs > 0 and (bs & (bs - 1)) == 0
+    can_pipe_base = (
+        jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16)
+        and (int(head_dim) == d_pad)
+        and (int(value_dim) == dv_pad)
+        and (d_pad == dv_pad)
+        and (int(k_blocks) > 0)
+        and bs_is_pow2
+    )
+    # At D=256 and BH<=16 with aliased KV_rem_sh/tail buffers, BN=16 thr=64 stg=2 uses
+    # ~49 KiB SMEM (4 CTAs/SM x 2 warps = 8 warps/SM on 227 KiB B300, eliminating thr=32
+    # register spills and beating BN=32 by 18%+ on both Qwen4-MoE and Qwen4-Exp).
+    # Fall back to BN=32 when BS=32.
+    prefer_bn16_occ = can_pipe_base and (max(d_pad, dv_pad) > 128) and (bh <= 16) and (bs <= 16) and ((16 % bs) == 0)
+    prefer_bn32_occ = (
+        (not prefer_bn16_occ)
+        and can_pipe_base
+        and (max(d_pad, dv_pad) > 128)
+        and (bh <= 16)
+        and (bs <= 32)
+        and ((32 % bs) == 0)
+    )
+    bn = 16 if prefer_bn16_occ else (32 if (prefer_bn32_occ or max(d_pad, dv_pad) > 256 or bh > 16) else 64)
 
-    def _dq_smem(h_t: int, n_t: int) -> int:
+    def _dq_smem(h_t: int, n_t: int, pipelined: bool, stages: int = 2) -> int:
+        if pipelined:
+            # Disjoint top-level loops alias KV_rem_sh, dS_f32_sh, P_f32_sh onto freed K_sh/V_sh.
+            return (h_t * (d_pad + dv_pad) + stages * n_t * (d_pad + dv_pad) + h_t * n_t) * 2 + 2 * 1024
         base = (h_t * (d_pad + dv_pad) + n_t * (d_pad + dv_pad) + h_t * n_t) * 2
-        ds_f32 = (h_t * n_t * 4) if (has_ste or has_tails) else 0
-        p_f32 = (h_t * n_t * 4) if has_tails else 0
-        return base + ds_f32 + p_f32 + 10 * 1024
+        tails = (2 * h_t * n_t * 4) if has_tails else 0
+        return base + tails + 10 * 1024
 
-    while _dq_smem(bh, bn) > budget and bn > 16:
+    while _dq_smem(bh, bn, False) > budget and bn > 16:
         bn //= 2
-    while _dq_smem(bh, bn) > budget and bh > 16:
+    while _dq_smem(bh, bn, False) > budget and bh > 16:
         bh //= 2
 
-    max_warps = min(_max_mma_warps(bh, bn), _max_mma_warps(bh, d_pad))
-    desired_warps = 4 if (bn >= 64 or bh >= 32) else 2
-    threads = max(32, min(desired_warps, max_warps) * 32)
-    return bh, bn, threads
+    can_pipe_shape = can_pipe_base and (bs <= bn) and ((bn % bs) == 0)
+    num_stages = 2
+    use_pipelined = can_pipe_shape and (_dq_smem(bh, bn, True, num_stages) <= budget)
+
+    if use_pipelined and (bh == 16) and (bn == 16) and (max(d_pad, dv_pad) > 128):
+        # B300 sweep winner on both Qwen4-MoE (HQ=16) and Qwen4-Exp (HQ=24) at D=256:
+        # 2 warps (64 threads) eliminate dQ_acc register spilling at 4 CTAs/SM (~49 KiB SMEM).
+        threads = 64
+    elif use_pipelined and (bh == 16) and (bn == 32) and (max(d_pad, dv_pad) > 128) and (int(q_per_group) <= 8):
+        threads = 128
+    else:
+        max_warps = min(_max_mma_warps(bh, bn), _max_mma_warps(bh, d_pad))
+        desired_warps = 4 if (bn >= 64 or bh >= 32) else 2
+        threads = max(32, min(desired_warps, max_warps) * 32)
+    return bh, bn, threads, use_pipelined, (num_stages if use_pipelined else 1)
 
 
-def _bwd_dkv_smem_bytes(*, block_m_qh: int, head_dim: int, value_dim: int) -> int:
+def _bwd_dkv_smem_bytes(*, block_m_qh: int, head_dim: int, value_dim: int, pipelined: bool = False) -> int:
     """Conservative SMEM footprint estimate (bytes) for 64-token ``bwd_dkv``."""
     bn_kv = INV_TILE_K
     d_pad = _align_head_dim(head_dim)
     dv_pad = _align_head_dim(value_dim)
+    if pipelined:
+        return (bn_kv * (d_pad + dv_pad) + 2 * block_m_qh * (d_pad + dv_pad) + block_m_qh * bn_kv) * 2 + 8 * 1024
     return (bn_kv * (d_pad + dv_pad) + block_m_qh * (d_pad + dv_pad) + 2 * block_m_qh * bn_kv) * 2 + 4 * 1024
 
 
-def _select_bwd_dkv_schedule(*, head_dim: int, value_dim: int) -> tuple[int, int, bool]:
-    """Select SMEM-safe ``(block_m_qh, threads, fits_smem)`` for zero-atomic KV-centric ``bwd_dkv``."""
-    budget = get_gpu_smem_budget_bytes(hopper_blackwell=192 * 1024, ampere=152 * 1024, small_gpu=92 * 1024)
+def _select_bwd_dkv_schedule(*, head_dim: int, value_dim: int, dtype=jnp.bfloat16) -> tuple[int, int, bool, bool]:
+    """Select SMEM-safe ``(block_m_qh, threads, fits_smem, use_pipelined)`` for KV-centric ``bwd_dkv``."""
+    budget = get_gpu_smem_budget_bytes(hopper_blackwell=216 * 1024, ampere=156 * 1024, small_gpu=92 * 1024)
     bn_kv = INV_TILE_K
     d_pad = _align_head_dim(head_dim)
     dv_pad = _align_head_dim(value_dim)
+    can_pipe_dtype = (
+        (jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16)) and (int(head_dim) == d_pad) and (int(value_dim) == dv_pad)
+    )
+
+    use_pipelined = False
     bm_qh = 64
+    if can_pipe_dtype:
+        for cand_bm in (64, 32):
+            if _bwd_dkv_smem_bytes(block_m_qh=cand_bm, head_dim=head_dim, value_dim=value_dim, pipelined=True) <= budget:
+                bm_qh = cand_bm
+                use_pipelined = True
+                break
 
-    while _bwd_dkv_smem_bytes(block_m_qh=bm_qh, head_dim=head_dim, value_dim=value_dim) > budget and bm_qh > 16:
-        bm_qh //= 2
+    if not use_pipelined:
+        bm_qh = 64
+        while (
+            _bwd_dkv_smem_bytes(block_m_qh=bm_qh, head_dim=head_dim, value_dim=value_dim, pipelined=False) > budget
+            and bm_qh > 16
+        ):
+            bm_qh //= 2
 
-    fits_smem = _bwd_dkv_smem_bytes(block_m_qh=bm_qh, head_dim=head_dim, value_dim=value_dim) <= budget
+    fits_smem = (
+        _bwd_dkv_smem_bytes(block_m_qh=bm_qh, head_dim=head_dim, value_dim=value_dim, pipelined=use_pipelined) <= budget
+    )
     max_warps = min(
         _max_mma_warps(bm_qh, bn_kv),
         _max_mma_warps(bn_kv, d_pad),
         _max_mma_warps(bn_kv, dv_pad),
     )
-    desired_warps = 8 if bm_qh >= 64 else 4
+    desired_warps = 8 if bm_qh >= 32 else 4
     threads = max(32, min(desired_warps, max_warps) * 32)
-    return bm_qh, threads, fits_smem
+    return bm_qh, threads, fits_smem, use_pipelined
 
 
 def _get_fwd_ffi(
@@ -278,15 +424,31 @@ def _get_fwd_ffi(
     softmax_scale: float,
     dtype,
     save_lse: bool,
+    block_h: int | None = None,
+    block_n: int | None = None,
+    threads: int | None = None,
+    num_stages: int | None = None,
 ):
     num_groups = math.lcm(idx_heads, num_kv_heads)
     q_per_group = num_heads // num_groups
-    bh, bn, threads, use_pingpong = _select_fwd_schedule(
+    bh, bn, thr, use_pipelined, stages = _select_fwd_schedule(
         q_per_group=q_per_group,
         head_dim=head_dim,
         value_dim=value_dim,
         dtype=dtype,
+        block_size=block_size,
+        k_blocks=k_blocks,
     )
+    if block_h is not None:
+        bh = int(block_h)
+    if block_n is not None:
+        bn = int(block_n)
+    if threads is not None:
+        thr = int(threads)
+    if num_stages is not None:
+        stages = max(1, int(num_stages))
+        if stages < 2:
+            use_pipelined = False
     key = (
         batch,
         q_len,
@@ -310,8 +472,9 @@ def _get_fwd_ffi(
         str(jnp.dtype(dtype)),
         bh,
         bn,
-        threads,
-        bool(use_pingpong),
+        thr,
+        bool(use_pipelined),
+        stages,
         bool(save_lse),
     )
     with _LOCK:
@@ -341,7 +504,7 @@ def _get_fwd_ffi(
                 softmax_scale=softmax_scale,
                 block_h=bh,
                 block_n=bn,
-                threads=threads,
+                threads=thr,
                 save_lse=save_lse,
             )
         else:
@@ -368,9 +531,10 @@ def _get_fwd_ffi(
                 dtype=dtype,
                 block_h=bh,
                 block_n=bn,
-                threads=threads,
+                threads=thr,
                 save_lse=save_lse,
-                use_pingpong=use_pingpong,
+                use_pipelined=use_pipelined,
+                num_stages=stages,
             )
         rows = batch * q_len
         lse_shape = (rows, num_heads) if save_lse else (1, 1)
@@ -547,16 +711,33 @@ def _get_bwd_dq_dste_ffi(
     has_segments: bool,
     softmax_scale: float,
     dtype,
+    block_h: int | None = None,
+    block_n: int | None = None,
+    threads: int | None = None,
+    num_stages: int | None = None,
 ):
     num_groups = math.lcm(idx_heads, num_kv_heads)
     q_per_group = num_heads // num_groups
-    bh, bn, threads = _select_bwd_dq_schedule(
+    bh, bn, thr, use_pipelined, stages = _select_bwd_dq_schedule(
         q_per_group=q_per_group,
         head_dim=head_dim,
         value_dim=value_dim,
         has_ste=has_ste,
         has_tails=has_tails,
+        dtype=dtype,
+        block_size=block_size,
+        k_blocks=k_blocks,
     )
+    if block_h is not None:
+        bh = int(block_h)
+    if block_n is not None:
+        bn = int(block_n)
+    if threads is not None:
+        thr = int(threads)
+    if num_stages is not None:
+        stages = max(1, int(num_stages))
+        if stages < 2:
+            use_pipelined = False
     key = (
         batch,
         q_len,
@@ -581,7 +762,9 @@ def _get_bwd_dq_dste_ffi(
         str(jnp.dtype(dtype)),
         bh,
         bn,
-        threads,
+        thr,
+        bool(use_pipelined),
+        stages,
     )
     with _LOCK:
         cached = _BWD_DQ_CACHE.get(key)
@@ -611,7 +794,9 @@ def _get_bwd_dq_dste_ffi(
             dtype=dtype,
             block_h=bh,
             block_n=bn,
-            threads=threads,
+            threads=thr,
+            use_pipelined=use_pipelined,
+            num_stages=stages,
         )
         rows = batch * q_len
         tails_active = bool(has_tails) and int(tail_width) > 0
@@ -649,8 +834,10 @@ def _get_inv_count_ffi(
     has_kv_pos: bool,
     has_q_phys: bool,
     has_segments: bool,
+    tile_k: int = INV_TILE_K,
 ):
-    tiles, num_chunks, _qc, _mp = inv_index_layout(q_len, kv_len, k_blocks, block_size)
+    tk = int(tile_k)
+    tiles, num_chunks, _qc, _mp = inv_index_layout(q_len, kv_len, k_blocks, block_size, tile_k=tk)
     key = (
         batch,
         q_len,
@@ -663,6 +850,7 @@ def _get_inv_count_ffi(
         bool(has_kv_pos),
         bool(has_q_phys),
         bool(has_segments),
+        tk,
     )
     with _LOCK:
         cached = _INV_COUNT_CACHE.get(key)
@@ -680,11 +868,12 @@ def _get_inv_count_ffi(
             has_kv_pos=has_kv_pos,
             has_q_phys=has_q_phys,
             has_segments=has_segments,
+            tile_k=tk,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=jax.ShapeDtypeStruct((batch * idx_heads, num_chunks, tiles), jnp.int32),
-            name="ejk_tilelang_qsa_inv_count",
+            name=f"ejk_tilelang_qsa_inv_count_{tk}",
             compile_flags=_DEFAULT_COMPILE_FLAGS,
             pass_configs=_SPARSE_PASS_CONFIGS,
         )
@@ -793,7 +982,11 @@ def _get_bwd_dkv_ffi(
     softmax_scale: float,
     dtype,
 ):
-    bm_qh, threads, _fits = _select_bwd_dkv_schedule(head_dim=head_dim, value_dim=value_dim)
+    bm_qh, threads, _fits, use_pipelined = _select_bwd_dkv_schedule(
+        head_dim=head_dim,
+        value_dim=value_dim,
+        dtype=dtype,
+    )
     key = (
         batch,
         q_len,
@@ -815,6 +1008,7 @@ def _get_bwd_dkv_ffi(
         str(jnp.dtype(dtype)),
         bm_qh,
         threads,
+        bool(use_pipelined),
     )
     with _LOCK:
         cached = _BWD_DKV_CACHE.get(key)
@@ -841,6 +1035,7 @@ def _get_bwd_dkv_ffi(
             dtype=dtype,
             block_m_qh=bm_qh,
             threads=threads,
+            use_pipelined=use_pipelined,
         )
         ffi = build_tilelang_call(
             prim,
@@ -854,6 +1049,277 @@ def _get_bwd_dkv_ffi(
             pass_configs=_pass_configs_for_dtype(dtype),
         )
         _BWD_DKV_CACHE[key] = ffi
+        return ffi
+
+
+def _get_inv_scatter_128_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    kv_len: int,
+    idx_heads: int,
+    k_blocks: int,
+    block_size: int,
+    causal: bool,
+    has_q_pos: bool,
+    has_kv_pos: bool,
+    has_q_phys: bool,
+    has_segments: bool,
+):
+    _tiles, _nc, _qc, max_pairs = inv_index_layout(q_len, kv_len, k_blocks, block_size, tile_k=INV_TILE_K_128)
+    key = (
+        batch,
+        q_len,
+        kv_len,
+        idx_heads,
+        k_blocks,
+        block_size,
+        bool(causal),
+        bool(has_q_pos),
+        bool(has_kv_pos),
+        bool(has_q_phys),
+        bool(has_segments),
+    )
+    with _LOCK:
+        cached = _INV_SCATTER_128_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_inv_scatter_128_prim_func(
+            batch=batch,
+            q_len=q_len,
+            kv_len=kv_len,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_segments=has_segments,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch * idx_heads, max_pairs), jnp.int32),
+                jax.ShapeDtypeStruct((batch * idx_heads, max_pairs), jnp.int64),
+                jax.ShapeDtypeStruct((batch * idx_heads, max_pairs), jnp.int64),
+            ),
+            name="ejk_tilelang_qsa_inv_scatter_128",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_SPARSE_PASS_CONFIGS,
+        )
+        _INV_SCATTER_128_CACHE[key] = ffi
+        return ffi
+
+
+def _get_bwd_dkv_d256_sm100_tmem_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    kv_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    idx_heads: int,
+    max_pairs: int,
+    has_tails: bool,
+    causal: bool,
+    has_q_pos: bool,
+    has_kv_pos: bool,
+    has_q_phys: bool,
+    has_key_valid: bool,
+    has_segments: bool,
+    softmax_scale: float,
+    dtype,
+):
+    key = (
+        batch,
+        q_len,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        idx_heads,
+        max_pairs,
+        bool(has_tails),
+        bool(causal),
+        bool(has_q_pos),
+        bool(has_kv_pos),
+        bool(has_q_phys),
+        bool(has_key_valid),
+        bool(has_segments),
+        round(float(softmax_scale), 10),
+        str(jnp.dtype(dtype)),
+    )
+    with _LOCK:
+        cached = _BWD_DKV_SM100_128_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_block_sparse_bwd_dkv_d256_sm100_tmem_prim_func(
+            batch=batch,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            idx_heads=idx_heads,
+            max_pairs=max_pairs,
+            has_tails=has_tails,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=dtype,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch, kv_len, num_kv_heads, 256), jnp.float32),
+                jax.ShapeDtypeStruct((batch, kv_len, num_kv_heads, 256), jnp.float32),
+            ),
+            input_output_aliases={16: 0, 17: 1},
+            name="ejk_tilelang_qsa_block_sparse_bwd_dkv_d256_sm100_tmem",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_SM100_TMEM_FAST_MATH_PASS_CONFIGS,
+        )
+        _BWD_DKV_SM100_128_CACHE[key] = ffi
+        return ffi
+
+
+def _get_build_tile_mask_128_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    kv_len: int,
+    idx_heads: int,
+    k_blocks: int,
+    block_size: int,
+    causal: bool,
+    has_q_pos: bool,
+    has_kv_pos: bool,
+    has_q_phys: bool,
+    has_segments: bool,
+):
+    tiles = (kv_len + INV_TILE_K_128 - 1) // INV_TILE_K_128
+    num_qb = (q_len + 63) // 64
+    key = (
+        batch,
+        q_len,
+        kv_len,
+        idx_heads,
+        k_blocks,
+        block_size,
+        bool(causal),
+        bool(has_q_pos),
+        bool(has_kv_pos),
+        bool(has_q_phys),
+        bool(has_segments),
+    )
+    with _LOCK:
+        cached = _BUILD_MASK_128_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_build_tile_mask_128_prim_func(
+            batch=batch,
+            q_len=q_len,
+            kv_len=kv_len,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_segments=has_segments,
+        )
+        b_idx = batch * idx_heads
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((b_idx, tiles, q_len), jnp.int64),
+                jax.ShapeDtypeStruct((b_idx, tiles, q_len), jnp.int64),
+                jax.ShapeDtypeStruct((b_idx, tiles, num_qb), jnp.int32),
+            ),
+            name="ejk_tilelang_qsa_build_tile_mask_128",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_SPARSE_PASS_CONFIGS,
+        )
+        _BUILD_MASK_128_CACHE[key] = ffi
+        return ffi
+
+
+def _get_bwd_dkv_tma_d256_sm100_tmem_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    kv_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    idx_heads: int,
+    has_tails: bool,
+    causal: bool,
+    has_q_pos: bool,
+    has_kv_pos: bool,
+    has_q_phys: bool,
+    has_key_valid: bool,
+    has_segments: bool,
+    softmax_scale: float,
+    dtype,
+    g_splits: int = 1,
+):
+    gs = int(g_splits)
+    key = (
+        batch,
+        q_len,
+        kv_len,
+        num_heads,
+        num_kv_heads,
+        idx_heads,
+        bool(has_tails),
+        bool(causal),
+        bool(has_q_pos),
+        bool(has_kv_pos),
+        bool(has_q_phys),
+        bool(has_key_valid),
+        bool(has_segments),
+        round(float(softmax_scale), 10),
+        str(jnp.dtype(dtype)),
+        gs,
+    )
+    with _LOCK:
+        cached = _BWD_DKV_TMA_SM100_128_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_block_sparse_bwd_dkv_tma_d256_sm100_tmem_prim_func(
+            batch=batch,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            idx_heads=idx_heads,
+            has_tails=has_tails,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=dtype,
+            g_splits=gs,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch, kv_len, num_kv_heads, 256), jnp.float32),
+                jax.ShapeDtypeStruct((batch, kv_len, num_kv_heads, 256), jnp.float32),
+            ),
+            input_output_aliases={15: 0, 16: 1},
+            name="ejk_tilelang_qsa_block_sparse_bwd_dkv_tma_d256_sm100_tmem",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_SM100_TMEM_FAST_MATH_PASS_CONFIGS,
+        )
+        _BWD_DKV_TMA_SM100_128_CACHE[key] = ffi
         return ffi
 
 
@@ -1149,19 +1615,44 @@ def _qsa_block_sparse_core_bwd(
     delta_2d = _get_delta_ffi(rows, hq, dv, query.dtype)(out_3d, do_t)
     q_3d = query.reshape(rows, hq, d)
     tiles = (kv_len + INV_TILE_K - 1) // INV_TILE_K
-    _bm_dkv, _thr_dkv, dkv_fits_smem = _select_bwd_dkv_schedule(head_dim=d, value_dim=dv)
+    tiles_128 = (kv_len + INV_TILE_K_128 - 1) // INV_TILE_K_128
+    use_sm100_dkv_128 = (
+        _is_sm100_tmem_gpu()
+        and (jnp.dtype(query.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)))
+        and (d == 256)
+        and (dv == 256)
+        and (tiles_128 <= INV_MAX_TILES)
+    )
+    use_sm100_tma_dkv_128 = (
+        use_sm100_dkv_128 and (tiles_128 <= 512) and (b * idx_heads * tiles_128 * q_len <= 16_777_216)
+    )
+    _bm_dkv, _thr_dkv, dkv_fits_smem, _pipe_dkv = _select_bwd_dkv_schedule(
+        head_dim=d,
+        value_dim=dv,
+        dtype=query.dtype,
+    )
     use_split_bwd = (
         (jnp.dtype(query.dtype) != jnp.dtype(jnp.float32))
         and (k_blocks > 0)
-        and (tiles <= INV_MAX_TILES)
-        and dkv_fits_smem
+        and (use_sm100_dkv_128 or ((tiles <= INV_MAX_TILES) and dkv_fits_smem))
     )
 
     if use_split_bwd:
         num_groups = math.lcm(idx_heads, hkv)
         kv_repeat = num_groups // hkv
         tails_active = bool(has_tails) and int(tail_width) > 0
-        need_zero_dkv = tails_active or (kv_repeat > 1)
+        dkv_g_splits = (
+            _select_tma_dkv_g_splits(
+                batch=b,
+                kv_len=kv_len,
+                num_heads=hq,
+                num_kv_heads=hkv,
+                idx_heads=idx_heads,
+            )
+            if use_sm100_tma_dkv_128
+            else 1
+        )
+        need_zero_dkv = tails_active or (kv_repeat > 1) or (dkv_g_splits > 1)
         dk_init = (
             _zero_f32(key, (b, kv_len, hkv, d)) if need_zero_dkv else jnp.empty((b, kv_len, hkv, d), dtype=jnp.float32)
         )
@@ -1219,79 +1710,229 @@ def _qsa_block_sparse_core_bwd(
             zero_dste,
         )
 
-        tiles_i, num_chunks_i, _qc, max_pairs_i = inv_index_layout(q_len, kv_len, k_blocks, block_size)
-        inv_count_ffi = _get_inv_count_ffi(
-            batch=b,
-            q_len=q_len,
-            kv_len=kv_len,
-            idx_heads=idx_heads,
-            k_blocks=k_blocks,
-            block_size=block_size,
-            causal=causal,
-            has_q_pos=has_q_pos,
-            has_kv_pos=has_kv_pos,
-            has_q_phys=has_q_phys,
-            has_segments=has_segments,
-        )
-        chunk_counts = inv_count_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d)
-        inv_scan_ffi = _get_inv_scan_ffi(batch_idx=b * idx_heads, num_chunks=num_chunks_i, tiles=tiles_i)
-        tile_offsets, chunk_offsets = inv_scan_ffi(chunk_counts)
-        inv_scatter_ffi = _get_inv_scatter_ffi(
-            batch=b,
-            q_len=q_len,
-            kv_len=kv_len,
-            idx_heads=idx_heads,
-            k_blocks=k_blocks,
-            block_size=block_size,
-            causal=causal,
-            has_q_pos=has_q_pos,
-            has_kv_pos=has_kv_pos,
-            has_q_phys=has_q_phys,
-            has_segments=has_segments,
-        )
-        inv_q_idx, inv_mask = inv_scatter_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, chunk_offsets)
-
         dk_dkv_in = dk_tail_f32 if tails_active else dk_init
         dv_dkv_in = dv_tail_f32 if tails_active else dv_init
-        bwd_dkv_ffi = _get_bwd_dkv_ffi(
-            batch=b,
-            q_len=q_len,
-            kv_len=kv_len,
-            num_heads=hq,
-            num_kv_heads=hkv,
-            idx_heads=idx_heads,
-            head_dim=d,
-            value_dim=dv,
-            max_pairs=max_pairs_i,
-            has_tails=tails_active,
-            causal=causal,
-            has_q_pos=has_q_pos,
-            has_kv_pos=has_kv_pos,
-            has_q_phys=has_q_phys,
-            has_key_valid=has_key_valid,
-            has_segments=has_segments,
-            softmax_scale=softmax_scale,
-            dtype=query.dtype,
-        )
-        dk_f32, dv_f32 = bwd_dkv_ffi(
-            q_3d,
-            key,
-            value,
-            do_t,
-            lse_2d,
-            delta_2d,
-            tile_offsets,
-            inv_q_idx,
-            inv_mask,
-            q_pos_1d,
-            kv_pos_2d,
-            q_phys_1d,
-            key_valid_2d,
-            q_seg_1d,
-            kv_seg_2d,
-            dk_dkv_in,
-            dv_dkv_in,
-        )
+
+        if use_sm100_tma_dkv_128:
+            build_mask_ffi = _get_build_tile_mask_128_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+            )
+            mask_lo, mask_hi, block_has_mask = build_mask_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d)
+            get_cute_dkv_ffi = _get_cute_sm100_dkv_helpers()
+            if get_cute_dkv_ffi is not None:
+                bwd_dkv_tma_ffi = get_cute_dkv_ffi(
+                    batch=b,
+                    q_len=q_len,
+                    kv_len=kv_len,
+                    num_heads=hq,
+                    num_kv_heads=hkv,
+                    idx_heads=idx_heads,
+                    has_tails=tails_active,
+                    causal=causal,
+                    has_q_pos=has_q_pos,
+                    has_kv_pos=has_kv_pos,
+                    has_q_phys=has_q_phys,
+                    has_key_valid=has_key_valid,
+                    has_segments=has_segments,
+                    softmax_scale=softmax_scale,
+                    dtype=query.dtype,
+                    g_splits=dkv_g_splits,
+                )
+            else:
+                bwd_dkv_tma_ffi = _get_bwd_dkv_tma_d256_sm100_tmem_ffi(
+                    batch=b,
+                    q_len=q_len,
+                    kv_len=kv_len,
+                    num_heads=hq,
+                    num_kv_heads=hkv,
+                    idx_heads=idx_heads,
+                    has_tails=tails_active,
+                    causal=causal,
+                    has_q_pos=has_q_pos,
+                    has_kv_pos=has_kv_pos,
+                    has_q_phys=has_q_phys,
+                    has_key_valid=has_key_valid,
+                    has_segments=has_segments,
+                    softmax_scale=softmax_scale,
+                    dtype=query.dtype,
+                    g_splits=dkv_g_splits,
+                )
+            dk_f32, dv_f32 = bwd_dkv_tma_ffi(
+                query,
+                key,
+                value,
+                do_t.reshape(b, q_len, hq, dv),
+                lse_2d,
+                delta_2d,
+                mask_lo,
+                mask_hi,
+                block_has_mask,
+                q_pos_1d,
+                kv_pos_2d,
+                q_phys_1d,
+                key_valid_2d,
+                q_seg_1d,
+                kv_seg_2d,
+                dk_dkv_in,
+                dv_dkv_in,
+            )
+        elif use_sm100_dkv_128:
+            tiles_i, num_chunks_i, _qc, max_pairs_i = inv_index_layout(
+                q_len, kv_len, k_blocks, block_size, tile_k=INV_TILE_K_128
+            )
+            inv_count_ffi = _get_inv_count_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+                tile_k=INV_TILE_K_128,
+            )
+            chunk_counts = inv_count_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d)
+            inv_scan_ffi = _get_inv_scan_ffi(batch_idx=b * idx_heads, num_chunks=num_chunks_i, tiles=tiles_i)
+            tile_offsets, chunk_offsets = inv_scan_ffi(chunk_counts)
+            inv_scatter_128_ffi = _get_inv_scatter_128_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+            )
+            inv_q_idx, inv_mask_lo, inv_mask_hi = inv_scatter_128_ffi(
+                blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, chunk_offsets
+            )
+            bwd_dkv_128_ffi = _get_bwd_dkv_d256_sm100_tmem_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                num_heads=hq,
+                num_kv_heads=hkv,
+                idx_heads=idx_heads,
+                max_pairs=max_pairs_i,
+                has_tails=tails_active,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_key_valid=has_key_valid,
+                has_segments=has_segments,
+                softmax_scale=softmax_scale,
+                dtype=query.dtype,
+            )
+            dk_f32, dv_f32 = bwd_dkv_128_ffi(
+                q_3d,
+                key,
+                value,
+                do_t,
+                lse_2d,
+                delta_2d,
+                tile_offsets,
+                inv_q_idx,
+                inv_mask_lo,
+                inv_mask_hi,
+                q_pos_1d,
+                kv_pos_2d,
+                q_phys_1d,
+                key_valid_2d,
+                q_seg_1d,
+                kv_seg_2d,
+                dk_dkv_in,
+                dv_dkv_in,
+            )
+        else:
+            tiles_i, num_chunks_i, _qc, max_pairs_i = inv_index_layout(q_len, kv_len, k_blocks, block_size)
+            inv_count_ffi = _get_inv_count_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+            )
+            chunk_counts = inv_count_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d)
+            inv_scan_ffi = _get_inv_scan_ffi(batch_idx=b * idx_heads, num_chunks=num_chunks_i, tiles=tiles_i)
+            tile_offsets, chunk_offsets = inv_scan_ffi(chunk_counts)
+            inv_scatter_ffi = _get_inv_scatter_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+            )
+            inv_q_idx, inv_mask = inv_scatter_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, chunk_offsets)
+
+            bwd_dkv_ffi = _get_bwd_dkv_ffi(
+                batch=b,
+                q_len=q_len,
+                kv_len=kv_len,
+                num_heads=hq,
+                num_kv_heads=hkv,
+                idx_heads=idx_heads,
+                head_dim=d,
+                value_dim=dv,
+                max_pairs=max_pairs_i,
+                has_tails=tails_active,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_key_valid=has_key_valid,
+                has_segments=has_segments,
+                softmax_scale=softmax_scale,
+                dtype=query.dtype,
+            )
+            dk_f32, dv_f32 = bwd_dkv_ffi(
+                q_3d,
+                key,
+                value,
+                do_t,
+                lse_2d,
+                delta_2d,
+                tile_offsets,
+                inv_q_idx,
+                inv_mask,
+                q_pos_1d,
+                kv_pos_2d,
+                q_phys_1d,
+                key_valid_2d,
+                q_seg_1d,
+                kv_seg_2d,
+                dk_dkv_in,
+                dv_dkv_in,
+            )
     else:
         zero_dk = _zero_f32(key, (b, kv_len, hkv, d))
         zero_dv = _zero_f32(value, (b, kv_len, hkv, dv))

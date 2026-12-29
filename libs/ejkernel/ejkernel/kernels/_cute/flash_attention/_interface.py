@@ -46,6 +46,7 @@ from ejkernel.ops import BwdParams, FwdParams
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._cute_impl import flash_attention_cute_backward, flash_attention_cute_forward
+from ._sm100_fa4 import is_cute_fa4_eligible, sm100_fa4_attention
 
 PagedKV = Float[Array, "num_blocks block_size num_kv_heads head_dim"]
 DenseKV = Float[Array, "batch seq_len_k num_kv_heads head_dim"]
@@ -584,6 +585,32 @@ def flash_attention(
         )
         if causal:
             effective_causal = False
+
+    if (
+        jnp.dtype(query.dtype) == jnp.dtype(key.dtype)
+        and jnp.dtype(query.dtype) == jnp.dtype(value.dtype)
+        and is_cute_fa4_eligible(
+            dtype=query.dtype,
+            head_dim_qk=int(query.shape[-1]),
+            head_dim_v=int(value.shape[-1]),
+            num_heads=int(query.shape[2]),
+            num_kv_heads=int(key.shape[2]),
+            attention_mask=merged_attention_mask,
+            bias=bias,
+            sliding_window=sliding_window,
+            logits_soft_cap=logits_soft_cap,
+            softmax_aux=softmax_aux,
+            block_tables=block_tables,
+        )
+    ):
+        return sm100_fa4_attention(
+            query,
+            key,
+            value,
+            softmax_scale=softmax_scale,
+            causal=effective_causal,
+            layout="bshd",
+        )
 
     return _flash_attention_call(
         query,

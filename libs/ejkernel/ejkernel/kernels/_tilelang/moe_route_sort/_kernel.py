@@ -17,32 +17,38 @@
 Computes ``(order, positions, group_sizes)`` in a zero-atomic, 100% deterministic
 stable counting sort over ``1 <= num_experts <= 1024``:
 
-1. **Single-CTA SMEM Broadcast** (:func:`make_moe_route_sort_single_cta_prim_func`,
-   used for ``pairs <= 4096``, e.g. all decode and small-prefill steps):
-   - Loads keys into an 8 KiB SMEM staging buffer (``BLOCK_P = 2048``) while
-     clamping out-of-range keys (``< 0`` or ``>= E``) to sentinel bucket ``E``.
-   - Each thread owns disjoint bucket(s) and scans ``K_sh[0..blk_cnt-1]`` with
-     100% SMEM broadcast (zero bank conflicts, zero atomics).
-   - Computes exact exclusive bucket offsets via an unrolled double-buffered
-     Hillis-Steele prefix sum in SMEM and emits ``GroupSizes[0..E-1]``.
-   - When ``pairs <= BLOCK_P`` (all typical decode buckets up to ``B=256, k=8``),
-     reuses the keys already resident in ``K_sh`` with zero second global read,
-     writing ``Order[cur] = p`` and ``Positions[p] = cur`` in strictly ascending
-     ``p`` order.
+1. **Single-CTA Warp-Private Counting Sort**
+   (:func:`make_moe_route_sort_single_cta_prim_func`, used for
+   ``pairs <= 2048``, e.g. all decode and small-prefill steps):
+   - For ``E <= 512``, uses 16 warps (512 threads) with warp-private SMEM
+     histogram rows ``W_sh[16, NB_STRIDE]`` (``<= 44.25 KiB`` total SMEM):
+     each warp's ``lane == 0`` performs ``O(1)``-per-key counting and scatter
+     over its disjoint ``ceildiv(P, 16)`` slice with zero atomics and zero
+     bucket-compare loops, overwriting ``K_sh[p] = pos`` in-place for a
+     100% coalesced 512-thread ``Positions`` store.
+   - For ``513 <= E <= 1024``, uses the general SMEM-broadcast path.
 
-2. **Multi-CTA Parallel Counting Sort** (used for ``pairs > 4096``, e.g. large
-   prefill and 131K-token training where ``P = 786,432``):
-   - :func:`make_moe_route_sort_block_hist_prim_func`: ``NUM_CTAS = 128`` CTAs
-     each count a contiguous slice ``[bx * chunk, min((bx + 1) * chunk, P))``
-     in 2048-key SMEM broadcast chunks into ``BlockCounts[bx, b]``.
+2. **Multi-CTA Warp-Private Parallel Counting Sort** (used for ``pairs > 2048``,
+   e.g. large prefill and 32K-131K-token training where ``P = 262K..786K``):
+   - :func:`make_moe_route_sort_block_hist_prim_func`: ``NUM_CTAS = 296``
+     (exact ``2 x 148`` Blackwell B300 SMs) CTAs each load contiguous
+     ``BLOCK_P = 2048`` key chunks via coalesced reads into ``K_sh`` and
+     accumulate warp-private SMEM histograms ``W_sh[NUM_WARPS, NB_STRIDE]``
+     in ``O(1)`` work per key (16 warps for ``E <= 512``, 8 warps for
+     ``513 <= E <= 1024``; ``<= 40.25 KiB`` total SMEM, zero atomics), then
+     reduce across warps to ``BlockCounts[bx, b]``.
    - :func:`make_moe_route_sort_block_scan_prim_func`: 1 CTA reduces
-     ``BlockCounts`` across CTAs into ``GroupSizes[0..E-1]``, computes global
-     exclusive bucket bases via Hillis-Steele SMEM prefix sum, and produces
-     coalesced per-CTA starting cursors ``BlockOffsets[bx, b]``.
-   - :func:`make_moe_route_sort_block_scatter_prim_func`: ``NUM_CTAS = 128`` CTAs
-     stream their slices in strictly ascending ``p`` order from their exact
-     disjoint cursor ranges, writing ``Order`` and ``Positions`` with zero
-     atomics and zero data races.
+     ``BlockCounts`` across CTAs with 4x unrolled MLP into ``GroupSizes[0..E-1]``,
+     computes global exclusive bucket bases via Hillis-Steele SMEM prefix sum
+     (``THREADS = 128/256/512`` with ``BPT = 1`` for ``E <= 512``), and writes
+     per-CTA starting cursors ``BlockOffsets[bx, b]``.
+   - :func:`make_moe_route_sort_block_scatter_prim_func`: ``NUM_CTAS = 296``
+     CTAs process each ``BLOCK_P = 2048`` chunk with an ``O(1)``-per-key
+     warp-private sub-histogram, an in-place cross-warp exclusive scan
+     advancing the CTA's running cursor registers, ``O(1)``-per-key
+     16-warp/8-warp parallel scatter writing ``Order[pos] = p`` and in-place
+     ``K_sh[loc] = pos``, and a 100% coalesced ``Positions`` store — zero
+     atomics, zero data races, and bit-exact ascending-``p`` stability.
 
 All kernels strictly follow TileLang 0.1.9 + Blackwell SM100 lowering rules:
 no ``from __future__ import annotations``, no ``ast.IfExp`` inside
@@ -59,7 +65,7 @@ from ejkernel.callib._tilelang_ffi import tilelang_dynamic
 SINGLE_CTA_MAX_PAIRS = 2048
 MAX_EXPERTS = 1024
 BLOCK_P = 2048
-DEFAULT_NUM_CTAS = 128
+DEFAULT_NUM_CTAS = 296
 
 
 def route_sort_layout(num_experts: int) -> tuple[int, int, int, int, int]:
@@ -96,18 +102,40 @@ def route_sort_layout(num_experts: int) -> tuple[int, int, int, int, int]:
     return nb, threads, bpt, pad_nb, scan_steps
 
 
-def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
-    """Build single-CTA SMEM-broadcast deterministic stable counting sort ``@T.prim_func``.
+def _warp_private_layout(num_experts: int) -> tuple[int, int, int, int, int]:
+    """Return ``(nb, num_warps, threads, bpt, nb_stride)`` fitting within 48 KiB SMEM.
 
-    For ``num_experts <= 512`` (all standard MoE models: Mixtral 8, Nemotron 128,
-    DeepSeek V3/V4 256, DeepSeek V4.1 384, GLM-5 256/288, Kimi 256, Qwen3-Next /
-    Qwen4 512), uses a **16-warp (512-thread) warp-parallel counting sort** over
-    ``P <= 2048``: each warp counts and scatters only ``ceildiv(P, 16)`` keys
-    (16x fewer serial iterations than a single-pass CTA scan), with an in-place
-    cross-warp SMEM prefix sum over valid experts ``0..E-1`` (the trailing
-    sentinel bucket ``E`` takes ``scan_out[E - 1]`` directly, keeping SMEM under
-    45 KiB even at ``E = 512``) and zero atomics. For ``513 <= num_experts <= 1024``,
-    uses the general bucket-per-thread SMEM-broadcast path.
+    For ``E <= 512``: 16 warps (512 threads), ``W_sh <= 32.25 KiB`` + ``K_sh 8 KiB`` = ``40.25 KiB``.
+    For ``513 <= E <= 1024``: 8 warps (256 threads), ``W_sh <= 32.13 KiB`` + ``K_sh 8 KiB`` = ``40.13 KiB``.
+    ``nb_stride`` is 16-byte aligned and avoids multiples of 32 (zero SMEM bank conflicts).
+    """
+    e = int(num_experts)
+    if e < 1 or e > MAX_EXPERTS:
+        raise ValueError(f"num_experts must be in [1, {MAX_EXPERTS}], got {e}.")
+    nb = e + 1
+    if e <= 512:
+        num_warps = 16
+        threads = 512
+    else:
+        num_warps = 8
+        threads = 256
+    bpt = (nb + threads - 1) // threads
+    nb_stride = ((nb + 3) // 4) * 4
+    if nb_stride % 32 == 0:
+        nb_stride += 4
+    return nb, num_warps, threads, bpt, nb_stride
+
+
+def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
+    """Build single-CTA deterministic stable counting sort ``@T.prim_func``.
+
+    For ``num_experts <= 512``, uses a **16-warp (512-thread) ``O(1)``-per-key
+    warp-private counting sort** over ``P <= 2048``: each warp's ``lane == 0``
+    histograms and scatters only ``ceildiv(P, 16)`` keys directly into its
+    private SMEM row ``W_sh[warp_id, kv]`` (zero atomics, zero inner bucket
+    loops), overwrites ``K_sh[p] = pos`` in-place, and emits ``Positions`` via
+    a 100% coalesced 512-thread store (``<= 44.25 KiB`` SMEM). For
+    ``513 <= num_experts <= 1024``, uses the general SMEM-broadcast path.
 
     Grid: ``(1,)``, ``threads in {128, 256, 512}``.
 
@@ -117,17 +145,11 @@ def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
         ``GroupSizes [E]`` (``int32``).
     """
     E = int(num_experts)
-    NB = E + 1
     BP = int(BLOCK_P)
     P = tilelang_dynamic("P", "int32")
 
     if E <= 512:
-        NUM_WARPS = 16
-        THREADS = 512
-        BPL = (NB + 31) // 32
-        NB_STRIDE = ((NB + 3) // 4) * 4
-        if NB_STRIDE % 32 == 0:
-            NB_STRIDE += 4
+        _NB, NUM_WARPS, THREADS, _BPT, NB_STRIDE = _warp_private_layout(E)
         if E <= 256:
             PAD_E = 256
             SCAN_STEPS = 8
@@ -155,9 +177,6 @@ def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
                 scan_a = T.alloc_shared((PAD_E,), "int32")
                 scan_b = T.alloc_shared((PAD_E,), "int32")
 
-                w_cnt_loc = T.alloc_local((BPL,), "int32")
-                w_cur_loc = T.alloc_local((BPL,), "int32")
-
                 raw_k_v = T.alloc_var("int32")
                 clamped_k_v = T.alloc_var("int32")
                 kv = T.alloc_var("int32")
@@ -166,44 +185,36 @@ def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
                 base_v = T.alloc_var("int32")
                 sent_tot_v = T.alloc_var("int32")
                 sent_base_v = T.alloc_var("int32")
-                any_live_v = T.alloc_var("int32")
                 pos_v = T.alloc_var("int32")
 
-                # Coalesced single-pass load of SortKeys[0..P-1] into K_sh (P <= 2048).
+                # Coalesced single-pass load of SortKeys[0..P-1] into K_sh + zero W_sh.
                 for s in T.unroll(LOAD_STEPS):
                     idx = s * THREADS + tid
                     if idx < P:
                         raw_k_v = SortKeys[idx]
                         clamped_k_v = T.if_then_else((raw_k_v >= 0) & (raw_k_v < E), raw_k_v, E)
                         K_sh[idx] = clamped_k_v
+                if tid < E:
+                    for w in T.unroll(NUM_WARPS):
+                        W_sh[w, tid] = 0
+                if tid == 0:
+                    for w in T.unroll(NUM_WARPS):
+                        W_sh[w, E] = 0
                 T.sync_threads()
 
-                # Pass 1: 16-warp parallel histogram (ceildiv(P, 16) keys per warp).
+                # Pass 1: 16-warp O(1)-per-key warp-private histogram (zero atomics).
                 w_chunk = T.ceildiv(P, NUM_WARPS)
                 w_start = T.min(warp_id * w_chunk, P)
                 w_end = T.min(w_start + w_chunk, P)
                 w_len = w_end - w_start
 
-                for u in T.unroll(BPL):
-                    w_cnt_loc[u] = 0
-
-                for j in T.serial(w_len):
-                    kv = K_sh[w_start + j]
-                    for u in T.unroll(BPL):
-                        b = u * 32 + lane
-                        if b < NB:
-                            if kv == b:
-                                w_cnt_loc[u] = w_cnt_loc[u] + 1
-
-                for u in T.unroll(BPL):
-                    b = u * 32 + lane
-                    if b < NB:
-                        W_sh[warp_id, b] = w_cnt_loc[u]
+                if lane == 0:
+                    for j in T.serial(w_len):
+                        kv = K_sh[w_start + j]
+                        W_sh[warp_id, kv] = W_sh[warp_id, kv] + 1
                 T.sync_threads()
 
                 # Pass 2: In-place cross-warp exclusive scan + Hillis-Steele bucket scan over 0..E-1.
-                # Bucket E is the trailing sentinel bucket; its exclusive base is simply the
-                # inclusive prefix sum at index E - 1 (all valid experts combined).
                 tot_v = 0
                 if tid < E:
                     for w in T.unroll(NUM_WARPS):
@@ -267,26 +278,21 @@ def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
                         W_sh[w, E] = W_sh[w, E] + sent_base_v
                 T.sync_threads()
 
-                # Pass 3: 16-warp parallel deterministic stable scatter.
-                any_live_v = 0
-                for u in T.unroll(BPL):
-                    b = u * 32 + lane
-                    if b < NB:
-                        w_cur_loc[u] = W_sh[warp_id, b]
-                        any_live_v = any_live_v + w_cnt_loc[u]
-
-                if any_live_v > 0:
+                # Pass 3: 16-warp O(1)-per-key scatter + in-place K_sh overwrite -> coalesced Positions.
+                if lane == 0:
                     for j in T.serial(w_len):
                         p_idx = w_start + j
                         kv = K_sh[p_idx]
-                        for u in T.unroll(BPL):
-                            b = u * 32 + lane
-                            if b < NB:
-                                if kv == b:
-                                    pos_v = w_cur_loc[u]
-                                    Order[pos_v] = p_idx
-                                    Positions[p_idx] = pos_v
-                                    w_cur_loc[u] = pos_v + 1
+                        pos_v = W_sh[warp_id, kv]
+                        W_sh[warp_id, kv] = pos_v + 1
+                        K_sh[p_idx] = pos_v
+                        Order[pos_v] = p_idx
+                T.sync_threads()
+
+                for s in T.unroll(LOAD_STEPS):
+                    idx = s * THREADS + tid
+                    if idx < P:
+                        Positions[idx] = K_sh[idx]
 
         return moe_route_sort_single_cta_warp_parallel
 
@@ -491,9 +497,13 @@ def make_moe_route_sort_single_cta_prim_func(*, num_experts: int):
 
 
 def make_moe_route_sort_block_hist_prim_func(*, num_experts: int, num_ctas: int = DEFAULT_NUM_CTAS):
-    """Build multi-CTA per-slice histogram ``@T.prim_func`` for ``pairs > 4096``.
+    """Build multi-CTA ``O(1)``-per-key warp-private histogram ``@T.prim_func``.
 
-    Grid: ``(num_ctas,)``, ``threads in {128, 256, 512}``.
+    Uses 16 warps (512 threads) for ``E <= 512`` and 8 warps (256 threads) for
+    ``513 <= E <= 1024`` so each CTA stays under 41 KiB SMEM while eliminating
+    the ``O(BPT)`` per-key bucket-comparison loop completely (zero atomics).
+
+    Grid: ``(num_ctas,)``, ``threads in {256, 512}``.
 
     Buffer contract (``out_idx=None``):
         Input (0): ``SortKeys [P]`` (``int32``).
@@ -501,7 +511,7 @@ def make_moe_route_sort_block_hist_prim_func(*, num_experts: int, num_ctas: int 
     """
     E = int(num_experts)
     NUM_CTAS = int(num_ctas)
-    NB, THREADS, BPT, _PAD_NB, _SCAN_STEPS = route_sort_layout(E)
+    NB, NUM_WARPS, THREADS, BPT, NB_STRIDE = _warp_private_layout(E)
     BP = int(BLOCK_P)
     LOAD_STEPS = BP // THREADS
 
@@ -514,15 +524,19 @@ def make_moe_route_sort_block_hist_prim_func(*, num_experts: int, num_ctas: int 
     ):
         with T.Kernel(NUM_CTAS, threads=THREADS) as bx:
             tid = T.get_thread_binding(0)
-            K_sh = T.alloc_shared((BP,), "int32")
+            warp_id = tid // 32
+            lane = tid - warp_id * 32
 
-            if BPT == 1:
-                cnt_v = T.alloc_var("int32")
-                cnt_v = 0
-            else:
-                cnt_loc = T.alloc_local((BPT,), "int32")
-                for u in T.unroll(BPT):
-                    cnt_loc[u] = 0
+            K_sh = T.alloc_shared((BP,), "int32")
+            W_sh = T.alloc_shared((NUM_WARPS, NB_STRIDE), "int32")
+
+            # Zero warp-private histograms once per CTA (accumulates across all chunks).
+            for u in T.unroll(BPT):
+                b = u * THREADS + tid
+                if b < NB:
+                    for w in T.unroll(NUM_WARPS):
+                        W_sh[w, b] = 0
+            T.sync_threads()
 
             chunk = T.ceildiv(P, NUM_CTAS)
             slice_start = T.min(bx * chunk, P)
@@ -533,11 +547,12 @@ def make_moe_route_sort_block_hist_prim_func(*, num_experts: int, num_ctas: int 
             raw_k_v = T.alloc_var("int32")
             clamped_k_v = T.alloc_var("int32")
             kv = T.alloc_var("int32")
+            tot_v = T.alloc_var("int32")
 
             for blk in T.serial(num_blocks):
                 blk_start = slice_start + blk * BP
                 blk_cnt = T.min(BP, slice_end - blk_start)
-                for s in T.serial(LOAD_STEPS):
+                for s in T.unroll(LOAD_STEPS):
                     idx = s * THREADS + tid
                     if idx < blk_cnt:
                         raw_k_v = SortKeys[blk_start + idx]
@@ -545,35 +560,36 @@ def make_moe_route_sort_block_hist_prim_func(*, num_experts: int, num_ctas: int 
                         K_sh[idx] = clamped_k_v
                 T.sync_threads()
 
-                if BPT == 1:
-                    if tid < NB:
-                        for j in T.serial(blk_cnt):
-                            if K_sh[j] == tid:
-                                cnt_v = cnt_v + 1
-                else:
-                    for j in T.serial(blk_cnt):
-                        kv = K_sh[j]
-                        for u in T.unroll(BPT):
-                            b = u * THREADS + tid
-                            if b < NB:
-                                if kv == b:
-                                    cnt_loc[u] = cnt_loc[u] + 1
+                if lane == 0:
+                    w_chunk = T.ceildiv(blk_cnt, NUM_WARPS)
+                    w_start = T.min(warp_id * w_chunk, blk_cnt)
+                    w_end = T.min(w_start + w_chunk, blk_cnt)
+                    w_len = w_end - w_start
+                    for j in T.serial(w_len):
+                        kv = K_sh[w_start + j]
+                        W_sh[warp_id, kv] = W_sh[warp_id, kv] + 1
                 T.sync_threads()
 
-            if BPT == 1:
-                if tid < NB:
-                    BlockCounts[bx, tid] = cnt_v
-            else:
-                for u in T.unroll(BPT):
-                    b = u * THREADS + tid
-                    if b < NB:
-                        BlockCounts[bx, b] = cnt_loc[u]
+            # Reduce across warps and write coalesced BlockCounts[bx, b].
+            for u in T.unroll(BPT):
+                b = u * THREADS + tid
+                if b < NB:
+                    tot_v = 0
+                    for w in T.unroll(NUM_WARPS):
+                        tot_v = tot_v + W_sh[w, b]
+                    BlockCounts[bx, b] = tot_v
 
     return moe_route_sort_block_hist
 
 
 def make_moe_route_sort_block_scan_prim_func(*, num_experts: int, num_ctas: int = DEFAULT_NUM_CTAS):
     """Build multi-CTA prefix-scan ``@T.prim_func`` producing ``BlockOffsets`` and ``GroupSizes``.
+
+    For ``E <= 512``, maps valid experts ``0..E-1`` 1-to-1 to threads
+    (``THREADS = 128/256/512``, ``BPT = 1``, 4x unrolled CTA reduction/write)
+    and derives the trailing sentinel bucket ``E`` base directly from
+    ``scan[E - 1]``. For ``513 <= E <= 1024``, uses the multi-bucket-per-thread
+    Hillis-Steele path.
 
     Grid: ``(1,)``, ``threads in {128, 256, 512}``.
 
@@ -583,6 +599,143 @@ def make_moe_route_sort_block_scan_prim_func(*, num_experts: int, num_ctas: int 
     """
     E = int(num_experts)
     NUM_CTAS = int(num_ctas)
+    NB = E + 1
+
+    if E <= 512:
+        if E <= 128:
+            THREADS = 128
+            PAD_E = 128
+            SCAN_STEPS = 7
+        elif E <= 256:
+            THREADS = 256
+            PAD_E = 256
+            SCAN_STEPS = 8
+        else:
+            THREADS = 512
+            PAD_E = 512
+            SCAN_STEPS = 9
+        SCAN_PAIRS = SCAN_STEPS // 2
+        SCAN_HAS_ODD = (SCAN_STEPS % 2) == 1
+        QUADS = NUM_CTAS // 4
+        REM = NUM_CTAS % 4
+
+        @T.prim_func
+        def moe_route_sort_block_scan_fast(
+            BlockCounts: T.Tensor((NUM_CTAS, NB), "int32"),
+            BlockOffsets: T.Tensor((NUM_CTAS, NB), "int32"),
+            GroupSizes: T.Tensor((E,), "int32"),
+        ):
+            with T.Kernel(1, threads=THREADS) as _bx:
+                tid = T.get_thread_binding(0)
+                scan_a = T.alloc_shared((PAD_E,), "int32")
+                scan_b = T.alloc_shared((PAD_E,), "int32")
+
+                tot_v = T.alloc_var("int32")
+                run_v = T.alloc_var("int32")
+                v0 = T.alloc_var("int32")
+                v1 = T.alloc_var("int32")
+                v2 = T.alloc_var("int32")
+                v3 = T.alloc_var("int32")
+
+                tot_v = 0
+                if tid < E:
+                    for q in T.serial(QUADS):
+                        c0 = q * 4
+                        v0 = BlockCounts[c0, tid]
+                        v1 = BlockCounts[c0 + 1, tid]
+                        v2 = BlockCounts[c0 + 2, tid]
+                        v3 = BlockCounts[c0 + 3, tid]
+                        tot_v = tot_v + (v0 + v1) + (v2 + v3)
+                    if REM > 0:
+                        for r in T.unroll(REM):
+                            tot_v = tot_v + BlockCounts[QUADS * 4 + r, tid]
+                    scan_a[tid] = tot_v
+                    GroupSizes[tid] = tot_v
+                else:
+                    scan_a[tid] = 0
+                T.sync_threads()
+
+                for sp in T.unroll(SCAN_PAIRS):
+                    stride0 = 1 << (2 * sp)
+                    scan_b[tid] = T.if_then_else(
+                        tid >= stride0,
+                        scan_a[tid] + scan_a[T.max(tid - stride0, 0)],
+                        scan_a[tid],
+                    )
+                    T.sync_threads()
+
+                    stride1 = 1 << (2 * sp + 1)
+                    scan_a[tid] = T.if_then_else(
+                        tid >= stride1,
+                        scan_b[tid] + scan_b[T.max(tid - stride1, 0)],
+                        scan_b[tid],
+                    )
+                    T.sync_threads()
+
+                if SCAN_HAS_ODD:
+                    stride_last = 1 << (SCAN_STEPS - 1)
+                    scan_b[tid] = T.if_then_else(
+                        tid >= stride_last,
+                        scan_a[tid] + scan_a[T.max(tid - stride_last, 0)],
+                        scan_a[tid],
+                    )
+                    T.sync_threads()
+
+                if tid < E:
+                    if SCAN_HAS_ODD:
+                        run_v = scan_b[tid] - tot_v
+                    else:
+                        run_v = scan_a[tid] - tot_v
+                    for q in T.serial(QUADS):
+                        c0 = q * 4
+                        v0 = BlockCounts[c0, tid]
+                        v1 = BlockCounts[c0 + 1, tid]
+                        v2 = BlockCounts[c0 + 2, tid]
+                        v3 = BlockCounts[c0 + 3, tid]
+                        BlockOffsets[c0, tid] = run_v
+                        run_v = run_v + v0
+                        BlockOffsets[c0 + 1, tid] = run_v
+                        run_v = run_v + v1
+                        BlockOffsets[c0 + 2, tid] = run_v
+                        run_v = run_v + v2
+                        BlockOffsets[c0 + 3, tid] = run_v
+                        run_v = run_v + v3
+                    if REM > 0:
+                        for r in T.unroll(REM):
+                            c_rem = QUADS * 4 + r
+                            v0 = BlockCounts[c_rem, tid]
+                            BlockOffsets[c_rem, tid] = run_v
+                            run_v = run_v + v0
+
+                # Sentinel bucket E starts immediately after all valid experts (scan[E - 1]).
+                if tid == 0:
+                    if SCAN_HAS_ODD:
+                        run_v = scan_b[E - 1]
+                    else:
+                        run_v = scan_a[E - 1]
+                    for q in T.serial(QUADS):
+                        c0 = q * 4
+                        v0 = BlockCounts[c0, E]
+                        v1 = BlockCounts[c0 + 1, E]
+                        v2 = BlockCounts[c0 + 2, E]
+                        v3 = BlockCounts[c0 + 3, E]
+                        BlockOffsets[c0, E] = run_v
+                        run_v = run_v + v0
+                        BlockOffsets[c0 + 1, E] = run_v
+                        run_v = run_v + v1
+                        BlockOffsets[c0 + 2, E] = run_v
+                        run_v = run_v + v2
+                        BlockOffsets[c0 + 3, E] = run_v
+                        run_v = run_v + v3
+                    if REM > 0:
+                        for r in T.unroll(REM):
+                            c_rem = QUADS * 4 + r
+                            v0 = BlockCounts[c_rem, E]
+                            BlockOffsets[c_rem, E] = run_v
+                            run_v = run_v + v0
+
+        return moe_route_sort_block_scan_fast
+
     NB, THREADS, BPT, PAD_NB, SCAN_STEPS = route_sort_layout(E)
     SCAN_PAIRS = SCAN_STEPS // 2
     SCAN_HAS_ODD = (SCAN_STEPS % 2) == 1
@@ -714,9 +867,19 @@ def make_moe_route_sort_block_scan_prim_func(*, num_experts: int, num_ctas: int 
 
 
 def make_moe_route_sort_block_scatter_prim_func(*, num_experts: int, num_ctas: int = DEFAULT_NUM_CTAS):
-    """Build multi-CTA deterministic zero-atomic scatter ``@T.prim_func`` for ``pairs > 4096``.
+    """Build multi-CTA ``O(1)``-per-key warp-private zero-atomic scatter ``@T.prim_func``.
 
-    Grid: ``(num_ctas,)``, ``threads in {128, 256, 512}``.
+    Processes each ``BLOCK_P = 2048`` chunk using 16 warps (``E <= 512``) or
+    8 warps (``513 <= E <= 1024``):
+      1. Coalesced load of ``SortKeys`` into ``K_sh`` + zero ``W_sh``.
+      2. ``O(1)``-per-key warp-private sub-histogram in ``W_sh[warp_id, kv]``.
+      3. In-place cross-warp exclusive prefix sum starting from ``cta_off_loc``
+         (which advances ``cta_off_loc`` for the next chunk with zero extra SMEM).
+      4. ``O(1)``-per-key parallel warp scatter writing ``Order[pos] = p`` and
+         overwriting ``K_sh[loc] = pos`` in-place (zero races: disjoint slices).
+      5. 100% coalesced ``THREADS``-wide store of ``Positions[blk_start + idx]``.
+
+    Grid: ``(num_ctas,)``, ``threads in {256, 512}``.
 
     Buffer contract (``out_idx=None``):
         Inputs (0..1): ``SortKeys [P]`` (``int32``), ``BlockOffsets [NUM_CTAS, NB]`` (``int32``).
@@ -724,7 +887,7 @@ def make_moe_route_sort_block_scatter_prim_func(*, num_experts: int, num_ctas: i
     """
     E = int(num_experts)
     NUM_CTAS = int(num_ctas)
-    NB, THREADS, BPT, _PAD_NB, _SCAN_STEPS = route_sort_layout(E)
+    NB, NUM_WARPS, THREADS, BPT, NB_STRIDE = _warp_private_layout(E)
     BP = int(BLOCK_P)
     LOAD_STEPS = BP // THREADS
 
@@ -739,21 +902,19 @@ def make_moe_route_sort_block_scatter_prim_func(*, num_experts: int, num_ctas: i
     ):
         with T.Kernel(NUM_CTAS, threads=THREADS) as bx:
             tid = T.get_thread_binding(0)
-            K_sh = T.alloc_shared((BP,), "int32")
+            warp_id = tid // 32
+            lane = tid - warp_id * 32
 
-            if BPT == 1:
-                cur_v = T.alloc_var("int32")
-                cur_v = 0
-                if tid < NB:
-                    cur_v = BlockOffsets[bx, tid]
-            else:
-                cur_loc = T.alloc_local((BPT,), "int32")
-                for u in T.unroll(BPT):
-                    b = u * THREADS + tid
-                    if b < NB:
-                        cur_loc[u] = BlockOffsets[bx, b]
-                    else:
-                        cur_loc[u] = 0
+            K_sh = T.alloc_shared((BP,), "int32")
+            W_sh = T.alloc_shared((NUM_WARPS, NB_STRIDE), "int32")
+            cta_off_loc = T.alloc_local((BPT,), "int32")
+
+            for u in T.unroll(BPT):
+                b = u * THREADS + tid
+                if b < NB:
+                    cta_off_loc[u] = BlockOffsets[bx, b]
+                else:
+                    cta_off_loc[u] = 0
 
             chunk = T.ceildiv(P, NUM_CTAS)
             slice_start = T.min(bx * chunk, P)
@@ -764,40 +925,67 @@ def make_moe_route_sort_block_scatter_prim_func(*, num_experts: int, num_ctas: i
             raw_k_v = T.alloc_var("int32")
             clamped_k_v = T.alloc_var("int32")
             kv = T.alloc_var("int32")
+            wc_v = T.alloc_var("int32")
+            run_v = T.alloc_var("int32")
             pos_v = T.alloc_var("int32")
 
             for blk in T.serial(num_blocks):
                 blk_start = slice_start + blk * BP
                 blk_cnt = T.min(BP, slice_end - blk_start)
-                for s in T.serial(LOAD_STEPS):
+
+                # Step 1: Coalesced load into K_sh + zero W_sh.
+                for s in T.unroll(LOAD_STEPS):
                     idx = s * THREADS + tid
                     if idx < blk_cnt:
                         raw_k_v = SortKeys[blk_start + idx]
                         clamped_k_v = T.if_then_else((raw_k_v >= 0) & (raw_k_v < E), raw_k_v, E)
                         K_sh[idx] = clamped_k_v
+                for u in T.unroll(BPT):
+                    b = u * THREADS + tid
+                    if b < NB:
+                        for w in T.unroll(NUM_WARPS):
+                            W_sh[w, b] = 0
                 T.sync_threads()
 
-                if BPT == 1:
-                    if tid < NB:
-                        for j in T.serial(blk_cnt):
-                            if K_sh[j] == tid:
-                                p_idx = blk_start + j
-                                pos_v = cur_v
-                                Order[pos_v] = p_idx
-                                Positions[p_idx] = pos_v
-                                cur_v = pos_v + 1
-                else:
-                    for j in T.serial(blk_cnt):
-                        kv = K_sh[j]
-                        p_idx = blk_start + j
-                        for u in T.unroll(BPT):
-                            b = u * THREADS + tid
-                            if b < NB:
-                                if kv == b:
-                                    pos_v = cur_loc[u]
-                                    Order[pos_v] = p_idx
-                                    Positions[p_idx] = pos_v
-                                    cur_loc[u] = pos_v + 1
+                # Step 2: O(1)-per-key warp-private chunk sub-histogram.
+                w_chunk = T.ceildiv(blk_cnt, NUM_WARPS)
+                w_start = T.min(warp_id * w_chunk, blk_cnt)
+                w_end = T.min(w_start + w_chunk, blk_cnt)
+                w_len = w_end - w_start
+                if lane == 0:
+                    for j in T.serial(w_len):
+                        kv = K_sh[w_start + j]
+                        W_sh[warp_id, kv] = W_sh[warp_id, kv] + 1
+                T.sync_threads()
+
+                # Step 3: Cross-warp exclusive scan from cta_off_loc (advances for next chunk).
+                for u in T.unroll(BPT):
+                    b = u * THREADS + tid
+                    if b < NB:
+                        run_v = cta_off_loc[u]
+                        for w in T.unroll(NUM_WARPS):
+                            wc_v = W_sh[w, b]
+                            W_sh[w, b] = run_v
+                            run_v = run_v + wc_v
+                        cta_off_loc[u] = run_v
+                T.sync_threads()
+
+                # Step 4: O(1)-per-key parallel warp scatter + in-place K_sh overwrite.
+                if lane == 0:
+                    for j in T.serial(w_len):
+                        idx_loc = w_start + j
+                        kv = K_sh[idx_loc]
+                        pos_v = W_sh[warp_id, kv]
+                        W_sh[warp_id, kv] = pos_v + 1
+                        K_sh[idx_loc] = pos_v
+                        Order[pos_v] = blk_start + idx_loc
+                T.sync_threads()
+
+                # Step 5: 100% coalesced Positions store.
+                for s in T.unroll(LOAD_STEPS):
+                    idx = s * THREADS + tid
+                    if idx < blk_cnt:
+                        Positions[blk_start + idx] = K_sh[idx]
                 T.sync_threads()
 
     return moe_route_sort_block_scatter

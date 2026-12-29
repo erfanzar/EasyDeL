@@ -42,6 +42,8 @@ from ejkernel.callib._tilelang_call import build_tilelang_call
 from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 
 from ._kernel import (
+    _resolve_packed_mode,
+    _resolve_rms_pure_vec_tiling,
     _resolve_rms_tiling,
     _vec_width_for_group,
     make_dw_reduce_prim_func,
@@ -50,6 +52,8 @@ from ._kernel import (
     make_rms_norm_gated_bwd_dx_dw_prim_func,
     make_rms_norm_gated_fwd_prim_func,
     resolve_num_row_blocks,
+    resolve_packed_row_blocks,
+    resolve_pure_vec_row_blocks,
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
@@ -84,6 +88,20 @@ def _vec_shape(n: int, ng: int, g: int, vec: int) -> tuple[int, ...]:
     return (n, ng, g)
 
 
+def _kernel_tensor_shape(n: int, ng: int, g: int, vec: int, pack_mode: str) -> tuple[int, ...]:
+    """Return zero-copy tensor shape matching the selected packed or vectorized kernel mode."""
+    if pack_mode == "multi_row":
+        return (n, g)
+    if pack_mode == "group_pack":
+        return (n, ng, g)
+    return _vec_shape(n, ng, g, vec)
+
+
+def _dummy_shape(rank: int) -> tuple[int, ...]:
+    """Return an all-ones dummy tensor shape of the given rank."""
+    return (1,) * rank
+
+
 def _get_rms_fwd_ffi(
     *,
     num_rows: int,
@@ -106,6 +124,7 @@ def _get_rms_fwd_ffi(
     g = int(group_size)
     ng = d // g
     vec = _vec_width_for_group(g, x_dtype)
+    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, out_dtype)
     prim_key = (
         d,
@@ -143,7 +162,7 @@ def _get_rms_fwd_ffi(
                 threads=threads,
             )
             _RMS_FWD_PRIM_CACHE[prim_key] = prim
-        out_shape = _vec_shape(n, ng, g, vec)
+        out_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
         rstd_shape = (n, ng) if save_rstd else (1, 1)
         ffi = build_tilelang_call(
             prim,
@@ -178,6 +197,7 @@ def _get_rms_bwd_ffi(
     g = int(group_size)
     ng = d // g
     vec = _vec_width_for_group(g, x_dtype)
+    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, dy_dtype)
     prim_key = (
         d,
@@ -207,11 +227,11 @@ def _get_rms_bwd_ffi(
                 threads=threads,
             )
             _RMS_BWD_PRIM_CACHE[prim_key] = prim
-        dx_shape = _vec_shape(n, ng, g, vec)
+        dx_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
         if has_weight:
-            dw_partials_shape = _vec_shape(pb, ng, g, vec)
+            dw_partials_shape = _kernel_tensor_shape(pb, ng, g, vec, pack_mode)
         else:
-            dw_partials_shape = (1, 1, 1, 1) if vec >= 2 else (1, 1, 1)
+            dw_partials_shape = _dummy_shape(len(dx_shape))
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
@@ -272,6 +292,7 @@ def _get_rms_gated_fwd_ffi(
     ng = int(n_groups)
     g = d // ng
     vec = _vec_width_for_group(g, x_dtype)
+    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, gate_dtype)
     prim_key = (
         d,
@@ -309,7 +330,7 @@ def _get_rms_gated_fwd_ffi(
                 threads=threads,
             )
             _GATED_FWD_PRIM_CACHE[prim_key] = prim
-        out_shape = _vec_shape(n, ng, g, vec)
+        out_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
         rstd_shape = (n, ng) if save_stats else (1, 1)
         mean_shape = (n, ng) if (save_stats and not rms_norm) else (1, 1)
         ffi = build_tilelang_call(
@@ -349,6 +370,7 @@ def _get_rms_gated_bwd_ffi(
     ng = int(n_groups)
     g = d // ng
     vec = _vec_width_for_group(g, x_dtype)
+    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, gate_dtype, dy_dtype)
     prim_key = (
         d,
@@ -384,12 +406,12 @@ def _get_rms_gated_bwd_ffi(
                 threads=threads,
             )
             _GATED_BWD_PRIM_CACHE[prim_key] = prim
-        dx_shape = _vec_shape(n, ng, g, vec)
+        dx_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
         if has_gate:
             gate_out_shape = dx_shape
         else:
-            gate_out_shape = (1, 1, 1, 1) if vec >= 2 else (1, 1, 1)
-        dw_partials_shape = _vec_shape(pb, ng, g, vec)
+            gate_out_shape = _dummy_shape(len(dx_shape))
+        dw_partials_shape = _kernel_tensor_shape(pb, ng, g, vec, pack_mode)
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
@@ -408,21 +430,28 @@ def _prepare_rms_inputs(
     x: jax.Array,
     weight: jax.Array | None,
     group_size: int,
-) -> tuple[jax.Array, jax.Array, int, int, int, int]:
-    """Build zero-copy kernel views ``(x_view, w_view, n, d, ng, vec)``."""
+) -> tuple[jax.Array, jax.Array, int, int, int, int, str, int, int]:
+    """Build zero-copy kernel views ``(x_view, w_view, n, d, ng, vec, pack_mode, pack_factor, pack_threads)``."""
     d = int(x.shape[-1])
     n = int(x.size) // d
     g = int(group_size)
     ng = d // g
     vec = _vec_width_for_group(g, x.dtype)
-    if vec >= 2:
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(d, g, x.dtype)
+    if pack_mode == "multi_row":
+        x_view = x.reshape(n, g)
+        w_view = weight.reshape(g) if weight is not None else x_view[:1, :1].reshape(1)
+    elif pack_mode == "group_pack":
+        x_view = x.reshape(n, ng, g)
+        w_view = weight.reshape(ng, g) if weight is not None else x_view[:1, :1, :1].reshape(1, 1)
+    elif vec >= 2:
         gv = g // vec
         x_view = x.reshape(n, ng, gv, vec)
         w_view = weight.reshape(ng, gv, vec) if weight is not None else x_view[:1, :1, :1, :1].reshape(1, 1, 1)
     else:
         x_view = x.reshape(n, ng, g)
         w_view = weight.reshape(ng, g) if weight is not None else x_view[:1, :1, :1].reshape(1, 1)
-    return x_view, w_view, n, d, ng, vec
+    return x_view, w_view, n, d, ng, vec, pack_mode, pack_factor, pack_threads
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6, 7))
@@ -438,7 +467,7 @@ def _rms_norm_core(
 ) -> jax.Array:
     """Fused TileLang ``RMSNorm`` primal (does not emit ``Rstd`` in inference)."""
     orig_shape = x.shape
-    x_view, w_view, n, d, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
+    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
     has_weight = weight is not None
     comp_dt = jnp.dtype(compute_dtype_str)
     out_dt = jnp.dtype(output_dtype_str)
@@ -472,7 +501,7 @@ def _rms_norm_fwd(
 ):
     """VJP forward saving only ``(x, weight, rstd)`` (zero FP32 full activations)."""
     orig_shape = x.shape
-    x_view, w_view, n, d, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
+    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
     has_weight = weight is not None
     comp_dt = jnp.dtype(compute_dtype_str)
     out_dt = jnp.dtype(output_dtype_str)
@@ -511,13 +540,22 @@ def _rms_norm_bwd(
 
     orig_shape = x.shape
     g = int(group_size)
-    x_view, w_view, n, d, ng, vec = _prepare_rms_inputs(x, weight, g)
+    x_view, w_view, n, d, ng, vec, pack_mode, pack_factor, pack_threads = _prepare_rms_inputs(x, weight, g)
     dy_dt = dy.dtype if jnp.dtype(dy.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-    dy_view = dy.astype(dy_dt).reshape(_vec_shape(n, ng, g, vec))
+    dy_view = dy.astype(dy_dt).reshape(_kernel_tensor_shape(n, ng, g, vec, pack_mode))
 
     has_weight = weight is not None
-    _, bwd_threads, bwd_tiles = _resolve_rms_tiling(g, x_dtype=x.dtype, is_bwd=True)
-    pb = resolve_num_row_blocks(n, ng, bwd_threads, bwd_tiles) if has_weight else 1
+    if not has_weight:
+        pb = 1
+    elif pack_mode != "none":
+        pb = resolve_packed_row_blocks(n, ng, pack_mode, pack_factor, pack_threads)
+    else:
+        _, pure_bv, pure_ht = _resolve_rms_pure_vec_tiling(g, x_dtype=x.dtype)
+        if pure_bv > 0:
+            pb = resolve_pure_vec_row_blocks(n, ng, pure_bv, pure_ht)
+        else:
+            _, bwd_threads, bwd_tiles = _resolve_rms_tiling(g, x_dtype=x.dtype, is_bwd=True)
+            pb = resolve_num_row_blocks(n, ng, bwd_threads, bwd_tiles)
 
     bwd_ffi = _get_rms_bwd_ffi(
         num_rows=n,
@@ -548,14 +586,23 @@ def _prepare_gated_inputs(
     gate: jax.Array | None,
     weight: jax.Array,
     n_groups: int,
-) -> tuple[jax.Array, jax.Array, jax.Array, int, int, int, int]:
-    """Build zero-copy kernel views ``(x_view, g_view, w_view, n, d, g, vec)``."""
+) -> tuple[jax.Array, jax.Array, jax.Array, int, int, int, int, str, int, int]:
+    """Build zero-copy kernel views ``(x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads)``."""
     d = int(x.shape[-1])
     n = int(x.size) // d
     ng = int(n_groups)
     g = d // ng
     vec = _vec_width_for_group(g, x.dtype)
-    if vec >= 2:
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(d, g, x.dtype)
+    if pack_mode == "multi_row":
+        x_view = x.reshape(n, g)
+        g_view = gate.reshape(n, g) if gate is not None else x_view[:1, :1]
+        w_view = weight.reshape(g)
+    elif pack_mode == "group_pack":
+        x_view = x.reshape(n, ng, g)
+        g_view = gate.reshape(n, ng, g) if gate is not None else x_view[:1, :1, :1]
+        w_view = weight.reshape(ng, g)
+    elif vec >= 2:
         gv = g // vec
         x_view = x.reshape(n, ng, gv, vec)
         g_view = gate.reshape(n, ng, gv, vec) if gate is not None else x_view[:1, :1, :1, :1]
@@ -564,7 +611,7 @@ def _prepare_gated_inputs(
         x_view = x.reshape(n, ng, g)
         g_view = gate.reshape(n, ng, g) if gate is not None else x_view[:1, :1, :1]
         w_view = weight.reshape(ng, g)
-    return x_view, g_view, w_view, n, d, g, vec
+    return x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
@@ -581,7 +628,7 @@ def _rms_norm_gated_core(
     """Fused TileLang ``RMSNormGated`` primal (does not emit ``Rstd``/``Mean`` in inference)."""
     orig_shape = x.shape
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
+    x_view, g_view, w_view, n, d, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     has_gate = gate is not None
     ffi = _get_rms_gated_fwd_ffi(
         num_rows=n,
@@ -614,7 +661,7 @@ def _rms_norm_gated_fwd(
     """VJP forward saving only ``(x, gate, weight, rstd, mean)``."""
     orig_shape = x.shape
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
+    x_view, g_view, w_view, n, d, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     has_gate = gate is not None
     ffi = _get_rms_gated_fwd_ffi(
         num_rows=n,
@@ -654,15 +701,20 @@ def _rms_norm_gated_bwd(
 
     orig_shape = x.shape
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, g, vec = _prepare_gated_inputs(x, gate, weight, ng)
+    x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads = _prepare_gated_inputs(
+        x, gate, weight, ng
+    )
     dy_dt = dy.dtype if jnp.dtype(dy.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-    dy_view = dy.astype(dy_dt).reshape(_vec_shape(n, ng, g, vec))
+    dy_view = dy.astype(dy_dt).reshape(_kernel_tensor_shape(n, ng, g, vec, pack_mode))
 
     has_gate = gate is not None
     mean_in = rstd[:1, :1] if (rms_norm or mean is None) else mean
 
-    _, bwd_threads, bwd_tiles = _resolve_rms_tiling(g, x_dtype=x.dtype, is_bwd=True)
-    pb = resolve_num_row_blocks(n, ng, bwd_threads, bwd_tiles)
+    if pack_mode != "none":
+        pb = resolve_packed_row_blocks(n, ng, pack_mode, pack_factor, pack_threads)
+    else:
+        _, bwd_threads, bwd_tiles = _resolve_rms_tiling(g, x_dtype=x.dtype, is_bwd=True)
+        pb = resolve_num_row_blocks(n, ng, bwd_threads, bwd_tiles)
 
     bwd_ffi = _get_rms_gated_bwd_ffi(
         num_rows=n,

@@ -654,6 +654,56 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             out = jnp.where(q_valid[:, :, None, None], out, 0)
         return out
 
+    @staticmethod
+    def _cute_fa4_flash_eligible(inv: Invocation[FlashAttentionConfig, Array]) -> bool:
+        """Return True iff *inv* qualifies for Blackwell SM100 2-CTA CuTe FA4 with head_dim > 128."""
+        q = inv.kwargs.get("query")
+        k = inv.kwargs.get("key")
+        v = inv.kwargs.get("value")
+        if q is None or k is None or v is None:
+            return False
+        if getattr(q, "ndim", 0) != 4 or getattr(k, "ndim", 0) != 4 or getattr(v, "ndim", 0) != 4:
+            return False
+        if q.dtype != k.dtype or q.dtype != v.dtype:
+            return False
+        batch, seq_q, num_heads, dk = map(int, q.shape)
+        _, seq_k, num_kv_heads, k_dk = map(int, k.shape)
+        dv = int(v.shape[-1])
+        if batch <= 0 or seq_q <= 0 or seq_k <= 0 or k_dk != dk or dv != dk or dk <= 128:
+            return False
+        if (
+            inv.kwargs.get("attention_mask") is not None
+            or inv.kwargs.get("bias") is not None
+            or inv.kwargs.get("sliding_window") is not None
+            or inv.kwargs.get("logits_soft_cap") is not None
+            or inv.kwargs.get("softmax_aux") is not None
+            or inv.kwargs.get("block_tables") is not None
+            or inv.kwargs.get("q_segment_ids") is not None
+            or inv.kwargs.get("kv_segment_ids") is not None
+            or inv.kwargs.get("cum_seqlens_q") is not None
+            or inv.kwargs.get("cum_seqlens_k") is not None
+            or float(inv.kwargs.get("dropout_prob", 0.0)) != 0.0
+            or not bool(inv.kwargs.get("normalize_output", True))
+        ):
+            return False
+        precision = inv.kwargs.get("precision", lax.Precision.DEFAULT)
+        if not ((isinstance(precision, int) and int(precision) == 0) or precision == lax.Precision.DEFAULT):
+            return False
+        logits_dtype = inv.kwargs.get("logits_dtype", jnp.float32)
+        if jnp.dtype(logits_dtype) != jnp.float32:
+            return False
+        try:
+            from ejkernel.kernels._cute.flash_attention._sm100_fa4 import is_cute_fa4_eligible
+        except Exception:
+            return False
+        return is_cute_fa4_eligible(
+            dtype=q.dtype,
+            head_dim_qk=dk,
+            head_dim_v=dv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+        )
+
     def heuristic_cfg_gpu(self, inv: Invocation[FlashAttentionConfig, Array]) -> FlashAttentionConfig:
         """Provide default configuration based on invocation context.
 
@@ -672,6 +722,14 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         requested = inv.kwargs.get("platform", None)
         dtype_name = str(getattr(q, "dtype", ""))
         is_low_prec = ("float16" in dtype_name) or ("bfloat16" in dtype_name)
+
+        if requested in (None, "auto") and self._cute_fa4_flash_eligible(inv):
+            return FlashAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                platform="cute",
+                backend="gpu",
+            )
 
         if requested in (None, "auto", "tilelang") and is_low_prec and head_dim > 128:
             from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
@@ -821,11 +879,20 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             tuple(getattr(bias, "shape", ())) != (int(q.shape[0]), int(q.shape[2]), q_len, k_len)
             or getattr(bias, "dtype", None) == jnp.bool_
         )
+        cute_fa4_large = self._cute_fa4_flash_eligible(inv)
         if requested in (None, "auto"):
             if cute_bias_unsupported:
                 platforms = ("triton", "tilelang", "xla")
             elif has_additive_bias:
                 platforms = ("triton", "cute", "tilelang", "xla")
+            elif cute_fa4_large:
+                platforms = (
+                    "cute",
+                    "tilelang",
+                    "triton",
+                    "cuda",
+                    "xla",
+                )
             else:
                 platforms = (
                     "triton",
@@ -938,6 +1005,15 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             pairs = [(qb, kb, w, s)]
 
         configs: list[FlashAttentionConfig] = []
+        if "cute" in platforms and cute_fa4_large:
+            configs.append(
+                FlashAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    platform="cute",
+                    backend="gpu",
+                )
+            )
         if "triton" in platforms:
             for qb, kb, w, s in pairs:
                 configs.append(

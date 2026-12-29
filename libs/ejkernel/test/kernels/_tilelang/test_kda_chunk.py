@@ -113,3 +113,32 @@ def test_kda_chunk_public_op_gpu_default_dispatch():
     o_xla, sf_xla = kda_chunk(q, k, v, beta, decay, chunk_size=64, platform="xla")
     assert _max_abs(o_auto, o_xla) < _FP16_FWD_TOL
     assert _max_abs(sf_auto, sf_xla) < _FP16_FWD_TOL
+
+
+@pytest.mark.parametrize("use_qk_l2norm", [True, False])
+def test_kda_chunk_default_128_unsegmented_l2norm(use_qk_l2norm: bool):
+    """Verify aligned unsegmented K=128 V=128 default-precision SM100 fast path for both use_qk_l2norm modes."""
+    B, H, L, K, V = 1, 4, 256, 128, 128
+    key = jax.random.PRNGKey(_SEED + 919 + (1 if use_qk_l2norm else 0))
+    ks = jax.random.split(key, 6)
+    q = _randn(ks[0], (B, H, L, K), dtype=jnp.bfloat16, scale=0.25)
+    k = _randn(ks[1], (B, H, L, K), dtype=jnp.bfloat16, scale=0.25)
+    v = _randn(ks[2], (B, H, L, V), dtype=jnp.bfloat16, scale=0.25)
+    beta = (jax.random.uniform(ks[3], (B, H, L)) * 0.6 + 0.1).astype(jnp.float32)
+    decay = (-jax.random.uniform(ks[4], (B, H, L, K)) * 0.5 - 0.05).astype(jnp.float32)
+    h0 = _randn(ks[5], (B, H, K, V), dtype=jnp.float32, scale=0.1)
+
+    tl, xla = _tl("kda_chunk"), _xla("kda_chunk")
+    o_tl, sf_tl = tl(q, k, v, beta, decay, h0, chunk_size=64, use_qk_l2norm=use_qk_l2norm, precision="default")
+    o_x, sf_x = xla(q, k, v, beta, decay, h0, chunk_size=64, use_qk_l2norm=use_qk_l2norm, precision="default")
+    assert _max_abs(o_tl, o_x) < 3e-2
+    assert _max_abs(sf_tl, sf_x) < 3e-2
+
+    def loss(fn, q_, k_, v_, b_, g_, h0_):
+        y, sf = fn(q_, k_, v_, b_, g_, h0_, chunk_size=64, use_qk_l2norm=use_qk_l2norm, precision="default")
+        return jnp.sum(y.astype(jnp.float32)) + 0.125 * jnp.sum(sf.astype(jnp.float32))
+
+    g_tl = jax.grad(loss, argnums=(1, 2, 3, 4, 5, 6))(tl, q, k, v, beta, decay, h0)
+    g_x = jax.grad(loss, argnums=(1, 2, 3, 4, 5, 6))(xla, q, k, v, beta, decay, h0)
+    for a_tl, a_x, name in zip(g_tl, g_x, ("q", "k", "v", "beta", "decay", "h0"), strict=True):
+        assert _max_abs(a_tl, a_x) < 6e-2, f"grad d{name} mismatch: {_max_abs(a_tl, a_x)}"

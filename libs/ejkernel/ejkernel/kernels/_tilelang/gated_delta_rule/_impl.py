@@ -46,10 +46,13 @@ from ._kernel import (
     make_chunk_bwd_dh_sm100_tmem_prim_func,
     make_chunk_bwd_dqk_prim_func,
     make_chunk_bwd_dqk_sm100_tmem_prim_func,
+    make_chunk_bwd_fused_128_sm100_tmem_prim_func,
     make_chunk_bwd_intra_prim_func,
     make_chunk_bwd_intra_sm100_tmem_prim_func,
     make_chunk_output_prim_func,
     make_chunk_output_sm100_tmem_prim_func,
+    make_chunk_state_bridge_sm100_tmem_prim_func,
+    make_chunk_state_mat_pass1_sm100_tmem_prim_func,
     make_chunk_state_recurrence_prim_func,
     make_chunk_state_recurrence_sm100_tmem_prim_func,
     make_chunk_wy_prep_prim_func,
@@ -61,14 +64,45 @@ from ._kernel import (
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
 _FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
+_SM100_PASS_CONFIGS: dict[str, bool] = {"tl.disable_warp_specialized": True}
+_SM100_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.enable_fast_math": True,
+    "tl.disable_warp_specialized": True,
+}
+_SM100_NO_TMA_PASS_CONFIGS: dict[str, bool] = {
+    "tl.disable_tma_lower": True,
+    "tl.disable_warp_specialized": True,
+}
+_SM100_NO_TMA_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.disable_tma_lower": True,
+    "tl.disable_warp_specialized": True,
+    "tl.enable_fast_math": True,
+}
 _LOW_PREC_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)})
 
 
-def _pass_configs_for_dtype(dtype) -> dict[str, bool] | None:
-    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32`` / ``rsqrt``) for fp16/bf16."""
-    if jnp.dtype(dtype) in _LOW_PREC_DTYPES:
-        return _FAST_MATH_PASS_CONFIGS
-    return None
+def _pass_configs_for_dtype(dtype, *, use_sm100: bool = False, disable_tma: bool = False) -> dict[str, bool] | None:
+    """Select TileLang pass configs: fast-math for fp16/bf16, disable warp-spec on explicit SM100 kernels."""
+    is_low = jnp.dtype(dtype) in _LOW_PREC_DTYPES
+    if use_sm100 and disable_tma:
+        return _SM100_NO_TMA_FAST_MATH_PASS_CONFIGS if is_low else _SM100_NO_TMA_PASS_CONFIGS
+    if use_sm100:
+        return _SM100_FAST_MATH_PASS_CONFIGS if is_low else _SM100_PASS_CONFIGS
+    return _FAST_MATH_PASS_CONFIGS if is_low else None
+
+
+def _use_sm100_bv32_recurrence(B: int, Hv: int, Dv: int, use_sm100: bool) -> bool:
+    """Select 128-CTA BV=32 warp-MMA recurrence on SM100 when BV=64 underfills B300's 148 SMs."""
+    if (not use_sm100) or (Dv % 32) != 0:
+        return False
+    ctas_64 = B * Hv * (Dv // 64)
+    ctas_32 = B * Hv * (Dv // 32)
+    return ctas_64 < 96 and 64 <= ctas_32 <= 148
+
+
+def _state_store_dtype(dtype):
+    """Store chunk boundary states in bf16 for bf16 inputs (2x less HBM traffic) and fp32 otherwise."""
+    return jnp.bfloat16 if jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16) else jnp.float32
 
 
 @functools.lru_cache(maxsize=1)
@@ -113,16 +147,42 @@ def _can_use_sm100_tmem(block_t: int, qk_head_dim: int, v_head_dim: int, dtype) 
     )
 
 
+def _pick_super_chunks(B: int, Hv: int, Dv: int, NC: int, use_sm100: bool) -> int:
+    """Select super-chunk count ``P >= 2`` for SM100 2-pass parallel scan only for very tiny CTA counts.
+
+    B300 hardware sweeps (``Hv in {32, 48}, Dv=128`` -> ``64..96`` base CTAs) proved single-pass
+    ``P=1`` beats 2-pass ``P in {2, 4, 8}`` because 2-pass doubles ``W/U/K_hat/G_cs/dO`` traffic
+    plus transition-matrix/bridge launches. Keep ``P >= 2`` only when ``base_ctas < 32``.
+    """
+    if (not use_sm100) or NC < 16:
+        return 1
+    base_ctas = B * Hv * (Dv // 64)
+    if base_ctas >= 32:
+        return 1
+    max_p = min(8, NC // 4)
+    target_p = min(max_p, max(2, (64 + base_ctas - 1) // base_ctas + 1))
+    l_sc = (NC + target_p - 1) // target_p
+    p = (NC + l_sc - 1) // l_sc
+    return p if p >= 2 else 1
+
+
 _SERIAL_FWD_CACHE: dict[tuple, callable] = {}
 _SERIAL_BWD_CACHE: dict[tuple, callable] = {}
 _INIT_CACHE: dict[tuple, callable] = {}
 _REDUCE_QK_CACHE: dict[tuple, callable] = {}
 _WY_PREP_CACHE: dict[tuple, callable] = {}
 _STATE_REC_CACHE: dict[tuple, callable] = {}
+_STATE_REC_P1_CACHE: dict[tuple, callable] = {}
+_STATE_REC_P2_CACHE: dict[tuple, callable] = {}
+_STATE_MAT_P1_CACHE: dict[tuple, callable] = {}
+_STATE_BRIDGE_CACHE: dict[tuple, callable] = {}
 _CHUNK_OUT_CACHE: dict[tuple, callable] = {}
 _CHUNK_BWD_DH_CACHE: dict[tuple, callable] = {}
+_CHUNK_BWD_DH_P1_CACHE: dict[tuple, callable] = {}
+_CHUNK_BWD_DH_P2_CACHE: dict[tuple, callable] = {}
 _CHUNK_BWD_INTRA_CACHE: dict[tuple, callable] = {}
 _CHUNK_BWD_DQK_CACHE: dict[tuple, callable] = {}
+_CHUNK_BWD_FUSED_128_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
 
 
@@ -302,28 +362,45 @@ def _get_wy_prep(B, S, Hq, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtyp
             use_qk_l2norm=use_qk_l2norm,
             dtype=dtype,
         )
+        Hq_store = Hq if use_sm100 else Hv
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), dtype),
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), dtype),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), dtype),
-                jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), dtype),
+                jax.ShapeDtypeStruct((B, Hq_store, S_pad, Dq), dtype),
+                jax.ShapeDtypeStruct((B, Hq_store, S_pad, Dq), dtype),
+                jax.ShapeDtypeStruct((B, Hq_store, S_pad), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hq_store, S_pad), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _WY_PREP_CACHE[key] = ffi
         return ffi
 
 
-def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
+def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
     use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
-    key = (B, S, Hv, Dq, Dv, BT, bool(use_decay), str(jnp.dtype(dtype)), use_sm100)
+    use_bv32 = _use_sm100_bv32_recurrence(B, Hv, Dv, use_sm100)
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        use_sm100,
+        use_bv32,
+    )
     with _LOCK:
         cached = _STATE_REC_CACHE.get(key)
         if cached is not None:
@@ -331,42 +408,70 @@ def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
         NC = (S + BT - 1) // BT
         S_pad = NC * BT
         H_pad = NC * Dq
-        factory = (
-            make_chunk_state_recurrence_sm100_tmem_prim_func if use_sm100 else make_chunk_state_recurrence_prim_func
-        )
-        prim = factory(
-            batch=B,
-            seq_len=S,
-            num_value_heads=Hv,
-            qk_head_dim=Dq,
-            v_head_dim=Dv,
-            block_t=BT,
-            use_decay=use_decay,
-            dtype=dtype,
-        )
+        if use_sm100:
+            prim = make_chunk_state_recurrence_sm100_tmem_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+                num_qk_heads=Hq_eff,
+                use_bv32=use_bv32,
+            )
+        else:
+            prim = make_chunk_state_recurrence_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+            )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100, disable_tma=use_bv32),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _STATE_REC_CACHE[key] = ffi
         return ffi
 
 
-def _get_chunk_out(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
-    use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
-    key = (B, S, Hv, Dq, Dv, BT, bool(use_decay), str(jnp.dtype(dtype)), use_sm100)
+def _get_state_rec_p1(B, S, Hv, Dq, Dv, BT, use_decay, dtype, super_chunks, *, Hq=None):
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if Hq is not None else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        super_chunks,
+    )
     with _LOCK:
-        cached = _CHUNK_OUT_CACHE.get(key)
+        cached = _STATE_REC_P1_CACHE.get(key)
         if cached is not None:
             return cached
-        factory = make_chunk_output_sm100_tmem_prim_func if use_sm100 else make_chunk_output_prim_func
-        prim = factory(
+        NC = (S + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * Dq
+        prim = make_chunk_state_recurrence_sm100_tmem_prim_func(
             batch=B,
             seq_len=S,
             num_value_heads=Hv,
@@ -375,20 +480,203 @@ def _get_chunk_out(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
             block_t=BT,
             use_decay=use_decay,
             dtype=dtype,
+            state_dtype=state_dtype,
+            super_chunks=super_chunks,
+            super_pass=1,
+            num_qk_heads=Hq_eff,
         )
         ffi = build_tilelang_call(
             prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, Hv, super_chunks - 1, Dq, Dv), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
+            ),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_REC_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_rec_p2(B, S, Hv, Dq, Dv, BT, use_decay, dtype, super_chunks, *, Hq=None):
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if Hq is not None else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        super_chunks,
+    )
+    with _LOCK:
+        cached = _STATE_REC_P2_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (S + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * Dq
+        prim = make_chunk_state_recurrence_sm100_tmem_prim_func(
+            batch=B,
+            seq_len=S,
+            num_value_heads=Hv,
+            qk_head_dim=Dq,
+            v_head_dim=Dv,
+            block_t=BT,
+            use_decay=use_decay,
+            dtype=dtype,
+            state_dtype=state_dtype,
+            super_chunks=super_chunks,
+            super_pass=2,
+            num_qk_heads=Hq_eff,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
+            ),
+            input_output_aliases={5: 1, 6: 2},
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_REC_P2_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_mat_p1(B, S, Hv, Dq, Dv, BT, use_decay, dtype, super_chunks, *, Hq=None):
+    Hq_eff = Hq if Hq is not None else Hv
+    key = (B, S, Hq_eff, Hv, Dq, Dv, BT, bool(use_decay), str(jnp.dtype(dtype)), super_chunks)
+    with _LOCK:
+        cached = _STATE_MAT_P1_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_chunk_state_mat_pass1_sm100_tmem_prim_func(
+            batch=B,
+            seq_len=S,
+            num_value_heads=Hv,
+            qk_head_dim=Dq,
+            v_head_dim=Dv,
+            block_t=BT,
+            use_decay=use_decay,
+            dtype=dtype,
+            super_chunks=super_chunks,
+            num_qk_heads=Hq_eff,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=jax.ShapeDtypeStruct((B, Hv, super_chunks - 2, Dq, Dq), jnp.float32),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_MAT_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_bridge(B, Hv, Dq, Dv, super_chunks, reverse):
+    key = (B, Hv, Dq, Dv, super_chunks, bool(reverse))
+    with _LOCK:
+        cached = _STATE_BRIDGE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_chunk_state_bridge_sm100_tmem_prim_func(
+            batch=B,
+            num_value_heads=Hv,
+            qk_head_dim=Dq,
+            v_head_dim=Dv,
+            super_chunks=super_chunks,
+            reverse=reverse,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=jax.ShapeDtypeStruct((B, Hv, super_chunks - 1, Dq, Dv), jnp.float32),
+            pass_configs=_SM100_PASS_CONFIGS,
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_BRIDGE_CACHE[key] = ffi
+        return ffi
+
+
+def _get_chunk_out(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
+    use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        use_sm100,
+    )
+    with _LOCK:
+        cached = _CHUNK_OUT_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if use_sm100:
+            prim = make_chunk_output_sm100_tmem_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+                num_qk_heads=Hq_eff,
+            )
+        else:
+            prim = make_chunk_output_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+            )
+        ffi = build_tilelang_call(
+            prim,
             output_shape_dtype=jax.ShapeDtypeStruct((B, S, Hv, Dv), dtype),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_OUT_CACHE[key] = ffi
         return ffi
 
 
-def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
+def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
     use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
-    key = (B, S, Hv, Dq, Dv, BT, bool(use_decay), str(jnp.dtype(dtype)), use_sm100)
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _CHUNK_BWD_DH_CACHE.get(key)
         if cached is not None:
@@ -396,42 +684,69 @@ def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
         NC = (S + BT - 1) // BT
         S_pad = NC * BT
         H_pad = NC * Dq
-        factory = make_chunk_bwd_dh_sm100_tmem_prim_func if use_sm100 else make_chunk_bwd_dh_prim_func
-        prim = factory(
-            batch=B,
-            seq_len=S,
-            num_value_heads=Hv,
-            qk_head_dim=Dq,
-            v_head_dim=Dv,
-            block_t=BT,
-            use_decay=use_decay,
-            dtype=dtype,
-        )
+        if use_sm100:
+            prim = make_chunk_bwd_dh_sm100_tmem_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+                num_qk_heads=Hq_eff,
+            )
+        else:
+            prim = make_chunk_bwd_dh_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+            )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
-                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
                 jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_DH_CACHE[key] = ffi
         return ffi
 
 
-def _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
-    use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
-    key = (B, S, Hv, Dq, Dv, BT, bool(use_decay), str(jnp.dtype(dtype)), use_sm100)
+def _get_chunk_bwd_dh_p1(B, S, Hv, Dq, Dv, BT, use_decay, dtype, super_chunks, *, Hq=None):
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if Hq is not None else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        super_chunks,
+    )
     with _LOCK:
-        cached = _CHUNK_BWD_INTRA_CACHE.get(key)
+        cached = _CHUNK_BWD_DH_P1_CACHE.get(key)
         if cached is not None:
             return cached
         NC = (S + BT - 1) // BT
         S_pad = NC * BT
-        factory = make_chunk_bwd_intra_sm100_tmem_prim_func if use_sm100 else make_chunk_bwd_intra_prim_func
-        prim = factory(
+        H_pad = NC * Dq
+        prim = make_chunk_bwd_dh_sm100_tmem_prim_func(
             batch=B,
             seq_len=S,
             num_value_heads=Hv,
@@ -440,29 +755,150 @@ def _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
             block_t=BT,
             use_decay=use_decay,
             dtype=dtype,
+            state_dtype=state_dtype,
+            super_chunks=super_chunks,
+            super_pass=1,
+            num_qk_heads=Hq_eff,
         )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
+                jax.ShapeDtypeStruct((B, Hv, super_chunks - 1, Dq, Dv), jnp.float32),
+            ),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _CHUNK_BWD_DH_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_chunk_bwd_dh_p2(B, S, Hv, Dq, Dv, BT, use_decay, dtype, super_chunks, *, Hq=None):
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if Hq is not None else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        super_chunks,
+    )
+    with _LOCK:
+        cached = _CHUNK_BWD_DH_P2_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (S + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * Dq
+        prim = make_chunk_bwd_dh_sm100_tmem_prim_func(
+            batch=B,
+            seq_len=S,
+            num_value_heads=Hv,
+            qk_head_dim=Dq,
+            v_head_dim=Dv,
+            block_t=BT,
+            use_decay=use_decay,
+            dtype=dtype,
+            state_dtype=state_dtype,
+            super_chunks=super_chunks,
+            super_pass=2,
+            num_qk_heads=Hq_eff,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), state_dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
+                jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
+            ),
+            input_output_aliases={6: 0, 7: 1},
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _CHUNK_BWD_DH_P2_CACHE[key] = ffi
+        return ffi
+
+
+def _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
+    use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
+    key = (
+        B,
+        S,
+        Hq_eff,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        bool(use_decay),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+        use_sm100,
+    )
+    with _LOCK:
+        cached = _CHUNK_BWD_INTRA_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (S + BT - 1) // BT
+        S_pad = NC * BT
+        if use_sm100:
+            prim = make_chunk_bwd_intra_sm100_tmem_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+                num_qk_heads=Hq_eff,
+            )
+        else:
+            prim = make_chunk_bwd_intra_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                use_decay=use_decay,
+                dtype=dtype,
+                state_dtype=state_dtype,
+            )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, S, Hv, Dv), dtype),
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), jnp.float32),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, BT), dtype),
+                jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), state_dtype),
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_INTRA_CACHE[key] = ffi
         return ffi
 
 
-def _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtype):
+def _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtype, *, Hq=None):
     use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
+    state_dtype = _state_store_dtype(dtype)
+    Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
     key = (
         B,
         S,
+        Hq_eff,
         Hv,
         Dq,
         Dv,
@@ -471,14 +907,78 @@ def _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dt
         bool(use_decay),
         bool(use_qk_l2norm),
         str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
         use_sm100,
     )
     with _LOCK:
         cached = _CHUNK_BWD_DQK_CACHE.get(key)
         if cached is not None:
             return cached
-        factory = make_chunk_bwd_dqk_sm100_tmem_prim_func if use_sm100 else make_chunk_bwd_dqk_prim_func
-        prim = factory(
+        if use_sm100:
+            prim = make_chunk_bwd_dqk_sm100_tmem_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                softmax_scale=float(scale),
+                use_decay=use_decay,
+                use_qk_l2norm=use_qk_l2norm,
+                dtype=dtype,
+                state_dtype=state_dtype,
+                num_qk_heads=Hq_eff,
+            )
+        else:
+            prim = make_chunk_bwd_dqk_prim_func(
+                batch=B,
+                seq_len=S,
+                num_value_heads=Hv,
+                qk_head_dim=Dq,
+                v_head_dim=Dv,
+                block_t=BT,
+                softmax_scale=float(scale),
+                use_decay=use_decay,
+                use_qk_l2norm=use_qk_l2norm,
+                dtype=dtype,
+                state_dtype=state_dtype,
+            )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, S, Hv, Dq), dtype),
+                jax.ShapeDtypeStruct((B, S, Hv, Dq), dtype),
+                jax.ShapeDtypeStruct((B, S, Hv), dtype),
+                jax.ShapeDtypeStruct((B, S, Hv), dtype),
+            ),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _CHUNK_BWD_DQK_CACHE[key] = ffi
+        return ffi
+
+
+def _get_chunk_bwd_fused_128(B, S, Hq, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtype):
+    state_dtype = _state_store_dtype(dtype)
+    key = (
+        B,
+        S,
+        Hq,
+        Hv,
+        Dq,
+        Dv,
+        BT,
+        round(float(scale), 8),
+        bool(use_decay),
+        bool(use_qk_l2norm),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(state_dtype)),
+    )
+    with _LOCK:
+        cached = _CHUNK_BWD_FUSED_128_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_chunk_bwd_fused_128_sm100_tmem_prim_func(
             batch=B,
             seq_len=S,
             num_value_heads=Hv,
@@ -489,19 +989,22 @@ def _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dt
             use_decay=use_decay,
             use_qk_l2norm=use_qk_l2norm,
             dtype=dtype,
+            state_dtype=state_dtype,
+            num_qk_heads=Hq,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, S, Hv, Dq), dtype),
                 jax.ShapeDtypeStruct((B, S, Hv, Dq), dtype),
+                jax.ShapeDtypeStruct((B, S, Hv, Dv), dtype),
                 jax.ShapeDtypeStruct((B, S, Hv), dtype),
                 jax.ShapeDtypeStruct((B, S, Hv), dtype),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=True),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
-        _CHUNK_BWD_DQK_CACHE[key] = ffi
+        _CHUNK_BWD_FUSED_128_CACHE[key] = ffi
         return ffi
 
 
@@ -558,26 +1061,54 @@ def _gdr_chunk_core(
 def _gdr_chunk_fwd(q, k, v, beta, decay_buf, initial_state, softmax_scale, use_decay, use_qk_l2norm, block_t):
     B, S, Hq, Dq = q.shape
     Hv, Dv = v.shape[2], v.shape[3]
+    NC = (S + block_t - 1) // block_t
+    use_sm100 = _can_use_sm100_tmem(block_t, Dq, Dv, q.dtype)
+    P = _pick_super_chunks(B, Hv, Dv, NC, use_sm100)
+
     prep = _get_wy_prep(B, S, Hq, Hv, Dq, Dv, block_t, softmax_scale, use_decay, use_qk_l2norm, q.dtype)
     W, U, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv = prep(q, k, v, beta, decay_buf)
-    rec = _get_state_rec(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype)
-    hf, prev_h, v_new_all = rec(W, U, K_hat, G_cs, initial_state)
-    out_fn = _get_chunk_out(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype)
+    if P >= 2:
+        rec_p1 = _get_state_rec_p1(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype, P, Hq=Hq)
+        b_out, prev_h_p1, v_new_p1 = rec_p1(W, U, K_hat, G_cs, initial_state)
+        if P >= 3:
+            mat_p1 = _get_state_mat_p1(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype, P, Hq=Hq)
+            m_all = mat_p1(W, K_hat, G_cs)
+            bridge_fwd = _get_state_bridge(B, Hv, Dq, Dv, P, False)
+            h_starts = bridge_fwd(m_all, b_out)
+        else:
+            m_all = None
+            h_starts = b_out
+        rec_p2 = _get_state_rec_p2(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype, P, Hq=Hq)
+        hf, prev_h, v_new_all = rec_p2(W, U, K_hat, G_cs, h_starts, prev_h_p1, v_new_p1)
+    else:
+        m_all = None
+        rec = _get_state_rec(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype, Hq=Hq)
+        hf, prev_h, v_new_all = rec(W, U, K_hat, G_cs, initial_state)
+    out_fn = _get_chunk_out(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype, Hq=Hq)
     o = out_fn(Q_hat, K_hat, G_cs, prev_h, v_new_all)
-    # Tag Stage 2 (sequential chunk state recurrence) and Stage 3 (chunk output
-    # GEMMs) BEFORE returning VJP residuals so selective remat policies
-    # (``save_attn_ssm_fwd`` / ``save_attn_ssm_moe_fwd``) let JAX DCE drop both
-    # stages from the backward remat body while recomputing only the parallel
-    # Stage 1 ``wy_prep`` (~1.50 GiB/layer vs ~2.51 GiB/layer at S=32K, Hv=32).
+    # Tag Stage 1 WY residuals (``gdr_fwd_wy``, excluding unused ``U``) plus
+    # Stage 2 (chunk state recurrence + optional super-chunk M matrices) and
+    # Stage 3 (chunk output GEMMs) BEFORE returning VJP residuals so selective
+    # remat policies let JAX DCE drop only the saved stages from the backward
+    # remat body.
+    W = jax.ad_checkpoint.checkpoint_name(W, "gdr_fwd_wy")
+    G_cs = jax.ad_checkpoint.checkpoint_name(G_cs, "gdr_fwd_wy")
+    T_mat = jax.ad_checkpoint.checkpoint_name(T_mat, "gdr_fwd_wy")
+    K_hat = jax.ad_checkpoint.checkpoint_name(K_hat, "gdr_fwd_wy")
+    Q_hat = jax.ad_checkpoint.checkpoint_name(Q_hat, "gdr_fwd_wy")
+    Q_inv = jax.ad_checkpoint.checkpoint_name(Q_inv, "gdr_fwd_wy")
+    K_inv = jax.ad_checkpoint.checkpoint_name(K_inv, "gdr_fwd_wy")
     o = jax.ad_checkpoint.checkpoint_name(o, "gdr_fwd_out")
     prev_h = jax.ad_checkpoint.checkpoint_name(prev_h, "gdr_fwd_prev_h")
     v_new_all = jax.ad_checkpoint.checkpoint_name(v_new_all, "gdr_fwd_v_new")
-    residual = (v, beta, W, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv, prev_h, v_new_all, Hq)
+    if m_all is not None:
+        m_all = jax.ad_checkpoint.checkpoint_name(m_all, "gdr_fwd_prev_h")
+    residual = (v, beta, W, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv, prev_h, v_new_all, m_all, Hq)
     return (o, hf), residual
 
 
 def _gdr_chunk_bwd(softmax_scale, use_decay, use_qk_l2norm, block_t, residual, g):
-    v, beta, W, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv, prev_h, v_new_all, Hq = residual
+    v, beta, W, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv, prev_h, v_new_all, m_all, Hq = residual
     g_o, g_hf = g
     B, S, Hv, Dv = v.shape
     Dq = K_hat.shape[-1]
@@ -585,32 +1116,66 @@ def _gdr_chunk_bwd(softmax_scale, use_decay, use_qk_l2norm, block_t, residual, g
     d_o = g_o.astype(dtype)
     d_hf = g_hf.astype(jnp.float32)
 
-    bwd_dh = _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, block_t, use_decay, dtype)
-    dH_all, dV_new_all, dh0 = bwd_dh(Q_hat, K_hat, W, G_cs, d_o, d_hf)
+    NC = (S + block_t - 1) // block_t
+    use_sm100 = _can_use_sm100_tmem(block_t, Dq, Dv, dtype)
+    P = _pick_super_chunks(B, Hv, Dv, NC, use_sm100)
+    if P >= 2:
+        dh_p1 = _get_chunk_bwd_dh_p1(B, S, Hv, Dq, Dv, block_t, use_decay, dtype, P, Hq=Hq)
+        dH_p1, dVn_p1, r_out = dh_p1(Q_hat, K_hat, W, G_cs, d_o, d_hf)
+        if P >= 3:
+            bridge_bwd = _get_state_bridge(B, Hv, Dq, Dv, P, True)
+            dh_starts = bridge_bwd(m_all, r_out)
+        else:
+            dh_starts = r_out
+        dh_p2 = _get_chunk_bwd_dh_p2(B, S, Hv, Dq, Dv, block_t, use_decay, dtype, P, Hq=Hq)
+        dH_all, dV_new_all, dh0 = dh_p2(Q_hat, K_hat, W, G_cs, d_o, dh_starts, dH_p1, dVn_p1)
+    else:
+        bwd_dh = _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, block_t, use_decay, dtype, Hq=Hq)
+        dH_all, dV_new_all, dh0 = bwd_dh(Q_hat, K_hat, W, G_cs, d_o, d_hf)
 
-    bwd_intra = _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, block_t, use_decay, dtype)
-    dv, dBeta_v, dQK_raw, dKK, dK_beta_g, dg_part1 = bwd_intra(
-        v, beta, Q_hat, K_hat, G_cs, T_mat, prev_h, dH_all, v_new_all, dV_new_all, d_o
-    )
+    if use_sm100 and (Dq == 128) and (Dv == 128) and (block_t == 64):
+        bwd_fused = _get_chunk_bwd_fused_128(
+            B, S, Hq, Hv, Dq, Dv, block_t, softmax_scale, use_decay, use_qk_l2norm, dtype
+        )
+        dq_exp, dk_exp, dv, dbeta, ddecay = bwd_fused(
+            v,
+            beta,
+            Q_hat,
+            K_hat,
+            Q_inv,
+            K_inv,
+            G_cs,
+            T_mat,
+            prev_h,
+            dH_all,
+            v_new_all,
+            dV_new_all,
+            d_o,
+        )
+    else:
+        bwd_intra = _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, block_t, use_decay, dtype, Hq=Hq)
+        dv, dBeta_v, dQK_raw, dKK, dK_beta_g, dg_part1 = bwd_intra(
+            v, beta, Q_hat, K_hat, G_cs, T_mat, prev_h, dH_all, v_new_all, dV_new_all, d_o
+        )
 
-    bwd_dqk = _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, block_t, softmax_scale, use_decay, use_qk_l2norm, dtype)
-    dq_exp, dk_exp, dbeta, ddecay = bwd_dqk(
-        beta,
-        Q_hat,
-        K_hat,
-        Q_inv,
-        K_inv,
-        G_cs,
-        prev_h,
-        dH_all,
-        v_new_all,
-        d_o,
-        dBeta_v,
-        dQK_raw,
-        dKK,
-        dK_beta_g,
-        dg_part1,
-    )
+        bwd_dqk = _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, block_t, softmax_scale, use_decay, use_qk_l2norm, dtype, Hq=Hq)
+        dq_exp, dk_exp, dbeta, ddecay = bwd_dqk(
+            beta,
+            Q_hat,
+            K_hat,
+            Q_inv,
+            K_inv,
+            G_cs,
+            prev_h,
+            dH_all,
+            v_new_all,
+            d_o,
+            dBeta_v,
+            dQK_raw,
+            dKK,
+            dK_beta_g,
+            dg_part1,
+        )
 
     if Hv != Hq:
         reduce_qk = _get_reduce_qk(B, S, Hq, Hv, Dq, dtype)

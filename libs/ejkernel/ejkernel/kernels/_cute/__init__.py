@@ -19,6 +19,7 @@ custom calls. Implementations are registered with the kernel registry
 under the "cute" platform.
 """
 
+from .blocksparse_attention import blocksparse_attention
 from .chunked_prefill_paged_decode import chunked_prefill_paged_decode
 from .flash_attention import flash_attention
 from .grouped_matmul import grouped_matmul
@@ -26,6 +27,7 @@ from .quantized_matmul import quantized_matmul
 from .unified_attention import unified_attention
 
 __all__ = [
+    "blocksparse_attention",
     "chunked_prefill_paged_decode",
     "flash_attention",
     "grouped_matmul",

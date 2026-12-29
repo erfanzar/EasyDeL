@@ -271,6 +271,44 @@ def test_moe_row_gather_sum_skip_negative_ignores_nan_row0(dtype, hidden, k):
     assert _max_abs(out_tl, out_xla) <= 1e-5
 
 
+@pytest.mark.parametrize("hidden", [2048, 2304, 2560, 2688, 3072])
+@pytest.mark.parametrize("k", [5, 6, 8, 10])
+def test_moe_row_gather_sum_skip_negative_large_tokens_and_boundary_nans(hidden, k):
+    """Full-row multi-tile (BV=128/160/192, HT=2, PRELOAD_K) skip_negative isolates NaN at row 0 & last row."""
+    rng = np.random.default_rng(_SEED + 777 + hidden + k)
+    tokens = 1024  # triggers full-row HT=2, rpc=2, PAIR_K + PRELOAD_K path
+    src_rows = tokens * k
+    y_np = rng.standard_normal((src_rows, hidden)).astype(np.float32)
+    y_np[0] = np.nan
+    y_np[-1] = np.nan
+    y = jnp.asarray(y_np, jnp.float32).astype(jnp.bfloat16)
+
+    # Live indices strictly inside [1, src_rows - 1) so only an unguarded clamp/load can touch NaNs.
+    idx_np = rng.integers(1, src_rows - 1, size=(tokens, k), dtype=np.int32)
+    dead = rng.uniform(size=(tokens, k)) < 0.45
+    dead[0, :] = True  # all-dead token must output exact 0.0
+    dead[1, :] = False  # all-live token
+    neg_sentinels = np.where((np.arange(k)[None, :] % 2) == 0, -1, -7).astype(np.int32)
+    idx_np = np.where(dead, neg_sentinels, idx_np).astype(np.int32)
+    idx_np[2, 0] = -1024
+    w_np = rng.uniform(0.1, 1.0, size=(tokens, k)).astype(np.float32)
+
+    idx = jnp.asarray(idx_np, jnp.int32)
+    w = jnp.asarray(w_np, jnp.float32)
+
+    tl, xla = _tl("moe_row_gather_sum"), _xla("moe_row_gather_sum")
+    out_tl = jax.jit(lambda a, i, ww: tl(a, i, ww, jnp.bfloat16, True))(y, idx, w)
+    out_xla = jax.jit(lambda a, i, ww: xla(a, i, ww, jnp.bfloat16, True))(y, idx, w)
+
+    assert out_tl.shape == (tokens, hidden) and out_tl.dtype == jnp.bfloat16
+    assert jnp.all(jnp.isfinite(out_tl.astype(jnp.float32)))
+    assert jnp.all(out_tl[0] == 0.0)
+    got = np.asarray(out_tl.astype(jnp.float32), np.float64)
+    ref = np.asarray(out_xla.astype(jnp.float32), np.float64)
+    ulp = 2.0**-7
+    assert np.all(np.abs(got - ref) <= ulp * np.abs(ref) + 1e-5)
+
+
 def test_moe_row_gather_public_ops_and_empty_inputs():
     """Public module ops dispatch cleanly on auto/tilelang/xla and handle 0-row / 0-token inputs."""
     rng = np.random.default_rng(_SEED + 900)

@@ -283,9 +283,15 @@ def make_fwd_sm100_tmem_prim_func(
         O: T.Tensor((B, NQ, H, D), ts),
         L: T.Tensor((B, H, NQ), accum_dtype),
     ):
-        with T.Kernel(H, num_q_blocks, B, threads=THR) as (by, bx_raw, bz):
-            T.use_swizzle(panel_size=16)
-            kv_head = by // G
+        # KV-head-outer CTA scheduling keeps all 148 B300 SMs on 1 KV head at a time
+        # (33.5 MiB K+V << 128 MiB L2 on Qwen3.5 D=256 G=8; lockstep G-head L2 sharing).
+        with T.Kernel(G * num_q_blocks, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+            if G == 1:
+                bx_raw = gx_raw
+                by = kv_head
+            else:
+                bx_raw = gx_raw // G
+                by = kv_head * G + (gx_raw - bx_raw * G)
             if reverse_q:
                 bx = num_q_blocks - 1 - bx_raw
             else:
@@ -522,7 +528,8 @@ def make_fwd_sm100_tmem_prim_func(
                             P_shared[i, j] = T.Cast(ts, p_val)
 
                 # Launch PV = P @ V on Blackwell tcgen05.mma before row-sum reduction
-                # so tensor-core execution overlaps with CUDA-core reduce_sum + l_local.
+                # and O_local rescaling so tensor-core execution overlaps with CUDA-core work
+                # and S_local is dead before PV_local allocation (zero register spilling).
                 if split_d:
                     T.gemm(P_shared, V0_shared, PV0_tmem, clear_accum=True, mbar=mbar_pv0[0])
                     T.gemm(P_shared, V1_shared, PV1_tmem, clear_accum=True, mbar=mbar_pv1[0])
@@ -846,7 +853,8 @@ def make_fwd_sm100_tmem_prim_func(
                                 P_shared[i, j] = T.Cast(ts, p_val)
 
                     # GEMM 2: launch PV = P @ V on Blackwell tcgen05.mma -> PV_tmem before
-                    # row-sum reduction so tensor-core MMA overlaps with CUDA-core reduce_sum + l_local.
+                    # row-sum reduction and O_local rescaling so tensor-core MMA overlaps
+                    # with CUDA-core work and S_local is dead before PV_local allocation.
                     if split_d:
                         T.gemm(P_shared, V0_shared, PV0_tmem, clear_accum=True, mbar=mbar_pv0[0])
                         T.gemm(P_shared, V1_shared, PV1_tmem, clear_accum=True, mbar=mbar_pv1[0])
@@ -2886,16 +2894,25 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
         dK_out: T.Tensor((B, NK, HK, D), accum_dtype),
         dV_out: T.Tensor((B, NK, HK, D), accum_dtype),
     ):
-        with T.Kernel(H, num_q_blocks, B, threads=THR) as (by, mx_raw, bz):
-            T.use_swizzle(panel_size=16)
-            kv_head = by // G
+        # KV-head-outer scheduling keeps all 148 B300 SMs on 1 KV head at a time
+        # (100.6 MiB K+V+dK_f32+dV_f32 < 128 MiB L2 vs 201.3 MiB L2 thrashing!).
+        with T.Kernel(G * num_q_blocks, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+            if G == 1:
+                mx_raw = gx_raw
+                g_local = 0
+                by = kv_head
+            else:
+                mx_raw = gx_raw // G
+                g_local = gx_raw - mx_raw * G
+                by = kv_head * G + g_local
             if reverse_q:
                 mx = num_q_blocks - 1 - mx_raw
             else:
                 mx = mx_raw
             q_base = mx * BM
 
-            # 2D SMEM tiles only (all >= 16 KiB, strict 1024B multiples; total 208 KiB <= 208 KiB)
+            # 2D SMEM tiles only (all >= 16 KiB, strict 1024B multiples; merged live SMEM 192 KiB <= 208 KiB
+            # since P_shared + dS_shared (32 KiB) have disjoint liveness from V0_shared + V1_shared (32 KiB)).
             Q0_shared = T.alloc_shared((BM, D0), ts)
             Q1_shared = T.alloc_shared((BM, D0), ts)
             dO0_shared = T.alloc_shared((BM, D0), ts)
@@ -2904,7 +2921,8 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
             K1_shared = T.alloc_shared((BN, D0), ts)
             V0_shared = T.alloc_shared((BN, D0), ts)
             V1_shared = T.alloc_shared((BN, D0), ts)
-            P_dS_shared = T.alloc_shared((BM, BN), ts)
+            P_shared = T.alloc_shared((BM, BN), ts)
+            dS_shared = T.alloc_shared((BM, BN), ts)
 
             # Blackwell 128-row TMEM accumulators (128-col first; 384 cols <= 512)
             # S_tmem & dP_tmem are reused across S/dP, dV0^T/dV1^T, and dK0^T/dK1^T.
@@ -2944,12 +2962,11 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
             p_dk1 = T.alloc_var("int32")
             p_dk1 = 0
 
-            # Register fragments: 82 regs/thr in loop, 64 regs/thr in epilogue -> zero spills
+            # Register fragments: 66 regs/thr in loop, 64 regs/thr in epilogue -> zero spills
             L_tile = T.alloc_fragment((BM,), accum_dtype)
             D_tile = T.alloc_fragment((BM,), accum_dtype)
             S_local = T.alloc_fragment((BM, BN), accum_dtype)
             dP_local = T.alloc_fragment((BM, BN), accum_dtype)
-            dS_local = T.alloc_fragment((BM, BN), ts)
             dQ_local = T.alloc_fragment((BM, D0), accum_dtype)
 
             if nq_aligned:
@@ -2998,11 +3015,18 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
                 loop_count = T.max(1, T.ceildiv(k_hi, BN))
 
             for k_step in T.serial(loop_count):
-                # Collision-free L2-local stagger across all concurrent (by, mx) CTAs
-                if G == 1:
-                    k_step_s = (k_step + mx) % loop_count
+                # Collision-free L2-local traversal across all 148 concurrent SMs
+                # (stride 37 is coprime to 2 and > 2*18 concurrent Q-blocks, eliminating atomic hotspots).
+                if causal:
+                    if G == 1:
+                        k_step_s = loop_count - 1 - k_step
+                    else:
+                        k_step_s = (loop_count - 1 - k_step + g_local * 37) % loop_count
                 else:
-                    k_step_s = (k_step + (by - kv_head * G) * 13 + mx) % loop_count
+                    if G == 1:
+                        k_step_s = (k_step + mx) % loop_count
+                    else:
+                        k_step_s = (k_step + g_local * 37 + mx) % loop_count
                 if use_window:
                     k_base = (k_tile_start + k_step_s) * BN
                 else:
@@ -3042,8 +3066,8 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
                 p_dp0 = p_dp0 ^ 1
                 T.mbarrier_wait_parity(mbar_dp1[0], p_dp1)
                 p_dp1 = p_dp1 ^ 1
-                T.sync_threads()
                 T.copy(dP_tmem, dP_local)
+                T.sync_threads()
 
                 if causal:
                     diag_thresh = q_base + causal_offset - k_base
@@ -3161,36 +3185,32 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
                             dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
 
                     for i, j in T.Parallel(BM, BN):
-                        P_dS_shared[i, j] = T.Cast(ts, S_local[i, j])
-                        dS_local[i, j] = T.Cast(ts, dP_local[i, j])
+                        P_shared[i, j] = T.Cast(ts, S_local[i, j])
+                        dS_shared[i, j] = T.Cast(ts, dP_local[i, j])
                 else:
                     for i, j in T.Parallel(BM, BN):
                         p_val = T.exp2(S_local[i, j] * scale_log2e - L_tile[i])
-                        P_dS_shared[i, j] = T.Cast(ts, p_val)
-                        dS_local[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]))
+                        P_shared[i, j] = T.Cast(ts, p_val)
+                        dS_shared[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]))
                 T.sync_threads()
 
-                # GEMM 3a & 3b: dV0^T = dO0^T @ P -> S_tmem, dV1^T = dO1^T @ P -> dP_tmem
-                T.tcgen05_gemm(dO0_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv0[0])
-                T.tcgen05_gemm(dO1_shared, P_dS_shared, dP_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv1[0])
+                # Unbroken 4-GEMM burst: dV0^T/dV1^T -> S_tmem/dP_tmem AND dQ0/dQ1 -> dQ0_tmem/dQ1_tmem!
+                T.tcgen05_gemm(dO0_shared, P_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv0[0])
+                T.tcgen05_gemm(dO1_shared, P_shared, dP_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv1[0])
+                T.tcgen05_gemm(dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
+                T.tcgen05_gemm(dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
+
+                # Drain dV0/dV1 while dQ0/dQ1 execute on tensor cores, then immediately launch dK0^T/dK1^T
                 T.mbarrier_wait_parity(mbar_dv0[0], p_dv0)
                 p_dv0 = p_dv0 ^ 1
                 T.copy(S_tmem, S_local)
                 T.mbarrier_wait_parity(mbar_dv1[0], p_dv1)
                 p_dv1 = p_dv1 ^ 1
-                T.sync_threads()
                 T.copy(dP_tmem, dP_local)
-
-                # Overwrite P_dS_shared with dS now that dV0/dV1 finished reading P
-                for i, j in T.Parallel(BM, BN):
-                    P_dS_shared[i, j] = dS_local[i, j]
                 T.sync_threads()
 
-                # GEMM 4a/4b & 5a/5b back-to-back: dQ0/dQ1 persistent in TMEM, dK0^T/dK1^T -> S_tmem/dP_tmem
-                T.tcgen05_gemm(P_dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
-                T.tcgen05_gemm(P_dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
-                T.tcgen05_gemm(Q0_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk0[0])
-                T.tcgen05_gemm(Q1_shared, P_dS_shared, dP_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk1[0])
+                T.tcgen05_gemm(Q0_shared, dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk0[0])
+                T.tcgen05_gemm(Q1_shared, dS_shared, dP_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk1[0])
 
                 # Overlap coalesced 128B dV L2 atomics with dQ0/dQ1/dK0/dK1 tensor-core execution
                 if nk_aligned:
@@ -3213,8 +3233,8 @@ def make_bwd_fused_qstat_dqdkv_d256_sm100_tmem_prim_func(
                 T.copy(S_tmem, S_local)
                 T.mbarrier_wait_parity(mbar_dk1[0], p_dk1)
                 p_dk1 = p_dk1 ^ 1
-                T.sync_threads()
                 T.copy(dP_tmem, dP_local)
+                T.sync_threads()
 
                 # Coalesced 128B fire-and-forget dK L2 atomics (overlaps with next iter's K/V load)
                 if nk_aligned:

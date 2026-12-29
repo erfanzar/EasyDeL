@@ -75,7 +75,14 @@ from ._kernel import (
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
-_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
+# SSM-2 chunked kernels use explicit T.serial loops (never T.Pipelined) and explicit
+# tcgen05 mbarriers; disable ProducerConsumerWarpSpecialized to prevent TileLang 0.1.9
+# from injecting warp-specialized mbarrier waits around TMA-fallback T.copy sites.
+_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.enable_fast_math": True,
+    "tl.disable_warp_specialized": True,
+}
+_NO_WS_PASS_CONFIGS: dict[str, bool] = {"tl.disable_warp_specialized": True}
 _DEFAULT_CHUNK_SIZE: int = 64
 _LARGE_SEQ_CHUNK_SIZE: int = 128
 _LARGE_SEQ_THRESHOLD: int = 256
@@ -145,11 +152,11 @@ def _get_smem_budget_bytes() -> int:
     return _SMEM_BUDGET_SMALL_GPU_BYTES
 
 
-def _pass_configs_for_dtype(dtype) -> dict[str, bool] | None:
-    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32``) for fp16/bf16."""
+def _pass_configs_for_dtype(dtype) -> dict[str, bool]:
+    """Enable fast-math SFU ``ex2.approx.ftz.f32`` for fp16/bf16 and disable warp specialization."""
     if jnp.dtype(dtype) in _LOW_PREC_DTYPES:
         return _FAST_MATH_PASS_CONFIGS
-    return None
+    return _NO_WS_PASS_CONFIGS
 
 
 def _state_store_dtype(dtype):
@@ -240,11 +247,12 @@ def _get_decode_fwd_ffi(B, H, G, P, N, dtype, has_segment_ids: bool = False):
         return ffi
 
 
-def _get_chunk_states_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = False):
+def _get_chunk_states_ffi(B, S, H, G, P, N, L, dtype, state_dtype=None, has_segment_ids: bool = False):
     NC = math.ceil(S / L)
     has_seg = bool(has_segment_ids)
+    st_dtype = _state_store_dtype(dtype) if state_dtype is None else jnp.dtype(state_dtype)
     use_sm100 = _can_use_sm100_tmem(L, P, N, dtype)
-    key = (B, S, H, G, P, N, L, str(jnp.dtype(dtype)), has_seg, use_sm100)
+    key = (B, S, H, G, P, N, L, str(jnp.dtype(dtype)), str(st_dtype), has_seg, use_sm100)
     with _LOCK:
         cached = _CHUNK_STATES_CACHE.get(key)
         if cached is not None:
@@ -259,6 +267,7 @@ def _get_chunk_states_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = Fa
                 ssm_state_size=N,
                 chunk_size=L,
                 dtype=dtype,
+                state_dtype=st_dtype,
                 has_segment_ids=has_seg,
             )
         else:
@@ -271,11 +280,12 @@ def _get_chunk_states_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = Fa
                 ssm_state_size=N,
                 chunk_size=L,
                 dtype=dtype,
+                state_dtype=st_dtype,
                 has_segment_ids=has_seg,
             )
         out_specs = (
             jax.ShapeDtypeStruct((B, H, NC, L), jnp.float32),
-            jax.ShapeDtypeStruct((B, H, NC, P, N), jnp.float32),
+            jax.ShapeDtypeStruct((B, H, NC, P, N), st_dtype),
         )
         if has_seg:
             out_specs = (*out_specs, jax.ShapeDtypeStruct((B, NC), jnp.int32))
@@ -317,7 +327,7 @@ def _get_state_passing_ffi(B, S, H, P, N, L, state_dtype=jnp.float32, has_segmen
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=out_specs,
-            input_output_aliases={0: 0} if st_dtype == jnp.dtype(jnp.float32) else None,
+            input_output_aliases={0: 0},
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _STATE_PASS_CACHE[key] = ffi
@@ -369,11 +379,12 @@ def _get_chunk_output_ffi(B, S, H, G, P, N, L, dtype, state_dtype=jnp.float32, h
         return ffi
 
 
-def _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = False):
+def _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, dtype, state_dtype=None, has_segment_ids: bool = False):
     NC = math.ceil(S / L)
     has_seg = bool(has_segment_ids)
+    st_dtype = _state_store_dtype(dtype) if state_dtype is None else jnp.dtype(state_dtype)
     use_sm100 = _can_use_sm100_tmem(L, P, N, dtype)
-    key = (B, S, H, G, P, N, L, str(jnp.dtype(dtype)), has_seg, use_sm100)
+    key = (B, S, H, G, P, N, L, str(jnp.dtype(dtype)), str(st_dtype), has_seg, use_sm100)
     with _LOCK:
         cached = _BWD_DH_OUT_CACHE.get(key)
         if cached is not None:
@@ -388,6 +399,7 @@ def _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = Fals
                 ssm_state_size=N,
                 chunk_size=L,
                 dtype=dtype,
+                state_dtype=st_dtype,
                 has_segment_ids=has_seg,
             )
         else:
@@ -400,11 +412,12 @@ def _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, dtype, has_segment_ids: bool = Fals
                 ssm_state_size=N,
                 chunk_size=L,
                 dtype=dtype,
+                state_dtype=st_dtype,
                 has_segment_ids=has_seg,
             )
         ffi = build_tilelang_call(
             prim,
-            output_shape_dtype=jax.ShapeDtypeStruct((B, H, NC, P, N), jnp.float32),
+            output_shape_dtype=jax.ShapeDtypeStruct((B, H, NC, P, N), st_dtype),
             pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
@@ -437,7 +450,7 @@ def _get_bwd_state_passing_ffi(B, S, H, P, N, L, state_dtype=jnp.float32, has_se
                 jax.ShapeDtypeStruct((B, H, NC, P, N), st_dtype),
                 jax.ShapeDtypeStruct((B, H, P, N), jnp.float32),
             ),
-            input_output_aliases={0: 0} if st_dtype == jnp.dtype(jnp.float32) else None,
+            input_output_aliases={0: 0},
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_STATE_PASS_CACHE[key] = ffi
@@ -799,7 +812,9 @@ def _run_chunked_fwd(x, A_f32, Bp_ts, C_ts, D_f32, dt_f32, initial_state, chunk_
     L = int(chunk_size)
     st_dtype = _state_store_dtype(x.dtype)
 
-    dA_cumsum, states = _get_chunk_states_ffi(B, S, H, G, P, N, L, x.dtype)(x, A_f32, Bp_ts, dt_f32)
+    dA_cumsum, states = _get_chunk_states_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(
+        x, A_f32, Bp_ts, dt_f32
+    )
     prev_states, hf = _get_state_passing_ffi(B, S, H, P, N, L, state_dtype=st_dtype)(states, dA_cumsum, initial_state)
     y = _get_chunk_output_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(
         x,
@@ -821,7 +836,9 @@ def _run_chunked_fwd_seg(x, A_f32, Bp_ts, C_ts, D_f32, dt_f32, initial_state, se
     L = int(chunk_size)
     st_dtype = _state_store_dtype(x.dtype)
 
-    dA_cumsum, states, chunk_flags = _get_chunk_states_ffi(B, S, H, G, P, N, L, x.dtype, has_segment_ids=True)(
+    dA_cumsum, states, chunk_flags = _get_chunk_states_ffi(
+        B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype, has_segment_ids=True
+    )(
         x,
         A_f32,
         Bp_ts,
@@ -939,7 +956,7 @@ def _ssm2_bwd(chunk_size: int, residual, g):
         dY_ts = g_y.astype(x.dtype)
         dHf_f32 = g_hf.astype(jnp.float32)
 
-        dH_out = _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, x.dtype)(dY_ts, C_ts, dA_cumsum)
+        dH_out = _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(dY_ts, C_ts, dA_cumsum)
         dZ, dH0 = _get_bwd_state_passing_ffi(B, S, H, P, N, L, state_dtype=st_dtype)(dH_out, dA_cumsum, dHf_f32)
         bc_out_dtype = Bp.dtype if Bp.dtype == C.dtype else jnp.float32
         dBp, dC, ds1, dS_inter = _get_bwd_db_dc_ffi(
@@ -1136,7 +1153,7 @@ def _ssm2_seg_bwd(chunk_size: int, residual, g):
         dY_ts = g_y.astype(x.dtype)
         dHf_f32 = g_hf.astype(jnp.float32)
 
-        dH_out = _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, x.dtype, has_segment_ids=True)(
+        dH_out = _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype, has_segment_ids=True)(
             dY_ts,
             C_ts,
             dA_cumsum,

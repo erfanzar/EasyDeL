@@ -997,6 +997,10 @@ def make_causal_conv1d_fwd_vec_stream_prim_func(
     # conv_state is supplied with lower-precision x.
     xh_ts = x_ts if ((not has_state) or (st_ts == x_ts)) else accum
     xh_matches_x = xh_ts == x_ts
+    # Pre-cast weights and bias to FP32 once in prologue for W <= 4 to eliminate per-step casts.
+    w_reg_ts = accum if W <= 4 else w_ts
+    b_reg_ts = accum if W <= 4 else b_ts
+    use_w4_quad = (W == 4) and xh_matches_x
 
     B_LEN = D if has_bias else 1
     ST_B = B if has_state else 1
@@ -1027,30 +1031,30 @@ def make_causal_conv1d_fwd_vec_stream_prim_func(
             tid = T.get_thread_binding(0)
             c_base = cx * BC + tid * VEC
 
-            w_l0 = T.alloc_local((VEC,), w_ts)
+            w_l0 = T.alloc_local((VEC,), w_reg_ts)
             if has_l1:
-                w_l1 = T.alloc_local((VEC,), w_ts)
+                w_l1 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l1 = T.alloc_local((VEC,), xh_ts)
             if has_l2:
-                w_l2 = T.alloc_local((VEC,), w_ts)
+                w_l2 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l2 = T.alloc_local((VEC,), xh_ts)
             if has_l3:
-                w_l3 = T.alloc_local((VEC,), w_ts)
+                w_l3 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l3 = T.alloc_local((VEC,), xh_ts)
             if has_l4:
-                w_l4 = T.alloc_local((VEC,), w_ts)
+                w_l4 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l4 = T.alloc_local((VEC,), xh_ts)
             if has_l5:
-                w_l5 = T.alloc_local((VEC,), w_ts)
+                w_l5 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l5 = T.alloc_local((VEC,), xh_ts)
             if has_l6:
-                w_l6 = T.alloc_local((VEC,), w_ts)
+                w_l6 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l6 = T.alloc_local((VEC,), xh_ts)
             if has_l7:
-                w_l7 = T.alloc_local((VEC,), w_ts)
+                w_l7 = T.alloc_local((VEC,), w_reg_ts)
                 xh_l7 = T.alloc_local((VEC,), xh_ts)
             if has_bias:
-                b_reg = T.alloc_local((VEC,), b_ts)
+                b_reg = T.alloc_local((VEC,), b_reg_ts)
 
             x0_loc = T.alloc_local((VEC,), x_ts)
             x1_loc = T.alloc_local((VEC,), x_ts)
@@ -1060,6 +1064,10 @@ def make_causal_conv1d_fwd_vec_stream_prim_func(
             if MAX_LAG > 0:
                 x_seed_loc = T.alloc_local((VEC,), xh_ts)
             y_loc = T.alloc_local((VEC,), x_ts)
+            if use_w4_quad:
+                y1_loc = T.alloc_local((VEC,), x_ts)
+                y2_loc = T.alloc_local((VEC,), x_ts)
+                y3_loc = T.alloc_local((VEC,), x_ts)
 
             if has_seg:
                 if has_l1:
@@ -1093,30 +1101,30 @@ def make_causal_conv1d_fwd_vec_stream_prim_func(
             with T.If((c_base < D) & (s_len > 0)):
                 with T.Then():
                     for u in T.unroll(VEC):
-                        w_l0[u] = Weight[c_base + u, W - 1]
+                        w_l0[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 1])
                         if has_l1:
-                            w_l1[u] = Weight[c_base + u, W - 2]
+                            w_l1[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 2])
                             xh_l1[u] = T.Cast(xh_ts, 0.0)
                         if has_l2:
-                            w_l2[u] = Weight[c_base + u, W - 3]
+                            w_l2[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 3])
                             xh_l2[u] = T.Cast(xh_ts, 0.0)
                         if has_l3:
-                            w_l3[u] = Weight[c_base + u, W - 4]
+                            w_l3[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 4])
                             xh_l3[u] = T.Cast(xh_ts, 0.0)
                         if has_l4:
-                            w_l4[u] = Weight[c_base + u, W - 5]
+                            w_l4[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 5])
                             xh_l4[u] = T.Cast(xh_ts, 0.0)
                         if has_l5:
-                            w_l5[u] = Weight[c_base + u, W - 6]
+                            w_l5[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 6])
                             xh_l5[u] = T.Cast(xh_ts, 0.0)
                         if has_l6:
-                            w_l6[u] = Weight[c_base + u, W - 7]
+                            w_l6[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 7])
                             xh_l6[u] = T.Cast(xh_ts, 0.0)
                         if has_l7:
-                            w_l7[u] = Weight[c_base + u, W - 8]
+                            w_l7[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 8])
                             xh_l7[u] = T.Cast(xh_ts, 0.0)
                         if has_bias:
-                            b_reg[u] = Bias[c_base + u]
+                            b_reg[u] = T.Cast(b_reg_ts, Bias[c_base + u])
 
                     if has_seg:
                         first_seg = SegIds[b, 0]
@@ -1217,142 +1225,235 @@ def make_causal_conv1d_fwd_vec_stream_prim_func(
                             seg2 = SegIds[b, t_base + 2]
                             seg3 = SegIds[b, t_base + 3]
 
-                        for q_step in T.unroll(4):
-                            if q_step == 0:
-                                for u in T.unroll(VEC):
-                                    x_cur_loc[u] = x0_loc[u]
-                                if has_seg:
-                                    cur_seg = seg0
-                            if q_step == 1:
-                                for u in T.unroll(VEC):
-                                    x_cur_loc[u] = x1_loc[u]
-                                if has_seg:
-                                    cur_seg = seg1
-                            if q_step == 2:
-                                for u in T.unroll(VEC):
-                                    x_cur_loc[u] = x2_loc[u]
-                                if has_seg:
-                                    cur_seg = seg2
-                            if q_step == 3:
-                                for u in T.unroll(VEC):
-                                    x_cur_loc[u] = x3_loc[u]
-                                if has_seg:
-                                    cur_seg = seg3
-
+                        if use_w4_quad:
                             for u in T.unroll(VEC):
                                 if has_bias:
-                                    z_v = T.Cast(accum, b_reg[u])
+                                    bv = b_reg[u]
                                 else:
-                                    z_v = 0.0
+                                    bv = 0.0
+                                w0 = w_l0[u]
+                                w1 = w_l1[u]
+                                w2 = w_l2[u]
+                                w3 = w_l3[u]
+                                xm3 = T.Cast(accum, xh_l3[u])
+                                xm2 = T.Cast(accum, xh_l2[u])
+                                xm1 = T.Cast(accum, xh_l1[u])
+                                x0v = T.Cast(accum, x0_loc[u])
+                                x1v = T.Cast(accum, x1_loc[u])
+                                x2v = T.Cast(accum, x2_loc[u])
+                                x3v = T.Cast(accum, x3_loc[u])
+
                                 if has_seg:
-                                    z_v = z_v + T.if_then_else(
-                                        cur_seg >= 0,
-                                        T.Cast(accum, x_cur_loc[u]) * T.Cast(accum, w_l0[u]),
-                                        0.0,
+                                    z0 = (
+                                        bv
+                                        + T.if_then_else(seg0 >= 0, x0v * w0, 0.0)
+                                        + T.if_then_else((seg0 >= 0) & (sh_l1 == seg0), xm1 * w1, 0.0)
+                                        + T.if_then_else((seg0 >= 0) & (sh_l2 == seg0), xm2 * w2, 0.0)
+                                        + T.if_then_else((seg0 >= 0) & (sh_l3 == seg0), xm3 * w3, 0.0)
                                     )
-                                    if has_l1:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l1 == cur_seg),
-                                            T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u]),
-                                            0.0,
-                                        )
-                                    if has_l2:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l2 == cur_seg),
-                                            T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u]),
-                                            0.0,
-                                        )
-                                    if has_l3:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l3 == cur_seg),
-                                            T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u]),
-                                            0.0,
-                                        )
-                                    if has_l4:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l4 == cur_seg),
-                                            T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u]),
-                                            0.0,
-                                        )
-                                    if has_l5:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l5 == cur_seg),
-                                            T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u]),
-                                            0.0,
-                                        )
-                                    if has_l6:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l6 == cur_seg),
-                                            T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u]),
-                                            0.0,
-                                        )
-                                    if has_l7:
-                                        z_v = z_v + T.if_then_else(
-                                            (cur_seg >= 0) & (sh_l7 == cur_seg),
-                                            T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u]),
-                                            0.0,
-                                        )
+                                    z1 = (
+                                        bv
+                                        + T.if_then_else(seg1 >= 0, x1v * w0, 0.0)
+                                        + T.if_then_else((seg1 >= 0) & (seg0 == seg1), x0v * w1, 0.0)
+                                        + T.if_then_else((seg1 >= 0) & (sh_l1 == seg1), xm1 * w2, 0.0)
+                                        + T.if_then_else((seg1 >= 0) & (sh_l2 == seg1), xm2 * w3, 0.0)
+                                    )
+                                    z2 = (
+                                        bv
+                                        + T.if_then_else(seg2 >= 0, x2v * w0, 0.0)
+                                        + T.if_then_else((seg2 >= 0) & (seg1 == seg2), x1v * w1, 0.0)
+                                        + T.if_then_else((seg2 >= 0) & (seg0 == seg2), x0v * w2, 0.0)
+                                        + T.if_then_else((seg2 >= 0) & (sh_l1 == seg2), xm1 * w3, 0.0)
+                                    )
+                                    z3 = (
+                                        bv
+                                        + T.if_then_else(seg3 >= 0, x3v * w0, 0.0)
+                                        + T.if_then_else((seg3 >= 0) & (seg2 == seg3), x2v * w1, 0.0)
+                                        + T.if_then_else((seg3 >= 0) & (seg1 == seg3), x1v * w2, 0.0)
+                                        + T.if_then_else((seg3 >= 0) & (seg0 == seg3), x0v * w3, 0.0)
+                                    )
                                 else:
-                                    z_v = z_v + T.Cast(accum, x_cur_loc[u]) * T.Cast(accum, w_l0[u])
-                                    if has_l1:
-                                        z_v = z_v + T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u])
-                                    if has_l2:
-                                        z_v = z_v + T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u])
-                                    if has_l3:
-                                        z_v = z_v + T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u])
-                                    if has_l4:
-                                        z_v = z_v + T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u])
-                                    if has_l5:
-                                        z_v = z_v + T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u])
-                                    if has_l6:
-                                        z_v = z_v + T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u])
-                                    if has_l7:
-                                        z_v = z_v + T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u])
+                                    z0 = bv + x0v * w0 + xm1 * w1 + xm2 * w2 + xm3 * w3
+                                    z1 = bv + x1v * w0 + x0v * w1 + xm1 * w2 + xm2 * w3
+                                    z2 = bv + x2v * w0 + x1v * w1 + x0v * w2 + xm1 * w3
+                                    z3 = bv + x3v * w0 + x2v * w1 + x1v * w2 + x0v * w3
 
                                 if use_silu:
-                                    v_act = z_v / (1.0 + T.exp2(-z_v * _LOG2E))
+                                    a0 = z0 / (1.0 + T.exp2(-z0 * _LOG2E))
+                                    a1 = z1 / (1.0 + T.exp2(-z1 * _LOG2E))
+                                    a2 = z2 / (1.0 + T.exp2(-z2 * _LOG2E))
+                                    a3 = z3 / (1.0 + T.exp2(-z3 * _LOG2E))
                                 else:
-                                    v_act = z_v
-                                if has_seg:
-                                    v_act = T.if_then_else(cur_seg >= 0, v_act, 0.0)
-                                y_loc[u] = T.Cast(x_ts, v_act)
+                                    a0 = z0
+                                    a1 = z1
+                                    a2 = z2
+                                    a3 = z3
 
-                                if has_l7:
-                                    xh_l7[u] = xh_l6[u]
-                                if has_l6:
-                                    xh_l6[u] = xh_l5[u]
-                                if has_l5:
-                                    xh_l5[u] = xh_l4[u]
-                                if has_l4:
-                                    xh_l4[u] = xh_l3[u]
-                                if has_l3:
-                                    xh_l3[u] = xh_l2[u]
-                                if has_l2:
-                                    xh_l2[u] = xh_l1[u]
-                                if has_l1:
-                                    if xh_matches_x:
-                                        xh_l1[u] = x_cur_loc[u]
-                                    else:
-                                        xh_l1[u] = T.Cast(xh_ts, x_cur_loc[u])
+                                if has_seg:
+                                    a0 = T.if_then_else(seg0 >= 0, a0, 0.0)
+                                    a1 = T.if_then_else(seg1 >= 0, a1, 0.0)
+                                    a2 = T.if_then_else(seg2 >= 0, a2, 0.0)
+                                    a3 = T.if_then_else(seg3 >= 0, a3, 0.0)
+
+                                y_loc[u] = T.Cast(x_ts, a0)
+                                y1_loc[u] = T.Cast(x_ts, a1)
+                                y2_loc[u] = T.Cast(x_ts, a2)
+                                y3_loc[u] = T.Cast(x_ts, a3)
+
+                                xh_l3[u] = x1_loc[u]
+                                xh_l2[u] = x2_loc[u]
+                                xh_l1[u] = x3_loc[u]
 
                             if has_seg:
-                                if has_l7:
-                                    sh_l7 = sh_l6
-                                if has_l6:
-                                    sh_l6 = sh_l5
-                                if has_l5:
-                                    sh_l5 = sh_l4
-                                if has_l4:
-                                    sh_l4 = sh_l3
-                                if has_l3:
-                                    sh_l3 = sh_l2
-                                if has_l2:
-                                    sh_l2 = sh_l1
-                                if has_l1:
-                                    sh_l1 = cur_seg
+                                sh_l3 = seg1
+                                sh_l2 = seg2
+                                sh_l1 = seg3
 
                             for u in T.vectorized(VEC):
-                                Out[b, t_base + q_step, c_base + u] = y_loc[u]
+                                Out[b, t_base, c_base + u] = y_loc[u]
+                            for u in T.vectorized(VEC):
+                                Out[b, t_base + 1, c_base + u] = y1_loc[u]
+                            for u in T.vectorized(VEC):
+                                Out[b, t_base + 2, c_base + u] = y2_loc[u]
+                            for u in T.vectorized(VEC):
+                                Out[b, t_base + 3, c_base + u] = y3_loc[u]
+                        else:
+                            for q_step in T.unroll(4):
+                                if q_step == 0:
+                                    for u in T.unroll(VEC):
+                                        x_cur_loc[u] = x0_loc[u]
+                                    if has_seg:
+                                        cur_seg = seg0
+                                if q_step == 1:
+                                    for u in T.unroll(VEC):
+                                        x_cur_loc[u] = x1_loc[u]
+                                    if has_seg:
+                                        cur_seg = seg1
+                                if q_step == 2:
+                                    for u in T.unroll(VEC):
+                                        x_cur_loc[u] = x2_loc[u]
+                                    if has_seg:
+                                        cur_seg = seg2
+                                if q_step == 3:
+                                    for u in T.unroll(VEC):
+                                        x_cur_loc[u] = x3_loc[u]
+                                    if has_seg:
+                                        cur_seg = seg3
+
+                                for u in T.unroll(VEC):
+                                    if has_bias:
+                                        z_v = T.Cast(accum, b_reg[u])
+                                    else:
+                                        z_v = 0.0
+                                    if has_seg:
+                                        z_v = z_v + T.if_then_else(
+                                            cur_seg >= 0,
+                                            T.Cast(accum, x_cur_loc[u]) * T.Cast(accum, w_l0[u]),
+                                            0.0,
+                                        )
+                                        if has_l1:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l1 == cur_seg),
+                                                T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u]),
+                                                0.0,
+                                            )
+                                        if has_l2:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l2 == cur_seg),
+                                                T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u]),
+                                                0.0,
+                                            )
+                                        if has_l3:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l3 == cur_seg),
+                                                T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u]),
+                                                0.0,
+                                            )
+                                        if has_l4:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l4 == cur_seg),
+                                                T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u]),
+                                                0.0,
+                                            )
+                                        if has_l5:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l5 == cur_seg),
+                                                T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u]),
+                                                0.0,
+                                            )
+                                        if has_l6:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l6 == cur_seg),
+                                                T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u]),
+                                                0.0,
+                                            )
+                                        if has_l7:
+                                            z_v = z_v + T.if_then_else(
+                                                (cur_seg >= 0) & (sh_l7 == cur_seg),
+                                                T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u]),
+                                                0.0,
+                                            )
+                                    else:
+                                        z_v = z_v + T.Cast(accum, x_cur_loc[u]) * T.Cast(accum, w_l0[u])
+                                        if has_l1:
+                                            z_v = z_v + T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u])
+                                        if has_l2:
+                                            z_v = z_v + T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u])
+                                        if has_l3:
+                                            z_v = z_v + T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u])
+                                        if has_l4:
+                                            z_v = z_v + T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u])
+                                        if has_l5:
+                                            z_v = z_v + T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u])
+                                        if has_l6:
+                                            z_v = z_v + T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u])
+                                        if has_l7:
+                                            z_v = z_v + T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u])
+
+                                    if use_silu:
+                                        v_act = z_v / (1.0 + T.exp2(-z_v * _LOG2E))
+                                    else:
+                                        v_act = z_v
+                                    if has_seg:
+                                        v_act = T.if_then_else(cur_seg >= 0, v_act, 0.0)
+                                    y_loc[u] = T.Cast(x_ts, v_act)
+
+                                    if has_l7:
+                                        xh_l7[u] = xh_l6[u]
+                                    if has_l6:
+                                        xh_l6[u] = xh_l5[u]
+                                    if has_l5:
+                                        xh_l5[u] = xh_l4[u]
+                                    if has_l4:
+                                        xh_l4[u] = xh_l3[u]
+                                    if has_l3:
+                                        xh_l3[u] = xh_l2[u]
+                                    if has_l2:
+                                        xh_l2[u] = xh_l1[u]
+                                    if has_l1:
+                                        if xh_matches_x:
+                                            xh_l1[u] = x_cur_loc[u]
+                                        else:
+                                            xh_l1[u] = T.Cast(xh_ts, x_cur_loc[u])
+
+                                if has_seg:
+                                    if has_l7:
+                                        sh_l7 = sh_l6
+                                    if has_l6:
+                                        sh_l6 = sh_l5
+                                    if has_l5:
+                                        sh_l5 = sh_l4
+                                    if has_l4:
+                                        sh_l4 = sh_l3
+                                    if has_l3:
+                                        sh_l3 = sh_l2
+                                    if has_l2:
+                                        sh_l2 = sh_l1
+                                    if has_l1:
+                                        sh_l1 = cur_seg
+
+                                for u in T.vectorized(VEC):
+                                    Out[b, t_base + q_step, c_base + u] = y_loc[u]
 
                     rem_start = s_start + n_quads * 4
                     rem_len = s_end - rem_start
@@ -3623,6 +3724,9 @@ def make_causal_conv1d_bwd_dx_dwb_vec_fused_prim_func(
     SEG_S = S if has_seg else 1
     W_OUT = W + 1 if has_bias else W
     need_bias_reg = bool(use_silu and has_bias)
+    w_reg_ts = accum if W <= 4 else w_ts
+    b_reg_ts = accum if W <= 4 else b_ts
+    use_w4_quad = W == 4
 
     has_l1 = W > 1
     has_l2 = W > 2
@@ -3647,47 +3751,47 @@ def make_causal_conv1d_bwd_dx_dwb_vec_fused_prim_func(
             c_base = cx * BC + tid * VEC
 
             # Lag-indexed weights: w_l0 = Weight[:, W - 1] (lag 0), w_l{L} = Weight[:, W - 1 - L] (lag L).
-            w_l0 = T.alloc_local((VEC,), w_ts)
+            w_l0 = T.alloc_local((VEC,), w_reg_ts)
             acc_l0 = T.alloc_local((VEC,), accum)
             if has_l1:
-                w_l1 = T.alloc_local((VEC,), w_ts)
+                w_l1 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l1 = T.alloc_local((VEC,), accum)
                 xh_l1 = T.alloc_local((VEC,), x_ts)
                 dz_0 = T.alloc_local((VEC,), accum)
             if has_l2:
-                w_l2 = T.alloc_local((VEC,), w_ts)
+                w_l2 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l2 = T.alloc_local((VEC,), accum)
                 xh_l2 = T.alloc_local((VEC,), x_ts)
                 dz_1 = T.alloc_local((VEC,), accum)
             if has_l3:
-                w_l3 = T.alloc_local((VEC,), w_ts)
+                w_l3 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l3 = T.alloc_local((VEC,), accum)
                 xh_l3 = T.alloc_local((VEC,), x_ts)
                 dz_2 = T.alloc_local((VEC,), accum)
             if has_l4:
-                w_l4 = T.alloc_local((VEC,), w_ts)
+                w_l4 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l4 = T.alloc_local((VEC,), accum)
                 xh_l4 = T.alloc_local((VEC,), x_ts)
                 dz_3 = T.alloc_local((VEC,), accum)
             if has_l5:
-                w_l5 = T.alloc_local((VEC,), w_ts)
+                w_l5 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l5 = T.alloc_local((VEC,), accum)
                 xh_l5 = T.alloc_local((VEC,), x_ts)
                 dz_4 = T.alloc_local((VEC,), accum)
             if has_l6:
-                w_l6 = T.alloc_local((VEC,), w_ts)
+                w_l6 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l6 = T.alloc_local((VEC,), accum)
                 xh_l6 = T.alloc_local((VEC,), x_ts)
                 dz_5 = T.alloc_local((VEC,), accum)
             if has_l7:
-                w_l7 = T.alloc_local((VEC,), w_ts)
+                w_l7 = T.alloc_local((VEC,), w_reg_ts)
                 acc_l7 = T.alloc_local((VEC,), accum)
                 xh_l7 = T.alloc_local((VEC,), x_ts)
                 dz_6 = T.alloc_local((VEC,), accum)
             if has_bias:
                 acc_b = T.alloc_local((VEC,), accum)
             if need_bias_reg:
-                b_reg = T.alloc_local((VEC,), b_ts)
+                b_reg = T.alloc_local((VEC,), b_reg_ts)
 
             x0_loc = T.alloc_local((VEC,), x_ts)
             x1_loc = T.alloc_local((VEC,), x_ts)
@@ -3700,6 +3804,10 @@ def make_causal_conv1d_bwd_dx_dwb_vec_fused_prim_func(
             x_cur_loc = T.alloc_local((VEC,), x_ts)
             dy_cur_loc = T.alloc_local((VEC,), dy_ts)
             dx_loc = T.alloc_local((VEC,), x_ts)
+            if use_w4_quad:
+                dx1_loc = T.alloc_local((VEC,), x_ts)
+                dx2_loc = T.alloc_local((VEC,), x_ts)
+                dx3_loc = T.alloc_local((VEC,), x_ts)
 
             if has_seg:
                 if has_l1:
@@ -3743,47 +3851,47 @@ def make_causal_conv1d_bwd_dx_dwb_vec_fused_prim_func(
             with T.If(c_base < D):
                 with T.Then():
                     for u in T.unroll(VEC):
-                        w_l0[u] = Weight[c_base + u, W - 1]
+                        w_l0[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 1])
                         acc_l0[u] = 0.0
                         if has_l1:
-                            w_l1[u] = Weight[c_base + u, W - 2]
+                            w_l1[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 2])
                             acc_l1[u] = 0.0
                             xh_l1[u] = T.Cast(x_ts, 0.0)
                             dz_0[u] = 0.0
                         if has_l2:
-                            w_l2[u] = Weight[c_base + u, W - 3]
+                            w_l2[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 3])
                             acc_l2[u] = 0.0
                             xh_l2[u] = T.Cast(x_ts, 0.0)
                             dz_1[u] = 0.0
                         if has_l3:
-                            w_l3[u] = Weight[c_base + u, W - 4]
+                            w_l3[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 4])
                             acc_l3[u] = 0.0
                             xh_l3[u] = T.Cast(x_ts, 0.0)
                             dz_2[u] = 0.0
                         if has_l4:
-                            w_l4[u] = Weight[c_base + u, W - 5]
+                            w_l4[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 5])
                             acc_l4[u] = 0.0
                             xh_l4[u] = T.Cast(x_ts, 0.0)
                             dz_3[u] = 0.0
                         if has_l5:
-                            w_l5[u] = Weight[c_base + u, W - 6]
+                            w_l5[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 6])
                             acc_l5[u] = 0.0
                             xh_l5[u] = T.Cast(x_ts, 0.0)
                             dz_4[u] = 0.0
                         if has_l6:
-                            w_l6[u] = Weight[c_base + u, W - 7]
+                            w_l6[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 7])
                             acc_l6[u] = 0.0
                             xh_l6[u] = T.Cast(x_ts, 0.0)
                             dz_5[u] = 0.0
                         if has_l7:
-                            w_l7[u] = Weight[c_base + u, W - 8]
+                            w_l7[u] = T.Cast(w_reg_ts, Weight[c_base + u, W - 8])
                             acc_l7[u] = 0.0
                             xh_l7[u] = T.Cast(x_ts, 0.0)
                             dz_6[u] = 0.0
                         if has_bias:
                             acc_b[u] = 0.0
                         if need_bias_reg:
-                            b_reg[u] = Bias[c_base + u]
+                            b_reg[u] = T.Cast(b_reg_ts, Bias[c_base + u])
 
                     if has_seg:
                         if has_l1:
@@ -4140,387 +4248,562 @@ def make_causal_conv1d_bwd_dx_dwb_vec_fused_prim_func(
                                     seg2 = SegIds[b, t_base + 2]
                                     seg3 = SegIds[b, t_base + 3]
 
-                                for q_step in T.unroll(4):
-                                    if q_step == 0:
-                                        for u in T.unroll(VEC):
-                                            x_cur_loc[u] = x0_loc[u]
-                                            dy_cur_loc[u] = dy0_loc[u]
-                                        if has_seg:
-                                            cur_seg = seg0
-                                    if q_step == 1:
-                                        for u in T.unroll(VEC):
-                                            x_cur_loc[u] = x1_loc[u]
-                                            dy_cur_loc[u] = dy1_loc[u]
-                                        if has_seg:
-                                            cur_seg = seg1
-                                    if q_step == 2:
-                                        for u in T.unroll(VEC):
-                                            x_cur_loc[u] = x2_loc[u]
-                                            dy_cur_loc[u] = dy2_loc[u]
-                                        if has_seg:
-                                            cur_seg = seg2
-                                    if q_step == 3:
-                                        for u in T.unroll(VEC):
-                                            x_cur_loc[u] = x3_loc[u]
-                                            dy_cur_loc[u] = dy3_loc[u]
-                                        if has_seg:
-                                            cur_seg = seg3
-
+                                if use_w4_quad:
                                     for u in T.unroll(VEC):
-                                        x_c_v = T.Cast(accum, x_cur_loc[u])
-                                        dy_c_v = T.Cast(accum, dy_cur_loc[u])
+                                        if need_bias_reg:
+                                            bv = b_reg[u]
+                                        else:
+                                            bv = 0.0
+                                        w0 = w_l0[u]
+                                        w1 = w_l1[u]
+                                        w2 = w_l2[u]
+                                        w3 = w_l3[u]
+                                        xm3 = T.Cast(accum, xh_l3[u])
+                                        xm2 = T.Cast(accum, xh_l2[u])
+                                        xm1 = T.Cast(accum, xh_l1[u])
+                                        x0v = T.Cast(accum, x0_loc[u])
+                                        x1v = T.Cast(accum, x1_loc[u])
+                                        x2v = T.Cast(accum, x2_loc[u])
+                                        x3v = T.Cast(accum, x3_loc[u])
+                                        dy0v = T.Cast(accum, dy0_loc[u])
+                                        dy1v = T.Cast(accum, dy1_loc[u])
+                                        dy2v = T.Cast(accum, dy2_loc[u])
+                                        dy3v = T.Cast(accum, dy3_loc[u])
+                                        d0 = dz_0[u]
+                                        d1 = dz_1[u]
+                                        d2 = dz_2[u]
+
                                         if use_silu:
-                                            if need_bias_reg:
-                                                z_v = T.Cast(accum, b_reg[u])
-                                            else:
-                                                z_v = 0.0
                                             if has_seg:
-                                                z_v = z_v + T.if_then_else(
-                                                    cur_seg >= 0, x_c_v * T.Cast(accum, w_l0[u]), 0.0
+                                                z0 = (
+                                                    bv
+                                                    + T.if_then_else(seg0 >= 0, x0v * w0, 0.0)
+                                                    + T.if_then_else((seg0 >= 0) & (sh_l1 == seg0), xm1 * w1, 0.0)
+                                                    + T.if_then_else((seg0 >= 0) & (sh_l2 == seg0), xm2 * w2, 0.0)
+                                                    + T.if_then_else((seg0 >= 0) & (sh_l3 == seg0), xm3 * w3, 0.0)
                                                 )
-                                                if has_l1:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l1 == cur_seg),
-                                                        T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l2:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l2 == cur_seg),
-                                                        T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l3:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l3 == cur_seg),
-                                                        T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l4:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l4 == cur_seg),
-                                                        T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l5:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l5 == cur_seg),
-                                                        T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l6:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l6 == cur_seg),
-                                                        T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l7:
-                                                    z_v = z_v + T.if_then_else(
-                                                        (cur_seg >= 0) & (sh_l7 == cur_seg),
-                                                        T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u]),
-                                                        0.0,
-                                                    )
+                                                z1 = (
+                                                    bv
+                                                    + T.if_then_else(seg1 >= 0, x1v * w0, 0.0)
+                                                    + T.if_then_else((seg1 >= 0) & (seg0 == seg1), x0v * w1, 0.0)
+                                                    + T.if_then_else((seg1 >= 0) & (sh_l1 == seg1), xm1 * w2, 0.0)
+                                                    + T.if_then_else((seg1 >= 0) & (sh_l2 == seg1), xm2 * w3, 0.0)
+                                                )
+                                                z2 = (
+                                                    bv
+                                                    + T.if_then_else(seg2 >= 0, x2v * w0, 0.0)
+                                                    + T.if_then_else((seg2 >= 0) & (seg1 == seg2), x1v * w1, 0.0)
+                                                    + T.if_then_else((seg2 >= 0) & (seg0 == seg2), x0v * w2, 0.0)
+                                                    + T.if_then_else((seg2 >= 0) & (sh_l1 == seg2), xm1 * w3, 0.0)
+                                                )
+                                                z3 = (
+                                                    bv
+                                                    + T.if_then_else(seg3 >= 0, x3v * w0, 0.0)
+                                                    + T.if_then_else((seg3 >= 0) & (seg2 == seg3), x2v * w1, 0.0)
+                                                    + T.if_then_else((seg3 >= 0) & (seg1 == seg3), x1v * w2, 0.0)
+                                                    + T.if_then_else((seg3 >= 0) & (seg0 == seg3), x0v * w3, 0.0)
+                                                )
                                             else:
-                                                z_v = z_v + x_c_v * T.Cast(accum, w_l0[u])
-                                                if has_l1:
-                                                    z_v = z_v + T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u])
-                                                if has_l2:
-                                                    z_v = z_v + T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u])
-                                                if has_l3:
-                                                    z_v = z_v + T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u])
-                                                if has_l4:
-                                                    z_v = z_v + T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u])
-                                                if has_l5:
-                                                    z_v = z_v + T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u])
-                                                if has_l6:
-                                                    z_v = z_v + T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u])
-                                                if has_l7:
-                                                    z_v = z_v + T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u])
-                                            sig_v = 1.0 / (1.0 + T.exp2(-z_v * _LOG2E))
-                                            dz_raw = dy_c_v * sig_v * (1.0 + z_v * (1.0 - sig_v))
+                                                z0 = bv + x0v * w0 + xm1 * w1 + xm2 * w2 + xm3 * w3
+                                                z1 = bv + x1v * w0 + x0v * w1 + xm1 * w2 + xm2 * w3
+                                                z2 = bv + x2v * w0 + x1v * w1 + x0v * w2 + xm1 * w3
+                                                z3 = bv + x3v * w0 + x2v * w1 + x1v * w2 + x0v * w3
+                                            s0 = 1.0 / (1.0 + T.exp2(-z0 * _LOG2E))
+                                            s1 = 1.0 / (1.0 + T.exp2(-z1 * _LOG2E))
+                                            s2 = 1.0 / (1.0 + T.exp2(-z2 * _LOG2E))
+                                            s3 = 1.0 / (1.0 + T.exp2(-z3 * _LOG2E))
+                                            dza_raw = dy0v * s0 * (1.0 + z0 * (1.0 - s0))
+                                            dzb_raw = dy1v * s1 * (1.0 + z1 * (1.0 - s1))
+                                            dzc_raw = dy2v * s2 * (1.0 + z2 * (1.0 - s2))
+                                            dzd_raw = dy3v * s3 * (1.0 + z3 * (1.0 - s3))
                                         else:
-                                            dz_raw = dy_c_v
-                                        if has_seg:
-                                            dz_v = T.if_then_else(cur_seg >= 0, dz_raw, 0.0)
-                                        else:
-                                            dz_v = dz_raw
+                                            dza_raw = dy0v
+                                            dzb_raw = dy1v
+                                            dzc_raw = dy2v
+                                            dzd_raw = dy3v
 
-                                        acc_l0[u] = acc_l0[u] + dz_v * x_c_v
                                         if has_seg:
-                                            if has_l1:
-                                                acc_l1[u] = acc_l1[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l1 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l1[u]),
-                                                    0.0,
-                                                )
-                                            if has_l2:
-                                                acc_l2[u] = acc_l2[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l2 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l2[u]),
-                                                    0.0,
-                                                )
-                                            if has_l3:
-                                                acc_l3[u] = acc_l3[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l3 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l3[u]),
-                                                    0.0,
-                                                )
-                                            if has_l4:
-                                                acc_l4[u] = acc_l4[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l4 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l4[u]),
-                                                    0.0,
-                                                )
-                                            if has_l5:
-                                                acc_l5[u] = acc_l5[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l5 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l5[u]),
-                                                    0.0,
-                                                )
-                                            if has_l6:
-                                                acc_l6[u] = acc_l6[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l6 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l6[u]),
-                                                    0.0,
-                                                )
-                                            if has_l7:
-                                                acc_l7[u] = acc_l7[u] + T.if_then_else(
-                                                    (cur_seg >= 0) & (sh_l7 == cur_seg),
-                                                    dz_v * T.Cast(accum, xh_l7[u]),
-                                                    0.0,
-                                                )
+                                            dza = T.if_then_else(seg0 >= 0, dza_raw, 0.0)
+                                            dzb = T.if_then_else(seg1 >= 0, dzb_raw, 0.0)
+                                            dzc = T.if_then_else(seg2 >= 0, dzc_raw, 0.0)
+                                            dzd = T.if_then_else(seg3 >= 0, dzd_raw, 0.0)
                                         else:
-                                            if has_l1:
-                                                acc_l1[u] = acc_l1[u] + dz_v * T.Cast(accum, xh_l1[u])
-                                            if has_l2:
-                                                acc_l2[u] = acc_l2[u] + dz_v * T.Cast(accum, xh_l2[u])
-                                            if has_l3:
-                                                acc_l3[u] = acc_l3[u] + dz_v * T.Cast(accum, xh_l3[u])
-                                            if has_l4:
-                                                acc_l4[u] = acc_l4[u] + dz_v * T.Cast(accum, xh_l4[u])
-                                            if has_l5:
-                                                acc_l5[u] = acc_l5[u] + dz_v * T.Cast(accum, xh_l5[u])
-                                            if has_l6:
-                                                acc_l6[u] = acc_l6[u] + dz_v * T.Cast(accum, xh_l6[u])
-                                            if has_l7:
-                                                acc_l7[u] = acc_l7[u] + dz_v * T.Cast(accum, xh_l7[u])
+                                            dza = dza_raw
+                                            dzb = dzb_raw
+                                            dzc = dzc_raw
+                                            dzd = dzd_raw
+
+                                        acc_l0[u] = acc_l0[u] + dza * x0v + dzb * x1v + dzc * x2v + dzd * x3v
+                                        if has_seg:
+                                            acc_l1[u] = (
+                                                acc_l1[u]
+                                                + T.if_then_else((seg0 >= 0) & (sh_l1 == seg0), dza * xm1, 0.0)
+                                                + T.if_then_else((seg1 >= 0) & (seg0 == seg1), dzb * x0v, 0.0)
+                                                + T.if_then_else((seg2 >= 0) & (seg1 == seg2), dzc * x1v, 0.0)
+                                                + T.if_then_else((seg3 >= 0) & (seg2 == seg3), dzd * x2v, 0.0)
+                                            )
+                                            acc_l2[u] = (
+                                                acc_l2[u]
+                                                + T.if_then_else((seg0 >= 0) & (sh_l2 == seg0), dza * xm2, 0.0)
+                                                + T.if_then_else((seg1 >= 0) & (sh_l1 == seg1), dzb * xm1, 0.0)
+                                                + T.if_then_else((seg2 >= 0) & (seg0 == seg2), dzc * x0v, 0.0)
+                                                + T.if_then_else((seg3 >= 0) & (seg1 == seg3), dzd * x1v, 0.0)
+                                            )
+                                            acc_l3[u] = (
+                                                acc_l3[u]
+                                                + T.if_then_else((seg0 >= 0) & (sh_l3 == seg0), dza * xm3, 0.0)
+                                                + T.if_then_else((seg1 >= 0) & (sh_l2 == seg1), dzb * xm2, 0.0)
+                                                + T.if_then_else((seg2 >= 0) & (sh_l1 == seg2), dzc * xm1, 0.0)
+                                                + T.if_then_else((seg3 >= 0) & (seg0 == seg3), dzd * x0v, 0.0)
+                                            )
+                                        else:
+                                            acc_l1[u] = acc_l1[u] + dza * xm1 + dzb * x0v + dzc * x1v + dzd * x2v
+                                            acc_l2[u] = acc_l2[u] + dza * xm2 + dzb * xm1 + dzc * x0v + dzd * x1v
+                                            acc_l3[u] = acc_l3[u] + dza * xm3 + dzb * xm2 + dzc * xm1 + dzd * x0v
                                         if has_bias:
-                                            acc_b[u] = acc_b[u] + dz_v
+                                            acc_b[u] = acc_b[u] + dza + dzb + dzc + dzd
 
-                                        # Emit dX[t - MAX_LAG] from (dz_0 .. dz_{MAX_LAG-1}, dz_v).
-                                        if not has_l1:
-                                            dx_v = dz_v * T.Cast(accum, w_l0[u])
+                                        if has_seg:
+                                            dx0v = (
+                                                d0 * w0
+                                                + T.if_then_else((sdz_0 >= 0) & (sdz_1 == sdz_0), d1 * w1, 0.0)
+                                                + T.if_then_else((sdz_0 >= 0) & (sdz_2 == sdz_0), d2 * w2, 0.0)
+                                                + T.if_then_else((sdz_0 >= 0) & (seg0 == sdz_0), dza * w3, 0.0)
+                                            )
+                                            dx1v = (
+                                                d1 * w0
+                                                + T.if_then_else((sdz_1 >= 0) & (sdz_2 == sdz_1), d2 * w1, 0.0)
+                                                + T.if_then_else((sdz_1 >= 0) & (seg0 == sdz_1), dza * w2, 0.0)
+                                                + T.if_then_else((sdz_1 >= 0) & (seg1 == sdz_1), dzb * w3, 0.0)
+                                            )
+                                            dx2v = (
+                                                d2 * w0
+                                                + T.if_then_else((sdz_2 >= 0) & (seg0 == sdz_2), dza * w1, 0.0)
+                                                + T.if_then_else((sdz_2 >= 0) & (seg1 == sdz_2), dzb * w2, 0.0)
+                                                + T.if_then_else((sdz_2 >= 0) & (seg2 == sdz_2), dzc * w3, 0.0)
+                                            )
+                                            dx3v = (
+                                                dza * w0
+                                                + T.if_then_else((seg0 >= 0) & (seg1 == seg0), dzb * w1, 0.0)
+                                                + T.if_then_else((seg0 >= 0) & (seg2 == seg0), dzc * w2, 0.0)
+                                                + T.if_then_else((seg0 >= 0) & (seg3 == seg0), dzd * w3, 0.0)
+                                            )
                                         else:
-                                            dx_v = dz_0[u] * T.Cast(accum, w_l0[u])
-                                            if has_seg:
-                                                if has_l2:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_1 == sdz_0),
-                                                        dz_1[u] * T.Cast(accum, w_l1[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l3:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_2 == sdz_0),
-                                                        dz_2[u] * T.Cast(accum, w_l2[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l4:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_3 == sdz_0),
-                                                        dz_3[u] * T.Cast(accum, w_l3[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l5:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_4 == sdz_0),
-                                                        dz_4[u] * T.Cast(accum, w_l4[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l6:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_5 == sdz_0),
-                                                        dz_5[u] * T.Cast(accum, w_l5[u]),
-                                                        0.0,
-                                                    )
-                                                if has_l7:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (sdz_6 == sdz_0),
-                                                        dz_6[u] * T.Cast(accum, w_l6[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 2:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l1[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 3:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l2[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 4:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l3[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 5:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l4[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 6:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l5[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 7:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l6[u]),
-                                                        0.0,
-                                                    )
-                                                if W == 8:
-                                                    dx_v = dx_v + T.if_then_else(
-                                                        (sdz_0 >= 0) & (cur_seg == sdz_0),
-                                                        dz_v * T.Cast(accum, w_l7[u]),
-                                                        0.0,
-                                                    )
-                                            else:
-                                                if has_l2:
-                                                    dx_v = dx_v + dz_1[u] * T.Cast(accum, w_l1[u])
-                                                if has_l3:
-                                                    dx_v = dx_v + dz_2[u] * T.Cast(accum, w_l2[u])
-                                                if has_l4:
-                                                    dx_v = dx_v + dz_3[u] * T.Cast(accum, w_l3[u])
-                                                if has_l5:
-                                                    dx_v = dx_v + dz_4[u] * T.Cast(accum, w_l4[u])
-                                                if has_l6:
-                                                    dx_v = dx_v + dz_5[u] * T.Cast(accum, w_l5[u])
-                                                if has_l7:
-                                                    dx_v = dx_v + dz_6[u] * T.Cast(accum, w_l6[u])
-                                                if W == 2:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l1[u])
-                                                if W == 3:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l2[u])
-                                                if W == 4:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l3[u])
-                                                if W == 5:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l4[u])
-                                                if W == 6:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l5[u])
-                                                if W == 7:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l6[u])
-                                                if W == 8:
-                                                    dx_v = dx_v + dz_v * T.Cast(accum, w_l7[u])
+                                            dx0v = d0 * w0 + d1 * w1 + d2 * w2 + dza * w3
+                                            dx1v = d1 * w0 + d2 * w1 + dza * w2 + dzb * w3
+                                            dx2v = d2 * w0 + dza * w1 + dzb * w2 + dzc * w3
+                                            dx3v = dza * w0 + dzb * w1 + dzc * w2 + dzd * w3
 
-                                        dx_loc[u] = T.Cast(x_ts, dx_v)
+                                        dx_loc[u] = T.Cast(x_ts, dx0v)
+                                        dx1_loc[u] = T.Cast(x_ts, dx1v)
+                                        dx2_loc[u] = T.Cast(x_ts, dx2v)
+                                        dx3_loc[u] = T.Cast(x_ts, dx3v)
 
-                                        # Shift X and dZ history forward.
-                                        if has_l7:
-                                            xh_l7[u] = xh_l6[u]
-                                        if has_l6:
-                                            xh_l6[u] = xh_l5[u]
-                                        if has_l5:
-                                            xh_l5[u] = xh_l4[u]
-                                        if has_l4:
-                                            xh_l4[u] = xh_l3[u]
-                                        if has_l3:
-                                            xh_l3[u] = xh_l2[u]
-                                        if has_l2:
-                                            xh_l2[u] = xh_l1[u]
-                                        if has_l1:
-                                            xh_l1[u] = x_cur_loc[u]
-
-                                        if has_l1:
-                                            if has_l2:
-                                                dz_0[u] = dz_1[u]
-                                            else:
-                                                dz_0[u] = dz_v
-                                        if has_l2:
-                                            if has_l3:
-                                                dz_1[u] = dz_2[u]
-                                            else:
-                                                dz_1[u] = dz_v
-                                        if has_l3:
-                                            if has_l4:
-                                                dz_2[u] = dz_3[u]
-                                            else:
-                                                dz_2[u] = dz_v
-                                        if has_l4:
-                                            if has_l5:
-                                                dz_3[u] = dz_4[u]
-                                            else:
-                                                dz_3[u] = dz_v
-                                        if has_l5:
-                                            if has_l6:
-                                                dz_4[u] = dz_5[u]
-                                            else:
-                                                dz_4[u] = dz_v
-                                        if has_l6:
-                                            if has_l7:
-                                                dz_5[u] = dz_6[u]
-                                            else:
-                                                dz_5[u] = dz_v
-                                        if has_l7:
-                                            dz_6[u] = dz_v
+                                        xh_l3[u] = x1_loc[u]
+                                        xh_l2[u] = x2_loc[u]
+                                        xh_l1[u] = x3_loc[u]
+                                        dz_0[u] = dzb
+                                        dz_1[u] = dzc
+                                        dz_2[u] = dzd
 
                                     if has_seg:
-                                        if has_l7:
-                                            sh_l7 = sh_l6
-                                        if has_l6:
-                                            sh_l6 = sh_l5
-                                        if has_l5:
-                                            sh_l5 = sh_l4
-                                        if has_l4:
-                                            sh_l4 = sh_l3
-                                        if has_l3:
-                                            sh_l3 = sh_l2
-                                        if has_l2:
-                                            sh_l2 = sh_l1
-                                        if has_l1:
-                                            sh_l1 = cur_seg
-
-                                        if has_l1:
-                                            if has_l2:
-                                                sdz_0 = sdz_1
-                                            else:
-                                                sdz_0 = cur_seg
-                                        if has_l2:
-                                            if has_l3:
-                                                sdz_1 = sdz_2
-                                            else:
-                                                sdz_1 = cur_seg
-                                        if has_l3:
-                                            if has_l4:
-                                                sdz_2 = sdz_3
-                                            else:
-                                                sdz_2 = cur_seg
-                                        if has_l4:
-                                            if has_l5:
-                                                sdz_3 = sdz_4
-                                            else:
-                                                sdz_3 = cur_seg
-                                        if has_l5:
-                                            if has_l6:
-                                                sdz_4 = sdz_5
-                                            else:
-                                                sdz_4 = cur_seg
-                                        if has_l6:
-                                            if has_l7:
-                                                sdz_5 = sdz_6
-                                            else:
-                                                sdz_5 = cur_seg
-                                        if has_l7:
-                                            sdz_6 = cur_seg
+                                        sh_l3 = seg1
+                                        sh_l2 = seg2
+                                        sh_l1 = seg3
+                                        sdz_0 = seg1
+                                        sdz_1 = seg2
+                                        sdz_2 = seg3
 
                                     for u in T.vectorized(VEC):
-                                        dX[b, t_base + q_step - MAX_LAG, c_base + u] = dx_loc[u]
+                                        dX[b, t_base - 3, c_base + u] = dx_loc[u]
+                                    for u in T.vectorized(VEC):
+                                        dX[b, t_base - 2, c_base + u] = dx1_loc[u]
+                                    for u in T.vectorized(VEC):
+                                        dX[b, t_base - 1, c_base + u] = dx2_loc[u]
+                                    for u in T.vectorized(VEC):
+                                        dX[b, t_base, c_base + u] = dx3_loc[u]
+                                else:
+                                    for q_step in T.unroll(4):
+                                        if q_step == 0:
+                                            for u in T.unroll(VEC):
+                                                x_cur_loc[u] = x0_loc[u]
+                                                dy_cur_loc[u] = dy0_loc[u]
+                                            if has_seg:
+                                                cur_seg = seg0
+                                        if q_step == 1:
+                                            for u in T.unroll(VEC):
+                                                x_cur_loc[u] = x1_loc[u]
+                                                dy_cur_loc[u] = dy1_loc[u]
+                                            if has_seg:
+                                                cur_seg = seg1
+                                        if q_step == 2:
+                                            for u in T.unroll(VEC):
+                                                x_cur_loc[u] = x2_loc[u]
+                                                dy_cur_loc[u] = dy2_loc[u]
+                                            if has_seg:
+                                                cur_seg = seg2
+                                        if q_step == 3:
+                                            for u in T.unroll(VEC):
+                                                x_cur_loc[u] = x3_loc[u]
+                                                dy_cur_loc[u] = dy3_loc[u]
+                                            if has_seg:
+                                                cur_seg = seg3
+
+                                        for u in T.unroll(VEC):
+                                            x_c_v = T.Cast(accum, x_cur_loc[u])
+                                            dy_c_v = T.Cast(accum, dy_cur_loc[u])
+                                            if use_silu:
+                                                if need_bias_reg:
+                                                    z_v = T.Cast(accum, b_reg[u])
+                                                else:
+                                                    z_v = 0.0
+                                                if has_seg:
+                                                    z_v = z_v + T.if_then_else(
+                                                        cur_seg >= 0, x_c_v * T.Cast(accum, w_l0[u]), 0.0
+                                                    )
+                                                    if has_l1:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l1 == cur_seg),
+                                                            T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l2:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l2 == cur_seg),
+                                                            T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l3:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l3 == cur_seg),
+                                                            T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l4:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l4 == cur_seg),
+                                                            T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l5:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l5 == cur_seg),
+                                                            T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l6:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l6 == cur_seg),
+                                                            T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l7:
+                                                        z_v = z_v + T.if_then_else(
+                                                            (cur_seg >= 0) & (sh_l7 == cur_seg),
+                                                            T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u]),
+                                                            0.0,
+                                                        )
+                                                else:
+                                                    z_v = z_v + x_c_v * T.Cast(accum, w_l0[u])
+                                                    if has_l1:
+                                                        z_v = z_v + T.Cast(accum, xh_l1[u]) * T.Cast(accum, w_l1[u])
+                                                    if has_l2:
+                                                        z_v = z_v + T.Cast(accum, xh_l2[u]) * T.Cast(accum, w_l2[u])
+                                                    if has_l3:
+                                                        z_v = z_v + T.Cast(accum, xh_l3[u]) * T.Cast(accum, w_l3[u])
+                                                    if has_l4:
+                                                        z_v = z_v + T.Cast(accum, xh_l4[u]) * T.Cast(accum, w_l4[u])
+                                                    if has_l5:
+                                                        z_v = z_v + T.Cast(accum, xh_l5[u]) * T.Cast(accum, w_l5[u])
+                                                    if has_l6:
+                                                        z_v = z_v + T.Cast(accum, xh_l6[u]) * T.Cast(accum, w_l6[u])
+                                                    if has_l7:
+                                                        z_v = z_v + T.Cast(accum, xh_l7[u]) * T.Cast(accum, w_l7[u])
+                                                sig_v = 1.0 / (1.0 + T.exp2(-z_v * _LOG2E))
+                                                dz_raw = dy_c_v * sig_v * (1.0 + z_v * (1.0 - sig_v))
+                                            else:
+                                                dz_raw = dy_c_v
+                                            if has_seg:
+                                                dz_v = T.if_then_else(cur_seg >= 0, dz_raw, 0.0)
+                                            else:
+                                                dz_v = dz_raw
+
+                                            acc_l0[u] = acc_l0[u] + dz_v * x_c_v
+                                            if has_seg:
+                                                if has_l1:
+                                                    acc_l1[u] = acc_l1[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l1 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l1[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l2:
+                                                    acc_l2[u] = acc_l2[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l2 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l2[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l3:
+                                                    acc_l3[u] = acc_l3[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l3 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l3[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l4:
+                                                    acc_l4[u] = acc_l4[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l4 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l4[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l5:
+                                                    acc_l5[u] = acc_l5[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l5 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l5[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l6:
+                                                    acc_l6[u] = acc_l6[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l6 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l6[u]),
+                                                        0.0,
+                                                    )
+                                                if has_l7:
+                                                    acc_l7[u] = acc_l7[u] + T.if_then_else(
+                                                        (cur_seg >= 0) & (sh_l7 == cur_seg),
+                                                        dz_v * T.Cast(accum, xh_l7[u]),
+                                                        0.0,
+                                                    )
+                                            else:
+                                                if has_l1:
+                                                    acc_l1[u] = acc_l1[u] + dz_v * T.Cast(accum, xh_l1[u])
+                                                if has_l2:
+                                                    acc_l2[u] = acc_l2[u] + dz_v * T.Cast(accum, xh_l2[u])
+                                                if has_l3:
+                                                    acc_l3[u] = acc_l3[u] + dz_v * T.Cast(accum, xh_l3[u])
+                                                if has_l4:
+                                                    acc_l4[u] = acc_l4[u] + dz_v * T.Cast(accum, xh_l4[u])
+                                                if has_l5:
+                                                    acc_l5[u] = acc_l5[u] + dz_v * T.Cast(accum, xh_l5[u])
+                                                if has_l6:
+                                                    acc_l6[u] = acc_l6[u] + dz_v * T.Cast(accum, xh_l6[u])
+                                                if has_l7:
+                                                    acc_l7[u] = acc_l7[u] + dz_v * T.Cast(accum, xh_l7[u])
+                                            if has_bias:
+                                                acc_b[u] = acc_b[u] + dz_v
+
+                                            # Emit dX[t - MAX_LAG] from (dz_0 .. dz_{MAX_LAG-1}, dz_v).
+                                            if not has_l1:
+                                                dx_v = dz_v * T.Cast(accum, w_l0[u])
+                                            else:
+                                                dx_v = dz_0[u] * T.Cast(accum, w_l0[u])
+                                                if has_seg:
+                                                    if has_l2:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_1 == sdz_0),
+                                                            dz_1[u] * T.Cast(accum, w_l1[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l3:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_2 == sdz_0),
+                                                            dz_2[u] * T.Cast(accum, w_l2[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l4:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_3 == sdz_0),
+                                                            dz_3[u] * T.Cast(accum, w_l3[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l5:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_4 == sdz_0),
+                                                            dz_4[u] * T.Cast(accum, w_l4[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l6:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_5 == sdz_0),
+                                                            dz_5[u] * T.Cast(accum, w_l5[u]),
+                                                            0.0,
+                                                        )
+                                                    if has_l7:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (sdz_6 == sdz_0),
+                                                            dz_6[u] * T.Cast(accum, w_l6[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 2:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l1[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 3:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l2[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 4:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l3[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 5:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l4[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 6:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l5[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 7:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l6[u]),
+                                                            0.0,
+                                                        )
+                                                    if W == 8:
+                                                        dx_v = dx_v + T.if_then_else(
+                                                            (sdz_0 >= 0) & (cur_seg == sdz_0),
+                                                            dz_v * T.Cast(accum, w_l7[u]),
+                                                            0.0,
+                                                        )
+                                                else:
+                                                    if has_l2:
+                                                        dx_v = dx_v + dz_1[u] * T.Cast(accum, w_l1[u])
+                                                    if has_l3:
+                                                        dx_v = dx_v + dz_2[u] * T.Cast(accum, w_l2[u])
+                                                    if has_l4:
+                                                        dx_v = dx_v + dz_3[u] * T.Cast(accum, w_l3[u])
+                                                    if has_l5:
+                                                        dx_v = dx_v + dz_4[u] * T.Cast(accum, w_l4[u])
+                                                    if has_l6:
+                                                        dx_v = dx_v + dz_5[u] * T.Cast(accum, w_l5[u])
+                                                    if has_l7:
+                                                        dx_v = dx_v + dz_6[u] * T.Cast(accum, w_l6[u])
+                                                    if W == 2:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l1[u])
+                                                    if W == 3:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l2[u])
+                                                    if W == 4:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l3[u])
+                                                    if W == 5:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l4[u])
+                                                    if W == 6:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l5[u])
+                                                    if W == 7:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l6[u])
+                                                    if W == 8:
+                                                        dx_v = dx_v + dz_v * T.Cast(accum, w_l7[u])
+
+                                            dx_loc[u] = T.Cast(x_ts, dx_v)
+
+                                            # Shift X and dZ history forward.
+                                            if has_l7:
+                                                xh_l7[u] = xh_l6[u]
+                                            if has_l6:
+                                                xh_l6[u] = xh_l5[u]
+                                            if has_l5:
+                                                xh_l5[u] = xh_l4[u]
+                                            if has_l4:
+                                                xh_l4[u] = xh_l3[u]
+                                            if has_l3:
+                                                xh_l3[u] = xh_l2[u]
+                                            if has_l2:
+                                                xh_l2[u] = xh_l1[u]
+                                            if has_l1:
+                                                xh_l1[u] = x_cur_loc[u]
+
+                                            if has_l1:
+                                                if has_l2:
+                                                    dz_0[u] = dz_1[u]
+                                                else:
+                                                    dz_0[u] = dz_v
+                                            if has_l2:
+                                                if has_l3:
+                                                    dz_1[u] = dz_2[u]
+                                                else:
+                                                    dz_1[u] = dz_v
+                                            if has_l3:
+                                                if has_l4:
+                                                    dz_2[u] = dz_3[u]
+                                                else:
+                                                    dz_2[u] = dz_v
+                                            if has_l4:
+                                                if has_l5:
+                                                    dz_3[u] = dz_4[u]
+                                                else:
+                                                    dz_3[u] = dz_v
+                                            if has_l5:
+                                                if has_l6:
+                                                    dz_4[u] = dz_5[u]
+                                                else:
+                                                    dz_4[u] = dz_v
+                                            if has_l6:
+                                                if has_l7:
+                                                    dz_5[u] = dz_6[u]
+                                                else:
+                                                    dz_5[u] = dz_v
+                                            if has_l7:
+                                                dz_6[u] = dz_v
+
+                                        if has_seg:
+                                            if has_l7:
+                                                sh_l7 = sh_l6
+                                            if has_l6:
+                                                sh_l6 = sh_l5
+                                            if has_l5:
+                                                sh_l5 = sh_l4
+                                            if has_l4:
+                                                sh_l4 = sh_l3
+                                            if has_l3:
+                                                sh_l3 = sh_l2
+                                            if has_l2:
+                                                sh_l2 = sh_l1
+                                            if has_l1:
+                                                sh_l1 = cur_seg
+
+                                            if has_l1:
+                                                if has_l2:
+                                                    sdz_0 = sdz_1
+                                                else:
+                                                    sdz_0 = cur_seg
+                                            if has_l2:
+                                                if has_l3:
+                                                    sdz_1 = sdz_2
+                                                else:
+                                                    sdz_1 = cur_seg
+                                            if has_l3:
+                                                if has_l4:
+                                                    sdz_2 = sdz_3
+                                                else:
+                                                    sdz_2 = cur_seg
+                                            if has_l4:
+                                                if has_l5:
+                                                    sdz_3 = sdz_4
+                                                else:
+                                                    sdz_3 = cur_seg
+                                            if has_l5:
+                                                if has_l6:
+                                                    sdz_4 = sdz_5
+                                                else:
+                                                    sdz_4 = cur_seg
+                                            if has_l6:
+                                                if has_l7:
+                                                    sdz_5 = sdz_6
+                                                else:
+                                                    sdz_5 = cur_seg
+                                            if has_l7:
+                                                sdz_6 = cur_seg
+
+                                        for u in T.vectorized(VEC):
+                                            dX[b, t_base + q_step - MAX_LAG, c_base + u] = dx_loc[u]
 
                             rem_start = main_start + n_quads * 4
                             rem_len = main_len - n_quads * 4

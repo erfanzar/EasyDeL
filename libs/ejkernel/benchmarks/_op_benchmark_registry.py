@@ -5820,6 +5820,39 @@ def _ragged_kda_short_wrapper(_op_fn: Callable[..., Any], platform: str):
     return _fn
 
 
+def _cfgs_gated_residual_mix_mean():
+    return [
+        {"rows": 4096, "hc": 4, "hidden": 2048},
+        {"rows": 4096, "hc": 4, "hidden": 2560},
+    ]
+
+
+def _gen_gated_residual_mix_mean_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, hc, hidden = config["rows"], config["hc"], config["hidden"]
+    k0, k1 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    up_logits = jax.random.normal(k0, (rows, hc * hidden), dtype=dtype)
+    normed = jax.random.normal(k1, (rows, hc * hidden), dtype=dtype)
+    return (up_logits, normed)
+
+
+def _cfgs_gated_residual_inject():
+    return [
+        {"rows": 4096, "hc": 4, "hidden": 2048},
+        {"rows": 4096, "hc": 4, "hidden": 2560},
+    ]
+
+
+def _gen_gated_residual_inject_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, hc, hidden = config["rows"], config["hc"], config["hidden"]
+    k0, k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 3)
+    hyper = jax.random.normal(k0, (rows, hc * hidden), dtype=dtype)
+    sublayer = jax.random.normal(k1, (rows, hidden), dtype=dtype)
+    weights = 2.0 * jax.nn.sigmoid(jax.random.normal(k2, (rows, hc), dtype=dtype))
+    return (hyper, sublayer, weights)
+
+
 def _cfgs_rms_norm():
     return [
         {"rows": 4096, "dim": 2688},
@@ -6429,6 +6462,22 @@ SPECS.update(
             configs=_cfgs_ragged_ssm2(),
             wrapper_factory=_ragged_ssm2_wrapper,
             static_kwargs=["n_groups", "head_dim", "ssm_state_size", "d_conv", "is_decode"],
+        ),
+        "gated_residual_inject": OpBenchmarkSpec(
+            op_name="gated_residual_inject",
+            algorithm="gated_residual_inject",
+            op_fn=ops.gated_residual_inject,
+            input_generator=_gen_gated_residual_inject_inputs,
+            configs=_cfgs_gated_residual_inject(),
+            bench_bwd=True,
+        ),
+        "gated_residual_mix_mean": OpBenchmarkSpec(
+            op_name="gated_residual_mix_mean",
+            algorithm="gated_residual_mix_mean",
+            op_fn=ops.gated_residual_mix_mean,
+            input_generator=_gen_gated_residual_mix_mean_inputs,
+            configs=_cfgs_gated_residual_mix_mean(),
+            bench_bwd=True,
         ),
         "rms_norm": OpBenchmarkSpec(
             op_name="rms_norm",

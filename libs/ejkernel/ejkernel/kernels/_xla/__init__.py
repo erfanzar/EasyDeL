@@ -123,6 +123,7 @@ from .fused_mlp import fused_mlp_bf16_xla, fused_mlp_w4a4_xla, fused_mlp_xla
 from .fused_renyi_entropy import fused_renyi_entropy
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
+from .gated_residual import gated_residual_inject, gated_residual_mix_mean
 from .gdn_compute_schedule_v2 import compute_schedule_table_v2
 from .gdn_spec_window import gdn_spec_window_states
 from .gla import recurrent_gla
@@ -227,6 +228,8 @@ __all__ = [
     "fused_renyi_entropy",
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
+    "gated_residual_inject",
+    "gated_residual_mix_mean",
     "gdn_spec_window_states",
     "grouped_matmul",
     "grouped_matmul_quant",

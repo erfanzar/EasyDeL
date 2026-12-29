@@ -127,15 +127,20 @@ def make_qsa_block_sparse_fwd_prim_func(
     block_n: int,
     threads: int = 128,
     save_lse: bool = False,
-    use_pingpong: bool = True,
+    use_pingpong: bool = False,
+    use_pipelined: bool = False,
+    num_stages: int = 2,
 ):
     """Build grouped-head BF16/FP16 Tensor-Core QSA block-sparse forward ``@T.prim_func``.
 
     Grid: ``(B * Q, NUM_HEAD_GROUPS)`` (or swapped if ``NUM_HEAD_GROUPS > 65535``) so
     all query CTAs for one KV head execute consecutively on a 33.5 MiB L2 working set.
-    When ``use_pingpong=True`` (~110 KiB SMEM -> 2 CTAs/SM on B300), double-buffers
-    ``K0_sh``/``K1_sh`` and overlaps ``V_sh`` gathers with ``Q @ K`` + softmax and
-    ``K[next]`` gathers with ``P @ V`` using only 2 ``T.sync_threads()`` barriers/tile.
+    When ``use_pipelined=True`` (Hopper/Blackwell aligned BF16), runs a branch-free
+    multi-stage ``T.Pipelined`` 128-bit ``cp.async`` loop over all strictly valid
+    interior tiles (zero per-tile ``TokIdx`` tables, zero ``if_then_else`` on K/V
+    gathers, auto-swizzled ``[S, BN, D]`` SMEM, fused ``scale * log2e`` SFU ``exp2``),
+    and splits scan / pipelined / remainder / tail phases into disjoint top-level loops
+    so TVM aliases ``KV_rem_sh`` onto freed ``K0_sh``/``V_sh`` SMEM with zero overhead.
 
     Buffer contract (``out_idx=None``):
         Inputs: ``(Q, K, V, BlockStarts, TailIndices, QPos, KVPos, QPhys, KeyValid, QSeg, KVSeg)``
@@ -177,6 +182,7 @@ def make_qsa_block_sparse_fwd_prim_func(
     CHECK_CAUSAL_KVPOS = CAUSAL and HAS_Q_POS and HAS_KV_POS
     CHECK_CAUSAL_QPOS = CAUSAL and HAS_Q_POS and (not HAS_KV_POS)
     CHECK_CAUSAL_QI = CAUSAL and (not HAS_Q_POS) and (not HAS_Q_PHYS)
+    CHECK_TOK_MASKS = HAS_KEY_VALID or HAS_SEG or CHECK_CAUSAL_KVPOS
     SAVE_LSE = bool(save_lse)
 
     QPOS_R = R if HAS_Q_POS else 1
@@ -201,9 +207,7 @@ def make_qsa_block_sparse_fwd_prim_func(
     THR = int(threads)
     HEAD_SUBS = (Q_PER_GROUP + BH - 1) // BH
     NUM_HEAD_GROUPS = NUM_GROUPS * HEAD_SUBS
-    USE_PINGPONG = bool(use_pingpong)
     TOK_CAP = max(64, _align_to(BN, THR))
-    H_CAP = max(64, BH)
 
     # Launch row on bx, hg on by so all queries for kv_h=0 share a hot L2 working set.
     swap_grid = NUM_HEAD_GROUPS > 65535
@@ -220,18 +224,37 @@ def make_qsa_block_sparse_fwd_prim_func(
     BS_SHIFT = BS.bit_length() - 1
     BS_MASK = BS - 1
 
-    # Swizzle Q_sh, P_sh, and vectorized 2D K_sh/V_sh tiles to eliminate SMEM bank conflicts.
+    USE_PIPELINED = (
+        bool(use_pipelined)
+        and use_vec_bf16_k
+        and use_vec_bf16_v
+        and (D_PAD == DV_PAD)
+        and (K_BLOCKS > 0)
+        and bs_is_pow2
+        and (BS <= BN)
+        and ((BN % BS) == 0)
+    )
+    NUM_STAGES = max(2, int(num_stages)) if USE_PIPELINED else 1
+    _ = use_pingpong
+    BLKS_PER_TILE = (BN // BS) if (BS <= BN and (BN % BS) == 0) else 1
+
+    # LayoutInference auto-swizzles staged [2, BN, D] buffers inside T.Pipelined;
+    # only annotate non-pipelined 2D tiles (Q_sh, P_sh, KV_rem_sh, and serial K0/V_sh).
     swz_q = _can_swizzle_2d(BH, D_PAD, ts)
-    swz_k = use_vec_bf16_k and _can_swizzle_2d(BN, D_PAD, ts)
-    swz_v = use_vec_bf16_v and _can_swizzle_2d(BN, DV_PAD, ts)
+    swz_k = (not USE_PIPELINED) and use_vec_bf16_k and _can_swizzle_2d(BN, D_PAD, ts)
+    swz_v = (not USE_PIPELINED) and use_vec_bf16_v and _can_swizzle_2d(BN, DV_PAD, ts)
+    swz_rem = USE_PIPELINED and _can_swizzle_2d(BN, D_PAD, ts)
     swz_p = _can_swizzle_2d(BH, BN, ts)
-    if swz_q or swz_k or swz_v or swz_p:
+    if swz_q or swz_k or swz_v or swz_rem or swz_p:
         from tilelang.layout import make_swizzled_layout
 
-    CHUNK_BLK = 256
-    CHUNK_PAD = 256
+    CHUNK_BLK = max(THR, 512 if K_BLOCKS > 256 else 256)
+    CHUNK_PAD = CHUNK_BLK
     ITEMS_PER_THR = CHUNK_BLK // THR
     chunk_blk_iters = CHUNK_BLK // THR
+    SCAN_W = 8 if THR >= 64 else THR
+    SCAN_GRP = max(1, THR // SCAN_W)
+    SCAN_GRP_CAP = max(32, SCAN_GRP)
     bn_iters = (BN + THR - 1) // THR
     q_flat_iters = (BH * D_PAD + THR - 1) // THR
     k_flat_iters = (BN * D_PAD + THR - 1) // THR
@@ -291,27 +314,28 @@ def make_qsa_block_sparse_fwd_prim_func(
                     LSE[0, 0] = 0.0
 
             # Allocate 2D SMEM tiles first (1024-byte aligned on SM100).
-            # Total SMEM with USE_PINGPONG=True (BH=16, BN=64, D=256): ~109.9 KiB -> 2 CTAs/SM on B300!
             K0_sh = T.alloc_shared((BN, D_PAD), ts)
-            if USE_PINGPONG:
-                K1_sh = T.alloc_shared((BN, D_PAD), ts)
             V_sh = T.alloc_shared((BN, DV_PAD), ts)
+            if USE_PIPELINED:
+                KV_rem_sh = T.alloc_shared((BN, D_PAD), ts)
             Q_sh = T.alloc_shared((BH, D_PAD), ts)
             P_sh = T.alloc_shared((BH, BN), ts)
 
             # Compact 1D SMEM buffers.
-            # meta_sh[0..3]: [q_phys_lim, q_pos_val, q_seg_val, q_active]
+            # meta_sh[0..8]: [q_phys_lim, q_pos_val, q_seg_val, q_active, q_lim_blk,
+            #                 n_full_tiles, has_pipe, pipe_blks, rem_blks]
             meta_sh = T.alloc_shared((32,), "int32")
-            RawStarts_sh = T.alloc_shared((CHUNK_PAD,), "int32")
-            ValidStarts_sh = T.alloc_shared((CHUNK_PAD,), "int32")
-            ChunkSum_sh = T.alloc_shared((THR,), "int32")
+            if USE_PIPELINED:
+                ScanBad_sh = T.alloc_shared((THR,), "int32")
+                ScanLast_sh = T.alloc_shared((THR,), "int32")
+            else:
+                RawStarts_sh = T.alloc_shared((CHUNK_PAD,), "int32")
+                ValidStarts_sh = T.alloc_shared((CHUNK_PAD,), "int32")
+                ChunkSum_sh = T.alloc_shared((THR,), "int32")
+                ChunkOff_sh = T.alloc_shared((THR,), "int32")
+                GrpSum_sh = T.alloc_shared((SCAN_GRP_CAP,), "int32")
             TokIdx0_sh = T.alloc_shared((TOK_CAP,), "int32")
             TokValid0_sh = T.alloc_shared((TOK_CAP,), "int32")
-            if USE_PINGPONG:
-                TokIdx1_sh = T.alloc_shared((TOK_CAP,), "int32")
-                TokValid1_sh = T.alloc_shared((TOK_CAP,), "int32")
-            alpha_sh = T.alloc_shared((H_CAP,), accum)
-            inv_l_sh = T.alloc_shared((H_CAP,), accum)
 
             S_frag = T.alloc_fragment((BH, BN), accum)
             O_acc = T.alloc_fragment((BH, DV_PAD), accum)
@@ -326,10 +350,10 @@ def make_qsa_block_sparse_fwd_prim_func(
                 T.annotate_layout({Q_sh: make_swizzled_layout(Q_sh)})
             if swz_k:
                 T.annotate_layout({K0_sh: make_swizzled_layout(K0_sh)})
-                if USE_PINGPONG:
-                    T.annotate_layout({K1_sh: make_swizzled_layout(K1_sh)})
             if swz_v:
                 T.annotate_layout({V_sh: make_swizzled_layout(V_sh)})
+            if swz_rem:
+                T.annotate_layout({KV_rem_sh: make_swizzled_layout(KV_rem_sh)})
             if swz_p:
                 T.annotate_layout({P_sh: make_swizzled_layout(P_sh)})
 
@@ -341,47 +365,64 @@ def make_qsa_block_sparse_fwd_prim_func(
             idx_h = grp // IDX_REPEAT
             q_head_base = grp * Q_PER_GROUP + head_sub * BH
             q_head_limit = (grp + 1) * Q_PER_GROUP
+            my_grp = tid // SCAN_W
 
             qp_v = T.alloc_var("int32")
             qpos_v = T.alloc_var("int32")
             qseg_v = T.alloc_var("int32")
             qact_v = T.alloc_var("int32")
+            qlim_v = T.alloc_var("int32")
+            my_bad_v = T.alloc_var("int32")
+            my_last_v = T.alloc_var("int32")
+            fb_v = T.alloc_var("int32")
+            la_v = T.alloc_var("int32")
             cnt_v = T.alloc_var("int32")
             tok_v = T.alloc_var("int32")
             ok_v = T.alloc_var("int32")
+            full_v = T.alloc_var("int32")
             safe_tok_v = T.alloc_var("int32")
             kvseg_v = T.alloc_var("int32")
             any_v = T.alloc_var("int32")
             run_v = T.alloc_var("int32")
             base_v = T.alloc_var("int32")
+            gsum_v = T.alloc_var("int32")
 
             if tid == 0:
                 qp_v = QPhys[row] if HAS_Q_PHYS else q_i
                 qpos_v = QPos[row] if HAS_Q_POS else q_i
                 qseg_v = QSeg[row] if HAS_SEG else 0
                 qact_v = 1
+                qlim_v = KV - 1
                 if HAS_SEG:
                     if qseg_v < 0:
                         qact_v = 0
                 if CAUSAL:
                     if HAS_Q_PHYS:
+                        qlim_v = T.min(qlim_v, qp_v)
                         if qp_v < 0:
                             qact_v = 0
                     if HAS_Q_POS and (not HAS_KV_POS):
+                        qlim_v = T.min(qlim_v, qpos_v)
                         if qpos_v < 0:
                             qact_v = 0
+                    if CHECK_CAUSAL_QI:
+                        qlim_v = T.min(qlim_v, q_i)
                 meta_sh[0] = qp_v
                 meta_sh[1] = qpos_v
                 meta_sh[2] = qseg_v
                 meta_sh[3] = qact_v
-                meta_sh[4] = 0
+                meta_sh[4] = qlim_v
                 meta_sh[5] = 0
+                meta_sh[6] = 0
+                meta_sh[7] = 0
+                meta_sh[8] = 0
             T.sync_threads()
 
             q_phys_val = meta_sh[0]
             q_pos_val = meta_sh[1]
             q_seg_val = meta_sh[2]
             q_active = meta_sh[3]
+            q_lim_val = meta_sh[4]
 
             T.clear(O_acc)
             T.fill(m_local, neg_inf)
@@ -409,390 +450,243 @@ def make_qsa_block_sparse_fwd_prim_func(
             # ------------------------------------------------------------------
             # Phase 1: Selected blocks
             # ------------------------------------------------------------------
-            for _work in T.serial(q_active):
-                for c_idx in T.serial(static_num_chunks):
-                    for idx in T.serial(chunk_blk_iters):
-                        kp = idx * THR + tid
-                        k_slot = c_idx * CHUNK_BLK + kp
-                        in_k = k_slot < K_BLOCKS
-                        st = BlockStarts[row, idx_h, T.min(k_slot, K_BUF - 1)]
-                        ok_v = T.if_then_else(in_k & (st >= 0) & (st < KV), 1, 0)
-                        if CHECK_CAUSAL_PHYS:
-                            ok_v = T.if_then_else(st > q_phys_val, 0, ok_v)
-                        if CHECK_CAUSAL_QPOS:
-                            ok_v = T.if_then_else(st > q_pos_val, 0, ok_v)
-                        if CHECK_CAUSAL_QI:
-                            ok_v = T.if_then_else(st > q_i, 0, ok_v)
-                        RawStarts_sh[kp] = T.if_then_else(ok_v != 0, st, -1)
-                    T.sync_threads()
-
-                    # All-thread parallel compaction of RawStarts_sh[0..255] -> ValidStarts_sh
-                    # (100% ThreadSync-safe: uniform reads separated from conditional writes by T.sync_threads()).
-                    cnt_v = 0
-                    for s_k in T.serial(ITEMS_PER_THR):
-                        cnt_v = cnt_v + T.if_then_else(RawStarts_sh[tid * ITEMS_PER_THR + s_k] >= 0, 1, 0)
-                    T.sync_threads()
-                    ChunkSum_sh[tid] = cnt_v
-                    T.sync_threads()
-
-                    base_v = 0
-                    run_v = 0
-                    for w_i in T.serial(THR):
-                        cs_v = ChunkSum_sh[w_i]
-                        base_v = base_v + T.if_then_else(w_i < tid, cs_v, 0)
-                        run_v = run_v + cs_v
-                    total_toks = run_v * BS
-
-                    for s_k in T.serial(ITEMS_PER_THR):
-                        st_v = RawStarts_sh[tid * ITEMS_PER_THR + s_k]
-                        T.sync_threads()
-                        if st_v >= 0:
-                            ValidStarts_sh[T.min(T.max(base_v, 0), CHUNK_PAD - 1)] = st_v
-                            base_v = base_v + 1
-                        T.sync_threads()
-
-                    num_tiles = T.ceildiv(total_toks, BN)
-
-                    if USE_PINGPONG:
-                        has_tiles = T.if_then_else(num_tiles > 0, 1, 0)
-                        n_pairs = num_tiles // 2
-                        has_odd = num_tiles - n_pairs * 2
-                        for _pt in T.serial(has_tiles):
-                            # Prologue: prepare Tok0 and gather K0_sh for tile 0 (100% uniform!).
-                            for idx in T.serial(bn_iters):
-                                j = idx * THR + tid
-                                in_tok = (j < BN) & (j < total_toks)
-                                t_safe = T.min(j, total_toks - 1)
-                                b_loc = (t_safe >> BS_SHIFT) if bs_is_pow2 else (t_safe // BS)
-                                r_loc = (t_safe & BS_MASK) if bs_is_pow2 else (t_safe - b_loc * BS)
-                                tok_v = ValidStarts_sh[T.min(b_loc, CHUNK_PAD - 1)] + r_loc
-                                ok_v = T.if_then_else(in_tok & (tok_v >= 0) & (tok_v < KV), 1, 0)
-                                safe_tok_v = T.min(T.max(tok_v, 0), KV - 1)
-                                if HAS_KEY_VALID:
-                                    ok_v = T.if_then_else(KeyValid[b, safe_tok_v] == 0, 0, ok_v)
-                                if HAS_SEG:
-                                    kvseg_v = KVSeg[b, safe_tok_v]
-                                    ok_v = T.if_then_else((kvseg_v != q_seg_val) | (kvseg_v < 0), 0, ok_v)
-                                if CHECK_CAUSAL_PHYS:
-                                    ok_v = T.if_then_else(tok_v > q_phys_val, 0, ok_v)
-                                if CHECK_CAUSAL_KVPOS:
-                                    ok_v = T.if_then_else(KVPos[b, safe_tok_v] > q_pos_val, 0, ok_v)
-                                if CHECK_CAUSAL_QPOS:
-                                    ok_v = T.if_then_else(tok_v > q_pos_val, 0, ok_v)
-                                if CHECK_CAUSAL_QI:
-                                    ok_v = T.if_then_else(tok_v > q_i, 0, ok_v)
-                                TokIdx0_sh[j] = T.if_then_else(in_tok, safe_tok_v, 0)
-                                TokValid0_sh[j] = ok_v
-                            T.sync_threads()
-
-                            if use_vec_bf16_k:
-                                for j, d in T.Parallel(BN, D_PAD):
-                                    ok = TokValid0_sh[j] != 0
-                                    if use_int64_k:
-                                        tk = T.Cast("int64", TokIdx0_sh[j])
-                                        K0_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                    else:
-                                        K0_sh[j, d] = T.if_then_else(ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0))
-                            else:
-                                for idx in T.serial(k_flat_iters):
-                                    flat = idx * THR + tid
-                                    j = flat // D_PAD
-                                    d = flat - j * D_PAD
-                                    ok_kd = (TokValid0_sh[j] != 0) & (d < D)
-                                    d_safe = T.min(d, D - 1)
-                                    if use_int64_k:
-                                        tk = T.Cast("int64", TokIdx0_sh[j])
-                                        K0_sh[j, d] = T.if_then_else(ok_kd, K[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                    else:
-                                        K0_sh[j, d] = T.if_then_else(
-                                            ok_kd, K[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                        )
-                            T.sync_threads()
-
-                            # Steady-state pair-unrolled 2-stage ping-pong (2 barriers per tile!).
-                            for pair in T.serial(n_pairs):
-                                t1_base = (pair * 2 + 1) * BN
-                                t2_base = (pair * 2 + 2) * BN
-                                has_t2 = T.if_then_else((pair * 2 + 2) < num_tiles, 1, 0)
-
-                                # --- Step A: tile 2*pair (K0_sh / Tok0) ---
-                                if use_vec_bf16_v:
-                                    for j, d in T.Parallel(BN, DV_PAD):
-                                        ok = TokValid0_sh[j] != 0
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx0_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
-                                            )
-                                else:
-                                    for idx in T.serial(v_flat_iters):
-                                        flat = idx * THR + tid
-                                        j = flat // DV_PAD
-                                        d = flat - j * DV_PAD
-                                        ok_vd = (TokValid0_sh[j] != 0) & (d < DV)
-                                        d_safe = T.min(d, DV - 1)
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx0_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok_vd, V[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok_vd, V[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                            )
-
-                                for idx in T.serial(bn_iters):
-                                    j = idx * THR + tid
-                                    t_loc = t1_base + j
-                                    in_tok = (j < BN) & (t_loc < total_toks)
-                                    t_safe = T.min(t_loc, total_toks - 1)
-                                    b_loc = (t_safe >> BS_SHIFT) if bs_is_pow2 else (t_safe // BS)
-                                    r_loc = (t_safe & BS_MASK) if bs_is_pow2 else (t_safe - b_loc * BS)
-                                    tok_v = ValidStarts_sh[T.min(b_loc, CHUNK_PAD - 1)] + r_loc
-                                    ok_v = T.if_then_else(in_tok & (tok_v >= 0) & (tok_v < KV), 1, 0)
-                                    safe_tok_v = T.min(T.max(tok_v, 0), KV - 1)
-                                    if HAS_KEY_VALID:
-                                        ok_v = T.if_then_else(KeyValid[b, safe_tok_v] == 0, 0, ok_v)
-                                    if HAS_SEG:
-                                        kvseg_v = KVSeg[b, safe_tok_v]
-                                        ok_v = T.if_then_else((kvseg_v != q_seg_val) | (kvseg_v < 0), 0, ok_v)
-                                    if CHECK_CAUSAL_PHYS:
-                                        ok_v = T.if_then_else(tok_v > q_phys_val, 0, ok_v)
-                                    if CHECK_CAUSAL_KVPOS:
-                                        ok_v = T.if_then_else(KVPos[b, safe_tok_v] > q_pos_val, 0, ok_v)
-                                    if CHECK_CAUSAL_QPOS:
-                                        ok_v = T.if_then_else(tok_v > q_pos_val, 0, ok_v)
-                                    if CHECK_CAUSAL_QI:
-                                        ok_v = T.if_then_else(tok_v > q_i, 0, ok_v)
-                                    TokIdx1_sh[j] = T.if_then_else(in_tok, safe_tok_v, 0)
-                                    TokValid1_sh[j] = ok_v
-
-                                T.gemm(Q_sh, K0_sh, S_frag, transpose_B=True, clear_accum=True)
-                                for h, j in T.Parallel(BH, BN):
-                                    qh = q_head_base + h
-                                    v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
-                                    S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
-                                T.reduce_max(S_frag, row_max, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    m_old = m_local[h]
-                                    m_new = T.max(m_old, row_max[h])
-                                    m_local[h] = m_new
-                                    shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
-                                    shift[h] = shift_v
-                                    a_v = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
-                                    alpha[h] = a_v
-                                    alpha_sh[h] = a_v
-                                for h, j in T.Parallel(BH, BN):
-                                    p_val = T.if_then_else(
-                                        S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0
-                                    )
-                                    S_frag[h, j] = p_val
-                                    P_sh[h, j] = T.Cast(ts, p_val)
-                                T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    l_local[h] = l_local[h] * alpha[h] + row_sum[h]
-                                T.sync_threads()
-
-                                if use_vec_bf16_k:
-                                    for j, d in T.Parallel(BN, D_PAD):
-                                        ok = TokValid1_sh[j] != 0
-                                        if use_int64_k:
-                                            tk = T.Cast("int64", TokIdx1_sh[j])
-                                            K1_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                        else:
-                                            K1_sh[j, d] = T.if_then_else(
-                                                ok, K[b, TokIdx1_sh[j], kv_h, d], T.Cast(ts, 0.0)
-                                            )
-                                else:
-                                    for idx in T.serial(k_flat_iters):
-                                        flat = idx * THR + tid
-                                        j = flat // D_PAD
-                                        d = flat - j * D_PAD
-                                        ok_kd = (TokValid1_sh[j] != 0) & (d < D)
-                                        d_safe = T.min(d, D - 1)
-                                        if use_int64_k:
-                                            tk = T.Cast("int64", TokIdx1_sh[j])
-                                            K1_sh[j, d] = T.if_then_else(ok_kd, K[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                        else:
-                                            K1_sh[j, d] = T.if_then_else(
-                                                ok_kd, K[b, TokIdx1_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                            )
-
-                                for h, d in T.Parallel(BH, DV_PAD):
-                                    O_acc[h, d] = O_acc[h, d] * alpha_sh[h]
-                                T.gemm(P_sh, V_sh, O_acc)
-                                T.sync_threads()
-
-                                # --- Step B: tile 2*pair+1 (K1_sh / Tok1) ---
-                                if use_vec_bf16_v:
-                                    for j, d in T.Parallel(BN, DV_PAD):
-                                        ok = TokValid1_sh[j] != 0
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx1_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok, V[b, TokIdx1_sh[j], kv_h, d], T.Cast(ts, 0.0)
-                                            )
-                                else:
-                                    for idx in T.serial(v_flat_iters):
-                                        flat = idx * THR + tid
-                                        j = flat // DV_PAD
-                                        d = flat - j * DV_PAD
-                                        ok_vd = (TokValid1_sh[j] != 0) & (d < DV)
-                                        d_safe = T.min(d, DV - 1)
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx1_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok_vd, V[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok_vd, V[b, TokIdx1_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                            )
-
-                                for _t2p in T.serial(has_t2):
-                                    for idx in T.serial(bn_iters):
-                                        j = idx * THR + tid
-                                        t_loc = t2_base + j
-                                        in_tok = (j < BN) & (t_loc < total_toks)
-                                        t_safe = T.min(t_loc, total_toks - 1)
-                                        b_loc = (t_safe >> BS_SHIFT) if bs_is_pow2 else (t_safe // BS)
-                                        r_loc = (t_safe & BS_MASK) if bs_is_pow2 else (t_safe - b_loc * BS)
-                                        tok_v = ValidStarts_sh[T.min(b_loc, CHUNK_PAD - 1)] + r_loc
-                                        ok_v = T.if_then_else(in_tok & (tok_v >= 0) & (tok_v < KV), 1, 0)
-                                        safe_tok_v = T.min(T.max(tok_v, 0), KV - 1)
+            if USE_PIPELINED:
+                # Step 0: Top-level parallel full-K_BLOCKS first_bad + last_any scan.
+                # Kept at kernel scope so ScanBad_sh/ScanLast_sh die before Step 1.
+                for _scan in T.serial(q_active):
+                    my_bad_v = K_BLOCKS
+                    my_last_v = -1
+                    for s_it in T.serial(T.ceildiv(K_BLOCKS, THR)):
+                        k_slot = s_it * THR + tid
+                        if k_slot < K_BLOCKS:
+                            st = BlockStarts[row, idx_h, k_slot]
+                            in_rng = (st >= 0) & (st <= q_lim_val)
+                            my_last_v = T.if_then_else(in_rng, T.max(my_last_v, k_slot), my_last_v)
+                            full_v = T.if_then_else(in_rng & ((st + BS - 1) <= q_lim_val), 1, 0)
+                            if CHECK_TOK_MASKS:
+                                chk_t = T.if_then_else((my_bad_v == K_BLOCKS) & (full_v != 0), 1, 0)
+                                for _ct in T.serial(chk_t):
+                                    for r_b in T.serial(BS):
+                                        tk_r = T.min(T.max(st + r_b, 0), KV - 1)
                                         if HAS_KEY_VALID:
-                                            ok_v = T.if_then_else(KeyValid[b, safe_tok_v] == 0, 0, ok_v)
+                                            full_v = T.if_then_else(KeyValid[b, tk_r] == 0, 0, full_v)
                                         if HAS_SEG:
-                                            kvseg_v = KVSeg[b, safe_tok_v]
-                                            ok_v = T.if_then_else((kvseg_v != q_seg_val) | (kvseg_v < 0), 0, ok_v)
-                                        if CHECK_CAUSAL_PHYS:
-                                            ok_v = T.if_then_else(tok_v > q_phys_val, 0, ok_v)
+                                            kvseg_v = KVSeg[b, tk_r]
+                                            full_v = T.if_then_else((kvseg_v != q_seg_val) | (kvseg_v < 0), 0, full_v)
                                         if CHECK_CAUSAL_KVPOS:
-                                            ok_v = T.if_then_else(KVPos[b, safe_tok_v] > q_pos_val, 0, ok_v)
-                                        if CHECK_CAUSAL_QPOS:
-                                            ok_v = T.if_then_else(tok_v > q_pos_val, 0, ok_v)
-                                        if CHECK_CAUSAL_QI:
-                                            ok_v = T.if_then_else(tok_v > q_i, 0, ok_v)
-                                        TokIdx0_sh[j] = T.if_then_else(in_tok, safe_tok_v, 0)
-                                        TokValid0_sh[j] = ok_v
+                                            full_v = T.if_then_else(KVPos[b, tk_r] > q_pos_val, 0, full_v)
+                            my_bad_v = T.if_then_else((my_bad_v == K_BLOCKS) & (full_v == 0), k_slot, my_bad_v)
+                    ScanBad_sh[tid] = my_bad_v
+                    ScanLast_sh[tid] = my_last_v
+                    T.sync_threads()
 
-                                T.gemm(Q_sh, K1_sh, S_frag, transpose_B=True, clear_accum=True)
-                                for h, j in T.Parallel(BH, BN):
-                                    qh = q_head_base + h
-                                    v_hj = (TokValid1_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
-                                    S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
-                                T.reduce_max(S_frag, row_max, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    m_old = m_local[h]
-                                    m_new = T.max(m_old, row_max[h])
-                                    m_local[h] = m_new
-                                    shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
-                                    shift[h] = shift_v
-                                    a_v = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
-                                    alpha[h] = a_v
-                                    alpha_sh[h] = a_v
-                                for h, j in T.Parallel(BH, BN):
-                                    p_val = T.if_then_else(
-                                        S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0
-                                    )
-                                    S_frag[h, j] = p_val
-                                    P_sh[h, j] = T.Cast(ts, p_val)
-                                T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    l_local[h] = l_local[h] * alpha[h] + row_sum[h]
-                                T.sync_threads()
+                    if tid == 0:
+                        fb_v = K_BLOCKS
+                        la_v = -1
+                        for t_i in T.serial(THR):
+                            fb_v = T.min(fb_v, ScanBad_sh[t_i])
+                            la_v = T.max(la_v, ScanLast_sh[t_i])
+                        nf_v = fb_v // BLKS_PER_TILE
+                        hp_v = T.if_then_else(nf_v >= NUM_STAGES, 1, 0)
+                        pb_v = T.if_then_else(hp_v != 0, nf_v * BLKS_PER_TILE, 0)
+                        rb_v = T.max(0, (la_v + 1) - pb_v)
+                        meta_sh[5] = nf_v
+                        meta_sh[6] = hp_v
+                        meta_sh[7] = pb_v
+                        meta_sh[8] = rb_v
+                    T.sync_threads()
 
-                                for _k0n in T.serial(has_t2):
-                                    if use_vec_bf16_k:
-                                        for j, d in T.Parallel(BN, D_PAD):
-                                            ok = TokValid0_sh[j] != 0
-                                            if use_int64_k:
-                                                tk = T.Cast("int64", TokIdx0_sh[j])
-                                                K0_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                            else:
-                                                K0_sh[j, d] = T.if_then_else(
-                                                    ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
-                                                )
-                                    else:
-                                        for idx in T.serial(k_flat_iters):
-                                            flat = idx * THR + tid
-                                            j = flat // D_PAD
-                                            d = flat - j * D_PAD
-                                            ok_kd = (TokValid0_sh[j] != 0) & (d < D)
-                                            d_safe = T.min(d, D - 1)
-                                            if use_int64_k:
-                                                tk = T.Cast("int64", TokIdx0_sh[j])
-                                                K0_sh[j, d] = T.if_then_else(
-                                                    ok_kd, K[b, tk, kv_h, d_safe], T.Cast(ts, 0.0)
-                                                )
-                                            else:
-                                                K0_sh[j, d] = T.if_then_else(
-                                                    ok_kd, K[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                                )
+                n_full_tiles = meta_sh[5]
+                has_pipe = meta_sh[6]
+                pipe_blks = meta_sh[7]
+                rem_blks = meta_sh[8]
 
-                                for h, d in T.Parallel(BH, DV_PAD):
-                                    O_acc[h, d] = O_acc[h, d] * alpha_sh[h]
-                                T.gemm(P_sh, V_sh, O_acc)
-                                T.sync_threads()
+                # Step 1: Hot unbroken multi-stage T.Pipelined 128-bit cp.async over all full tiles.
+                # Kept at kernel scope (disjoint from Step 2 & Phase 2) so KV_rem_sh reuses K0_sh/V_sh SMEM.
+                for _hp in T.serial(has_pipe):
+                    for t_step in T.Pipelined(n_full_tiles, num_stages=NUM_STAGES):
+                        for j, d in T.Parallel(BN, D_PAD):
+                            slot_p = t_step * BLKS_PER_TILE + (j >> BS_SHIFT)
+                            tk_i32 = BlockStarts[row, idx_h, slot_p] + (j & BS_MASK)
+                            if use_int64_k:
+                                K0_sh[j, d] = K[b, T.Cast("int64", tk_i32), kv_h, d]
+                            else:
+                                K0_sh[j, d] = K[b, tk_i32, kv_h, d]
+                        for j, d in T.Parallel(BN, DV_PAD):
+                            slot_p = t_step * BLKS_PER_TILE + (j >> BS_SHIFT)
+                            tk_i32 = BlockStarts[row, idx_h, slot_p] + (j & BS_MASK)
+                            if use_int64_v:
+                                V_sh[j, d] = V[b, T.Cast("int64", tk_i32), kv_h, d]
+                            else:
+                                V_sh[j, d] = V[b, tk_i32, kv_h, d]
 
-                            # Optional trailing odd tile (always resides in K0_sh / Tok0).
-                            for _odd in T.serial(has_odd):
-                                if use_vec_bf16_v:
-                                    for j, d in T.Parallel(BN, DV_PAD):
-                                        ok = TokValid0_sh[j] != 0
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx0_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
-                                            )
-                                else:
-                                    for idx in T.serial(v_flat_iters):
-                                        flat = idx * THR + tid
-                                        j = flat // DV_PAD
-                                        d = flat - j * DV_PAD
-                                        ok_vd = (TokValid0_sh[j] != 0) & (d < DV)
-                                        d_safe = T.min(d, DV - 1)
-                                        if use_int64_v:
-                                            tk = T.Cast("int64", TokIdx0_sh[j])
-                                            V_sh[j, d] = T.if_then_else(ok_vd, V[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                        else:
-                                            V_sh[j, d] = T.if_then_else(
-                                                ok_vd, V[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
-                                            )
+                        T.gemm(Q_sh, K0_sh, S_frag, transpose_B=True, clear_accum=True)
+                        if scale_log2e > 0.0:
+                            T.reduce_max(S_frag, row_max, dim=1, clear=True)
+                            for h in T.Parallel(BH):
+                                m_old = m_local[h]
+                                m_new = T.max(m_old, row_max[h] * scale_log2e)
+                                m_local[h] = m_new
+                                shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
+                                shift[h] = shift_v
+                                alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
+                            for h, j in T.Parallel(BH, BN):
+                                p_val = T.exp2(S_frag[h, j] * scale_log2e - shift[h])
+                                S_frag[h, j] = p_val
+                                P_sh[h, j] = T.Cast(ts, p_val)
+                        else:
+                            for h, j in T.Parallel(BH, BN):
+                                S_frag[h, j] = S_frag[h, j] * scale_log2e
+                            T.reduce_max(S_frag, row_max, dim=1, clear=True)
+                            for h in T.Parallel(BH):
+                                m_old = m_local[h]
+                                m_new = T.max(m_old, row_max[h])
+                                m_local[h] = m_new
+                                shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
+                                shift[h] = shift_v
+                                alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
+                            for h, j in T.Parallel(BH, BN):
+                                p_val = T.exp2(S_frag[h, j] - shift[h])
+                                S_frag[h, j] = p_val
+                                P_sh[h, j] = T.Cast(ts, p_val)
+                        T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
+                        for h in T.Parallel(BH):
+                            l_local[h] = l_local[h] * alpha[h] + row_sum[h]
+                        for h, d in T.Parallel(BH, DV_PAD):
+                            O_acc[h, d] = O_acc[h, d] * alpha[h]
+                        T.sync_threads()
+                        T.gemm(P_sh, V_sh, O_acc)
+                T.sync_threads()
 
-                                T.gemm(Q_sh, K0_sh, S_frag, transpose_B=True, clear_accum=True)
-                                for h, j in T.Parallel(BH, BN):
-                                    qh = q_head_base + h
-                                    v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
-                                    S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
-                                T.reduce_max(S_frag, row_max, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    m_old = m_local[h]
-                                    m_new = T.max(m_old, row_max[h])
-                                    m_local[h] = m_new
-                                    shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
-                                    shift[h] = shift_v
-                                    a_v = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
-                                    alpha[h] = a_v
-                                    alpha_sh[h] = a_v
-                                for h, j in T.Parallel(BH, BN):
-                                    p_val = T.if_then_else(
-                                        S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0
-                                    )
-                                    S_frag[h, j] = p_val
-                                    P_sh[h, j] = T.Cast(ts, p_val)
-                                T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
-                                for h in T.Parallel(BH):
-                                    l_local[h] = l_local[h] * alpha[h] + row_sum[h]
-                                T.sync_threads()
+                # Step 2: Exact masked remainder (0 iterations on 94%+ of queries at S=32K).
+                rem_end = pipe_blks + rem_blks
+                rem_tiles = T.ceildiv(rem_blks, BLKS_PER_TILE)
+                for r_step in T.serial(rem_tiles):
+                    b_tile_base = pipe_blks + r_step * BLKS_PER_TILE
+                    for idx in T.serial(bn_iters):
+                        j = idx * THR + tid
+                        k_slot = b_tile_base + (j >> BS_SHIFT)
+                        in_tok = (j < BN) & (k_slot < rem_end) & (k_slot < K_BLOCKS)
+                        st_r = BlockStarts[row, idx_h, T.min(k_slot, K_BUF - 1)]
+                        tok_v = st_r + (j & BS_MASK)
+                        ok_v = T.if_then_else(in_tok & (st_r >= 0) & (tok_v >= 0) & (tok_v < KV), 1, 0)
+                        safe_tok_v = T.min(T.max(tok_v, 0), KV - 1)
+                        if HAS_KEY_VALID:
+                            ok_v = T.if_then_else(KeyValid[b, safe_tok_v] == 0, 0, ok_v)
+                        if HAS_SEG:
+                            kvseg_v = KVSeg[b, safe_tok_v]
+                            ok_v = T.if_then_else((kvseg_v != q_seg_val) | (kvseg_v < 0), 0, ok_v)
+                        if CHECK_CAUSAL_PHYS:
+                            ok_v = T.if_then_else(tok_v > q_phys_val, 0, ok_v)
+                        if CHECK_CAUSAL_KVPOS:
+                            ok_v = T.if_then_else(KVPos[b, safe_tok_v] > q_pos_val, 0, ok_v)
+                        if CHECK_CAUSAL_QPOS:
+                            ok_v = T.if_then_else(tok_v > q_pos_val, 0, ok_v)
+                        if CHECK_CAUSAL_QI:
+                            ok_v = T.if_then_else(tok_v > q_i, 0, ok_v)
+                        TokIdx0_sh[j] = T.if_then_else(ok_v != 0, safe_tok_v, 0)
+                        TokValid0_sh[j] = ok_v
+                    T.sync_threads()
 
-                                for h, d in T.Parallel(BH, DV_PAD):
-                                    O_acc[h, d] = O_acc[h, d] * alpha_sh[h]
-                                T.gemm(P_sh, V_sh, O_acc)
-                                T.sync_threads()
-                    else:
+                    any_v = 0
+                    for j in T.serial(BN):
+                        any_v = any_v | TokValid0_sh[j]
+                    for _rt in T.serial(T.if_then_else(any_v != 0, 1, 0)):
+                        for j, d in T.Parallel(BN, D_PAD):
+                            ok = TokValid0_sh[j] != 0
+                            if use_int64_k:
+                                tk = T.Cast("int64", TokIdx0_sh[j])
+                                KV_rem_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                            else:
+                                KV_rem_sh[j, d] = T.if_then_else(ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0))
+                        T.sync_threads()
+
+                        T.gemm(Q_sh, KV_rem_sh, S_frag, transpose_B=True, clear_accum=True)
+                        for h, j in T.Parallel(BH, BN):
+                            qh = q_head_base + h
+                            v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
+                            S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
+
+                        T.reduce_max(S_frag, row_max, dim=1, clear=True)
+                        for h in T.Parallel(BH):
+                            m_old = m_local[h]
+                            m_new = T.max(m_old, row_max[h])
+                            m_local[h] = m_new
+                            shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
+                            shift[h] = shift_v
+                            alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
+                        for h, j in T.Parallel(BH, BN):
+                            p_val = T.if_then_else(S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0)
+                            S_frag[h, j] = p_val
+                            P_sh[h, j] = T.Cast(ts, p_val)
+                        T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
+                        for h in T.Parallel(BH):
+                            l_local[h] = l_local[h] * alpha[h] + row_sum[h]
+                        for h, d in T.Parallel(BH, DV_PAD):
+                            O_acc[h, d] = O_acc[h, d] * alpha[h]
+                        T.sync_threads()
+
+                        for j, d in T.Parallel(BN, DV_PAD):
+                            ok = TokValid0_sh[j] != 0
+                            if use_int64_v:
+                                tk = T.Cast("int64", TokIdx0_sh[j])
+                                KV_rem_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                            else:
+                                KV_rem_sh[j, d] = T.if_then_else(ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0))
+                        T.sync_threads()
+
+                        T.gemm(P_sh, KV_rem_sh, O_acc)
+                    T.sync_threads()
+            else:
+                for _work in T.serial(q_active):
+                    for c_idx in T.serial(static_num_chunks):
+                        for idx in T.serial(chunk_blk_iters):
+                            kp = idx * THR + tid
+                            k_slot = c_idx * CHUNK_BLK + kp
+                            in_k = k_slot < K_BLOCKS
+                            st = BlockStarts[row, idx_h, T.min(k_slot, K_BUF - 1)]
+                            ok_v = T.if_then_else(in_k & (st >= 0) & (st < KV), 1, 0)
+                            if CHECK_CAUSAL_PHYS:
+                                ok_v = T.if_then_else(st > q_phys_val, 0, ok_v)
+                            if CHECK_CAUSAL_QPOS:
+                                ok_v = T.if_then_else(st > q_pos_val, 0, ok_v)
+                            if CHECK_CAUSAL_QI:
+                                ok_v = T.if_then_else(st > q_i, 0, ok_v)
+                            RawStarts_sh[kp] = T.if_then_else(ok_v != 0, st, -1)
+                        T.sync_threads()
+
+                        # Fast 2-level all-thread compaction of RawStarts_sh -> ValidStarts_sh.
+                        cnt_v = 0
+                        for s_k in T.serial(ITEMS_PER_THR):
+                            rv = RawStarts_sh[tid * ITEMS_PER_THR + s_k]
+                            cnt_v = cnt_v + T.if_then_else(rv >= 0, 1, 0)
+                        ChunkSum_sh[tid] = cnt_v
+                        T.sync_threads()
+
+                        if tid < SCAN_GRP:
+                            gsum_v = 0
+                            for k_w in T.serial(SCAN_W):
+                                ChunkOff_sh[tid * SCAN_W + k_w] = gsum_v
+                                gsum_v = gsum_v + ChunkSum_sh[tid * SCAN_W + k_w]
+                            GrpSum_sh[tid] = gsum_v
+                        T.sync_threads()
+
+                        base_v = ChunkOff_sh[tid]
+                        run_v = 0
+                        for g_i in T.serial(SCAN_GRP):
+                            cs_v = GrpSum_sh[g_i]
+                            base_v = base_v + T.if_then_else(g_i < my_grp, cs_v, 0)
+                            run_v = run_v + cs_v
+
+                        for s_k in T.serial(ITEMS_PER_THR):
+                            st_v = RawStarts_sh[tid * ITEMS_PER_THR + s_k]
+                            if st_v >= 0:
+                                ValidStarts_sh[T.min(T.max(base_v, 0), CHUNK_PAD - 1)] = st_v
+                                base_v = base_v + 1
+                        T.sync_threads()
+
+                        total_toks = run_v * BS
+                        num_tiles = T.ceildiv(total_toks, BN)
                         for t_step in T.serial(num_tiles):
                             tile_base = t_step * BN
                             for idx in T.serial(bn_iters):
@@ -846,7 +740,6 @@ def make_qsa_block_sparse_fwd_prim_func(
                                         )
                             T.sync_threads()
 
-                            # Overlap V_sh gather with Q @ K0 + softmax before the P @ V barrier (0 extra SMEM!).
                             if use_vec_bf16_v:
                                 for j, d in T.Parallel(BN, DV_PAD):
                                     ok = TokValid0_sh[j] != 0
@@ -884,9 +777,7 @@ def make_qsa_block_sparse_fwd_prim_func(
                                 m_local[h] = m_new
                                 shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
                                 shift[h] = shift_v
-                                a_v = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
-                                alpha[h] = a_v
-                                alpha_sh[h] = a_v
+                                alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
                             for h, j in T.Parallel(BH, BN):
                                 p_val = T.if_then_else(S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0)
                                 S_frag[h, j] = p_val
@@ -894,9 +785,9 @@ def make_qsa_block_sparse_fwd_prim_func(
                             T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
                             for h in T.Parallel(BH):
                                 l_local[h] = l_local[h] * alpha[h] + row_sum[h]
-                            T.sync_threads()
                             for h, d in T.Parallel(BH, DV_PAD):
-                                O_acc[h, d] = O_acc[h, d] * alpha_sh[h]
+                                O_acc[h, d] = O_acc[h, d] * alpha[h]
+                            T.sync_threads()
                             T.gemm(P_sh, V_sh, O_acc)
                             T.sync_threads()
 
@@ -938,90 +829,145 @@ def make_qsa_block_sparse_fwd_prim_func(
                         has_tail_tile = T.if_then_else(any_v != 0, 1, 0)
 
                         for _ht in T.serial(has_tail_tile):
-                            if use_vec_bf16_k:
+                            if USE_PIPELINED:
                                 for j, d in T.Parallel(BN, D_PAD):
                                     ok = TokValid0_sh[j] != 0
                                     if use_int64_k:
                                         tk = T.Cast("int64", TokIdx0_sh[j])
-                                        K0_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                                        KV_rem_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
                                     else:
-                                        K0_sh[j, d] = T.if_then_else(ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0))
-                            else:
-                                for idx in T.serial(k_flat_iters):
-                                    flat = idx * THR + tid
-                                    j = flat // D_PAD
-                                    d = flat - j * D_PAD
-                                    ok_kd = (TokValid0_sh[j] != 0) & (d < D)
-                                    d_safe = T.min(d, D - 1)
-                                    if use_int64_k:
-                                        tk = T.Cast("int64", TokIdx0_sh[j])
-                                        K0_sh[j, d] = T.if_then_else(ok_kd, K[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                    else:
-                                        K0_sh[j, d] = T.if_then_else(
-                                            ok_kd, K[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
+                                        KV_rem_sh[j, d] = T.if_then_else(
+                                            ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
                                         )
-                            T.sync_threads()
+                                T.sync_threads()
 
-                            # Overlap V_sh gather with Q @ K0 + softmax before the P @ V barrier (0 extra SMEM!).
-                            if use_vec_bf16_v:
+                                T.gemm(Q_sh, KV_rem_sh, S_frag, transpose_B=True, clear_accum=True)
+                                for h, j in T.Parallel(BH, BN):
+                                    qh = q_head_base + h
+                                    v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
+                                    S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
+
+                                T.reduce_max(S_frag, row_max, dim=1, clear=True)
+                                for h in T.Parallel(BH):
+                                    m_old = m_local[h]
+                                    m_new = T.max(m_old, row_max[h])
+                                    m_local[h] = m_new
+                                    shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
+                                    shift[h] = shift_v
+                                    alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
+                                for h, j in T.Parallel(BH, BN):
+                                    p_val = T.if_then_else(
+                                        S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0
+                                    )
+                                    S_frag[h, j] = p_val
+                                    P_sh[h, j] = T.Cast(ts, p_val)
+                                T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
+                                for h in T.Parallel(BH):
+                                    l_local[h] = l_local[h] * alpha[h] + row_sum[h]
+                                for h, d in T.Parallel(BH, DV_PAD):
+                                    O_acc[h, d] = O_acc[h, d] * alpha[h]
+                                T.sync_threads()
+
                                 for j, d in T.Parallel(BN, DV_PAD):
                                     ok = TokValid0_sh[j] != 0
                                     if use_int64_v:
                                         tk = T.Cast("int64", TokIdx0_sh[j])
-                                        V_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                                        KV_rem_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
                                     else:
-                                        V_sh[j, d] = T.if_then_else(ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0))
-                            else:
-                                for idx in T.serial(v_flat_iters):
-                                    flat = idx * THR + tid
-                                    j = flat // DV_PAD
-                                    d = flat - j * DV_PAD
-                                    ok_vd = (TokValid0_sh[j] != 0) & (d < DV)
-                                    d_safe = T.min(d, DV - 1)
-                                    if use_int64_v:
-                                        tk = T.Cast("int64", TokIdx0_sh[j])
-                                        V_sh[j, d] = T.if_then_else(ok_vd, V[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
-                                    else:
-                                        V_sh[j, d] = T.if_then_else(
-                                            ok_vd, V[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
+                                        KV_rem_sh[j, d] = T.if_then_else(
+                                            ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
                                         )
+                                T.sync_threads()
 
-                            T.gemm(Q_sh, K0_sh, S_frag, transpose_B=True, clear_accum=True)
+                                T.gemm(P_sh, KV_rem_sh, O_acc)
+                            else:
+                                if use_vec_bf16_k:
+                                    for j, d in T.Parallel(BN, D_PAD):
+                                        ok = TokValid0_sh[j] != 0
+                                        if use_int64_k:
+                                            tk = T.Cast("int64", TokIdx0_sh[j])
+                                            K0_sh[j, d] = T.if_then_else(ok, K[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                                        else:
+                                            K0_sh[j, d] = T.if_then_else(
+                                                ok, K[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
+                                            )
+                                else:
+                                    for idx in T.serial(k_flat_iters):
+                                        flat = idx * THR + tid
+                                        j = flat // D_PAD
+                                        d = flat - j * D_PAD
+                                        ok_kd = (TokValid0_sh[j] != 0) & (d < D)
+                                        d_safe = T.min(d, D - 1)
+                                        if use_int64_k:
+                                            tk = T.Cast("int64", TokIdx0_sh[j])
+                                            K0_sh[j, d] = T.if_then_else(ok_kd, K[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
+                                        else:
+                                            K0_sh[j, d] = T.if_then_else(
+                                                ok_kd, K[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
+                                            )
+                                T.sync_threads()
 
-                            for h, j in T.Parallel(BH, BN):
-                                qh = q_head_base + h
-                                v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
-                                S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
+                                if use_vec_bf16_v:
+                                    for j, d in T.Parallel(BN, DV_PAD):
+                                        ok = TokValid0_sh[j] != 0
+                                        if use_int64_v:
+                                            tk = T.Cast("int64", TokIdx0_sh[j])
+                                            V_sh[j, d] = T.if_then_else(ok, V[b, tk, kv_h, d], T.Cast(ts, 0.0))
+                                        else:
+                                            V_sh[j, d] = T.if_then_else(
+                                                ok, V[b, TokIdx0_sh[j], kv_h, d], T.Cast(ts, 0.0)
+                                            )
+                                else:
+                                    for idx in T.serial(v_flat_iters):
+                                        flat = idx * THR + tid
+                                        j = flat // DV_PAD
+                                        d = flat - j * DV_PAD
+                                        ok_vd = (TokValid0_sh[j] != 0) & (d < DV)
+                                        d_safe = T.min(d, DV - 1)
+                                        if use_int64_v:
+                                            tk = T.Cast("int64", TokIdx0_sh[j])
+                                            V_sh[j, d] = T.if_then_else(ok_vd, V[b, tk, kv_h, d_safe], T.Cast(ts, 0.0))
+                                        else:
+                                            V_sh[j, d] = T.if_then_else(
+                                                ok_vd, V[b, TokIdx0_sh[j], kv_h, d_safe], T.Cast(ts, 0.0)
+                                            )
 
-                            T.reduce_max(S_frag, row_max, dim=1, clear=True)
-                            for h in T.Parallel(BH):
-                                m_old = m_local[h]
-                                m_new = T.max(m_old, row_max[h])
-                                m_local[h] = m_new
-                                shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
-                                shift[h] = shift_v
-                                a_v = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
-                                alpha[h] = a_v
-                                alpha_sh[h] = a_v
-                            for h, j in T.Parallel(BH, BN):
-                                p_val = T.if_then_else(S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0)
-                                S_frag[h, j] = p_val
-                                P_sh[h, j] = T.Cast(ts, p_val)
-                            T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
-                            for h in T.Parallel(BH):
-                                l_local[h] = l_local[h] * alpha[h] + row_sum[h]
-                            T.sync_threads()
-                            for h, d in T.Parallel(BH, DV_PAD):
-                                O_acc[h, d] = O_acc[h, d] * alpha_sh[h]
-                            T.gemm(P_sh, V_sh, O_acc)
-                            T.sync_threads()
+                                T.gemm(Q_sh, K0_sh, S_frag, transpose_B=True, clear_accum=True)
+
+                                for h, j in T.Parallel(BH, BN):
+                                    qh = q_head_base + h
+                                    v_hj = (TokValid0_sh[j] != 0) & (qh < q_head_limit) & (qh < HQ)
+                                    S_frag[h, j] = T.if_then_else(v_hj, S_frag[h, j] * scale_log2e, neg_inf)
+
+                                T.reduce_max(S_frag, row_max, dim=1, clear=True)
+                                for h in T.Parallel(BH):
+                                    m_old = m_local[h]
+                                    m_new = T.max(m_old, row_max[h])
+                                    m_local[h] = m_new
+                                    shift_v = T.if_then_else(m_new > neg_thresh, m_new, 0.0)
+                                    shift[h] = shift_v
+                                    alpha[h] = T.if_then_else(m_old > neg_thresh, T.exp2(m_old - shift_v), 0.0)
+                                for h, j in T.Parallel(BH, BN):
+                                    p_val = T.if_then_else(
+                                        S_frag[h, j] > neg_thresh, T.exp2(S_frag[h, j] - shift[h]), 0.0
+                                    )
+                                    S_frag[h, j] = p_val
+                                    P_sh[h, j] = T.Cast(ts, p_val)
+                                T.reduce_sum(S_frag, row_sum, dim=1, clear=True)
+                                for h in T.Parallel(BH):
+                                    l_local[h] = l_local[h] * alpha[h] + row_sum[h]
+                                for h, d in T.Parallel(BH, DV_PAD):
+                                    O_acc[h, d] = O_acc[h, d] * alpha[h]
+                                T.sync_threads()
+                                T.gemm(P_sh, V_sh, O_acc)
+                        T.sync_threads()
 
             # ------------------------------------------------------------------
             # Epilogue: normalize Out and emit base-2 LSE
             # ------------------------------------------------------------------
             for h in T.Parallel(BH):
                 il = T.if_then_else(l_local[h] > 0.0, 1.0 / T.max(l_local[h], 1.0e-30), 0.0)
-                inv_l_sh[h] = T.if_then_else(q_active != 0, il, 0.0)
+                alpha[h] = T.if_then_else(q_active != 0, il, 0.0)
                 if SAVE_LSE:
                     qh = q_head_base + h
                     if (qh < q_head_limit) & (qh < HQ):
@@ -1030,11 +976,10 @@ def make_qsa_block_sparse_fwd_prim_func(
                             m_local[h] + T.log2(T.max(l_local[h], 1.0e-30)),
                             neg_inf,
                         )
-            T.sync_threads()
             for h, d in T.Parallel(BH, DV_PAD):
                 qh = q_head_base + h
                 if (qh < q_head_limit) & (qh < HQ) & (d < DV):
-                    Out[row, qh, d] = T.Cast(ts, O_acc[h, d] * inv_l_sh[h])
+                    Out[row, qh, d] = T.Cast(ts, O_acc[h, d] * alpha[h])
 
     return qsa_block_sparse_fwd
 

@@ -54,6 +54,8 @@ from ._kernel import (
     make_kda_chunk_bwd_intra_sm100_tmem_prim_func,
     make_kda_chunk_output_prim_func,
     make_kda_chunk_output_sm100_tmem_prim_func,
+    make_kda_chunk_state_bridge_sm100_tmem_prim_func,
+    make_kda_chunk_state_mat_pass1_sm100_tmem_prim_func,
     make_kda_chunk_state_recurrence_prim_func,
     make_kda_chunk_state_recurrence_sm100_tmem_prim_func,
     make_kda_chunk_wy_prep_prim_func,
@@ -66,11 +68,25 @@ from ._kernel import (
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
 _FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
+_SM100_PASS_CONFIGS: dict[str, bool] = {"tl.disable_warp_specialized": True}
+_SM100_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.enable_fast_math": True,
+    "tl.disable_warp_specialized": True,
+}
 
 
-def _pass_configs_for_prec(high_prec: bool) -> dict[str, bool] | None:
-    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32``) when ``high_prec=False``."""
+def _pass_configs_for_prec(high_prec: bool, *, use_sm100: bool = False) -> dict[str, bool] | None:
+    """Enable fast-math when ``high_prec=False`` and disable warp-spec on explicit SM100 TMEM kernels."""
+    if use_sm100:
+        return _SM100_PASS_CONFIGS if high_prec else _SM100_FAST_MATH_PASS_CONFIGS
     return None if high_prec else _FAST_MATH_PASS_CONFIGS
+
+
+def _inter_store_dtype(high_prec: bool, dtype):
+    """Store GEMM-only intermediates in bf16 for ``precision='default'`` bf16 inputs, else fp32."""
+    if (not high_prec) and jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16):
+        return jnp.bfloat16
+    return jnp.float32
 
 
 @functools.lru_cache(maxsize=1)
@@ -110,13 +126,38 @@ def _can_use_sm100_tmem(block_t: int, k_dim: int, v_dim: int) -> bool:
     return int(block_t) == 64 and int(k_dim) in (64, 128) and int(v_dim) >= 64 and (int(v_dim) % 64) == 0
 
 
+def _pick_super_chunks(B: int, H: int, Vd: int, NC: int, use_sm100: bool, return_chunk_states: bool) -> int:
+    """Select super-chunk count ``P >= 2`` for SM100 2-pass parallel scan only for very tiny CTA counts.
+
+    B300 hardware sweeps (``H=32, Vd=128`` -> ``64`` base CTAs) proved single-pass ``P=1`` beats
+    2-pass ``P in {2, 4, 8}`` because 2-pass doubles ``W/U/K_hat/G_cs/dO`` traffic plus transition
+    matrix and bridge launches. Keep ``P >= 2`` only when ``base_ctas < 32``.
+    """
+    if (not use_sm100) or return_chunk_states or NC < 16:
+        return 1
+    base_ctas = B * H * (Vd // 64)
+    if base_ctas >= 32:
+        return 1
+    max_p = min(8, NC // 4)
+    target_p = min(max_p, max(2, (64 + base_ctas - 1) // base_ctas + 1))
+    l_sc = (NC + target_p - 1) // target_p
+    p = (NC + l_sc - 1) // l_sc
+    return p if p >= 2 else 1
+
+
 _INIT_CACHE: dict[tuple, callable] = {}
 _LOCAL_RUN_CACHE: dict[tuple, callable] = {}
 _SERIAL_META_CACHE: dict[tuple, callable] = {}
 _WY_PREP_CACHE: dict[tuple, callable] = {}
 _STATE_REC_CACHE: dict[tuple, callable] = {}
+_STATE_REC_P1_CACHE: dict[tuple, callable] = {}
+_STATE_REC_P2_CACHE: dict[tuple, callable] = {}
+_STATE_MAT_P1_CACHE: dict[tuple, callable] = {}
+_STATE_BRIDGE_CACHE: dict[tuple, callable] = {}
 _CHUNK_OUT_CACHE: dict[tuple, callable] = {}
 _BWD_DH_CACHE: dict[tuple, callable] = {}
+_BWD_DH_P1_CACHE: dict[tuple, callable] = {}
+_BWD_DH_P2_CACHE: dict[tuple, callable] = {}
 _BWD_INTRA_CACHE: dict[tuple, callable] = {}
 _BWD_DQK_CACHE: dict[tuple, callable] = {}
 _L2NORM_BWD_CACHE: dict[tuple, callable] = {}
@@ -210,7 +251,21 @@ def _get_serial_meta(B, L, L_seg, continue_initial_state):
 
 def _get_wy_prep(B, H, L, K, V, BT, use_qk_l2norm, use_seg, high_prec, dtype):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, bool(use_qk_l2norm), bool(use_seg), bool(high_prec), str(jnp.dtype(dtype)), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (
+        B,
+        H,
+        L,
+        K,
+        V,
+        BT,
+        bool(use_qk_l2norm),
+        bool(use_seg),
+        bool(high_prec),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(inter_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _WY_PREP_CACHE.get(key)
         if cached is not None:
@@ -229,30 +284,45 @@ def _get_wy_prep(B, H, L, K, V, BT, use_qk_l2norm, use_seg, high_prec, dtype):
             use_seg=use_seg,
             high_prec=high_prec,
             dtype=dtype,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, H, S_pad, K), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
                 jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, V), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, S_pad, BT), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, BT), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, K), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, K), inter_dtype),
                 jax.ShapeDtypeStruct((B, H, S_pad), jnp.float32),
                 jax.ShapeDtypeStruct((B, H, S_pad), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _WY_PREP_CACHE[key] = ffi
         return ffi
 
 
-def _get_state_rec(B, H, L, K, V, BT, CPO, emit_post_h, use_seg, high_prec):
+def _get_state_rec(B, H, L, K, V, BT, CPO, emit_post_h, use_seg, high_prec, dtype):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, CPO, bool(emit_post_h), bool(use_seg), bool(high_prec), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (
+        B,
+        H,
+        L,
+        K,
+        V,
+        BT,
+        CPO,
+        bool(emit_post_h),
+        bool(use_seg),
+        bool(high_prec),
+        str(jnp.dtype(inter_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _STATE_REC_CACHE.get(key)
         if cached is not None:
@@ -278,25 +348,159 @@ def _get_state_rec(B, H, L, K, V, BT, CPO, emit_post_h, use_seg, high_prec):
             emit_post_h=emit_post_h,
             use_seg=use_seg,
             high_prec=high_prec,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, H, K, V), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, H_pad, V), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, V), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
                 jax.ShapeDtypeStruct(post_shape, jnp.float32),
             ),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _STATE_REC_CACHE[key] = ffi
         return ffi
 
 
-def _get_chunk_out(B, H, L, K, V, BT, use_seg, high_prec):
+def _get_state_rec_p1(B, H, L, K, V, BT, use_seg, high_prec, dtype, super_chunks):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), super_chunks)
+    with _LOCK:
+        cached = _STATE_REC_P1_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (L + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * K
+        prim = make_kda_chunk_state_recurrence_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            seq_len=L,
+            k_dim=K,
+            v_dim=V,
+            block_t=BT,
+            chunks_per_out=1,
+            emit_post_h=False,
+            use_seg=use_seg,
+            high_prec=high_prec,
+            inter_dtype=inter_dtype,
+            super_chunks=super_chunks,
+            super_pass=1,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, H, super_chunks - 1, K, V), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
+            ),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_REC_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_rec_p2(B, H, L, K, V, BT, use_seg, high_prec, dtype, super_chunks):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), super_chunks)
+    with _LOCK:
+        cached = _STATE_REC_P2_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (L + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * K
+        prim = make_kda_chunk_state_recurrence_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            seq_len=L,
+            k_dim=K,
+            v_dim=V,
+            block_t=BT,
+            chunks_per_out=1,
+            emit_post_h=False,
+            use_seg=use_seg,
+            high_prec=high_prec,
+            inter_dtype=inter_dtype,
+            super_chunks=super_chunks,
+            super_pass=2,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, H, K, V), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
+            ),
+            input_output_aliases={6: 1, 7: 2},
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_REC_P2_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_mat_p1(B, H, L, K, V, BT, use_seg, high_prec, dtype, super_chunks):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), super_chunks)
+    with _LOCK:
+        cached = _STATE_MAT_P1_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_kda_chunk_state_mat_pass1_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            seq_len=L,
+            k_dim=K,
+            v_dim=V,
+            block_t=BT,
+            use_seg=use_seg,
+            high_prec=high_prec,
+            super_chunks=super_chunks,
+            inter_dtype=inter_dtype,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=jax.ShapeDtypeStruct((B, H, super_chunks - 2, K, K), jnp.float32),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_MAT_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_state_bridge(B, H, K, V, super_chunks, reverse):
+    key = (B, H, K, V, super_chunks, bool(reverse))
+    with _LOCK:
+        cached = _STATE_BRIDGE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_kda_chunk_state_bridge_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            k_dim=K,
+            v_dim=V,
+            super_chunks=super_chunks,
+            reverse=reverse,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=jax.ShapeDtypeStruct((B, H, super_chunks - 1, K, V), jnp.float32),
+            pass_configs=_SM100_PASS_CONFIGS,
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _STATE_BRIDGE_CACHE[key] = ffi
+        return ffi
+
+
+def _get_chunk_out(B, H, L, K, V, BT, use_seg, high_prec, dtype):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), use_sm100)
     with _LOCK:
         cached = _CHUNK_OUT_CACHE.get(key)
         if cached is not None:
@@ -311,20 +515,35 @@ def _get_chunk_out(B, H, L, K, V, BT, use_seg, high_prec):
             block_t=BT,
             use_seg=use_seg,
             high_prec=high_prec,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=jax.ShapeDtypeStruct((B, H, L, V), jnp.float32),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_OUT_CACHE[key] = ffi
         return ffi
 
 
-def _get_bwd_dh(B, H, L, K, V, BT, CPO, use_seg, use_post_grad, high_prec):
+def _get_bwd_dh(B, H, L, K, V, BT, CPO, use_seg, use_post_grad, high_prec, dtype):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, CPO, bool(use_seg), bool(use_post_grad), bool(high_prec), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (
+        B,
+        H,
+        L,
+        K,
+        V,
+        BT,
+        CPO,
+        bool(use_seg),
+        bool(use_post_grad),
+        bool(high_prec),
+        str(jnp.dtype(inter_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _BWD_DH_CACHE.get(key)
         if cached is not None:
@@ -344,24 +563,117 @@ def _get_bwd_dh(B, H, L, K, V, BT, CPO, use_seg, use_post_grad, high_prec):
             use_seg=use_seg,
             use_post_grad=use_post_grad,
             high_prec=high_prec,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
-                jax.ShapeDtypeStruct((B, H, H_pad, V), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, V), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
                 jax.ShapeDtypeStruct((B, H, K, V), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_DH_CACHE[key] = ffi
         return ffi
 
 
+def _get_bwd_dh_p1(B, H, L, K, V, BT, use_seg, high_prec, dtype, super_chunks):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), super_chunks)
+    with _LOCK:
+        cached = _BWD_DH_P1_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (L + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * K
+        prim = make_kda_chunk_bwd_dh_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            seq_len=L,
+            k_dim=K,
+            v_dim=V,
+            block_t=BT,
+            chunks_per_out=1,
+            use_seg=use_seg,
+            use_post_grad=False,
+            high_prec=high_prec,
+            inter_dtype=inter_dtype,
+            super_chunks=super_chunks,
+            super_pass=1,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, super_chunks - 1, K, V), jnp.float32),
+            ),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _BWD_DH_P1_CACHE[key] = ffi
+        return ffi
+
+
+def _get_bwd_dh_p2(B, H, L, K, V, BT, use_seg, high_prec, dtype, super_chunks):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(inter_dtype)), super_chunks)
+    with _LOCK:
+        cached = _BWD_DH_P2_CACHE.get(key)
+        if cached is not None:
+            return cached
+        NC = (L + BT - 1) // BT
+        S_pad = NC * BT
+        H_pad = NC * K
+        prim = make_kda_chunk_bwd_dh_sm100_tmem_prim_func(
+            batch=B,
+            num_heads=H,
+            seq_len=L,
+            k_dim=K,
+            v_dim=V,
+            block_t=BT,
+            chunks_per_out=1,
+            use_seg=use_seg,
+            use_post_grad=False,
+            high_prec=high_prec,
+            inter_dtype=inter_dtype,
+            super_chunks=super_chunks,
+            super_pass=2,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, H, H_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, V), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, K, V), jnp.float32),
+            ),
+            input_output_aliases={8: 0, 9: 1},
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=True),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _BWD_DH_P2_CACHE[key] = ffi
+        return ffi
+
+
 def _get_bwd_intra(B, H, L, K, V, BT, use_seg, high_prec, dtype):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), str(jnp.dtype(dtype)), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (
+        B,
+        H,
+        L,
+        K,
+        V,
+        BT,
+        bool(use_seg),
+        bool(high_prec),
+        str(jnp.dtype(dtype)),
+        str(jnp.dtype(inter_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _BWD_INTRA_CACHE.get(key)
         if cached is not None:
@@ -379,61 +691,99 @@ def _get_bwd_intra(B, H, L, K, V, BT, use_seg, high_prec, dtype):
             use_seg=use_seg,
             high_prec=high_prec,
             dtype=dtype,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((B, H, L, V), dtype),
                 jax.ShapeDtypeStruct((B, H, S_pad), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, BT), jnp.float32),
-                jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, S_pad, BT), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, BT), inter_dtype),
+                jax.ShapeDtypeStruct((B, H, S_pad, K), inter_dtype),
                 jax.ShapeDtypeStruct((B, H, NC, K), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_INTRA_CACHE[key] = ffi
         return ffi
 
 
-def _get_bwd_dqk(B, H, L, K, V, BT, use_seg, high_prec):
+def _get_bwd_dqk(B, H, L, K, V, BT, use_seg, high_prec, dtype, *, use_qk_l2norm: bool = True):
     use_sm100 = _can_use_sm100_tmem(BT, K, V)
-    key = (B, H, L, K, V, BT, bool(use_seg), bool(high_prec), use_sm100)
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (
+        B,
+        H,
+        L,
+        K,
+        V,
+        BT,
+        bool(use_seg),
+        bool(high_prec),
+        bool(use_qk_l2norm) if use_sm100 else False,
+        str(jnp.dtype(dtype)) if use_sm100 else "",
+        str(jnp.dtype(inter_dtype)),
+        use_sm100,
+    )
     with _LOCK:
         cached = _BWD_DQK_CACHE.get(key)
         if cached is not None:
             return cached
         NC = (L + BT - 1) // BT
         S_pad = NC * BT
-        factory = make_kda_chunk_bwd_dqk_sm100_tmem_prim_func if use_sm100 else make_kda_chunk_bwd_dqk_prim_func
-        prim = factory(
-            batch=B,
-            num_heads=H,
-            seq_len=L,
-            k_dim=K,
-            v_dim=V,
-            block_t=BT,
-            use_seg=use_seg,
-            high_prec=high_prec,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=(
+        if use_sm100:
+            prim = make_kda_chunk_bwd_dqk_sm100_tmem_prim_func(
+                batch=B,
+                num_heads=H,
+                seq_len=L,
+                k_dim=K,
+                v_dim=V,
+                block_t=BT,
+                use_seg=use_seg,
+                high_prec=high_prec,
+                use_qk_l2norm=use_qk_l2norm,
+                dtype=dtype,
+                inter_dtype=inter_dtype,
+            )
+            out_specs = (
+                jax.ShapeDtypeStruct((B, H, L, K), dtype),
+                jax.ShapeDtypeStruct((B, H, L, K), dtype),
+                jax.ShapeDtypeStruct((B, H, L), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, L, K), jnp.float32),
+            )
+        else:
+            prim = make_kda_chunk_bwd_dqk_prim_func(
+                batch=B,
+                num_heads=H,
+                seq_len=L,
+                k_dim=K,
+                v_dim=V,
+                block_t=BT,
+                use_seg=use_seg,
+                high_prec=high_prec,
+                inter_dtype=inter_dtype,
+            )
+            out_specs = (
                 jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
                 jax.ShapeDtypeStruct((B, H, S_pad, K), jnp.float32),
                 jax.ShapeDtypeStruct((B, H, L), jnp.float32),
                 jax.ShapeDtypeStruct((B, H, L, K), jnp.float32),
-            ),
-            pass_configs=_pass_configs_for_prec(high_prec),
+            )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=out_specs,
+            pass_configs=_pass_configs_for_prec(high_prec, use_sm100=use_sm100),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_DQK_CACHE[key] = ffi
         return ffi
 
 
-def _get_l2norm_bwd(B, H, L, K, BT, use_qk_l2norm, use_seg, dtype):
-    key = (B, H, L, K, BT, bool(use_qk_l2norm), bool(use_seg), str(jnp.dtype(dtype)))
+def _get_l2norm_bwd(B, H, L, K, BT, use_qk_l2norm, use_seg, high_prec, dtype):
+    inter_dtype = _inter_store_dtype(high_prec, dtype)
+    key = (B, H, L, K, BT, bool(use_qk_l2norm), bool(use_seg), str(jnp.dtype(dtype)), str(jnp.dtype(inter_dtype)))
     with _LOCK:
         cached = _L2NORM_BWD_CACHE.get(key)
         if cached is not None:
@@ -447,6 +797,7 @@ def _get_l2norm_bwd(B, H, L, K, BT, use_qk_l2norm, use_seg, dtype):
             use_qk_l2norm=use_qk_l2norm,
             use_seg=use_seg,
             dtype=dtype,
+            inter_dtype=inter_dtype,
         )
         ffi = build_tilelang_call(
             prim,
@@ -636,28 +987,56 @@ def _kda_chunk_fwd(
     V = v.shape[-1]
     NC = (L + block_t - 1) // block_t
     NC_out = (NC + chunks_per_out - 1) // chunks_per_out
+    use_sm100 = _can_use_sm100_tmem(block_t, K, V)
+    P = _pick_super_chunks(B, H, V, NC, use_sm100, return_chunk_states)
 
     prep = _get_wy_prep(B, H, L, K, V, block_t, use_qk_l2norm, use_seg, high_prec, q.dtype)
     lr_prep = local_run if use_seg else q
     val_prep = valid if use_seg else q
     W, U, G_cs, T_mat, Attn_qk, Q_hat, K_hat, Q_inv, K_inv = prep(q, k, v, beta, decay, lr_prep, val_prep)
 
-    rec = _get_state_rec(B, H, L, K, V, block_t, chunks_per_out, return_chunk_states, use_seg, high_prec)
     lr_rec = local_run if use_seg else W
-    hf, prev_h, v_new_all, post_h = rec(W, U, K_hat, G_cs, lr_rec, initial_state)
+    if P >= 2:
+        rec_p1 = _get_state_rec_p1(B, H, L, K, V, block_t, use_seg, high_prec, q.dtype, P)
+        b_out, prev_h_p1, v_new_p1 = rec_p1(W, U, K_hat, G_cs, lr_rec, initial_state)
+        if P >= 3:
+            mat_p1 = _get_state_mat_p1(B, H, L, K, V, block_t, use_seg, high_prec, q.dtype, P)
+            m_all = mat_p1(W, K_hat, G_cs, lr_rec)
+            bridge_fwd = _get_state_bridge(B, H, K, V, P, False)
+            h_starts = bridge_fwd(m_all, b_out)
+        else:
+            m_all = None
+            h_starts = b_out
+        rec_p2 = _get_state_rec_p2(B, H, L, K, V, block_t, use_seg, high_prec, q.dtype, P)
+        hf, prev_h, v_new_all = rec_p2(W, U, K_hat, G_cs, lr_rec, h_starts, prev_h_p1, v_new_p1)
+        post_h = None
+    else:
+        m_all = None
+        rec = _get_state_rec(B, H, L, K, V, block_t, chunks_per_out, return_chunk_states, use_seg, high_prec, q.dtype)
+        hf, prev_h, v_new_all, post_h = rec(W, U, K_hat, G_cs, lr_rec, initial_state)
 
-    out_fn = _get_chunk_out(B, H, L, K, V, block_t, use_seg, high_prec)
+    out_fn = _get_chunk_out(B, H, L, K, V, block_t, use_seg, high_prec, q.dtype)
     lr_out = local_run if use_seg else Q_hat
     out = out_fn(Q_hat, G_cs, Attn_qk, prev_h, v_new_all, lr_out)
 
-    # Tag Stage 2 (sequential chunk state recurrence) and Stage 3 (chunk output
-    # GEMMs) BEFORE returning VJP residuals so selective remat policies
-    # (``save_attn_ssm_fwd`` / ``save_attn_ssm_moe_fwd``) let JAX DCE drop both
-    # stages from the backward remat body while recomputing only the parallel
-    # Stage 1 ``wy_prep`` (~2.00 GiB/layer vs ~4.51 GiB/layer at S=32K, H=32).
+    # Tag Stage 1 WY residuals (``kda_fwd_wy``, excluding unused ``U``) plus
+    # Stage 2 (chunk state recurrence + optional super-chunk M matrices) and
+    # Stage 3 (chunk output GEMMs) BEFORE returning VJP residuals so selective
+    # remat policies let JAX DCE drop only the saved stages from the backward
+    # remat body.
+    W = jax.ad_checkpoint.checkpoint_name(W, "kda_fwd_wy")
+    G_cs = jax.ad_checkpoint.checkpoint_name(G_cs, "kda_fwd_wy")
+    T_mat = jax.ad_checkpoint.checkpoint_name(T_mat, "kda_fwd_wy")
+    Attn_qk = jax.ad_checkpoint.checkpoint_name(Attn_qk, "kda_fwd_wy")
+    Q_hat = jax.ad_checkpoint.checkpoint_name(Q_hat, "kda_fwd_wy")
+    K_hat = jax.ad_checkpoint.checkpoint_name(K_hat, "kda_fwd_wy")
+    Q_inv = jax.ad_checkpoint.checkpoint_name(Q_inv, "kda_fwd_wy")
+    K_inv = jax.ad_checkpoint.checkpoint_name(K_inv, "kda_fwd_wy")
     out = jax.ad_checkpoint.checkpoint_name(out, "kda_fwd_out")
     prev_h = jax.ad_checkpoint.checkpoint_name(prev_h, "kda_fwd_prev_h")
     v_new_all = jax.ad_checkpoint.checkpoint_name(v_new_all, "kda_fwd_v_new")
+    if m_all is not None:
+        m_all = jax.ad_checkpoint.checkpoint_name(m_all, "kda_fwd_prev_h")
 
     residual = (
         v,
@@ -672,6 +1051,7 @@ def _kda_chunk_fwd(
         K_inv,
         prev_h,
         v_new_all,
+        m_all,
         local_run,
         valid,
     )
@@ -704,6 +1084,7 @@ def _kda_chunk_bwd(
         K_inv,
         prev_h,
         v_new_all,
+        m_all,
         local_run,
         valid,
     ) = residual
@@ -711,21 +1092,35 @@ def _kda_chunk_bwd(
     K = K_hat.shape[-1]
     NC = (L + block_t - 1) // block_t
     NC_out = (NC + chunks_per_out - 1) // chunks_per_out
+    inter_dtype = _inter_store_dtype(high_prec, v.dtype)
 
     if return_chunk_states:
         g_out, g_hf, g_post = g
-        d_o = g_out.astype(jnp.float32)
+        d_o = g_out.astype(inter_dtype)
         d_hf = g_hf.astype(jnp.float32)
         d_post = g_post.astype(jnp.float32).reshape(B * NC_out, H, K, V)
     else:
         g_out, g_hf = g
-        d_o = g_out.astype(jnp.float32)
+        d_o = g_out.astype(inter_dtype)
         d_hf = g_hf.astype(jnp.float32)
         d_post = d_hf
 
-    bwd_dh = _get_bwd_dh(B, H, L, K, V, block_t, chunks_per_out, use_seg, return_chunk_states, high_prec)
+    use_sm100 = _can_use_sm100_tmem(block_t, K, V)
+    P = _pick_super_chunks(B, H, V, NC, use_sm100, return_chunk_states)
     lr_dh = local_run if use_seg else Q_hat
-    dH_all, dV_new_all, dh0 = bwd_dh(Q_hat, K_hat, W, G_cs, Attn_qk, lr_dh, d_o, d_hf, d_post)
+    if P >= 2:
+        dh_p1 = _get_bwd_dh_p1(B, H, L, K, V, block_t, use_seg, high_prec, v.dtype, P)
+        dH_p1, dVn_p1, r_out = dh_p1(Q_hat, K_hat, W, G_cs, Attn_qk, lr_dh, d_o, d_hf)
+        if P >= 3:
+            bridge_bwd = _get_state_bridge(B, H, K, V, P, True)
+            dh_starts = bridge_bwd(m_all, r_out)
+        else:
+            dh_starts = r_out
+        dh_p2 = _get_bwd_dh_p2(B, H, L, K, V, block_t, use_seg, high_prec, v.dtype, P)
+        dH_all, dV_new_all, dh0 = dh_p2(Q_hat, K_hat, W, G_cs, Attn_qk, lr_dh, d_o, dh_starts, dH_p1, dVn_p1)
+    else:
+        bwd_dh = _get_bwd_dh(B, H, L, K, V, block_t, chunks_per_out, use_seg, return_chunk_states, high_prec, v.dtype)
+        dH_all, dV_new_all, dh0 = bwd_dh(Q_hat, K_hat, W, G_cs, Attn_qk, lr_dh, d_o, d_hf, d_post)
 
     bwd_intra = _get_bwd_intra(B, H, L, K, V, block_t, use_seg, high_prec, v.dtype)
     lr_in = local_run if use_seg else K_hat
@@ -734,30 +1129,51 @@ def _kda_chunk_bwd(
         v, beta, K_hat, G_cs, T_mat, prev_h, dH_all, v_new_all, dV_new_all, d_o, lr_in, val_in
     )
 
-    bwd_dqk = _get_bwd_dqk(B, H, L, K, V, block_t, use_seg, high_prec)
+    bwd_dqk = _get_bwd_dqk(B, H, L, K, V, block_t, use_seg, high_prec, v.dtype, use_qk_l2norm=use_qk_l2norm)
     lr_dqk = local_run if use_seg else Q_hat
     val_dqk = valid if use_seg else Q_hat
-    dQ_pre, dK_pre, dbeta, ddecay = bwd_dqk(
-        beta,
-        Q_hat,
-        K_hat,
-        G_cs,
-        prev_h,
-        dH_all,
-        v_new_all,
-        d_o,
-        dBeta_v,
-        d_aqk,
-        d_pair,
-        d_kbeg,
-        d_gl_state,
-        lr_dqk,
-        val_dqk,
-    )
+    if use_sm100:
+        dq, dk, dbeta, ddecay = bwd_dqk(
+            beta,
+            Q_hat,
+            K_hat,
+            Q_inv,
+            K_inv,
+            G_cs,
+            prev_h,
+            dH_all,
+            v_new_all,
+            d_o,
+            dBeta_v,
+            d_aqk,
+            d_pair,
+            d_kbeg,
+            d_gl_state,
+            lr_dqk,
+            val_dqk,
+        )
+    else:
+        dQ_pre, dK_pre, dbeta, ddecay = bwd_dqk(
+            beta,
+            Q_hat,
+            K_hat,
+            G_cs,
+            prev_h,
+            dH_all,
+            v_new_all,
+            d_o,
+            dBeta_v,
+            d_aqk,
+            d_pair,
+            d_kbeg,
+            d_gl_state,
+            lr_dqk,
+            val_dqk,
+        )
 
-    l2_bwd = _get_l2norm_bwd(B, H, L, K, block_t, use_qk_l2norm, use_seg, v.dtype)
-    val_l2 = valid if use_seg else dQ_pre
-    dq, dk = l2_bwd(dQ_pre, dK_pre, Q_hat, K_hat, Q_inv, K_inv, val_l2)
+        l2_bwd = _get_l2norm_bwd(B, H, L, K, block_t, use_qk_l2norm, use_seg, high_prec, v.dtype)
+        val_l2 = valid if use_seg else dQ_pre
+        dq, dk = l2_bwd(dQ_pre, dK_pre, Q_hat, K_hat, Q_inv, K_inv, val_l2)
 
     return dq, dk, dv, dbeta, ddecay, dh0, None, None
 

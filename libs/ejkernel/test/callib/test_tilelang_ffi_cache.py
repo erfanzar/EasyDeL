@@ -596,7 +596,7 @@ def test_remaining_serving_kernels_reuse_dynamic_prim_funcs_across_esurge_bucket
     monkeypatch.setattr(mgt_impl, "make_moe_group_topk_select_fwd_prim_func", _make_stub_builder(mgt_fwd_prims))
     monkeypatch.setattr(mgt_impl, "make_moe_group_topk_select_bwd_prim_func", _make_stub_builder(mgt_bwd_prims))
     for t in esurge_buckets:
-        warps = mgt_impl._resolve_num_warps(t, None)
+        warps = mgt_impl._resolve_num_warps(t, 256, None)
         mgt_impl._get_fwd_ffi(
             tokens=t,
             experts=256,

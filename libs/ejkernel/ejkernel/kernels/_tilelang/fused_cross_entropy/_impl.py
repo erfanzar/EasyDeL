@@ -44,15 +44,31 @@ from ._kernel import (
     make_ce_dlogits_prim_func,
     make_ce_fwd_dense_prim_func,
     make_ce_fwd_only_prim_func,
+    make_ce_fwd_splitv_part_prim_func,
+    make_ce_fwd_splitv_reduce_prim_func,
     make_ce_partial_stats_prim_func,
     make_fused_ce_prim_func,
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
-_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
+_FAST_MATH_COMPILE_FLAGS: tuple[str, ...] = (
+    "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
+    "--use_fast_math",
+)
+_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
+    "tl.enable_fast_math": True,
+    "tl.disable_tma_lower": True,
+    "tl.disable_warp_specialized": True,
+}
+_SM100_SAFE_PASS_CONFIGS: dict[str, bool] = {
+    "tl.disable_tma_lower": True,
+    "tl.disable_warp_specialized": True,
+}
 
 _FWD_CACHE: dict[tuple, callable] = {}
 _FWD_ONLY_CACHE: dict[tuple, callable] = {}
+_FWD_SPLITV_PART_CACHE: dict[tuple, callable] = {}
+_FWD_SPLITV_RED_CACHE: dict[tuple, callable] = {}
 _BWD_CACHE: dict[tuple, callable] = {}
 _STATS_CACHE: dict[tuple, callable] = {}
 _DLOGITS_CACHE: dict[tuple, callable] = {}
@@ -66,11 +82,23 @@ _DEFAULT_BLOCK_M: int = 1
 _DEFAULT_THREADS: int = 256
 
 
-def _pass_configs_for_dtype(dtype) -> dict[str, bool] | None:
-    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32``) for fp16/bf16."""
+def _pass_configs_for_dtype(dtype) -> dict[str, bool]:
+    """Enable TileLang fast-math (SFU ``ex2.approx.ftz.f32``) on fp16/bf16 and SM100 register-stream flags."""
     if jnp.dtype(dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
         return _FAST_MATH_PASS_CONFIGS
-    return None
+    return _SM100_SAFE_PASS_CONFIGS
+
+
+def _compile_flags_for_dtype(dtype) -> tuple[str, ...]:
+    """Pass ``--use_fast_math`` to nvcc for fp16/bf16 so ``exp2f`` lowers to hardware ``MUFU.EX2``."""
+    if jnp.dtype(dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)):
+        return _FAST_MATH_COMPILE_FLAGS
+    return _DEFAULT_COMPILE_FLAGS
+
+
+def _vec_width_for_dtype(dtype) -> int:
+    """Return 128-bit vector width (8 for fp16/bf16, 4 for fp32)."""
+    return 8 if int(jnp.dtype(dtype).itemsize) == 2 else 4
 
 
 def _default_block_v(vocab_size: int) -> int:
@@ -100,6 +128,175 @@ def _stages_for_ce(vocab_size: int, block_m: int, block_v: int, dtype, num_bufs:
     """Use serial streaming (num_stages=1) to keep register pressure low and compile fast."""
     del vocab_size, block_m, block_v, dtype, num_bufs
     return 1
+
+
+def _split_v_for_ce_fwd(num_rows: int, vocab_size: int, threads: int, vec: int, use_vec_3d: bool) -> int:
+    """Choose Split-V factor for ``ce_fwd`` so small ``N`` saturates all 148 B300 SMs.
+
+    Returns ``1`` for large ``N > 1024`` (single launch, zero Stage-2 overhead) or
+    small/unaligned vocab, and ``2..16`` for ``N <= 1024`` with ``V >= 32768`` so
+    e.g. 8-GPU sharded ``N=512, V=131072`` launches ``4,096`` CTAs instead of ``512``
+    with zero empty tail splits.
+    """
+    if not use_vec_3d or num_rows <= 0 or num_rows > 1024 or vocab_size < 32768:
+        return 1
+    hv = vocab_size // vec
+    chunks_total = (hv + threads - 1) // threads
+    if chunks_total < 16:
+        return 1
+    if num_rows > 512:
+        split_v = 4
+    elif num_rows >= 256:
+        split_v = 8
+    else:
+        split_v = 16
+    while split_v > 1 and chunks_total < split_v * 4:
+        split_v //= 2
+    if split_v <= 1:
+        return 1
+    chunks_per_split = (chunks_total + split_v - 1) // split_v
+    return (chunks_total + chunks_per_split - 1) // chunks_per_split
+
+
+def _get_fwd_splitv_part(
+    num_rows: int,
+    vocab_size: int,
+    split_v: int,
+    dtype,
+    label_smoothing: float,
+    *,
+    threads: int,
+):
+    """Return cached Stage-1 Split-V partial-stats FFI callable."""
+    pass_configs = _pass_configs_for_dtype(dtype)
+    compile_flags = _compile_flags_for_dtype(dtype)
+    needs_sum_logits = float(label_smoothing) > 0.0
+    sum_l_shape = (num_rows, split_v) if needs_sum_logits else (1, 1)
+    key = (
+        num_rows,
+        vocab_size,
+        split_v,
+        threads,
+        str(jnp.dtype(dtype)),
+        needs_sum_logits,
+        bool(pass_configs),
+        compile_flags,
+    )
+    with _LOCK:
+        cached = _FWD_SPLITV_PART_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_ce_fwd_splitv_part_prim_func(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            split_v=split_v,
+            dtype=dtype,
+            label_smoothing=float(label_smoothing),
+            threads=threads,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((num_rows, split_v), jnp.float32),
+                jax.ShapeDtypeStruct((num_rows, split_v), jnp.float32),
+                jax.ShapeDtypeStruct((num_rows, split_v), jnp.int32),
+                jax.ShapeDtypeStruct(sum_l_shape, jnp.float32),
+            ),
+            pass_configs=pass_configs,
+            compile_flags=compile_flags,
+        )
+        _FWD_SPLITV_PART_CACHE[key] = ffi
+        return ffi
+
+
+def _get_fwd_splitv_reduce(
+    num_rows: int,
+    vocab_size: int,
+    split_v: int,
+    dtype,
+    ignore_index: int,
+    label_smoothing: float,
+    z_loss: float,
+):
+    """Return cached Stage-2 Split-V reducer FFI callable."""
+    pass_configs = _pass_configs_for_dtype(dtype)
+    compile_flags = _compile_flags_for_dtype(dtype)
+    key = (
+        num_rows,
+        vocab_size,
+        split_v,
+        str(jnp.dtype(dtype)),
+        int(ignore_index),
+        float(label_smoothing),
+        float(z_loss),
+        bool(pass_configs),
+        compile_flags,
+    )
+    with _LOCK:
+        cached = _FWD_SPLITV_RED_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_ce_fwd_splitv_reduce_prim_func(
+            num_rows=num_rows,
+            vocab_size=vocab_size,
+            split_v=split_v,
+            dtype=dtype,
+            ignore_index=int(ignore_index),
+            label_smoothing=float(label_smoothing),
+            z_loss=float(z_loss),
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
+                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
+                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
+            ),
+            pass_configs=pass_configs,
+            compile_flags=compile_flags,
+        )
+        _FWD_SPLITV_RED_CACHE[key] = ffi
+        return ffi
+
+
+def _run_ce_fwd_only(
+    logits_2d: jax.Array,
+    targets_1d: jax.Array,
+    weights_1d: jax.Array,
+    *,
+    ignore_index: int,
+    label_smoothing: float,
+    z_loss: float,
+    block_v: int,
+    block_m: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Dispatch single-launch or 2-stage Split-V TileLang CE forward."""
+    n, v = logits_2d.shape
+    vec = _vec_width_for_dtype(logits_2d.dtype)
+    use_vec_3d = (v % vec) == 0
+    logits_in = logits_2d.reshape(n, v // vec, vec) if use_vec_3d else logits_2d
+    bv = int(block_v) if int(block_v) > 0 else _default_block_v(v)
+    bm = int(block_m) if int(block_m) > 0 else _default_block_m(n)
+    threads = _threads_for_ce(bm, bv)
+    split_v = _split_v_for_ce_fwd(n, v, threads, vec, use_vec_3d)
+    targets_i32 = targets_1d.astype(jnp.int32)
+    if split_v > 1:
+        part_ffi = _get_fwd_splitv_part(n, v, split_v, logits_2d.dtype, label_smoothing, threads=threads)
+        red_ffi = _get_fwd_splitv_reduce(n, v, split_v, logits_2d.dtype, ignore_index, label_smoothing, z_loss)
+        p_max, p_sum, p_arg, p_sum_l = part_ffi(logits_in, weights_1d)
+        return red_ffi(logits_in, targets_i32, weights_1d, p_max, p_sum, p_arg, p_sum_l)
+    fwd_ffi = _get_fwd_only(
+        n,
+        v,
+        logits_2d.dtype,
+        ignore_index,
+        label_smoothing,
+        z_loss,
+        block_v=int(block_v),
+        block_m=int(block_m),
+        use_vec_3d=use_vec_3d,
+    )
+    return fwd_ffi(logits_in, targets_i32, weights_1d)
 
 
 def _get_fwd(num_rows: int, vocab_size: int, dtype, ignore_index: int):
@@ -146,6 +343,7 @@ def _get_fwd_only(
     block_v: int,
     block_m: int,
     threads: int = 0,
+    use_vec_3d: bool = False,
 ):
     """Lean forward kernel: returns ``(loss[N], lse[N], correct[N])``.
 
@@ -162,6 +360,9 @@ def _get_fwd_only(
     threads = int(threads) if int(threads) > 0 else _threads_for_ce(bm, bv)
     num_stages = _stages_for_ce(vocab_size, bm, bv, dtype, num_bufs=1)
     pass_configs = _pass_configs_for_dtype(dtype)
+    compile_flags = _compile_flags_for_dtype(dtype)
+    vec = _vec_width_for_dtype(dtype)
+    vec_3d = bool(use_vec_3d) and ((vocab_size % vec) == 0)
     key = (
         num_rows,
         vocab_size,
@@ -174,6 +375,8 @@ def _get_fwd_only(
         float(label_smoothing),
         float(z_loss),
         bool(pass_configs),
+        compile_flags,
+        vec_3d,
     )
     with _LOCK:
         cached = _FWD_ONLY_CACHE.get(key)
@@ -190,6 +393,7 @@ def _get_fwd_only(
             block_m=bm,
             threads=threads,
             num_stages=num_stages,
+            use_vec_3d=vec_3d,
         )
         ffi = build_tilelang_call(
             prim,
@@ -199,7 +403,7 @@ def _get_fwd_only(
                 jax.ShapeDtypeStruct((num_rows,), jnp.float32),
             ),
             pass_configs=pass_configs,
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=compile_flags,
         )
         _FWD_ONLY_CACHE[key] = ffi
         return ffi
@@ -216,6 +420,7 @@ def _get_bwd(
     block_v: int,
     block_m: int,
     threads: int = 0,
+    use_vec_3d: bool = False,
 ):
     """Backward kernel: reads ``(logits, lse, targets, weights, dy)``; writes ``dlogits``.
 
@@ -231,6 +436,10 @@ def _get_bwd(
         bm = 1
     threads = int(threads) if int(threads) > 0 else _threads_for_ce(bm, bv)
     pass_configs = _pass_configs_for_dtype(dtype)
+    compile_flags = _compile_flags_for_dtype(dtype)
+    vec = _vec_width_for_dtype(dtype)
+    vec_3d = bool(use_vec_3d) and ((vocab_size % vec) == 0)
+    out_shape = (num_rows, vocab_size // vec, vec) if vec_3d else (num_rows, vocab_size)
     key = (
         num_rows,
         vocab_size,
@@ -242,6 +451,8 @@ def _get_bwd(
         float(label_smoothing),
         float(z_loss),
         bool(pass_configs),
+        compile_flags,
+        vec_3d,
     )
     with _LOCK:
         cached = _BWD_CACHE.get(key)
@@ -257,12 +468,13 @@ def _get_bwd(
             z_loss=float(z_loss),
             block_m=bm,
             threads=threads,
+            use_vec_3d=vec_3d,
         )
         ffi = build_tilelang_call(
             prim,
-            output_shape_dtype=jax.ShapeDtypeStruct((num_rows, vocab_size), dtype),
+            output_shape_dtype=jax.ShapeDtypeStruct(out_shape, dtype),
             pass_configs=pass_configs,
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=compile_flags,
         )
         _BWD_CACHE[key] = ffi
         return ffi
@@ -431,34 +643,30 @@ def _fused_ce_core(
     triggers a recompile (intentional - that's how the autotuner
     sweeps).
     """
-    n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_only(
-        n,
-        v,
-        logits_2d.dtype,
-        ignore_index,
-        label_smoothing,
-        z_loss,
+    loss, _lse, correct = _run_ce_fwd_only(
+        logits_2d,
+        targets_1d,
+        weights_1d,
+        ignore_index=ignore_index,
+        label_smoothing=label_smoothing,
+        z_loss=z_loss,
         block_v=int(block_v),
         block_m=int(block_m),
     )
-    loss, _lse, correct = fwd_ffi(logits_2d, targets_1d.astype(jnp.int32), weights_1d)
     return loss, correct
 
 
 def _ce_fwd(logits_2d, targets_1d, weights_1d, ignore_index, label_smoothing, z_loss, block_v, block_m):
-    n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_only(
-        n,
-        v,
-        logits_2d.dtype,
-        ignore_index,
-        label_smoothing,
-        z_loss,
+    loss, lse, correct = _run_ce_fwd_only(
+        logits_2d,
+        targets_1d,
+        weights_1d,
+        ignore_index=ignore_index,
+        label_smoothing=label_smoothing,
+        z_loss=z_loss,
         block_v=int(block_v),
         block_m=int(block_m),
     )
-    loss, lse, correct = fwd_ffi(logits_2d, targets_1d.astype(jnp.int32), weights_1d)
     lse = jax.ad_checkpoint.checkpoint_name(lse, "ce_lse")
     return (loss, correct), (logits_2d, lse, targets_1d, weights_1d)
 
@@ -467,6 +675,9 @@ def _ce_bwd(ignore_index, label_smoothing, z_loss, block_v, block_m, residual, d
     logits_2d, lse, targets_1d, weights_1d = residual
     dy_loss, _dy_correct = dy
     n, v = logits_2d.shape
+    vec = _vec_width_for_dtype(logits_2d.dtype)
+    use_vec_3d = (v % vec) == 0
+    logits_in = logits_2d.reshape(n, v // vec, vec) if use_vec_3d else logits_2d
     bwd_ffi = _get_bwd(
         n,
         v,
@@ -476,14 +687,17 @@ def _ce_bwd(ignore_index, label_smoothing, z_loss, block_v, block_m, residual, d
         z_loss,
         block_v=int(block_v),
         block_m=int(block_m),
+        use_vec_3d=use_vec_3d,
     )
     dlogits = bwd_ffi(
-        logits_2d,
+        logits_in,
         lse.astype(jnp.float32),
         targets_1d.astype(jnp.int32),
         weights_1d,
         dy_loss.astype(jnp.float32),
     )
+    if use_vec_3d:
+        dlogits = dlogits.reshape(n, v)
     return (dlogits, None, None)
 
 

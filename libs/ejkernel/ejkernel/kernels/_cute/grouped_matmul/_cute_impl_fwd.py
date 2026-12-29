@@ -23,10 +23,12 @@ import jax
 import jax.numpy as jnp
 
 from ._cute_kernels import (
+    CuteGatedActFwdKernel,
     CuteGmmFwdKernel,
     _build_cute_gmm_ffi_call,
     _get_persistent_num_sms,
     _normalize_cute_fuse_act,
+    has_blackwell_cute_gmm_support,
 )
 
 LutFn = Callable[[int, int, int], tuple[int, int, int] | None]
@@ -44,6 +46,7 @@ class CuteGmmTileSpec:
     acc_stages: int
     panel_m: int = 8
     dynamic_sched: bool = True
+    cluster_n: int = 1
 
 
 def _resolve_tiling_hint(
@@ -92,16 +95,33 @@ def _select_fwd_tile(
     n: int,
     num_groups: int,
     tiling: tuple[int, int, int] | None = None,
+    *,
+    transpose_rhs: bool = False,
+    cluster_n: int = 1,
 ) -> CuteGmmTileSpec:
     """Deterministically select a zero-spill Blackwell SM100+ tile spec for FWD/dLHS.
 
-    Minimizes N-tile padding waste across MoE shapes:
-    - ``n == 128``: 2-CTA ``256x128`` (7 AB stages, 4 TMEM stages).
-    - ``cdiv(n, 192) * 192 < cdiv(n, 256) * 256`` (e.g. Nemotron 3.5 ``N=1856`` and
-      ``N=2688``): 2-CTA ``256x192`` (6 AB stages, 2 TMEM stages).
-    - Otherwise (e.g. ``N=2048``, ``N=3712``): 2-CTA ``256x256`` (6 AB stages, 2 TMEM stages).
+    Balances L2 TMA arithmetic intensity (``256x256`` ``MN_SW128`` = 128 FLOP/B vs
+    ``256x192`` ``MN_SW64`` = 109.7 FLOP/B, a +16.7% L2-roof advantage) against
+    N-tile padding waste and persistent scheduler contention:
+    - ``n == 128``: 2-CTA ``256x128`` (8 AB stages, 4 TMEM stages).
+    - ``pad_192 * 112 < pad_256 * 100`` (i.e. ``256x192`` saves >12% N-padding,
+      such as narrow ``N in {192, 384, 576}``): 2-CTA ``256x192`` (6 AB stages,
+      2 TMEM stages).
+    - Otherwise (including Nemotron 3.5 ``N=1856``/+6.7% pad and ``N=2688``/+4.8%
+      pad, plus ``N in {512, 768, 1024, 1536, 2048, 2304, 3072}``): 2-CTA
+      ``256x256`` (6 AB stages, 2 TMEM stages, ``MN_SW128``). For wide K-major
+      ``dlhs`` (``transpose_rhs=True``, ``m / num_groups >= 2048``, and
+      ``cdiv(n, 256) >= 9`` so a single ``panel_m=8`` stripe spans all persistent
+      clusters without atomic tile-counter contention), selects static lockstep
+      scheduling (``dynamic_sched=False``; measured +5.3% / 1,538 TF/s on B300
+      Nemotron 3.5 ``up_dlhs``).
     """
-    _ = m, k, num_groups
+    _ = k
+    cn = int(cluster_n)
+    avg_rows = float(m) / float(max(1, num_groups))
+    num_n_tiles_256 = (n + 255) // 256
+    default_dyn_256 = not (bool(transpose_rhs) and avg_rows >= 2048.0 and num_n_tiles_256 >= 9)
     if tiling is not None:
         tm, _, tn = tiling
         if tn == 128:
@@ -111,20 +131,22 @@ def _select_fwd_tile(
                     bm_tile=128,
                     bn_tile=128,
                     bk=64,
-                    ab_stages=5,
+                    ab_stages=6,
                     acc_stages=4,
                     panel_m=8,
                     dynamic_sched=True,
+                    cluster_n=1,
                 )
             return CuteGmmTileSpec(
                 use_2cta=True,
                 bm_tile=256,
                 bn_tile=128,
                 bk=64,
-                ab_stages=7,
+                ab_stages=8,
                 acc_stages=4,
                 panel_m=8,
                 dynamic_sched=True,
+                cluster_n=cn,
             )
         if tn == 192:
             return CuteGmmTileSpec(
@@ -136,8 +158,21 @@ def _select_fwd_tile(
                 acc_stages=2,
                 panel_m=8,
                 dynamic_sched=True,
+                cluster_n=cn,
             )
         if tn >= 256:
+            if tm == 128:
+                return CuteGmmTileSpec(
+                    use_2cta=False,
+                    bm_tile=128,
+                    bn_tile=256,
+                    bk=64,
+                    ab_stages=4,
+                    acc_stages=2,
+                    panel_m=8,
+                    dynamic_sched=True,
+                    cluster_n=1,
+                )
             return CuteGmmTileSpec(
                 use_2cta=True,
                 bm_tile=256,
@@ -147,6 +182,7 @@ def _select_fwd_tile(
                 acc_stages=2,
                 panel_m=8,
                 dynamic_sched=True,
+                cluster_n=cn,
             )
 
     if n == 128:
@@ -155,15 +191,16 @@ def _select_fwd_tile(
             bm_tile=256,
             bn_tile=128,
             bk=64,
-            ab_stages=7,
+            ab_stages=8,
             acc_stages=4,
             panel_m=8,
             dynamic_sched=True,
+            cluster_n=cn,
         )
 
     pad_256 = ((n + 255) // 256) * 256
     pad_192 = ((n + 191) // 192) * 192
-    if pad_192 < pad_256:
+    if pad_192 * 112 < pad_256 * 100:
         return CuteGmmTileSpec(
             use_2cta=True,
             bm_tile=256,
@@ -173,6 +210,7 @@ def _select_fwd_tile(
             acc_stages=2,
             panel_m=8,
             dynamic_sched=True,
+            cluster_n=cn,
         )
     return CuteGmmTileSpec(
         use_2cta=True,
@@ -182,8 +220,35 @@ def _select_fwd_tile(
         ab_stages=6,
         acc_stages=2,
         panel_m=8,
-        dynamic_sched=True,
+        dynamic_sched=default_dyn_256,
+        cluster_n=cn,
     )
+
+
+def grouped_matmul_cute_gated_act_fwd(pre: jax.Array, fuse_act: str) -> jax.Array:
+    """Apply fused 128-bit Blackwell CuTe SwiGLU/GeGLU forward when eligible, else JAX."""
+    if (
+        CuteGatedActFwdKernel is not None
+        and has_blackwell_cute_gmm_support()
+        and fuse_act in ("swiglu", "geglu")
+        and pre.ndim == 2
+        and pre.dtype == jnp.bfloat16
+        and int(pre.shape[0]) > 0
+        and (int(pre.shape[1]) % 16) == 0
+    ):
+        m_rows = int(pre.shape[0])
+        i_cols = int(pre.shape[1]) // 2
+        pre_sd = jax.ShapeDtypeStruct((m_rows, 2 * i_cols), jnp.bfloat16)
+        out_sd = jax.ShapeDtypeStruct((m_rows, i_cols), jnp.bfloat16)
+        ffi_call = _build_cute_gmm_ffi_call(
+            CuteGatedActFwdKernel(fuse_act=fuse_act),
+            in_specs=(pre_sd,),
+            out_specs=(out_sd,),
+            tag=f"gated_fwd_{fuse_act}",
+        )
+        (out,) = ffi_call(pre)
+        return out
+    return _apply_fuse_act_jax(pre, fuse_act).astype(jnp.bfloat16)
 
 
 @jax.named_scope("ejk_grouped_matmul_cute_fwd")
@@ -195,6 +260,10 @@ def grouped_matmul_cute_fwd(
     transpose_rhs: bool = False,
     fuse_act: str | None = None,
     tiling: tuple[int, int, int] | None = None,
+    cluster_n: int = 1,
+    dynamic_sched: bool | None = None,
+    use_reg_reconfig: bool = False,
+    panel_m: int | None = None,
 ) -> jax.Array:
     """Execute the persistent Blackwell SM100+ CuTe grouped matmul forward/``dlhs`` kernel.
 
@@ -207,6 +276,13 @@ def grouped_matmul_cute_fwd(
         fuse_act: Optional fused FP32 epilogue activation (``None``, ``"relu2"``,
             ``"silu"``, or ``"gelu"``).
         tiling: Optional concrete ``(tm, tk, tn)`` hint.
+        cluster_n: Cluster size along the N axis (``1`` default, ``2`` for
+            4-CTA ``cluster=(2, 2, 1)`` A-operand TMA multicast).
+        dynamic_sched: Optional override for persistent work scheduling
+            (``True`` = atomic work-stealing, ``False`` = static lockstep stride).
+        use_reg_reconfig: Whether to emit ``setmaxnreg`` reconfiguration
+            (default ``False``: 256 threads fit full 255 regs/thr on SM100).
+        panel_m: Optional override for M-panel swizzle height.
 
     Returns:
         Output matrix of shape ``[m, n]`` in ``bfloat16``.
@@ -222,32 +298,50 @@ def grouped_matmul_cute_fwd(
             transpose_rhs=transpose_rhs,
             fuse_act=None,
             tiling=tiling,
+            cluster_n=cluster_n,
+            dynamic_sched=dynamic_sched,
+            use_reg_reconfig=use_reg_reconfig,
+            panel_m=panel_m,
         )
-        return _apply_fuse_act_jax(pre, canonical_act).astype(jnp.bfloat16)
+        return grouped_matmul_cute_gated_act_fwd(pre, canonical_act)
 
     m, k = int(lhs.shape[0]), int(lhs.shape[1])
     num_groups = int(rhs.shape[0])
     n = int(rhs.shape[1] if transpose_rhs else rhs.shape[2])
 
-    spec = _select_fwd_tile(m, k, n, num_groups, tiling=tiling)
+    spec = _select_fwd_tile(
+        m,
+        k,
+        n,
+        num_groups,
+        tiling=tiling,
+        transpose_rhs=bool(transpose_rhs),
+        cluster_n=cluster_n,
+    )
+    eff_dyn = spec.dynamic_sched if dynamic_sched is None else bool(dynamic_sched)
+    eff_panel_m = spec.panel_m if panel_m is None else max(1, int(panel_m))
+    eff_reg_cfg = bool(use_reg_reconfig)
     num_sms = _get_persistent_num_sms()
     kernel_obj = CuteGmmFwdKernel(
         transpose_rhs=bool(transpose_rhs),
         fuse_act=canonical_act,
         use_2cta=spec.use_2cta,
+        cluster_n=spec.cluster_n,
         bm_tile=spec.bm_tile,
         bn_tile=spec.bn_tile,
         bk=spec.bk,
         ab_stages=spec.ab_stages,
         acc_stages=spec.acc_stages,
-        panel_m=spec.panel_m,
-        dynamic_sched=spec.dynamic_sched,
+        panel_m=eff_panel_m,
+        dynamic_sched=eff_dyn,
+        use_reg_reconfig=eff_reg_cfg,
         num_sms=num_sms,
     )
 
     num_n_tiles = (n + spec.bn_tile - 1) // spec.bn_tile
+    num_n_work = (num_n_tiles + kernel_obj.cluster_n - 1) // kernel_obj.cluster_n
     max_m_tiles = max(1, ((m + spec.bm_tile - 1) // spec.bm_tile) + num_groups)
-    max_total_work = max(1, max_m_tiles * num_n_tiles)
+    max_total_work = max(1, max_m_tiles * num_n_work)
 
     a_sd = jax.ShapeDtypeStruct((m, k), jnp.bfloat16)
     b_shape = (num_groups, n, k) if transpose_rhs else (num_groups, k, n)
@@ -260,8 +354,9 @@ def grouped_matmul_cute_fwd(
 
     act_tag = canonical_act if canonical_act is not None else "none"
     tag = (
-        f"fwd_c{kernel_obj.cluster_m}_bm{spec.bm_tile}_bn{spec.bn_tile}_s{spec.ab_stages}_a{spec.acc_stages}"
-        f"_dyn{int(spec.dynamic_sched)}_tr{int(transpose_rhs)}_{act_tag}_sm{kernel_obj.grid_ctas}"
+        f"fwd_c{kernel_obj.cluster_m}x{kernel_obj.cluster_n}_bm{spec.bm_tile}_bn{spec.bn_tile}"
+        f"_s{spec.ab_stages}_a{spec.acc_stages}_pm{eff_panel_m}_dyn{int(eff_dyn)}_rc{int(eff_reg_cfg)}"
+        f"_tr{int(transpose_rhs)}_{act_tag}_sm{kernel_obj.grid_ctas}"
     )
     ffi_call = _build_cute_gmm_ffi_call(
         kernel_obj,

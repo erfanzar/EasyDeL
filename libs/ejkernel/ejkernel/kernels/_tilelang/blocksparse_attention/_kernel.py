@@ -1651,25 +1651,31 @@ def make_bs_fwd_sm100_tmem_prim_func(
                     T.reduce_sum(S_local, row_sum, dim=1, clear=True)
                     for i in T.Parallel(BM):
                         l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                    for i, d in T.Parallel(BM, DV0):
+                        O0_local[i, d] = O0_local[i, d] * alpha[i]
+                    for i, d in T.Parallel(BM, DV1):
+                        O1_local[i, d] = O1_local[i, d] * alpha[i]
                     T.copy(PV0_tmem, PV_local)
                     for i, d in T.Parallel(BM, DV0):
-                        O0_local[i, d] = O0_local[i, d] * alpha[i] + PV_local[i, d]
+                        O0_local[i, d] = O0_local[i, d] + PV_local[i, d]
                     T.copy(PV1_tmem, PV_local)
                     for i, d in T.Parallel(BM, DV1):
-                        O1_local[i, d] = O1_local[i, d] * alpha[i] + PV_local[i, d]
+                        O1_local[i, d] = O1_local[i, d] + PV_local[i, d]
                 else:
                     T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
                     T.reduce_sum(S_local, row_sum, dim=1, clear=True)
                     for i in T.Parallel(BM):
                         l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                    for i, d in T.Parallel(BM, DV):
+                        O_local[i, d] = O_local[i, d] * alpha[i]
                     if share_spv_local:
                         T.copy(PV_tmem, S_local)
                         for i, d in T.Parallel(BM, DV):
-                            O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                            O_local[i, d] = O_local[i, d] + S_local[i, d]
                     else:
                         T.copy(PV_tmem, PV_local)
                         for i, d in T.Parallel(BM, DV):
-                            O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
+                            O_local[i, d] = O_local[i, d] + PV_local[i, d]
             else:
                 # Top-level T.Pipelined (loop_count >= 1 guaranteed): Blackwell
                 # ProducerConsumerWarpSpecialized + hardware 2D TMA + tcgen05.mma.
@@ -1909,25 +1915,31 @@ def make_bs_fwd_sm100_tmem_prim_func(
                         T.reduce_sum(S_local, row_sum, dim=1, clear=True)
                         for i in T.Parallel(BM):
                             l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                        for i, d in T.Parallel(BM, DV0):
+                            O0_local[i, d] = O0_local[i, d] * alpha[i]
+                        for i, d in T.Parallel(BM, DV1):
+                            O1_local[i, d] = O1_local[i, d] * alpha[i]
                         T.copy(PV0_tmem, PV_local)
                         for i, d in T.Parallel(BM, DV0):
-                            O0_local[i, d] = O0_local[i, d] * alpha[i] + PV_local[i, d]
+                            O0_local[i, d] = O0_local[i, d] + PV_local[i, d]
                         T.copy(PV1_tmem, PV_local)
                         for i, d in T.Parallel(BM, DV1):
-                            O1_local[i, d] = O1_local[i, d] * alpha[i] + PV_local[i, d]
+                            O1_local[i, d] = O1_local[i, d] + PV_local[i, d]
                     else:
                         T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
                         T.reduce_sum(S_local, row_sum, dim=1, clear=True)
                         for i in T.Parallel(BM):
                             l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                        for i, d in T.Parallel(BM, DV):
+                            O_local[i, d] = O_local[i, d] * alpha[i]
                         if share_spv_local:
                             T.copy(PV_tmem, S_local)
                             for i, d in T.Parallel(BM, DV):
-                                O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                                O_local[i, d] = O_local[i, d] + S_local[i, d]
                         else:
                             T.copy(PV_tmem, PV_local)
                             for i, d in T.Parallel(BM, DV):
-                                O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
+                                O_local[i, d] = O_local[i, d] + PV_local[i, d]
 
             if u_sink:
                 sink_v = SoftmaxAux[by]
@@ -4398,7 +4410,8 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                 mx = mx_raw
             q_base = mx * BM
 
-            # 2D SMEM tiles (all >= 16 KiB, strict 1024B multiples; 160 KiB merged live SMEM)
+            # 2D SMEM tiles (all >= 16 KiB, strict 1024B multiples; 224 KiB unmerged <= 227 KiB B300 SMEM):
+            # Single P_dS_shared (32 KiB) keeps total dynamic SMEM strictly <= 224 KiB even without aliasing.
             Q0_shared = T.alloc_shared((BM, DQK0), ts)
             Q1_shared = T.alloc_shared((BM, DQK1), ts)
             dO_shared = T.alloc_shared((BM, DV), ts)
@@ -4440,12 +4453,11 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
             p_dk1 = T.alloc_var("int32")
             p_dk1 = 0
 
-            # Register fragments: 162 peak live / 194 declared << 255 -> zero spills
+            # Register fragments: 162 declared << 255 -> zero spills (no dS_local needed)
             L_tile = T.alloc_fragment((BM,), accum)
             D_tile = T.alloc_fragment((BM,), accum)
             S_local = T.alloc_fragment((BM, BN), accum)
             dP_local = T.alloc_fragment((BM, BN), accum)
-            dS_local = T.alloc_fragment((BM, BN), ts)
             dK1_local = T.alloc_fragment((BN, DQK1), accum)
 
             if nq_aligned:
@@ -4567,8 +4579,8 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                 T.copy(S_tmem, S_local)
                 T.mbarrier_wait_parity(mbar_dp[0], p_dp)
                 p_dp = p_dp ^ 1
-                T.sync_threads()
                 T.copy(dP_tmem, dP_local)
+                T.sync_threads()
 
                 if has_any_mask:
                     if fast_causal_only:
@@ -4734,7 +4746,6 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                     # Unconditional SMEM write outside `if needs_mask:` keeps ThreadSync barriers clean
                     for i, j in T.Parallel(BM, BN):
                         P_dS_shared[i, j] = T.Cast(ts, S_local[i, j])
-                        dS_local[i, j] = T.Cast(ts, dP_local[i, j])
                 else:
                     for i, j in T.Parallel(BM, BN):
                         if use_cap:
@@ -4747,24 +4758,24 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                             cap_g = 1.0 - t_c * t_c
                             p_val = T.exp2(s_l2 - L_tile[i])
                             P_dS_shared[i, j] = T.Cast(ts, p_val)
-                            dS_local[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]) * cap_g)
+                            dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i]) * cap_g
                         else:
                             p_val = T.exp2(S_local[i, j] * scale_log2e - L_tile[i])
                             P_dS_shared[i, j] = T.Cast(ts, p_val)
-                            dS_local[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]))
+                            dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
                 T.sync_threads()
 
-                # GEMM 3: dV^T = dO^T @ P -> S_tmem (128, 128), then drain and overwrite P_dS_shared with dS
+                # GEMM 3: dV^T = dO^T @ P -> S_tmem; drain into S_local before reusing P_dS_shared for dS
                 T.tcgen05_gemm(dO_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv[0])
                 T.mbarrier_wait_parity(mbar_dv[0], p_dv)
                 p_dv = p_dv ^ 1
-                T.sync_threads()
                 T.copy(S_tmem, S_local)
+
+                # Stage dS directly from dP_local (zero dS_local regs!), then launch unbroken 4-GEMM burst!
                 for i, j in T.Parallel(BM, BN):
-                    P_dS_shared[i, j] = dS_local[i, j]
+                    P_dS_shared[i, j] = T.Cast(ts, dP_local[i, j])
                 T.sync_threads()
 
-                # GEMM 4a/4b & 5a/5b back-to-back: dQ0/dQ1 persistent in TMEM, dK0^T -> S_tmem, dK1 -> dK1_tmem
                 T.tcgen05_gemm(P_dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
                 T.tcgen05_gemm(P_dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
                 T.tcgen05_gemm(Q0_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk0[0])
@@ -4780,6 +4791,7 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                         if kj < NK:
                             T.atomic_add(dV_out[bz, kv_head, kj, d], S_local[d, j])
 
+                # Wait for dQ0/dQ1/dK0, drain & issue coalesced dK0 atomics while dK1 finishes on tensor cores
                 T.mbarrier_wait_parity(mbar_dq0[0], p_dq0)
                 p_dq0 = p_dq0 ^ 1
                 T.mbarrier_wait_parity(mbar_dq1[0], p_dq1)
@@ -4787,8 +4799,6 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                 T.mbarrier_wait_parity(mbar_dk0[0], p_dk0)
                 p_dk0 = p_dk0 ^ 1
                 T.copy(S_tmem, S_local)
-
-                # Overlap 100% coalesced 128B dK0 L2 atomics with dK1 completion
                 if nk_aligned:
                     for d, j in T.Parallel(DQK0, BN):
                         T.atomic_add(dK_out[bz, kv_head, k_base + j, d], S_local[d, j])
@@ -4798,13 +4808,10 @@ def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
                         if kj < NK:
                             T.atomic_add(dK_out[bz, kv_head, kj, d], S_local[d, j])
 
+                # Wait for dK1 AFTER P_dS_shared is dead so dK1_stage_sh aliases P_dS_shared (160 KiB SMEM!)
                 T.mbarrier_wait_parity(mbar_dk1[0], p_dk1)
                 p_dk1 = p_dk1 ^ 1
-                T.sync_threads()
                 T.copy(dK1_tmem, dK1_local)
-
-                # Stage full dK1 (128, 64) in SMEM with explicit tid loop for 100% coalesced
-                # 128B L2 atomics, followed by a trailing barrier before next-iter K/V loads.
                 for j, d in T.Parallel(BN, DQK1):
                     dK1_stage_sh[j, d] = dK1_local[j, d]
                 T.sync_threads()

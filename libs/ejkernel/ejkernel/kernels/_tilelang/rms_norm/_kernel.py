@@ -66,9 +66,100 @@ except ModuleNotFoundError:  # pragma: no cover - tilelang is optional on CPU/TP
 
 from ejkernel.callib._tilelang_ffi import tilelang_dynamic
 
+from ._vec_pure import (
+    build_rms_norm_bwd_vec_pure,
+    build_rms_norm_fwd_vec_pure,
+    resolve_pure_vec_row_blocks,
+    resolve_rms_pure_vec_tiling,
+)
+
 TILELANG_MAX_DIM = 16384
 _FWD_ROWS_PER_CTA = 4
 _MAX_REG_TILES = 4
+_LOG2E = 1.4426950408889634
+
+
+def _resolve_packed_mode(
+    dim: int,
+    group_size: int,
+    x_dtype=jnp.bfloat16,
+    *,
+    threads: int | None = None,
+) -> tuple[str, int, int]:
+    """Select a 2D packed-row or packed-group LDG128 kernel mode when beneficial.
+
+    Returns ``(mode, pack_factor, pack_threads)`` where ``mode`` is one of:
+
+    - ``"multi_row"``: ``n_groups == 1`` with small 16-bit group width
+      (``128``, ``256``, ``512``); packs ``WR`` consecutive rows per CTA so
+      every thread issues 128-bit ``LDG.E.128`` / ``STG.E.128`` across 4-8
+      warps/CTA instead of a 1-warp 64-bit kernel (3-4x faster on Qwen3.5 /
+      Qwen4-MoE ``N=1M, D=128``).
+    - ``"group_pack"``: ``n_groups >= 2`` with 16-bit group width
+      (``128``, ``256``, ``512``, ``1024``); packs ``GR`` adjacent contiguous
+      groups per CTA so every row read is one contiguous 2-4 KiB ``LDG.E.128``
+      burst across 4-8 warps/CTA (2x faster on Nemotron 3.5 ``D=4096/8192, NG=8``).
+    - ``"none"``: standard ``(N, NG, GV, VEC)`` or scalar path.
+    """
+    if threads is not None:
+        return "none", 1, 0
+    d = int(dim)
+    g = int(group_size)
+    ng = d // g
+    itemsize = int(jnp.dtype(x_dtype).itemsize)
+    if itemsize != 2:
+        return "none", 1, 0
+
+    if ng == 1:
+        if g == 128:
+            return "multi_row", 8, 128
+        if g == 256:
+            return "multi_row", 4, 128
+        if g == 512:
+            return "multi_row", 4, 256
+        return "none", 1, 0
+
+    if g == 128:
+        if (ng % 8) == 0:
+            return "group_pack", 8, 128
+        if (ng % 4) == 0:
+            return "group_pack", 4, 128
+    elif g == 256 and (ng % 4) == 0:
+        return "group_pack", 4, 128
+    elif g == 512:
+        if (ng % 4) == 0:
+            return "group_pack", 4, 256
+        if (ng % 2) == 0:
+            return "group_pack", 2, 128
+    elif g == 1024 and (ng % 2) == 0:
+        return "group_pack", 2, 256
+
+    return "none", 1, 0
+
+
+def resolve_packed_row_blocks(
+    num_rows: int,
+    n_groups: int,
+    pack_mode: str,
+    pack_factor: int,
+    pack_threads: int,
+) -> int:
+    """Choose dynamic ``PB`` for ``"multi_row"`` or ``"group_pack"`` persistent backward kernels."""
+    nr = int(num_rows)
+    ng = max(1, int(n_groups))
+    pf = max(1, int(pack_factor))
+    th = int(pack_threads)
+
+    ctas_per_sm = 4 if th >= 256 else 8
+    target_ctas = 148 * ctas_per_sm
+
+    if pack_mode == "multi_row":
+        n_blks = (nr + pf - 1) // pf
+        return max(1, min(target_ctas, n_blks))
+
+    ngp = max(1, ng // pf)
+    max_pb = max(1, (target_ctas + ngp - 1) // ngp)
+    return max(1, min(max_pb, nr))
 
 
 def _dtype_str(dtype) -> str:
@@ -136,10 +227,10 @@ def _resolve_rms_tiling(
         threads = 32
     elif gv <= 64:
         threads = 64
-    elif gv <= 128:
+    elif gv <= 192:
         threads = 128
-    elif gv <= 384:
-        threads = 128
+    elif gv <= 512:
+        threads = 512 if gv == 512 else 256
     elif gv <= 1024:
         threads = 256
     else:
@@ -161,17 +252,28 @@ def resolve_num_row_blocks(num_rows: int, n_groups: int, threads: int, num_tiles
     nt = max(1, int(num_tiles))
 
     if th >= 512:
-        ctas_per_sm = 2
+        ctas_per_sm = 3 if nt == 1 else 2
     elif th >= 256:
-        ctas_per_sm = 4 if nt <= 2 else 2
+        ctas_per_sm = 6 if nt == 1 else (4 if nt == 2 else 2)
     elif th >= 128:
         ctas_per_sm = 8 if nt == 1 else (6 if nt == 2 else 4)
     else:
-        ctas_per_sm = 8
+        ctas_per_sm = 12
 
     target_ctas = 148 * ctas_per_sm
     max_pb = max(1, min(target_ctas, (target_ctas + ng - 1) // ng))
     return max(1, min(max_pb, nr))
+
+
+def _resolve_rms_pure_vec_tiling(
+    group_size: int,
+    *,
+    x_dtype=jnp.bfloat16,
+    threads: int | None = None,
+) -> tuple[int, int, int]:
+    """Return ``(vec, bv, ht)`` for 4-SMSP-balanced ``bv in {128, 256}`` pure-``T.vectorized`` RMSNorm."""
+    vec = _vec_width_for_group(int(group_size), x_dtype)
+    return resolve_rms_pure_vec_tiling(int(group_size), vec, threads=threads)
 
 
 def make_rms_norm_fwd_prim_func(
@@ -238,6 +340,242 @@ def make_rms_norm_fwd_prim_func(
     N = tilelang_dynamic("N", "int32")
     RSTD_N = N if SAVE_RSTD else 1
     RSTD_G = NG if SAVE_RSTD else 1
+
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(D, G, x_dtype, threads=threads)
+
+    if pack_mode == "multi_row":
+        WR = pack_factor
+        P_TH = pack_threads
+        RPC_BLK = 2
+        W_G = G if HAS_WEIGHT else 1
+
+        @T.prim_func
+        def rms_norm_fwd_multi_row(
+            X: T.Tensor((N, G), x_ts),
+            Weight: T.Tensor((W_G,), w_ts),
+            Out: T.Tensor((N, G), out_ts),
+            Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
+        ):
+            with T.Kernel(T.ceildiv(T.ceildiv(N, WR), RPC_BLK), threads=P_TH) as bx:
+                tid = T.get_thread_binding(0)
+
+                x_f = T.alloc_fragment((WR, G), x_ts)
+                out_f = T.alloc_fragment((WR, G), out_ts)
+                sq_f = T.alloc_fragment((WR, G), accum)
+                row_sum_f = T.alloc_fragment((WR,), accum)
+                stat_sh = T.alloc_shared((WR,), accum)
+                if HAS_WEIGHT:
+                    w_sh = T.alloc_shared((G,), w_ts)
+                else:
+                    _w_ref = T.alloc_local((1,), w_ts)
+                    _w_ref[0] = Weight[0]
+
+                r0_v = T.alloc_var("int32")
+                do_blk_v = T.alloc_var("int32")
+                offset_c = T.alloc_var(accum)
+
+                if not SAVE_RSTD:
+                    if (bx == 0) & (tid == 0):
+                        Rstd[0, 0] = 0.0
+
+                if (not FP32_SCALE) and HAS_OFFSET and (not COMP_IS_F32):
+                    offset_c = T.Cast(accum, T.Cast(comp_ts, offset_f))
+                else:
+                    offset_c = offset_f
+
+                if HAS_WEIGHT:
+                    for c in T.Parallel(G):
+                        w_sh[c] = Weight[c]
+                    T.sync_threads()
+
+                for b_off in T.serial(RPC_BLK):
+                    r0_v = (bx * RPC_BLK + b_off) * WR
+                    do_blk_v = T.if_then_else(r0_v < N, 1, 0)
+
+                    for _do in T.serial(do_blk_v):
+                        T.copy(X[r0_v : r0_v + WR, 0:G], x_f)
+                        for ri, c in T.Parallel(WR, G):
+                            xv = T.if_then_else((r0_v + ri) < N, T.Cast(accum, x_f[ri, c]), 0.0)
+                            sq_f[ri, c] = xv * xv
+
+                        T.reduce_sum(sq_f, row_sum_f, dim=1, clear=True)
+                        T.sync_threads()
+                        for ri in T.Parallel(WR):
+                            stat_sh[ri] = 1.0 / T.sqrt(row_sum_f[ri] / G_f + eps_f)
+                        T.sync_threads()
+
+                        if SAVE_RSTD:
+                            if tid < WR:
+                                if (r0_v + tid) < N:
+                                    Rstd[r0_v + tid, 0] = stat_sh[tid]
+
+                        for ri, c in T.Parallel(WR, G):
+                            x_hat = T.Cast(accum, x_f[ri, c]) * stat_sh[ri]
+                            if FP32_SCALE:
+                                if HAS_WEIGHT:
+                                    if HAS_OFFSET:
+                                        w_eff = T.Cast(accum, w_sh[c]) + offset_f
+                                    else:
+                                        w_eff = T.Cast(accum, w_sh[c])
+                                    val_out = w_eff * x_hat
+                                else:
+                                    val_out = x_hat
+                            else:
+                                if COMP_IS_F32:
+                                    x_hat_c = x_hat
+                                else:
+                                    x_hat_c = T.Cast(accum, T.Cast(comp_ts, x_hat))
+                                if HAS_WEIGHT:
+                                    if COMP_IS_F32:
+                                        if HAS_OFFSET:
+                                            w_eff_c = T.Cast(accum, w_sh[c]) + offset_f
+                                        else:
+                                            w_eff_c = T.Cast(accum, w_sh[c])
+                                        val_out = w_eff_c * x_hat_c
+                                    else:
+                                        w_base_c = T.Cast(accum, T.Cast(comp_ts, w_sh[c]))
+                                        if HAS_OFFSET:
+                                            w_eff_c = T.Cast(accum, T.Cast(comp_ts, w_base_c + offset_c))
+                                        else:
+                                            w_eff_c = w_base_c
+                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_c * x_hat_c))
+                                else:
+                                    val_out = x_hat_c
+                            if OUT_IS_F32:
+                                out_f[ri, c] = val_out
+                            else:
+                                out_f[ri, c] = T.Cast(out_ts, val_out)
+                        T.copy(out_f, Out[r0_v : r0_v + WR, 0:G])
+
+        return rms_norm_fwd_multi_row
+
+    if pack_mode == "group_pack":
+        GR = pack_factor
+        NGP = NG // GR
+        P_TH = pack_threads
+        W_NG = NG if HAS_WEIGHT else 1
+        W_G = G if HAS_WEIGHT else 1
+
+        @T.prim_func
+        def rms_norm_fwd_group_pack(
+            X: T.Tensor((N, NG, G), x_ts),
+            Weight: T.Tensor((W_NG, W_G), w_ts),
+            Out: T.Tensor((N, NG, G), out_ts),
+            Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
+        ):
+            with T.Kernel(T.ceildiv(N, RPC), NGP, threads=P_TH) as (bx, gp):
+                tid = T.get_thread_binding(0)
+                g0 = gp * GR
+
+                x_f = T.alloc_fragment((GR, G), x_ts)
+                if HAS_WEIGHT:
+                    w_f = T.alloc_fragment((GR, G), w_ts)
+                else:
+                    _w_ref = T.alloc_local((1,), w_ts)
+                    _w_ref[0] = Weight[0, 0]
+                out_f = T.alloc_fragment((GR, G), out_ts)
+                sq_f = T.alloc_fragment((GR, G), accum)
+                grp_sum_f = T.alloc_fragment((GR,), accum)
+                stat_sh = T.alloc_shared((GR,), accum)
+
+                r_v = T.alloc_var("int32")
+                safe_r_v = T.alloc_var("int32")
+                do_row_v = T.alloc_var("int32")
+                offset_c = T.alloc_var(accum)
+
+                if not SAVE_RSTD:
+                    if (bx == 0) & (gp == 0) & (tid == 0):
+                        Rstd[0, 0] = 0.0
+
+                if (not FP32_SCALE) and HAS_OFFSET and (not COMP_IS_F32):
+                    offset_c = T.Cast(accum, T.Cast(comp_ts, offset_f))
+                else:
+                    offset_c = offset_f
+
+                if HAS_WEIGHT:
+                    T.copy(Weight[g0 : g0 + GR, 0:G], w_f)
+
+                for r_off in T.serial(RPC):
+                    r_v = bx * RPC + r_off
+                    do_row_v = T.if_then_else(r_v < N, 1, 0)
+                    safe_r_v = T.min(r_v, N - 1)
+
+                    for _do in T.serial(do_row_v):
+                        T.copy(X[safe_r_v, g0 : g0 + GR, 0:G], x_f)
+                        for gi, c in T.Parallel(GR, G):
+                            xv = T.Cast(accum, x_f[gi, c])
+                            sq_f[gi, c] = xv * xv
+
+                        T.reduce_sum(sq_f, grp_sum_f, dim=1, clear=True)
+                        T.sync_threads()
+                        for gi in T.Parallel(GR):
+                            stat_sh[gi] = 1.0 / T.sqrt(grp_sum_f[gi] / G_f + eps_f)
+                        T.sync_threads()
+
+                        if SAVE_RSTD:
+                            if tid < GR:
+                                Rstd[safe_r_v, g0 + tid] = stat_sh[tid]
+
+                        for gi, c in T.Parallel(GR, G):
+                            x_hat = T.Cast(accum, x_f[gi, c]) * stat_sh[gi]
+                            if FP32_SCALE:
+                                if HAS_WEIGHT:
+                                    if HAS_OFFSET:
+                                        w_eff = T.Cast(accum, w_f[gi, c]) + offset_f
+                                    else:
+                                        w_eff = T.Cast(accum, w_f[gi, c])
+                                    val_out = w_eff * x_hat
+                                else:
+                                    val_out = x_hat
+                            else:
+                                if COMP_IS_F32:
+                                    x_hat_c = x_hat
+                                else:
+                                    x_hat_c = T.Cast(accum, T.Cast(comp_ts, x_hat))
+                                if HAS_WEIGHT:
+                                    if COMP_IS_F32:
+                                        if HAS_OFFSET:
+                                            w_eff_c = T.Cast(accum, w_f[gi, c]) + offset_f
+                                        else:
+                                            w_eff_c = T.Cast(accum, w_f[gi, c])
+                                        val_out = w_eff_c * x_hat_c
+                                    else:
+                                        w_base_c = T.Cast(accum, T.Cast(comp_ts, w_f[gi, c]))
+                                        if HAS_OFFSET:
+                                            w_eff_c = T.Cast(accum, T.Cast(comp_ts, w_base_c + offset_c))
+                                        else:
+                                            w_eff_c = w_base_c
+                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_c * x_hat_c))
+                                else:
+                                    val_out = x_hat_c
+                            if OUT_IS_F32:
+                                out_f[gi, c] = val_out
+                            else:
+                                out_f[gi, c] = T.Cast(out_ts, val_out)
+                        T.copy(out_f, Out[safe_r_v, g0 : g0 + GR, 0:G])
+
+        return rms_norm_fwd_group_pack
+
+    _, PURE_BV, PURE_HT = _resolve_rms_pure_vec_tiling(G, x_dtype=x_dtype, threads=threads)
+    if PURE_BV > 0 and PURE_HT > 0:
+        return build_rms_norm_fwd_vec_pure(
+            ng=NG,
+            g=G,
+            gv=GV,
+            vec=VEC,
+            pure_bv=PURE_BV,
+            pure_ht=PURE_HT,
+            has_weight=HAS_WEIGHT,
+            has_offset=HAS_OFFSET,
+            fp32_scale=FP32_SCALE,
+            save_rstd=SAVE_RSTD,
+            eps_f=eps_f,
+            offset_f=offset_f,
+            x_ts=x_ts,
+            w_ts=w_ts,
+            comp_ts=comp_ts,
+            out_ts=out_ts,
+        )
 
     if VEC >= 2 and NUM_TILES <= _MAX_REG_TILES:
         W_NG = NG if HAS_WEIGHT else 1
@@ -781,6 +1119,343 @@ def make_rms_norm_bwd_dx_dw_prim_func(
 
     N = tilelang_dynamic("N", "int32")
 
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(D, G, x_dtype, threads=threads)
+
+    if pack_mode == "multi_row":
+        WR = pack_factor
+        P_TH = pack_threads
+        RPC_BLK = 2
+
+        if not HAS_WEIGHT:
+
+            @T.prim_func
+            def rms_norm_bwd_dx_only_multi_row(
+                X: T.Tensor((N, G), x_ts),
+                Weight: T.Tensor((1,), w_ts),
+                DY: T.Tensor((N, G), dy_ts),
+                Rstd: T.Tensor((N, 1), accum),
+                DX: T.Tensor((N, G), x_ts),
+                DWPartials: T.Tensor((1, 1), accum),
+            ):
+                with T.Kernel(T.ceildiv(T.ceildiv(N, WR), RPC_BLK), threads=P_TH) as bx:
+                    tid = T.get_thread_binding(0)
+
+                    x_f = T.alloc_fragment((WR, G), x_ts)
+                    dy_f = T.alloc_fragment((WR, G), dy_ts)
+                    dx_f = T.alloc_fragment((WR, G), x_ts)
+                    dot_f = T.alloc_fragment((WR, G), accum)
+                    row_sum_f = T.alloc_fragment((WR,), accum)
+                    rstd_sh = T.alloc_shared((WR,), accum)
+                    c1_sh = T.alloc_shared((WR,), accum)
+                    _w_ref = T.alloc_local((1,), w_ts)
+
+                    r0_v = T.alloc_var("int32")
+                    do_blk_v = T.alloc_var("int32")
+
+                    _w_ref[0] = Weight[0]
+                    if (bx == 0) & (tid == 0):
+                        DWPartials[0, 0] = 0.0
+
+                    for b_off in T.serial(RPC_BLK):
+                        r0_v = (bx * RPC_BLK + b_off) * WR
+                        do_blk_v = T.if_then_else(r0_v < N, 1, 0)
+
+                        for _do in T.serial(do_blk_v):
+                            T.sync_threads()
+                            if tid < WR:
+                                safe_rt = T.min(r0_v + tid, N - 1)
+                                rstd_sh[tid] = Rstd[safe_rt, 0]
+                            T.copy(X[r0_v : r0_v + WR, 0:G], x_f)
+                            T.copy(DY[r0_v : r0_v + WR, 0:G], dy_f)
+                            T.sync_threads()
+
+                            for ri, c in T.Parallel(WR, G):
+                                in_r = (r0_v + ri) < N
+                                xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                                dyv = T.if_then_else(in_r, T.Cast(accum, dy_f[ri, c]), 0.0)
+                                dot_f[ri, c] = dyv * (xv * rstd_sh[ri])
+
+                            T.reduce_sum(dot_f, row_sum_f, dim=1, clear=True)
+                            T.sync_threads()
+                            for ri in T.Parallel(WR):
+                                c1_sh[ri] = row_sum_f[ri] / G_f
+                            T.sync_threads()
+
+                            for ri, c in T.Parallel(WR, G):
+                                rstd_v = rstd_sh[ri]
+                                x_hat = T.Cast(accum, x_f[ri, c]) * rstd_v
+                                dx_v = rstd_v * (T.Cast(accum, dy_f[ri, c]) - x_hat * c1_sh[ri])
+                                if X_IS_F32:
+                                    dx_f[ri, c] = dx_v
+                                else:
+                                    dx_f[ri, c] = T.Cast(x_ts, dx_v)
+                            T.copy(dx_f, DX[r0_v : r0_v + WR, 0:G])
+
+            return rms_norm_bwd_dx_only_multi_row
+
+        PB = tilelang_dynamic("PB", "int32")
+
+        @T.prim_func
+        def rms_norm_bwd_dx_dw_multi_row(
+            X: T.Tensor((N, G), x_ts),
+            Weight: T.Tensor((G,), w_ts),
+            DY: T.Tensor((N, G), dy_ts),
+            Rstd: T.Tensor((N, 1), accum),
+            DX: T.Tensor((N, G), x_ts),
+            DWPartials: T.Tensor((PB, G), accum),
+        ):
+            with T.Kernel(PB, threads=P_TH) as bx:
+                tid = T.get_thread_binding(0)
+
+                x_f = T.alloc_fragment((WR, G), x_ts)
+                dy_f = T.alloc_fragment((WR, G), dy_ts)
+                dx_f = T.alloc_fragment((WR, G), x_ts)
+                dw_f = T.alloc_fragment((WR, G), accum)
+                dot_f = T.alloc_fragment((WR, G), accum)
+                row_sum_f = T.alloc_fragment((WR,), accum)
+                dw_col_f = T.alloc_fragment((G,), accum)
+                w_sh = T.alloc_shared((G,), w_ts)
+                rstd_sh = T.alloc_shared((WR,), accum)
+                c1_sh = T.alloc_shared((WR,), accum)
+                dw_sh = T.alloc_shared((WR, G), accum)
+
+                T.fill(dw_f, 0.0)
+                for c in T.Parallel(G):
+                    w_sh[c] = Weight[c]
+                T.sync_threads()
+
+                n_blks = T.ceildiv(N, WR)
+                base_blks = n_blks // PB
+                rem_blks = n_blks % PB
+                blk_start = bx * base_blks + T.min(bx, rem_blks)
+                blk_count = base_blks + T.if_then_else(bx < rem_blks, 1, 0)
+
+                r0_v = T.alloc_var("int32")
+                for step in T.serial(blk_count):
+                    r0_v = (blk_start + step) * WR
+                    T.sync_threads()
+                    if tid < WR:
+                        safe_rt = T.min(r0_v + tid, N - 1)
+                        rstd_sh[tid] = Rstd[safe_rt, 0]
+                    T.copy(X[r0_v : r0_v + WR, 0:G], x_f)
+                    T.copy(DY[r0_v : r0_v + WR, 0:G], dy_f)
+                    T.sync_threads()
+
+                    for ri, c in T.Parallel(WR, G):
+                        in_r = (r0_v + ri) < N
+                        xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                        dyv = T.if_then_else(in_r, T.Cast(accum, dy_f[ri, c]), 0.0)
+                        x_hat = xv * rstd_sh[ri]
+                        if HAS_OFFSET:
+                            wv = T.Cast(accum, w_sh[c]) + offset_f
+                        else:
+                            wv = T.Cast(accum, w_sh[c])
+                        dw_f[ri, c] = dw_f[ri, c] + dyv * x_hat
+                        dot_f[ri, c] = (dyv * wv) * x_hat
+
+                    T.reduce_sum(dot_f, row_sum_f, dim=1, clear=True)
+                    T.sync_threads()
+                    for ri in T.Parallel(WR):
+                        c1_sh[ri] = row_sum_f[ri] / G_f
+                    T.sync_threads()
+
+                    for ri, c in T.Parallel(WR, G):
+                        rstd_v = rstd_sh[ri]
+                        x_hat = T.Cast(accum, x_f[ri, c]) * rstd_v
+                        dyv = T.Cast(accum, dy_f[ri, c])
+                        if HAS_OFFSET:
+                            wv = T.Cast(accum, w_sh[c]) + offset_f
+                        else:
+                            wv = T.Cast(accum, w_sh[c])
+                        dx_v = rstd_v * (dyv * wv - x_hat * c1_sh[ri])
+                        if X_IS_F32:
+                            dx_f[ri, c] = dx_v
+                        else:
+                            dx_f[ri, c] = T.Cast(x_ts, dx_v)
+                    T.copy(dx_f, DX[r0_v : r0_v + WR, 0:G])
+
+                for ri, c in T.Parallel(WR, G):
+                    dw_sh[ri, c] = dw_f[ri, c]
+                T.sync_threads()
+                for c in T.Parallel(G):
+                    dw_col_f[c] = 0.0
+                for ri in T.serial(WR):
+                    for c in T.Parallel(G):
+                        dw_col_f[c] = dw_col_f[c] + dw_sh[ri, c]
+                for c in T.Parallel(G):
+                    DWPartials[bx, c] = dw_col_f[c]
+
+        return rms_norm_bwd_dx_dw_multi_row
+
+    if pack_mode == "group_pack":
+        GR = pack_factor
+        NGP = NG // GR
+        P_TH = pack_threads
+
+        if not HAS_WEIGHT:
+
+            @T.prim_func
+            def rms_norm_bwd_dx_only_group_pack(
+                X: T.Tensor((N, NG, G), x_ts),
+                Weight: T.Tensor((1, 1), w_ts),
+                DY: T.Tensor((N, NG, G), dy_ts),
+                Rstd: T.Tensor((N, NG), accum),
+                DX: T.Tensor((N, NG, G), x_ts),
+                DWPartials: T.Tensor((1, 1, 1), accum),
+            ):
+                with T.Kernel(T.ceildiv(N, RPC), NGP, threads=P_TH) as (bx, gp):
+                    tid = T.get_thread_binding(0)
+                    g0 = gp * GR
+
+                    x_f = T.alloc_fragment((GR, G), x_ts)
+                    dy_f = T.alloc_fragment((GR, G), dy_ts)
+                    dx_f = T.alloc_fragment((GR, G), x_ts)
+                    dot_f = T.alloc_fragment((GR, G), accum)
+                    grp_sum_f = T.alloc_fragment((GR,), accum)
+                    rstd_sh = T.alloc_shared((GR,), accum)
+                    c1_sh = T.alloc_shared((GR,), accum)
+                    _w_ref = T.alloc_local((1,), w_ts)
+
+                    r_v = T.alloc_var("int32")
+                    safe_r_v = T.alloc_var("int32")
+                    do_row_v = T.alloc_var("int32")
+
+                    _w_ref[0] = Weight[0, 0]
+                    if (bx == 0) & (gp == 0) & (tid == 0):
+                        DWPartials[0, 0, 0] = 0.0
+
+                    for r_off in T.serial(RPC):
+                        r_v = bx * RPC + r_off
+                        do_row_v = T.if_then_else(r_v < N, 1, 0)
+                        safe_r_v = T.min(r_v, N - 1)
+
+                        for _do in T.serial(do_row_v):
+                            T.sync_threads()
+                            if tid < GR:
+                                rstd_sh[tid] = Rstd[safe_r_v, g0 + tid]
+                            T.copy(X[safe_r_v, g0 : g0 + GR, 0:G], x_f)
+                            T.copy(DY[safe_r_v, g0 : g0 + GR, 0:G], dy_f)
+                            T.sync_threads()
+
+                            for gi, c in T.Parallel(GR, G):
+                                xv = T.Cast(accum, x_f[gi, c])
+                                dyv = T.Cast(accum, dy_f[gi, c])
+                                dot_f[gi, c] = dyv * (xv * rstd_sh[gi])
+
+                            T.reduce_sum(dot_f, grp_sum_f, dim=1, clear=True)
+                            T.sync_threads()
+                            for gi in T.Parallel(GR):
+                                c1_sh[gi] = grp_sum_f[gi] / G_f
+                            T.sync_threads()
+
+                            for gi, c in T.Parallel(GR, G):
+                                rstd_v = rstd_sh[gi]
+                                x_hat = T.Cast(accum, x_f[gi, c]) * rstd_v
+                                dx_v = rstd_v * (T.Cast(accum, dy_f[gi, c]) - x_hat * c1_sh[gi])
+                                if X_IS_F32:
+                                    dx_f[gi, c] = dx_v
+                                else:
+                                    dx_f[gi, c] = T.Cast(x_ts, dx_v)
+                            T.copy(dx_f, DX[safe_r_v, g0 : g0 + GR, 0:G])
+
+            return rms_norm_bwd_dx_only_group_pack
+
+        PB = tilelang_dynamic("PB", "int32")
+
+        @T.prim_func
+        def rms_norm_bwd_dx_dw_group_pack(
+            X: T.Tensor((N, NG, G), x_ts),
+            Weight: T.Tensor((NG, G), w_ts),
+            DY: T.Tensor((N, NG, G), dy_ts),
+            Rstd: T.Tensor((N, NG), accum),
+            DX: T.Tensor((N, NG, G), x_ts),
+            DWPartials: T.Tensor((PB, NG, G), accum),
+        ):
+            with T.Kernel(PB, NGP, threads=P_TH) as (bx, gp):
+                tid = T.get_thread_binding(0)
+                g0 = gp * GR
+
+                w_f = T.alloc_fragment((GR, G), w_ts)
+                dw_f = T.alloc_fragment((GR, G), accum)
+                x_f = T.alloc_fragment((GR, G), x_ts)
+                dy_f = T.alloc_fragment((GR, G), dy_ts)
+                dx_f = T.alloc_fragment((GR, G), x_ts)
+                dot_f = T.alloc_fragment((GR, G), accum)
+                grp_sum_f = T.alloc_fragment((GR,), accum)
+                rstd_sh = T.alloc_shared((GR,), accum)
+                c1_sh = T.alloc_shared((GR,), accum)
+
+                T.copy(Weight[g0 : g0 + GR, 0:G], w_f)
+                T.fill(dw_f, 0.0)
+
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+
+                r_v = T.alloc_var("int32")
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    T.sync_threads()
+                    if tid < GR:
+                        rstd_sh[tid] = Rstd[r_v, g0 + tid]
+                    T.copy(X[r_v, g0 : g0 + GR, 0:G], x_f)
+                    T.copy(DY[r_v, g0 : g0 + GR, 0:G], dy_f)
+                    T.sync_threads()
+
+                    for gi, c in T.Parallel(GR, G):
+                        xv = T.Cast(accum, x_f[gi, c])
+                        dyv = T.Cast(accum, dy_f[gi, c])
+                        x_hat = xv * rstd_sh[gi]
+                        if HAS_OFFSET:
+                            wv = T.Cast(accum, w_f[gi, c]) + offset_f
+                        else:
+                            wv = T.Cast(accum, w_f[gi, c])
+                        dw_f[gi, c] = dw_f[gi, c] + dyv * x_hat
+                        dot_f[gi, c] = (dyv * wv) * x_hat
+
+                    T.reduce_sum(dot_f, grp_sum_f, dim=1, clear=True)
+                    T.sync_threads()
+                    for gi in T.Parallel(GR):
+                        c1_sh[gi] = grp_sum_f[gi] / G_f
+                    T.sync_threads()
+
+                    for gi, c in T.Parallel(GR, G):
+                        rstd_v = rstd_sh[gi]
+                        x_hat = T.Cast(accum, x_f[gi, c]) * rstd_v
+                        dyv = T.Cast(accum, dy_f[gi, c])
+                        if HAS_OFFSET:
+                            wv = T.Cast(accum, w_f[gi, c]) + offset_f
+                        else:
+                            wv = T.Cast(accum, w_f[gi, c])
+                        dx_v = rstd_v * (dyv * wv - x_hat * c1_sh[gi])
+                        if X_IS_F32:
+                            dx_f[gi, c] = dx_v
+                        else:
+                            dx_f[gi, c] = T.Cast(x_ts, dx_v)
+                    T.copy(dx_f, DX[r_v, g0 : g0 + GR, 0:G])
+
+                T.copy(dw_f, DWPartials[bx, g0 : g0 + GR, 0:G])
+
+        return rms_norm_bwd_dx_dw_group_pack
+
+    _, PURE_BV, PURE_HT = _resolve_rms_pure_vec_tiling(G, x_dtype=x_dtype, threads=threads)
+    if PURE_BV > 0 and PURE_HT > 0:
+        return build_rms_norm_bwd_vec_pure(
+            ng=NG,
+            g=G,
+            gv=GV,
+            vec=VEC,
+            pure_bv=PURE_BV,
+            pure_ht=PURE_HT,
+            has_weight=HAS_WEIGHT,
+            has_offset=HAS_OFFSET,
+            offset_f=offset_f,
+            x_ts=x_ts,
+            w_ts=w_ts,
+            dy_ts=dy_ts,
+        )
+
     if VEC >= 2 and NUM_TILES <= _MAX_REG_TILES:
         HAS_T1 = NUM_TILES >= 2
         HAS_T2 = NUM_TILES >= 3
@@ -995,11 +1670,14 @@ def make_rms_norm_bwd_dx_dw_prim_func(
                     T.copy(Weight[g, 3 * BV : 4 * BV, :], w_f3)
                     T.fill(dw_f3, 0.0)
 
-                max_iters = T.ceildiv(N, PB)
-                for step in T.serial(max_iters):
-                    r_v = bx + step * PB
-                    do_row_v = T.if_then_else(r_v < N, 1, 0)
-                    safe_r_v = T.min(r_v, N - 1)
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    safe_r_v = r_v
+                    do_row_v = 1
 
                     for _do in T.serial(do_row_v):
                         rstd_v = Rstd[safe_r_v, g]
@@ -1269,11 +1947,14 @@ def make_rms_norm_bwd_dx_dw_prim_func(
                 rstd_v = T.alloc_var(accum)
                 c1_v = T.alloc_var(accum)
 
-                max_iters = T.ceildiv(N, PB)
-                for step in T.serial(max_iters):
-                    r_v = bx + step * PB
-                    do_row_v = T.if_then_else(r_v < N, 1, 0)
-                    safe_r_v = T.min(r_v, N - 1)
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    safe_r_v = r_v
+                    do_row_v = 1
 
                     for _do in T.serial(do_row_v):
                         rstd_v = Rstd[safe_r_v, g]
@@ -1422,11 +2103,14 @@ def make_rms_norm_bwd_dx_dw_prim_func(
             rstd_v = T.alloc_var(accum)
             c1_v = T.alloc_var(accum)
 
-            max_iters = T.ceildiv(N, PB)
-            for step in T.serial(max_iters):
-                r_v = bx + step * PB
-                do_row_v = T.if_then_else(r_v < N, 1, 0)
-                safe_r_v = T.min(r_v, N - 1)
+            base_rows = N // PB
+            rem_rows = N % PB
+            r_start = bx * base_rows + T.min(bx, rem_rows)
+            r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+            for step in T.serial(r_count):
+                r_v = r_start + step
+                safe_r_v = r_v
+                do_row_v = 1
 
                 for _do in T.serial(do_row_v):
                     rstd_v = Rstd[safe_r_v, g]
@@ -1642,6 +2326,283 @@ def make_rms_norm_gated_fwd_prim_func(
     MEAN_N = N if SAVE_MEAN else 1
     MEAN_G = NG if SAVE_MEAN else 1
 
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(D, G, x_dtype, threads=threads)
+
+    if pack_mode == "multi_row":
+        WR = pack_factor
+        P_TH = pack_threads
+        RPC_BLK = 2
+        GATE_N = N if HAS_GATE else 1
+        GATE_G = G if HAS_GATE else 1
+
+        @T.prim_func
+        def rms_norm_gated_fwd_multi_row(
+            X: T.Tensor((N, G), x_ts),
+            Gate: T.Tensor((GATE_N, GATE_G), g_ts),
+            Weight: T.Tensor((G,), w_ts),
+            Out: T.Tensor((N, G), x_ts),
+            Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
+            Mean: T.Tensor((MEAN_N, MEAN_G), accum),
+        ):
+            with T.Kernel(T.ceildiv(T.ceildiv(N, WR), RPC_BLK), threads=P_TH) as bx:
+                tid = T.get_thread_binding(0)
+
+                x_f = T.alloc_fragment((WR, G), x_ts)
+                if HAS_GATE:
+                    g_f = T.alloc_fragment((WR, G), g_ts)
+                else:
+                    _g_ref = T.alloc_local((1,), g_ts)
+                    _g_ref[0] = Gate[0, 0]
+                if GATE_BEFORE_NORM:
+                    u_f = T.alloc_fragment((WR, G), accum)
+                out_f = T.alloc_fragment((WR, G), x_ts)
+                acc_f = T.alloc_fragment((WR, G), accum)
+                row_sum_f = T.alloc_fragment((WR,), accum)
+                w_sh = T.alloc_shared((G,), w_ts)
+                stat_sh = T.alloc_shared((WR,), accum)
+                if not RMS_NORM:
+                    mean_sh = T.alloc_shared((WR,), accum)
+
+                r0_v = T.alloc_var("int32")
+                do_blk_v = T.alloc_var("int32")
+
+                if not SAVE_STATS:
+                    if (bx == 0) & (tid == 0):
+                        Rstd[0, 0] = 0.0
+                if not SAVE_MEAN:
+                    if (bx == 0) & (tid == 0):
+                        Mean[0, 0] = 0.0
+
+                for c in T.Parallel(G):
+                    w_sh[c] = Weight[c]
+                T.sync_threads()
+
+                for b_off in T.serial(RPC_BLK):
+                    r0_v = (bx * RPC_BLK + b_off) * WR
+                    do_blk_v = T.if_then_else(r0_v < N, 1, 0)
+
+                    for _do in T.serial(do_blk_v):
+                        T.copy(X[r0_v : r0_v + WR, 0:G], x_f)
+                        if HAS_GATE:
+                            T.copy(Gate[r0_v : r0_v + WR, 0:G], g_f)
+
+                        if GATE_BEFORE_NORM:
+                            for ri, c in T.Parallel(WR, G):
+                                in_r = (r0_v + ri) < N
+                                xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                                gv = T.if_then_else(in_r, T.Cast(accum, g_f[ri, c]), 0.0)
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                                if USE_SILU:
+                                    uv = xv * (gv * sig)
+                                else:
+                                    uv = xv * sig
+                                u_f[ri, c] = uv
+                                if RMS_NORM:
+                                    acc_f[ri, c] = uv * uv
+                                else:
+                                    acc_f[ri, c] = uv
+                        else:
+                            for ri, c in T.Parallel(WR, G):
+                                xv = T.if_then_else((r0_v + ri) < N, T.Cast(accum, x_f[ri, c]), 0.0)
+                                if RMS_NORM:
+                                    acc_f[ri, c] = xv * xv
+                                else:
+                                    acc_f[ri, c] = xv
+
+                        T.reduce_sum(acc_f, row_sum_f, dim=1, clear=True)
+
+                        if not RMS_NORM:
+                            T.sync_threads()
+                            for ri in T.Parallel(WR):
+                                mean_sh[ri] = row_sum_f[ri] / G_f
+                            T.sync_threads()
+                            for ri, c in T.Parallel(WR, G):
+                                if GATE_BEFORE_NORM:
+                                    raw_v = u_f[ri, c]
+                                else:
+                                    raw_v = T.Cast(accum, x_f[ri, c])
+                                diff = T.if_then_else((r0_v + ri) < N, raw_v - mean_sh[ri], 0.0)
+                                acc_f[ri, c] = diff * diff
+                            T.reduce_sum(acc_f, row_sum_f, dim=1, clear=True)
+
+                        T.sync_threads()
+                        for ri in T.Parallel(WR):
+                            stat_sh[ri] = 1.0 / T.sqrt(row_sum_f[ri] / G_f + eps_f)
+                        T.sync_threads()
+
+                        if SAVE_STATS:
+                            if tid < WR:
+                                if (r0_v + tid) < N:
+                                    Rstd[r0_v + tid, 0] = stat_sh[tid]
+                        if SAVE_MEAN:
+                            if tid < WR:
+                                if (r0_v + tid) < N:
+                                    Mean[r0_v + tid, 0] = mean_sh[tid]
+
+                        for ri, c in T.Parallel(WR, G):
+                            if GATE_BEFORE_NORM:
+                                raw_v = u_f[ri, c]
+                            else:
+                                raw_v = T.Cast(accum, x_f[ri, c])
+                            if RMS_NORM:
+                                uv_c = raw_v
+                            else:
+                                uv_c = raw_v - mean_sh[ri]
+                            val_base = T.Cast(accum, w_sh[c]) * (uv_c * stat_sh[ri])
+                            if GATE_AFTER_NORM:
+                                gv = T.Cast(accum, g_f[ri, c])
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                                if USE_SILU:
+                                    val_out = val_base * (gv * sig)
+                                else:
+                                    val_out = val_base * sig
+                            else:
+                                val_out = val_base
+                            if X_IS_F32:
+                                out_f[ri, c] = val_out
+                            else:
+                                out_f[ri, c] = T.Cast(x_ts, val_out)
+                        T.copy(out_f, Out[r0_v : r0_v + WR, 0:G])
+
+        return rms_norm_gated_fwd_multi_row
+
+    if pack_mode == "group_pack":
+        GR = pack_factor
+        NGP = NG // GR
+        P_TH = pack_threads
+        GATE_N = N if HAS_GATE else 1
+        GATE_NG = NG if HAS_GATE else 1
+        GATE_G = G if HAS_GATE else 1
+
+        @T.prim_func
+        def rms_norm_gated_fwd_group_pack(
+            X: T.Tensor((N, NG, G), x_ts),
+            Gate: T.Tensor((GATE_N, GATE_NG, GATE_G), g_ts),
+            Weight: T.Tensor((NG, G), w_ts),
+            Out: T.Tensor((N, NG, G), x_ts),
+            Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
+            Mean: T.Tensor((MEAN_N, MEAN_G), accum),
+        ):
+            with T.Kernel(T.ceildiv(N, RPC), NGP, threads=P_TH) as (bx, gp):
+                tid = T.get_thread_binding(0)
+                g0 = gp * GR
+
+                w_f = T.alloc_fragment((GR, G), w_ts)
+                x_f = T.alloc_fragment((GR, G), x_ts)
+                if HAS_GATE:
+                    g_f = T.alloc_fragment((GR, G), g_ts)
+                else:
+                    _g_ref = T.alloc_local((1,), g_ts)
+                    _g_ref[0] = Gate[0, 0, 0]
+                if GATE_BEFORE_NORM:
+                    u_f = T.alloc_fragment((GR, G), accum)
+                out_f = T.alloc_fragment((GR, G), x_ts)
+                acc_f = T.alloc_fragment((GR, G), accum)
+                grp_sum_f = T.alloc_fragment((GR,), accum)
+                stat_sh = T.alloc_shared((GR,), accum)
+                if not RMS_NORM:
+                    mean_sh = T.alloc_shared((GR,), accum)
+
+                r_v = T.alloc_var("int32")
+                safe_r_v = T.alloc_var("int32")
+                do_row_v = T.alloc_var("int32")
+
+                if not SAVE_STATS:
+                    if (bx == 0) & (gp == 0) & (tid == 0):
+                        Rstd[0, 0] = 0.0
+                if not SAVE_MEAN:
+                    if (bx == 0) & (gp == 0) & (tid == 0):
+                        Mean[0, 0] = 0.0
+
+                T.copy(Weight[g0 : g0 + GR, 0:G], w_f)
+
+                for r_off in T.serial(RPC):
+                    r_v = bx * RPC + r_off
+                    do_row_v = T.if_then_else(r_v < N, 1, 0)
+                    safe_r_v = T.min(r_v, N - 1)
+
+                    for _do in T.serial(do_row_v):
+                        T.copy(X[safe_r_v, g0 : g0 + GR, 0:G], x_f)
+                        if HAS_GATE:
+                            T.copy(Gate[safe_r_v, g0 : g0 + GR, 0:G], g_f)
+
+                        if GATE_BEFORE_NORM:
+                            for gi, c in T.Parallel(GR, G):
+                                xv = T.Cast(accum, x_f[gi, c])
+                                gv = T.Cast(accum, g_f[gi, c])
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                                if USE_SILU:
+                                    uv = xv * (gv * sig)
+                                else:
+                                    uv = xv * sig
+                                u_f[gi, c] = uv
+                                if RMS_NORM:
+                                    acc_f[gi, c] = uv * uv
+                                else:
+                                    acc_f[gi, c] = uv
+                        else:
+                            for gi, c in T.Parallel(GR, G):
+                                xv = T.Cast(accum, x_f[gi, c])
+                                if RMS_NORM:
+                                    acc_f[gi, c] = xv * xv
+                                else:
+                                    acc_f[gi, c] = xv
+
+                        T.reduce_sum(acc_f, grp_sum_f, dim=1, clear=True)
+
+                        if not RMS_NORM:
+                            T.sync_threads()
+                            for gi in T.Parallel(GR):
+                                mean_sh[gi] = grp_sum_f[gi] / G_f
+                            T.sync_threads()
+                            for gi, c in T.Parallel(GR, G):
+                                if GATE_BEFORE_NORM:
+                                    raw_v = u_f[gi, c]
+                                else:
+                                    raw_v = T.Cast(accum, x_f[gi, c])
+                                diff = raw_v - mean_sh[gi]
+                                acc_f[gi, c] = diff * diff
+                            T.reduce_sum(acc_f, grp_sum_f, dim=1, clear=True)
+
+                        T.sync_threads()
+                        for gi in T.Parallel(GR):
+                            stat_sh[gi] = 1.0 / T.sqrt(grp_sum_f[gi] / G_f + eps_f)
+                        T.sync_threads()
+
+                        if SAVE_STATS:
+                            if tid < GR:
+                                Rstd[safe_r_v, g0 + tid] = stat_sh[tid]
+                        if SAVE_MEAN:
+                            if tid < GR:
+                                Mean[safe_r_v, g0 + tid] = mean_sh[tid]
+
+                        for gi, c in T.Parallel(GR, G):
+                            if GATE_BEFORE_NORM:
+                                raw_v = u_f[gi, c]
+                            else:
+                                raw_v = T.Cast(accum, x_f[gi, c])
+                            if RMS_NORM:
+                                uv_c = raw_v
+                            else:
+                                uv_c = raw_v - mean_sh[gi]
+                            val_base = T.Cast(accum, w_f[gi, c]) * (uv_c * stat_sh[gi])
+                            if GATE_AFTER_NORM:
+                                gv = T.Cast(accum, g_f[gi, c])
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                                if USE_SILU:
+                                    val_out = val_base * (gv * sig)
+                                else:
+                                    val_out = val_base * sig
+                            else:
+                                val_out = val_base
+                            if X_IS_F32:
+                                out_f[gi, c] = val_out
+                            else:
+                                out_f[gi, c] = T.Cast(x_ts, val_out)
+                        T.copy(out_f, Out[safe_r_v, g0 : g0 + GR, 0:G])
+
+        return rms_norm_gated_fwd_group_pack
+
     if VEC >= 2 and NUM_TILES <= _MAX_REG_TILES:
         GATE_N = N if HAS_GATE else 1
         GATE_NG = NG if HAS_GATE else 1
@@ -1742,7 +2703,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 else:
                                     xv = T.Cast(accum, x_tmp[i, e])
                                     gv = T.Cast(accum, g_tmp[i, e])
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     uv = xv * (gv * sig)
                                 else:
@@ -1764,7 +2725,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                     else:
                                         xv = T.Cast(accum, x_tmp[i, e])
                                         gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv = xv * (gv * sig)
                                     else:
@@ -1786,7 +2747,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                     else:
                                         xv = T.Cast(accum, x_tmp[i, e])
                                         gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv = xv * (gv * sig)
                                     else:
@@ -1808,7 +2769,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                     else:
                                         xv = T.Cast(accum, x_tmp[i, e])
                                         gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv = xv * (gv * sig)
                                     else:
@@ -1949,7 +2910,7 @@ def make_rms_norm_gated_fwd_prim_func(
                             val_base = T.Cast(accum, w_f0[i, e]) * (uv_c * inv_rms)
                             if GATE_AFTER_NORM:
                                 gv = T.Cast(accum, g_tmp[i, e])
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     val_out = val_base * (gv * sig)
                                 else:
@@ -1977,7 +2938,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 val_base = T.Cast(accum, w_f1[i, e]) * (uv_c * inv_rms)
                                 if GATE_AFTER_NORM:
                                     gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         val_out = val_base * (gv * sig)
                                     else:
@@ -2005,7 +2966,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 val_base = T.Cast(accum, w_f2[i, e]) * (uv_c * inv_rms)
                                 if GATE_AFTER_NORM:
                                     gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         val_out = val_base * (gv * sig)
                                     else:
@@ -2033,7 +2994,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 val_base = T.Cast(accum, w_f3[i, e]) * (uv_c * inv_rms)
                                 if GATE_AFTER_NORM:
                                     gv = T.Cast(accum, g_tmp[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         val_out = val_base * (gv * sig)
                                     else:
@@ -2108,7 +3069,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 xv = T.if_then_else(in_b, T.Cast(accum, x_f[i, e]), 0.0)
                                 if GATE_BEFORE_NORM:
                                     gv = T.if_then_else(in_b, T.Cast(accum, g_f[i, e]), 0.0)
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv = xv * (gv * sig)
                                     else:
@@ -2137,7 +3098,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                     xv = T.if_then_else(in_b, T.Cast(accum, x_f[i, e]), 0.0)
                                     if GATE_BEFORE_NORM:
                                         gv = T.if_then_else(in_b, T.Cast(accum, g_f[i, e]), 0.0)
-                                        sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                        sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                         if USE_SILU:
                                             uv = xv * (gv * sig)
                                         else:
@@ -2167,7 +3128,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 xv = T.Cast(accum, x_f[i, e])
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, g_f[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv_raw = xv * (gv * sig)
                                     else:
@@ -2181,7 +3142,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 val_base = T.Cast(accum, w_f[i, e]) * (uv_c * inv_rms)
                                 if GATE_AFTER_NORM:
                                     gv = T.Cast(accum, g_f[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         val_out = val_base * (gv * sig)
                                     else:
@@ -2247,7 +3208,7 @@ def make_rms_norm_gated_fwd_prim_func(
                             xv = T.if_then_else(in_b, T.Cast(accum, X[safe_r_v, g, safe_c]), 0.0)
                             if GATE_BEFORE_NORM:
                                 gv = T.if_then_else(in_b, T.Cast(accum, Gate[safe_r_v, g, safe_c]), 0.0)
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     uv = xv * (gv * sig)
                                 else:
@@ -2274,7 +3235,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 xv = T.if_then_else(in_b, T.Cast(accum, X[safe_r_v, g, safe_c]), 0.0)
                                 if GATE_BEFORE_NORM:
                                     gv = T.if_then_else(in_b, T.Cast(accum, Gate[safe_r_v, g, safe_c]), 0.0)
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv = xv * (gv * sig)
                                     else:
@@ -2301,7 +3262,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 xv = T.Cast(accum, X[safe_r_v, g, col])
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, Gate[safe_r_v, g, col])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         uv_raw = xv * (gv * sig)
                                     else:
@@ -2315,7 +3276,7 @@ def make_rms_norm_gated_fwd_prim_func(
                                 val_base = T.Cast(accum, Weight[g, col]) * (uv_c * inv_rms)
                                 if GATE_AFTER_NORM:
                                     gv = T.Cast(accum, Gate[safe_r_v, g, col])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         val_out = val_base * (gv * sig)
                                     else:
@@ -2386,6 +3347,455 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
     PB = tilelang_dynamic("PB", "int32")
     MEAN_N = 1 if RMS_NORM else N
     MEAN_G = 1 if RMS_NORM else NG
+
+    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(D, G, x_dtype, threads=threads)
+
+    if pack_mode == "multi_row":
+        WR = pack_factor
+        P_TH = pack_threads
+        GATE_N = N if HAS_GATE else 1
+        GATE_G = G if HAS_GATE else 1
+
+        @T.prim_func
+        def rms_norm_gated_bwd_multi_row(
+            X: T.Tensor((N, G), x_ts),
+            Gate: T.Tensor((GATE_N, GATE_G), g_ts),
+            Weight: T.Tensor((G,), w_ts),
+            DY: T.Tensor((N, G), dy_ts),
+            Rstd: T.Tensor((N, 1), accum),
+            Mean: T.Tensor((MEAN_N, MEAN_G), accum),
+            DX: T.Tensor((N, G), x_ts),
+            DGate: T.Tensor((GATE_N, GATE_G), g_ts),
+            DWPartials: T.Tensor((PB, G), accum),
+        ):
+            with T.Kernel(PB, threads=P_TH) as bx:
+                tid = T.get_thread_binding(0)
+
+                x_f = T.alloc_fragment((WR, G), x_ts)
+                dy_f = T.alloc_fragment((WR, G), dy_ts)
+                dx_f = T.alloc_fragment((WR, G), x_ts)
+                dw_f = T.alloc_fragment((WR, G), accum)
+                if HAS_GATE:
+                    g_f = T.alloc_fragment((WR, G), g_ts)
+                    dg_f = T.alloc_fragment((WR, G), g_ts)
+                else:
+                    _g_ref = T.alloc_local((1,), g_ts)
+                    _g_ref[0] = Gate[0, 0]
+                    if (bx == 0) & (tid == 0):
+                        DGate[0, 0] = _g_ref[0]
+                if GATE_BEFORE_NORM:
+                    sig_f = T.alloc_fragment((WR, G), accum)
+                elif GATE_AFTER_NORM:
+                    dz_f = T.alloc_fragment((WR, G), accum)
+
+                if RMS_NORM:
+                    _m_ref = T.alloc_local((1,), accum)
+                    _m_ref[0] = Mean[0, 0]
+
+                s1_f = T.alloc_fragment((WR, G), accum)
+                row_sum_f = T.alloc_fragment((WR,), accum)
+                dw_col_f = T.alloc_fragment((G,), accum)
+                w_sh = T.alloc_shared((G,), w_ts)
+                rstd_sh = T.alloc_shared((WR,), accum)
+                c1_sh = T.alloc_shared((WR,), accum)
+                dw_sh = T.alloc_shared((WR, G), accum)
+                if not RMS_NORM:
+                    s0_f = T.alloc_fragment((WR, G), accum)
+                    row_sum0_f = T.alloc_fragment((WR,), accum)
+                    mean_sh = T.alloc_shared((WR,), accum)
+                    c0_sh = T.alloc_shared((WR,), accum)
+
+                T.fill(dw_f, 0.0)
+                for c in T.Parallel(G):
+                    w_sh[c] = Weight[c]
+                T.sync_threads()
+
+                n_blks = T.ceildiv(N, WR)
+                base_blks = n_blks // PB
+                rem_blks = n_blks % PB
+                blk_start = bx * base_blks + T.min(bx, rem_blks)
+                blk_count = base_blks + T.if_then_else(bx < rem_blks, 1, 0)
+
+                r0_v = T.alloc_var("int32")
+                for step in T.serial(blk_count):
+                    r0_v = (blk_start + step) * WR
+                    T.sync_threads()
+                    if tid < WR:
+                        safe_rt = T.min(r0_v + tid, N - 1)
+                        rstd_sh[tid] = Rstd[safe_rt, 0]
+                        if not RMS_NORM:
+                            mean_sh[tid] = Mean[safe_rt, 0]
+                    T.copy(X[r0_v : r0_v + WR, 0:G], x_f)
+                    if HAS_GATE:
+                        T.copy(Gate[r0_v : r0_v + WR, 0:G], g_f)
+                    T.copy(DY[r0_v : r0_v + WR, 0:G], dy_f)
+                    T.sync_threads()
+
+                    if GATE_BEFORE_NORM:
+                        for ri, c in T.Parallel(WR, G):
+                            in_r = (r0_v + ri) < N
+                            xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                            gv = T.if_then_else(in_r, T.Cast(accum, g_f[ri, c]), 0.0)
+                            dyv = T.if_then_else(in_r, T.Cast(accum, dy_f[ri, c]), 0.0)
+                            wv = T.Cast(accum, w_sh[c])
+                            sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                            sig_f[ri, c] = sig
+                            if USE_SILU:
+                                g_act = gv * sig
+                            else:
+                                g_act = sig
+                            uv_raw = xv * g_act
+                            if RMS_NORM:
+                                uv_c = uv_raw
+                            else:
+                                uv_c = T.if_then_else(in_r, uv_raw - mean_sh[ri], 0.0)
+                            x_hat = uv_c * rstd_sh[ri]
+                            dw_f[ri, c] = dw_f[ri, c] + dyv * x_hat
+                            d_xhat = dyv * wv
+                            s1_f[ri, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[ri, c] = d_xhat
+                    elif GATE_AFTER_NORM:
+                        for ri, c in T.Parallel(WR, G):
+                            in_r = (r0_v + ri) < N
+                            xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                            gv = T.if_then_else(in_r, T.Cast(accum, g_f[ri, c]), 0.0)
+                            dyv = T.if_then_else(in_r, T.Cast(accum, dy_f[ri, c]), 0.0)
+                            wv = T.Cast(accum, w_sh[c])
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = T.if_then_else(in_r, xv - mean_sh[ri], 0.0)
+                            x_hat = xc * rstd_sh[ri]
+                            sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                            if USE_SILU:
+                                g_act = gv * sig
+                                g_prime = sig * (1.0 + gv * (1.0 - sig))
+                            else:
+                                g_act = sig
+                                g_prime = sig * (1.0 - sig)
+                            dg_v = dyv * (wv * x_hat) * g_prime
+                            if G_IS_F32:
+                                dg_f[ri, c] = dg_v
+                            else:
+                                dg_f[ri, c] = T.Cast(g_ts, dg_v)
+                            dz = dyv * g_act
+                            dz_f[ri, c] = dz
+                            dw_f[ri, c] = dw_f[ri, c] + dz * x_hat
+                            d_xhat = dz * wv
+                            s1_f[ri, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[ri, c] = d_xhat
+                        T.copy(dg_f, DGate[r0_v : r0_v + WR, 0:G])
+                    else:
+                        for ri, c in T.Parallel(WR, G):
+                            in_r = (r0_v + ri) < N
+                            xv = T.if_then_else(in_r, T.Cast(accum, x_f[ri, c]), 0.0)
+                            dyv = T.if_then_else(in_r, T.Cast(accum, dy_f[ri, c]), 0.0)
+                            wv = T.Cast(accum, w_sh[c])
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = T.if_then_else(in_r, xv - mean_sh[ri], 0.0)
+                            x_hat = xc * rstd_sh[ri]
+                            dw_f[ri, c] = dw_f[ri, c] + dyv * x_hat
+                            d_xhat = dyv * wv
+                            s1_f[ri, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[ri, c] = d_xhat
+
+                    T.reduce_sum(s1_f, row_sum_f, dim=1, clear=True)
+                    if not RMS_NORM:
+                        T.reduce_sum(s0_f, row_sum0_f, dim=1, clear=True)
+                    T.sync_threads()
+                    for ri in T.Parallel(WR):
+                        c1_sh[ri] = row_sum_f[ri] / G_f
+                        if not RMS_NORM:
+                            c0_sh[ri] = row_sum0_f[ri] / G_f
+                    T.sync_threads()
+
+                    for ri, c in T.Parallel(WR, G):
+                        rstd_v = rstd_sh[ri]
+                        xv = T.Cast(accum, x_f[ri, c])
+                        wv = T.Cast(accum, w_sh[c])
+                        if GATE_BEFORE_NORM:
+                            gv = T.Cast(accum, g_f[ri, c])
+                            dyv = T.Cast(accum, dy_f[ri, c])
+                            sig = sig_f[ri, c]
+                            if USE_SILU:
+                                g_act = gv * sig
+                                g_prime = sig * (1.0 + gv * (1.0 - sig))
+                            else:
+                                g_act = sig
+                                g_prime = sig * (1.0 - sig)
+                            uv_raw = xv * g_act
+                            if RMS_NORM:
+                                uv_c = uv_raw
+                            else:
+                                uv_c = uv_raw - mean_sh[ri]
+                            x_hat = uv_c * rstd_v
+                            d_xhat = dyv * wv
+                            if RMS_NORM:
+                                du = rstd_v * (d_xhat - x_hat * c1_sh[ri])
+                            else:
+                                du = rstd_v * (d_xhat - c0_sh[ri] - x_hat * c1_sh[ri])
+                            dx_v = du * g_act
+                            dg_v = du * xv * g_prime
+                            if G_IS_F32:
+                                dg_f[ri, c] = dg_v
+                            else:
+                                dg_f[ri, c] = T.Cast(g_ts, dg_v)
+                        else:
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = xv - mean_sh[ri]
+                            x_hat = xc * rstd_v
+                            if GATE_AFTER_NORM:
+                                dz = dz_f[ri, c]
+                            else:
+                                dz = T.Cast(accum, dy_f[ri, c])
+                            d_xhat = dz * wv
+                            if RMS_NORM:
+                                dx_v = rstd_v * (d_xhat - x_hat * c1_sh[ri])
+                            else:
+                                dx_v = rstd_v * (d_xhat - c0_sh[ri] - x_hat * c1_sh[ri])
+                        if X_IS_F32:
+                            dx_f[ri, c] = dx_v
+                        else:
+                            dx_f[ri, c] = T.Cast(x_ts, dx_v)
+                    T.copy(dx_f, DX[r0_v : r0_v + WR, 0:G])
+                    if GATE_BEFORE_NORM:
+                        T.copy(dg_f, DGate[r0_v : r0_v + WR, 0:G])
+
+                for ri, c in T.Parallel(WR, G):
+                    dw_sh[ri, c] = dw_f[ri, c]
+                T.sync_threads()
+                for c in T.Parallel(G):
+                    dw_col_f[c] = 0.0
+                for ri in T.serial(WR):
+                    for c in T.Parallel(G):
+                        dw_col_f[c] = dw_col_f[c] + dw_sh[ri, c]
+                for c in T.Parallel(G):
+                    DWPartials[bx, c] = dw_col_f[c]
+
+        return rms_norm_gated_bwd_multi_row
+
+    if pack_mode == "group_pack":
+        GR = pack_factor
+        NGP = NG // GR
+        P_TH = pack_threads
+        GATE_N = N if HAS_GATE else 1
+        GATE_NG = NG if HAS_GATE else 1
+        GATE_G = G if HAS_GATE else 1
+
+        @T.prim_func
+        def rms_norm_gated_bwd_group_pack(
+            X: T.Tensor((N, NG, G), x_ts),
+            Gate: T.Tensor((GATE_N, GATE_NG, GATE_G), g_ts),
+            Weight: T.Tensor((NG, G), w_ts),
+            DY: T.Tensor((N, NG, G), dy_ts),
+            Rstd: T.Tensor((N, NG), accum),
+            Mean: T.Tensor((MEAN_N, MEAN_G), accum),
+            DX: T.Tensor((N, NG, G), x_ts),
+            DGate: T.Tensor((GATE_N, GATE_NG, GATE_G), g_ts),
+            DWPartials: T.Tensor((PB, NG, G), accum),
+        ):
+            with T.Kernel(PB, NGP, threads=P_TH) as (bx, gp):
+                tid = T.get_thread_binding(0)
+                g0 = gp * GR
+
+                w_f = T.alloc_fragment((GR, G), w_ts)
+                dw_f = T.alloc_fragment((GR, G), accum)
+                x_f = T.alloc_fragment((GR, G), x_ts)
+                dy_f = T.alloc_fragment((GR, G), dy_ts)
+                dx_f = T.alloc_fragment((GR, G), x_ts)
+                if HAS_GATE:
+                    g_f = T.alloc_fragment((GR, G), g_ts)
+                    dg_f = T.alloc_fragment((GR, G), g_ts)
+                else:
+                    _g_ref = T.alloc_local((1,), g_ts)
+                    _g_ref[0] = Gate[0, 0, 0]
+                    if (bx == 0) & (gp == 0) & (tid == 0):
+                        DGate[0, 0, 0] = _g_ref[0]
+                if GATE_BEFORE_NORM:
+                    sig_f = T.alloc_fragment((GR, G), accum)
+                elif GATE_AFTER_NORM:
+                    dz_f = T.alloc_fragment((GR, G), accum)
+
+                if RMS_NORM:
+                    _m_ref = T.alloc_local((1,), accum)
+                    _m_ref[0] = Mean[0, 0]
+
+                s1_f = T.alloc_fragment((GR, G), accum)
+                grp_sum_f = T.alloc_fragment((GR,), accum)
+                rstd_sh = T.alloc_shared((GR,), accum)
+                c1_sh = T.alloc_shared((GR,), accum)
+                if not RMS_NORM:
+                    s0_f = T.alloc_fragment((GR, G), accum)
+                    grp_sum0_f = T.alloc_fragment((GR,), accum)
+                    mean_sh = T.alloc_shared((GR,), accum)
+                    c0_sh = T.alloc_shared((GR,), accum)
+
+                T.copy(Weight[g0 : g0 + GR, 0:G], w_f)
+                T.fill(dw_f, 0.0)
+
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+
+                r_v = T.alloc_var("int32")
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    T.sync_threads()
+                    if tid < GR:
+                        rstd_sh[tid] = Rstd[r_v, g0 + tid]
+                        if not RMS_NORM:
+                            mean_sh[tid] = Mean[r_v, g0 + tid]
+                    T.copy(X[r_v, g0 : g0 + GR, 0:G], x_f)
+                    if HAS_GATE:
+                        T.copy(Gate[r_v, g0 : g0 + GR, 0:G], g_f)
+                    T.copy(DY[r_v, g0 : g0 + GR, 0:G], dy_f)
+                    T.sync_threads()
+
+                    if GATE_BEFORE_NORM:
+                        for gi, c in T.Parallel(GR, G):
+                            xv = T.Cast(accum, x_f[gi, c])
+                            gv = T.Cast(accum, g_f[gi, c])
+                            dyv = T.Cast(accum, dy_f[gi, c])
+                            wv = T.Cast(accum, w_f[gi, c])
+                            sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                            sig_f[gi, c] = sig
+                            if USE_SILU:
+                                g_act = gv * sig
+                            else:
+                                g_act = sig
+                            uv_raw = xv * g_act
+                            if RMS_NORM:
+                                uv_c = uv_raw
+                            else:
+                                uv_c = uv_raw - mean_sh[gi]
+                            x_hat = uv_c * rstd_sh[gi]
+                            dw_f[gi, c] = dw_f[gi, c] + dyv * x_hat
+                            d_xhat = dyv * wv
+                            s1_f[gi, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[gi, c] = d_xhat
+                    elif GATE_AFTER_NORM:
+                        for gi, c in T.Parallel(GR, G):
+                            xv = T.Cast(accum, x_f[gi, c])
+                            gv = T.Cast(accum, g_f[gi, c])
+                            dyv = T.Cast(accum, dy_f[gi, c])
+                            wv = T.Cast(accum, w_f[gi, c])
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = xv - mean_sh[gi]
+                            x_hat = xc * rstd_sh[gi]
+                            sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
+                            if USE_SILU:
+                                g_act = gv * sig
+                                g_prime = sig * (1.0 + gv * (1.0 - sig))
+                            else:
+                                g_act = sig
+                                g_prime = sig * (1.0 - sig)
+                            dg_v = dyv * (wv * x_hat) * g_prime
+                            if G_IS_F32:
+                                dg_f[gi, c] = dg_v
+                            else:
+                                dg_f[gi, c] = T.Cast(g_ts, dg_v)
+                            dz = dyv * g_act
+                            dz_f[gi, c] = dz
+                            dw_f[gi, c] = dw_f[gi, c] + dz * x_hat
+                            d_xhat = dz * wv
+                            s1_f[gi, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[gi, c] = d_xhat
+                        T.copy(dg_f, DGate[r_v, g0 : g0 + GR, 0:G])
+                    else:
+                        for gi, c in T.Parallel(GR, G):
+                            xv = T.Cast(accum, x_f[gi, c])
+                            dyv = T.Cast(accum, dy_f[gi, c])
+                            wv = T.Cast(accum, w_f[gi, c])
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = xv - mean_sh[gi]
+                            x_hat = xc * rstd_sh[gi]
+                            dw_f[gi, c] = dw_f[gi, c] + dyv * x_hat
+                            d_xhat = dyv * wv
+                            s1_f[gi, c] = d_xhat * x_hat
+                            if not RMS_NORM:
+                                s0_f[gi, c] = d_xhat
+
+                    T.reduce_sum(s1_f, grp_sum_f, dim=1, clear=True)
+                    if not RMS_NORM:
+                        T.reduce_sum(s0_f, grp_sum0_f, dim=1, clear=True)
+                    T.sync_threads()
+                    for gi in T.Parallel(GR):
+                        c1_sh[gi] = grp_sum_f[gi] / G_f
+                        if not RMS_NORM:
+                            c0_sh[gi] = grp_sum0_f[gi] / G_f
+                    T.sync_threads()
+
+                    for gi, c in T.Parallel(GR, G):
+                        rstd_v = rstd_sh[gi]
+                        xv = T.Cast(accum, x_f[gi, c])
+                        wv = T.Cast(accum, w_f[gi, c])
+                        if GATE_BEFORE_NORM:
+                            gv = T.Cast(accum, g_f[gi, c])
+                            dyv = T.Cast(accum, dy_f[gi, c])
+                            sig = sig_f[gi, c]
+                            if USE_SILU:
+                                g_act = gv * sig
+                                g_prime = sig * (1.0 + gv * (1.0 - sig))
+                            else:
+                                g_act = sig
+                                g_prime = sig * (1.0 - sig)
+                            uv_raw = xv * g_act
+                            if RMS_NORM:
+                                uv_c = uv_raw
+                            else:
+                                uv_c = uv_raw - mean_sh[gi]
+                            x_hat = uv_c * rstd_v
+                            d_xhat = dyv * wv
+                            if RMS_NORM:
+                                du = rstd_v * (d_xhat - x_hat * c1_sh[gi])
+                            else:
+                                du = rstd_v * (d_xhat - c0_sh[gi] - x_hat * c1_sh[gi])
+                            dx_v = du * g_act
+                            dg_v = du * xv * g_prime
+                            if G_IS_F32:
+                                dg_f[gi, c] = dg_v
+                            else:
+                                dg_f[gi, c] = T.Cast(g_ts, dg_v)
+                        else:
+                            if RMS_NORM:
+                                xc = xv
+                            else:
+                                xc = xv - mean_sh[gi]
+                            x_hat = xc * rstd_v
+                            if GATE_AFTER_NORM:
+                                dz = dz_f[gi, c]
+                            else:
+                                dz = T.Cast(accum, dy_f[gi, c])
+                            d_xhat = dz * wv
+                            if RMS_NORM:
+                                dx_v = rstd_v * (d_xhat - x_hat * c1_sh[gi])
+                            else:
+                                dx_v = rstd_v * (d_xhat - c0_sh[gi] - x_hat * c1_sh[gi])
+                        if X_IS_F32:
+                            dx_f[gi, c] = dx_v
+                        else:
+                            dx_f[gi, c] = T.Cast(x_ts, dx_v)
+                    T.copy(dx_f, DX[r_v, g0 : g0 + GR, 0:G])
+                    if GATE_BEFORE_NORM:
+                        T.copy(dg_f, DGate[r_v, g0 : g0 + GR, 0:G])
+
+                T.copy(dw_f, DWPartials[bx, g0 : g0 + GR, 0:G])
+
+        return rms_norm_gated_bwd_group_pack
 
     if VEC >= 2 and NUM_TILES <= _MAX_REG_TILES:
         GATE_N = N if HAS_GATE else 1
@@ -2507,11 +3917,14 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                     T.copy(Weight[g, 3 * BV : 4 * BV, :], w_f3)
                     T.fill(dw_f3, 0.0)
 
-                max_iters = T.ceildiv(N, PB)
-                for step in T.serial(max_iters):
-                    r_v = bx + step * PB
-                    do_row_v = T.if_then_else(r_v < N, 1, 0)
-                    safe_r_v = T.min(r_v, N - 1)
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    safe_r_v = r_v
+                    do_row_v = 1
 
                     for _do in T.serial(do_row_v):
                         rstd_v = Rstd[safe_r_v, g]
@@ -2549,7 +3962,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     gv = T.Cast(accum, g_f0[i, e])
                                     dyv = T.Cast(accum, dy_f0[i, e])
                                     wv = T.Cast(accum, w_f0[i, e])
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if CACHE_SIG:
                                     sig_f0[i, e] = sig
                                 if USE_SILU:
@@ -2583,7 +3996,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                         gv = T.Cast(accum, g_f1[i, e])
                                         dyv = T.Cast(accum, dy_f1[i, e])
                                         wv = T.Cast(accum, w_f1[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if CACHE_SIG:
                                         sig_f1[i, e] = sig
                                     if USE_SILU:
@@ -2617,7 +4030,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                         gv = T.Cast(accum, g_f2[i, e])
                                         dyv = T.Cast(accum, dy_f2[i, e])
                                         wv = T.Cast(accum, w_f2[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                     else:
@@ -2649,7 +4062,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                         gv = T.Cast(accum, g_f3[i, e])
                                         dyv = T.Cast(accum, dy_f3[i, e])
                                         wv = T.Cast(accum, w_f3[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                     else:
@@ -2693,7 +4106,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 else:
                                     xc = xv - mean_v
                                 x_hat = xc * rstd_v
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     g_act = gv * sig
                                     g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -2737,7 +4150,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     else:
                                         xc = xv - mean_v
                                     x_hat = xc * rstd_v
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -2781,7 +4194,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     else:
                                         xc = xv - mean_v
                                     x_hat = xc * rstd_v
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -2825,7 +4238,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     else:
                                         xc = xv - mean_v
                                     x_hat = xc * rstd_v
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -2973,7 +4386,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 if CACHE_SIG:
                                     sig = sig_f0[i, e]
                                 else:
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     g_act = gv * sig
                                     g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3030,7 +4443,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     if CACHE_SIG:
                                         sig = sig_f1[i, e]
                                     else:
-                                        sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                        sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3084,7 +4497,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, g_f2[i, e])
                                     dyv = T.Cast(accum, dy_f2[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3138,7 +4551,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, g_f3[i, e])
                                     dyv = T.Cast(accum, dy_f3[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3258,11 +4671,14 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                 c1_v = T.alloc_var(accum)
                 c0_v = T.alloc_var(accum)
 
-                max_iters = T.ceildiv(N, PB)
-                for step in T.serial(max_iters):
-                    r_v = bx + step * PB
-                    do_row_v = T.if_then_else(r_v < N, 1, 0)
-                    safe_r_v = T.min(r_v, N - 1)
+                base_rows = N // PB
+                rem_rows = N % PB
+                r_start = bx * base_rows + T.min(bx, rem_rows)
+                r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+                for step in T.serial(r_count):
+                    r_v = r_start + step
+                    safe_r_v = r_v
+                    do_row_v = 1
 
                     for _do in T.serial(do_row_v):
                         rstd_v = Rstd[safe_r_v, g]
@@ -3287,7 +4703,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 wv = T.if_then_else(in_b, T.Cast(accum, w_f[i, e]), 0.0)
                                 if GATE_BEFORE_NORM:
                                     gv = T.if_then_else(in_b, T.Cast(accum, g_f[i, e]), 0.0)
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                     else:
@@ -3312,7 +4728,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     x_hat = xc * rstd_v
                                     if GATE_AFTER_NORM:
                                         gv = T.if_then_else(in_b, T.Cast(accum, g_f[i, e]), 0.0)
-                                        sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                        sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                         if USE_SILU:
                                             g_act = gv * sig
                                             g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3358,7 +4774,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 wv = T.Cast(accum, w_f[i, e])
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, g_f[i, e])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3390,7 +4806,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     x_hat = xc * rstd_v
                                     if GATE_AFTER_NORM:
                                         gv = T.Cast(accum, g_f[i, e])
-                                        sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                        sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                         if USE_SILU:
                                             g_act = gv * sig
                                         else:
@@ -3470,11 +4886,14 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
             c1_v = T.alloc_var(accum)
             c0_v = T.alloc_var(accum)
 
-            max_iters = T.ceildiv(N, PB)
-            for step in T.serial(max_iters):
-                r_v = bx + step * PB
-                do_row_v = T.if_then_else(r_v < N, 1, 0)
-                safe_r_v = T.min(r_v, N - 1)
+            base_rows = N // PB
+            rem_rows = N % PB
+            r_start = bx * base_rows + T.min(bx, rem_rows)
+            r_count = base_rows + T.if_then_else(bx < rem_rows, 1, 0)
+            for step in T.serial(r_count):
+                r_v = r_start + step
+                safe_r_v = r_v
+                do_row_v = 1
 
                 for _do in T.serial(do_row_v):
                     rstd_v = Rstd[safe_r_v, g]
@@ -3496,7 +4915,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                             wv = T.if_then_else(in_b, T.Cast(accum, Weight[g, safe_c]), 0.0)
                             if GATE_BEFORE_NORM:
                                 gv = T.if_then_else(in_b, T.Cast(accum, Gate[safe_r_v, g, safe_c]), 0.0)
-                                sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                 if USE_SILU:
                                     g_act = gv * sig
                                 else:
@@ -3521,7 +4940,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 x_hat = xc * rstd_v
                                 if GATE_AFTER_NORM:
                                     gv = T.if_then_else(in_b, T.Cast(accum, Gate[safe_r_v, g, safe_c]), 0.0)
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3561,7 +4980,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                 wv = T.Cast(accum, Weight[g, col])
                                 if GATE_BEFORE_NORM:
                                     gv = T.Cast(accum, Gate[safe_r_v, g, col])
-                                    sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                    sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                     if USE_SILU:
                                         g_act = gv * sig
                                         g_prime = sig * (1.0 + gv * (1.0 - sig))
@@ -3593,7 +5012,7 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
                                     x_hat = xc * rstd_v
                                     if GATE_AFTER_NORM:
                                         gv = T.Cast(accum, Gate[safe_r_v, g, col])
-                                        sig = 1.0 / (1.0 + T.exp(0.0 - gv))
+                                        sig = 1.0 / (1.0 + T.exp2((0.0 - gv) * _LOG2E))
                                         if USE_SILU:
                                             g_act = gv * sig
                                         else:
@@ -3624,6 +5043,8 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
 
 __all__ = (
     "TILELANG_MAX_DIM",
+    "_resolve_packed_mode",
+    "_resolve_rms_pure_vec_tiling",
     "_resolve_rms_tiling",
     "_vec_width_for_group",
     "make_dw_reduce_prim_func",
@@ -3632,4 +5053,6 @@ __all__ = (
     "make_rms_norm_gated_bwd_dx_dw_prim_func",
     "make_rms_norm_gated_fwd_prim_func",
     "resolve_num_row_blocks",
+    "resolve_packed_row_blocks",
+    "resolve_pure_vec_row_blocks",
 )

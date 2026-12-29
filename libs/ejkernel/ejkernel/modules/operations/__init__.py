@@ -182,7 +182,7 @@ from .all_reduce import AllReduce, all_reduce
 from .all_to_all import AllToAll, all_to_all
 from .attention import Attention, attention
 from .blocksparse_attention import BlockSparseAttention, blocksparse_attention
-from .causal_conv1d import CausalConv1D, causal_conv1d
+from .causal_conv1d import CausalConv1D, causal_conv1d, causal_conv1d_split3
 from .chunked_prefill_paged_decode import ChunkedPrefillPagedDecode, chunked_prefill_paged_decode
 from .compressed_window_attention import CompressedWindowAttention, compressed_window_attention
 from .compressed_window_decode import CompressedWindowDecode, compressed_window_decode
@@ -308,6 +308,15 @@ from .gated_delta_rule_grouped_decode import (
     gated_delta_rule_grouped_decode_op,
 )
 from .gated_linear_attention import GLAttention, gla_attention
+from .gated_residual import (
+    GatedResidualInjectConfig,
+    GatedResidualInjectOperation,
+    GatedResidualMixMeanConfig,
+    GatedResidualMixMeanOperation,
+    gated_residual_inject,
+    gated_residual_mix_mean,
+    gated_residual_tilelang_available,
+)
 from .gdn_compute_schedule_v2 import GDNComputeScheduleV2, compute_schedule_table_v2, gdn_compute_schedule_v2
 from .gdn_spec_window import (
     GdnSpecWindowStates,
@@ -566,6 +575,10 @@ __all__ = (
     "GatedDeltaRuleConfig",
     "GatedDeltaRuleGroupedDecode",
     "GatedDeltaRuleGroupedDecodeConfig",
+    "GatedResidualInjectConfig",
+    "GatedResidualInjectOperation",
+    "GatedResidualMixMeanConfig",
+    "GatedResidualMixMeanOperation",
     "GdnSpecWindowStates",
     "GdnSpecWindowStatesConfig",
     "GroupedMatmul",
@@ -713,6 +726,7 @@ __all__ = (
     "attention",
     "blocksparse_attention",
     "causal_conv1d",
+    "causal_conv1d_split3",
     "channelwise_quantized_matmul",
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
@@ -740,6 +754,9 @@ __all__ = (
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
     "gated_delta_rule_grouped_decode_op",
+    "gated_residual_inject",
+    "gated_residual_mix_mean",
+    "gated_residual_tilelang_available",
     "gdn_compute_schedule_v2",
     "gdn_spec_window_states",
     "gdn_spec_window_states_op",

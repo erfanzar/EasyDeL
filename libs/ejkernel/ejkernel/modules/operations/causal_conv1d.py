@@ -272,8 +272,90 @@ def causal_conv1d(
     )
 
 
+def causal_conv1d_split3(
+    x0: Float[Array, "batch seq dim0"],
+    x1: Float[Array, "batch seq dim1"],
+    x2: Float[Array, "batch seq dim2"],
+    weight: Float[Array, "dim width"],
+    bias: Float[Array, "dim"] | None = None,
+    segment_ids: Int[Array, "batch seq"] | None = None,
+    *,
+    dilation: int = 1,
+    activation: str | None = "silu",
+    precision: jax.lax.PrecisionLike = None,
+    platform: Literal["triton", "pallas", "cuda", "tilelang", "xla", "auto", "cute"] | None = None,
+    cfg: CausalConv1DConfig | None = None,
+    mesh: Mesh | None = None,
+    in_specs: tuple[PartitionSpec | None, ...] | None = None,
+    out_specs: PartitionSpec | None = None,
+) -> tuple[
+    Float[Array, "batch seq dim0"],
+    Float[Array, "batch seq dim1"],
+    Float[Array, "batch seq dim2"],
+]:
+    """Run 3-segment causal depthwise 1D convolution across ``(x0, x1, x2)``.
+
+    Dispatches each segment through :func:`causal_conv1d` (which selects the
+    vectorized streaming TileLang kernel on NVIDIA GPU and XLA on TPU/CPU).
+    B300 hardware benchmarks showed three specialized ``causal_conv1d_vec_stream``
+    launches (2.04ms fwd / 3.02ms bwd on Nemotron-3.5 131K) outperform the
+    merged split3 kernel (3.15ms fwd / 4.07ms bwd).
+    """
+    d0, d1, d2 = int(x0.shape[-1]), int(x1.shape[-1]), int(x2.shape[-1])
+    y0 = causal_conv1d(
+        x0,
+        weight[:d0],
+        bias[:d0] if bias is not None else None,
+        None,
+        segment_ids,
+        dilation=dilation,
+        activation=activation,
+        return_conv_state=False,
+        precision=precision,
+        platform=platform,
+        cfg=cfg,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+    )
+    y1 = causal_conv1d(
+        x1,
+        weight[d0 : d0 + d1],
+        bias[d0 : d0 + d1] if bias is not None else None,
+        None,
+        segment_ids,
+        dilation=dilation,
+        activation=activation,
+        return_conv_state=False,
+        precision=precision,
+        platform=platform,
+        cfg=cfg,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+    )
+    y2 = causal_conv1d(
+        x2,
+        weight[d0 + d1 : d0 + d1 + d2],
+        bias[d0 + d1 : d0 + d1 + d2] if bias is not None else None,
+        None,
+        segment_ids,
+        dilation=dilation,
+        activation=activation,
+        return_conv_state=False,
+        precision=precision,
+        platform=platform,
+        cfg=cfg,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+    )
+    return y0, y1, y2  # type: ignore[return-value]
+
+
 __all__ = (
     "CausalConv1D",
     "CausalConv1DConfig",
     "causal_conv1d",
+    "causal_conv1d_split3",
 )

@@ -307,6 +307,7 @@ def _block_causal_cudnn_bwd(
     AttentionLayout, MaskType, _, bwd_wrapper = wrappers
 
     query, key, value, out, lse = res
+
     seq_len = int(query.shape[1])
     num_chunks = seq_len // chunk_size
     out_dtype = query.dtype
@@ -611,7 +612,27 @@ def scaled_dot_product_attention(
         from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 
         flash_impl = None
-        if has_tilelang_ffi_support():
+        try:
+            from ejkernel.kernels._cute.flash_attention._sm100_fa4 import is_cute_fa4_eligible
+
+            cute_ok = is_cute_fa4_eligible(
+                dtype=query.dtype,
+                head_dim_qk=int(query.shape[-1]),
+                head_dim_v=int(value.shape[-1]),
+                num_heads=int(query.shape[2]),
+                num_kv_heads=int(key.shape[2]),
+                attention_mask=attention_mask,
+                bias=bias,
+                sliding_window=sliding_window,
+            )
+        except Exception:
+            cute_ok = False
+        if cute_ok:
+            try:
+                flash_impl = kernel_registry.get("flash_attention", platform=Platform.CUTE, backend=Backend.GPU)
+            except ValueError:
+                flash_impl = None
+        if flash_impl is None and has_tilelang_ffi_support():
             try:
                 flash_impl = kernel_registry.get("flash_attention", platform=Platform.TILELANG, backend=Backend.GPU)
             except ValueError:

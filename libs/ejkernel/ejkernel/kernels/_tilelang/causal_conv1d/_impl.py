@@ -150,7 +150,8 @@ def _pick_vec_split_s(
     max_s = max(1, int(seq_len) // max(1, int(min_steps)))
     if max_total_splits is not None:
         max_s = min(max_s, max(1, int(max_total_splits) // max(1, int(batch))))
-    target_ctas = _B300_SM_COUNT * 20
+    target_waves = 10 if max_total_splits is not None else 20
+    target_ctas = _B300_SM_COUNT * target_waves
     raw = max(1, (target_ctas + denom - 1) // denom)
     limit = min(raw, max_s)
     if limit <= 1:

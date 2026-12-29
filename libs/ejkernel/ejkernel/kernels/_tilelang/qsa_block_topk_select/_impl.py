@@ -24,7 +24,11 @@ import jax
 import jax.numpy as jnp
 
 from ejkernel.callib._tilelang_call import build_tilelang_call
-from ejkernel.callib._tilelang_ffi import get_gpu_smem_budget_bytes, has_tilelang_ffi_support
+from ejkernel.callib._tilelang_ffi import (
+    get_gpu_compute_capability,
+    get_gpu_smem_budget_bytes,
+    has_tilelang_ffi_support,
+)
 
 from ._kernel import (
     TOPK_GRP_P,
@@ -34,10 +38,13 @@ from ._kernel import (
     _dtype_str,
     make_qsa_block_topk_bwd_dk_prim_func,
     make_qsa_block_topk_bwd_dq_prim_func,
+    make_qsa_block_topk_bwd_warp_fp32_prim_func,
     make_qsa_block_topk_cast_prim_func,
     make_qsa_block_topk_inv_count_prim_func,
     make_qsa_block_topk_inv_scan_prim_func,
     make_qsa_block_topk_inv_scatter_prim_func,
+    make_qsa_block_topk_radix_select_prim_func,
+    make_qsa_block_topk_score_sm100_tmem_prim_func,
     make_qsa_block_topk_select_bwd_prim_func,
     make_qsa_block_topk_select_fwd_prim_func,
     make_qsa_block_topk_zero_fill_prim_func,
@@ -54,9 +61,14 @@ _TOPK_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {
     "tl.disable_warp_specialized": True,
     "tl.enable_fast_math": True,
 }
+_SM100_TMEM_PASS_CONFIGS: dict[str, bool] = {}
+_SM100_TMEM_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
 
 _FWD_CACHE: dict[tuple, callable] = {}
+_FWD_SCORE_SM100_CACHE: dict[tuple, callable] = {}
+_FWD_RADIX_CACHE: dict[tuple, callable] = {}
 _BWD_CACHE: dict[tuple, callable] = {}
+_BWD_WARP_FP32_CACHE: dict[tuple, callable] = {}
 _BWD_DQ_CACHE: dict[tuple, callable] = {}
 _BWD_INV_COUNT_CACHE: dict[tuple, callable] = {}
 _BWD_INV_SCAN_CACHE: dict[tuple, callable] = {}
@@ -65,6 +77,19 @@ _BWD_DK_CACHE: dict[tuple, callable] = {}
 _ZERO_FILL_CACHE: dict[tuple, callable] = {}
 _CAST_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
+
+
+def _is_sm100_tmem_gpu() -> bool:
+    """Return True on datacenter Blackwell SM100/SM103 GPUs supporting TMEM + ``tcgen05``."""
+    cc = get_gpu_compute_capability()
+    return cc is not None and 100 <= cc < 120
+
+
+def _sm100_pass_configs_for_dtypes(q_dtype, k_dtype) -> dict[str, bool]:
+    low = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+    if jnp.dtype(q_dtype) in low and jnp.dtype(k_dtype) in low:
+        return _SM100_TMEM_FAST_MATH_PASS_CONFIGS
+    return _SM100_TMEM_PASS_CONFIGS
 
 
 def _pass_configs_for_dtypes(q_dtype, k_dtype) -> dict[str, bool]:
@@ -431,6 +456,195 @@ def _get_bwd_dk_ffi(
         return ffi
 
 
+def _select_r_cta_bwd_schedule(*, num_heads: int, head_dim: int, q_dtype, k_dtype) -> tuple[int, int]:
+    """Select SMEM-safe ``(block_k, threads)`` for L2-resident R-CTA Tensor-Core backward."""
+    budget = get_gpu_smem_budget_bytes(hopper_blackwell=196 * 1024, ampere=156 * 1024, small_gpu=92 * 1024)
+    d_pad = _align_head_dim(head_dim)
+    h_loc = min(int(num_heads), 16)
+    q_slices, k_slices, w_slices = _bwd_slice_counts(head_dim=head_dim, q_dtype=q_dtype, k_dtype=k_dtype)
+
+    def _r_bwd_smem(bk_t: int) -> int:
+        tc_bytes = (q_slices * 16 * d_pad + k_slices * bk_t * d_pad + w_slices * 16 * bk_t) * 2
+        f32_bytes = (h_loc * d_pad + 16 * bk_t) * 4
+        return tc_bytes + f32_bytes + 4096
+
+    bk = 64
+    while _r_bwd_smem(bk) > budget and bk > 16:
+        bk //= 2
+    max_warps = min(_max_mma_warps(16, bk), _max_mma_warps(16, d_pad))
+    threads = max(32, min(4, max_warps) * 32)
+    return bk, threads
+
+
+def _get_fwd_score_sm100_tmem_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    head_dim: int,
+    num_blocks: int,
+    sm_scale: float,
+    has_segments: bool,
+    q_dtype,
+    k_dtype,
+):
+    key = (
+        batch,
+        q_len,
+        num_heads,
+        head_dim,
+        num_blocks,
+        round(float(sm_scale), 10),
+        bool(has_segments),
+        str(jnp.dtype(q_dtype)),
+        str(jnp.dtype(k_dtype)),
+    )
+    with _LOCK:
+        cached = _FWD_SCORE_SM100_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_block_topk_score_sm100_tmem_prim_func(
+            batch=batch,
+            q_len=q_len,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_blocks=num_blocks,
+            sm_scale=sm_scale,
+            has_segments=has_segments,
+            q_dtype=q_dtype,
+            k_dtype=k_dtype,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch, q_len, num_blocks), jnp.int32),
+                jax.ShapeDtypeStruct((batch, q_len), jnp.int32),
+            ),
+            name="ejk_tilelang_qsa_block_topk_score_sm100_tmem",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_sm100_pass_configs_for_dtypes(q_dtype, k_dtype),
+        )
+        _FWD_SCORE_SM100_CACHE[key] = ffi
+        return ffi
+
+
+def _get_fwd_radix_select_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    num_blocks: int,
+    k_pick: int,
+):
+    key = (int(batch), int(q_len), int(num_blocks), int(k_pick))
+    with _LOCK:
+        cached = _FWD_RADIX_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_block_topk_radix_select_prim_func(
+            batch=batch,
+            q_len=q_len,
+            num_blocks=num_blocks,
+            k_pick=k_pick,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((batch, q_len, k_pick), jnp.int32),
+                jax.ShapeDtypeStruct((batch, q_len, k_pick), jnp.float32),
+            ),
+            name="ejk_tilelang_qsa_block_topk_radix_select",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_TOPK_PASS_CONFIGS,
+        )
+        _FWD_RADIX_CACHE[key] = ffi
+        return ffi
+
+
+def _get_bwd_warp_fp32_ffi(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    head_dim: int,
+    num_blocks: int,
+    k_pick: int,
+    sm_scale: float,
+    q_dtype,
+    k_dtype,
+    block_k: int = 4,
+    swizzle_rows: bool = False,
+):
+    bk = int(block_k)
+    swiz = bool(swizzle_rows)
+    key = (
+        batch,
+        q_len,
+        num_heads,
+        head_dim,
+        num_blocks,
+        k_pick,
+        round(float(sm_scale), 10),
+        str(jnp.dtype(q_dtype)),
+        str(jnp.dtype(k_dtype)),
+        bk,
+        swiz,
+    )
+    with _LOCK:
+        cached = _BWD_WARP_FP32_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_qsa_block_topk_bwd_warp_fp32_prim_func(
+            batch=batch,
+            q_len=q_len,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_blocks=num_blocks,
+            k_pick=k_pick,
+            sm_scale=sm_scale,
+            q_dtype=q_dtype,
+            k_dtype=k_dtype,
+            block_k=bk,
+            swizzle_rows=swiz,
+        )
+        rows = batch * q_len
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((rows, num_heads, head_dim), q_dtype),
+                jax.ShapeDtypeStruct((batch, num_blocks, head_dim), jnp.float32),
+            ),
+            input_output_aliases={4: 1},
+            name="ejk_tilelang_qsa_block_topk_bwd_warp_fp32",
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            pass_configs=_TOPK_PASS_CONFIGS,
+        )
+        _BWD_WARP_FP32_CACHE[key] = ffi
+        return ffi
+
+
+def _use_sm100_two_stage_fwd(*, batch: int, q_len: int, num_heads: int, head_dim: int, num_blocks: int, k_pick: int):
+    """Return True when Blackwell SM100 TMEM two-stage scorer + SMEM radix top-k applies."""
+    return (
+        _is_sm100_tmem_gpu()
+        and (1 <= int(num_heads) <= 16)
+        and (1 <= int(head_dim) <= 256)
+        and (0 < int(num_blocks) <= 16384)
+        and (int(batch) * int(q_len) * int(num_blocks) <= 536_870_912)
+        and (0 < int(k_pick) <= 2048)
+    )
+
+
+def _use_warp_fp32_bwd(*, num_heads: int, head_dim: int, num_blocks: int, k_pick: int) -> bool:
+    """Return True when exact IEEE FP32 warp-coalesced R-CTA backward applies."""
+    return (
+        (1 <= int(num_heads) <= 4)
+        and (32 <= int(head_dim) <= 256)
+        and ((int(head_dim) % 32) == 0)
+        and (int(num_blocks) > 0)
+        and (0 < int(k_pick) <= 1024)
+    )
+
+
 def _get_bwd_ffi(
     *,
     batch: int,
@@ -443,7 +657,12 @@ def _get_bwd_ffi(
     q_dtype,
     k_dtype,
 ):
-    bk = 32 if head_dim <= 256 else 16
+    bk, threads = _select_r_cta_bwd_schedule(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        q_dtype=q_dtype,
+        k_dtype=k_dtype,
+    )
     key = (
         batch,
         q_len,
@@ -455,6 +674,7 @@ def _get_bwd_ffi(
         str(jnp.dtype(q_dtype)),
         str(jnp.dtype(k_dtype)),
         bk,
+        threads,
     )
     with _LOCK:
         cached = _BWD_CACHE.get(key)
@@ -471,7 +691,7 @@ def _get_bwd_ffi(
             q_dtype=q_dtype,
             k_dtype=k_dtype,
             block_k=bk,
-            threads=128,
+            threads=threads,
         )
         rows = batch * q_len
         ffi = build_tilelang_call(
@@ -483,7 +703,7 @@ def _get_bwd_ffi(
             input_output_aliases={4: 1},
             name="ejk_tilelang_qsa_block_topk_select_bwd",
             compile_flags=_DEFAULT_COMPILE_FLAGS,
-            pass_configs=_TOPK_PASS_CONFIGS,
+            pass_configs=_pass_configs_for_dtypes(q_dtype, k_dtype),
         )
         _BWD_CACHE[key] = ffi
         return ffi
@@ -538,8 +758,7 @@ def _cast_flat(x: jax.Array, out_dtype) -> jax.Array:
     return _get_cast_ffi(n_elems, x.dtype, out_dtype)(x.reshape(n_elems)).reshape(x.shape)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(8, 9, 10))
-def _qsa_block_topk_core(
+def _run_topk_fwd_impl(
     q_roped: jax.Array,
     block_keys: jax.Array,
     complete_i32: jax.Array,
@@ -554,6 +773,31 @@ def _qsa_block_topk_core(
 ) -> tuple[jax.Array, jax.Array]:
     b, q_len, h, d = (int(x) for x in q_roped.shape)
     p = int(block_keys.shape[1])
+    if _use_sm100_two_stage_fwd(batch=b, q_len=q_len, num_heads=h, head_dim=d, num_blocks=p, k_pick=k_pick):
+        score_ffi = _get_fwd_score_sm100_tmem_ffi(
+            batch=b,
+            q_len=q_len,
+            num_heads=h,
+            head_dim=d,
+            num_blocks=p,
+            sm_scale=sm_scale,
+            has_segments=has_segments,
+            q_dtype=q_roped.dtype,
+            k_dtype=block_keys.dtype,
+        )
+        score_keys, q_active_end = score_ffi(
+            q_roped,
+            block_keys,
+            complete_i32,
+            block_end_i32,
+            q_idx_i32,
+            q_valid_i32,
+            block_seg_i32,
+            q_seg_i32,
+        )
+        radix_ffi = _get_fwd_radix_select_ffi(batch=b, q_len=q_len, num_blocks=p, k_pick=k_pick)
+        return radix_ffi(score_keys, q_active_end)
+
     fwd_ffi = _get_fwd_ffi(
         batch=b,
         q_len=q_len,
@@ -566,7 +810,7 @@ def _qsa_block_topk_core(
         q_dtype=q_roped.dtype,
         k_dtype=block_keys.dtype,
     )
-    picked_idx, sel_scores = fwd_ffi(
+    return fwd_ffi(
         q_roped,
         block_keys,
         complete_i32,
@@ -575,6 +819,35 @@ def _qsa_block_topk_core(
         q_valid_i32,
         block_seg_i32,
         q_seg_i32,
+    )
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(8, 9, 10))
+def _qsa_block_topk_core(
+    q_roped: jax.Array,
+    block_keys: jax.Array,
+    complete_i32: jax.Array,
+    block_end_i32: jax.Array,
+    q_idx_i32: jax.Array,
+    q_valid_i32: jax.Array,
+    block_seg_i32: jax.Array,
+    q_seg_i32: jax.Array,
+    k_pick: int,
+    sm_scale: float,
+    has_segments: bool,
+) -> tuple[jax.Array, jax.Array]:
+    picked_idx, sel_scores = _run_topk_fwd_impl(
+        q_roped,
+        block_keys,
+        complete_i32,
+        block_end_i32,
+        q_idx_i32,
+        q_valid_i32,
+        block_seg_i32,
+        q_seg_i32,
+        k_pick,
+        sm_scale,
+        has_segments,
     )
     picked_sg = jax.ad_checkpoint.checkpoint_name(jax.lax.stop_gradient(picked_idx), "attn_fwd_out")
     sel_scores = jax.ad_checkpoint.checkpoint_name(sel_scores, "attn_fwd_out")
@@ -594,21 +867,7 @@ def _qsa_block_topk_core_fwd(
     sm_scale: float,
     has_segments: bool,
 ):
-    b, q_len, h, d = (int(x) for x in q_roped.shape)
-    p = int(block_keys.shape[1])
-    fwd_ffi = _get_fwd_ffi(
-        batch=b,
-        q_len=q_len,
-        num_heads=h,
-        head_dim=d,
-        num_blocks=p,
-        k_pick=k_pick,
-        sm_scale=sm_scale,
-        has_segments=has_segments,
-        q_dtype=q_roped.dtype,
-        k_dtype=block_keys.dtype,
-    )
-    picked_idx, sel_scores = fwd_ffi(
+    picked_idx, sel_scores = _run_topk_fwd_impl(
         q_roped,
         block_keys,
         complete_i32,
@@ -617,6 +876,9 @@ def _qsa_block_topk_core_fwd(
         q_valid_i32,
         block_seg_i32,
         q_seg_i32,
+        k_pick,
+        sm_scale,
+        has_segments,
     )
     picked_sg = jax.ad_checkpoint.checkpoint_name(jax.lax.stop_gradient(picked_idx), "attn_fwd_out")
     sel_scores = jax.ad_checkpoint.checkpoint_name(sel_scores, "attn_fwd_out")
@@ -708,17 +970,30 @@ def _qsa_block_topk_core_bwd(
         return dq, dk, None, None, None, None, None, None
 
     zero_dk = _zero_f32(block_keys, (b, p, d))
-    bwd_ffi = _get_bwd_ffi(
-        batch=b,
-        q_len=q_len,
-        num_heads=h,
-        head_dim=d,
-        num_blocks=p,
-        k_pick=k_pick,
-        sm_scale=sm_scale,
-        q_dtype=q_roped.dtype,
-        k_dtype=block_keys.dtype,
-    )
+    if _use_warp_fp32_bwd(num_heads=h, head_dim=d, num_blocks=p, k_pick=k_pick):
+        bwd_ffi = _get_bwd_warp_fp32_ffi(
+            batch=b,
+            q_len=q_len,
+            num_heads=h,
+            head_dim=d,
+            num_blocks=p,
+            k_pick=k_pick,
+            sm_scale=sm_scale,
+            q_dtype=q_roped.dtype,
+            k_dtype=block_keys.dtype,
+        )
+    else:
+        bwd_ffi = _get_bwd_ffi(
+            batch=b,
+            q_len=q_len,
+            num_heads=h,
+            head_dim=d,
+            num_blocks=p,
+            k_pick=k_pick,
+            sm_scale=sm_scale,
+            q_dtype=q_roped.dtype,
+            k_dtype=block_keys.dtype,
+        )
     dq_3d, dk_f32 = bwd_ffi(
         q_3d,
         block_keys,

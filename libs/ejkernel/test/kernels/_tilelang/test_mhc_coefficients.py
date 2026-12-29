@@ -23,7 +23,7 @@ import pytest
 from ._helpers import _SEED, _max_abs, _tl, _xla
 
 
-@pytest.mark.parametrize("lead", [(1, 1), (1, 64), (2, 129), (4, 16)])
+@pytest.mark.parametrize("lead", [(1, 1), (1, 64), (2, 129), (4, 16), (8, 512)])
 @pytest.mark.parametrize("hc_mult", [2, 4])
 def test_mhc_coefficients_forward_and_vjp_parity(lead: tuple[int, ...], hc_mult: int):
     """Verify exact FP32 forward and ``jax.grad`` parity against the XLA reference."""

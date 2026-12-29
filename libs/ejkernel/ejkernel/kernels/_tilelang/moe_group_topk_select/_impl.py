@@ -36,6 +36,8 @@ from ._kernel import (
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
+_FAST_MATH_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK", "--use_fast_math")
+_LOW_PREC_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)})
 _SUPPORTED_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
 
 _FWD_PRIM_CACHE: dict[tuple, object] = {}
@@ -45,11 +47,23 @@ _BWD_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
 
 
-def _resolve_num_warps(tokens: int, requested: int | None) -> int:
-    """Choose warp count per CTA: 1 warp for small decode batches, 4 warps for large batches."""
+def _compile_flags_for_dtype(dtype) -> tuple[str, ...]:
+    """Use ``--use_fast_math`` (SFU ``ex2.approx``/``rcp.approx``) for fp16/bf16; IEEE-exact for fp32."""
+    return _FAST_MATH_COMPILE_FLAGS if jnp.dtype(dtype) in _LOW_PREC_DTYPES else _DEFAULT_COMPILE_FLAGS
+
+
+def _resolve_num_warps(tokens: int, experts: int, requested: int | None) -> int:
+    """Choose warp count per CTA from measured B300 SM100 sweeps.
+
+    1 warp/CTA wins for small decode batches (``tokens <= 148``) and
+    ``experts <= 128`` (Nemotron 3.5); 4 warps/CTA wins for ``experts >= 256``
+    (Qwen3.5 4.2x over W=2, Kimi-K3, Qwen4-MoE/Exp). Never selects W=2.
+    """
     if requested is not None:
         return max(1, min(8, int(requested)))
-    return 1 if int(tokens) <= 148 else 4
+    if int(tokens) <= 148 or int(experts) <= 128:
+        return 1
+    return 4
 
 
 def _get_fwd_ffi(
@@ -125,7 +139,7 @@ def _get_fwd_ffi(
                 jax.ShapeDtypeStruct((aux_t, aux_k), jnp.float32),
                 jax.ShapeDtypeStruct((aux_t,), jnp.int32),
             ),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=_compile_flags_for_dtype(logits_dtype),
         )
         _FWD_CACHE[call_key] = ffi
         return ffi
@@ -176,7 +190,7 @@ def _get_bwd_ffi(
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=jax.ShapeDtypeStruct((tokens, experts), logits_dtype),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=_compile_flags_for_dtype(logits_dtype),
         )
         _BWD_CACHE[call_key] = ffi
         return ffi
@@ -372,7 +386,7 @@ def moe_group_topk_select_tilelang(
         assert e_score_correction_bias is not None
         bias_buf = jax.lax.stop_gradient(e_score_correction_bias)
 
-    warps = _resolve_num_warps(tokens, num_warps)
+    warps = _resolve_num_warps(tokens, experts, num_warps)
     return _moe_group_topk_select_core(
         gate_logits,
         bias_buf,

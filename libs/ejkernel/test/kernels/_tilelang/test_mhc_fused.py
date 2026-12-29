@@ -55,12 +55,24 @@ def test_mhc_expand_forward_and_vjp_parity(batch: int, seq: int, hc: int, width:
     tol = 1e-5 if dtype == jnp.float32 else 1e-2
     assert _max_abs(got, want) < tol
 
-    if width <= 640 and dtype == jnp.float32:
+    if width <= 2688:
         cot = jax.random.normal(keys[4], x.shape, dtype=jnp.float32)
-        g_tl = jax.jit(jax.grad(lambda *a: jnp.sum(tl(*a) * cot), argnums=(0, 1, 2, 3)))(x, out, post, comb)
-        g_x = jax.jit(jax.grad(lambda *a: jnp.sum(xla(*a) * cot), argnums=(0, 1, 2, 3)))(x, out, post, comb)
+        g_tl = jax.jit(jax.grad(lambda *a: jnp.sum(tl(*a).astype(jnp.float32) * cot), argnums=(0, 1, 2, 3)))(
+            x, out, post, comb
+        )
+        g_x = jax.jit(jax.grad(lambda *a: jnp.sum(xla(*a).astype(jnp.float32) * cot), argnums=(0, 1, 2, 3)))(
+            x, out, post, comb
+        )
+        gtol = 1e-4 if dtype == jnp.float32 else 5e-2
         for a, b in zip(g_tl, g_x, strict=True):
-            assert _max_abs(a, b) < 1e-4
+            assert a.dtype == b.dtype and a.shape == b.shape
+            rel = float(jnp.linalg.norm((a.astype(jnp.float32) - b.astype(jnp.float32)).ravel())) / (
+                float(jnp.linalg.norm(b.astype(jnp.float32).ravel())) + 1e-12
+            )
+            if dtype == jnp.float32:
+                assert _max_abs(a, b) < gtol
+            else:
+                assert rel < gtol
 
 
 @pytest.mark.parametrize(
@@ -69,6 +81,7 @@ def test_mhc_expand_forward_and_vjp_parity(batch: int, seq: int, hc: int, width:
         (1, 1, 4, 640),
         (1, 16, 4, 512),
         (1, 33, 4, 640),
+        (2, 48, 4, 2048),
         (1, 33, 4, 1280),
         (1, 33, 4, 2688),
         (2, 9, 4, 37),
@@ -100,16 +113,22 @@ def test_mhc_collapse_forward_and_vjp_parity(batch: int, seq: int, hc: int, widt
     assert _max_abs(comb_tl, comb_x) < gate_tol
     assert _max_abs(col_tl, col_x) < col_tol
 
-    if dtype == jnp.float32:
-        c_post = jax.random.normal(keys[4], post_tl.shape, dtype=jnp.float32)
-        c_comb = jax.random.normal(keys[5], comb_tl.shape, dtype=jnp.float32)
-        c_col = jax.random.normal(keys[6], col_tl.shape, dtype=jnp.float32)
+    c_post = jax.random.normal(keys[4], post_tl.shape, dtype=jnp.float32)
+    c_comb = jax.random.normal(keys[5], comb_tl.shape, dtype=jnp.float32)
+    c_col = jax.random.normal(keys[6], col_tl.shape, dtype=jnp.float32)
 
-        def _loss(op, x_, fn_, b_, s_):
-            p, c, y = op(x_, fn_, b_, s_, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
-            return jnp.sum(p * c_post) + jnp.sum(c * c_comb) + jnp.sum(y * c_col)
+    def _loss(op, x_, fn_, b_, s_):
+        p, c, y = op(x_, fn_, b_, s_, sinkhorn_iters=20, eps=1e-6, rms_eps=1e-6)
+        return jnp.sum(p * c_post) + jnp.sum(c * c_comb) + jnp.sum(y.astype(jnp.float32) * c_col)
 
-        g_tl = jax.jit(jax.grad(lambda *a: _loss(tl, *a), argnums=(0, 1, 2, 3)))(x, fn, base, scale)
-        g_x = jax.jit(jax.grad(lambda *a: _loss(xla, *a), argnums=(0, 1, 2, 3)))(x, fn, base, scale)
-        for a, b in zip(g_tl, g_x, strict=True):
+    g_tl = jax.jit(jax.grad(lambda *a: _loss(tl, *a), argnums=(0, 1, 2, 3)))(x, fn, base, scale)
+    g_x = jax.jit(jax.grad(lambda *a: _loss(xla, *a), argnums=(0, 1, 2, 3)))(x, fn, base, scale)
+    for a, b in zip(g_tl, g_x, strict=True):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        if dtype == jnp.float32:
             assert _max_abs(a, b) < 1e-4
+        else:
+            rel = float(jnp.linalg.norm((a.astype(jnp.float32) - b.astype(jnp.float32)).ravel())) / (
+                float(jnp.linalg.norm(b.astype(jnp.float32).ravel())) + 1e-12
+            )
+            assert rel < 5e-2

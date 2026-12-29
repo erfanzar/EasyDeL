@@ -48,8 +48,11 @@ def sinkhorn_knopp(
     Returns:
         Normalised matrices, same shape and dtype.
     """
-    matrix = matrix / (jnp.sum(matrix, axis=-2, keepdims=True) + eps)
+    orig_dtype = matrix.dtype
+    compute_dtype = jnp.promote_types(orig_dtype, jnp.float32)
+    m = matrix.astype(compute_dtype) if orig_dtype != compute_dtype else matrix
+    m = m / (jnp.sum(m, axis=-2, keepdims=True) + eps)
     for _ in range(n_iters - 1):
-        matrix = matrix / (jnp.sum(matrix, axis=-1, keepdims=True) + eps)
-        matrix = matrix / (jnp.sum(matrix, axis=-2, keepdims=True) + eps)
-    return matrix
+        m = m / (jnp.sum(m, axis=-1, keepdims=True) + eps)
+        m = m / (jnp.sum(m, axis=-2, keepdims=True) + eps)
+    return m.astype(orig_dtype) if orig_dtype != compute_dtype else m
