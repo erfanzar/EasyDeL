@@ -5973,6 +5973,131 @@ def _qsa_paged_attention_wrapper(op_fn: Callable[..., Any], platform: str) -> Ca
     return _fn
 
 
+def _cfgs_qsa_block_sparse_attention():
+    return [
+        {
+            "batch": 1,
+            "seq_len": 2048,
+            "num_heads": 16,
+            "num_kv_heads": 2,
+            "head_dim": 256,
+            "block_size": 4,
+            "k_blocks": 128,
+            "tail_width": 3,
+        },
+        {
+            "batch": 1,
+            "seq_len": 4096,
+            "num_heads": 24,
+            "num_kv_heads": 2,
+            "head_dim": 256,
+            "block_size": 4,
+            "k_blocks": 256,
+            "tail_width": 3,
+        },
+    ]
+
+
+def _gen_qsa_block_sparse_attention_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    b = config["batch"]
+    s = config["seq_len"]
+    hq = config["num_heads"]
+    hkv = config["num_kv_heads"]
+    d = config["head_dim"]
+    bs = config["block_size"]
+    kb = config["k_blocks"]
+    tw = config["tail_width"]
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 4)
+    query = jax.random.normal(keys[0], (b, s, hq, d), dtype=dtype)
+    key = jax.random.normal(keys[1], (b, s, hkv, d), dtype=dtype)
+    value = jax.random.normal(keys[2], (b, s, hkv, d), dtype=dtype)
+    num_blocks = s // bs
+    q_idx = jnp.arange(s, dtype=jnp.int32)
+    raw_blk = jnp.arange(kb, dtype=jnp.int32)[None, :]
+    blk_ok = (raw_blk + 1) * bs - 1 <= q_idx[:, None]
+    block_starts = jnp.where(blk_ok, (raw_blk % max(1, num_blocks)) * bs, -1)
+    block_starts = jnp.broadcast_to(block_starts[None, None, :, :], (b, 1, s, kb))
+    selected_scores = jax.random.normal(keys[3], (b, 1, s, kb), dtype=jnp.float32) * 0.1
+    tail_base = (q_idx // bs) * bs
+    tail_cand = tail_base[:, None] + jnp.arange(tw, dtype=jnp.int32)[None, :]
+    tail_indices = jnp.where(tail_cand <= q_idx[:, None], tail_cand, -1)
+    tail_indices = jnp.broadcast_to(tail_indices[None, None, :, :], (b, 1, s, tw))
+    return (query, key, value, block_starts, selected_scores, tail_indices, bs)
+
+
+def _qsa_block_sparse_attention_wrapper(op_fn: Callable[..., Any], platform: str) -> Callable[..., Any]:
+    def _fn(query, key, value, block_starts, selected_scores, tail_indices, block_size):
+        return op_fn(
+            query,
+            key,
+            value,
+            block_starts,
+            selected_scores,
+            tail_indices,
+            block_size=block_size,
+            causal=True,
+            platform=platform,
+        )
+
+    return _fn
+
+
+def _cfgs_qsa_block_topk_select():
+    return [
+        {
+            "batch": 1,
+            "seq_len": 2048,
+            "num_heads": 4,
+            "head_dim": 128,
+            "block_size": 4,
+            "k_pick": 128,
+        },
+        {
+            "batch": 1,
+            "seq_len": 4096,
+            "num_heads": 4,
+            "head_dim": 256,
+            "block_size": 4,
+            "k_pick": 256,
+        },
+    ]
+
+
+def _gen_qsa_block_topk_select_inputs(config: dict[str, Any]):
+    b = config["batch"]
+    s = config["seq_len"]
+    h = config["num_heads"]
+    d = config["head_dim"]
+    bs = config["block_size"]
+    k_pick = config["k_pick"]
+    p = s // bs
+    keys = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    q_roped = jax.random.normal(keys[0], (b, s, h, d), dtype=jnp.float32)
+    block_keys = jax.random.normal(keys[1], (b, p, d), dtype=jnp.float32)
+    complete = jnp.ones((b, p), dtype=jnp.bool_)
+    block_end = jnp.broadcast_to((jnp.arange(p, dtype=jnp.int32) * bs + (bs - 1))[None, :], (b, p))
+    q_idx = jnp.broadcast_to(jnp.arange(s, dtype=jnp.int32)[None, :], (b, s))
+    q_valid = jnp.ones((b, s), dtype=jnp.bool_)
+    return (q_roped, block_keys, complete, block_end, q_idx, q_valid, k_pick)
+
+
+def _qsa_block_topk_select_wrapper(op_fn: Callable[..., Any], platform: str) -> Callable[..., Any]:
+    def _fn(q_roped, block_keys, complete, block_end, q_idx, q_valid, k_pick):
+        return op_fn(
+            q_roped,
+            block_keys,
+            complete,
+            block_end,
+            q_idx,
+            q_valid,
+            k_pick=k_pick,
+            platform=platform,
+        )
+
+    return _fn
+
+
 def _cfgs_row_permute():
     return [
         {"rows": 2048, "width": 512, "num_runs": 16},
@@ -6248,6 +6373,26 @@ SPECS.update(
             configs=_cfgs_paged_pool_topk(),
             wrapper_factory=_paged_pool_topk_wrapper,
             static_kwargs=["k", "sm_scale"],
+        ),
+        "qsa_block_sparse_attention": OpBenchmarkSpec(
+            op_name="qsa_block_sparse_attention",
+            algorithm="qsa_block_sparse_attention",
+            op_fn=ops.qsa_block_sparse_attention,
+            input_generator=_gen_qsa_block_sparse_attention_inputs,
+            configs=_cfgs_qsa_block_sparse_attention(),
+            wrapper_factory=_qsa_block_sparse_attention_wrapper,
+            static_kwargs=["block_size"],
+            bench_bwd=True,
+        ),
+        "qsa_block_topk_select": OpBenchmarkSpec(
+            op_name="qsa_block_topk_select",
+            algorithm="qsa_block_topk_select",
+            op_fn=ops.qsa_block_topk_select,
+            input_generator=_gen_qsa_block_topk_select_inputs,
+            configs=_cfgs_qsa_block_topk_select(),
+            wrapper_factory=_qsa_block_topk_select_wrapper,
+            static_kwargs=["k_pick"],
+            bench_bwd=True,
         ),
         "qsa_paged_attention": OpBenchmarkSpec(
             op_name="qsa_paged_attention",

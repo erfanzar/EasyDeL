@@ -51,6 +51,25 @@ def _fuse_act_bwd_from_pre_jax(pre: jax.Array, dout: jax.Array, fuse_act: str) -
             1.0 + 3.0 * _GELU_CUBIC_COEFF * pre_f32 * pre_f32
         )
         return dout_f32 * d_gelu
+    if fuse_act == "swiglu":
+        gate, up = jnp.split(pre_f32, 2, axis=-1)
+        sig = jax.nn.sigmoid(gate)
+        silu_gate = gate * sig
+        d_gate = dout_f32 * up * sig * (1.0 + gate * (1.0 - sig))
+        d_up = dout_f32 * silu_gate
+        return jnp.concatenate([d_gate, d_up], axis=-1)
+    if fuse_act == "geglu":
+        gate, up = jnp.split(pre_f32, 2, axis=-1)
+        inner = _GELU_SQRT_2_OVER_PI * (gate + _GELU_CUBIC_COEFF * gate * gate * gate)
+        t = jnp.tanh(inner)
+        sech2 = 1.0 - t * t
+        gelu_gate = 0.5 * gate * (1.0 + t)
+        d_gelu = 0.5 * (1.0 + t) + 0.5 * gate * sech2 * _GELU_SQRT_2_OVER_PI * (
+            1.0 + 3.0 * _GELU_CUBIC_COEFF * gate * gate
+        )
+        d_gate = dout_f32 * up * d_gelu
+        d_up = dout_f32 * gelu_gate
+        return jnp.concatenate([d_gate, d_up], axis=-1)
     raise ValueError(f"Unsupported fuse_act for CuTe backward: {fuse_act!r}")
 
 
@@ -65,13 +84,18 @@ def _select_drhs_tile(
     """Deterministically select a zero-spill Blackwell SM100+ tile spec for ``drhs``.
 
     Uses B300-verified adaptive tile selection:
-    - High expert count (``num_groups >= 96``) or smaller average rows
-      (``avg_rows < 1024``) with ``dn >= 256``: 1-CTA ``128x256`` (4 AB stages,
-      dynamic scheduler) for minimal wave tail and maximal parallelism across
-      148 independent CTAs.
-    - Lower expert count (``num_groups < 96``) and large average rows
-      (``avg_rows >= 1024``) with ``dm >= 256, dn >= 256``: 2-CTA ``256x256``
-      (5 AB stages, dynamic scheduler) for halved B-operand TMA bandwidth.
+    - Small average rows (``avg_rows < 1024``) or narrow ``dm < 256`` with
+      ``dn >= 256``: 1-CTA ``128x256`` (4 AB stages, dynamic scheduler) for
+      minimal wave tail across independent CTAs.
+    - Compute-bound large rows (``avg_rows >= 1024`` and ``dm >= 256``) with
+      ``dn >= 256``:
+      * When ``dn <= 2048`` and ``cdiv(dn, 192) * 192 < cdiv(dn, 256) * 256``
+        (e.g. Nemotron 3.5 up-proj ``dn=1856``: 1,459 TF vs 1,262 TF 1-CTA):
+        2-CTA ``256x192`` (6 AB stages, ``bn_cta=96`` ``MN_SW64``).
+      * Otherwise (e.g. Nemotron 3.5 down-proj ``dn=2688``: 1,359 TF; Qwen3.5
+        ``dn=1024``: 769 TF): 2-CTA ``256x256`` (6 AB stages, ``MN_SW128``,
+        224 KiB SMEM matching 1-CTA ``128x256``, dynamic scheduler) for lower
+        operand TMA bandwidth and extra Warp-7 tail-zero overlap.
     - ``dn == 192``: 2-CTA ``256x192`` (6 AB stages, ``bn_cta=96`` ``MN_SW64``).
     - ``dn == 128``: 2-CTA ``256x128`` (7 AB stages, 4 TMEM stages, ``bn_cta=64``).
     """
@@ -80,7 +104,7 @@ def _select_drhs_tile(
     avg_rows = float(m) / float(max(1, num_groups))
 
     if dn >= 256:
-        if num_groups >= 96 or avg_rows < 1024.0 or dm < 256:
+        if avg_rows < 1024.0 or dm < 256:
             return CuteGmmTileSpec(
                 use_2cta=False,
                 bm_tile=128,
@@ -91,12 +115,25 @@ def _select_drhs_tile(
                 panel_m=8,
                 dynamic_sched=True,
             )
+        pad_192 = ((dn + 191) // 192) * 192
+        pad_256 = ((dn + 255) // 256) * 256
+        if dn <= 2048 and pad_192 < pad_256:
+            return CuteGmmTileSpec(
+                use_2cta=True,
+                bm_tile=256,
+                bn_tile=192,
+                bk=64,
+                ab_stages=6,
+                acc_stages=2,
+                panel_m=8,
+                dynamic_sched=True,
+            )
         return CuteGmmTileSpec(
             use_2cta=True,
             bm_tile=256,
             bn_tile=256,
             bk=64,
-            ab_stages=5,
+            ab_stages=6,
             acc_stages=2,
             panel_m=8,
             dynamic_sched=True,

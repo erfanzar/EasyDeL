@@ -1812,7 +1812,7 @@ def test_operation_configs_hashable_and_shard_map_gpu_wired():
 
 
 def test_cuda_sdpa_and_flash_cudnn_guards_reject_sm80_hd256_and_empty_batch(monkeypatch):
-    """cuDNN eligibility guards cap head_dim<=128 on SM80/SM89 and reject zero-sized batch/seq."""
+    """cuDNN eligibility guards cap head_dim<=128 (JAX 0.11 cuDNN bwd limit) and reject zero-sized batch/seq."""
     from ejkernel.kernels._cuda.scaled_dot_product_attention._interface import _is_cudnn_eligible
 
     q_hd256 = jax.ShapeDtypeStruct((2, 128, 8, 256), jnp.bfloat16)
@@ -1825,4 +1825,5 @@ def test_cuda_sdpa_and_flash_cudnn_guards_reject_sm80_hd256_and_empty_batch(monk
     assert _is_cudnn_eligible(q_empty, q_empty, q_empty, None, None, None, None, None) is False
 
     monkeypatch.setattr(tl_ffi, "get_gpu_compute_capability", lambda: 103)
-    assert _is_cudnn_eligible(q_hd256, q_hd256, q_hd256, None, None, None, None, None) is True
+    assert _is_cudnn_eligible(q_hd256, q_hd256, q_hd256, None, None, None, None, None) is False
+    assert _is_cudnn_eligible(q_hd128, q_hd128, q_hd128, None, None, None, None, None) is True

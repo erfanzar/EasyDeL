@@ -151,6 +151,8 @@ from .packed_compressed_window_attention import attach_selected_entry_ste, packe
 from .page_attention import page_attention
 from .paged_pool_topk import paged_pool_topk
 from .prefill_page_attention import prefill_page_attention
+from .qsa_block_sparse_attention import qsa_block_sparse_attention
+from .qsa_block_topk_select import qsa_block_topk_select
 from .qsa_paged_attention import qsa_paged_attention
 from .quantized_matmul import quantized_matmul
 from .ragged_causal_conv1d import ragged_causal_conv1d
@@ -260,6 +262,8 @@ __all__ = [
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_block_sparse_attention",
+    "qsa_block_topk_select",
     "qsa_paged_attention",
     "quantized_matmul",
     "ragged_causal_conv1d",

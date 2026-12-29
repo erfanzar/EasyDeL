@@ -60,7 +60,15 @@ from ._kernel import (
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
+_FAST_MATH_PASS_CONFIGS: dict[str, bool] = {"tl.enable_fast_math": True}
 _LOW_PREC_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)})
+
+
+def _pass_configs_for_dtype(dtype) -> dict[str, bool] | None:
+    """Enable TileLang fast-math (hardware SFU ``ex2.approx.ftz.f32`` / ``rsqrt``) for fp16/bf16."""
+    if jnp.dtype(dtype) in _LOW_PREC_DTYPES:
+        return _FAST_MATH_PASS_CONFIGS
+    return None
 
 
 @functools.lru_cache(maxsize=1)
@@ -306,6 +314,7 @@ def _get_wy_prep(B, S, Hq, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtyp
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
             ),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _WY_PREP_CACHE[key] = ffi
@@ -342,6 +351,7 @@ def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
                 jax.ShapeDtypeStruct((B, Hv, H_pad, Dv), jnp.float32),
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
             ),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _STATE_REC_CACHE[key] = ffi
@@ -369,6 +379,7 @@ def _get_chunk_out(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=jax.ShapeDtypeStruct((B, S, Hv, Dv), dtype),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_OUT_CACHE[key] = ffi
@@ -403,6 +414,7 @@ def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), jnp.float32),
                 jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
             ),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_DH_CACHE[key] = ffi
@@ -439,6 +451,7 @@ def _get_chunk_bwd_intra(B, S, Hv, Dq, Dv, BT, use_decay, dtype):
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dq), jnp.float32),
                 jax.ShapeDtypeStruct((B, Hv, S_pad), jnp.float32),
             ),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_INTRA_CACHE[key] = ffi
@@ -485,6 +498,7 @@ def _get_chunk_bwd_dqk(B, S, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dt
                 jax.ShapeDtypeStruct((B, S, Hv), dtype),
                 jax.ShapeDtypeStruct((B, S, Hv), dtype),
             ),
+            pass_configs=_pass_configs_for_dtype(dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_DQK_CACHE[key] = ffi
@@ -550,6 +564,14 @@ def _gdr_chunk_fwd(q, k, v, beta, decay_buf, initial_state, softmax_scale, use_d
     hf, prev_h, v_new_all = rec(W, U, K_hat, G_cs, initial_state)
     out_fn = _get_chunk_out(B, S, Hv, Dq, Dv, block_t, use_decay, q.dtype)
     o = out_fn(Q_hat, K_hat, G_cs, prev_h, v_new_all)
+    # Tag Stage 2 (sequential chunk state recurrence) and Stage 3 (chunk output
+    # GEMMs) BEFORE returning VJP residuals so selective remat policies
+    # (``save_attn_ssm_fwd`` / ``save_attn_ssm_moe_fwd``) let JAX DCE drop both
+    # stages from the backward remat body while recomputing only the parallel
+    # Stage 1 ``wy_prep`` (~1.50 GiB/layer vs ~2.51 GiB/layer at S=32K, Hv=32).
+    o = jax.ad_checkpoint.checkpoint_name(o, "gdr_fwd_out")
+    prev_h = jax.ad_checkpoint.checkpoint_name(prev_h, "gdr_fwd_prev_h")
+    v_new_all = jax.ad_checkpoint.checkpoint_name(v_new_all, "gdr_fwd_v_new")
     residual = (v, beta, W, G_cs, T_mat, K_hat, Q_hat, Q_inv, K_inv, prev_h, v_new_all, Hq)
     return (o, hf), residual
 

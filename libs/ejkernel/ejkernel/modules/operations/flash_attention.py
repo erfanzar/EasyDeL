@@ -669,6 +669,20 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         q = inv.kwargs["query"]
         head_dim = int(q.shape[-1])
         use_segments = (inv.kwargs.get("q_segment_ids") is not None) or (inv.kwargs.get("kv_segment_ids") is not None)
+        requested = inv.kwargs.get("platform", None)
+        dtype_name = str(getattr(q, "dtype", ""))
+        is_low_prec = ("float16" in dtype_name) or ("bfloat16" in dtype_name)
+
+        if requested in (None, "auto", "tilelang") and is_low_prec and head_dim > 128:
+            from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+            if has_tilelang_ffi_support():
+                return FlashAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=128, kv_blocksize=64, num_warps=8, num_stages=2),
+                    bwd_params=BwdParams(q_blocksize=64, kv_blocksize=128, num_warps=8, num_stages=2),
+                    platform="tilelang",
+                    backend="gpu",
+                )
 
         kv_block = 32 if (use_segments or head_dim >= 128) else 128
 

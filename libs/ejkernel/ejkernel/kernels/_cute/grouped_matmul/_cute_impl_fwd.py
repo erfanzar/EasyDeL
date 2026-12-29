@@ -211,9 +211,19 @@ def grouped_matmul_cute_fwd(
     Returns:
         Output matrix of shape ``[m, n]`` in ``bfloat16``.
     """
-    canonical_act, act_mode, _ = _normalize_cute_fuse_act(fuse_act)
+    canonical_act, act_mode, is_gated = _normalize_cute_fuse_act(fuse_act)
     if act_mode < 0:
         raise ValueError(f"CuTe grouped matmul forward does not support fuse_act={fuse_act!r}.")
+    if is_gated:
+        pre = grouped_matmul_cute_fwd(
+            lhs,
+            rhs,
+            group_sizes,
+            transpose_rhs=transpose_rhs,
+            fuse_act=None,
+            tiling=tiling,
+        )
+        return _apply_fuse_act_jax(pre, canonical_act).astype(jnp.bfloat16)
 
     m, k = int(lhs.shape[0]), int(lhs.shape[1])
     num_groups = int(rhs.shape[0])

@@ -650,7 +650,23 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 backend="any",
             )
 
-        use_tilelang = requested in (None, "auto", "tilelang") and _tilelang_gpu_available() and sp_axis is None
+        # Native Triton SP only applies when sequence_parallelism_mesh_axis_name
+        # actually shards a >1 mesh axis in non-Ulysses mode; a size-1 axis
+        # (such as EasyDeL's default 6-axis mesh with sp=1) must not block TileLang.
+        sp_blocks_tilelang = False
+        if sp_axis is not None:
+            mesh = getattr(inv, "mesh", None) if inv is not None else None
+            if mesh is None:
+                sp_blocks_tilelang = True
+            else:
+                mesh_shape = getattr(mesh, "shape", {}) or {}
+                sp_size = int(mesh_shape.get(sp_axis, 1)) if isinstance(sp_axis, str) else 1
+                if sp_size > 1:
+                    override_cfg = getattr(inv, "override_cfg", None)
+                    sp_mode = str(getattr(override_cfg, "sequence_parallel_mode", "auto"))
+                    sp_blocks_tilelang = sp_mode == "native"
+
+        use_tilelang = requested in (None, "auto", "tilelang") and _tilelang_gpu_available() and not sp_blocks_tilelang
         if use_tilelang:
             q = inv.kwargs.get("query") if inv is not None else None
             v = inv.kwargs.get("value") if inv is not None else None
@@ -672,6 +688,9 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                     num_warps=8,
                     num_stages=2,
                 )
+            elif is_low_prec and (head_dim_qk, head_dim_v) in ((192, 64), (192, 128), (256, 256)):
+                fwd = FwdParams(q_blocksize=128, kv_blocksize=64, num_warps=8, num_stages=2)
+                bwd = BwdParams(q_blocksize=64, kv_blocksize=128, num_warps=8, num_stages=2)
             elif is_low_prec:
                 fwd = FwdParams(q_blocksize=64, kv_blocksize=64, num_warps=4, num_stages=2)
                 bwd = BwdParams(q_blocksize=32 if max_d > 128 else 64, kv_blocksize=64, num_warps=4, num_stages=2)
@@ -1478,7 +1497,19 @@ def blocksparse_attention(
         )
 
     local_mask_info = None
-    if mask_info is not None:
+    is_trivial_all_valid = (
+        mask_info is not None
+        and mask_info._attention_mask is None
+        and getattr(mask_info, "all_valid", False)
+        and not mask_info.causal_mask_baked_in
+        and not mask_info.sliding_window_baked_in
+        and not mask_info.chunked_mask_baked_in
+        and not mask_info.token_type_ids_baked_in
+        and mask_info.q_positions is None
+        and mask_info.kv_positions is None
+        and query.shape[2] == key.shape[2]
+    )
+    if mask_info is not None and not is_trivial_all_valid:
         # Operate on a shallow copy so lazy derivation of segment IDs, positions, or
         # masks never mutates the caller's MaskInfo in place (mutating ``_attention_mask``
         # or positions would flip ``uses_position_causality()`` on subsequent reuse).

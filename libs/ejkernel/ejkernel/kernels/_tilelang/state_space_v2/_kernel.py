@@ -5324,21 +5324,23 @@ def make_chunk_output_sm100_tmem_prim_func(
 ):
     """Build Blackwell SM100 TMEM + ``tcgen05`` Chunked SSD Stage 3 (chunk output).
 
-    Uses two uniform 128-row TMEM accumulators (192 cols total -> 2 CTAs/SM):
+    Uses three uniform 128-row TMEM accumulators (256 cols <= 256 -> 2 CTAs/SM):
 
     * ``cb_tmem (128, 128)`` holds exact FP32 ``CB_raw = C @ B^T`` computed ONCE
       in Pass 0 and reused non-destructively across all ``hr`` heads in the CTA
       (eliminating ``CB_raw_sh`` from SMEM and eliminating BF16 quantization on
-      ``CB_raw``!).
-    * ``o_tmem (128, 64)`` computes ``O_inter = C @ PrevStates^T`` and
-      ``O_intra = CB_sh @ X_sh`` sequentially via native ``tcgen05.mma`` with
-      dedicated mbarriers ``mbar_inter`` and ``mbar_intra``.
+      ``CB_raw``).
+    * ``o_inter_tmem (128, 64)`` computes ``O_inter = C @ PrevStates^T``
+      overlapped with the ``(128, 128)`` ``exp2`` causal decay loop writing
+      ``CB_sh`` on the ``P == 64, N in {64, 128}`` fast path.
+    * ``o_intra_tmem (128, 64)`` computes ``O_intra = CB_sh @ X_sh`` overlapped
+      with ``o_inter_tmem`` drain + ``decay_h`` + ``D * X`` epilogue math.
 
-    When ``N % 128 == 0`` (e.g. Nemotron-3.5 ``N=128``), sets ``BN = 128``,
-    reuses ``CB_sh (128, 128)`` as the Pass-0 ``Bp`` tile (both K-major), and
-    keeps ``C_sh (128, 128)`` resident across all ``hr = 8`` heads (zero ``C``
-    reloads!). Total SMEM is 98 KiB (100 KiB seg) -> 2 full CTAs/SM on B300
-    with peak 64 fragment regs/thread (zero register spilling).
+    Stages ``Y`` through dead ``X_sh`` + ``T.copy(X_sh, Y[...])`` for 128-byte
+    coalesced global stores (eliminating SM100 TMEM ``32x32b`` row-strided
+    scatter stores) and uses 128-bit ``T.copy`` for ``PrevStates`` loads when
+    ``state_dtype == dtype``. Total SMEM is 98 KiB (100 KiB seg) with 256 TMEM
+    cols and 64 peak fragment regs/thr -> 2 full CTAs/SM on Blackwell B300.
 
     Args:
         batch: Batch size ``B``.
@@ -5389,11 +5391,13 @@ def make_chunk_output_sm100_tmem_prim_func(
         BN = 128
     num_pt = P // BP
     num_nt = N_ // BN
+    single_pt = num_pt == 1
     s_aligned = (S % L) == 0
     reuse_cb_as_b = BN == 128
     preload_c = num_nt == 1
+    overlap_inter = single_pt and preload_c
     log2e = _LOG2E
-    exp_cap = _EXP_CLAMP_MAX
+    exp_cap_log2 = _EXP_CLAMP_MAX * _LOG2E
 
     if has_segment_ids:
 
@@ -5422,14 +5426,15 @@ def make_chunk_output_sm100_tmem_prim_func(
                 H_sh = T.alloc_shared((BP, BN), ts)
 
                 # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffers LAST:
-                # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_h, [3]=valid_f, [4]=first_run_f
+                # aux_f32_sh: [0]=dA_cs_log2, [1]=dt, [2]=decay_h, [3]=valid_f, [4]=first_run_f
                 # aux_i32_sh: [0]=seg, [1]=run_id
                 aux_f32_sh = T.alloc_shared((6, L), accum)
                 aux_i32_sh = T.alloc_shared((2, L), "int32")
 
-                # Uniform 128-row Blackwell TMEM accumulators (192 cols <= 512)
+                # Uniform 128-row Blackwell TMEM accumulators (128-col first; 256 cols <= 256 -> 2 CTAs/SM)
                 cb_tmem = T.alloc_tmem((L, L), accum)
-                o_tmem = T.alloc_tmem((L, BP), accum)
+                o_inter_tmem = T.alloc_tmem((L, BP), accum)
+                o_intra_tmem = T.alloc_tmem((L, BP), accum)
                 mbar_cb = T.alloc_barrier(1)
                 mbar_inter = T.alloc_barrier(1)
                 mbar_intra = T.alloc_barrier(1)
@@ -5440,6 +5445,7 @@ def make_chunk_output_sm100_tmem_prim_func(
                 p_intra = T.alloc_var("int32")
                 p_intra = 0
 
+                # Disjoint live ranges: cb_local (64 regs) dies before o_inter_f + o_intra_f (32 + 32 regs)
                 cb_local = T.alloc_fragment((L, L), accum)
                 o_inter_f = T.alloc_fragment((L, BP), accum)
                 o_intra_f = T.alloc_fragment((L, BP), accum)
@@ -5521,90 +5527,147 @@ def make_chunk_output_sm100_tmem_prim_func(
                     d_val = D[hx]
                     for l in T.Parallel(L):
                         t = cx * L + l
-                        da_l = dA_cumsum[bx, hx, cx, l]
-                        aux_f32_sh[0, l] = da_l
+                        da_log2 = dA_cumsum[bx, hx, cx, l] * log2e
+                        aux_f32_sh[0, l] = da_log2
                         aux_f32_sh[1, l] = T.if_then_else(
                             (t < S) & (aux_i32_sh[0, l] >= 0),
                             Dt[bx, T.min(t, S - 1), hx],
                             0.0,
                         )
-                        aux_f32_sh[2, l] = T.exp2(T.min(da_l, exp_cap) * log2e) * aux_f32_sh[4, l]
-                    T.sync_threads()
+                        aux_f32_sh[2, l] = T.exp2(T.min(da_log2, exp_cap_log2)) * aux_f32_sh[4, l]
 
-                    T.copy(cb_tmem, cb_local)
-                    for i, j in T.Parallel(L, L):
-                        if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
-                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                            CB_sh[i, j] = T.Cast(
-                                ts,
-                                cb_local[i, j] * decay * aux_f32_sh[1, j] * aux_f32_sh[3, i] * aux_f32_sh[3, j],
-                            )
-                        else:
-                            CB_sh[i, j] = T.Cast(ts, 0.0)
-                    T.sync_threads()
-
-                    for pt in T.serial(num_pt):
+                    if overlap_inter:
                         if s_aligned:
-                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
+                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, 0:BP], X_sh)
                         else:
                             for l, p in T.Parallel(L, BP):
                                 t = cx * L + l
                                 if t < S:
-                                    X_sh[l, p] = X[bx, t, hx, pt * BP + p]
+                                    X_sh[l, p] = X[bx, t, hx, p]
                                 else:
                                     X_sh[l, p] = T.Cast(ts, 0.0)
-
-                        for nt in T.serial(num_nt):
-                            if not preload_c:
-                                if s_aligned:
-                                    T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
-                                else:
-                                    for l, n in T.Parallel(L, BN):
-                                        t = cx * L + l
-                                        if t < S:
-                                            C_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                        else:
-                                            C_sh[l, n] = T.Cast(ts, 0.0)
+                        if state_matches_ts:
+                            T.copy(PrevStates[bx, hx, cx, 0:BP, 0:BN], H_sh)
+                        else:
                             for p, n in T.Parallel(BP, BN):
-                                if state_matches_ts:
-                                    H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                else:
-                                    H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
-                            T.sync_threads()
-                            T.tcgen05_gemm(
-                                C_sh, H_sh, o_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_inter[0]
-                            )
-                            T.mbarrier_wait_parity(mbar_inter[0], p_inter)
-                            p_inter = p_inter ^ 1
-                            if not preload_c:
-                                T.sync_threads()
-
-                        T.copy(o_tmem, o_inter_f)
+                                H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, p, n])
                         T.sync_threads()
-                        T.tcgen05_gemm(CB_sh, X_sh, o_tmem, clear_accum=True, mbar=mbar_intra[0])
+
+                        # Overlap O_inter = C_sh @ H_sh^T with 128x128 exp2 decay -> CB_sh
+                        T.tcgen05_gemm(C_sh, H_sh, o_inter_tmem, transpose_B=True, clear_accum=True, mbar=mbar_inter[0])
+                        T.copy(cb_tmem, cb_local)
+                        for i, j in T.Parallel(L, L):
+                            if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
+                                decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                                CB_sh[i, j] = T.Cast(
+                                    ts,
+                                    cb_local[i, j] * decay * aux_f32_sh[1, j] * aux_f32_sh[3, i] * aux_f32_sh[3, j],
+                                )
+                            else:
+                                CB_sh[i, j] = T.Cast(ts, 0.0)
+                        T.mbarrier_wait_parity(mbar_inter[0], p_inter)
+                        p_inter = p_inter ^ 1
+                        T.sync_threads()
+
+                        # Overlap O_intra = CB_sh @ X_sh with o_inter_tmem drain + decay_h + D * X
+                        T.tcgen05_gemm(CB_sh, X_sh, o_intra_tmem, clear_accum=True, mbar=mbar_intra[0])
+                        T.copy(o_inter_tmem, o_inter_f)
+                        for l, p in T.Parallel(L, BP):
+                            o_inter_f[l, p] = o_inter_f[l, p] * aux_f32_sh[2, l] + d_val * T.Cast(accum, X_sh[l, p])
                         T.mbarrier_wait_parity(mbar_intra[0], p_intra)
                         p_intra = p_intra ^ 1
-                        T.copy(o_tmem, o_intra_f)
+                        T.sync_threads()
 
+                        # Stage Y through dead X_sh for 128-byte coalesced global store
+                        T.copy(o_intra_tmem, o_intra_f)
+                        for l, p in T.Parallel(L, BP):
+                            X_sh[l, p] = T.Cast(ts, (o_inter_f[l, p] + o_intra_f[l, p]) * aux_f32_sh[3, l])
+                        T.sync_threads()
                         if s_aligned:
-                            for l, p in T.Parallel(L, BP):
-                                y_val = (
-                                    o_inter_f[l, p] * aux_f32_sh[2, l]
-                                    + o_intra_f[l, p]
-                                    + d_val * T.Cast(accum, X_sh[l, p])
-                                ) * aux_f32_sh[3, l]
-                                Y[bx, cx * L + l, hx, pt * BP + p] = T.Cast(ts, y_val)
+                            T.copy(X_sh, Y[bx, cx * L : (cx + 1) * L, hx, 0:BP])
                         else:
                             for l, p in T.Parallel(L, BP):
                                 t = cx * L + l
                                 if t < S:
-                                    y_val = (
-                                        o_inter_f[l, p] * aux_f32_sh[2, l]
-                                        + o_intra_f[l, p]
-                                        + d_val * T.Cast(accum, X_sh[l, p])
-                                    ) * aux_f32_sh[3, l]
-                                    Y[bx, t, hx, pt * BP + p] = T.Cast(ts, y_val)
+                                    Y[bx, t, hx, p] = X_sh[l, p]
                         T.sync_threads()
+                    else:
+                        T.sync_threads()
+                        T.copy(cb_tmem, cb_local)
+                        for i, j in T.Parallel(L, L):
+                            if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
+                                decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                                CB_sh[i, j] = T.Cast(
+                                    ts,
+                                    cb_local[i, j] * decay * aux_f32_sh[1, j] * aux_f32_sh[3, i] * aux_f32_sh[3, j],
+                                )
+                            else:
+                                CB_sh[i, j] = T.Cast(ts, 0.0)
+                        T.sync_threads()
+
+                        for pt in T.serial(num_pt):
+                            if s_aligned:
+                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
+                            else:
+                                for l, p in T.Parallel(L, BP):
+                                    t = cx * L + l
+                                    if t < S:
+                                        X_sh[l, p] = X[bx, t, hx, pt * BP + p]
+                                    else:
+                                        X_sh[l, p] = T.Cast(ts, 0.0)
+
+                            for nt in T.serial(num_nt):
+                                if not preload_c:
+                                    if s_aligned:
+                                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                                    else:
+                                        for l, n in T.Parallel(L, BN):
+                                            t = cx * L + l
+                                            if t < S:
+                                                C_sh[l, n] = C[bx, t, gx, nt * BN + n]
+                                            else:
+                                                C_sh[l, n] = T.Cast(ts, 0.0)
+                                if state_matches_ts:
+                                    T.copy(
+                                        PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN],
+                                        H_sh,
+                                    )
+                                else:
+                                    for p, n in T.Parallel(BP, BN):
+                                        H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
+                                T.sync_threads()
+                                T.tcgen05_gemm(
+                                    C_sh,
+                                    H_sh,
+                                    o_inter_tmem,
+                                    transpose_B=True,
+                                    clear_accum=(nt == 0),
+                                    mbar=mbar_inter[0],
+                                )
+                                T.mbarrier_wait_parity(mbar_inter[0], p_inter)
+                                p_inter = p_inter ^ 1
+                                T.sync_threads()
+
+                            T.tcgen05_gemm(CB_sh, X_sh, o_intra_tmem, clear_accum=True, mbar=mbar_intra[0])
+                            T.copy(o_inter_tmem, o_inter_f)
+                            for l, p in T.Parallel(L, BP):
+                                o_inter_f[l, p] = o_inter_f[l, p] * aux_f32_sh[2, l] + d_val * T.Cast(accum, X_sh[l, p])
+                            T.mbarrier_wait_parity(mbar_intra[0], p_intra)
+                            p_intra = p_intra ^ 1
+                            T.sync_threads()
+
+                            T.copy(o_intra_tmem, o_intra_f)
+                            for l, p in T.Parallel(L, BP):
+                                X_sh[l, p] = T.Cast(ts, (o_inter_f[l, p] + o_intra_f[l, p]) * aux_f32_sh[3, l])
+                            T.sync_threads()
+                            if s_aligned:
+                                T.copy(X_sh, Y[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
+                            else:
+                                for l, p in T.Parallel(L, BP):
+                                    t = cx * L + l
+                                    if t < S:
+                                        Y[bx, t, hx, pt * BP + p] = X_sh[l, p]
+                            T.sync_threads()
 
         return ssm2_chunk_output_sm100_tmem_seg
 
@@ -5631,12 +5694,13 @@ def make_chunk_output_sm100_tmem_prim_func(
             H_sh = T.alloc_shared((BP, BN), ts)
 
             # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffer LAST:
-            # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_h
+            # aux_f32_sh: [0]=dA_cs_log2, [1]=dt, [2]=decay_h
             aux_f32_sh = T.alloc_shared((4, L), accum)
 
-            # Uniform 128-row Blackwell TMEM accumulators (192 cols <= 512)
+            # Uniform 128-row Blackwell TMEM accumulators (128-col first; 256 cols <= 256 -> 2 CTAs/SM)
             cb_tmem = T.alloc_tmem((L, L), accum)
-            o_tmem = T.alloc_tmem((L, BP), accum)
+            o_inter_tmem = T.alloc_tmem((L, BP), accum)
+            o_intra_tmem = T.alloc_tmem((L, BP), accum)
             mbar_cb = T.alloc_barrier(1)
             mbar_inter = T.alloc_barrier(1)
             mbar_intra = T.alloc_barrier(1)
@@ -5647,6 +5711,7 @@ def make_chunk_output_sm100_tmem_prim_func(
             p_intra = T.alloc_var("int32")
             p_intra = 0
 
+            # Disjoint live ranges: cb_local (64 regs) dies before o_inter_f + o_intra_f (32 + 32 regs)
             cb_local = T.alloc_fragment((L, L), accum)
             o_inter_f = T.alloc_fragment((L, BP), accum)
             o_intra_f = T.alloc_fragment((L, BP), accum)
@@ -5699,79 +5764,137 @@ def make_chunk_output_sm100_tmem_prim_func(
                 d_val = D[hx]
                 for l in T.Parallel(L):
                     t = cx * L + l
-                    da_l = dA_cumsum[bx, hx, cx, l]
-                    aux_f32_sh[0, l] = da_l
+                    da_log2 = dA_cumsum[bx, hx, cx, l] * log2e
+                    aux_f32_sh[0, l] = da_log2
                     aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
-                    aux_f32_sh[2, l] = T.exp2(T.min(da_l, exp_cap) * log2e)
-                T.sync_threads()
+                    aux_f32_sh[2, l] = T.exp2(T.min(da_log2, exp_cap_log2))
 
-                T.copy(cb_tmem, cb_local)
-                for i, j in T.Parallel(L, L):
-                    if i >= j:
-                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                        CB_sh[i, j] = T.Cast(ts, cb_local[i, j] * decay * aux_f32_sh[1, j])
-                    else:
-                        CB_sh[i, j] = T.Cast(ts, 0.0)
-                T.sync_threads()
-
-                for pt in T.serial(num_pt):
+                if overlap_inter:
                     if s_aligned:
-                        T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
+                        T.copy(X[bx, cx * L : (cx + 1) * L, hx, 0:BP], X_sh)
                     else:
                         for l, p in T.Parallel(L, BP):
                             t = cx * L + l
                             if t < S:
-                                X_sh[l, p] = X[bx, t, hx, pt * BP + p]
+                                X_sh[l, p] = X[bx, t, hx, p]
                             else:
                                 X_sh[l, p] = T.Cast(ts, 0.0)
-
-                    for nt in T.serial(num_nt):
-                        if not preload_c:
-                            if s_aligned:
-                                T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        C_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                    else:
-                                        C_sh[l, n] = T.Cast(ts, 0.0)
+                    if state_matches_ts:
+                        T.copy(PrevStates[bx, hx, cx, 0:BP, 0:BN], H_sh)
+                    else:
                         for p, n in T.Parallel(BP, BN):
-                            if state_matches_ts:
-                                H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n]
-                            else:
-                                H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
-                        T.sync_threads()
-                        T.tcgen05_gemm(C_sh, H_sh, o_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_inter[0])
-                        T.mbarrier_wait_parity(mbar_inter[0], p_inter)
-                        p_inter = p_inter ^ 1
-                        if not preload_c:
-                            T.sync_threads()
-
-                    T.copy(o_tmem, o_inter_f)
+                            H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, p, n])
                     T.sync_threads()
-                    T.tcgen05_gemm(CB_sh, X_sh, o_tmem, clear_accum=True, mbar=mbar_intra[0])
+
+                    # Overlap O_inter = C_sh @ H_sh^T with 128x128 exp2 decay -> CB_sh
+                    T.tcgen05_gemm(C_sh, H_sh, o_inter_tmem, transpose_B=True, clear_accum=True, mbar=mbar_inter[0])
+                    T.copy(cb_tmem, cb_local)
+                    for i, j in T.Parallel(L, L):
+                        if i >= j:
+                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                            CB_sh[i, j] = T.Cast(ts, cb_local[i, j] * decay * aux_f32_sh[1, j])
+                        else:
+                            CB_sh[i, j] = T.Cast(ts, 0.0)
+                    T.mbarrier_wait_parity(mbar_inter[0], p_inter)
+                    p_inter = p_inter ^ 1
+                    T.sync_threads()
+
+                    # Overlap O_intra = CB_sh @ X_sh with o_inter_tmem drain + decay_h + D * X
+                    T.tcgen05_gemm(CB_sh, X_sh, o_intra_tmem, clear_accum=True, mbar=mbar_intra[0])
+                    T.copy(o_inter_tmem, o_inter_f)
+                    for l, p in T.Parallel(L, BP):
+                        o_inter_f[l, p] = o_inter_f[l, p] * aux_f32_sh[2, l] + d_val * T.Cast(accum, X_sh[l, p])
                     T.mbarrier_wait_parity(mbar_intra[0], p_intra)
                     p_intra = p_intra ^ 1
-                    T.copy(o_tmem, o_intra_f)
+                    T.sync_threads()
 
+                    # Stage Y through dead X_sh for 128-byte coalesced global store
+                    T.copy(o_intra_tmem, o_intra_f)
+                    for l, p in T.Parallel(L, BP):
+                        X_sh[l, p] = T.Cast(ts, o_inter_f[l, p] + o_intra_f[l, p])
+                    T.sync_threads()
                     if s_aligned:
-                        for l, p in T.Parallel(L, BP):
-                            y_val = (
-                                o_inter_f[l, p] * aux_f32_sh[2, l] + o_intra_f[l, p] + d_val * T.Cast(accum, X_sh[l, p])
-                            )
-                            Y[bx, cx * L + l, hx, pt * BP + p] = T.Cast(ts, y_val)
+                        T.copy(X_sh, Y[bx, cx * L : (cx + 1) * L, hx, 0:BP])
                     else:
                         for l, p in T.Parallel(L, BP):
                             t = cx * L + l
                             if t < S:
-                                y_val = (
-                                    o_inter_f[l, p] * aux_f32_sh[2, l]
-                                    + o_intra_f[l, p]
-                                    + d_val * T.Cast(accum, X_sh[l, p])
-                                )
-                                Y[bx, t, hx, pt * BP + p] = T.Cast(ts, y_val)
+                                Y[bx, t, hx, p] = X_sh[l, p]
                     T.sync_threads()
+                else:
+                    T.sync_threads()
+                    T.copy(cb_tmem, cb_local)
+                    for i, j in T.Parallel(L, L):
+                        if i >= j:
+                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                            CB_sh[i, j] = T.Cast(ts, cb_local[i, j] * decay * aux_f32_sh[1, j])
+                        else:
+                            CB_sh[i, j] = T.Cast(ts, 0.0)
+                    T.sync_threads()
+
+                    for pt in T.serial(num_pt):
+                        if s_aligned:
+                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
+                        else:
+                            for l, p in T.Parallel(L, BP):
+                                t = cx * L + l
+                                if t < S:
+                                    X_sh[l, p] = X[bx, t, hx, pt * BP + p]
+                                else:
+                                    X_sh[l, p] = T.Cast(ts, 0.0)
+
+                        for nt in T.serial(num_nt):
+                            if not preload_c:
+                                if s_aligned:
+                                    T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                                else:
+                                    for l, n in T.Parallel(L, BN):
+                                        t = cx * L + l
+                                        if t < S:
+                                            C_sh[l, n] = C[bx, t, gx, nt * BN + n]
+                                        else:
+                                            C_sh[l, n] = T.Cast(ts, 0.0)
+                            if state_matches_ts:
+                                T.copy(
+                                    PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN],
+                                    H_sh,
+                                )
+                            else:
+                                for p, n in T.Parallel(BP, BN):
+                                    H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
+                            T.sync_threads()
+                            T.tcgen05_gemm(
+                                C_sh,
+                                H_sh,
+                                o_inter_tmem,
+                                transpose_B=True,
+                                clear_accum=(nt == 0),
+                                mbar=mbar_inter[0],
+                            )
+                            T.mbarrier_wait_parity(mbar_inter[0], p_inter)
+                            p_inter = p_inter ^ 1
+                            T.sync_threads()
+
+                        T.tcgen05_gemm(CB_sh, X_sh, o_intra_tmem, clear_accum=True, mbar=mbar_intra[0])
+                        T.copy(o_inter_tmem, o_inter_f)
+                        for l, p in T.Parallel(L, BP):
+                            o_inter_f[l, p] = o_inter_f[l, p] * aux_f32_sh[2, l] + d_val * T.Cast(accum, X_sh[l, p])
+                        T.mbarrier_wait_parity(mbar_intra[0], p_intra)
+                        p_intra = p_intra ^ 1
+                        T.sync_threads()
+
+                        T.copy(o_intra_tmem, o_intra_f)
+                        for l, p in T.Parallel(L, BP):
+                            X_sh[l, p] = T.Cast(ts, o_inter_f[l, p] + o_intra_f[l, p])
+                        T.sync_threads()
+                        if s_aligned:
+                            T.copy(X_sh, Y[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
+                        else:
+                            for l, p in T.Parallel(L, BP):
+                                t = cx * L + l
+                                if t < S:
+                                    Y[bx, t, hx, pt * BP + p] = X_sh[l, p]
+                        T.sync_threads()
 
     return ssm2_chunk_output_sm100_tmem
 
@@ -6162,28 +6285,33 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
 ):
     """Build Blackwell SM100 TMEM + ``tcgen05`` Backward Stage 3a (``dB``, ``dC``, ``ds1``, ``dS_inter``).
 
-    Executes all five GEMMs on two uniform 128-row Blackwell TMEM accumulators
-    (``mat_tmem (128, 128)`` + ``inter_tmem (128, BN)`` = 256 or 192 TMEM cols
-    <= 512) with five dedicated phase-tracked mbarriers and 1024-byte-aligned
-    SMEM:
+    Designed for **2 CTAs/SM occupancy** on Blackwell SM100/SM103 across ALL
+    supported geometries (``SMEM = 100 KiB`` non-seg / ``102 KiB`` seg <= 113 KiB,
+    ``TMEM <= 256 cols``, peak ``64`` fragment regs/thr -> ``~100 regs/thr <= 128``):
 
-    * **Single-pass fused path** when ``N in {64, 128}`` (``single_nt == True``,
-      e.g. Nemotron-3.5 ``H=64/128, P=64, G=8, N=128``): reads ``dY``, ``X``,
-      ``Dt``, and ``dA_cumsum`` **ONCE** per head instead of twice (cutting HBM
-      reads by ~2x), preloads ``C_sh`` once before ``for r``, keeps both
-      ``dC_g_acc`` and ``dB_g_acc`` in registers (eliminating per-head FP32
-      SMEM read-modify-writes), overlaps ``dY @ X^T`` with coalesced
-      ``PrevStates``/``dZ`` loads, overlaps ``dY @ PrevStates`` with the
-      lower-triangular ``exp2`` + bank-conflict-free swizzled ``acc_f32_sh``
-      accumulation, overlaps ``X @ dZ`` with a bank-conflict-free 256-thread
-      ``PrevStates * dZ`` dot product + 16-way parallel reduction, and stages
-      ``dC_g``/``dBp_g`` through SMEM for 128-byte coalesced stores (eliminating
-      TMEM ``32x32b`` row-strided global scatter stores).
-    * **Multi-``nt`` path** when ``N >= 256``: keeps ``dB_g_acc`` in registers
-      so swizzled ``acc_f32_sh`` stays intact across ``nt`` tiles (eliminating
-      in-place ``dCB_sh`` transpose round-trips), uses dual TMEM + separate
-      ``dZ_sh`` SMEM + 16-way parallel ``dS_inter`` reduction, and stages
-      BF16/FP16 ``dC_g``/``dBp_g`` stores through ``C_sh`` via ``T.copy``.
+    * **Phase 1 (Grouped lower-triangular ``dCB_sum``):** Splits ``dY @ X^T``
+      into two uniform ``(128, 64)`` back-to-back ``tcgen05.mma`` GEMMs
+      (reusing ``H_sh (64, 64)`` and ``dZ_sh (64, 64)`` for ``X[0:64]`` and
+      ``X[64:128]``). Accumulates the left half ``j in 0..63`` directly in
+      registers ``acc0_f (128, 64)`` (zero SMEM RMW!) and only the bottom-right
+      triangle ``i >= 64, j >= 64`` in 16 KiB swizzled ``acc_right_f32_sh (64, 64)``
+      (eliminating the 64 KiB ``acc_f32_sh (128, 128)`` buffer!), then writes
+      ``dCB_sh (128, 128)`` once (used with hardware ``transpose_A=True`` for
+      ``dB_intra = dCB^T @ C`` and ``transpose_A=False`` for ``dC_intra = dCB @ Bp``).
+    * **Phase 2 (TMEM-resident ``dB``/``dC`` accumulation + 128-bit ``T.copy``):**
+      - Pre-scales ``dY_sc = dY * decay_h`` and ``X_sc = X * scale_b`` in SMEM
+        so ``dB_inter`` accumulates directly into persistent TMEM accumulators
+        (``dB0_tmem``, ``dB1_tmem``) and ``dC_inter[:, 64:128]`` accumulates
+        directly into ``dC1_tmem`` with ``clear_accum=False`` after initializing
+        with ``dB_intra`` / ``dC_intra`` — eliminating per-head ``tcgen05.ld``
+        drains and cutting fragment registers by **3x** (``192 -> 64`` regs/thr).
+      - Uses 128-bit ``T.copy`` for ``PrevStates``/``dZ`` loads when
+        ``state_dtype == dtype``, overlaps ``H * dZ`` dot products with
+        ``tcgen05.mma``, and stages ``dC_g``/``dBp_g`` through SMEM for 128-byte
+        coalesced stores.
+      - Handles ``N == 128`` in a single Phase-2 pass over ``dY``/``X`` (256 TMEM
+        cols) and ``N == 64`` / ``N >= 192`` via ``for nt in T.serial(N // 64)``
+        (128 TMEM cols).
 
     Args:
         batch: Batch size ``B``.
@@ -6229,18 +6357,14 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
     repeat = H // G
     BP = 64
     BN = 64
-    if (N_ % 128) == 0:
-        BN = 128
-    bn_is_128 = BN == 128
     num_pt = P // BP
     num_nt = N_ // BN
-    single_pt = num_pt == 1
-    single_nt = num_nt == 1
+    is_n128 = N_ == 128
     s_aligned = (S % L) == 0
     t_per_row = eff_threads // BP
     cols_per_t = BN // t_per_row
     log2e = _LOG2E
-    exp_cap = _EXP_CLAMP_MAX
+    exp_cap_log2 = _EXP_CLAMP_MAX * _LOG2E
 
     if has_segment_ids:
 
@@ -6262,52 +6386,60 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
         ):
             with T.Kernel(NC, G, B, threads=eff_threads) as (cx, gx, bx):
                 tid = T.get_thread_binding(0)
+                p_idx = tid // t_per_row
+                n_base = (tid % t_per_row) * cols_per_t
 
-                # 2D SMEM tiles allocated FIRST (all exact 1024B multiples)
+                # 2D SMEM tiles allocated FIRST (all exact 1024B multiples; 96 KiB subtotal)
                 dCB_sh = T.alloc_shared((L, L), ts)
                 C_sh = T.alloc_shared((L, BN), ts)
                 A_lp_sh = T.alloc_shared((L, BP), ts)
-                X_lp_sh = T.alloc_shared((L, BP), ts)
                 H_sh = T.alloc_shared((BP, BN), ts)
                 dZ_sh = T.alloc_shared((BP, BN), ts)
-                acc_f32_sh = T.alloc_shared((L, L), accum)
+                acc_right_f32_sh = T.alloc_shared((64, 64), accum)
 
-                # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffers LAST:
-                # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_h, [3]=scale_b,
+                # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffers LAST (6 KiB -> 102 KiB total <= 113 KiB):
+                # aux_f32_sh: [0]=dA_cs_log2, [1]=dt, [2]=decay_h, [3]=scale_b,
                 #             [4]=dS_part_lo, [5]=dS_part_hi, [6]=ds1_tmp,
-                #             [7]=dS_warp, [8]=valid_f, [9]=first_run_f,
-                #             [10]=last_run_f, [11]=pad
-                # aux_i32_sh: [0]=seg, [1]=run_id, [2, 0]=last_run
-                aux_f32_sh = T.alloc_shared((12, L), accum)
-                aux_i32_sh = T.alloc_shared((4, L), "int32")
+                #             [7]=dS_warp, [8]=valid_f, [9]=first_run_f
+                # aux_i32_sh: [0]=seg (then [0, 0]=last_run), [1]=run_id
+                aux_f32_sh = T.alloc_shared((10, L), accum)
+                aux_i32_sh = T.alloc_shared((2, L), "int32")
 
-                # Dual uniform 128-row Blackwell TMEM accumulators (256 or 192 cols <= 512)
-                mat_tmem = T.alloc_tmem((L, L), accum)
-                inter_tmem = T.alloc_tmem((L, BN), accum)
+                # Uniform 128-row Blackwell TMEM accumulators (256 cols for N=128, 128 cols otherwise -> 2 CTAs/SM)
+                work_tmem = T.alloc_tmem((L, BN), accum)
+                dB0_tmem = T.alloc_tmem((L, BN), accum)
+                if is_n128:
+                    dB1_tmem = T.alloc_tmem((L, BN), accum)
+                    dC1_tmem = T.alloc_tmem((L, BN), accum)
+
                 mbar_dyx = T.alloc_barrier(1)
+                mbar_dyx1 = T.alloc_barrier(1)
                 mbar_dc_intra = T.alloc_barrier(1)
                 mbar_db_intra = T.alloc_barrier(1)
                 mbar_dc_inter = T.alloc_barrier(1)
+                if is_n128:
+                    mbar_dc1_inter = T.alloc_barrier(1)
                 mbar_db_inter = T.alloc_barrier(1)
                 p_dyx = T.alloc_var("int32")
                 p_dyx = 0
+                p_dyx1 = T.alloc_var("int32")
+                p_dyx1 = 0
                 p_dc_intra = T.alloc_var("int32")
                 p_dc_intra = 0
                 p_db_intra = T.alloc_var("int32")
                 p_db_intra = 0
                 p_dc_inter = T.alloc_var("int32")
                 p_dc_inter = 0
+                if is_n128:
+                    p_dc1_inter = T.alloc_var("int32")
+                    p_dc1_inter = 0
                 p_db_inter = T.alloc_var("int32")
                 p_db_inter = 0
 
-                # Register fragments (193 regs/thr at BN=128, threads=256 -> zero spill)
-                tile128_f = T.alloc_fragment((L, L), accum)
-                if not bn_is_128:
-                    tile_bn_f = T.alloc_fragment((L, BN), accum)
-                dC_g_acc = T.alloc_fragment((L, BN), accum)
-                dB_g_acc = T.alloc_fragment((L, BN), accum)
-                if not single_pt:
-                    ds1_acc_f = T.alloc_fragment((L,), accum)
+                # Compact register fragments (64 fragment regs/thr -> ~100 total regs/thr <= 128 -> 2 CTAs/SM)
+                acc0_f = T.alloc_fragment((L, BN), accum)
+                tile64_f = T.alloc_fragment((L, BN), accum)
+                ds1_acc_f = T.alloc_fragment((L,), accum)
                 ds1_row_f = T.alloc_fragment((L,), accum)
                 _head_ref = T.alloc_fragment((1,), accum)
                 _head_ref[0] = H
@@ -6326,6 +6458,9 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                 for l in T.Parallel(L):
                     t = cx * L + l
                     aux_i32_sh[0, l] = T.if_then_else(t < S, T.Cast("int32", SegIds[bx, T.min(t, S - 1)]), -1)
+                for i, j in T.Parallel(64, 64):
+                    acc_right_f32_sh[i, j] = 0.0
+                T.clear(acc0_f)
                 T.sync_threads()
 
                 if tid == 0:
@@ -6346,172 +6481,286 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                             aux_f32_sh[8, l] = 0.0
                             aux_f32_sh[9, l] = 0.0
                         aux_i32_sh[1, l] = cur_run
-                    aux_i32_sh[2, 0] = cur_run
+                    aux_i32_sh[0, 0] = cur_run
                 T.sync_threads()
 
-                last_run_v = aux_i32_sh[2, 0]
-                for l in T.Parallel(L):
-                    aux_f32_sh[10, l] = T.if_then_else(aux_i32_sh[1, l] == last_run_v, aux_f32_sh[8, l], 0.0)
-                for i, j in T.Parallel(L, L):
-                    acc_f32_sh[i, j] = 0.0
+                last_run_v = aux_i32_sh[0, 0]
 
-                if single_nt:
-                    # Fused single-pass: preload C_sh once, read dY/X/Dt/dA ONCE per head
-                    T.clear(dC_g_acc)
-                    T.clear(dB_g_acc)
-                    if s_aligned:
-                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:BN], C_sh)
-                    else:
-                        for l, n in T.Parallel(L, BN):
-                            t = cx * L + l
-                            if t < S:
-                                C_sh[l, n] = C[bx, t, gx, n]
-                            else:
-                                C_sh[l, n] = T.Cast(ts, 0.0)
+                # Phase 1: grouped lower-triangular dCB_sum = sum_r (dY_r @ X_r^T) * M_r * dt_r
+                for r in T.serial(repeat):
+                    hx = gx * repeat + r
+                    for l in T.Parallel(L):
+                        t = cx * L + l
+                        aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
+                        aux_f32_sh[1, l] = T.if_then_else(
+                            (t < S) & (aux_f32_sh[8, l] > 0.0),
+                            Dt[bx, T.min(t, S - 1), hx],
+                            0.0,
+                        )
                     T.sync_threads()
 
+                    for pt in T.serial(num_pt):
+                        if s_aligned:
+                            T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                            T.copy(X[bx, cx * L : cx * L + 64, hx, pt * BP : (pt + 1) * BP], H_sh)
+                            T.copy(X[bx, cx * L + 64 : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dZ_sh)
+                            T.sync_threads()
+                            for l, p in T.Parallel(L, BP):
+                                A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[8, l])
+                            for l, p in T.Parallel(64, BP):
+                                H_sh[l, p] = T.Cast(ts, T.Cast(accum, H_sh[l, p]) * aux_f32_sh[8, l])
+                                dZ_sh[l, p] = T.Cast(ts, T.Cast(accum, dZ_sh[l, p]) * aux_f32_sh[8, 64 + l])
+                        else:
+                            for l, p in T.Parallel(L, BP):
+                                t = cx * L + l
+                                if t < S:
+                                    A_lp_sh[l, p] = T.Cast(
+                                        ts, T.Cast(accum, dY[bx, t, hx, pt * BP + p]) * aux_f32_sh[8, l]
+                                    )
+                                else:
+                                    A_lp_sh[l, p] = T.Cast(ts, 0.0)
+                            for l, p in T.Parallel(64, BP):
+                                t0 = cx * L + l
+                                if t0 < S:
+                                    H_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t0, hx, pt * BP + p]) * aux_f32_sh[8, l])
+                                else:
+                                    H_sh[l, p] = T.Cast(ts, 0.0)
+                                t1 = cx * L + 64 + l
+                                if t1 < S:
+                                    dZ_sh[l, p] = T.Cast(
+                                        ts, T.Cast(accum, X[bx, t1, hx, pt * BP + p]) * aux_f32_sh[8, 64 + l]
+                                    )
+                                else:
+                                    dZ_sh[l, p] = T.Cast(ts, 0.0)
+                        T.sync_threads()
+
+                        T.tcgen05_gemm(
+                            A_lp_sh, H_sh, work_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0]
+                        )
+                        T.tcgen05_gemm(
+                            A_lp_sh, dZ_sh, dB0_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx1[0]
+                        )
+                        T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
+                        p_dyx = p_dyx ^ 1
+                        T.mbarrier_wait_parity(mbar_dyx1[0], p_dyx1)
+                        p_dyx1 = p_dyx1 ^ 1
+                        T.sync_threads()
+
+                    T.copy(work_tmem, tile64_f)
+                    for i, j in T.Parallel(L, 64):
+                        if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
+                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                            scale_ij = decay * aux_f32_sh[1, j] * aux_f32_sh[8, i] * aux_f32_sh[8, j]
+                            acc0_f[i, j] = acc0_f[i, j] + tile64_f[i, j] * scale_ij
+
+                    T.copy(dB0_tmem, tile64_f)
+                    for i, j in T.Parallel(L, 64):
+                        if (i >= 64 + j) & (aux_i32_sh[1, i] == aux_i32_sh[1, 64 + j]):
+                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, 64 + j], exp_cap_log2))
+                            scale_ij = decay * aux_f32_sh[1, 64 + j] * aux_f32_sh[8, i] * aux_f32_sh[8, 64 + j]
+                            acc_right_f32_sh[i - 64, (j + (i - 64)) % 64] = (
+                                acc_right_f32_sh[i - 64, (j + (i - 64)) % 64] + tile64_f[i, j] * scale_ij
+                            )
+                    T.sync_threads()
+
+                # Materialize dCB_sh (128, 128) once for both dB_intra (transpose_A=True) and dC_intra
+                for i, j in T.Parallel(L, 64):
+                    dCB_sh[i, j] = T.Cast(ts, acc0_f[i, j])
+                for i, j in T.Parallel(L, 64):
+                    if i >= 64 + j:
+                        dCB_sh[i, 64 + j] = T.Cast(ts, acc_right_f32_sh[i - 64, (j + (i - 64)) % 64])
+                    else:
+                        dCB_sh[i, 64 + j] = T.Cast(ts, 0.0)
+                T.sync_threads()
+
+                if is_n128:
+                    # Initialize TMEM/reg accumulators with intra-chunk GEMMs (inside T.serial(1) for runtime phase)
+                    for _ep in T.serial(1):
+                        if s_aligned:
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                        T.sync_threads()
+                        T.tcgen05_gemm(dCB_sh, C_sh, dB0_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
+                        T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
+                        p_db_intra = p_db_intra ^ 1
+                        T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0))
+                        T.sync_threads()
+                        T.tcgen05_gemm(dCB_sh, C_sh, dB1_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
+                        T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
+                        p_db_intra = p_db_intra ^ 1
+                        T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, Bp[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                        T.sync_threads()
+                        T.tcgen05_gemm(dCB_sh, C_sh, work_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                        T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                        p_dc_intra = p_dc_intra ^ 1
+                        T.sync_threads()
+                        T.copy(work_tmem, acc0_f)
+
+                        if s_aligned:
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, Bp[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0))
+                        T.sync_threads()
+                        T.tcgen05_gemm(dCB_sh, C_sh, dC1_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                        T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                        p_dc_intra = p_dc_intra ^ 1
+                        T.sync_threads()
+
+                    # Phase 2 (N == 128): single pass over dY/X, accumulating dB0/dB1/dC1 directly in TMEM
                     for r in T.serial(repeat):
                         hx = gx * repeat + r
                         for l in T.Parallel(L):
                             t = cx * L + l
-                            aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
+                            aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
                             aux_f32_sh[1, l] = T.if_then_else(
-                                (t < S) & (aux_i32_sh[0, l] >= 0),
+                                (t < S) & (aux_f32_sh[8, l] > 0.0),
                                 Dt[bx, T.min(t, S - 1), hx],
                                 0.0,
                             )
                         T.sync_threads()
                         dA_end = aux_f32_sh[0, L - 1]
                         for l in T.Parallel(L):
-                            aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap) * log2e) * aux_f32_sh[9, l]
+                            lr_f = T.if_then_else(aux_i32_sh[1, l] == last_run_v, aux_f32_sh[8, l], 0.0)
+                            aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap_log2)) * aux_f32_sh[9, l]
                             aux_f32_sh[3, l] = (
-                                aux_f32_sh[1, l]
-                                * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap) * log2e)
-                                * aux_f32_sh[10, l]
+                                aux_f32_sh[1, l] * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap_log2)) * lr_f
                             )
                         T.sync_threads()
 
                         ds_dot_acc = 0.0
-                        if not single_pt:
-                            T.clear(ds1_acc_f)
+                        T.clear(ds1_acc_f)
                         for pt in T.serial(num_pt):
                             if s_aligned:
                                 T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
-                                T.sync_threads()
-                                for l, p in T.Parallel(L, BP):
-                                    vf = aux_f32_sh[8, l]
-                                    A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * vf)
-                                    X_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, X_lp_sh[l, p]) * vf)
+                                T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
                             else:
                                 for l, p in T.Parallel(L, BP):
                                     t = cx * L + l
-                                    if t < S:
-                                        vf = aux_f32_sh[8, l]
-                                        A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, dY[bx, t, hx, pt * BP + p]) * vf)
-                                        X_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t, hx, pt * BP + p]) * vf)
-                                    else:
-                                        A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                        X_lp_sh[l, p] = T.Cast(ts, 0.0)
-                            T.sync_threads()
-
-                            # GEMM A: dY @ X^T -> mat_tmem, overlapped with coalesced PrevStates/dZ loads
-                            T.tcgen05_gemm(
-                                A_lp_sh,
-                                X_lp_sh,
-                                mat_tmem,
-                                transpose_B=True,
-                                clear_accum=(pt == 0),
-                                mbar=mbar_dyx[0],
-                            )
-                            for p, n in T.Parallel(BP, BN):
-                                if state_matches_ts:
-                                    H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, n]
-                                    dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, n]
-                                else:
+                                    A_lp_sh[l, p] = T.if_then_else(
+                                        t < S, dY[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                    )
+                                for l, n in T.Parallel(L, 64):
+                                    t = cx * L + l
+                                    C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                            if state_matches_ts:
+                                T.copy(PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:64], H_sh)
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:64], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, 64):
                                     H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, n])
                                     dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, n])
                             T.sync_threads()
-
-                            # GEMM B: dY @ PrevStates -> inter_tmem, overlapped with mat_tmem exp2 + acc_f32_sh
-                            T.tcgen05_gemm(A_lp_sh, H_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
-                            T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                            p_dyx = p_dyx ^ 1
-                            if single_pt:
-                                T.copy(mat_tmem, tile128_f)
-                                for i, j in T.Parallel(L, L):
-                                    if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
-                                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                        scale_ij = decay * aux_f32_sh[1, j] * aux_f32_sh[8, i] * aux_f32_sh[8, j]
-                                        acc_f32_sh[i, (j + i) % L] = (
-                                            acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * scale_ij
-                                        )
-                            else:
-                                if pt == num_pt - 1:
-                                    T.copy(mat_tmem, tile128_f)
-                                    for i, j in T.Parallel(L, L):
-                                        if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
-                                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                            scale_ij = decay * aux_f32_sh[1, j] * aux_f32_sh[8, i] * aux_f32_sh[8, j]
-                                            acc_f32_sh[i, (j + i) % L] = (
-                                                acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * scale_ij
-                                            )
-
-                            T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
-                            p_dc_inter = p_dc_inter ^ 1
-                            if bn_is_128:
-                                T.copy(inter_tmem, tile128_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dc_v = tile128_f[l, n] * aux_f32_sh[2, l]
-                                    dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                    tile128_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                T.reduce_sum(tile128_f, ds1_row_f, dim=1, clear=True)
-                            else:
-                                T.copy(inter_tmem, tile_bn_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dc_v = tile_bn_f[l, n] * aux_f32_sh[2, l]
-                                    dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                    tile_bn_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                T.reduce_sum(tile_bn_f, ds1_row_f, dim=1, clear=True)
-
-                            if single_pt:
-                                for l in T.Parallel(L):
-                                    aux_f32_sh[6, l] = ds1_row_f[l]
-                            else:
-                                for l in T.Parallel(L):
-                                    ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
-                            # All threads must finish reading inter_tmem before GEMM C overwrites it
+                            for l, p in T.Parallel(L, BP):
+                                A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[2, l])
                             T.sync_threads()
 
-                            # GEMM C: X @ dZ -> inter_tmem, overlapped with bank-conflict-free H_sh * dZ_sh dot
-                            T.tcgen05_gemm(X_lp_sh, dZ_sh, inter_tmem, clear_accum=True, mbar=mbar_db_inter[0])
-                            p_idx = tid // t_per_row
-                            n_base = (tid % t_per_row) * cols_per_t
+                            # GEMM B0: (dY * decay_h) @ H0 -> work_tmem overlapped with H0 * dZ0 dot
+                            T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
+                            for k_i in T.serial(cols_per_t):
+                                ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
+                                    accum, dZ_sh[p_idx, n_base + k_i]
+                                )
+                            T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                            p_dc_inter = p_dc_inter ^ 1
+                            T.sync_threads()
+
+                            T.copy(work_tmem, tile64_f)
+                            for l, n in T.Parallel(L, 64):
+                                dc_v = tile64_f[l, n]
+                                acc0_f[l, n] = acc0_f[l, n] + dc_v
+                                tile64_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
+                            T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                            for l in T.Parallel(L):
+                                ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                            T.sync_threads()
+
+                            if s_aligned:
+                                T.copy(C[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                            else:
+                                for l, n in T.Parallel(L, 64):
+                                    t = cx * L + l
+                                    C_sh[l, n] = T.if_then_else(
+                                        t < S, C[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0)
+                                    )
+                            if state_matches_ts:
+                                T.copy(PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, 64:128], H_sh)
+                            else:
+                                for p, n in T.Parallel(BP, 64):
+                                    H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, 64 + n])
+                            T.sync_threads()
+
+                            # GEMM B1a + B1b back-to-back: work_tmem (for ds1_1) & persistent dC1_tmem
+                            T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
+                            T.tcgen05_gemm(A_lp_sh, H_sh, dC1_tmem, clear_accum=False, mbar=mbar_dc1_inter[0])
+                            T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                            p_dc_inter = p_dc_inter ^ 1
+                            T.mbarrier_wait_parity(mbar_dc1_inter[0], p_dc1_inter)
+                            p_dc1_inter = p_dc1_inter ^ 1
+                            T.sync_threads()
+
+                            T.copy(work_tmem, tile64_f)
+                            for l, n in T.Parallel(L, 64):
+                                tile64_f[l, n] = tile64_f[l, n] * T.Cast(accum, C_sh[l, n])
+                            T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                            for l in T.Parallel(L):
+                                ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                            if s_aligned:
+                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                            else:
+                                for l, p in T.Parallel(L, BP):
+                                    t = cx * L + l
+                                    A_lp_sh[l, p] = T.if_then_else(
+                                        t < S, X[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                    )
+                            T.sync_threads()
+                            for l, p in T.Parallel(L, BP):
+                                A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[3, l])
+                            T.sync_threads()
+
+                            # GEMM C0: (X * scale_b) @ dZ0 -> persistent dB0_tmem
+                            T.tcgen05_gemm(A_lp_sh, dZ_sh, dB0_tmem, clear_accum=False, mbar=mbar_db_inter[0])
+                            T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
+                            p_db_inter = p_db_inter ^ 1
+                            T.sync_threads()
+
+                            if state_matches_ts:
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 64:128], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, 64):
+                                    dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, 64 + n])
+                            T.sync_threads()
+
+                            # GEMM C1: (X * scale_b) @ dZ1 -> persistent dB1_tmem overlapped with H1 * dZ1 dot
+                            T.tcgen05_gemm(A_lp_sh, dZ_sh, dB1_tmem, clear_accum=False, mbar=mbar_db_inter[0])
                             for k_i in T.serial(cols_per_t):
                                 ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
                                     accum, dZ_sh[p_idx, n_base + k_i]
                                 )
                             T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
                             p_db_inter = p_db_inter ^ 1
-                            if bn_is_128:
-                                T.copy(inter_tmem, tile128_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n] * aux_f32_sh[3, l]
-                            else:
-                                T.copy(inter_tmem, tile_bn_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n] * aux_f32_sh[3, l]
                             T.sync_threads()
 
-                        if not single_pt:
-                            for l in T.Parallel(L):
-                                aux_f32_sh[6, l] = ds1_acc_f[l]
-                            T.sync_threads()
-                        for l_r in T.serial(T.ceildiv(L, eff_threads)):
-                            l_idx = l_r * eff_threads + tid
-                            if l_idx < L:
-                                ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
-
+                        for l in T.Parallel(L):
+                            aux_f32_sh[6, l] = ds1_acc_f[l]
                         if eff_threads == 256:
                             if tid < 128:
                                 aux_f32_sh[4, tid] = ds_dot_acc
@@ -6521,6 +6770,10 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                             aux_f32_sh[4, tid] = ds_dot_acc
                             aux_f32_sh[5, tid] = 0.0
                         T.sync_threads()
+                        for l_r in T.serial(T.ceildiv(L, eff_threads)):
+                            l_idx = l_r * eff_threads + tid
+                            if l_idx < L:
+                                ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
                         if tid < 16:
                             ds_p = 0.0
                             for k8 in T.serial(8):
@@ -6533,305 +6786,265 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                             for k16 in T.serial(16):
                                 dS_total = dS_total + aux_f32_sh[7, k16]
                             pass_thru_f = T.if_then_else(last_run_v == 0, 1.0, 0.0)
-                            dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap) * log2e) * pass_thru_f
+                            dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap_log2)) * pass_thru_f
                             dS_inter[bx, hx, cx] = dS_scaled
                         T.sync_threads()
 
-                    # Intra-chunk GEMMs (inside T.serial(num_nt) to keep runtime phase-tracked mbarriers)
-                    for _nt in T.serial(num_nt):
-                        # C_sh already holds C; run dB_intra = dCB^T @ C first
-                        for i, j in T.Parallel(L, L):
-                            dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[j, (i + j) % L])
+                    # Coalesced SMEM-staged stores for dC_g[0:64], dC_g[64:128], dBp_g[0:64], dBp_g[64:128]
+                    if bc_matches_ts:
+                        for l, n in T.Parallel(L, 64):
+                            C_sh[l, n] = T.Cast(ts, acc0_f[l, n])
                         T.sync_threads()
-
-                        T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_db_intra[0])
-                        T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
-                        p_db_intra = p_db_intra ^ 1
-                        if bn_is_128:
-                            T.copy(inter_tmem, tile128_f)
-                            for l, n in T.Parallel(L, BN):
-                                dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n]
-                        else:
-                            T.copy(inter_tmem, tile_bn_f)
-                            for l, n in T.Parallel(L, BN):
-                                dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n]
-                        T.sync_threads()
-
-                        # Load Bp into C_sh and non-transposed dCB into dCB_sh; run dC_intra = dCB @ Bp
                         if s_aligned:
-                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:BN], C_sh)
+                            T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 0:64])
                         else:
-                            for l, n in T.Parallel(L, BN):
+                            for l, n in T.Parallel(L, 64):
                                 t = cx * L + l
                                 if t < S:
-                                    C_sh[l, n] = Bp[bx, t, gx, n]
-                                else:
-                                    C_sh[l, n] = T.Cast(ts, 0.0)
-                        for i, j in T.Parallel(L, L):
-                            dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[i, (j + i) % L])
+                                    dC_g[bx, t, gx, n] = C_sh[l, n]
                         T.sync_threads()
 
-                        T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
-                        T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
-                        p_dc_intra = p_dc_intra ^ 1
-                        if bn_is_128:
-                            T.copy(inter_tmem, tile128_f)
-                            for l, n in T.Parallel(L, BN):
-                                dC_g_acc[l, n] = dC_g_acc[l, n] + tile128_f[l, n]
+                        T.copy(dC1_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                        T.sync_threads()
+                        if s_aligned:
+                            T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 64:128])
                         else:
-                            T.copy(inter_tmem, tile_bn_f)
-                            for l, n in T.Parallel(L, BN):
-                                dC_g_acc[l, n] = dC_g_acc[l, n] + tile_bn_f[l, n]
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                if t < S:
+                                    dC_g[bx, t, gx, 64 + n] = C_sh[l, n]
                         T.sync_threads()
 
-                        # Stage through SMEM for 128-byte coalesced global stores
-                        if bc_matches_ts:
-                            for l, n in T.Parallel(L, BN):
-                                C_sh[l, n] = T.Cast(ts, dC_g_acc[l, n])
-                            T.sync_threads()
-                            if s_aligned:
-                                T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 0:BN])
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dC_g[bx, t, gx, n] = C_sh[l, n]
-                            T.sync_threads()
-                            for l, n in T.Parallel(L, BN):
-                                C_sh[l, n] = T.Cast(ts, dB_g_acc[l, n])
-                            T.sync_threads()
-                            if s_aligned:
-                                T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 0:BN])
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dBp_g[bx, t, gx, n] = C_sh[l, n]
+                        T.copy(dB0_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                        T.sync_threads()
+                        if s_aligned:
+                            T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 0:64])
                         else:
-                            for l, n in T.Parallel(L, BN):
-                                acc_f32_sh[l, (n + l) % L] = dC_g_acc[l, n]
-                            T.sync_threads()
-                            if s_aligned:
-                                for l, n in T.Parallel(L, BN):
-                                    dC_g[bx, cx * L + l, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                            T.sync_threads()
-                            for l, n in T.Parallel(L, BN):
-                                acc_f32_sh[l, (n + l) % L] = dB_g_acc[l, n]
-                            T.sync_threads()
-                            if s_aligned:
-                                for l, n in T.Parallel(L, BN):
-                                    dBp_g[bx, cx * L + l, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                if t < S:
+                                    dBp_g[bx, t, gx, n] = C_sh[l, n]
                         T.sync_threads()
-                else:
-                    T.sync_threads()
 
-                    # Phase 1: single-pass full (128, 128) dCB_sum = sum_r (dY_r @ X_r^T) * M_r * dt_r
-                    for r in T.serial(repeat):
-                        hx = gx * repeat + r
-                        for l in T.Parallel(L):
+                        T.copy(dB1_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                        T.sync_threads()
+                        if s_aligned:
+                            T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 64:128])
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                if t < S:
+                                    dBp_g[bx, t, gx, 64 + n] = C_sh[l, n]
+                    else:
+                        # Stage FP32 outputs in two 64-row halves through dead acc_right_f32_sh (64, 64)
+                        for l, n in T.Parallel(L, 64):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = acc0_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
                             t = cx * L + l
-                            aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
-                            aux_f32_sh[1, l] = T.if_then_else(
-                                (t < S) & (aux_i32_sh[0, l] >= 0),
-                                Dt[bx, T.min(t, S - 1), hx],
-                                0.0,
-                            )
+                            if t < S:
+                                dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, 64):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = acc0_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                         T.sync_threads()
 
-                        for pt in T.serial(num_pt):
-                            if s_aligned:
-                                T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
-                                T.sync_threads()
-                                for l, p in T.Parallel(L, BP):
-                                    vf = aux_f32_sh[8, l]
-                                    A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * vf)
-                                    X_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, X_lp_sh[l, p]) * vf)
-                            else:
-                                for l, p in T.Parallel(L, BP):
-                                    t = cx * L + l
-                                    if t < S:
-                                        vf = aux_f32_sh[8, l]
-                                        A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, dY[bx, t, hx, pt * BP + p]) * vf)
-                                        X_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t, hx, pt * BP + p]) * vf)
-                                    else:
-                                        A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                        X_lp_sh[l, p] = T.Cast(ts, 0.0)
-                            T.sync_threads()
-                            T.tcgen05_gemm(
-                                A_lp_sh,
-                                X_lp_sh,
-                                mat_tmem,
-                                transpose_B=True,
-                                clear_accum=(pt == 0),
-                                mbar=mbar_dyx[0],
-                            )
-                            T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                            p_dyx = p_dyx ^ 1
-                            if not single_pt:
-                                T.sync_threads()
-
-                        T.copy(mat_tmem, tile128_f)
-                        for i, j in T.Parallel(L, L):
-                            if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
-                                decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                scale_ij = decay * aux_f32_sh[1, j] * aux_f32_sh[8, i] * aux_f32_sh[8, j]
-                                acc_f32_sh[i, (j + i) % L] = acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * scale_ij
+                        T.copy(dC1_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dC_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, 64):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dC_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                         T.sync_threads()
 
-                    # Phase 2: outer nt, dB_g_acc in registers so swizzled acc_f32_sh stays intact
+                        T.copy(dB0_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, 64):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+
+                        T.copy(dB1_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dBp_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, 64):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, 64):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dBp_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                else:
+                    # General N != 128 path (N == 64 or N >= 192): outer nt over BN=64 tiles (128 TMEM cols)
                     for nt in T.serial(num_nt):
-                        for i, j in T.Parallel(L, L):
-                            dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[i, (j + i) % L])
-                        if s_aligned:
-                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    C_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
-                                else:
-                                    C_sh[l, n] = T.Cast(ts, 0.0)
-                        T.sync_threads()
-
-                        T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
-                        T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
-                        p_dc_intra = p_dc_intra ^ 1
-                        T.copy(inter_tmem, dC_g_acc)
-                        T.sync_threads()
-
                         if s_aligned:
                             T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
                         else:
                             for l, n in T.Parallel(L, BN):
                                 t = cx * L + l
-                                if t < S:
-                                    C_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                else:
-                                    C_sh[l, n] = T.Cast(ts, 0.0)
-                        for i, j in T.Parallel(L, L):
-                            dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[j, (i + j) % L])
+                                C_sh[l, n] = T.if_then_else(
+                                    t < S, C[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0)
+                                )
                         T.sync_threads()
-
-                        T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_db_intra[0])
+                        T.tcgen05_gemm(dCB_sh, C_sh, dB0_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
                         T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
                         p_db_intra = p_db_intra ^ 1
-                        T.copy(inter_tmem, dB_g_acc)
+                        T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, BN):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(
+                                    t < S, Bp[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0)
+                                )
+                        T.sync_threads()
+                        T.tcgen05_gemm(dCB_sh, C_sh, work_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                        T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                        p_dc_intra = p_dc_intra ^ 1
+                        T.sync_threads()
+                        T.copy(work_tmem, acc0_f)
+
+                        # Keep C[:, nt*BN:(nt+1)*BN] resident in C_sh across all repeat heads
+                        if s_aligned:
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, BN):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(
+                                    t < S, C[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0)
+                                )
                         T.sync_threads()
 
                         for r in T.serial(repeat):
                             hx = gx * repeat + r
                             for l in T.Parallel(L):
                                 t = cx * L + l
-                                aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
+                                aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
                                 aux_f32_sh[1, l] = T.if_then_else(
-                                    (t < S) & (aux_i32_sh[0, l] >= 0),
+                                    (t < S) & (aux_f32_sh[8, l] > 0.0),
                                     Dt[bx, T.min(t, S - 1), hx],
                                     0.0,
                                 )
                             T.sync_threads()
                             dA_end = aux_f32_sh[0, L - 1]
                             for l in T.Parallel(L):
-                                aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap) * log2e) * aux_f32_sh[9, l]
+                                lr_f = T.if_then_else(aux_i32_sh[1, l] == last_run_v, aux_f32_sh[8, l], 0.0)
+                                aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap_log2)) * aux_f32_sh[9, l]
                                 aux_f32_sh[3, l] = (
-                                    aux_f32_sh[1, l]
-                                    * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap) * log2e)
-                                    * aux_f32_sh[10, l]
+                                    aux_f32_sh[1, l] * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap_log2)) * lr_f
                                 )
                             T.sync_threads()
 
                             ds_dot_acc = 0.0
-                            if not single_pt:
-                                T.clear(ds1_acc_f)
+                            T.clear(ds1_acc_f)
                             for pt in T.serial(num_pt):
-                                for p, n in T.Parallel(BP, BN):
-                                    if state_matches_ts:
-                                        H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                        dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                    else:
-                                        H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
-                                        dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
                                 if s_aligned:
                                     T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                                    T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
                                 else:
                                     for l, p in T.Parallel(L, BP):
                                         t = cx * L + l
-                                        if t < S:
-                                            A_lp_sh[l, p] = dY[bx, t, hx, pt * BP + p]
-                                            X_lp_sh[l, p] = X[bx, t, hx, pt * BP + p]
-                                        else:
-                                            A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                            X_lp_sh[l, p] = T.Cast(ts, 0.0)
+                                        A_lp_sh[l, p] = T.if_then_else(
+                                            t < S, dY[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                        )
+                                if state_matches_ts:
+                                    T.copy(
+                                        PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], H_sh
+                                    )
+                                    T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], dZ_sh)
+                                else:
+                                    for p, n in T.Parallel(BP, BN):
+                                        H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
+                                        dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
+                                T.sync_threads()
+                                for l, p in T.Parallel(L, BP):
+                                    A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[2, l])
                                 T.sync_threads()
 
-                                T.tcgen05_gemm(A_lp_sh, H_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
-                                T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
-                                p_dc_inter = p_dc_inter ^ 1
-                                if bn_is_128:
-                                    T.copy(inter_tmem, tile128_f)
-                                    for l, n in T.Parallel(L, BN):
-                                        dc_v = tile128_f[l, n] * aux_f32_sh[2, l]
-                                        dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                        tile128_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                    T.reduce_sum(tile128_f, ds1_row_f, dim=1, clear=True)
-                                else:
-                                    T.copy(inter_tmem, tile_bn_f)
-                                    for l, n in T.Parallel(L, BN):
-                                        dc_v = tile_bn_f[l, n] * aux_f32_sh[2, l]
-                                        dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                        tile_bn_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                    T.reduce_sum(tile_bn_f, ds1_row_f, dim=1, clear=True)
-
-                                if single_pt:
-                                    for l in T.Parallel(L):
-                                        aux_f32_sh[6, l] = ds1_row_f[l]
-                                else:
-                                    for l in T.Parallel(L):
-                                        ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
-                                T.sync_threads()
-
-                                T.tcgen05_gemm(X_lp_sh, dZ_sh, inter_tmem, clear_accum=True, mbar=mbar_db_inter[0])
-                                p_idx = tid // t_per_row
-                                n_base = (tid % t_per_row) * cols_per_t
+                                T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
                                 for k_i in T.serial(cols_per_t):
                                     ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
                                         accum, dZ_sh[p_idx, n_base + k_i]
                                     )
+                                T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                                p_dc_inter = p_dc_inter ^ 1
+                                T.sync_threads()
+
+                                T.copy(work_tmem, tile64_f)
+                                for l, n in T.Parallel(L, BN):
+                                    dc_v = tile64_f[l, n]
+                                    acc0_f[l, n] = acc0_f[l, n] + dc_v
+                                    tile64_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
+                                T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                                for l in T.Parallel(L):
+                                    ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                                if s_aligned:
+                                    T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                                else:
+                                    for l, p in T.Parallel(L, BP):
+                                        t = cx * L + l
+                                        A_lp_sh[l, p] = T.if_then_else(
+                                            t < S, X[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                        )
+                                T.sync_threads()
+                                for l, p in T.Parallel(L, BP):
+                                    A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[3, l])
+                                T.sync_threads()
+
+                                T.tcgen05_gemm(A_lp_sh, dZ_sh, dB0_tmem, clear_accum=False, mbar=mbar_db_inter[0])
                                 T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
                                 p_db_inter = p_db_inter ^ 1
-                                if bn_is_128:
-                                    T.copy(inter_tmem, tile128_f)
-                                    for l, n in T.Parallel(L, BN):
-                                        dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n] * aux_f32_sh[3, l]
-                                else:
-                                    T.copy(inter_tmem, tile_bn_f)
-                                    for l, n in T.Parallel(L, BN):
-                                        dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n] * aux_f32_sh[3, l]
                                 T.sync_threads()
 
-                            if not single_pt:
-                                for l in T.Parallel(L):
-                                    aux_f32_sh[6, l] = ds1_acc_f[l]
-                                T.sync_threads()
-                            for l_r in T.serial(T.ceildiv(L, eff_threads)):
-                                l_idx = l_r * eff_threads + tid
-                                if l_idx < L:
-                                    if nt == 0:
-                                        ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
-                                    else:
-                                        ds1_out[bx, hx, cx, l_idx] = ds1_out[bx, hx, cx, l_idx] + aux_f32_sh[6, l_idx]
-
+                            for l in T.Parallel(L):
+                                aux_f32_sh[6, l] = ds1_acc_f[l]
                             if eff_threads == 256:
                                 if tid < 128:
                                     aux_f32_sh[4, tid] = ds_dot_acc
@@ -6841,6 +7054,13 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                 aux_f32_sh[4, tid] = ds_dot_acc
                                 aux_f32_sh[5, tid] = 0.0
                             T.sync_threads()
+                            for l_r in T.serial(T.ceildiv(L, eff_threads)):
+                                l_idx = l_r * eff_threads + tid
+                                if l_idx < L:
+                                    if nt == 0:
+                                        ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
+                                    else:
+                                        ds1_out[bx, hx, cx, l_idx] = ds1_out[bx, hx, cx, l_idx] + aux_f32_sh[6, l_idx]
                             if tid < 16:
                                 ds_p = 0.0
                                 for k8 in T.serial(8):
@@ -6853,7 +7073,7 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                 for k16 in T.serial(16):
                                     dS_total = dS_total + aux_f32_sh[7, k16]
                                 pass_thru_f = T.if_then_else(last_run_v == 0, 1.0, 0.0)
-                                dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap) * log2e) * pass_thru_f
+                                dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap_log2)) * pass_thru_f
                                 if nt == 0:
                                     dS_inter[bx, hx, cx] = dS_scaled
                                 else:
@@ -6862,7 +7082,7 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
 
                         if bc_matches_ts:
                             for l, n in T.Parallel(L, BN):
-                                C_sh[l, n] = T.Cast(ts, dC_g_acc[l, n])
+                                C_sh[l, n] = T.Cast(ts, acc0_f[l, n])
                             T.sync_threads()
                             if s_aligned:
                                 T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN])
@@ -6872,8 +7092,9 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                     if t < S:
                                         dC_g[bx, t, gx, nt * BN + n] = C_sh[l, n]
                             T.sync_threads()
+                            T.copy(dB0_tmem, tile64_f)
                             for l, n in T.Parallel(L, BN):
-                                C_sh[l, n] = T.Cast(ts, dB_g_acc[l, n])
+                                C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
                             T.sync_threads()
                             if s_aligned:
                                 T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN])
@@ -6883,16 +7104,42 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                     if t < S:
                                         dBp_g[bx, t, gx, nt * BN + n] = C_sh[l, n]
                         else:
-                            if s_aligned:
-                                for l, n in T.Parallel(L, BN):
-                                    dC_g[bx, cx * L + l, gx, nt * BN + n] = T.Cast(ts_bc, dC_g_acc[l, n])
-                                    dBp_g[bx, cx * L + l, gx, nt * BN + n] = T.Cast(ts_bc, dB_g_acc[l, n])
-                            else:
-                                for l, n in T.Parallel(L, BN):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, dC_g_acc[l, n])
-                                        dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, dB_g_acc[l, n])
+                            for l, n in T.Parallel(L, BN):
+                                if l < 64:
+                                    acc_right_f32_sh[l, (n + l) % 64] = acc0_f[l, n]
+                            T.sync_threads()
+                            for l, n in T.Parallel(64, BN):
+                                t = cx * L + l
+                                if t < S:
+                                    dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                            T.sync_threads()
+                            for l, n in T.Parallel(L, BN):
+                                if l >= 64:
+                                    acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = acc0_f[l, n]
+                            T.sync_threads()
+                            for l, n in T.Parallel(64, BN):
+                                t = cx * L + 64 + l
+                                if t < S:
+                                    dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                            T.sync_threads()
+                            T.copy(dB0_tmem, tile64_f)
+                            for l, n in T.Parallel(L, BN):
+                                if l < 64:
+                                    acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                            T.sync_threads()
+                            for l, n in T.Parallel(64, BN):
+                                t = cx * L + l
+                                if t < S:
+                                    dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                            T.sync_threads()
+                            for l, n in T.Parallel(L, BN):
+                                if l >= 64:
+                                    acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                            T.sync_threads()
+                            for l, n in T.Parallel(64, BN):
+                                t = cx * L + 64 + l
+                                if t < S:
+                                    dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                         T.sync_threads()
 
         return ssm2_chunk_bwd_db_dc_sm100_tmem_seg
@@ -6914,48 +7161,57 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
     ):
         with T.Kernel(NC, G, B, threads=eff_threads) as (cx, gx, bx):
             tid = T.get_thread_binding(0)
+            p_idx = tid // t_per_row
+            n_base = (tid % t_per_row) * cols_per_t
 
-            # 2D SMEM tiles allocated FIRST (all exact 1024B multiples)
+            # 2D SMEM tiles allocated FIRST (all exact 1024B multiples; 96 KiB subtotal)
             dCB_sh = T.alloc_shared((L, L), ts)
             C_sh = T.alloc_shared((L, BN), ts)
             A_lp_sh = T.alloc_shared((L, BP), ts)
-            X_lp_sh = T.alloc_shared((L, BP), ts)
             H_sh = T.alloc_shared((BP, BN), ts)
             dZ_sh = T.alloc_shared((BP, BN), ts)
-            acc_f32_sh = T.alloc_shared((L, L), accum)
+            acc_right_f32_sh = T.alloc_shared((64, 64), accum)
 
-            # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffer LAST:
-            # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_h, [3]=scale_b,
+            # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffer LAST (4 KiB -> 100 KiB total <= 113 KiB):
+            # aux_f32_sh: [0]=dA_cs_log2, [1]=dt, [2]=decay_h, [3]=scale_b,
             #             [4]=dS_part_lo, [5]=dS_part_hi, [6]=ds1_tmp, [7]=dS_warp
             aux_f32_sh = T.alloc_shared((8, L), accum)
 
-            # Dual uniform 128-row Blackwell TMEM accumulators (256 or 192 cols <= 512)
-            mat_tmem = T.alloc_tmem((L, L), accum)
-            inter_tmem = T.alloc_tmem((L, BN), accum)
+            # Uniform 128-row Blackwell TMEM accumulators (256 cols for N=128, 128 cols otherwise -> 2 CTAs/SM)
+            work_tmem = T.alloc_tmem((L, BN), accum)
+            dB0_tmem = T.alloc_tmem((L, BN), accum)
+            if is_n128:
+                dB1_tmem = T.alloc_tmem((L, BN), accum)
+                dC1_tmem = T.alloc_tmem((L, BN), accum)
+
             mbar_dyx = T.alloc_barrier(1)
+            mbar_dyx1 = T.alloc_barrier(1)
             mbar_dc_intra = T.alloc_barrier(1)
             mbar_db_intra = T.alloc_barrier(1)
             mbar_dc_inter = T.alloc_barrier(1)
+            if is_n128:
+                mbar_dc1_inter = T.alloc_barrier(1)
             mbar_db_inter = T.alloc_barrier(1)
             p_dyx = T.alloc_var("int32")
             p_dyx = 0
+            p_dyx1 = T.alloc_var("int32")
+            p_dyx1 = 0
             p_dc_intra = T.alloc_var("int32")
             p_dc_intra = 0
             p_db_intra = T.alloc_var("int32")
             p_db_intra = 0
             p_dc_inter = T.alloc_var("int32")
             p_dc_inter = 0
+            if is_n128:
+                p_dc1_inter = T.alloc_var("int32")
+                p_dc1_inter = 0
             p_db_inter = T.alloc_var("int32")
             p_db_inter = 0
 
-            # Register fragments (193 regs/thr at BN=128, threads=256 -> zero spill)
-            tile128_f = T.alloc_fragment((L, L), accum)
-            if not bn_is_128:
-                tile_bn_f = T.alloc_fragment((L, BN), accum)
-            dC_g_acc = T.alloc_fragment((L, BN), accum)
-            dB_g_acc = T.alloc_fragment((L, BN), accum)
-            if not single_pt:
-                ds1_acc_f = T.alloc_fragment((L,), accum)
+            # Compact register fragments (64 fragment regs/thr -> ~100 total regs/thr <= 128 -> 2 CTAs/SM)
+            acc0_f = T.alloc_fragment((L, BN), accum)
+            tile64_f = T.alloc_fragment((L, BN), accum)
+            ds1_acc_f = T.alloc_fragment((L,), accum)
             ds1_row_f = T.alloc_fragment((L,), accum)
             _head_ref = T.alloc_fragment((1,), accum)
             _head_ref[0] = H
@@ -6966,150 +7222,255 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
             dS_total = T.alloc_var("float32")
             dS_scaled = T.alloc_var("float32")
 
-            for i, j in T.Parallel(L, L):
-                acc_f32_sh[i, j] = 0.0
+            for i, j in T.Parallel(64, 64):
+                acc_right_f32_sh[i, j] = 0.0
+            T.clear(acc0_f)
+            T.sync_threads()
 
-            if single_nt:
-                # Fused single-pass: preload C_sh once, read dY/X/Dt/dA ONCE per head
-                T.clear(dC_g_acc)
-                T.clear(dB_g_acc)
-                if s_aligned:
-                    T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:BN], C_sh)
-                else:
-                    for l, n in T.Parallel(L, BN):
-                        t = cx * L + l
-                        if t < S:
-                            C_sh[l, n] = C[bx, t, gx, n]
-                        else:
-                            C_sh[l, n] = T.Cast(ts, 0.0)
+            # Phase 1: grouped lower-triangular dCB_sum = sum_r (dY_r @ X_r^T) * M_r * dt_r
+            for r in T.serial(repeat):
+                hx = gx * repeat + r
+                for l in T.Parallel(L):
+                    t = cx * L + l
+                    aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
+                    aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
                 T.sync_threads()
 
+                for pt in T.serial(num_pt):
+                    if s_aligned:
+                        T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                        T.copy(X[bx, cx * L : cx * L + 64, hx, pt * BP : (pt + 1) * BP], H_sh)
+                        T.copy(X[bx, cx * L + 64 : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dZ_sh)
+                    else:
+                        for l, p in T.Parallel(L, BP):
+                            t = cx * L + l
+                            A_lp_sh[l, p] = T.if_then_else(
+                                t < S, dY[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                            )
+                        for l, p in T.Parallel(64, BP):
+                            t0 = cx * L + l
+                            H_sh[l, p] = T.if_then_else(
+                                t0 < S, X[bx, T.min(t0, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                            )
+                            t1 = cx * L + 64 + l
+                            dZ_sh[l, p] = T.if_then_else(
+                                t1 < S, X[bx, T.min(t1, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                            )
+                    T.sync_threads()
+
+                    T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
+                    T.tcgen05_gemm(A_lp_sh, dZ_sh, dB0_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx1[0])
+                    T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
+                    p_dyx = p_dyx ^ 1
+                    T.mbarrier_wait_parity(mbar_dyx1[0], p_dyx1)
+                    p_dyx1 = p_dyx1 ^ 1
+                    T.sync_threads()
+
+                T.copy(work_tmem, tile64_f)
+                for i, j in T.Parallel(L, 64):
+                    if i >= j:
+                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                        acc0_f[i, j] = acc0_f[i, j] + tile64_f[i, j] * decay * aux_f32_sh[1, j]
+
+                T.copy(dB0_tmem, tile64_f)
+                for i, j in T.Parallel(L, 64):
+                    if i >= 64 + j:
+                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, 64 + j], exp_cap_log2))
+                        acc_right_f32_sh[i - 64, (j + (i - 64)) % 64] = (
+                            acc_right_f32_sh[i - 64, (j + (i - 64)) % 64]
+                            + tile64_f[i, j] * decay * aux_f32_sh[1, 64 + j]
+                        )
+                T.sync_threads()
+
+            # Materialize dCB_sh (128, 128) once for both dB_intra (transpose_A=True) and dC_intra
+            for i, j in T.Parallel(L, 64):
+                dCB_sh[i, j] = T.Cast(ts, acc0_f[i, j])
+            for i, j in T.Parallel(L, 64):
+                if i >= 64 + j:
+                    dCB_sh[i, 64 + j] = T.Cast(ts, acc_right_f32_sh[i - 64, (j + (i - 64)) % 64])
+                else:
+                    dCB_sh[i, 64 + j] = T.Cast(ts, 0.0)
+            T.sync_threads()
+
+            if is_n128:
+                # Initialize TMEM/reg accumulators with intra-chunk GEMMs (inside T.serial(1) for runtime phase)
+                for _ep in T.serial(1):
+                    if s_aligned:
+                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                    T.sync_threads()
+                    T.tcgen05_gemm(dCB_sh, C_sh, dB0_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
+                    T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
+                    p_db_intra = p_db_intra ^ 1
+                    T.sync_threads()
+
+                    if s_aligned:
+                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0))
+                    T.sync_threads()
+                    T.tcgen05_gemm(dCB_sh, C_sh, dB1_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
+                    T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
+                    p_db_intra = p_db_intra ^ 1
+                    T.sync_threads()
+
+                    if s_aligned:
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, Bp[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                    T.sync_threads()
+                    T.tcgen05_gemm(dCB_sh, C_sh, work_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                    T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                    p_dc_intra = p_dc_intra ^ 1
+                    T.sync_threads()
+                    T.copy(work_tmem, acc0_f)
+
+                    if s_aligned:
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, Bp[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0))
+                    T.sync_threads()
+                    T.tcgen05_gemm(dCB_sh, C_sh, dC1_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                    T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                    p_dc_intra = p_dc_intra ^ 1
+                    T.sync_threads()
+
+                # Phase 2 (N == 128): single pass over dY/X, accumulating dB0/dB1/dC1 directly in TMEM
                 for r in T.serial(repeat):
                     hx = gx * repeat + r
                     for l in T.Parallel(L):
                         t = cx * L + l
-                        aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
+                        aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
                         aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
                     T.sync_threads()
                     dA_end = aux_f32_sh[0, L - 1]
                     for l in T.Parallel(L):
-                        aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap) * log2e)
-                        aux_f32_sh[3, l] = aux_f32_sh[1, l] * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap) * log2e)
+                        aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap_log2))
+                        aux_f32_sh[3, l] = aux_f32_sh[1, l] * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap_log2))
                     T.sync_threads()
 
                     ds_dot_acc = 0.0
-                    if not single_pt:
-                        T.clear(ds1_acc_f)
+                    T.clear(ds1_acc_f)
                     for pt in T.serial(num_pt):
                         if s_aligned:
                             T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:64], C_sh)
                         else:
                             for l, p in T.Parallel(L, BP):
                                 t = cx * L + l
-                                if t < S:
-                                    A_lp_sh[l, p] = dY[bx, t, hx, pt * BP + p]
-                                    X_lp_sh[l, p] = X[bx, t, hx, pt * BP + p]
-                                else:
-                                    A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                    X_lp_sh[l, p] = T.Cast(ts, 0.0)
-                        T.sync_threads()
-
-                        # GEMM A: dY @ X^T -> mat_tmem, overlapped with coalesced PrevStates/dZ loads
-                        T.tcgen05_gemm(
-                            A_lp_sh,
-                            X_lp_sh,
-                            mat_tmem,
-                            transpose_B=True,
-                            clear_accum=(pt == 0),
-                            mbar=mbar_dyx[0],
-                        )
-                        for p, n in T.Parallel(BP, BN):
-                            if state_matches_ts:
-                                H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, n]
-                                dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, n]
-                            else:
+                                A_lp_sh[l, p] = T.if_then_else(
+                                    t < S, dY[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                )
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, n], T.Cast(ts, 0.0))
+                        if state_matches_ts:
+                            T.copy(PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:64], H_sh)
+                            T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:64], dZ_sh)
+                        else:
+                            for p, n in T.Parallel(BP, 64):
                                 H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, n])
                                 dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, n])
                         T.sync_threads()
-
-                        # GEMM B: dY @ PrevStates -> inter_tmem, overlapped with mat_tmem exp2 + acc_f32_sh
-                        T.tcgen05_gemm(A_lp_sh, H_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
-                        T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                        p_dyx = p_dyx ^ 1
-                        if single_pt:
-                            T.copy(mat_tmem, tile128_f)
-                            for i, j in T.Parallel(L, L):
-                                if i >= j:
-                                    decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                    acc_f32_sh[i, (j + i) % L] = (
-                                        acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * decay * aux_f32_sh[1, j]
-                                    )
-                        else:
-                            if pt == num_pt - 1:
-                                T.copy(mat_tmem, tile128_f)
-                                for i, j in T.Parallel(L, L):
-                                    if i >= j:
-                                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                        acc_f32_sh[i, (j + i) % L] = (
-                                            acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * decay * aux_f32_sh[1, j]
-                                        )
-
-                        T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
-                        p_dc_inter = p_dc_inter ^ 1
-                        if bn_is_128:
-                            T.copy(inter_tmem, tile128_f)
-                            for l, n in T.Parallel(L, BN):
-                                dc_v = tile128_f[l, n] * aux_f32_sh[2, l]
-                                dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                tile128_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                            T.reduce_sum(tile128_f, ds1_row_f, dim=1, clear=True)
-                        else:
-                            T.copy(inter_tmem, tile_bn_f)
-                            for l, n in T.Parallel(L, BN):
-                                dc_v = tile_bn_f[l, n] * aux_f32_sh[2, l]
-                                dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                tile_bn_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                            T.reduce_sum(tile_bn_f, ds1_row_f, dim=1, clear=True)
-
-                        if single_pt:
-                            for l in T.Parallel(L):
-                                aux_f32_sh[6, l] = ds1_row_f[l]
-                        else:
-                            for l in T.Parallel(L):
-                                ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
-                        # All threads must finish reading inter_tmem before GEMM C overwrites it
+                        for l, p in T.Parallel(L, BP):
+                            A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[2, l])
                         T.sync_threads()
 
-                        # GEMM C: X @ dZ -> inter_tmem, overlapped with bank-conflict-free H_sh * dZ_sh dot
-                        T.tcgen05_gemm(X_lp_sh, dZ_sh, inter_tmem, clear_accum=True, mbar=mbar_db_inter[0])
-                        p_idx = tid // t_per_row
-                        n_base = (tid % t_per_row) * cols_per_t
+                        # GEMM B0: (dY * decay_h) @ H0 -> work_tmem overlapped with H0 * dZ0 dot
+                        T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
+                        for k_i in T.serial(cols_per_t):
+                            ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
+                                accum, dZ_sh[p_idx, n_base + k_i]
+                            )
+                        T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                        p_dc_inter = p_dc_inter ^ 1
+                        T.sync_threads()
+
+                        T.copy(work_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            dc_v = tile64_f[l, n]
+                            acc0_f[l, n] = acc0_f[l, n] + dc_v
+                            tile64_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
+                        T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                        for l in T.Parallel(L):
+                            ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                        T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, 64:128], C_sh)
+                        else:
+                            for l, n in T.Parallel(L, 64):
+                                t = cx * L + l
+                                C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, 64 + n], T.Cast(ts, 0.0))
+                        if state_matches_ts:
+                            T.copy(PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, 64:128], H_sh)
+                        else:
+                            for p, n in T.Parallel(BP, 64):
+                                H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, 64 + n])
+                        T.sync_threads()
+
+                        # GEMM B1a + B1b back-to-back: work_tmem (for ds1_1) & persistent dC1_tmem
+                        T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
+                        T.tcgen05_gemm(A_lp_sh, H_sh, dC1_tmem, clear_accum=False, mbar=mbar_dc1_inter[0])
+                        T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                        p_dc_inter = p_dc_inter ^ 1
+                        T.mbarrier_wait_parity(mbar_dc1_inter[0], p_dc1_inter)
+                        p_dc1_inter = p_dc1_inter ^ 1
+                        T.sync_threads()
+
+                        T.copy(work_tmem, tile64_f)
+                        for l, n in T.Parallel(L, 64):
+                            tile64_f[l, n] = tile64_f[l, n] * T.Cast(accum, C_sh[l, n])
+                        T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                        for l in T.Parallel(L):
+                            ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                        if s_aligned:
+                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                        else:
+                            for l, p in T.Parallel(L, BP):
+                                t = cx * L + l
+                                A_lp_sh[l, p] = T.if_then_else(
+                                    t < S, X[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                )
+                        T.sync_threads()
+                        for l, p in T.Parallel(L, BP):
+                            A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[3, l])
+                        T.sync_threads()
+
+                        # GEMM C0: (X * scale_b) @ dZ0 -> persistent dB0_tmem
+                        T.tcgen05_gemm(A_lp_sh, dZ_sh, dB0_tmem, clear_accum=False, mbar=mbar_db_inter[0])
+                        T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
+                        p_db_inter = p_db_inter ^ 1
+                        T.sync_threads()
+
+                        if state_matches_ts:
+                            T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 64:128], dZ_sh)
+                        else:
+                            for p, n in T.Parallel(BP, 64):
+                                dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, 64 + n])
+                        T.sync_threads()
+
+                        # GEMM C1: (X * scale_b) @ dZ1 -> persistent dB1_tmem overlapped with H1 * dZ1 dot
+                        T.tcgen05_gemm(A_lp_sh, dZ_sh, dB1_tmem, clear_accum=False, mbar=mbar_db_inter[0])
                         for k_i in T.serial(cols_per_t):
                             ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
                                 accum, dZ_sh[p_idx, n_base + k_i]
                             )
                         T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
                         p_db_inter = p_db_inter ^ 1
-                        if bn_is_128:
-                            T.copy(inter_tmem, tile128_f)
-                            for l, n in T.Parallel(L, BN):
-                                dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n] * aux_f32_sh[3, l]
-                        else:
-                            T.copy(inter_tmem, tile_bn_f)
-                            for l, n in T.Parallel(L, BN):
-                                dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n] * aux_f32_sh[3, l]
                         T.sync_threads()
 
-                    if not single_pt:
-                        for l in T.Parallel(L):
-                            aux_f32_sh[6, l] = ds1_acc_f[l]
-                        T.sync_threads()
-                    for l_r in T.serial(T.ceildiv(L, eff_threads)):
-                        l_idx = l_r * eff_threads + tid
-                        if l_idx < L:
-                            ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
-
+                    for l in T.Parallel(L):
+                        aux_f32_sh[6, l] = ds1_acc_f[l]
                     if eff_threads == 256:
                         if tid < 128:
                             aux_f32_sh[4, tid] = ds_dot_acc
@@ -7119,6 +7480,10 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                         aux_f32_sh[4, tid] = ds_dot_acc
                         aux_f32_sh[5, tid] = 0.0
                     T.sync_threads()
+                    for l_r in T.serial(T.ceildiv(L, eff_threads)):
+                        l_idx = l_r * eff_threads + tid
+                        if l_idx < L:
+                            ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
                     if tid < 16:
                         ds_p = 0.0
                         for k8 in T.serial(8):
@@ -7130,290 +7495,249 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                         dS_total = 0.0
                         for k16 in T.serial(16):
                             dS_total = dS_total + aux_f32_sh[7, k16]
-                        dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap) * log2e)
+                        dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap_log2))
                         dS_inter[bx, hx, cx] = dS_scaled
                     T.sync_threads()
 
-                # Intra-chunk GEMMs (inside T.serial(num_nt) to keep runtime phase-tracked mbarriers)
-                for _nt in T.serial(num_nt):
-                    # C_sh already holds C; run dB_intra = dCB^T @ C first
-                    for i, j in T.Parallel(L, L):
-                        dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[j, (i + j) % L])
+                # Coalesced SMEM-staged stores for dC_g[0:64], dC_g[64:128], dBp_g[0:64], dBp_g[64:128]
+                if bc_matches_ts:
+                    for l, n in T.Parallel(L, 64):
+                        C_sh[l, n] = T.Cast(ts, acc0_f[l, n])
                     T.sync_threads()
-
-                    T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_db_intra[0])
-                    T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
-                    p_db_intra = p_db_intra ^ 1
-                    if bn_is_128:
-                        T.copy(inter_tmem, tile128_f)
-                        for l, n in T.Parallel(L, BN):
-                            dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n]
-                    else:
-                        T.copy(inter_tmem, tile_bn_f)
-                        for l, n in T.Parallel(L, BN):
-                            dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n]
-                    T.sync_threads()
-
-                    # Load Bp into C_sh and non-transposed dCB into dCB_sh; run dC_intra = dCB @ Bp
                     if s_aligned:
-                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:BN], C_sh)
+                        T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 0:64])
                     else:
-                        for l, n in T.Parallel(L, BN):
+                        for l, n in T.Parallel(L, 64):
                             t = cx * L + l
                             if t < S:
-                                C_sh[l, n] = Bp[bx, t, gx, n]
-                            else:
-                                C_sh[l, n] = T.Cast(ts, 0.0)
-                    for i, j in T.Parallel(L, L):
-                        dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[i, (j + i) % L])
+                                dC_g[bx, t, gx, n] = C_sh[l, n]
                     T.sync_threads()
 
-                    T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
-                    T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
-                    p_dc_intra = p_dc_intra ^ 1
-                    if bn_is_128:
-                        T.copy(inter_tmem, tile128_f)
-                        for l, n in T.Parallel(L, BN):
-                            dC_g_acc[l, n] = dC_g_acc[l, n] + tile128_f[l, n]
+                    T.copy(dC1_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                    T.sync_threads()
+                    if s_aligned:
+                        T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 64:128])
                     else:
-                        T.copy(inter_tmem, tile_bn_f)
-                        for l, n in T.Parallel(L, BN):
-                            dC_g_acc[l, n] = dC_g_acc[l, n] + tile_bn_f[l, n]
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dC_g[bx, t, gx, 64 + n] = C_sh[l, n]
                     T.sync_threads()
 
-                    # Stage through SMEM for 128-byte coalesced global stores
-                    if bc_matches_ts:
-                        for l, n in T.Parallel(L, BN):
-                            C_sh[l, n] = T.Cast(ts, dC_g_acc[l, n])
-                        T.sync_threads()
-                        if s_aligned:
-                            T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, 0:BN])
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    dC_g[bx, t, gx, n] = C_sh[l, n]
-                        T.sync_threads()
-                        for l, n in T.Parallel(L, BN):
-                            C_sh[l, n] = T.Cast(ts, dB_g_acc[l, n])
-                        T.sync_threads()
-                        if s_aligned:
-                            T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 0:BN])
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    dBp_g[bx, t, gx, n] = C_sh[l, n]
+                    T.copy(dB0_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                    T.sync_threads()
+                    if s_aligned:
+                        T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 0:64])
                     else:
-                        for l, n in T.Parallel(L, BN):
-                            acc_f32_sh[l, (n + l) % L] = dC_g_acc[l, n]
-                        T.sync_threads()
-                        if s_aligned:
-                            for l, n in T.Parallel(L, BN):
-                                dC_g[bx, cx * L + l, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                        T.sync_threads()
-                        for l, n in T.Parallel(L, BN):
-                            acc_f32_sh[l, (n + l) % L] = dB_g_acc[l, n]
-                        T.sync_threads()
-                        if s_aligned:
-                            for l, n in T.Parallel(L, BN):
-                                dBp_g[bx, cx * L + l, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_f32_sh[l, (n + l) % L])
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dBp_g[bx, t, gx, n] = C_sh[l, n]
                     T.sync_threads()
-            else:
-                T.sync_threads()
 
-                # Phase 1: single-pass full (128, 128) dCB_sum = sum_r (dY_r @ X_r^T) * M_r * dt_r
-                for r in T.serial(repeat):
-                    hx = gx * repeat + r
-                    for l in T.Parallel(L):
+                    T.copy(dB1_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
+                    T.sync_threads()
+                    if s_aligned:
+                        T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, 64:128])
+                    else:
+                        for l, n in T.Parallel(L, 64):
+                            t = cx * L + l
+                            if t < S:
+                                dBp_g[bx, t, gx, 64 + n] = C_sh[l, n]
+                else:
+                    for l, n in T.Parallel(L, 64):
+                        if l < 64:
+                            acc_right_f32_sh[l, (n + l) % 64] = acc0_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
                         t = cx * L + l
-                        aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
-                        aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
+                        if t < S:
+                            dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                    T.sync_threads()
+                    for l, n in T.Parallel(L, 64):
+                        if l >= 64:
+                            acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = acc0_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + 64 + l
+                        if t < S:
+                            dC_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                     T.sync_threads()
 
-                    for pt in T.serial(num_pt):
-                        if s_aligned:
-                            T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
-                        else:
-                            for l, p in T.Parallel(L, BP):
-                                t = cx * L + l
-                                if t < S:
-                                    A_lp_sh[l, p] = dY[bx, t, hx, pt * BP + p]
-                                    X_lp_sh[l, p] = X[bx, t, hx, pt * BP + p]
-                                else:
-                                    A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                    X_lp_sh[l, p] = T.Cast(ts, 0.0)
-                        T.sync_threads()
-                        T.tcgen05_gemm(
-                            A_lp_sh,
-                            X_lp_sh,
-                            mat_tmem,
-                            transpose_B=True,
-                            clear_accum=(pt == 0),
-                            mbar=mbar_dyx[0],
-                        )
-                        T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                        p_dyx = p_dyx ^ 1
-                        if not single_pt:
-                            T.sync_threads()
-
-                    T.copy(mat_tmem, tile128_f)
-                    for i, j in T.Parallel(L, L):
-                        if i >= j:
-                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                            acc_f32_sh[i, (j + i) % L] = (
-                                acc_f32_sh[i, (j + i) % L] + tile128_f[i, j] * decay * aux_f32_sh[1, j]
-                            )
+                    T.copy(dC1_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        if l < 64:
+                            acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + l
+                        if t < S:
+                            dC_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                    T.sync_threads()
+                    for l, n in T.Parallel(L, 64):
+                        if l >= 64:
+                            acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + 64 + l
+                        if t < S:
+                            dC_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                     T.sync_threads()
 
-                # Phase 2: outer nt, dB_g_acc in registers so swizzled acc_f32_sh stays intact
+                    T.copy(dB0_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        if l < 64:
+                            acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + l
+                        if t < S:
+                            dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                    T.sync_threads()
+                    for l, n in T.Parallel(L, 64):
+                        if l >= 64:
+                            acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + 64 + l
+                        if t < S:
+                            dBp_g[bx, t, gx, n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                    T.sync_threads()
+
+                    T.copy(dB1_tmem, tile64_f)
+                    for l, n in T.Parallel(L, 64):
+                        if l < 64:
+                            acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + l
+                        if t < S:
+                            dBp_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                    T.sync_threads()
+                    for l, n in T.Parallel(L, 64):
+                        if l >= 64:
+                            acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                    T.sync_threads()
+                    for l, n in T.Parallel(64, 64):
+                        t = cx * L + 64 + l
+                        if t < S:
+                            dBp_g[bx, t, gx, 64 + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+            else:
+                # General N != 128 path (N == 64 or N >= 192): outer nt over BN=64 tiles (128 TMEM cols)
                 for nt in T.serial(num_nt):
-                    for i, j in T.Parallel(L, L):
-                        dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[i, (j + i) % L])
-                    if s_aligned:
-                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
-                    else:
-                        for l, n in T.Parallel(L, BN):
-                            t = cx * L + l
-                            if t < S:
-                                C_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
-                            else:
-                                C_sh[l, n] = T.Cast(ts, 0.0)
-                    T.sync_threads()
-
-                    T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
-                    T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
-                    p_dc_intra = p_dc_intra ^ 1
-                    T.copy(inter_tmem, dC_g_acc)
-                    T.sync_threads()
-
                     if s_aligned:
                         T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
                     else:
                         for l, n in T.Parallel(L, BN):
                             t = cx * L + l
-                            if t < S:
-                                C_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                            else:
-                                C_sh[l, n] = T.Cast(ts, 0.0)
-                    for i, j in T.Parallel(L, L):
-                        dCB_sh[i, j] = T.Cast(ts, acc_f32_sh[j, (i + j) % L])
+                            C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0))
                     T.sync_threads()
-
-                    T.tcgen05_gemm(dCB_sh, C_sh, inter_tmem, clear_accum=True, mbar=mbar_db_intra[0])
+                    T.tcgen05_gemm(dCB_sh, C_sh, dB0_tmem, transpose_A=True, clear_accum=True, mbar=mbar_db_intra[0])
                     T.mbarrier_wait_parity(mbar_db_intra[0], p_db_intra)
                     p_db_intra = p_db_intra ^ 1
-                    T.copy(inter_tmem, dB_g_acc)
+                    T.sync_threads()
+
+                    if s_aligned:
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, BN):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, Bp[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0))
+                    T.sync_threads()
+                    T.tcgen05_gemm(dCB_sh, C_sh, work_tmem, clear_accum=True, mbar=mbar_dc_intra[0])
+                    T.mbarrier_wait_parity(mbar_dc_intra[0], p_dc_intra)
+                    p_dc_intra = p_dc_intra ^ 1
+                    T.sync_threads()
+                    T.copy(work_tmem, acc0_f)
+
+                    # Keep C[:, nt*BN:(nt+1)*BN] resident in C_sh across all repeat heads
+                    if s_aligned:
+                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], C_sh)
+                    else:
+                        for l, n in T.Parallel(L, BN):
+                            t = cx * L + l
+                            C_sh[l, n] = T.if_then_else(t < S, C[bx, T.min(t, S - 1), gx, nt * BN + n], T.Cast(ts, 0.0))
                     T.sync_threads()
 
                     for r in T.serial(repeat):
                         hx = gx * repeat + r
                         for l in T.Parallel(L):
                             t = cx * L + l
-                            aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l]
+                            aux_f32_sh[0, l] = dA_cumsum[bx, hx, cx, l] * log2e
                             aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
                         T.sync_threads()
                         dA_end = aux_f32_sh[0, L - 1]
                         for l in T.Parallel(L):
-                            aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap) * log2e)
-                            aux_f32_sh[3, l] = aux_f32_sh[1, l] * T.exp2(
-                                T.min(dA_end - aux_f32_sh[0, l], exp_cap) * log2e
-                            )
+                            aux_f32_sh[2, l] = T.exp2(T.min(aux_f32_sh[0, l], exp_cap_log2))
+                            aux_f32_sh[3, l] = aux_f32_sh[1, l] * T.exp2(T.min(dA_end - aux_f32_sh[0, l], exp_cap_log2))
                         T.sync_threads()
 
                         ds_dot_acc = 0.0
-                        if not single_pt:
-                            T.clear(ds1_acc_f)
+                        T.clear(ds1_acc_f)
                         for pt in T.serial(num_pt):
-                            for p, n in T.Parallel(BP, BN):
-                                if state_matches_ts:
-                                    H_sh[p, n] = PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                    dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                else:
-                                    H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
-                                    dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
                             if s_aligned:
                                 T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
-                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_lp_sh)
                             else:
                                 for l, p in T.Parallel(L, BP):
                                     t = cx * L + l
-                                    if t < S:
-                                        A_lp_sh[l, p] = dY[bx, t, hx, pt * BP + p]
-                                        X_lp_sh[l, p] = X[bx, t, hx, pt * BP + p]
-                                    else:
-                                        A_lp_sh[l, p] = T.Cast(ts, 0.0)
-                                        X_lp_sh[l, p] = T.Cast(ts, 0.0)
+                                    A_lp_sh[l, p] = T.if_then_else(
+                                        t < S, dY[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                    )
+                            if state_matches_ts:
+                                T.copy(PrevStates[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], H_sh)
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, BN):
+                                    H_sh[p, n] = T.Cast(ts, PrevStates[bx, hx, cx, pt * BP + p, nt * BN + n])
+                                    dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
+                            T.sync_threads()
+                            for l, p in T.Parallel(L, BP):
+                                A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[2, l])
                             T.sync_threads()
 
-                            T.tcgen05_gemm(A_lp_sh, H_sh, inter_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
-                            T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
-                            p_dc_inter = p_dc_inter ^ 1
-                            if bn_is_128:
-                                T.copy(inter_tmem, tile128_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dc_v = tile128_f[l, n] * aux_f32_sh[2, l]
-                                    dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                    tile128_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                T.reduce_sum(tile128_f, ds1_row_f, dim=1, clear=True)
-                            else:
-                                T.copy(inter_tmem, tile_bn_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dc_v = tile_bn_f[l, n] * aux_f32_sh[2, l]
-                                    dC_g_acc[l, n] = dC_g_acc[l, n] + dc_v
-                                    tile_bn_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
-                                T.reduce_sum(tile_bn_f, ds1_row_f, dim=1, clear=True)
-
-                            if single_pt:
-                                for l in T.Parallel(L):
-                                    aux_f32_sh[6, l] = ds1_row_f[l]
-                            else:
-                                for l in T.Parallel(L):
-                                    ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
-                            T.sync_threads()
-
-                            T.tcgen05_gemm(X_lp_sh, dZ_sh, inter_tmem, clear_accum=True, mbar=mbar_db_inter[0])
-                            p_idx = tid // t_per_row
-                            n_base = (tid % t_per_row) * cols_per_t
+                            T.tcgen05_gemm(A_lp_sh, H_sh, work_tmem, clear_accum=True, mbar=mbar_dc_inter[0])
                             for k_i in T.serial(cols_per_t):
                                 ds_dot_acc = ds_dot_acc + T.Cast(accum, H_sh[p_idx, n_base + k_i]) * T.Cast(
                                     accum, dZ_sh[p_idx, n_base + k_i]
                                 )
+                            T.mbarrier_wait_parity(mbar_dc_inter[0], p_dc_inter)
+                            p_dc_inter = p_dc_inter ^ 1
+                            T.sync_threads()
+
+                            T.copy(work_tmem, tile64_f)
+                            for l, n in T.Parallel(L, BN):
+                                dc_v = tile64_f[l, n]
+                                acc0_f[l, n] = acc0_f[l, n] + dc_v
+                                tile64_f[l, n] = dc_v * T.Cast(accum, C_sh[l, n])
+                            T.reduce_sum(tile64_f, ds1_row_f, dim=1, clear=True)
+                            for l in T.Parallel(L):
+                                ds1_acc_f[l] = ds1_acc_f[l] + ds1_row_f[l]
+                            if s_aligned:
+                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], A_lp_sh)
+                            else:
+                                for l, p in T.Parallel(L, BP):
+                                    t = cx * L + l
+                                    A_lp_sh[l, p] = T.if_then_else(
+                                        t < S, X[bx, T.min(t, S - 1), hx, pt * BP + p], T.Cast(ts, 0.0)
+                                    )
+                            T.sync_threads()
+                            for l, p in T.Parallel(L, BP):
+                                A_lp_sh[l, p] = T.Cast(ts, T.Cast(accum, A_lp_sh[l, p]) * aux_f32_sh[3, l])
+                            T.sync_threads()
+
+                            T.tcgen05_gemm(A_lp_sh, dZ_sh, dB0_tmem, clear_accum=False, mbar=mbar_db_inter[0])
                             T.mbarrier_wait_parity(mbar_db_inter[0], p_db_inter)
                             p_db_inter = p_db_inter ^ 1
-                            if bn_is_128:
-                                T.copy(inter_tmem, tile128_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dB_g_acc[l, n] = dB_g_acc[l, n] + tile128_f[l, n] * aux_f32_sh[3, l]
-                            else:
-                                T.copy(inter_tmem, tile_bn_f)
-                                for l, n in T.Parallel(L, BN):
-                                    dB_g_acc[l, n] = dB_g_acc[l, n] + tile_bn_f[l, n] * aux_f32_sh[3, l]
                             T.sync_threads()
 
-                        if not single_pt:
-                            for l in T.Parallel(L):
-                                aux_f32_sh[6, l] = ds1_acc_f[l]
-                            T.sync_threads()
-                        for l_r in T.serial(T.ceildiv(L, eff_threads)):
-                            l_idx = l_r * eff_threads + tid
-                            if l_idx < L:
-                                if nt == 0:
-                                    ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
-                                else:
-                                    ds1_out[bx, hx, cx, l_idx] = ds1_out[bx, hx, cx, l_idx] + aux_f32_sh[6, l_idx]
-
+                        for l in T.Parallel(L):
+                            aux_f32_sh[6, l] = ds1_acc_f[l]
                         if eff_threads == 256:
                             if tid < 128:
                                 aux_f32_sh[4, tid] = ds_dot_acc
@@ -7423,6 +7747,13 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                             aux_f32_sh[4, tid] = ds_dot_acc
                             aux_f32_sh[5, tid] = 0.0
                         T.sync_threads()
+                        for l_r in T.serial(T.ceildiv(L, eff_threads)):
+                            l_idx = l_r * eff_threads + tid
+                            if l_idx < L:
+                                if nt == 0:
+                                    ds1_out[bx, hx, cx, l_idx] = aux_f32_sh[6, l_idx]
+                                else:
+                                    ds1_out[bx, hx, cx, l_idx] = ds1_out[bx, hx, cx, l_idx] + aux_f32_sh[6, l_idx]
                         if tid < 16:
                             ds_p = 0.0
                             for k8 in T.serial(8):
@@ -7434,7 +7765,7 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                             dS_total = 0.0
                             for k16 in T.serial(16):
                                 dS_total = dS_total + aux_f32_sh[7, k16]
-                            dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap) * log2e)
+                            dS_scaled = dS_total * T.exp2(T.min(dA_end, exp_cap_log2))
                             if nt == 0:
                                 dS_inter[bx, hx, cx] = dS_scaled
                             else:
@@ -7443,7 +7774,7 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
 
                     if bc_matches_ts:
                         for l, n in T.Parallel(L, BN):
-                            C_sh[l, n] = T.Cast(ts, dC_g_acc[l, n])
+                            C_sh[l, n] = T.Cast(ts, acc0_f[l, n])
                         T.sync_threads()
                         if s_aligned:
                             T.copy(C_sh, dC_g[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN])
@@ -7453,8 +7784,9 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                 if t < S:
                                     dC_g[bx, t, gx, nt * BN + n] = C_sh[l, n]
                         T.sync_threads()
+                        T.copy(dB0_tmem, tile64_f)
                         for l, n in T.Parallel(L, BN):
-                            C_sh[l, n] = T.Cast(ts, dB_g_acc[l, n])
+                            C_sh[l, n] = T.Cast(ts, tile64_f[l, n])
                         T.sync_threads()
                         if s_aligned:
                             T.copy(C_sh, dBp_g[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN])
@@ -7464,16 +7796,42 @@ def make_chunk_bwd_db_dc_sm100_tmem_prim_func(
                                 if t < S:
                                     dBp_g[bx, t, gx, nt * BN + n] = C_sh[l, n]
                     else:
-                        if s_aligned:
-                            for l, n in T.Parallel(L, BN):
-                                dC_g[bx, cx * L + l, gx, nt * BN + n] = T.Cast(ts_bc, dC_g_acc[l, n])
-                                dBp_g[bx, cx * L + l, gx, nt * BN + n] = T.Cast(ts_bc, dB_g_acc[l, n])
-                        else:
-                            for l, n in T.Parallel(L, BN):
-                                t = cx * L + l
-                                if t < S:
-                                    dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, dC_g_acc[l, n])
-                                    dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, dB_g_acc[l, n])
+                        for l, n in T.Parallel(L, BN):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = acc0_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, BN):
+                            t = cx * L + l
+                            if t < S:
+                                dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, BN):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = acc0_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, BN):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dC_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        T.copy(dB0_tmem, tile64_f)
+                        for l, n in T.Parallel(L, BN):
+                            if l < 64:
+                                acc_right_f32_sh[l, (n + l) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, BN):
+                            t = cx * L + l
+                            if t < S:
+                                dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
+                        T.sync_threads()
+                        for l, n in T.Parallel(L, BN):
+                            if l >= 64:
+                                acc_right_f32_sh[l - 64, (n + (l - 64)) % 64] = tile64_f[l, n]
+                        T.sync_threads()
+                        for l, n in T.Parallel(64, BN):
+                            t = cx * L + 64 + l
+                            if t < S:
+                                dBp_g[bx, t, gx, nt * BN + n] = T.Cast(ts_bc, acc_right_f32_sh[l, (n + l) % 64])
                     T.sync_threads()
 
     return ssm2_chunk_bwd_db_dc_sm100_tmem
@@ -7495,35 +7853,31 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
 ):
     """Build Blackwell SM100 TMEM + ``tcgen05`` Backward Stage 3b (``dX``, ``dDt``, ``dA_bhc``, ``dD_bhc``).
 
-    Executes all four GEMMs (``CB = C @ B^T``, ``dYX = dY @ X^T``,
-    ``V_intra = W_intra^T @ dY``, ``U = B @ dZ^T``) on four uniform 128-row
-    Blackwell TMEM accumulators (``cb_tmem (128, 128)`` + ``mat_tmem (128, 128)``
-    + ``v_tmem (128, 64)`` + ``u_tmem (128, 64)`` = 384 TMEM cols <= 512) with
-    four dedicated phase-tracked mbarriers (``mbar_cb``, ``mbar_dyx``,
-    ``mbar_v``, ``mbar_u``) and strictly 1024-byte-aligned 2D SMEM tiles.
+    Designed for **2 CTAs/SM occupancy** on Blackwell SM100/SM103 across ALL
+    supported geometries (``SMEM = 108 KiB`` non-seg / ``109 KiB`` seg <= 113 KiB,
+    ``TMEM = 256 cols <= 256``, peak ``64`` live fragment regs/thr -> ``~100 regs/thr <= 128``):
 
-    Key SM100 optimizations:
-
-    * Uses ``threads = 256`` (8 warps = 2 warps/SM sub-partition, matching
-      ``bwd_db_dc`` and ``chunk_output``) for 2x SFU ``exp2`` throughput on the
-      ``(128, 128)`` lower-triangular decay matrix and <= 128 fragment regs/thr
-      (zero register spills).
-    * Uses ``BN = 128`` when ``N % 128 == 0`` (e.g. Nemotron-3.5 ``P=64, N=128``),
-      preloading full ``B_sh (128, 128)`` ONCE per group CTA (eliminating 16x
-      redundant ``Bp`` HBM reloads and halving ``CB`` & ``U`` GEMM counts) and
-      reusing ``W_intra_sh`` for ``C`` in Pass 0 (117 KiB SMEM non-seg / 120 KiB
-      seg <= 216 KiB).
-    * Keeps exact FP32 ``CB_raw = C @ B^T`` resident in ``cb_tmem`` across all
-      ``hr`` heads (eliminating ``CB_raw_sh`` 32 KiB SMEM + BF16 quantization +
-      swizzled SMEM reads).
-    * On the ``P = 64, N in {64, 128}`` fast path, achieves 3-way TMEM overlap:
-      overlaps ``GEMM dYX`` with coalesced ``dZ`` load + ``dD_row``, overlaps
-      ``GEMM U`` with the entire ``(128, 128)`` ``exp2``/``W_intra``/``ds2a``
-      pass, and overlaps ``GEMM V`` with ``u_tmem`` drain + ``ddt_inter``.
-    * Parallelizes the 128-step reverse cumsum via a 16x8 two-level parallel
-      scan fused with ``z_sum``, ``dD_total``, and ``dA_chunk`` (cutting serial
-      dependency depth from 128 to 24 steps) and stages ``dX`` through dead
-      ``dY_sh`` + ``T.copy`` for 128-byte coalesced global stores.
+    * **3-TMEM Layout (256 cols <= 256 -> 2 CTAs/SM, matching ``chunk_output``):**
+      Replaces the old 384-col layout (``cb_tmem + mat_tmem + v_tmem + u_tmem``)
+      with ``cb_tmem (128, 128)`` + ``v_tmem (128, 64)`` + ``u_tmem (128, 64)``
+      (``128 + 64 + 64 = 256`` cols). Pass 1 computes ``dY @ X^T`` in two
+      ``(128, 64)`` halves into ``v_tmem`` and ``u_tmem`` (reusing ``dZ_sh (64, 64)``
+      from unsplit ``X_sh (128, 64)``), freeing 128 TMEM cols.
+    * **3x Lower Peak Register Footprint (192 -> 64 live fragment regs/thr):**
+      Drains ``cb_tmem`` into ``cb_local (128, 128)`` to materialize
+      ``W_intra_sh (128, 128)`` first (killing ``cb_local``'s 64 regs before
+      ``v_tmem``/``u_tmem`` are drained into ``U_acc (128, 64)``), so peak live
+      2D fragment registers never exceed 64 regs/thr.
+    * **SMEM <= 109 KiB with Zero ``B`` Reloads at ``N == 128``:**
+      Splits ``BN = 64`` so ``dZ_sh (64, 64)`` drops from 16 KiB to 8 KiB while
+      keeping full ``B0_sh (128, 64)`` + ``B1_sh (128, 64)`` resident across all
+      ``hr = 8`` heads, keeping ``X_sh (128, 64)`` unsplit, and compacting
+      auxiliary 1D SMEM to 4 KiB (non-seg) / 5 KiB (seg).
+    * **128-bit ``T.copy`` for ``dZ`` & ``dX`` + Overlapped ``dD_row``:**
+      Uses 128-bit ``T.copy`` for ``dZ`` loads when ``state_dtype == dtype``,
+      overlaps ``GEMM V = W_intra^T @ dY`` with ``dD_row``, and stages ``dX``
+      through dead ``dY_sh`` + ``T.copy`` ahead of the 16x8 two-level parallel
+      reverse cumsum.
 
     Args:
         batch: Batch size ``B``.
@@ -7569,20 +7923,15 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
     sub_per_group = repeat // hr
 
     BP = 64
-    BN = 128 if (N_ % 128) == 0 else 64
+    BN = 64
     num_pt = P // BP
     num_nt = N_ // BN
     single_pt = num_pt == 1
-    single_nt = num_nt == 1
-    preload_b = single_nt
-    reuse_w_as_c = BN == 128
-    # Keep the proven multi-tile SM100 TMEM loop (passes 100% on Blackwell B300 and
-    # unrolls cleanly for num_pt=1/num_nt=1 without hitting TileLang 0.1.9's
-    # TileLangThreadSyncPlanner ConstrSet::ToConjunction TypeError).
-    fast_path = False
+    preload_b1 = num_nt == 1
+    preload_b2 = num_nt == 2
     s_aligned = (S % L) == 0
     log2e = _LOG2E
-    exp_cap = _EXP_CLAMP_MAX
+    exp_cap_log2 = _EXP_CLAMP_MAX * _LOG2E
 
     if has_segment_ids:
 
@@ -7609,25 +7958,26 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                 tid = T.get_thread_binding(0)
                 gx = hgx // sub_per_group
 
-                # 2D SMEM tiles allocated FIRST (all exact 1024B multiples)
+                # 2D SMEM tiles allocated FIRST (all exact 1024B multiples; 104 KiB for N=128, 88 KiB otherwise)
                 W_intra_sh = T.alloc_shared((L, L), ts)
-                B_sh = T.alloc_shared((L, BN), ts)
+                B0_sh = T.alloc_shared((L, BN), ts)
+                if preload_b2:
+                    B1_sh = T.alloc_shared((L, BN), ts)
                 dY_sh = T.alloc_shared((L, BP), ts)
                 X_sh = T.alloc_shared((L, BP), ts)
                 dZ_sh = T.alloc_shared((BP, BN), ts)
 
-                # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffers LAST:
-                # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_t, [3]=ddt_inter,
-                #             [4]=dD_row, [5]=ds1_in/ds, [6]=ds_pre/loc_run,
-                #             [7]=valid_f, [8]=last_run_f, [9]=red_scratch,
-                #             [10]=ddt_intra, [11]=pad (6 KiB = 6 * 1024B)
-                # aux_i32_sh: [0]=seg, [1]=run_id, [2, 0]=last_run
-                aux_f32_sh = T.alloc_shared((12, L), accum)
-                aux_i32_sh = T.alloc_shared((4, L), "int32")
+                # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffers LAST (5 KiB -> 109 KiB total <= 113 KiB):
+                # aux_f32_sh: [0]=dA_cs_log2 (reused dD_row), [1]=dt,
+                #             [2]=decay_t (reused ddt_intra), [3]=ddt_inter,
+                #             [4]=ds1_in (reused ds), [5]=ds_pre (reused loc_run),
+                #             [6]=red_scratch, [7]=valid_f
+                # aux_i32_sh: [0]=seg (then [0, 0]=last_run), [1]=run_id
+                aux_f32_sh = T.alloc_shared((8, L), accum)
+                aux_i32_sh = T.alloc_shared((2, L), "int32")
 
-                # Uniform 128-row Blackwell TMEM accumulators (384 cols <= 512)
+                # Uniform 128-row Blackwell TMEM accumulators (128-col first; 256 cols <= 256 -> 2 CTAs/SM)
                 cb_tmem = T.alloc_tmem((L, L), accum)
-                mat_tmem = T.alloc_tmem((L, L), accum)
                 v_tmem = T.alloc_tmem((L, BP), accum)
                 u_tmem = T.alloc_tmem((L, BP), accum)
                 mbar_cb = T.alloc_barrier(1)
@@ -7643,9 +7993,8 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                 p_u = T.alloc_var("int32")
                 p_u = 0
 
-                # Register fragments (<= 128 regs/thr at threads=256 -> zero spills)
+                # Disjoint live ranges: cb_local (64 regs) dies before dX_acc + U_acc (32 + 32 regs) -> 2 CTAs/SM
                 cb_local = T.alloc_fragment((L, L), accum)
-                mat_local = T.alloc_fragment((L, L), accum)
                 dX_acc = T.alloc_fragment((L, BP), accum)
                 U_acc = T.alloc_fragment((L, BP), accum)
                 ds2a_f = T.alloc_fragment((L,), accum)
@@ -7701,74 +8050,94 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                             prev_seg = -1
                             aux_f32_sh[7, l] = 0.0
                         aux_i32_sh[1, l] = cur_run
-                    aux_i32_sh[2, 0] = cur_run
+                    aux_i32_sh[0, 0] = cur_run
                 T.sync_threads()
 
-                last_run_v = aux_i32_sh[2, 0]
-                for l in T.Parallel(L):
-                    aux_f32_sh[8, l] = T.if_then_else(aux_i32_sh[1, l] == last_run_v, aux_f32_sh[7, l], 0.0)
-                T.sync_threads()
+                last_run_v = aux_i32_sh[0, 0]
 
-                # Pass 0: exact FP32 CB_raw = C @ B^T ONCE into persistent cb_tmem
-                # (keeps B_sh resident across all hr heads when preload_b=True)
-                for nt in T.serial(num_nt):
-                    if reuse_w_as_c:
+                # Pass 0: exact FP32 CB_raw = C @ B^T ONCE into persistent cb_tmem (128, 128)
+                # Keeps B0_sh (+ B1_sh for N=128) resident across all hr heads with zero Bp reloads.
+                if preload_b2:
+                    for _p0 in T.serial(1):
                         if s_aligned:
-                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], W_intra_sh)
-                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:BN], dY_sh)
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:BN], B0_sh)
                         else:
                             for l, n in T.Parallel(L, BN):
                                 t = cx * L + l
                                 if t < S:
-                                    W_intra_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                    B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                    dY_sh[l, n] = C[bx, t, gx, n]
+                                    B0_sh[l, n] = Bp[bx, t, gx, n]
                                 else:
-                                    W_intra_sh[l, n] = T.Cast(ts, 0.0)
-                                    B_sh[l, n] = T.Cast(ts, 0.0)
+                                    dY_sh[l, n] = T.Cast(ts, 0.0)
+                                    B0_sh[l, n] = T.Cast(ts, 0.0)
                         T.sync_threads()
-                        T.tcgen05_gemm(
-                            W_intra_sh, B_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0]
-                        )
-                    else:
+                        T.tcgen05_gemm(dY_sh, B0_sh, cb_tmem, transpose_B=True, clear_accum=True, mbar=mbar_cb[0])
+                        T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                        p_cb = p_cb ^ 1
+                        T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(C[bx, cx * L : (cx + 1) * L, gx, BN : 2 * BN], dY_sh)
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, BN : 2 * BN], B1_sh)
+                        else:
+                            for l, n in T.Parallel(L, BN):
+                                t = cx * L + l
+                                if t < S:
+                                    dY_sh[l, n] = C[bx, t, gx, BN + n]
+                                    B1_sh[l, n] = Bp[bx, t, gx, BN + n]
+                                else:
+                                    dY_sh[l, n] = T.Cast(ts, 0.0)
+                                    B1_sh[l, n] = T.Cast(ts, 0.0)
+                        T.sync_threads()
+                        T.tcgen05_gemm(dY_sh, B1_sh, cb_tmem, transpose_B=True, clear_accum=False, mbar=mbar_cb[0])
+                        T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                        p_cb = p_cb ^ 1
+                        T.sync_threads()
+                else:
+                    for nt in T.serial(num_nt):
                         if s_aligned:
                             T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], dY_sh)
-                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                            T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B0_sh)
                         else:
                             for l, n in T.Parallel(L, BN):
                                 t = cx * L + l
                                 if t < S:
                                     dY_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                    B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                    B0_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
                                 else:
                                     dY_sh[l, n] = T.Cast(ts, 0.0)
-                                    B_sh[l, n] = T.Cast(ts, 0.0)
+                                    B0_sh[l, n] = T.Cast(ts, 0.0)
                         T.sync_threads()
-                        T.tcgen05_gemm(dY_sh, B_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0])
-                    T.mbarrier_wait_parity(mbar_cb[0], p_cb)
-                    p_cb = p_cb ^ 1
-                    T.sync_threads()
+                        T.tcgen05_gemm(dY_sh, B0_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0])
+                        T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                        p_cb = p_cb ^ 1
+                        T.sync_threads()
 
                 for r in T.serial(hr):
                     hx = hgx * hr + r
                     a_val = A[hx]
                     d_val = D[hx]
-                    dA_end = dA_cumsum[bx, hx, cx, L - 1]
+                    dA_end = dA_cumsum[bx, hx, cx, L - 1] * log2e
                     for l in T.Parallel(L):
                         t = cx * L + l
-                        da_l = dA_cumsum[bx, hx, cx, l]
-                        aux_f32_sh[0, l] = da_l
+                        da_log2 = dA_cumsum[bx, hx, cx, l] * log2e
+                        lr_f = T.if_then_else(aux_i32_sh[1, l] == last_run_v, aux_f32_sh[7, l], 0.0)
+                        aux_f32_sh[0, l] = da_log2
                         aux_f32_sh[1, l] = T.if_then_else(
-                            (t < S) & (aux_i32_sh[0, l] >= 0),
+                            (t < S) & (aux_f32_sh[7, l] > 0.0),
                             Dt[bx, T.min(t, S - 1), hx],
                             0.0,
                         )
-                        aux_f32_sh[2, l] = T.exp2(T.min(dA_end - da_l, exp_cap) * log2e) * aux_f32_sh[8, l]
-                        aux_f32_sh[5, l] = ds1_in[bx, hx, cx, l]
+                        aux_f32_sh[2, l] = T.exp2(T.min(dA_end - da_log2, exp_cap_log2)) * lr_f
+                        aux_f32_sh[4, l] = ds1_in[bx, hx, cx, l]
+                    T.sync_threads()
 
-                    if fast_path:
+                    # Pass 1: dYX = dY @ X^T -> v_tmem (0:64) & u_tmem (64:128) via unsplit X_sh + dZ_sh
+                    for pt in T.serial(num_pt):
                         if s_aligned:
-                            T.copy(dY[bx, cx * L : (cx + 1) * L, hx, 0:BP], dY_sh)
-                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, 0:BP], X_sh)
+                            T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
+                            T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
                             T.sync_threads()
                             for l, p in T.Parallel(L, BP):
                                 v_f = aux_f32_sh[7, l]
@@ -7779,96 +8148,64 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                                 t = cx * L + l
                                 if t < S:
                                     v_f = aux_f32_sh[7, l]
-                                    dY_sh[l, p] = T.Cast(ts, T.Cast(accum, dY[bx, t, hx, p]) * v_f)
-                                    X_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t, hx, p]) * v_f)
+                                    dY_sh[l, p] = T.Cast(ts, T.Cast(accum, dY[bx, t, hx, pt * BP + p]) * v_f)
+                                    X_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t, hx, pt * BP + p]) * v_f)
                                 else:
                                     dY_sh[l, p] = T.Cast(ts, 0.0)
                                     X_sh[l, p] = T.Cast(ts, 0.0)
-                        for p, n in T.Parallel(BP, BN):
-                            if state_matches_ts:
-                                dZ_sh[p, n] = dZ[bx, hx, cx, p, n]
-                            else:
-                                dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, p, n])
                         T.sync_threads()
 
-                        # GEMM 1: dYX = dY @ X^T -> mat_tmem, overlapped with register-only dD_row (zero SMEM writes!)
-                        T.tcgen05_gemm(dY_sh, X_sh, mat_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dyx[0])
-                        for l, p in T.Parallel(L, BP):
-                            U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
-                        T.reduce_sum(U_acc, dD_row_acc_f, dim=1, clear=True)
+                        for l, p in T.Parallel(64, BP):
+                            dZ_sh[l, p] = X_sh[l, p]
+                        T.sync_threads()
+                        T.tcgen05_gemm(dY_sh, dZ_sh, v_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
                         T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
                         p_dyx = p_dyx ^ 1
                         T.sync_threads()
 
-                        # Drain cb_tmem and mat_tmem BEFORE launching u_tmem so no T.copy sits inside tcgen05..mbar
-                        T.copy(cb_tmem, cb_local)
-                        T.copy(mat_tmem, mat_local)
-                        # GEMM 4 (overlapped): U = B @ dZ^T -> u_tmem concurrently with register-only exp2 + ds2a
-                        T.tcgen05_gemm(B_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=True, mbar=mbar_u[0])
-                        for i, j in T.Parallel(L, L):
-                            ok = (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j])
+                        for l, p in T.Parallel(64, BP):
+                            dZ_sh[l, p] = X_sh[64 + l, p]
+                        T.sync_threads()
+                        T.tcgen05_gemm(dY_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
+                        T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
+                        p_dyx = p_dyx ^ 1
+                        T.sync_threads()
+
+                    # Build W_intra_sh (128, 128) FIRST so cb_local (64 regs) dies before U_acc (32 regs)!
+                    T.copy(cb_tmem, cb_local)
+                    for i, j in T.Parallel(L, L):
+                        if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
                             decay = (
-                                T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
+                                T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
                                 * aux_f32_sh[7, i]
                                 * aux_f32_sh[7, j]
                             )
-                            cb_dec = T.if_then_else(ok, cb_local[i, j] * decay, 0.0)
-                            cb_local[i, j] = cb_dec
-                            mat_local[i, j] = cb_dec * mat_local[i, j] * aux_f32_sh[1, j]
-                        T.reduce_sum(mat_local, ds2a_f, dim=1, clear=True)
-                        T.mbarrier_wait_parity(mbar_u[0], p_u)
-                        p_u = p_u ^ 1
-                        T.sync_threads()
-
-                        # Materialize W_intra_sh & aux_f32_sh[6] outside tcgen05..mbar (zero SMEM writes in flight)
-                        for i, j in T.Parallel(L, L):
-                            W_intra_sh[i, j] = T.Cast(ts, cb_local[i, j])
-                        for l in T.Parallel(L):
-                            aux_f32_sh[6, l] = aux_f32_sh[5, l] + ds2a_f[l]
-                        T.copy(u_tmem, U_acc)
-                        T.sync_threads()
-                        # GEMM 3 (overlapped): V = W_intra^T @ dY runs concurrently with dX_acc + ddt_inter
-                        T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
-                        for l, p in T.Parallel(L, BP):
-                            u_val = U_acc[l, p] * aux_f32_sh[2, l]
-                            dX_acc[l, p] = aux_f32_sh[1, l] * u_val
-                            U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
-                        T.reduce_sum(U_acc, ddt_inter_acc_f, dim=1, clear=True)
-                        T.mbarrier_wait_parity(mbar_v[0], p_v)
-                        p_v = p_v ^ 1
-                        T.sync_threads()
-
-                        # Finalize dX into dead dY_sh (after mbar_v + sync_threads -> race-free) + ddt_intra
-                        T.copy(v_tmem, U_acc)
-                        for l, p in T.Parallel(L, BP):
-                            v_val = U_acc[l, p]
-                            dx_val = aux_f32_sh[1, l] * v_val + dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
-                            dY_sh[l, p] = T.Cast(ts, dx_val * aux_f32_sh[7, l])
-                            U_acc[l, p] = v_val * T.Cast(accum, X_sh[l, p])
-                        T.reduce_sum(U_acc, ddt_intra_acc_f, dim=1, clear=True)
-
-                        for l in T.Parallel(L):
-                            ddt_intra_v = ddt_intra_acc_f[l]
-                            ddt_inter_v = ddt_inter_acc_f[l]
-                            aux_f32_sh[10, l] = ddt_intra_v
-                            aux_f32_sh[3, l] = ddt_inter_v
-                            aux_f32_sh[4, l] = dD_row_acc_f[l]
-                            aux_f32_sh[5, l] = aux_f32_sh[6, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
-                        T.sync_threads()
-
-                        # 128-byte coalesced dX store from dY_sh
-                        if s_aligned:
-                            T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, 0:BP])
+                            W_intra_sh[i, j] = T.Cast(ts, cb_local[i, j] * decay)
                         else:
-                            for l, p in T.Parallel(L, BP):
-                                t = cx * L + l
-                                if t < S:
-                                    dX[bx, t, hx, p] = dY_sh[l, p]
-                        T.sync_threads()
-                    else:
-                        T.sync_threads()
-                        # Pass 1: dYX = dY @ X^T -> mat_tmem
-                        for pt in T.serial(num_pt):
+                            W_intra_sh[i, j] = T.Cast(ts, 0.0)
+                    T.sync_threads()
+
+                    # Compute ds2a in two branchless (128, 64) halves (W_intra_sh already carries causal/seg mask)
+                    T.copy(v_tmem, U_acc)
+                    for i, j in T.Parallel(L, 64):
+                        U_acc[i, j] = T.Cast(accum, W_intra_sh[i, j]) * U_acc[i, j] * aux_f32_sh[1, j]
+                    T.reduce_sum(U_acc, ds2a_f, dim=1, clear=True)
+                    T.sync_threads()
+
+                    T.copy(u_tmem, U_acc)
+                    for i, j in T.Parallel(L, 64):
+                        U_acc[i, j] = T.Cast(accum, W_intra_sh[i, 64 + j]) * U_acc[i, j] * aux_f32_sh[1, 64 + j]
+                    T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
+                    for l in T.Parallel(L):
+                        aux_f32_sh[5, l] = aux_f32_sh[4, l] + ds2a_f[l] + row_tmp_f[l]
+                    T.sync_threads()
+
+                    # Pass 2: V_intra + dD_row + ddt_intra, then U_inter + dX staged into dY_sh + ddt_inter
+                    T.clear(ddt_intra_acc_f)
+                    T.clear(ddt_inter_acc_f)
+                    T.clear(dD_row_acc_f)
+                    for pt in T.serial(num_pt):
+                        if not single_pt:
                             if s_aligned:
                                 T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
                                 T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
@@ -7888,131 +8225,103 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                                         dY_sh[l, p] = T.Cast(ts, 0.0)
                                         X_sh[l, p] = T.Cast(ts, 0.0)
                             T.sync_threads()
-                            T.tcgen05_gemm(
-                                dY_sh, X_sh, mat_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0]
-                            )
-                            T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                            p_dyx = p_dyx ^ 1
-                            T.sync_threads()
 
-                        T.copy(cb_tmem, cb_local)
-                        T.copy(mat_tmem, mat_local)
-                        for i, j in T.Parallel(L, L):
-                            if (i >= j) & (aux_i32_sh[1, i] == aux_i32_sh[1, j]):
-                                decay = (
-                                    T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                                    * aux_f32_sh[7, i]
-                                    * aux_f32_sh[7, j]
-                                )
-                                cb_dec = cb_local[i, j] * decay
-                                W_intra_sh[i, j] = T.Cast(ts, cb_dec)
-                                mat_local[i, j] = cb_dec * mat_local[i, j] * aux_f32_sh[1, j]
-                            else:
-                                W_intra_sh[i, j] = T.Cast(ts, 0.0)
-                                mat_local[i, j] = 0.0
-                        T.reduce_sum(mat_local, ds2a_f, dim=1, clear=True)
+                        T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
+                        for l, p in T.Parallel(L, BP):
+                            U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
+                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
                         for l in T.Parallel(L):
-                            aux_f32_sh[6, l] = aux_f32_sh[5, l] + ds2a_f[l]
+                            dD_row_acc_f[l] = dD_row_acc_f[l] + row_tmp_f[l]
+                        T.mbarrier_wait_parity(mbar_v[0], p_v)
+                        p_v = p_v ^ 1
                         T.sync_threads()
 
-                        T.clear(ddt_intra_acc_f)
-                        T.clear(ddt_inter_acc_f)
-                        T.clear(dD_row_acc_f)
-                        for pt in T.serial(num_pt):
-                            if not single_pt:
-                                if s_aligned:
-                                    T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
-                                    T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
-                                    T.sync_threads()
-                                    for l, p in T.Parallel(L, BP):
-                                        v_f = aux_f32_sh[7, l]
-                                        dY_sh[l, p] = T.Cast(ts, T.Cast(accum, dY_sh[l, p]) * v_f)
-                                        X_sh[l, p] = T.Cast(ts, T.Cast(accum, X_sh[l, p]) * v_f)
-                                else:
-                                    for l, p in T.Parallel(L, BP):
-                                        t = cx * L + l
-                                        if t < S:
-                                            v_f = aux_f32_sh[7, l]
-                                            dY_sh[l, p] = T.Cast(ts, T.Cast(accum, dY[bx, t, hx, pt * BP + p]) * v_f)
-                                            X_sh[l, p] = T.Cast(ts, T.Cast(accum, X[bx, t, hx, pt * BP + p]) * v_f)
-                                        else:
-                                            dY_sh[l, p] = T.Cast(ts, 0.0)
-                                            X_sh[l, p] = T.Cast(ts, 0.0)
-                                T.sync_threads()
+                        T.copy(v_tmem, dX_acc)
+                        for l, p in T.Parallel(L, BP):
+                            U_acc[l, p] = dX_acc[l, p] * T.Cast(accum, X_sh[l, p])
+                            dX_acc[l, p] = aux_f32_sh[1, l] * dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
+                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
+                        for l in T.Parallel(L):
+                            ddt_intra_acc_f[l] = ddt_intra_acc_f[l] + row_tmp_f[l]
+                        T.sync_threads()
 
-                            T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
-                            for l, p in T.Parallel(L, BP):
-                                U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
-                            T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                            for l in T.Parallel(L):
-                                dD_row_acc_f[l] = dD_row_acc_f[l] + row_tmp_f[l]
-                            T.mbarrier_wait_parity(mbar_v[0], p_v)
-                            p_v = p_v ^ 1
-                            T.copy(v_tmem, dX_acc)
-
-                            for l, p in T.Parallel(L, BP):
-                                U_acc[l, p] = dX_acc[l, p] * T.Cast(accum, X_sh[l, p])
-                                dX_acc[l, p] = aux_f32_sh[1, l] * dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
-                            T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                            for l in T.Parallel(L):
-                                ddt_intra_acc_f[l] = ddt_intra_acc_f[l] + row_tmp_f[l]
+                        if preload_b2:
+                            if state_matches_ts:
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:BN], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, BN):
+                                    dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, n])
+                            T.sync_threads()
+                            T.tcgen05_gemm(B0_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=True, mbar=mbar_u[0])
+                            T.mbarrier_wait_parity(mbar_u[0], p_u)
+                            p_u = p_u ^ 1
                             T.sync_threads()
 
+                            if state_matches_ts:
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, BN : 2 * BN], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, BN):
+                                    dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, BN + n])
+                            T.sync_threads()
+                            T.tcgen05_gemm(B1_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=False, mbar=mbar_u[0])
+                            T.mbarrier_wait_parity(mbar_u[0], p_u)
+                            p_u = p_u ^ 1
+                            T.sync_threads()
+                        else:
                             for nt in T.serial(num_nt):
-                                if not preload_b:
+                                if not preload_b1:
                                     if s_aligned:
-                                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B0_sh)
                                     else:
                                         for l, n in T.Parallel(L, BN):
                                             t = cx * L + l
                                             if t < S:
-                                                B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                                B0_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
                                             else:
-                                                B_sh[l, n] = T.Cast(ts, 0.0)
-                                for p, n in T.Parallel(BP, BN):
-                                    if state_matches_ts:
-                                        dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                    else:
+                                                B0_sh[l, n] = T.Cast(ts, 0.0)
+                                if state_matches_ts:
+                                    T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], dZ_sh)
+                                else:
+                                    for p, n in T.Parallel(BP, BN):
                                         dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
                                 T.sync_threads()
                                 T.tcgen05_gemm(
-                                    B_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_u[0]
+                                    B0_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_u[0]
                                 )
                                 T.mbarrier_wait_parity(mbar_u[0], p_u)
                                 p_u = p_u ^ 1
-                                if num_nt > 1:
-                                    T.sync_threads()
+                                T.sync_threads()
 
-                            T.copy(u_tmem, U_acc)
-                            for l, p in T.Parallel(L, BP):
-                                u_val = U_acc[l, p] * aux_f32_sh[2, l]
-                                dY_sh[l, p] = T.Cast(
-                                    ts,
-                                    (dX_acc[l, p] + aux_f32_sh[1, l] * u_val) * aux_f32_sh[7, l],
-                                )
-                                U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
-                            T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                            for l in T.Parallel(L):
-                                ddt_inter_acc_f[l] = ddt_inter_acc_f[l] + row_tmp_f[l]
-                            T.sync_threads()
-
-                            if s_aligned:
-                                T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
-                            else:
-                                for l, p in T.Parallel(L, BP):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dX[bx, t, hx, pt * BP + p] = dY_sh[l, p]
-                            T.sync_threads()
-
+                        T.copy(u_tmem, U_acc)
+                        for l, p in T.Parallel(L, BP):
+                            u_val = U_acc[l, p] * aux_f32_sh[2, l]
+                            dY_sh[l, p] = T.Cast(
+                                ts,
+                                (dX_acc[l, p] + aux_f32_sh[1, l] * u_val) * aux_f32_sh[7, l],
+                            )
+                            U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
+                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
                         for l in T.Parallel(L):
-                            ddt_intra_v = ddt_intra_acc_f[l]
-                            ddt_inter_v = ddt_inter_acc_f[l]
-                            aux_f32_sh[10, l] = ddt_intra_v
-                            aux_f32_sh[3, l] = ddt_inter_v
-                            aux_f32_sh[4, l] = dD_row_acc_f[l]
-                            aux_f32_sh[5, l] = aux_f32_sh[6, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
+                            ddt_inter_acc_f[l] = ddt_inter_acc_f[l] + row_tmp_f[l]
                         T.sync_threads()
+
+                        if s_aligned:
+                            T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
+                        else:
+                            for l, p in T.Parallel(L, BP):
+                                t = cx * L + l
+                                if t < S:
+                                    dX[bx, t, hx, pt * BP + p] = dY_sh[l, p]
+                        T.sync_threads()
+
+                    for l in T.Parallel(L):
+                        ddt_intra_v = ddt_intra_acc_f[l]
+                        ddt_inter_v = ddt_inter_acc_f[l]
+                        aux_f32_sh[0, l] = dD_row_acc_f[l]
+                        aux_f32_sh[2, l] = ddt_intra_v
+                        aux_f32_sh[3, l] = ddt_inter_v
+                        aux_f32_sh[4, l] = aux_f32_sh[5, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
+                    T.sync_threads()
 
                     # 16x8 two-level parallel reverse cumsum fused with z_sum, dD_total, dA_chunk
                     if tid < 16:
@@ -8025,33 +8334,33 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                             l8 = tid * 8 + (7 - k_rev)
                             dt_v = aux_f32_sh[1, l8]
                             z_p = z_p + dt_v * aux_f32_sh[3, l8]
-                            d_p = d_p + aux_f32_sh[4, l8]
-                            loc_run = loc_run + aux_f32_sh[5, l8]
-                            aux_f32_sh[6, l8] = loc_run
+                            d_p = d_p + aux_f32_sh[0, l8]
+                            loc_run = loc_run + aux_f32_sh[4, l8]
+                            aux_f32_sh[5, l8] = loc_run
                             dt_blk_s = dt_blk_s + dt_v
                             da_blk_l = da_blk_l + loc_run * dt_v
-                        aux_f32_sh[9, tid] = z_p
-                        aux_f32_sh[9, 16 + tid] = d_p
-                        aux_f32_sh[9, 32 + tid] = loc_run
-                        aux_f32_sh[9, 48 + tid] = dt_blk_s
-                        aux_f32_sh[9, 64 + tid] = da_blk_l
+                        aux_f32_sh[6, tid] = z_p
+                        aux_f32_sh[6, 16 + tid] = d_p
+                        aux_f32_sh[6, 32 + tid] = loc_run
+                        aux_f32_sh[6, 48 + tid] = dt_blk_s
+                        aux_f32_sh[6, 64 + tid] = da_blk_l
                     T.sync_threads()
 
                     if tid == 0:
                         z_sum = 0.0
                         dD_total = 0.0
                         for k16 in T.serial(16):
-                            z_sum = z_sum + aux_f32_sh[9, k16]
-                            dD_total = dD_total + aux_f32_sh[9, 16 + k16]
+                            z_sum = z_sum + aux_f32_sh[6, k16]
+                            dD_total = dD_total + aux_f32_sh[6, 16 + k16]
 
                         if last_run_v == 0:
                             carry_da = dS_inter[bx, hx, cx] + z_sum
                             dA_chunk = 0.0
                             for b_rev in T.serial(16):
                                 b_idx = 15 - b_rev
-                                blk_s = aux_f32_sh[9, 32 + b_idx]
-                                aux_f32_sh[9, 32 + b_idx] = carry_da
-                                dA_chunk = dA_chunk + aux_f32_sh[9, 64 + b_idx] + carry_da * aux_f32_sh[9, 48 + b_idx]
+                                blk_s = aux_f32_sh[6, 32 + b_idx]
+                                aux_f32_sh[6, 32 + b_idx] = carry_da
+                                dA_chunk = dA_chunk + aux_f32_sh[6, 64 + b_idx] + carry_da * aux_f32_sh[6, 48 + b_idx]
                                 carry_da = carry_da + blk_s
                         else:
                             run_da = dS_inter[bx, hx, cx] + z_sum
@@ -8063,11 +8372,11 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                                 if cur_rid != prev_rid:
                                     run_da = 0.0
                                     prev_rid = cur_rid
-                                run_da = run_da + aux_f32_sh[5, l]
-                                aux_f32_sh[6, l] = run_da
+                                run_da = run_da + aux_f32_sh[4, l]
+                                aux_f32_sh[5, l] = run_da
                                 dA_chunk = dA_chunk + run_da * aux_f32_sh[1, l]
                             for b_zero in T.serial(16):
-                                aux_f32_sh[9, 32 + b_zero] = 0.0
+                                aux_f32_sh[6, 32 + b_zero] = 0.0
                         dA_bhc[bx, hx, cx] = dA_chunk
                         dD_bhc[bx, hx, cx] = dD_total
                     T.sync_threads()
@@ -8075,8 +8384,8 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                     for l in T.Parallel(L):
                         t = cx * L + l
                         if t < S:
-                            da_l = aux_f32_sh[6, l] + aux_f32_sh[9, 32 + (l // 8)]
-                            dDt[bx, t, hx] = (aux_f32_sh[10, l] + aux_f32_sh[3, l] + da_l * a_val) * aux_f32_sh[7, l]
+                            da_l = aux_f32_sh[5, l] + aux_f32_sh[6, 32 + (l // 8)]
+                            dDt[bx, t, hx] = (aux_f32_sh[2, l] + aux_f32_sh[3, l] + da_l * a_val) * aux_f32_sh[7, l]
                     T.sync_threads()
 
         return ssm2_chunk_bwd_dx_ddt_sm100_tmem_seg
@@ -8103,22 +8412,24 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
             tid = T.get_thread_binding(0)
             gx = hgx // sub_per_group
 
-            # 2D SMEM tiles allocated FIRST (all exact 1024B multiples)
+            # 2D SMEM tiles allocated FIRST (all exact 1024B multiples; 104 KiB for N=128, 88 KiB otherwise)
             W_intra_sh = T.alloc_shared((L, L), ts)
-            B_sh = T.alloc_shared((L, BN), ts)
+            B0_sh = T.alloc_shared((L, BN), ts)
+            if preload_b2:
+                B1_sh = T.alloc_shared((L, BN), ts)
             dY_sh = T.alloc_shared((L, BP), ts)
             X_sh = T.alloc_shared((L, BP), ts)
             dZ_sh = T.alloc_shared((BP, BN), ts)
 
-            # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffer LAST:
-            # aux_f32_sh: [0]=dA_cs, [1]=dt, [2]=decay_t, [3]=ddt_inter,
-            #             [4]=dD_row, [5]=ds1_in/ds, [6]=ds_pre/loc_run,
-            #             [7]=red_scratch, [8]=ddt_intra, [9]=pad (5 KiB = 5 * 1024B)
-            aux_f32_sh = T.alloc_shared((10, L), accum)
+            # Auxiliary 1D SMEM packed into 1024B-aligned 2D buffer LAST (4 KiB -> 108 KiB total <= 113 KiB):
+            # aux_f32_sh: [0]=dA_cs_log2 (reused dD_row), [1]=dt,
+            #             [2]=decay_t (reused ddt_intra), [3]=ddt_inter,
+            #             [4]=ds1_in (reused ds), [5]=ds_pre (reused loc_run),
+            #             [6]=red_scratch, [7]=pad
+            aux_f32_sh = T.alloc_shared((8, L), accum)
 
-            # Uniform 128-row Blackwell TMEM accumulators (384 cols <= 512)
+            # Uniform 128-row Blackwell TMEM accumulators (128-col first; 256 cols <= 256 -> 2 CTAs/SM)
             cb_tmem = T.alloc_tmem((L, L), accum)
-            mat_tmem = T.alloc_tmem((L, L), accum)
             v_tmem = T.alloc_tmem((L, BP), accum)
             u_tmem = T.alloc_tmem((L, BP), accum)
             mbar_cb = T.alloc_barrier(1)
@@ -8134,9 +8445,8 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
             p_u = T.alloc_var("int32")
             p_u = 0
 
-            # Register fragments (<= 128 regs/thr at threads=256 -> zero spills)
+            # Disjoint live ranges: cb_local (64 regs) dies before dX_acc + U_acc (32 + 32 regs) -> 2 CTAs/SM
             cb_local = T.alloc_fragment((L, L), accum)
-            mat_local = T.alloc_fragment((L, L), accum)
             dX_acc = T.alloc_fragment((L, BP), accum)
             U_acc = T.alloc_fragment((L, BP), accum)
             ds2a_f = T.alloc_fragment((L,), accum)
@@ -8163,149 +8473,142 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
             blk_s = T.alloc_var("float32")
             dA_chunk = T.alloc_var("float32")
 
-            # Pass 0: exact FP32 CB_raw = C @ B^T ONCE into persistent cb_tmem
-            # (keeps B_sh resident across all hr heads when preload_b=True)
-            for nt in T.serial(num_nt):
-                if reuse_w_as_c:
+            # Pass 0: exact FP32 CB_raw = C @ B^T ONCE into persistent cb_tmem (128, 128)
+            # Keeps B0_sh (+ B1_sh for N=128) resident across all hr heads with zero Bp reloads.
+            if preload_b2:
+                for _p0 in T.serial(1):
                     if s_aligned:
-                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], W_intra_sh)
-                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, 0:BN], dY_sh)
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, 0:BN], B0_sh)
                     else:
                         for l, n in T.Parallel(L, BN):
                             t = cx * L + l
                             if t < S:
-                                W_intra_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                dY_sh[l, n] = C[bx, t, gx, n]
+                                B0_sh[l, n] = Bp[bx, t, gx, n]
                             else:
-                                W_intra_sh[l, n] = T.Cast(ts, 0.0)
-                                B_sh[l, n] = T.Cast(ts, 0.0)
+                                dY_sh[l, n] = T.Cast(ts, 0.0)
+                                B0_sh[l, n] = T.Cast(ts, 0.0)
                     T.sync_threads()
-                    T.tcgen05_gemm(W_intra_sh, B_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0])
-                else:
+                    T.tcgen05_gemm(dY_sh, B0_sh, cb_tmem, transpose_B=True, clear_accum=True, mbar=mbar_cb[0])
+                    T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                    p_cb = p_cb ^ 1
+                    T.sync_threads()
+
+                    if s_aligned:
+                        T.copy(C[bx, cx * L : (cx + 1) * L, gx, BN : 2 * BN], dY_sh)
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, BN : 2 * BN], B1_sh)
+                    else:
+                        for l, n in T.Parallel(L, BN):
+                            t = cx * L + l
+                            if t < S:
+                                dY_sh[l, n] = C[bx, t, gx, BN + n]
+                                B1_sh[l, n] = Bp[bx, t, gx, BN + n]
+                            else:
+                                dY_sh[l, n] = T.Cast(ts, 0.0)
+                                B1_sh[l, n] = T.Cast(ts, 0.0)
+                    T.sync_threads()
+                    T.tcgen05_gemm(dY_sh, B1_sh, cb_tmem, transpose_B=True, clear_accum=False, mbar=mbar_cb[0])
+                    T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                    p_cb = p_cb ^ 1
+                    T.sync_threads()
+            else:
+                for nt in T.serial(num_nt):
                     if s_aligned:
                         T.copy(C[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], dY_sh)
-                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                        T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B0_sh)
                     else:
                         for l, n in T.Parallel(L, BN):
                             t = cx * L + l
                             if t < S:
                                 dY_sh[l, n] = C[bx, t, gx, nt * BN + n]
-                                B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                B0_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
                             else:
                                 dY_sh[l, n] = T.Cast(ts, 0.0)
-                                B_sh[l, n] = T.Cast(ts, 0.0)
+                                B0_sh[l, n] = T.Cast(ts, 0.0)
                     T.sync_threads()
-                    T.tcgen05_gemm(dY_sh, B_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0])
-                T.mbarrier_wait_parity(mbar_cb[0], p_cb)
-                p_cb = p_cb ^ 1
-                T.sync_threads()
+                    T.tcgen05_gemm(dY_sh, B0_sh, cb_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_cb[0])
+                    T.mbarrier_wait_parity(mbar_cb[0], p_cb)
+                    p_cb = p_cb ^ 1
+                    T.sync_threads()
 
             for r in T.serial(hr):
                 hx = hgx * hr + r
                 a_val = A[hx]
                 d_val = D[hx]
-                dA_end = dA_cumsum[bx, hx, cx, L - 1]
+                dA_end = dA_cumsum[bx, hx, cx, L - 1] * log2e
                 for l in T.Parallel(L):
                     t = cx * L + l
-                    da_l = dA_cumsum[bx, hx, cx, l]
-                    aux_f32_sh[0, l] = da_l
+                    da_log2 = dA_cumsum[bx, hx, cx, l] * log2e
+                    aux_f32_sh[0, l] = da_log2
                     aux_f32_sh[1, l] = T.if_then_else(t < S, Dt[bx, T.min(t, S - 1), hx], 0.0)
-                    aux_f32_sh[2, l] = T.exp2(T.min(dA_end - da_l, exp_cap) * log2e)
-                    aux_f32_sh[5, l] = ds1_in[bx, hx, cx, l]
+                    aux_f32_sh[2, l] = T.exp2(T.min(dA_end - da_log2, exp_cap_log2))
+                    aux_f32_sh[4, l] = ds1_in[bx, hx, cx, l]
+                T.sync_threads()
 
-                if fast_path:
+                # Pass 1: dYX = dY @ X^T -> v_tmem (0:64) & u_tmem (64:128) via unsplit X_sh + dZ_sh
+                for pt in T.serial(num_pt):
                     if s_aligned:
-                        T.copy(dY[bx, cx * L : (cx + 1) * L, hx, 0:BP], dY_sh)
-                        T.copy(X[bx, cx * L : (cx + 1) * L, hx, 0:BP], X_sh)
+                        T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
+                        T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
                     else:
                         for l, p in T.Parallel(L, BP):
                             t = cx * L + l
                             if t < S:
-                                dY_sh[l, p] = dY[bx, t, hx, p]
-                                X_sh[l, p] = X[bx, t, hx, p]
+                                dY_sh[l, p] = dY[bx, t, hx, pt * BP + p]
+                                X_sh[l, p] = X[bx, t, hx, pt * BP + p]
                             else:
                                 dY_sh[l, p] = T.Cast(ts, 0.0)
                                 X_sh[l, p] = T.Cast(ts, 0.0)
-                    for p, n in T.Parallel(BP, BN):
-                        if state_matches_ts:
-                            dZ_sh[p, n] = dZ[bx, hx, cx, p, n]
-                        else:
-                            dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, p, n])
                     T.sync_threads()
 
-                    # GEMM 1: dYX = dY @ X^T -> mat_tmem, overlapped with register-only dD_row (zero SMEM writes!)
-                    T.tcgen05_gemm(dY_sh, X_sh, mat_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dyx[0])
-                    for l, p in T.Parallel(L, BP):
-                        U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
-                    T.reduce_sum(U_acc, dD_row_acc_f, dim=1, clear=True)
+                    for l, p in T.Parallel(64, BP):
+                        dZ_sh[l, p] = X_sh[l, p]
+                    T.sync_threads()
+                    T.tcgen05_gemm(dY_sh, dZ_sh, v_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
                     T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
                     p_dyx = p_dyx ^ 1
                     T.sync_threads()
 
-                    # Drain cb_tmem and mat_tmem BEFORE launching u_tmem so no T.copy sits inside tcgen05..mbar
-                    T.copy(cb_tmem, cb_local)
-                    T.copy(mat_tmem, mat_local)
-                    # GEMM 4 (overlapped): U = B @ dZ^T -> u_tmem concurrently with register-only exp2 + ds2a
-                    T.tcgen05_gemm(B_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=True, mbar=mbar_u[0])
-                    for i, j in T.Parallel(L, L):
-                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                        cb_dec = T.if_then_else(i >= j, cb_local[i, j] * decay, 0.0)
-                        cb_local[i, j] = cb_dec
-                        mat_local[i, j] = cb_dec * mat_local[i, j] * aux_f32_sh[1, j]
-                    T.reduce_sum(mat_local, ds2a_f, dim=1, clear=True)
-                    T.mbarrier_wait_parity(mbar_u[0], p_u)
-                    p_u = p_u ^ 1
+                    for l, p in T.Parallel(64, BP):
+                        dZ_sh[l, p] = X_sh[64 + l, p]
+                    T.sync_threads()
+                    T.tcgen05_gemm(dY_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
+                    T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
+                    p_dyx = p_dyx ^ 1
                     T.sync_threads()
 
-                    # Materialize W_intra_sh & aux_f32_sh[6] outside tcgen05..mbar (zero SMEM writes in flight)
-                    for i, j in T.Parallel(L, L):
-                        W_intra_sh[i, j] = T.Cast(ts, cb_local[i, j])
-                    for l in T.Parallel(L):
-                        aux_f32_sh[6, l] = aux_f32_sh[5, l] + ds2a_f[l]
-                    T.copy(u_tmem, U_acc)
-                    T.sync_threads()
-                    # GEMM 3 (overlapped): V = W_intra^T @ dY runs concurrently with dX_acc + ddt_inter
-                    T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
-                    for l, p in T.Parallel(L, BP):
-                        u_val = U_acc[l, p] * aux_f32_sh[2, l]
-                        dX_acc[l, p] = aux_f32_sh[1, l] * u_val
-                        U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
-                    T.reduce_sum(U_acc, ddt_inter_acc_f, dim=1, clear=True)
-                    T.mbarrier_wait_parity(mbar_v[0], p_v)
-                    p_v = p_v ^ 1
-                    T.sync_threads()
-
-                    # Finalize dX into dead dY_sh (after mbar_v + sync_threads -> race-free) + ddt_intra
-                    T.copy(v_tmem, U_acc)
-                    for l, p in T.Parallel(L, BP):
-                        v_val = U_acc[l, p]
-                        dx_val = aux_f32_sh[1, l] * v_val + dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
-                        dY_sh[l, p] = T.Cast(ts, dx_val)
-                        U_acc[l, p] = v_val * T.Cast(accum, X_sh[l, p])
-                    T.reduce_sum(U_acc, ddt_intra_acc_f, dim=1, clear=True)
-
-                    for l in T.Parallel(L):
-                        ddt_intra_v = ddt_intra_acc_f[l]
-                        ddt_inter_v = ddt_inter_acc_f[l]
-                        aux_f32_sh[8, l] = ddt_intra_v
-                        aux_f32_sh[3, l] = ddt_inter_v
-                        aux_f32_sh[4, l] = dD_row_acc_f[l]
-                        aux_f32_sh[5, l] = aux_f32_sh[6, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
-                    T.sync_threads()
-
-                    # 128-byte coalesced dX store from dY_sh
-                    if s_aligned:
-                        T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, 0:BP])
+                # Build W_intra_sh (128, 128) FIRST so cb_local (64 regs) dies before U_acc (32 regs)!
+                T.copy(cb_tmem, cb_local)
+                for i, j in T.Parallel(L, L):
+                    if i >= j:
+                        decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap_log2))
+                        W_intra_sh[i, j] = T.Cast(ts, cb_local[i, j] * decay)
                     else:
-                        for l, p in T.Parallel(L, BP):
-                            t = cx * L + l
-                            if t < S:
-                                dX[bx, t, hx, p] = dY_sh[l, p]
-                    T.sync_threads()
-                else:
-                    T.sync_threads()
-                    # Pass 1: dYX = dY @ X^T -> mat_tmem
-                    for pt in T.serial(num_pt):
+                        W_intra_sh[i, j] = T.Cast(ts, 0.0)
+                T.sync_threads()
+
+                # Compute ds2a in two branchless (128, 64) halves (W_intra_sh already carries causal mask)
+                T.copy(v_tmem, U_acc)
+                for i, j in T.Parallel(L, 64):
+                    U_acc[i, j] = T.Cast(accum, W_intra_sh[i, j]) * U_acc[i, j] * aux_f32_sh[1, j]
+                T.reduce_sum(U_acc, ds2a_f, dim=1, clear=True)
+                T.sync_threads()
+
+                T.copy(u_tmem, U_acc)
+                for i, j in T.Parallel(L, 64):
+                    U_acc[i, j] = T.Cast(accum, W_intra_sh[i, 64 + j]) * U_acc[i, j] * aux_f32_sh[1, 64 + j]
+                T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
+                for l in T.Parallel(L):
+                    aux_f32_sh[5, l] = aux_f32_sh[4, l] + ds2a_f[l] + row_tmp_f[l]
+                T.sync_threads()
+
+                # Pass 2: V_intra + dD_row + ddt_intra, then U_inter + dX staged into dY_sh + ddt_inter
+                T.clear(ddt_intra_acc_f)
+                T.clear(ddt_inter_acc_f)
+                T.clear(dD_row_acc_f)
+                for pt in T.serial(num_pt):
+                    if not single_pt:
                         if s_aligned:
                             T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
                             T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
@@ -8319,114 +8622,98 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                                     dY_sh[l, p] = T.Cast(ts, 0.0)
                                     X_sh[l, p] = T.Cast(ts, 0.0)
                         T.sync_threads()
-                        T.tcgen05_gemm(dY_sh, X_sh, mat_tmem, transpose_B=True, clear_accum=(pt == 0), mbar=mbar_dyx[0])
-                        T.mbarrier_wait_parity(mbar_dyx[0], p_dyx)
-                        p_dyx = p_dyx ^ 1
-                        T.sync_threads()
 
-                    T.copy(cb_tmem, cb_local)
-                    T.copy(mat_tmem, mat_local)
-                    for i, j in T.Parallel(L, L):
-                        if i >= j:
-                            decay = T.exp2(T.min(aux_f32_sh[0, i] - aux_f32_sh[0, j], exp_cap) * log2e)
-                            cb_dec = cb_local[i, j] * decay
-                            W_intra_sh[i, j] = T.Cast(ts, cb_dec)
-                            mat_local[i, j] = cb_dec * mat_local[i, j] * aux_f32_sh[1, j]
-                        else:
-                            W_intra_sh[i, j] = T.Cast(ts, 0.0)
-                            mat_local[i, j] = 0.0
-                    T.reduce_sum(mat_local, ds2a_f, dim=1, clear=True)
+                    T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
+                    for l, p in T.Parallel(L, BP):
+                        U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
+                    T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
                     for l in T.Parallel(L):
-                        aux_f32_sh[6, l] = aux_f32_sh[5, l] + ds2a_f[l]
+                        dD_row_acc_f[l] = dD_row_acc_f[l] + row_tmp_f[l]
+                    T.mbarrier_wait_parity(mbar_v[0], p_v)
+                    p_v = p_v ^ 1
                     T.sync_threads()
 
-                    T.clear(ddt_intra_acc_f)
-                    T.clear(ddt_inter_acc_f)
-                    T.clear(dD_row_acc_f)
-                    for pt in T.serial(num_pt):
-                        if not single_pt:
-                            if s_aligned:
-                                T.copy(dY[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], dY_sh)
-                                T.copy(X[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP], X_sh)
-                            else:
-                                for l, p in T.Parallel(L, BP):
-                                    t = cx * L + l
-                                    if t < S:
-                                        dY_sh[l, p] = dY[bx, t, hx, pt * BP + p]
-                                        X_sh[l, p] = X[bx, t, hx, pt * BP + p]
-                                    else:
-                                        dY_sh[l, p] = T.Cast(ts, 0.0)
-                                        X_sh[l, p] = T.Cast(ts, 0.0)
-                            T.sync_threads()
+                    T.copy(v_tmem, dX_acc)
+                    for l, p in T.Parallel(L, BP):
+                        U_acc[l, p] = dX_acc[l, p] * T.Cast(accum, X_sh[l, p])
+                        dX_acc[l, p] = aux_f32_sh[1, l] * dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
+                    T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
+                    for l in T.Parallel(L):
+                        ddt_intra_acc_f[l] = ddt_intra_acc_f[l] + row_tmp_f[l]
+                    T.sync_threads()
 
-                        T.tcgen05_gemm(W_intra_sh, dY_sh, v_tmem, transpose_A=True, clear_accum=True, mbar=mbar_v[0])
-                        for l, p in T.Parallel(L, BP):
-                            U_acc[l, p] = T.Cast(accum, dY_sh[l, p]) * T.Cast(accum, X_sh[l, p])
-                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                        for l in T.Parallel(L):
-                            dD_row_acc_f[l] = dD_row_acc_f[l] + row_tmp_f[l]
-                        T.mbarrier_wait_parity(mbar_v[0], p_v)
-                        p_v = p_v ^ 1
-                        T.copy(v_tmem, dX_acc)
-
-                        for l, p in T.Parallel(L, BP):
-                            U_acc[l, p] = dX_acc[l, p] * T.Cast(accum, X_sh[l, p])
-                            dX_acc[l, p] = aux_f32_sh[1, l] * dX_acc[l, p] + d_val * T.Cast(accum, dY_sh[l, p])
-                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                        for l in T.Parallel(L):
-                            ddt_intra_acc_f[l] = ddt_intra_acc_f[l] + row_tmp_f[l]
+                    if preload_b2:
+                        if state_matches_ts:
+                            T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, 0:BN], dZ_sh)
+                        else:
+                            for p, n in T.Parallel(BP, BN):
+                                dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, n])
+                        T.sync_threads()
+                        T.tcgen05_gemm(B0_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=True, mbar=mbar_u[0])
+                        T.mbarrier_wait_parity(mbar_u[0], p_u)
+                        p_u = p_u ^ 1
                         T.sync_threads()
 
+                        if state_matches_ts:
+                            T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, BN : 2 * BN], dZ_sh)
+                        else:
+                            for p, n in T.Parallel(BP, BN):
+                                dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, BN + n])
+                        T.sync_threads()
+                        T.tcgen05_gemm(B1_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=False, mbar=mbar_u[0])
+                        T.mbarrier_wait_parity(mbar_u[0], p_u)
+                        p_u = p_u ^ 1
+                        T.sync_threads()
+                    else:
                         for nt in T.serial(num_nt):
-                            if not preload_b:
+                            if not preload_b1:
                                 if s_aligned:
-                                    T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B_sh)
+                                    T.copy(Bp[bx, cx * L : (cx + 1) * L, gx, nt * BN : (nt + 1) * BN], B0_sh)
                                 else:
                                     for l, n in T.Parallel(L, BN):
                                         t = cx * L + l
                                         if t < S:
-                                            B_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
+                                            B0_sh[l, n] = Bp[bx, t, gx, nt * BN + n]
                                         else:
-                                            B_sh[l, n] = T.Cast(ts, 0.0)
-                            for p, n in T.Parallel(BP, BN):
-                                if state_matches_ts:
-                                    dZ_sh[p, n] = dZ[bx, hx, cx, pt * BP + p, nt * BN + n]
-                                else:
+                                            B0_sh[l, n] = T.Cast(ts, 0.0)
+                            if state_matches_ts:
+                                T.copy(dZ[bx, hx, cx, pt * BP : (pt + 1) * BP, nt * BN : (nt + 1) * BN], dZ_sh)
+                            else:
+                                for p, n in T.Parallel(BP, BN):
                                     dZ_sh[p, n] = T.Cast(ts, dZ[bx, hx, cx, pt * BP + p, nt * BN + n])
                             T.sync_threads()
-                            T.tcgen05_gemm(B_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_u[0])
+                            T.tcgen05_gemm(B0_sh, dZ_sh, u_tmem, transpose_B=True, clear_accum=(nt == 0), mbar=mbar_u[0])
                             T.mbarrier_wait_parity(mbar_u[0], p_u)
                             p_u = p_u ^ 1
-                            if num_nt > 1:
-                                T.sync_threads()
+                            T.sync_threads()
 
-                        T.copy(u_tmem, U_acc)
-                        for l, p in T.Parallel(L, BP):
-                            u_val = U_acc[l, p] * aux_f32_sh[2, l]
-                            dY_sh[l, p] = T.Cast(ts, dX_acc[l, p] + aux_f32_sh[1, l] * u_val)
-                            U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
-                        T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
-                        for l in T.Parallel(L):
-                            ddt_inter_acc_f[l] = ddt_inter_acc_f[l] + row_tmp_f[l]
-                        T.sync_threads()
-
-                        if s_aligned:
-                            T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
-                        else:
-                            for l, p in T.Parallel(L, BP):
-                                t = cx * L + l
-                                if t < S:
-                                    dX[bx, t, hx, pt * BP + p] = dY_sh[l, p]
-                        T.sync_threads()
-
+                    T.copy(u_tmem, U_acc)
+                    for l, p in T.Parallel(L, BP):
+                        u_val = U_acc[l, p] * aux_f32_sh[2, l]
+                        dY_sh[l, p] = T.Cast(ts, dX_acc[l, p] + aux_f32_sh[1, l] * u_val)
+                        U_acc[l, p] = T.Cast(accum, X_sh[l, p]) * u_val
+                    T.reduce_sum(U_acc, row_tmp_f, dim=1, clear=True)
                     for l in T.Parallel(L):
-                        ddt_intra_v = ddt_intra_acc_f[l]
-                        ddt_inter_v = ddt_inter_acc_f[l]
-                        aux_f32_sh[8, l] = ddt_intra_v
-                        aux_f32_sh[3, l] = ddt_inter_v
-                        aux_f32_sh[4, l] = dD_row_acc_f[l]
-                        aux_f32_sh[5, l] = aux_f32_sh[6, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
+                        ddt_inter_acc_f[l] = ddt_inter_acc_f[l] + row_tmp_f[l]
                     T.sync_threads()
+
+                    if s_aligned:
+                        T.copy(dY_sh, dX[bx, cx * L : (cx + 1) * L, hx, pt * BP : (pt + 1) * BP])
+                    else:
+                        for l, p in T.Parallel(L, BP):
+                            t = cx * L + l
+                            if t < S:
+                                dX[bx, t, hx, pt * BP + p] = dY_sh[l, p]
+                    T.sync_threads()
+
+                for l in T.Parallel(L):
+                    ddt_intra_v = ddt_intra_acc_f[l]
+                    ddt_inter_v = ddt_inter_acc_f[l]
+                    aux_f32_sh[0, l] = dD_row_acc_f[l]
+                    aux_f32_sh[2, l] = ddt_intra_v
+                    aux_f32_sh[3, l] = ddt_inter_v
+                    aux_f32_sh[4, l] = aux_f32_sh[5, l] - aux_f32_sh[1, l] * (ddt_intra_v + ddt_inter_v)
+                T.sync_threads()
 
                 # 16x8 two-level parallel reverse cumsum fused with z_sum, dD_total, dA_chunk
                 if tid < 16:
@@ -8439,32 +8726,32 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                         l8 = tid * 8 + (7 - k_rev)
                         dt_v = aux_f32_sh[1, l8]
                         z_p = z_p + dt_v * aux_f32_sh[3, l8]
-                        d_p = d_p + aux_f32_sh[4, l8]
-                        loc_run = loc_run + aux_f32_sh[5, l8]
-                        aux_f32_sh[6, l8] = loc_run
+                        d_p = d_p + aux_f32_sh[0, l8]
+                        loc_run = loc_run + aux_f32_sh[4, l8]
+                        aux_f32_sh[5, l8] = loc_run
                         dt_blk_s = dt_blk_s + dt_v
                         da_blk_l = da_blk_l + loc_run * dt_v
-                    aux_f32_sh[7, tid] = z_p
-                    aux_f32_sh[7, 16 + tid] = d_p
-                    aux_f32_sh[7, 32 + tid] = loc_run
-                    aux_f32_sh[7, 48 + tid] = dt_blk_s
-                    aux_f32_sh[7, 64 + tid] = da_blk_l
+                    aux_f32_sh[6, tid] = z_p
+                    aux_f32_sh[6, 16 + tid] = d_p
+                    aux_f32_sh[6, 32 + tid] = loc_run
+                    aux_f32_sh[6, 48 + tid] = dt_blk_s
+                    aux_f32_sh[6, 64 + tid] = da_blk_l
                 T.sync_threads()
 
                 if tid == 0:
                     z_sum = 0.0
                     dD_total = 0.0
                     for k16 in T.serial(16):
-                        z_sum = z_sum + aux_f32_sh[7, k16]
-                        dD_total = dD_total + aux_f32_sh[7, 16 + k16]
+                        z_sum = z_sum + aux_f32_sh[6, k16]
+                        dD_total = dD_total + aux_f32_sh[6, 16 + k16]
 
                     carry_da = dS_inter[bx, hx, cx] + z_sum
                     dA_chunk = 0.0
                     for b_rev in T.serial(16):
                         b_idx = 15 - b_rev
-                        blk_s = aux_f32_sh[7, 32 + b_idx]
-                        aux_f32_sh[7, 32 + b_idx] = carry_da
-                        dA_chunk = dA_chunk + aux_f32_sh[7, 64 + b_idx] + carry_da * aux_f32_sh[7, 48 + b_idx]
+                        blk_s = aux_f32_sh[6, 32 + b_idx]
+                        aux_f32_sh[6, 32 + b_idx] = carry_da
+                        dA_chunk = dA_chunk + aux_f32_sh[6, 64 + b_idx] + carry_da * aux_f32_sh[6, 48 + b_idx]
                         carry_da = carry_da + blk_s
                     dA_bhc[bx, hx, cx] = dA_chunk
                     dD_bhc[bx, hx, cx] = dD_total
@@ -8473,8 +8760,8 @@ def make_chunk_bwd_dx_ddt_sm100_tmem_prim_func(
                 for l in T.Parallel(L):
                     t = cx * L + l
                     if t < S:
-                        da_l = aux_f32_sh[6, l] + aux_f32_sh[7, 32 + (l // 8)]
-                        dDt[bx, t, hx] = aux_f32_sh[8, l] + aux_f32_sh[3, l] + da_l * a_val
+                        da_l = aux_f32_sh[5, l] + aux_f32_sh[6, 32 + (l // 8)]
+                        dDt[bx, t, hx] = aux_f32_sh[2, l] + aux_f32_sh[3, l] + da_l * a_val
                 T.sync_threads()
 
     return ssm2_chunk_bwd_dx_ddt_sm100_tmem

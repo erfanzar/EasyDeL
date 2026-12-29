@@ -20,11 +20,12 @@ layout transposes:
 * **Blackwell SM100/SM103 TMEM + ``tcgen05`` path**
   (:func:`_blocksparse_sm100_tmem_core`): selected automatically on datacenter
   Blackwell GPUs (``100 <= cc < 120``) for ``bf16``/``fp16`` with
-  ``D_qk in {64, 128}`` and ``D_v in {64, 128}`` when no dense 4D ``bias`` or
-  ``attention_mask`` is active. Handles both analytical causal/sliding-window
-  skipping (zero metadata launch) and packed-segment / custom-position /
-  ``qkv_layouts`` / ``logits_soft_cap`` / ``softmax_aux`` via lightweight GPU
-  ``BlockBounds`` + interior unmasked fast paths.
+  ``(D_qk, D_v)`` in ``{64, 128} x {64, 128}``, ``(192, 64)``,
+  ``(192, 128)`` (Kimi-K3 / DeepSeek-V3 MLA), or ``(256, 256)`` when no dense
+  4D ``bias`` or ``attention_mask`` is active. Handles both analytical
+  causal/sliding-window skipping (zero metadata launch) and packed-segment /
+  custom-position / ``qkv_layouts`` / ``logits_soft_cap`` / ``softmax_aux`` via
+  lightweight GPU ``BlockBounds`` + interior unmasked fast paths.
 * **General block-sparse CSR path** (:func:`_blocksparse_sparse_core`):
   handles SM80/SM90 GPUs, ``float32``, arbitrary ``head_dim_qk != head_dim_v``
   (including non-power-of-two and non-16-multiple dims), dense
@@ -56,8 +57,11 @@ from ._kernel import (
     make_bs_bwd_dq_sm100_tmem_prim_func,
     make_bs_bwd_dq_sparse_prim_func,
     make_bs_bwd_dsink_prim_func,
+    make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func,
     make_bs_bwd_preprocess_prim_func,
     make_bs_bwd_reduce_dkdv_prim_func,
+    make_bs_bwd_scale_cast_dkv_prim_func,
+    make_bs_bwd_zero_dkv_prim_func,
     make_bs_fwd_sm100_tmem_prim_func,
     make_bs_fwd_sparse_prim_func,
 )
@@ -74,6 +78,9 @@ _REDUCE_DKDV_FFI_CACHE: dict[tuple, callable] = {}
 _FWD_SM100_FFI_CACHE: dict[tuple, callable] = {}
 _DQ_SM100_FFI_CACHE: dict[tuple, callable] = {}
 _DKV_SM100_FFI_CACHE: dict[tuple, callable] = {}
+_FUSED_QSTAT_MLA_SM100_FFI_CACHE: dict[tuple, callable] = {}
+_ZERO_DKV_FFI_CACHE: dict[tuple, callable] = {}
+_SCALE_CAST_DKV_FFI_CACHE: dict[tuple, callable] = {}
 _FWD_SPARSE_FFI_CACHE: dict[tuple, callable] = {}
 _DQ_SPARSE_FFI_CACHE: dict[tuple, callable] = {}
 _DKV_SPARSE_FFI_CACHE: dict[tuple, callable] = {}
@@ -85,6 +92,17 @@ _SMEM_BUDGET_AMPERE_BYTES: int = 156 * 1024
 _SMEM_BUDGET_SMALL_GPU_BYTES: int = 96 * 1024
 _MIN_DKDV_CTAS_NOSPLIT: int = 256
 _MIN_DKDV_CTAS_NOSPLIT_SM100: int = 512
+_SM100_SUPPORTED_HEAD_DIM_PAIRS = frozenset(
+    {
+        (64, 64),
+        (64, 128),
+        (128, 64),
+        (128, 128),
+        (192, 64),
+        (192, 128),
+        (256, 256),
+    }
+)
 
 
 @functools.lru_cache(maxsize=1)
@@ -156,6 +174,10 @@ def _clamp_sm100_tmem_stages(
         elif kind == "dq":
             smem = (
                 block_m * (head_dim_qk + head_dim_v) + stages * block_n * (head_dim_qk + head_dim_v) + block_m * block_n
+            ) * 2
+        elif head_dim_qk == 256 and head_dim_v == 256:
+            smem = (
+                block_n * (head_dim_qk + head_dim_v) + stages * block_m * (head_dim_qk + head_dim_v) + block_m * block_n
             ) * 2
         else:
             smem = (
@@ -1081,6 +1103,186 @@ def _get_dkv_sm100_ffi(
     return ffi
 
 
+def _get_bwd_zero_dkv_ffi(
+    *,
+    num_rows: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    anchor_dtype,
+):
+    key = ("bs_zero_dkv_f32", int(num_rows), int(head_dim_qk), int(head_dim_v), str(jnp.dtype(anchor_dtype)))
+    with _CACHE_LOCK:
+        cached = _ZERO_DKV_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+    prim = make_bs_bwd_zero_dkv_prim_func(
+        num_rows=int(num_rows),
+        head_dim_qk=int(head_dim_qk),
+        head_dim_v=int(head_dim_v),
+        anchor_dtype=anchor_dtype,
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((int(num_rows), int(head_dim_qk)), jnp.float32),
+            jax.ShapeDtypeStruct((int(num_rows), int(head_dim_v)), jnp.float32),
+        ),
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _ZERO_DKV_FFI_CACHE[key] = ffi
+    return ffi
+
+
+def _get_bwd_scale_cast_dkv_ffi(
+    *,
+    num_rows: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    softmax_scale: float,
+    out_dtype,
+):
+    key = (
+        "bs_scale_cast_dkv",
+        int(num_rows),
+        int(head_dim_qk),
+        int(head_dim_v),
+        round(float(softmax_scale), 8),
+        str(jnp.dtype(out_dtype)),
+    )
+    with _CACHE_LOCK:
+        cached = _SCALE_CAST_DKV_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+    prim = make_bs_bwd_scale_cast_dkv_prim_func(
+        num_rows=int(num_rows),
+        head_dim_qk=int(head_dim_qk),
+        head_dim_v=int(head_dim_v),
+        softmax_scale=float(softmax_scale),
+        out_dtype=out_dtype,
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((int(num_rows), int(head_dim_qk)), out_dtype),
+            jax.ShapeDtypeStruct((int(num_rows), int(head_dim_v)), out_dtype),
+        ),
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _SCALE_CAST_DKV_FFI_CACHE[key] = ffi
+    return ffi
+
+
+def _get_fused_qstat_mla_sm100_ffi(
+    *,
+    batch: int,
+    num_heads: int,
+    num_kv_heads: int,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    block_m: int,
+    block_n: int,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int | None, int | None] | None,
+    use_bounds: bool,
+    use_segments: bool,
+    has_q_seg: bool,
+    has_kv_seg: bool,
+    q_seg_batch: int,
+    kv_seg_batch: int,
+    use_positions: bool,
+    has_q_pos: bool,
+    has_kv_pos: bool,
+    q_pos_batch: int,
+    kv_pos_batch: int,
+    logits_soft_cap: float | None,
+    dtype,
+    threads: int,
+):
+    pass_configs = _pass_configs_for_dtype(dtype)
+    cap_key = None if logits_soft_cap is None else round(float(logits_soft_cap), 8)
+    key = (
+        "bs_fused_qstat_mla_sm100",
+        batch,
+        num_heads,
+        num_kv_heads,
+        seq_len_q,
+        seq_len_k,
+        head_dim_qk,
+        head_dim_v,
+        int(block_m),
+        int(block_n),
+        int(threads),
+        round(float(softmax_scale), 8),
+        bool(causal),
+        window,
+        bool(use_bounds),
+        bool(use_segments),
+        bool(has_q_seg),
+        bool(has_kv_seg),
+        int(q_seg_batch),
+        int(kv_seg_batch),
+        bool(use_positions),
+        bool(has_q_pos),
+        bool(has_kv_pos),
+        int(q_pos_batch),
+        int(kv_pos_batch),
+        cap_key,
+        str(jnp.dtype(dtype)),
+        bool(pass_configs),
+    )
+    with _CACHE_LOCK:
+        cached = _FUSED_QSTAT_MLA_SM100_FFI_CACHE.get(key)
+        if cached is not None:
+            return cached
+    prim = make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
+        batch=batch,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        seq_len_q=seq_len_q,
+        seq_len_k=seq_len_k,
+        head_dim_qk=head_dim_qk,
+        head_dim_v=head_dim_v,
+        block_m=int(block_m),
+        block_n=int(block_n),
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        window=window,
+        use_bounds=bool(use_bounds),
+        use_segments=bool(use_segments),
+        has_q_seg=bool(has_q_seg),
+        has_kv_seg=bool(has_kv_seg),
+        q_seg_batch=int(q_seg_batch),
+        kv_seg_batch=int(kv_seg_batch),
+        use_positions=bool(use_positions),
+        has_q_pos=bool(has_q_pos),
+        has_kv_pos=bool(has_kv_pos),
+        q_pos_batch=int(q_pos_batch),
+        kv_pos_batch=int(kv_pos_batch),
+        logits_soft_cap=logits_soft_cap,
+        dtype=dtype,
+        threads=int(threads),
+    )
+    ffi = build_tilelang_call(
+        prim,
+        output_shape_dtype=(
+            jax.ShapeDtypeStruct((batch, num_heads, seq_len_q, head_dim_qk), dtype),
+            jax.ShapeDtypeStruct((batch, num_kv_heads, seq_len_k, head_dim_qk), jnp.float32),
+            jax.ShapeDtypeStruct((batch, num_kv_heads, seq_len_k, head_dim_v), jnp.float32),
+        ),
+        input_output_aliases={11: 1, 12: 2},
+        pass_configs=pass_configs,
+        compile_flags=_DEFAULT_COMPILE_FLAGS,
+    )
+    with _CACHE_LOCK:
+        _FUSED_QSTAT_MLA_SM100_FFI_CACHE[key] = ffi
+    return ffi
+
+
 def _get_fwd_sparse_ffi(
     *,
     batch: int,
@@ -1802,6 +2004,8 @@ def _sm100_fwd_vjp(
         fwd_stages,
         fwd_threads,
     )
+    o = jax.ad_checkpoint.checkpoint_name(o, "attn_fwd_out")
+    lse = jax.ad_checkpoint.checkpoint_name(lse, "attn_fwd_lse")
     return o, (
         q,
         k,
@@ -1869,6 +2073,95 @@ def _sm100_bwd_vjp(
     kp_buf = dummy_i32 if kv_pos is None else kv_pos
     use_segments = (q_seg is not None) or (kv_seg is not None)
     use_positions = (q_pos is not None) or (kv_pos is not None)
+
+    if head_dim_qk == 192 and head_dim_v == 128 and layout_lb is None:
+        # Q-stationary Fused 5-GEMM dQ+dK+dV at BM=128, BN=128 (cuts 7->5 GEMMs,
+        # -27.8% FLOPs, 2x fewer iterations, 62.9 MiB/head L2-resident K/V/dK/dV).
+        fused_bm, fused_bn, fused_threads = 128, 128, 256
+        if use_bounds:
+            if fwd_bm == fused_bm and fwd_bn == fused_bn:
+                fused_bounds = fwd_bounds
+            else:
+                _, _, _, _, fused_bounds = _build_fwd_metadata(
+                    batch=batch,
+                    seq_len_q=seq_len_q,
+                    seq_len_k=seq_len_k,
+                    block_m=fused_bm,
+                    block_n=fused_bn,
+                    q_seg=q_seg,
+                    kv_seg=kv_seg,
+                    q_pos=q_pos,
+                    kv_pos=kv_pos,
+                    attention_mask=None,
+                    layout_lb=None,
+                    layout_ub=None,
+                    causal=causal,
+                    window=window,
+                )
+        else:
+            fused_bounds = dummy_bounds
+
+        num_kv_rows = batch * num_kv_heads * seq_len_k
+        anchor = q.reshape(-1)[:1]
+        dk_zero_2d, dv_zero_2d = _get_bwd_zero_dkv_ffi(
+            num_rows=num_kv_rows,
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            anchor_dtype=q.dtype,
+        )(anchor)
+        dk_shape = (batch, num_kv_heads, seq_len_k, head_dim_qk)
+        dv_shape = (batch, num_kv_heads, seq_len_k, head_dim_v)
+        fused_ffi = _get_fused_qstat_mla_sm100_ffi(
+            batch=batch,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            seq_len_q=seq_len_q,
+            seq_len_k=seq_len_k,
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            block_m=fused_bm,
+            block_n=fused_bn,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window=window,
+            use_bounds=use_bounds,
+            use_segments=use_segments,
+            has_q_seg=q_seg is not None,
+            has_kv_seg=kv_seg is not None,
+            q_seg_batch=int(qs_buf.shape[0]),
+            kv_seg_batch=int(ks_buf.shape[0]),
+            use_positions=use_positions,
+            has_q_pos=q_pos is not None,
+            has_kv_pos=kv_pos is not None,
+            q_pos_batch=int(qp_buf.shape[0]),
+            kv_pos_batch=int(kp_buf.shape[0]),
+            logits_soft_cap=logits_soft_cap,
+            dtype=q.dtype,
+            threads=fused_threads,
+        )
+        dq, dk_fp32, dv_fp32 = fused_ffi(
+            q,
+            k,
+            v,
+            dO,
+            lse,
+            delta,
+            qs_buf,
+            ks_buf,
+            qp_buf,
+            kp_buf,
+            fused_bounds,
+            dk_zero_2d.reshape(dk_shape),
+            dv_zero_2d.reshape(dv_shape),
+        )
+        dk_2d, dv_2d = _get_bwd_scale_cast_dkv_ffi(
+            num_rows=num_kv_rows,
+            head_dim_qk=head_dim_qk,
+            head_dim_v=head_dim_v,
+            softmax_scale=softmax_scale,
+            out_dtype=q.dtype,
+        )(dk_fp32.reshape(num_kv_rows, head_dim_qk), dv_fp32.reshape(num_kv_rows, head_dim_v))
+        return dq, dk_2d.reshape(dk_shape), dv_2d.reshape(dv_shape), d_sinks, None, None, None, None, None, None
 
     if use_bounds:
         if dq_bm == fwd_bm and dq_bn == fwd_bn:
@@ -2189,6 +2482,8 @@ def _sparse_fwd_vjp(
         fwd_bn,
         fwd_threads,
     )
+    o = jax.ad_checkpoint.checkpoint_name(o, "attn_fwd_out")
+    lse = jax.ad_checkpoint.checkpoint_name(lse, "attn_fwd_lse")
     return o, (
         q,
         k,
@@ -2420,12 +2715,23 @@ def _resolve_sm100_tmem_config(
 ):
     """Resolve SM100 TMEM + ``tcgen05`` tile/stage/thread parameters."""
     max_d = max(head_dim_qk, head_dim_v)
+    is_d256 = head_dim_qk == 256 and head_dim_v == 256
     fwd_bm = 128
-    fwd_bn = 128
-    req_fwd_stages = 2 if (use_bounds or max_d == 128) else 3
-    fwd_threads = 128 if head_dim_v == 64 else 256
+    if max_d > 128:
+        # Split-D SM100 TMEM tiles:
+        # - (192, 128) MLA: fwd 128x64 stg=3 (184 KiB, 256 TMEM cols), dq 128x64 stg=2
+        #   (176 KiB, 384 TMEM cols), dkv 64x128 stg=2 (193 KiB, 512 TMEM cols).
+        # - (256, 256): fwd 128x64 stg=2 (208 KiB, 384 TMEM cols), dq 128x64 stg=1
+        #   (208 KiB, 384 TMEM cols), dkv 64x128 stg=1 (208 KiB, 512 TMEM cols).
+        fwd_bn = 64
+        req_fwd_stages = 2 if (use_bounds or is_d256) else 3
+        fwd_threads = 256
+    else:
+        fwd_bn = 128
+        req_fwd_stages = 2 if (use_bounds or max_d == 128) else 3
+        fwd_threads = 128 if head_dim_v == 64 else 256
 
-    if fwd_params is not None:
+    if fwd_params is not None and max_d <= 128:
         fqb = getattr(fwd_params, "q_blocksize", None)
         fkvb = getattr(fwd_params, "kv_blocksize", None)
         is_legacy_hint = fqb is not None and fkvb is not None and int(fqb) <= 64 and int(fkvb) <= 64
@@ -2444,11 +2750,17 @@ def _resolve_sm100_tmem_config(
     if max_d == 64:
         dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 128, 256, 2
         dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 128, 128, 256, 2
+    elif is_d256:
+        dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 64, 256, 1
+        dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 64, 128, 256, 1
+    elif max_d > 128:
+        dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 64, 256, 2
+        dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 64, 128, 256, 2
     else:
         dq_bm, dq_bn, dq_threads, req_dq_stages = 128, 64, 256, 2 if use_bounds else 3
         dkv_bm, dkv_bn, dkv_threads, req_dkv_stages = 64, 128, 256, 2
 
-    if bwd_params is not None:
+    if bwd_params is not None and max_d <= 128:
         bqb = getattr(bwd_params, "q_blocksize", None)
         bkvb = getattr(bwd_params, "kv_blocksize", None)
         is_legacy_bwd = bqb is not None and bkvb is not None and int(bqb) <= 64 and int(bkvb) <= 64
@@ -2669,8 +2981,7 @@ def blocksparse_attention_tilelang(
     can_sm100 = (
         is_sm100_gpu()
         and jnp.dtype(query.dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16))
-        and head_dim_qk in (64, 128)
-        and head_dim_v in (64, 128)
+        and (head_dim_qk, head_dim_v) in _SM100_SUPPORTED_HEAD_DIM_PAIRS
         and mask_4d is None
         and bias_4d is None
         and (layout_lb is None or int(layout_lb.shape[-1]) == (seq_len_q + 127) // 128)

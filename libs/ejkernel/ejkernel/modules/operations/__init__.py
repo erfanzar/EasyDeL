@@ -323,6 +323,7 @@ from .grouped_matmul import (
     grouped_matmul_channelwise_pallas_tiles,
     grouped_matmul_channelwise_quantize_rows,
     grouped_matmul_channelwise_slab_tiles,
+    grouped_matmul_drhs,
     grouped_matmul_dual_gated,
     grouped_matmul_w8a8,
 )
@@ -400,6 +401,16 @@ from .page_attention import PageAttention, page_attention
 from .paged_pool_topk import PagedPoolTopK, paged_pool_topk
 from .pooling import MeanPooling, mean_pooling
 from .prefill_page_attention import PrefillPageAttention, prefill_page_attention
+from .qsa_block_sparse_attention import (
+    QSABlockSparseAttention,
+    QSABlockSparseAttentionConfig,
+    qsa_block_sparse_attention,
+)
+from .qsa_block_topk_select import (
+    QSABlockTopKSelect,
+    QSABlockTopKSelectConfig,
+    qsa_block_topk_select,
+)
 from .qsa_paged_attention import QSAPagedAttention, QSAPagedAttentionConfig, qsa_paged_attention
 from .quantized_matmul import QuantizedMatmul, quantized_matmul
 from .ragged_causal_conv1d import (
@@ -613,6 +624,10 @@ __all__ = (
     "PagedPoolTopKConfig",
     "PrefillPageAttention",
     "PrefillPageAttentionConfig",
+    "QSABlockSparseAttention",
+    "QSABlockSparseAttentionConfig",
+    "QSABlockTopKSelect",
+    "QSABlockTopKSelectConfig",
     "QSAPagedAttention",
     "QSAPagedAttentionConfig",
     "QuantizedMatmul",
@@ -736,6 +751,7 @@ __all__ = (
     "grouped_matmul_channelwise_pallas_tiles",
     "grouped_matmul_channelwise_quantize_rows",
     "grouped_matmul_channelwise_slab_tiles",
+    "grouped_matmul_drhs",
     "grouped_matmul_dual_gated",
     "grouped_matmul_w8a8",
     "indexer_scores",
@@ -782,6 +798,8 @@ __all__ = (
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_block_sparse_attention",
+    "qsa_block_topk_select",
     "qsa_paged_attention",
     "quantized_matmul",
     "quantized_row_gather_unsupported_reason",

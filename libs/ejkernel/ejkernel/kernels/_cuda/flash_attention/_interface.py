@@ -820,11 +820,10 @@ def flash_attention(
     )
     if reason is not None:
         raise EjkernelRuntimeError(reason)
-    from ejkernel.callib._tilelang_ffi import get_gpu_compute_capability
-
     head_dim = int(query.shape[-1])
-    cc = get_gpu_compute_capability()
-    max_cudnn_hd = 256 if (cc is not None and cc >= 90) else 128
+    # JAX 0.11.x XLA cuDNN FlashAttention backward rejects hidden_dim > 128 even on Hopper/Blackwell;
+    # cap to 128 so head_dim > 128 routes to TileLang/Triton FlashAttention without crashing.
+    max_cudnn_hd = 128
     norm_window = _normalize_window(sliding_window)
     same_seq_len = int(query.shape[1]) == int(key.shape[1])
     cudnn_window_ok = norm_window is None or (same_seq_len and (causal or norm_window[1] == 0))

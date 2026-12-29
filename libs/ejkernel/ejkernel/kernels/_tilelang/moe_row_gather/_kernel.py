@@ -23,11 +23,16 @@ Implements two fused bandwidth-saturating operations for NVIDIA GPUs:
      ``hidden >= 2 * VEC`` (``VEC = 8`` for bf16/fp16, ``VEC = 4`` for fp32):
      reshapes row-major ``[N, H]`` zero-copy to ``[N, H // VEC, VEC]`` so the
      innermost ``VEC`` dimension is statically exact and 16-byte aligned even on
-     hidden dimensions like ``2688`` (Nemotron 3.5) or ``2304`` (GLM-5.3-Flash).
-     Issues pure 128-bit ``LDG.E.128`` / ``STG.E.128`` via ``T.copy`` into
-     register fragments with zero shared memory and zero CTA barriers on the
-     non-dot path, and a single end-of-row warp-shuffle ``T.reduce_sum`` on the
-     fused ``dot_with`` path.
+     hidden dimensions like ``2688`` (Nemotron 3.5) or ``2304`` (GLM-5.3-Flash /
+     Kimi-K3). On training/prefill batches, each CTA spans the full row
+     (``H_TILES = 1`` for ``HV <= 1024``, ``HT = 1..4``), reading ``Indices[r]``
+     once per row, issuing ``2..4`` back-to-back 128-bit ``LDG.E.128`` loads
+     (including 2-row pairing when ``HT <= 2``), and storing directly from
+     register locals via ``T.vectorized(VEC)`` with zero ``out_f`` copy on the
+     direct ``not has_scale and out_dtype == x_dtype`` hot path (zero shared
+     memory and zero CTA barriers). Scaled/cast paths use multi-tile
+     ``T.copy`` fragments, and the fused ``dot_with`` path finishes with a
+     single end-of-row warp-shuffle ``T.reduce_sum``.
    - **General fallback** for unaligned / tiny ``hidden`` using coalesced
      ``tid``-strided loops and a 5-step warp tree reduction in bank-padded SMEM.
 
@@ -36,8 +41,10 @@ Implements two fused bandwidth-saturating operations for NVIDIA GPUs:
    - Eliminates the entire ``[T * K, H]`` unsort copy buffer (saving ``4.23 GiB``
      and ~2.7x HBM traffic per MoE layer in 131K training, and collapsing
      decode unpermute to a single GPU kernel launch).
-   - Uses 128-bit vectorized ``T.copy`` into registers on the aligned fast path
-     with ``T.serial(is_live_v)`` dead-slot skipping so negative indices under
+   - Uses full-row 128-bit ``T.vectorized`` loads/stores into per-thread
+     registers (``H_TILES = 1`` for ``HV <= 768``) with 2-way ``K``-paired
+     back-to-back ``LDG.E.128`` loads when ``HT <= 2`` and ``K >= 2`` and
+     CTA-uniform ``T.If(raw >= 0)`` dead-slot skipping so negative indices under
      ``skip_negative=True`` issue zero HBM reads and never leak ``NaN``/``inf``
      from clamped row 0 into the sum.
 
@@ -105,12 +112,21 @@ def make_moe_row_gather_vec_prim_func(
     has_valid_rows: bool,
     block_v: int,
     rows_per_cta: int,
+    tiles_per_cta: int = 1,
 ):
     """Build 128-bit vectorized ``moe_row_gather`` (no ``dot_with``) ``@T.prim_func``.
 
-    Grid: ``(ceildiv(rows, rows_per_cta), ceildiv(hidden // VEC, block_v))``,
+    Grid: ``(ceildiv(rows, rows_per_cta), ceildiv(hidden // VEC, block_v * tiles_per_cta))``,
     ``threads = block_v``. Placing ``rows`` on ``gridDim.x`` supports up to
     ``2^31 - 1`` rows (critical for 131K training where ``M = 786,432 > 65535``).
+
+    Each CTA covers ``tiles_per_cta`` (``1..4``) contiguous ``block_v`` vector
+    tiles per row (``H_TILES = 1`` for all ``HV <= 1024``, covering up to
+    ``H = 8192`` bf16 / ``H = 4096`` fp32), issuing back-to-back 128-bit
+    ``LDG.E.128`` loads before ``STG.E.128`` stores, reading ``Indices[r]`` once
+    per row, eliminating idle tail-CTA planes on non-power-of-two ``HV`` (such
+    as ``288``/``320``/``336``), and storing directly from input registers with
+    zero ``out_f`` copy on the ``not has_scale and out_dtype == x_dtype`` path.
 
     Buffer contract (``out_idx=None``):
         Inputs (0..3):
@@ -134,12 +150,451 @@ def make_moe_row_gather_vec_prim_func(
     BV = int(block_v)
     THREADS = BV
     RPC = int(rows_per_cta)
-    H_TILES = (HV + BV - 1) // BV
+    HT = int(tiles_per_cta)
+    if HT < 1 or HT > 4:
+        raise ValueError(f"tiles_per_cta must be in 1..4, got {tiles_per_cta}")
+
+    CTA_V = BV * HT
+    H_TILES = (HV + CTA_V - 1) // CTA_V
+    SINGLE_H_TILE = H_TILES == 1
+    REM_V = HV - (H_TILES - 1) * CTA_V
+
+    HAS_T1 = HT >= 2
+    HAS_T2 = HT >= 3
+    HAS_T3 = HT >= 4
+
+    FULL_T0 = BV <= REM_V
+    FULL_T1 = (2 * BV) <= REM_V
+    FULL_T2 = (3 * BV) <= REM_V
+    FULL_T3 = (4 * BV) <= REM_V
 
     SCALE_LEN = ROWS if has_scale else 1
     out_differs_from_x = out_ts != x_ts
     out_is_f32 = out_ts == accum
     out_is_int8 = out_ts == "int8"
+    direct_copy = (not has_scale) and (not out_differs_from_x)
+    PAIR_ROWS = (HT <= 2) and (RPC >= 2)
+    RPC_PAIRS = RPC // 2
+    RPC_HAS_ODD = (RPC % 2) != 0
+
+    if direct_copy:
+
+        @T.prim_func
+        def moe_row_gather_vec_direct(
+            X: T.Tensor((SRC_ROWS, HV, VEC), x_ts),
+            Indices: T.Tensor((ROWS,), "int32"),
+            Scale: T.Tensor((SCALE_LEN,), accum),
+            ValidRows: T.Tensor((1,), "int32"),
+            Out: T.Tensor((ROWS, HV, VEC), out_ts),
+        ):
+            with T.Kernel(T.ceildiv(ROWS, RPC), H_TILES, threads=THREADS) as (bx, hy):
+                tid = T.get_thread_binding(0)
+                if SINGLE_H_TILE:
+                    v_col0 = tid
+                    if HAS_T1:
+                        v_col1 = BV + tid
+                    if HAS_T2:
+                        v_col2 = 2 * BV + tid
+                    if HAS_T3:
+                        v_col3 = 3 * BV + tid
+                else:
+                    v0 = hy * CTA_V
+                    v_col0 = v0 + tid
+                    if HAS_T1:
+                        v_col1 = v0 + BV + tid
+                    if HAS_T2:
+                        v_col2 = v0 + 2 * BV + tid
+                    if HAS_T3:
+                        v_col3 = v0 + 3 * BV + tid
+
+                x0_loc = T.alloc_local((VEC,), x_ts)
+                if HAS_T1:
+                    x1_loc = T.alloc_local((VEC,), x_ts)
+                if HAS_T2:
+                    x2_loc = T.alloc_local((VEC,), x_ts)
+                if HAS_T3:
+                    x3_loc = T.alloc_local((VEC,), x_ts)
+                if PAIR_ROWS:
+                    x0_b_loc = T.alloc_local((VEC,), x_ts)
+                    if HAS_T1:
+                        x1_b_loc = T.alloc_local((VEC,), x_ts)
+                if RPC > 1:
+                    idx_loc = T.alloc_local((RPC,), "int32")
+
+                if has_valid_rows:
+                    vr_v = T.alloc_var("int32")
+                max_src_v = T.alloc_var("int32")
+                row_limit_v = T.alloc_var("int32")
+                n_rows_v = T.alloc_var("int32")
+                if RPC > 1:
+                    r_v = T.alloc_var("int32")
+                raw_idx_v = T.alloc_var("int32")
+                src_row_v = T.alloc_var("int32")
+                if PAIR_ROWS:
+                    r1_v = T.alloc_var("int32")
+                    src_row1_v = T.alloc_var("int32")
+
+                r_base = bx * RPC
+                if has_valid_rows:
+                    vr_v = T.Cast("int32", ValidRows[0])
+                    max_src_v = T.max(T.min(vr_v, SRC_ROWS) - 1, 0)
+                    row_limit_v = T.min(ROWS, vr_v)
+                else:
+                    max_src_v = SRC_ROWS - 1
+                    row_limit_v = ROWS
+
+                n_rows_v = T.max(T.min(row_limit_v - r_base, RPC), 0)
+
+                if RPC == 1:
+                    with T.If(n_rows_v > 0):
+                        with T.Then():
+                            raw_idx_v = T.Cast("int32", Indices[r_base])
+                            src_row_v = T.min(T.max(raw_idx_v, 0), max_src_v)
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    x0_loc[e] = X[src_row_v, v_col0, e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            x0_loc[e] = X[src_row_v, v_col0, e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        x1_loc[e] = X[src_row_v, v_col1, e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                x1_loc[e] = X[src_row_v, v_col1, e]
+                            if HAS_T2:
+                                if FULL_T2:
+                                    for e in T.vectorized(VEC):
+                                        x2_loc[e] = X[src_row_v, v_col2, e]
+                                else:
+                                    with T.If(v_col2 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                x2_loc[e] = X[src_row_v, v_col2, e]
+                            if HAS_T3:
+                                if FULL_T3:
+                                    for e in T.vectorized(VEC):
+                                        x3_loc[e] = X[src_row_v, v_col3, e]
+                                else:
+                                    with T.If(v_col3 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                x3_loc[e] = X[src_row_v, v_col3, e]
+
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    Out[r_base, v_col0, e] = x0_loc[e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            Out[r_base, v_col0, e] = x0_loc[e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        Out[r_base, v_col1, e] = x1_loc[e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                Out[r_base, v_col1, e] = x1_loc[e]
+                            if HAS_T2:
+                                if FULL_T2:
+                                    for e in T.vectorized(VEC):
+                                        Out[r_base, v_col2, e] = x2_loc[e]
+                                else:
+                                    with T.If(v_col2 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                Out[r_base, v_col2, e] = x2_loc[e]
+                            if HAS_T3:
+                                if FULL_T3:
+                                    for e in T.vectorized(VEC):
+                                        Out[r_base, v_col3, e] = x3_loc[e]
+                                else:
+                                    with T.If(v_col3 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                Out[r_base, v_col3, e] = x3_loc[e]
+                else:
+                    with T.If(n_rows_v == RPC):
+                        with T.Then():
+                            for r_off in T.unroll(RPC):
+                                raw_idx_v = T.Cast("int32", Indices[r_base + r_off])
+                                idx_loc[r_off] = T.min(T.max(raw_idx_v, 0), max_src_v)
+
+                            if PAIR_ROWS:
+                                for p_off in T.unroll(RPC_PAIRS):
+                                    r_v = r_base + p_off * 2
+                                    r1_v = r_v + 1
+                                    src_row_v = idx_loc[p_off * 2]
+                                    src_row1_v = idx_loc[p_off * 2 + 1]
+
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            x0_loc[e] = X[src_row_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x0_loc[e] = X[src_row_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                x1_loc[e] = X[src_row_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x1_loc[e] = X[src_row_v, v_col1, e]
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            x0_b_loc[e] = X[src_row1_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x0_b_loc[e] = X[src_row1_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                x1_b_loc[e] = X[src_row1_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x1_b_loc[e] = X[src_row1_v, v_col1, e]
+
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col0, e] = x0_loc[e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col0, e] = x0_loc[e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col1, e] = x1_loc[e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r_v, v_col1, e] = x1_loc[e]
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            Out[r1_v, v_col0, e] = x0_b_loc[e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r1_v, v_col0, e] = x0_b_loc[e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                Out[r1_v, v_col1, e] = x1_b_loc[e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r1_v, v_col1, e] = x1_b_loc[e]
+
+                                if RPC_HAS_ODD:
+                                    r_v = r_base + RPC - 1
+                                    src_row_v = idx_loc[RPC - 1]
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            x0_loc[e] = X[src_row_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x0_loc[e] = X[src_row_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                x1_loc[e] = X[src_row_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x1_loc[e] = X[src_row_v, v_col1, e]
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col0, e] = x0_loc[e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col0, e] = x0_loc[e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col1, e] = x1_loc[e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r_v, v_col1, e] = x1_loc[e]
+                            else:
+                                for r_off in T.unroll(RPC):
+                                    r_v = r_base + r_off
+                                    src_row_v = idx_loc[r_off]
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            x0_loc[e] = X[src_row_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x0_loc[e] = X[src_row_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                x1_loc[e] = X[src_row_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x1_loc[e] = X[src_row_v, v_col1, e]
+                                    if HAS_T2:
+                                        if FULL_T2:
+                                            for e in T.vectorized(VEC):
+                                                x2_loc[e] = X[src_row_v, v_col2, e]
+                                        else:
+                                            with T.If(v_col2 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x2_loc[e] = X[src_row_v, v_col2, e]
+                                    if HAS_T3:
+                                        if FULL_T3:
+                                            for e in T.vectorized(VEC):
+                                                x3_loc[e] = X[src_row_v, v_col3, e]
+                                        else:
+                                            with T.If(v_col3 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        x3_loc[e] = X[src_row_v, v_col3, e]
+
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col0, e] = x0_loc[e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col0, e] = x0_loc[e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col1, e] = x1_loc[e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r_v, v_col1, e] = x1_loc[e]
+                                    if HAS_T2:
+                                        if FULL_T2:
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col2, e] = x2_loc[e]
+                                        else:
+                                            with T.If(v_col2 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r_v, v_col2, e] = x2_loc[e]
+                                    if HAS_T3:
+                                        if FULL_T3:
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col3, e] = x3_loc[e]
+                                        else:
+                                            with T.If(v_col3 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        Out[r_v, v_col3, e] = x3_loc[e]
+                        with T.Else():
+                            for r_off in T.serial(n_rows_v):
+                                r_v = r_base + r_off
+                                raw_idx_v = T.Cast("int32", Indices[r_v])
+                                src_row_v = T.min(T.max(raw_idx_v, 0), max_src_v)
+                                if FULL_T0:
+                                    for e in T.vectorized(VEC):
+                                        x0_loc[e] = X[src_row_v, v_col0, e]
+                                else:
+                                    with T.If(v_col0 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                x0_loc[e] = X[src_row_v, v_col0, e]
+                                if HAS_T1:
+                                    if FULL_T1:
+                                        for e in T.vectorized(VEC):
+                                            x1_loc[e] = X[src_row_v, v_col1, e]
+                                    else:
+                                        with T.If(v_col1 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x1_loc[e] = X[src_row_v, v_col1, e]
+                                if HAS_T2:
+                                    if FULL_T2:
+                                        for e in T.vectorized(VEC):
+                                            x2_loc[e] = X[src_row_v, v_col2, e]
+                                    else:
+                                        with T.If(v_col2 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x2_loc[e] = X[src_row_v, v_col2, e]
+                                if HAS_T3:
+                                    if FULL_T3:
+                                        for e in T.vectorized(VEC):
+                                            x3_loc[e] = X[src_row_v, v_col3, e]
+                                    else:
+                                        with T.If(v_col3 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    x3_loc[e] = X[src_row_v, v_col3, e]
+
+                                if FULL_T0:
+                                    for e in T.vectorized(VEC):
+                                        Out[r_v, v_col0, e] = x0_loc[e]
+                                else:
+                                    with T.If(v_col0 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                Out[r_v, v_col0, e] = x0_loc[e]
+                                if HAS_T1:
+                                    if FULL_T1:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col1, e] = x1_loc[e]
+                                    else:
+                                        with T.If(v_col1 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col1, e] = x1_loc[e]
+                                if HAS_T2:
+                                    if FULL_T2:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col2, e] = x2_loc[e]
+                                    else:
+                                        with T.If(v_col2 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col2, e] = x2_loc[e]
+                                if HAS_T3:
+                                    if FULL_T3:
+                                        for e in T.vectorized(VEC):
+                                            Out[r_v, v_col3, e] = x3_loc[e]
+                                    else:
+                                        with T.If(v_col3 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    Out[r_v, v_col3, e] = x3_loc[e]
+
+        return moe_row_gather_vec_direct
 
     @T.prim_func
     def moe_row_gather_vec(
@@ -150,56 +605,257 @@ def make_moe_row_gather_vec_prim_func(
         Out: T.Tensor((ROWS, HV, VEC), out_ts),
     ):
         with T.Kernel(T.ceildiv(ROWS, RPC), H_TILES, threads=THREADS) as (bx, hy):
-            x_f = T.alloc_fragment((BV, VEC), x_ts)
+            x_f0 = T.alloc_fragment((BV, VEC), x_ts)
+            if HAS_T1:
+                x_f1 = T.alloc_fragment((BV, VEC), x_ts)
+            if HAS_T2:
+                x_f2 = T.alloc_fragment((BV, VEC), x_ts)
+            if HAS_T3:
+                x_f3 = T.alloc_fragment((BV, VEC), x_ts)
+            if PAIR_ROWS:
+                x_b0 = T.alloc_fragment((BV, VEC), x_ts)
+                if HAS_T1:
+                    x_b1 = T.alloc_fragment((BV, VEC), x_ts)
             out_f = T.alloc_fragment((BV, VEC), out_ts)
 
-            v0 = hy * BV
-            vr_v = T.alloc_var("int32")
-            max_src_v = T.alloc_var("int32")
-            r_v = T.alloc_var("int32")
-            safe_r_v = T.alloc_var("int32")
-            do_row_v = T.alloc_var("int32")
-            raw_idx_v = T.alloc_var("int32")
-            src_row_v = T.alloc_var("int32")
-            s_v = T.alloc_var(accum)
+            if SINGLE_H_TILE:
+                v0 = 0
+            else:
+                v0 = hy * CTA_V
 
+            if has_valid_rows:
+                vr_v = T.alloc_var("int32")
+            max_src_v = T.alloc_var("int32")
+            row_limit_v = T.alloc_var("int32")
+            n_rows_v = T.alloc_var("int32")
+            r0_v = T.alloc_var("int32")
+            raw_idx0_v = T.alloc_var("int32")
+            src_row0_v = T.alloc_var("int32")
+            if has_scale:
+                s0_v = T.alloc_var(accum)
+            if PAIR_ROWS:
+                n_pairs_v = T.alloc_var("int32")
+                has_tail_v = T.alloc_var("int32")
+                r1_v = T.alloc_var("int32")
+                raw_idx1_v = T.alloc_var("int32")
+                src_row1_v = T.alloc_var("int32")
+                if has_scale:
+                    s1_v = T.alloc_var(accum)
+
+            r_base = bx * RPC
             if has_valid_rows:
                 vr_v = T.Cast("int32", ValidRows[0])
                 max_src_v = T.max(T.min(vr_v, SRC_ROWS) - 1, 0)
+                row_limit_v = T.min(ROWS, vr_v)
             else:
-                vr_v = ROWS
                 max_src_v = SRC_ROWS - 1
+                row_limit_v = ROWS
 
-            for r_off in T.serial(RPC):
-                r_v = bx * RPC + r_off
-                if has_valid_rows:
-                    do_row_v = T.if_then_else((r_v < ROWS) & (r_v < vr_v), 1, 0)
-                else:
-                    do_row_v = T.if_then_else(r_v < ROWS, 1, 0)
-                safe_r_v = T.min(r_v, ROWS - 1)
+            n_rows_v = T.max(T.min(row_limit_v - r_base, RPC), 0)
 
-                for _do in T.serial(do_row_v):
-                    raw_idx_v = T.Cast("int32", Indices[safe_r_v])
-                    src_row_v = T.min(T.max(raw_idx_v, 0), max_src_v)
-                    T.copy(X[src_row_v, v0 : v0 + BV, :], x_f)
+            if PAIR_ROWS:
+                n_pairs_v = n_rows_v // 2
+                has_tail_v = n_rows_v - n_pairs_v * 2
+
+                for p_off in T.serial(n_pairs_v):
+                    r0_v = r_base + p_off * 2
+                    r1_v = r0_v + 1
+                    raw_idx0_v = T.Cast("int32", Indices[r0_v])
+                    raw_idx1_v = T.Cast("int32", Indices[r1_v])
+                    src_row0_v = T.min(T.max(raw_idx0_v, 0), max_src_v)
+                    src_row1_v = T.min(T.max(raw_idx1_v, 0), max_src_v)
                     if has_scale:
-                        s_v = Scale[safe_r_v]
+                        s0_v = Scale[r0_v]
+                        s1_v = Scale[r1_v]
+
+                    T.copy(X[src_row0_v, v0 : v0 + BV, :], x_f0)
+                    if HAS_T1:
+                        T.copy(X[src_row0_v, v0 + BV : v0 + 2 * BV, :], x_f1)
+                    T.copy(X[src_row1_v, v0 : v0 + BV, :], x_b0)
+                    if HAS_T1:
+                        T.copy(X[src_row1_v, v0 + BV : v0 + 2 * BV, :], x_b1)
+
+                    if has_scale:
                         for i, e in T.Parallel(BV, VEC):
-                            scaled_f32 = T.Cast(accum, x_f[i, e]) * s_v
+                            scaled_f32 = T.Cast(accum, x_f0[i, e]) * s0_v
                             if out_is_f32:
                                 out_f[i, e] = scaled_f32
                             else:
                                 out_f[i, e] = T.Cast(out_ts, scaled_f32)
                     else:
                         for i, e in T.Parallel(BV, VEC):
-                            if out_differs_from_x:
-                                if out_is_int8:
-                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f[i, e]))
-                                else:
-                                    out_f[i, e] = T.Cast(out_ts, x_f[i, e])
+                            if out_is_int8:
+                                out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f0[i, e]))
                             else:
-                                out_f[i, e] = x_f[i, e]
-                    T.copy(out_f, Out[safe_r_v, v0 : v0 + BV, :])
+                                out_f[i, e] = T.Cast(out_ts, x_f0[i, e])
+                    T.copy(out_f, Out[r0_v, v0 : v0 + BV, :])
+
+                    if HAS_T1:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_f1[i, e]) * s0_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f1[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_f1[i, e])
+                        T.copy(out_f, Out[r0_v, v0 + BV : v0 + 2 * BV, :])
+
+                    if has_scale:
+                        for i, e in T.Parallel(BV, VEC):
+                            scaled_f32 = T.Cast(accum, x_b0[i, e]) * s1_v
+                            if out_is_f32:
+                                out_f[i, e] = scaled_f32
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                    else:
+                        for i, e in T.Parallel(BV, VEC):
+                            if out_is_int8:
+                                out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_b0[i, e]))
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, x_b0[i, e])
+                    T.copy(out_f, Out[r1_v, v0 : v0 + BV, :])
+
+                    if HAS_T1:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_b1[i, e]) * s1_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_b1[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_b1[i, e])
+                        T.copy(out_f, Out[r1_v, v0 + BV : v0 + 2 * BV, :])
+
+                for _tail in T.serial(has_tail_v):
+                    r0_v = r_base + n_pairs_v * 2
+                    raw_idx0_v = T.Cast("int32", Indices[r0_v])
+                    src_row0_v = T.min(T.max(raw_idx0_v, 0), max_src_v)
+                    if has_scale:
+                        s0_v = Scale[r0_v]
+
+                    T.copy(X[src_row0_v, v0 : v0 + BV, :], x_f0)
+                    if HAS_T1:
+                        T.copy(X[src_row0_v, v0 + BV : v0 + 2 * BV, :], x_f1)
+
+                    if has_scale:
+                        for i, e in T.Parallel(BV, VEC):
+                            scaled_f32 = T.Cast(accum, x_f0[i, e]) * s0_v
+                            if out_is_f32:
+                                out_f[i, e] = scaled_f32
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                    else:
+                        for i, e in T.Parallel(BV, VEC):
+                            if out_is_int8:
+                                out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f0[i, e]))
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, x_f0[i, e])
+                    T.copy(out_f, Out[r0_v, v0 : v0 + BV, :])
+
+                    if HAS_T1:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_f1[i, e]) * s0_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f1[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_f1[i, e])
+                        T.copy(out_f, Out[r0_v, v0 + BV : v0 + 2 * BV, :])
+            else:
+                for r_off in T.serial(n_rows_v):
+                    r0_v = r_base + r_off
+                    raw_idx0_v = T.Cast("int32", Indices[r0_v])
+                    src_row0_v = T.min(T.max(raw_idx0_v, 0), max_src_v)
+                    if has_scale:
+                        s0_v = Scale[r0_v]
+
+                    T.copy(X[src_row0_v, v0 : v0 + BV, :], x_f0)
+                    if HAS_T1:
+                        T.copy(X[src_row0_v, v0 + BV : v0 + 2 * BV, :], x_f1)
+                    if HAS_T2:
+                        T.copy(X[src_row0_v, v0 + 2 * BV : v0 + 3 * BV, :], x_f2)
+                    if HAS_T3:
+                        T.copy(X[src_row0_v, v0 + 3 * BV : v0 + 4 * BV, :], x_f3)
+
+                    if has_scale:
+                        for i, e in T.Parallel(BV, VEC):
+                            scaled_f32 = T.Cast(accum, x_f0[i, e]) * s0_v
+                            if out_is_f32:
+                                out_f[i, e] = scaled_f32
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                    else:
+                        for i, e in T.Parallel(BV, VEC):
+                            if out_is_int8:
+                                out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f0[i, e]))
+                            else:
+                                out_f[i, e] = T.Cast(out_ts, x_f0[i, e])
+                    T.copy(out_f, Out[r0_v, v0 : v0 + BV, :])
+
+                    if HAS_T1:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_f1[i, e]) * s0_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f1[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_f1[i, e])
+                        T.copy(out_f, Out[r0_v, v0 + BV : v0 + 2 * BV, :])
+
+                    if HAS_T2:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_f2[i, e]) * s0_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f2[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_f2[i, e])
+                        T.copy(out_f, Out[r0_v, v0 + 2 * BV : v0 + 3 * BV, :])
+
+                    if HAS_T3:
+                        if has_scale:
+                            for i, e in T.Parallel(BV, VEC):
+                                scaled_f32 = T.Cast(accum, x_f3[i, e]) * s0_v
+                                if out_is_f32:
+                                    out_f[i, e] = scaled_f32
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, scaled_f32)
+                        else:
+                            for i, e in T.Parallel(BV, VEC):
+                                if out_is_int8:
+                                    out_f[i, e] = T.Cast(out_ts, T.Cast(accum, x_f3[i, e]))
+                                else:
+                                    out_f[i, e] = T.Cast(out_ts, x_f3[i, e])
+                        T.copy(out_f, Out[r0_v, v0 + 3 * BV : v0 + 4 * BV, :])
 
     return moe_row_gather_vec
 
@@ -566,6 +1222,7 @@ def make_moe_row_gather_sum_vec_prim_func(
     skip_negative: bool,
     block_v: int,
     rows_per_cta: int,
+    tiles_per_cta: int = 1,
 ):
     """Build 128-bit vectorized fused ``moe_row_gather_sum`` ``@T.prim_func``.
 
@@ -574,7 +1231,15 @@ def make_moe_row_gather_sum_vec_prim_func(
     indices), fp32 weighted accumulation, and final cast to ``out_dtype`` into
     one single kernel launch with zero SMEM and zero CTA barriers.
 
-    Grid: ``(ceildiv(tokens, rows_per_cta), ceildiv(hidden // VEC, block_v))``,
+    Each CTA covers ``tiles_per_cta`` (``1..3``) contiguous ``block_v`` vector
+    tiles per token (``H_TILES = 1`` for all ``HV <= 768``, covering up to
+    ``H = 6144`` bf16), reading ``Indices[t, :]`` and ``Weights[t, :]`` once per
+    token, eliminating tail-CTA waste on non-power-of-two ``HV``, and issuing
+    2-way ``K``-paired back-to-back 128-bit ``LDG.E.128`` loads when
+    ``tiles_per_cta <= 2`` and ``K >= 2`` (preserving exact sequential FP32
+    summation order).
+
+    Grid: ``(ceildiv(tokens, rows_per_cta), ceildiv(hidden // VEC, block_v * tiles_per_cta))``,
     ``threads = block_v``.
 
     Buffer contract (``out_idx=None``):
@@ -596,9 +1261,30 @@ def make_moe_row_gather_sum_vec_prim_func(
     BV = int(block_v)
     THREADS = BV
     RPC = int(rows_per_cta)
-    H_TILES = (HV + BV - 1) // BV
+    HT = int(tiles_per_cta)
+    if HT < 1 or HT > 3:
+        raise ValueError(f"tiles_per_cta must be in 1..3, got {tiles_per_cta}")
+
+    CTA_V = BV * HT
+    H_TILES = (HV + CTA_V - 1) // CTA_V
+    SINGLE_H_TILE = H_TILES == 1
+    REM_V = HV - (H_TILES - 1) * CTA_V
+
+    HAS_T1 = HT >= 2
+    HAS_T2 = HT >= 3
+
+    FULL_T0 = BV <= REM_V
+    FULL_T1 = (2 * BV) <= REM_V
+    FULL_T2 = (3 * BV) <= REM_V
+
     SKIP_NEG = bool(skip_negative)
+    y_is_f32 = y_ts == accum
     out_is_f32 = out_ts == accum
+    SPLIT_F32_OUT_STORE = out_is_f32 and (VEC == 8)
+
+    PAIR_K = (HT <= 2) and (K_ >= 2)
+    K_PAIRS = K_ // 2
+    K_HAS_ODD = (K_ % 2) != 0
 
     @T.prim_func
     def moe_row_gather_sum_vec(
@@ -608,49 +1294,645 @@ def make_moe_row_gather_sum_vec_prim_func(
         Out: T.Tensor((TOKENS, HV, VEC), out_ts),
     ):
         with T.Kernel(T.ceildiv(TOKENS, RPC), H_TILES, threads=THREADS) as (bx, hy):
-            y_f = T.alloc_fragment((BV, VEC), y_ts)
-            acc_f = T.alloc_fragment((BV, VEC), accum)
+            tid = T.get_thread_binding(0)
+            if SINGLE_H_TILE:
+                v_col0 = tid
+                if HAS_T1:
+                    v_col1 = BV + tid
+                if HAS_T2:
+                    v_col2 = 2 * BV + tid
+            else:
+                v0 = hy * CTA_V
+                v_col0 = v0 + tid
+                if HAS_T1:
+                    v_col1 = v0 + BV + tid
+                if HAS_T2:
+                    v_col2 = v0 + 2 * BV + tid
+
+            y0_0 = T.alloc_local((VEC,), y_ts)
+            acc0 = T.alloc_local((VEC,), accum)
+            if HAS_T1:
+                y0_1 = T.alloc_local((VEC,), y_ts)
+                acc1 = T.alloc_local((VEC,), accum)
+            if HAS_T2:
+                y0_2 = T.alloc_local((VEC,), y_ts)
+                acc2 = T.alloc_local((VEC,), accum)
+            if PAIR_K:
+                y1_0 = T.alloc_local((VEC,), y_ts)
+                if HAS_T1:
+                    y1_1 = T.alloc_local((VEC,), y_ts)
             if not out_is_f32:
-                out_f = T.alloc_fragment((BV, VEC), out_ts)
+                out_loc = T.alloc_local((VEC,), out_ts)
 
-            v0 = hy * BV
+            n_tok_v = T.alloc_var("int32")
             t_v = T.alloc_var("int32")
-            safe_t_v = T.alloc_var("int32")
-            do_row_v = T.alloc_var("int32")
-            raw_idx_v = T.alloc_var("int32")
-            safe_idx_v = T.alloc_var("int32")
-            is_live_v = T.alloc_var("int32")
-            w_v = T.alloc_var(accum)
+            raw0_v = T.alloc_var("int32")
+            safe0_v = T.alloc_var("int32")
+            w0_v = T.alloc_var(accum)
+            if PAIR_K:
+                raw1_v = T.alloc_var("int32")
+                safe1_v = T.alloc_var("int32")
+                w1_v = T.alloc_var(accum)
 
-            for r_off in T.serial(RPC):
-                t_v = bx * RPC + r_off
-                do_row_v = T.if_then_else(t_v < TOKENS, 1, 0)
-                safe_t_v = T.min(t_v, TOKENS - 1)
+            t_base = bx * RPC
+            n_tok_v = T.max(T.min(TOKENS - t_base, RPC), 0)
 
-                for _do in T.serial(do_row_v):
-                    T.fill(acc_f, 0.0)
-                    for j in T.serial(K_):
-                        raw_idx_v = T.Cast("int32", Indices[safe_t_v, j])
-                        if SKIP_NEG:
-                            is_live_v = T.if_then_else(raw_idx_v >= 0, 1, 0)
-                            safe_idx_v = T.min(T.max(raw_idx_v, 0), SRC_ROWS - 1)
-                            w_v = T.Cast(accum, Weights[safe_t_v, j])
-                            for _live in T.serial(is_live_v):
-                                T.copy(Y[safe_idx_v, v0 : v0 + BV, :], y_f)
-                                for i, e in T.Parallel(BV, VEC):
-                                    acc_f[i, e] = acc_f[i, e] + w_v * T.Cast(accum, y_f[i, e])
-                        else:
-                            safe_idx_v = T.min(T.max(raw_idx_v, 0), SRC_ROWS - 1)
-                            w_v = T.Cast(accum, Weights[safe_t_v, j])
-                            T.copy(Y[safe_idx_v, v0 : v0 + BV, :], y_f)
-                            for i, e in T.Parallel(BV, VEC):
-                                acc_f[i, e] = acc_f[i, e] + w_v * T.Cast(accum, y_f[i, e])
-                    if out_is_f32:
-                        T.copy(acc_f, Out[safe_t_v, v0 : v0 + BV, :])
+            for r_off in T.serial(n_tok_v):
+                t_v = t_base + r_off
+
+                if FULL_T0:
+                    for e in T.unroll(VEC):
+                        acc0[e] = 0.0
+                else:
+                    with T.If(v_col0 < HV):
+                        with T.Then():
+                            for e in T.unroll(VEC):
+                                acc0[e] = 0.0
+                if HAS_T1:
+                    if FULL_T1:
+                        for e in T.unroll(VEC):
+                            acc1[e] = 0.0
                     else:
-                        for i, e in T.Parallel(BV, VEC):
-                            out_f[i, e] = T.Cast(out_ts, acc_f[i, e])
-                        T.copy(out_f, Out[safe_t_v, v0 : v0 + BV, :])
+                        with T.If(v_col1 < HV):
+                            with T.Then():
+                                for e in T.unroll(VEC):
+                                    acc1[e] = 0.0
+                if HAS_T2:
+                    if FULL_T2:
+                        for e in T.unroll(VEC):
+                            acc2[e] = 0.0
+                    else:
+                        with T.If(v_col2 < HV):
+                            with T.Then():
+                                for e in T.unroll(VEC):
+                                    acc2[e] = 0.0
+
+                if PAIR_K:
+                    for p in T.serial(K_PAIRS):
+                        j0 = p * 2
+                        j1 = j0 + 1
+                        raw0_v = T.Cast("int32", Indices[t_v, j0])
+                        raw1_v = T.Cast("int32", Indices[t_v, j1])
+                        w0_v = T.Cast(accum, Weights[t_v, j0])
+                        w1_v = T.Cast(accum, Weights[t_v, j1])
+
+                        if SKIP_NEG:
+                            with T.If(raw0_v >= 0):
+                                with T.Then():
+                                    safe0_v = T.min(raw0_v, SRC_ROWS - 1)
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                            with T.If(raw1_v >= 0):
+                                with T.Then():
+                                    safe1_v = T.min(raw1_v, SRC_ROWS - 1)
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            y1_0[e] = Y[safe1_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    y1_0[e] = Y[safe1_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                y1_1[e] = Y[safe1_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        y1_1[e] = Y[safe1_v, v_col1, e]
+                            with T.If(raw0_v >= 0):
+                                with T.Then():
+                                    if FULL_T0:
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.unroll(VEC):
+                                                    if y_is_f32:
+                                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                                    else:
+                                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.unroll(VEC):
+                                                        if y_is_f32:
+                                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                        else:
+                                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                            with T.If(raw1_v >= 0):
+                                with T.Then():
+                                    if FULL_T0:
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w1_v * y1_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w1_v * T.Cast(accum, y1_0[e])
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.unroll(VEC):
+                                                    if y_is_f32:
+                                                        acc0[e] = acc0[e] + w1_v * y1_0[e]
+                                                    else:
+                                                        acc0[e] = acc0[e] + w1_v * T.Cast(accum, y1_0[e])
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w1_v * y1_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w1_v * T.Cast(accum, y1_1[e])
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.unroll(VEC):
+                                                        if y_is_f32:
+                                                            acc1[e] = acc1[e] + w1_v * y1_1[e]
+                                                        else:
+                                                            acc1[e] = acc1[e] + w1_v * T.Cast(accum, y1_1[e])
+                        else:
+                            safe0_v = T.min(T.max(raw0_v, 0), SRC_ROWS - 1)
+                            safe1_v = T.min(T.max(raw1_v, 0), SRC_ROWS - 1)
+
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    y1_0[e] = Y[safe1_v, v_col0, e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            y1_0[e] = Y[safe1_v, v_col0, e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        y1_1[e] = Y[safe1_v, v_col1, e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                y1_1[e] = Y[safe1_v, v_col1, e]
+
+                            if FULL_T0:
+                                for e in T.unroll(VEC):
+                                    if y_is_f32:
+                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                    else:
+                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.unroll(VEC):
+                                        if y_is_f32:
+                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                        else:
+                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                            if FULL_T0:
+                                for e in T.unroll(VEC):
+                                    if y_is_f32:
+                                        acc0[e] = acc0[e] + w1_v * y1_0[e]
+                                    else:
+                                        acc0[e] = acc0[e] + w1_v * T.Cast(accum, y1_0[e])
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w1_v * y1_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w1_v * T.Cast(accum, y1_0[e])
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.unroll(VEC):
+                                        if y_is_f32:
+                                            acc1[e] = acc1[e] + w1_v * y1_1[e]
+                                        else:
+                                            acc1[e] = acc1[e] + w1_v * T.Cast(accum, y1_1[e])
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w1_v * y1_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w1_v * T.Cast(accum, y1_1[e])
+
+                    if K_HAS_ODD:
+                        j_last = K_ - 1
+                        raw0_v = T.Cast("int32", Indices[t_v, j_last])
+                        w0_v = T.Cast(accum, Weights[t_v, j_last])
+                        if SKIP_NEG:
+                            with T.If(raw0_v >= 0):
+                                with T.Then():
+                                    safe0_v = T.min(raw0_v, SRC_ROWS - 1)
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                                    if FULL_T0:
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.unroll(VEC):
+                                                    if y_is_f32:
+                                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                                    else:
+                                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.unroll(VEC):
+                                                        if y_is_f32:
+                                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                        else:
+                                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                        else:
+                            safe0_v = T.min(T.max(raw0_v, 0), SRC_ROWS - 1)
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                            if FULL_T0:
+                                for e in T.unroll(VEC):
+                                    if y_is_f32:
+                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                    else:
+                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.unroll(VEC):
+                                        if y_is_f32:
+                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                        else:
+                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                else:
+                    for j in T.serial(K_):
+                        raw0_v = T.Cast("int32", Indices[t_v, j])
+                        w0_v = T.Cast(accum, Weights[t_v, j])
+                        if SKIP_NEG:
+                            with T.If(raw0_v >= 0):
+                                with T.Then():
+                                    safe0_v = T.min(raw0_v, SRC_ROWS - 1)
+                                    if FULL_T0:
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.vectorized(VEC):
+                                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                                    if HAS_T2:
+                                        if FULL_T2:
+                                            for e in T.vectorized(VEC):
+                                                y0_2[e] = Y[safe0_v, v_col2, e]
+                                        else:
+                                            with T.If(v_col2 < HV):
+                                                with T.Then():
+                                                    for e in T.vectorized(VEC):
+                                                        y0_2[e] = Y[safe0_v, v_col2, e]
+
+                                    if FULL_T0:
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    else:
+                                        with T.If(v_col0 < HV):
+                                            with T.Then():
+                                                for e in T.unroll(VEC):
+                                                    if y_is_f32:
+                                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                                    else:
+                                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                                    if HAS_T1:
+                                        if FULL_T1:
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                        else:
+                                            with T.If(v_col1 < HV):
+                                                with T.Then():
+                                                    for e in T.unroll(VEC):
+                                                        if y_is_f32:
+                                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                        else:
+                                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                    if HAS_T2:
+                                        if FULL_T2:
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc2[e] = acc2[e] + w0_v * y0_2[e]
+                                                else:
+                                                    acc2[e] = acc2[e] + w0_v * T.Cast(accum, y0_2[e])
+                                        else:
+                                            with T.If(v_col2 < HV):
+                                                with T.Then():
+                                                    for e in T.unroll(VEC):
+                                                        if y_is_f32:
+                                                            acc2[e] = acc2[e] + w0_v * y0_2[e]
+                                                        else:
+                                                            acc2[e] = acc2[e] + w0_v * T.Cast(accum, y0_2[e])
+                        else:
+                            safe0_v = T.min(T.max(raw0_v, 0), SRC_ROWS - 1)
+                            if FULL_T0:
+                                for e in T.vectorized(VEC):
+                                    y0_0[e] = Y[safe0_v, v_col0, e]
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.vectorized(VEC):
+                                            y0_0[e] = Y[safe0_v, v_col0, e]
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.vectorized(VEC):
+                                        y0_1[e] = Y[safe0_v, v_col1, e]
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                y0_1[e] = Y[safe0_v, v_col1, e]
+                            if HAS_T2:
+                                if FULL_T2:
+                                    for e in T.vectorized(VEC):
+                                        y0_2[e] = Y[safe0_v, v_col2, e]
+                                else:
+                                    with T.If(v_col2 < HV):
+                                        with T.Then():
+                                            for e in T.vectorized(VEC):
+                                                y0_2[e] = Y[safe0_v, v_col2, e]
+
+                            if FULL_T0:
+                                for e in T.unroll(VEC):
+                                    if y_is_f32:
+                                        acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                    else:
+                                        acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            else:
+                                with T.If(v_col0 < HV):
+                                    with T.Then():
+                                        for e in T.unroll(VEC):
+                                            if y_is_f32:
+                                                acc0[e] = acc0[e] + w0_v * y0_0[e]
+                                            else:
+                                                acc0[e] = acc0[e] + w0_v * T.Cast(accum, y0_0[e])
+                            if HAS_T1:
+                                if FULL_T1:
+                                    for e in T.unroll(VEC):
+                                        if y_is_f32:
+                                            acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                        else:
+                                            acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                                else:
+                                    with T.If(v_col1 < HV):
+                                        with T.Then():
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc1[e] = acc1[e] + w0_v * y0_1[e]
+                                                else:
+                                                    acc1[e] = acc1[e] + w0_v * T.Cast(accum, y0_1[e])
+                            if HAS_T2:
+                                if FULL_T2:
+                                    for e in T.unroll(VEC):
+                                        if y_is_f32:
+                                            acc2[e] = acc2[e] + w0_v * y0_2[e]
+                                        else:
+                                            acc2[e] = acc2[e] + w0_v * T.Cast(accum, y0_2[e])
+                                else:
+                                    with T.If(v_col2 < HV):
+                                        with T.Then():
+                                            for e in T.unroll(VEC):
+                                                if y_is_f32:
+                                                    acc2[e] = acc2[e] + w0_v * y0_2[e]
+                                                else:
+                                                    acc2[e] = acc2[e] + w0_v * T.Cast(accum, y0_2[e])
+
+                # Epilogue: cast and issue vectorized STG.E.128 stores across all tiles.
+                if FULL_T0:
+                    if out_is_f32:
+                        if SPLIT_F32_OUT_STORE:
+                            for e in T.vectorized(4):
+                                Out[t_v, v_col0, e] = acc0[e]
+                            for e in T.vectorized(4):
+                                Out[t_v, v_col0, 4 + e] = acc0[4 + e]
+                        else:
+                            for e in T.vectorized(VEC):
+                                Out[t_v, v_col0, e] = acc0[e]
+                    else:
+                        for e in T.unroll(VEC):
+                            out_loc[e] = T.Cast(out_ts, acc0[e])
+                        for e in T.vectorized(VEC):
+                            Out[t_v, v_col0, e] = out_loc[e]
+                else:
+                    with T.If(v_col0 < HV):
+                        with T.Then():
+                            if out_is_f32:
+                                if SPLIT_F32_OUT_STORE:
+                                    for e in T.vectorized(4):
+                                        Out[t_v, v_col0, e] = acc0[e]
+                                    for e in T.vectorized(4):
+                                        Out[t_v, v_col0, 4 + e] = acc0[4 + e]
+                                else:
+                                    for e in T.vectorized(VEC):
+                                        Out[t_v, v_col0, e] = acc0[e]
+                            else:
+                                for e in T.unroll(VEC):
+                                    out_loc[e] = T.Cast(out_ts, acc0[e])
+                                for e in T.vectorized(VEC):
+                                    Out[t_v, v_col0, e] = out_loc[e]
+
+                if HAS_T1:
+                    if FULL_T1:
+                        if out_is_f32:
+                            if SPLIT_F32_OUT_STORE:
+                                for e in T.vectorized(4):
+                                    Out[t_v, v_col1, e] = acc1[e]
+                                for e in T.vectorized(4):
+                                    Out[t_v, v_col1, 4 + e] = acc1[4 + e]
+                            else:
+                                for e in T.vectorized(VEC):
+                                    Out[t_v, v_col1, e] = acc1[e]
+                        else:
+                            for e in T.unroll(VEC):
+                                out_loc[e] = T.Cast(out_ts, acc1[e])
+                            for e in T.vectorized(VEC):
+                                Out[t_v, v_col1, e] = out_loc[e]
+                    else:
+                        with T.If(v_col1 < HV):
+                            with T.Then():
+                                if out_is_f32:
+                                    if SPLIT_F32_OUT_STORE:
+                                        for e in T.vectorized(4):
+                                            Out[t_v, v_col1, e] = acc1[e]
+                                        for e in T.vectorized(4):
+                                            Out[t_v, v_col1, 4 + e] = acc1[4 + e]
+                                    else:
+                                        for e in T.vectorized(VEC):
+                                            Out[t_v, v_col1, e] = acc1[e]
+                                else:
+                                    for e in T.unroll(VEC):
+                                        out_loc[e] = T.Cast(out_ts, acc1[e])
+                                    for e in T.vectorized(VEC):
+                                        Out[t_v, v_col1, e] = out_loc[e]
+
+                if HAS_T2:
+                    if FULL_T2:
+                        if out_is_f32:
+                            if SPLIT_F32_OUT_STORE:
+                                for e in T.vectorized(4):
+                                    Out[t_v, v_col2, e] = acc2[e]
+                                for e in T.vectorized(4):
+                                    Out[t_v, v_col2, 4 + e] = acc2[4 + e]
+                            else:
+                                for e in T.vectorized(VEC):
+                                    Out[t_v, v_col2, e] = acc2[e]
+                        else:
+                            for e in T.unroll(VEC):
+                                out_loc[e] = T.Cast(out_ts, acc2[e])
+                            for e in T.vectorized(VEC):
+                                Out[t_v, v_col2, e] = out_loc[e]
+                    else:
+                        with T.If(v_col2 < HV):
+                            with T.Then():
+                                if out_is_f32:
+                                    if SPLIT_F32_OUT_STORE:
+                                        for e in T.vectorized(4):
+                                            Out[t_v, v_col2, e] = acc2[e]
+                                        for e in T.vectorized(4):
+                                            Out[t_v, v_col2, 4 + e] = acc2[4 + e]
+                                    else:
+                                        for e in T.vectorized(VEC):
+                                            Out[t_v, v_col2, e] = acc2[e]
+                                else:
+                                    for e in T.unroll(VEC):
+                                        out_loc[e] = T.Cast(out_ts, acc2[e])
+                                    for e in T.vectorized(VEC):
+                                        Out[t_v, v_col2, e] = out_loc[e]
 
     return moe_row_gather_sum_vec
 

@@ -2126,12 +2126,15 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                     T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=(kb == 0), mbar=mbar_c[0])
                     T.mbarrier_wait_parity(mbar_c[0], p_c)
                     p_c = p_c ^ 1
+                    T.sync_threads()
                     T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                     T.mbarrier_wait_parity(mbar_c[0], p_c)
                     p_c = p_c ^ 1
+                    T.sync_threads()
                     T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                     T.mbarrier_wait_parity(mbar_c[0], p_c)
                     p_c = p_c ^ 1
+                    T.sync_threads()
 
                     for m in T.serial(64):
                         for i, c in T.Parallel(64, 16):
@@ -2253,13 +2256,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                     T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                     T.mbarrier_wait_parity(mbar_c[0], p_c)
                     p_c = p_c ^ 1
+                    T.sync_threads()
                     if high_prec:
                         T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                     T.copy(C_tmem, C_local)
                     for d, i in T.Parallel(128, 64):
                         if d < 64:
@@ -2292,13 +2298,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                         T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                         T.copy(C_tmem, C_local)
                         for d, i in T.Parallel(128, 64):
                             if d < 64:
@@ -2329,13 +2338,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                         T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                         T.copy(C_tmem, C_local)
                         for d, i in T.Parallel(128, 64):
                             if d < 64:
@@ -2365,13 +2377,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                         T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                         T.copy(C_tmem, C_local)
                         for d, i in T.Parallel(128, 64):
                             if d < 64:
@@ -2407,13 +2422,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                         T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                         T.copy(C_tmem, C_local)
                         for d, i in T.Parallel(128, 64):
                             if d < 64:
@@ -2443,13 +2461,16 @@ def make_rkda_chunk_wy_prep_sm100_tmem_prim_func(
                         T.tcgen05_gemm(L_hi_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=True, mbar=mbar_c[0])
                         T.mbarrier_wait_parity(mbar_c[0], p_c)
                         p_c = p_c ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(L_hi_sh, R_lo_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(L_lo_sh, R_hi_sh, C_tmem, transpose_B=True, clear_accum=False, mbar=mbar_c[0])
                             T.mbarrier_wait_parity(mbar_c[0], p_c)
                             p_c = p_c ^ 1
+                            T.sync_threads()
                         T.copy(C_tmem, C_local)
                         for d, i in T.Parallel(128, 64):
                             if d < 64:
@@ -2606,10 +2627,12 @@ def make_rkda_chunk_state_rec_sm100_tmem_prim_func(
                     T.tcgen05_gemm(W_hi_sh, H_hi_sh, acc_tmem, clear_accum=True, mbar=mbar_acc[0])
                     T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                     p_acc = p_acc ^ 1
+                    T.sync_threads()
                     if high_prec:
                         T.tcgen05_gemm(W_hi_sh, H_lo_sh, acc_tmem, clear_accum=False, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
+                        T.sync_threads()
                         T.tcgen05_gemm(W_lo_sh, H_hi_sh, acc_tmem, clear_accum=False, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
@@ -2637,10 +2660,12 @@ def make_rkda_chunk_state_rec_sm100_tmem_prim_func(
                         T.tcgen05_gemm(W_hi_sh, H_hi_sh, acc_tmem, clear_accum=False, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(W_hi_sh, H_lo_sh, acc_tmem, clear_accum=False, mbar=mbar_acc[0])
                             T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                             p_acc = p_acc ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(W_lo_sh, H_hi_sh, acc_tmem, clear_accum=False, mbar=mbar_acc[0])
                             T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                             p_acc = p_acc ^ 1
@@ -2672,13 +2697,16 @@ def make_rkda_chunk_state_rec_sm100_tmem_prim_func(
                     T.tcgen05_gemm(W_hi_sh, V_hi_sh, acc_tmem, transpose_A=True, clear_accum=True, mbar=mbar_acc[0])
                     T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                     p_acc = p_acc ^ 1
+                    T.sync_threads()
                     if high_prec:
                         T.tcgen05_gemm(W_hi_sh, V_lo_sh, acc_tmem, transpose_A=True, clear_accum=False, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
+                        T.sync_threads()
                         T.tcgen05_gemm(W_lo_sh, V_hi_sh, acc_tmem, transpose_A=True, clear_accum=False, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
+                        T.sync_threads()
                     T.copy(acc_tmem, tmp_f)
                     T.sync_threads()
                     for i, j in T.Parallel(64, 64):
@@ -2697,17 +2725,20 @@ def make_rkda_chunk_state_rec_sm100_tmem_prim_func(
                         T.tcgen05_gemm(W_hi_sh, V_hi_sh, acc_tmem, transpose_A=True, clear_accum=True, mbar=mbar_acc[0])
                         T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                         p_acc = p_acc ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(
                                 W_hi_sh, V_lo_sh, acc_tmem, transpose_A=True, clear_accum=False, mbar=mbar_acc[0]
                             )
                             T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                             p_acc = p_acc ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(
                                 W_lo_sh, V_hi_sh, acc_tmem, transpose_A=True, clear_accum=False, mbar=mbar_acc[0]
                             )
                             T.mbarrier_wait_parity(mbar_acc[0], p_acc)
                             p_acc = p_acc ^ 1
+                            T.sync_threads()
                         T.copy(acc_tmem, tmp_f)
                         T.sync_threads()
                         for i, j in T.Parallel(64, 64):
@@ -2843,10 +2874,12 @@ def make_rkda_chunk_output_sm100_tmem_prim_func(
                         T.tcgen05_gemm(Q_hi_sh, H_hi_sh, o_inter_tmem, clear_accum=(kb == 0), mbar=mbar_inter[0])
                         T.mbarrier_wait_parity(mbar_inter[0], p_inter)
                         p_inter = p_inter ^ 1
+                        T.sync_threads()
                         if high_prec:
                             T.tcgen05_gemm(Q_hi_sh, H_lo_sh, o_inter_tmem, clear_accum=False, mbar=mbar_inter[0])
                             T.mbarrier_wait_parity(mbar_inter[0], p_inter)
                             p_inter = p_inter ^ 1
+                            T.sync_threads()
                             T.tcgen05_gemm(Q_lo_sh, H_hi_sh, o_inter_tmem, clear_accum=False, mbar=mbar_inter[0])
                             T.mbarrier_wait_parity(mbar_inter[0], p_inter)
                             p_inter = p_inter ^ 1
@@ -2864,13 +2897,16 @@ def make_rkda_chunk_output_sm100_tmem_prim_func(
                     T.tcgen05_gemm(AQK_hi_sh, V_hi_sh, o_intra_tmem, clear_accum=True, mbar=mbar_intra[0])
                     T.mbarrier_wait_parity(mbar_intra[0], p_intra)
                     p_intra = p_intra ^ 1
+                    T.sync_threads()
                     if high_prec:
                         T.tcgen05_gemm(AQK_hi_sh, V_lo_sh, o_intra_tmem, clear_accum=False, mbar=mbar_intra[0])
                         T.mbarrier_wait_parity(mbar_intra[0], p_intra)
                         p_intra = p_intra ^ 1
+                        T.sync_threads()
                         T.tcgen05_gemm(AQK_lo_sh, V_hi_sh, o_intra_tmem, clear_accum=False, mbar=mbar_intra[0])
                         T.mbarrier_wait_parity(mbar_intra[0], p_intra)
                         p_intra = p_intra ^ 1
+                        T.sync_threads()
 
                     T.copy(o_inter_tmem, O_inter_f)
                     T.copy(o_intra_tmem, O_intra_f)

@@ -1719,3 +1719,109 @@ def grouped_matmul_dual_gated(
         )
     except Exception:
         return None
+
+
+def grouped_matmul_drhs(
+    lhs: Float[Array, "m k"],
+    dout: Float[Array, "m n"],
+    group_sizes: Int[Array, "num_groups_or_shards"],
+    *,
+    num_groups: int,
+    transpose_rhs: bool = False,
+    preferred_element_type: DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    platform: Literal["cute", "triton", "tilelang", "pallas", "xla", "auto"] | None = None,
+) -> Array:
+    """Compute grouped weight gradient ``dRHS[g] = LHS[g_rows]^T @ dY[g_rows]`` directly.
+
+    Dispatches across Blackwell SM100+ CuTe persistent ``drhs``, Triton ``drhs``,
+    and the mandatory XLA ``jax.lax.ragged_dot_general`` fallback without running
+    a forward grouped matmul pass. Enables algebraic zero-recompute MoE
+    down-projection + weighted-combine backward under gradient checkpointing.
+
+    Args:
+        lhs: Expert-sorted activations ``[m, k]``.
+        dout: Expert-sorted output gradients ``[m, n]``.
+        group_sizes: Per-expert row counts ``[num_groups_or_shards]`` int32.
+        num_groups: Number of expert groups in the output weight gradient.
+        transpose_rhs: When ``True``, returns ``[num_groups, n, k]`` instead of
+            ``[num_groups, k, n]``.
+        preferred_element_type: Output dtype (defaults to ``lhs.dtype``).
+        precision: JAX matmul precision setting.
+        platform: Optional explicit backend override.
+
+    Returns:
+        Weight gradient tensor of shape ``[num_groups, n, k]`` if
+        ``transpose_rhs`` else ``[num_groups, k, n]``.
+    """
+    out_dtype = jnp.dtype(lhs.dtype if preferred_element_type is None else preferred_element_type)
+    eff_precision = jax.lax.Precision.DEFAULT if precision is None else precision
+    m, k = int(lhs.shape[0]), int(lhs.shape[1])
+    n = int(dout.shape[1])
+    g = int(num_groups)
+    gs_len = int(group_sizes.shape[0])
+    plat = None if platform is None else str(platform).strip().lower()
+
+    if plat in (None, "auto", "cute") and has_cute_ffi_support() and jax.default_backend() == "gpu":
+        try:
+            from ejkernel.kernels._cute.grouped_matmul._cute_impl_bwd import grouped_matmul_cute_drhs
+            from ejkernel.kernels._cute.grouped_matmul._cute_kernels import is_cute_grouped_matmul_eligible
+
+            if is_cute_grouped_matmul_eligible(
+                m,
+                k,
+                n,
+                g,
+                gs_len,
+                lhs.dtype,
+                dout.dtype,
+                jnp.bfloat16,
+                precision=eff_precision,
+                require_large_m=(plat in (None, "auto")),
+            ):
+                res = grouped_matmul_cute_drhs(
+                    lhs,
+                    dout,
+                    group_sizes,
+                    num_groups=g,
+                    transpose_rhs=bool(transpose_rhs),
+                )
+                return res if jnp.dtype(res.dtype) == out_dtype else res.astype(out_dtype)
+        except Exception:
+            if plat == "cute":
+                raise
+
+    if plat in (None, "auto", "triton") and jax.default_backend() == "gpu":
+        try:
+            from ejkernel.kernels._triton.grouped_matmul._triton_impl_bwd import grouped_matmul_triton_drhs
+
+            use_ieee = eff_precision == jax.lax.Precision.HIGHEST and jnp.dtype(lhs.dtype) == jnp.float32
+            if jnp.dtype(lhs.dtype) in (jnp.bfloat16, jnp.float16, jnp.float32) and lhs.dtype == dout.dtype:
+                return grouped_matmul_triton_drhs(
+                    lhs,
+                    dout,
+                    group_sizes,
+                    num_groups=g,
+                    rhs_dtype=out_dtype,
+                    group_offset=None,
+                    transpose_rhs=bool(transpose_rhs),
+                    use_ieee_dot=use_ieee,
+                )
+        except Exception:
+            if plat == "triton":
+                raise
+
+    gs = jnp.asarray(group_sizes, dtype=jnp.int32)[:g]
+    x_in, y_in = (dout, lhs) if transpose_rhs else (lhs, dout)
+    return jax.lax.ragged_dot_general(
+        lhs=x_in,
+        rhs=y_in,
+        group_sizes=gs,
+        precision=eff_precision,
+        preferred_element_type=out_dtype,
+        ragged_dot_dimension_numbers=jax.lax.RaggedDotDimensionNumbers(
+            dot_dimension_numbers=(((0,), (0,)), ((), ())),
+            lhs_ragged_dimensions=(0,),
+            rhs_group_dimensions=(),
+        ),
+    )

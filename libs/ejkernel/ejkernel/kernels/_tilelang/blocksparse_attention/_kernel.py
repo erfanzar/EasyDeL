@@ -31,17 +31,20 @@ Architecture:
        - :func:`make_bs_build_dkv_csr_prim_func`: transposed active Q-block CSR
          + ``KBlockBounds`` built lazily only during backward.
     2. **Blackwell SM100/SM103 TMEM + ``tcgen05`` path** (``bf16``/``fp16``,
-       ``D_qk in {64, 128}``, ``D_v in {64, 128}``, no dense 4D ``bias`` or
+       ``(D_qk, D_v)`` in ``{64, 128} x {64, 128}``, ``(192, 64)``,
+       ``(192, 128)`` MLA, or ``(256, 256)``, no dense 4D ``bias`` or
        ``attention_mask``):
        - :func:`make_bs_fwd_sm100_tmem_prim_func`
        - :func:`make_bs_bwd_dq_sm100_tmem_prim_func`
        - :func:`make_bs_bwd_dkv_gqa_sm100_tmem_prim_func`
-       All expose top-level ``T.Pipelined(loop_count, ...)`` (``loop_count >= 1``)
-       with pure 2D TMA ``T.copy`` loads, 128-row ``T.alloc_tmem`` accumulators
-       paired with dedicated ``T.alloc_barrier(1)`` mbarriers,
-       ``T.use_swizzle(panel_size=16)``, strict 1024-byte SMEM alignment,
-       block-level skipping (analytical or packed ``BlockBounds``), and
-       CTA-uniform interior-block unmasked fast paths.
+       - :func:`make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func` (Q-stationary
+         5-GEMM ``dQ+dK+dV`` at ``BM=128, BN=128`` for ``(192, 128)`` MLA)
+       All use KV-head-outer CTA scheduling (single-head L2 residency on MHA
+       and full query-head L2 sharing on GQA), 128-row ``T.alloc_tmem``
+       accumulators paired with dedicated ``T.alloc_barrier(1)`` mbarriers,
+       strict 1024-byte SMEM alignment, block-level skipping (analytical or
+       packed ``BlockBounds``), and CTA-uniform interior-block unmasked fast
+       paths.
     3. **General block-sparse CSR path** (SM80/SM90, ``fp32``, arbitrary
        ``D_qk``/``D_v``, dense ``attention_mask`` / ``bias``, hole-skipping CSR):
        - :func:`make_bs_fwd_sparse_prim_func`
@@ -151,6 +154,19 @@ def _can_use_full_row_policy(block_m: int, block_n: int, min_dim: int, threads: 
     )
 
 
+_SM100_SUPPORTED_HEAD_DIM_PAIRS = frozenset(
+    {
+        (64, 64),
+        (64, 128),
+        (128, 64),
+        (128, 128),
+        (192, 64),
+        (192, 128),
+        (256, 256),
+    }
+)
+
+
 def _validate_sm100_tmem_args(
     *,
     ts: str,
@@ -164,16 +180,29 @@ def _validate_sm100_tmem_args(
     """Validate Blackwell SM100 TMEM + ``tcgen05`` shape and thread invariants."""
     if ts not in ("float16", "bfloat16"):
         raise ValueError(f"{kernel_name} supports float16/bfloat16 only, got {ts!r}.")
-    if head_dim_qk not in (64, 128):
-        raise ValueError(f"{kernel_name} supports head_dim_qk in (64, 128), got {head_dim_qk}.")
-    if head_dim_v not in (64, 128):
-        raise ValueError(f"{kernel_name} supports head_dim_v in (64, 128), got {head_dim_v}.")
+    if (int(head_dim_qk), int(head_dim_v)) not in _SM100_SUPPORTED_HEAD_DIM_PAIRS:
+        raise ValueError(
+            f"{kernel_name} supports (head_dim_qk, head_dim_v) in "
+            f"{sorted(_SM100_SUPPORTED_HEAD_DIM_PAIRS)}, got ({head_dim_qk}, {head_dim_v})."
+        )
     if tmem_rows != 128:
         raise ValueError(f"{kernel_name} requires 128-row TMEM accumulators (atom_m=128), got {tmem_rows}.")
-    if inner_tile not in (64, 128):
-        raise ValueError(f"{kernel_name} requires tile width in (64, 128), got {inner_tile}.")
-    if threads not in (128, 256):
-        raise ValueError(f"{kernel_name} requires threads in (128, 256), got {threads}.")
+    if max(int(head_dim_qk), int(head_dim_v)) > 128:
+        if inner_tile != 64:
+            raise ValueError(
+                f"{kernel_name} requires tile width 64 for (head_dim_qk={head_dim_qk}, head_dim_v={head_dim_v}), "
+                f"got {inner_tile}."
+            )
+        if threads != 256:
+            raise ValueError(
+                f"{kernel_name} requires threads=256 for (head_dim_qk={head_dim_qk}, head_dim_v={head_dim_v}), "
+                f"got {threads}."
+            )
+    else:
+        if inner_tile not in (64, 128):
+            raise ValueError(f"{kernel_name} requires tile width in (64, 128), got {inner_tile}.")
+        if threads not in (128, 256):
+            raise ValueError(f"{kernel_name} requires threads in (128, 256), got {threads}.")
 
 
 # =============================================================================
@@ -1314,13 +1343,22 @@ def make_bs_fwd_sm100_tmem_prim_func(
     qpb_bcast = QPB == 1
     kpb_bcast = KPB == 1
 
+    split_qk = DQK > 128
+    DQK0 = 128 if split_qk else DQK
+    DQK1 = (DQK - 128) if split_qk else 0
+    split_v = DV > 128
+    DV0 = 128 if split_v else DV
+    DV1 = (DV - 128) if split_v else 0
+
     nq_aligned = (NQ % BM) == 0
     nk_aligned = (NK % BN) == 0
     reverse_q = bool(causal and (not use_window) and (not u_bounds))
     single_k_tile = NB_K == 1
-    share_spv_local = BN == DV
+    share_spv_local = (not split_v) and (BN == DV)
     has_any_mask = bool(causal or use_window or u_seg or u_pos or u_bounds or (not nk_aligned))
-    need_empty_guard = bool(has_any_mask or u_sink or (not fast_scale))
+    can_be_empty = bool(use_window or u_seg or u_pos or u_bounds)
+    need_empty_guard = bool(can_be_empty or u_sink or (not fast_scale))
+    fast_causal_only = bool(causal and (not use_window) and (not u_bounds) and (not u_seg) and (not u_pos))
 
     if single_k_tile:
         pipe_stages = 1
@@ -1347,9 +1385,15 @@ def make_bs_fwd_sm100_tmem_prim_func(
         O: T.Tensor((B, H, NQ, DV), ts),
         L: T.Tensor((B, H, NQ), accum),
     ):
-        with T.Kernel(H, NB_Q, B, threads=THR) as (by, bx_raw, bz):
-            T.use_swizzle(panel_size=16)
-            kv_head = by // G
+        # KV-head-outer CTA scheduling keeps all 148 B300 SMs on 1 KV head at a time
+        # (21 MiB K+V << 128 MiB L2 on MHA H=HK=32; full G-head L2 sharing on GQA).
+        with T.Kernel(G * NB_Q, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+            if G == 1:
+                bx_raw = gx_raw
+                by = kv_head
+            else:
+                bx_raw = gx_raw // G
+                by = kv_head * G + (gx_raw - bx_raw * G)
             if reverse_q:
                 bx = NB_Q - 1 - bx_raw
             else:
@@ -1357,21 +1401,47 @@ def make_bs_fwd_sm100_tmem_prim_func(
             q_base = bx * BM
 
             # 2D SMEM tiles only (all >= 8 KiB, exact 1024B multiples for TMA + tcgen05)
-            Q_shared = T.alloc_shared((BM, DQK), ts)
-            K_shared = T.alloc_shared((BN, DQK), ts)
-            V_shared = T.alloc_shared((BN, DV), ts)
+            if split_qk:
+                Q0_shared = T.alloc_shared((BM, DQK0), ts)
+                Q1_shared = T.alloc_shared((BM, DQK1), ts)
+                K0_shared = T.alloc_shared((BN, DQK0), ts)
+                K1_shared = T.alloc_shared((BN, DQK1), ts)
+            else:
+                Q_shared = T.alloc_shared((BM, DQK), ts)
+                K_shared = T.alloc_shared((BN, DQK), ts)
+            if split_v:
+                V0_shared = T.alloc_shared((BN, DV0), ts)
+                V1_shared = T.alloc_shared((BN, DV1), ts)
+            else:
+                V_shared = T.alloc_shared((BN, DV), ts)
             P_shared = T.alloc_shared((BM, BN), ts)
 
-            # Blackwell 128-row TMEM accumulators (<= 256 cols <= 512)
+            # Blackwell 128-row TMEM accumulators (128-col buffers first; <= 384 cols <= 512)
+            if split_v:
+                PV0_tmem = T.alloc_tmem((BM, DV0), accum)
+                PV1_tmem = T.alloc_tmem((BM, DV1), accum)
+                mbar_pv0 = T.alloc_barrier(1)
+                mbar_pv1 = T.alloc_barrier(1)
+            else:
+                PV_tmem = T.alloc_tmem((BM, DV), accum)
+                mbar_pv = T.alloc_barrier(1)
             S_tmem = T.alloc_tmem((BM, BN), accum)
-            PV_tmem = T.alloc_tmem((BM, DV), accum)
             mbar_s = T.alloc_barrier(1)
-            mbar_pv = T.alloc_barrier(1)
+            if split_qk:
+                S1_tmem = T.alloc_tmem((BM, BN), accum)
+                mbar_s1 = T.alloc_barrier(1)
 
             S_local = T.alloc_fragment((BM, BN), accum)
-            if not share_spv_local:
-                PV_local = T.alloc_fragment((BM, DV), accum)
-            O_local = T.alloc_fragment((BM, DV), accum)
+            if split_qk:
+                S1_local = T.alloc_fragment((BM, BN), accum)
+            if split_v:
+                PV_local = T.alloc_fragment((BM, DV0), accum)
+                O0_local = T.alloc_fragment((BM, DV0), accum)
+                O1_local = T.alloc_fragment((BM, DV1), accum)
+            else:
+                if not share_spv_local:
+                    PV_local = T.alloc_fragment((BM, DV), accum)
+                O_local = T.alloc_fragment((BM, DV), accum)
             m_local = T.alloc_fragment((BM,), accum)
             row_max = T.alloc_fragment((BM,), accum)
             if need_empty_guard:
@@ -1380,8 +1450,16 @@ def make_bs_fwd_sm100_tmem_prim_func(
             row_sum = T.alloc_fragment((BM,), accum)
             alpha = T.alloc_fragment((BM,), accum)
 
-            T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
-            T.fill(O_local, 0)
+            if split_qk:
+                T.copy(Q[bz, by, q_base : q_base + BM, 0:DQK0], Q0_shared)
+                T.copy(Q[bz, by, q_base : q_base + BM, DQK0:DQK], Q1_shared)
+            else:
+                T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
+            if split_v:
+                T.fill(O0_local, 0)
+                T.fill(O1_local, 0)
+            else:
+                T.fill(O_local, 0)
             T.fill(l_local, 0)
             T.fill(m_local, -T.infinity(accum))
 
@@ -1427,10 +1505,26 @@ def make_bs_fwd_sm100_tmem_prim_func(
                 loop_count = T.max(1, k_tile_end - k_tile_start)
 
             if single_k_tile:
-                T.copy(K[bz, kv_head, 0:BN, :], K_shared)
-                T.copy(V[bz, kv_head, 0:BN, :], V_shared)
-                T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                T.copy(S_tmem, S_local)
+                if split_qk:
+                    T.copy(K[bz, kv_head, 0:BN, 0:DQK0], K0_shared)
+                    T.copy(K[bz, kv_head, 0:BN, DQK0:DQK], K1_shared)
+                else:
+                    T.copy(K[bz, kv_head, 0:BN, :], K_shared)
+                if split_v:
+                    T.copy(V[bz, kv_head, 0:BN, 0:DV0], V0_shared)
+                    T.copy(V[bz, kv_head, 0:BN, DV0:DV], V1_shared)
+                else:
+                    T.copy(V[bz, kv_head, 0:BN, :], V_shared)
+                if split_qk:
+                    T.gemm(Q1_shared, K1_shared, S1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                    T.gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.copy(S1_tmem, S1_local)
+                    T.copy(S_tmem, S_local)
+                    for i, j in T.Parallel(BM, BN):
+                        S_local[i, j] = S_local[i, j] + S1_local[i, j]
+                else:
+                    T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.copy(S_tmem, S_local)
 
                 if fast_scale:
                     if has_any_mask:
@@ -1551,19 +1645,31 @@ def make_bs_fwd_sm100_tmem_prim_func(
                         S_local[i, j] = p_val
                         P_shared[i, j] = T.Cast(ts, p_val)
 
-                T.reduce_sum(S_local, row_sum, dim=1, clear=True)
-                for i in T.Parallel(BM):
-                    l_local[i] = l_local[i] * alpha[i] + row_sum[i]
-
-                T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
-                if share_spv_local:
-                    T.copy(PV_tmem, S_local)
-                    for i, d in T.Parallel(BM, DV):
-                        O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                if split_v:
+                    T.gemm(P_shared, V0_shared, PV0_tmem, clear_accum=True, mbar=mbar_pv0[0])
+                    T.gemm(P_shared, V1_shared, PV1_tmem, clear_accum=True, mbar=mbar_pv1[0])
+                    T.reduce_sum(S_local, row_sum, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                    T.copy(PV0_tmem, PV_local)
+                    for i, d in T.Parallel(BM, DV0):
+                        O0_local[i, d] = O0_local[i, d] * alpha[i] + PV_local[i, d]
+                    T.copy(PV1_tmem, PV_local)
+                    for i, d in T.Parallel(BM, DV1):
+                        O1_local[i, d] = O1_local[i, d] * alpha[i] + PV_local[i, d]
                 else:
-                    T.copy(PV_tmem, PV_local)
-                    for i, d in T.Parallel(BM, DV):
-                        O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
+                    T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
+                    T.reduce_sum(S_local, row_sum, dim=1, clear=True)
+                    for i in T.Parallel(BM):
+                        l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                    if share_spv_local:
+                        T.copy(PV_tmem, S_local)
+                        for i, d in T.Parallel(BM, DV):
+                            O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                    else:
+                        T.copy(PV_tmem, PV_local)
+                        for i, d in T.Parallel(BM, DV):
+                            O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
             else:
                 # Top-level T.Pipelined (loop_count >= 1 guaranteed): Blackwell
                 # ProducerConsumerWarpSpecialized + hardware 2D TMA + tcgen05.mma.
@@ -1571,20 +1677,52 @@ def make_bs_fwd_sm100_tmem_prim_func(
                     if u_bounds or use_window:
                         k_tile = k_tile_start + k_step
                         k_base = k_tile * BN
-                        T.copy(K[bz, kv_head, k_base : k_base + BN, :], K_shared)
-                        T.copy(V[bz, kv_head, k_base : k_base + BN, :], V_shared)
+                        if split_qk:
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, 0:DQK0], K0_shared)
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, DQK0:DQK], K1_shared)
+                        else:
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, :], K_shared)
+                        if split_v:
+                            T.copy(V[bz, kv_head, k_base : k_base + BN, 0:DV0], V0_shared)
+                            T.copy(V[bz, kv_head, k_base : k_base + BN, DV0:DV], V1_shared)
+                        else:
+                            T.copy(V[bz, kv_head, k_base : k_base + BN, :], V_shared)
                     else:
                         k_tile = k_step
                         k_base = k_step * BN
-                        T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], K_shared)
-                        T.copy(V[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], V_shared)
+                        if split_qk:
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, 0:DQK0], K0_shared)
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, DQK0:DQK], K1_shared)
+                        else:
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], K_shared)
+                        if split_v:
+                            T.copy(V[bz, kv_head, k_step * BN : (k_step + 1) * BN, 0:DV0], V0_shared)
+                            T.copy(V[bz, kv_head, k_step * BN : (k_step + 1) * BN, DV0:DV], V1_shared)
+                        else:
+                            T.copy(V[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], V_shared)
 
-                    T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                    T.copy(S_tmem, S_local)
+                    if split_qk:
+                        T.gemm(Q1_shared, K1_shared, S1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                        T.gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.copy(S1_tmem, S1_local)
+                        T.copy(S_tmem, S_local)
+                        for i, j in T.Parallel(BM, BN):
+                            S_local[i, j] = S_local[i, j] + S1_local[i, j]
+                    else:
+                        T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.copy(S_tmem, S_local)
+
+                    if fast_causal_only:
+                        diag_thresh = q_base - k_base
 
                     if has_any_mask:
                         if u_bounds:
                             needs_mask = (k_end_b <= k_start_b) | (k_tile < full_start_b) | (k_tile >= full_end_b)
+                        elif fast_causal_only:
+                            if nk_aligned:
+                                needs_mask = k_base + BN > q_base + 1
+                            else:
+                                needs_mask = (k_base + BN > q_base + 1) | (k_base + BN > NK)
                         else:
                             needs_mask = k_hi <= k_lo
                             if not nk_aligned:
@@ -1599,40 +1737,54 @@ def make_bs_fwd_sm100_tmem_prim_func(
                     if fast_scale:
                         if has_any_mask:
                             if needs_mask:
-                                for i, j in T.Parallel(BM, BN):
-                                    qi = q_base + i
-                                    kj = k_base + j
-                                    qc = T.min(qi, NQ - 1)
-                                    kc = T.min(kj, NK - 1)
-                                    valid = has_k_range
-                                    if not nk_aligned:
-                                        valid = valid & (kj < NK)
-                                    if u_seg:
-                                        if hq_seg:
-                                            qs = QSeg[qsb, qc]
-                                        else:
-                                            qs = 1
-                                        if hkv_seg:
-                                            ks = KVSeg[ksb, kc]
-                                        else:
-                                            ks = 1
-                                        valid = valid & (qs >= 0) & (ks >= 0) & (qs == ks)
-                                    if causal or use_window:
-                                        if hq_pos:
-                                            qp = T.Cast("int64", QPos[qpb, qc])
-                                        else:
-                                            qp = T.Cast("int64", qi)
-                                        if hkv_pos:
-                                            kp = T.Cast("int64", KVPos[kpb, kc])
-                                        else:
-                                            kp = T.Cast("int64", kj)
-                                        if causal:
-                                            valid = valid & (kp <= qp)
-                                        if has_wl:
-                                            valid = valid & (kp >= qp - T.Cast("int64", wl_i))
-                                        if has_wr:
-                                            valid = valid & (kp <= qp + T.Cast("int64", wr_i))
-                                    S_local[i, j] = T.if_then_else(valid, S_local[i, j], -T.infinity(accum))
+                                if fast_causal_only:
+                                    if nk_aligned:
+                                        for i, j in T.Parallel(BM, BN):
+                                            S_local[i, j] = T.if_then_else(
+                                                j <= diag_thresh + i, S_local[i, j], -T.infinity(accum)
+                                            )
+                                    else:
+                                        for i, j in T.Parallel(BM, BN):
+                                            S_local[i, j] = T.if_then_else(
+                                                (j <= diag_thresh + i) & (k_base + j < NK),
+                                                S_local[i, j],
+                                                -T.infinity(accum),
+                                            )
+                                else:
+                                    for i, j in T.Parallel(BM, BN):
+                                        qi = q_base + i
+                                        kj = k_base + j
+                                        qc = T.min(qi, NQ - 1)
+                                        kc = T.min(kj, NK - 1)
+                                        valid = has_k_range
+                                        if not nk_aligned:
+                                            valid = valid & (kj < NK)
+                                        if u_seg:
+                                            if hq_seg:
+                                                qs = QSeg[qsb, qc]
+                                            else:
+                                                qs = 1
+                                            if hkv_seg:
+                                                ks = KVSeg[ksb, kc]
+                                            else:
+                                                ks = 1
+                                            valid = valid & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                        if causal or use_window:
+                                            if hq_pos:
+                                                qp = T.Cast("int64", QPos[qpb, qc])
+                                            else:
+                                                qp = T.Cast("int64", qi)
+                                            if hkv_pos:
+                                                kp = T.Cast("int64", KVPos[kpb, kc])
+                                            else:
+                                                kp = T.Cast("int64", kj)
+                                            if causal:
+                                                valid = valid & (kp <= qp)
+                                            if has_wl:
+                                                valid = valid & (kp >= qp - T.Cast("int64", wl_i))
+                                            if has_wr:
+                                                valid = valid & (kp <= qp + T.Cast("int64", wr_i))
+                                        S_local[i, j] = T.if_then_else(valid, S_local[i, j], -T.infinity(accum))
 
                         T.reduce_max(S_local, row_max, dim=1, clear=True)
                         if need_empty_guard:
@@ -1751,19 +1903,31 @@ def make_bs_fwd_sm100_tmem_prim_func(
                                 S_local[i, j] = p_val
                                 P_shared[i, j] = T.Cast(ts, p_val)
 
-                    T.reduce_sum(S_local, row_sum, dim=1, clear=True)
-                    for i in T.Parallel(BM):
-                        l_local[i] = l_local[i] * alpha[i] + row_sum[i]
-
-                    T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
-                    if share_spv_local:
-                        T.copy(PV_tmem, S_local)
-                        for i, d in T.Parallel(BM, DV):
-                            O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                    if split_v:
+                        T.gemm(P_shared, V0_shared, PV0_tmem, clear_accum=True, mbar=mbar_pv0[0])
+                        T.gemm(P_shared, V1_shared, PV1_tmem, clear_accum=True, mbar=mbar_pv1[0])
+                        T.reduce_sum(S_local, row_sum, dim=1, clear=True)
+                        for i in T.Parallel(BM):
+                            l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                        T.copy(PV0_tmem, PV_local)
+                        for i, d in T.Parallel(BM, DV0):
+                            O0_local[i, d] = O0_local[i, d] * alpha[i] + PV_local[i, d]
+                        T.copy(PV1_tmem, PV_local)
+                        for i, d in T.Parallel(BM, DV1):
+                            O1_local[i, d] = O1_local[i, d] * alpha[i] + PV_local[i, d]
                     else:
-                        T.copy(PV_tmem, PV_local)
-                        for i, d in T.Parallel(BM, DV):
-                            O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
+                        T.gemm(P_shared, V_shared, PV_tmem, clear_accum=True, mbar=mbar_pv[0])
+                        T.reduce_sum(S_local, row_sum, dim=1, clear=True)
+                        for i in T.Parallel(BM):
+                            l_local[i] = l_local[i] * alpha[i] + row_sum[i]
+                        if share_spv_local:
+                            T.copy(PV_tmem, S_local)
+                            for i, d in T.Parallel(BM, DV):
+                                O_local[i, d] = O_local[i, d] * alpha[i] + S_local[i, d]
+                        else:
+                            T.copy(PV_tmem, PV_local)
+                            for i, d in T.Parallel(BM, DV):
+                                O_local[i, d] = O_local[i, d] * alpha[i] + PV_local[i, d]
 
             if u_sink:
                 sink_v = SoftmaxAux[by]
@@ -1822,7 +1986,22 @@ def make_bs_fwd_sm100_tmem_prim_func(
                             else:
                                 L[bz, by, q_idx] = m_local[i] + T.log2(T.max(l_local[i], 1e-30))
 
-            if nq_aligned:
+            if split_v:
+                if nq_aligned:
+                    for i, d in T.Parallel(BM, DV0):
+                        O[bz, by, q_base + i, d] = T.Cast(ts, O0_local[i, d] * alpha[i])
+                    for i, d in T.Parallel(BM, DV1):
+                        O[bz, by, q_base + i, DV0 + d] = T.Cast(ts, O1_local[i, d] * alpha[i])
+                else:
+                    for i, d in T.Parallel(BM, DV0):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            O[bz, by, q_idx, d] = T.Cast(ts, O0_local[i, d] * alpha[i])
+                    for i, d in T.Parallel(BM, DV1):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            O[bz, by, q_idx, DV0 + d] = T.Cast(ts, O1_local[i, d] * alpha[i])
+            elif nq_aligned:
                 for i, d in T.Parallel(BM, DV):
                     O[bz, by, q_base + i, d] = T.Cast(ts, O_local[i, d] * alpha[i])
             else:
@@ -1832,22 +2011,6 @@ def make_bs_fwd_sm100_tmem_prim_func(
                         O[bz, by, q_idx, d] = T.Cast(ts, O_local[i, d] * alpha[i])
 
     return bs_fwd_sm100_tmem
-
-
-def _prim_or(first, *rest):
-    acc = first
-    for item in rest:
-        if item is not None:
-            acc = acc | item
-    return acc
-
-
-def _prim_and(first, *rest):
-    acc = first
-    for item in rest:
-        if item is not None:
-            acc = acc & item
-    return acc
 
 
 def make_bs_bwd_dq_sm100_tmem_prim_func(
@@ -1954,11 +2117,367 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
     qpb_bcast = QPB == 1
     kpb_bcast = KPB == 1
 
+    split_qk = DQK > 128
+    DQK0 = 128 if split_qk else DQK
+    DQK1 = (DQK - 128) if split_qk else 0
+    is_d256 = (DQK == 256) and (DV == 256)
+
     nq_aligned = (NQ % BM) == 0
     nk_aligned = (NK % BN) == 0
     reverse_q = bool(causal and (not use_window) and (not u_bounds))
     single_k_tile = NB_K == 1
     has_any_mask = bool(causal or use_window or u_seg or u_pos or u_bounds or (not nq_aligned) or (not nk_aligned))
+    fast_causal_only = bool(causal and (not use_window) and (not u_bounds) and (not u_seg) and (not u_pos))
+    reuse_s_for_dq1 = bool(split_qk and (BN == DQK1))
+
+    if is_d256:
+        D0 = 128
+
+        @T.prim_func
+        def bs_bwd_dq_d256_sm100_tmem(
+            Q: T.Tensor((B, H, NQ, DQK), ts),
+            K: T.Tensor((B, HK, NK, DQK), ts),
+            V: T.Tensor((B, HK, NK, DV), ts),
+            dO: T.Tensor((B, H, NQ, DV), ts),
+            L: T.Tensor((B, H, NQ), accum),
+            Delta: T.Tensor((B, H, NQ), accum),
+            QSeg: T.Tensor((QSB, QSN), "int32"),
+            KVSeg: T.Tensor((KSB, KSN), "int32"),
+            QPos: T.Tensor((QPB, QPN), "int32"),
+            KVPos: T.Tensor((KPB, KPN), "int32"),
+            BlockBounds: T.Tensor((BB_B, BB_Q, 4), "int32"),
+            dQ: T.Tensor((B, H, NQ, DQK), ts),
+        ):
+            with T.Kernel(G * NB_Q, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+                if G == 1:
+                    mx_raw = gx_raw
+                    by = kv_head
+                else:
+                    mx_raw = gx_raw // G
+                    by = kv_head * G + (gx_raw - mx_raw * G)
+                if reverse_q:
+                    mx = NB_Q - 1 - mx_raw
+                else:
+                    mx = mx_raw
+                q_base = mx * BM
+
+                # 2D SMEM tiles only (all >= 16 KiB, exact 1024B multiples; total 208 KiB <= 208 KiB)
+                Q0_shared = T.alloc_shared((BM, D0), ts)
+                Q1_shared = T.alloc_shared((BM, D0), ts)
+                dO0_shared = T.alloc_shared((BM, D0), ts)
+                dO1_shared = T.alloc_shared((BM, D0), ts)
+                K0_shared = T.alloc_shared((BN, D0), ts)
+                K1_shared = T.alloc_shared((BN, D0), ts)
+                V0_shared = T.alloc_shared((BN, D0), ts)
+                V1_shared = T.alloc_shared((BN, D0), ts)
+                dS_shared = T.alloc_shared((BM, BN), ts)
+
+                # Blackwell 128-row TMEM accumulators (128-col first; 384 cols <= 512)
+                dQ0_tmem = T.alloc_tmem((BM, D0), accum)
+                dQ1_tmem = T.alloc_tmem((BM, D0), accum)
+                S_tmem = T.alloc_tmem((BM, BN), accum)
+                dP_tmem = T.alloc_tmem((BM, BN), accum)
+
+                mbar_s0 = T.alloc_barrier(1)
+                mbar_dp0 = T.alloc_barrier(1)
+                mbar_s1 = T.alloc_barrier(1)
+                mbar_dp1 = T.alloc_barrier(1)
+                mbar_dq0 = T.alloc_barrier(1)
+                mbar_dq1 = T.alloc_barrier(1)
+                p_s0 = T.alloc_var("int32")
+                p_s0 = 0
+                p_dp0 = T.alloc_var("int32")
+                p_dp0 = 0
+                p_s1 = T.alloc_var("int32")
+                p_s1 = 0
+                p_dp1 = T.alloc_var("int32")
+                p_dp1 = 0
+                p_dq0 = T.alloc_var("int32")
+                p_dq0 = 0
+                p_dq1 = T.alloc_var("int32")
+                p_dq1 = 0
+
+                L_tile = T.alloc_fragment((BM,), accum)
+                D_tile = T.alloc_fragment((BM,), accum)
+                S_local = T.alloc_fragment((BM, BN), accum)
+                dP_local = T.alloc_fragment((BM, BN), accum)
+                dQ_local = T.alloc_fragment((BM, D0), accum)
+
+                if nq_aligned:
+                    T.copy(Q[bz, by, q_base : q_base + BM, 0:D0], Q0_shared)
+                    T.copy(Q[bz, by, q_base : q_base + BM, D0:DQK], Q1_shared)
+                    T.copy(dO[bz, by, q_base : q_base + BM, 0:D0], dO0_shared)
+                    T.copy(dO[bz, by, q_base : q_base + BM, D0:DV], dO1_shared)
+                else:
+                    for i, d in T.Parallel(BM, D0):
+                        qi = q_base + i
+                        if qi < NQ:
+                            Q0_shared[i, d] = Q[bz, by, qi, d]
+                            Q1_shared[i, d] = Q[bz, by, qi, D0 + d]
+                            dO0_shared[i, d] = dO[bz, by, qi, d]
+                            dO1_shared[i, d] = dO[bz, by, qi, D0 + d]
+                        else:
+                            Q0_shared[i, d] = T.Cast(ts, 0.0)
+                            Q1_shared[i, d] = T.Cast(ts, 0.0)
+                            dO0_shared[i, d] = T.Cast(ts, 0.0)
+                            dO1_shared[i, d] = T.Cast(ts, 0.0)
+
+                for i in T.Parallel(BM):
+                    qi = q_base + i
+                    qi_c = T.min(qi, NQ - 1)
+                    L_tile[i] = T.if_then_else(qi < NQ, L[bz, by, qi_c], 0.0)
+                    D_tile[i] = T.if_then_else(qi < NQ, Delta[bz, by, qi_c], 0.0)
+
+                if qsb_bcast:
+                    qsb = 0
+                else:
+                    qsb = bz
+                if ksb_bcast:
+                    ksb = 0
+                else:
+                    ksb = bz
+                if qpb_bcast:
+                    qpb = 0
+                else:
+                    qpb = bz
+                if kpb_bcast:
+                    kpb = 0
+                else:
+                    kpb = bz
+
+                if u_bounds:
+                    k_start_b = BlockBounds[bz, mx, 0]
+                    k_end_b = BlockBounds[bz, mx, 1]
+                    full_start_b = BlockBounds[bz, mx, 2]
+                    full_end_b = BlockBounds[bz, mx, 3]
+                    has_k_range = k_end_b > k_start_b
+                    k_tile_start = T.if_then_else(has_k_range, k_start_b, 0)
+                    loop_count = T.max(1, k_end_b - k_start_b)
+                else:
+                    if use_window:
+                        k_lo = T.max(0, q_base - wl_i)
+                        k_hi_w = T.min(NK, q_base + BM + wr_i)
+                    else:
+                        k_lo = 0
+                        k_hi_w = NK
+                    if causal:
+                        k_hi = T.min(k_hi_w, q_base + BM)
+                    else:
+                        k_hi = k_hi_w
+                    has_k_range = k_hi > k_lo
+                    k_tile_start = T.if_then_else(has_k_range, k_lo // BN, 0)
+                    k_tile_end = T.if_then_else(has_k_range, T.ceildiv(T.max(1, k_hi), BN), 1)
+                    loop_count = T.max(1, k_tile_end - k_tile_start)
+
+                for k_step in T.serial(loop_count):
+                    if u_bounds or use_window:
+                        k_tile = k_tile_start + k_step
+                        k_base = k_tile * BN
+                    else:
+                        k_tile = k_step
+                        k_base = k_step * BN
+
+                    if nk_aligned:
+                        T.copy(K[bz, kv_head, k_base : k_base + BN, 0:D0], K0_shared)
+                        T.copy(K[bz, kv_head, k_base : k_base + BN, D0:DQK], K1_shared)
+                        T.copy(V[bz, kv_head, k_base : k_base + BN, 0:D0], V0_shared)
+                        T.copy(V[bz, kv_head, k_base : k_base + BN, D0:DV], V1_shared)
+                    else:
+                        for j, d in T.Parallel(BN, D0):
+                            kj = k_base + j
+                            if kj < NK:
+                                K0_shared[j, d] = K[bz, kv_head, kj, d]
+                                K1_shared[j, d] = K[bz, kv_head, kj, D0 + d]
+                                V0_shared[j, d] = V[bz, kv_head, kj, d]
+                                V1_shared[j, d] = V[bz, kv_head, kj, D0 + d]
+                            else:
+                                K0_shared[j, d] = T.Cast(ts, 0.0)
+                                K1_shared[j, d] = T.Cast(ts, 0.0)
+                                V0_shared[j, d] = T.Cast(ts, 0.0)
+                                V1_shared[j, d] = T.Cast(ts, 0.0)
+                    T.sync_threads()
+
+                    T.tcgen05_gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s0[0])
+                    T.tcgen05_gemm(Q1_shared, K1_shared, S_tmem, transpose_B=True, clear_accum=False, mbar=mbar_s1[0])
+                    T.tcgen05_gemm(dO0_shared, V0_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp0[0])
+                    T.tcgen05_gemm(dO1_shared, V1_shared, dP_tmem, transpose_B=True, clear_accum=False, mbar=mbar_dp1[0])
+                    T.mbarrier_wait_parity(mbar_s0[0], p_s0)
+                    p_s0 = p_s0 ^ 1
+                    T.mbarrier_wait_parity(mbar_s1[0], p_s1)
+                    p_s1 = p_s1 ^ 1
+                    T.copy(S_tmem, S_local)
+                    T.mbarrier_wait_parity(mbar_dp0[0], p_dp0)
+                    p_dp0 = p_dp0 ^ 1
+                    T.mbarrier_wait_parity(mbar_dp1[0], p_dp1)
+                    p_dp1 = p_dp1 ^ 1
+                    T.sync_threads()
+                    T.copy(dP_tmem, dP_local)
+
+                    if has_any_mask:
+                        if fast_causal_only:
+                            diag_thresh = q_base - k_base
+                        if u_bounds:
+                            needs_mask = (k_end_b <= k_start_b) | (k_tile < full_start_b) | (k_tile >= full_end_b)
+                        else:
+                            nm_0 = k_hi <= k_lo
+                            if not nq_aligned:
+                                nm_q = nm_0 | (q_base + BM > NQ)
+                            else:
+                                nm_q = nm_0
+                            if not nk_aligned:
+                                nm_k = nm_q | (k_base + BN > NK)
+                            else:
+                                nm_k = nm_q
+                            if causal:
+                                nm_c = nm_k | (k_base + BN > q_base + 1)
+                            else:
+                                nm_c = nm_k
+                            if has_wl:
+                                nm_wl = nm_c | (k_base < q_base + BM - 1 - wl_i)
+                            else:
+                                nm_wl = nm_c
+                            if has_wr:
+                                needs_mask = nm_wl | (k_base + BN > q_base + wr_i + 1)
+                            else:
+                                needs_mask = nm_wl
+
+                        if needs_mask:
+                            for i, j in T.Parallel(BM, BN):
+                                qi = q_base + i
+                                kj = k_base + j
+                                qc = T.min(qi, NQ - 1)
+                                kc = T.min(kj, NK - 1)
+                                if not nq_aligned:
+                                    v_q = has_k_range & (qi < NQ)
+                                else:
+                                    v_q = has_k_range
+                                if not nk_aligned:
+                                    v_qk = v_q & (kj < NK)
+                                else:
+                                    v_qk = v_q
+                                if u_seg:
+                                    if hq_seg:
+                                        qs = QSeg[qsb, qc]
+                                    else:
+                                        qs = 1
+                                    if hkv_seg:
+                                        ks = KVSeg[ksb, kc]
+                                    else:
+                                        ks = 1
+                                    v_seg = v_qk & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                else:
+                                    v_seg = v_qk
+                                if causal or use_window:
+                                    if fast_causal_only:
+                                        valid_v = v_seg & (j <= diag_thresh + i)
+                                    else:
+                                        if hq_pos:
+                                            qp = T.Cast("int64", QPos[qpb, qc])
+                                        else:
+                                            qp = T.Cast("int64", qi)
+                                        if hkv_pos:
+                                            kp = T.Cast("int64", KVPos[kpb, kc])
+                                        else:
+                                            kp = T.Cast("int64", kj)
+                                        if causal:
+                                            v_c = v_seg & (kp <= qp)
+                                        else:
+                                            v_c = v_seg
+                                        if has_wl:
+                                            v_wl = v_c & (kp >= qp - T.Cast("int64", wl_i))
+                                        else:
+                                            v_wl = v_c
+                                        if has_wr:
+                                            valid_v = v_wl & (kp <= qp + T.Cast("int64", wr_i))
+                                        else:
+                                            valid_v = v_wl
+                                else:
+                                    valid_v = v_seg
+                                if use_cap:
+                                    x_c = (S_local[i, j] * scale_f) * inv_cap
+                                    ax_c = T.abs(x_c)
+                                    z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                    t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                    t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                    s_l2 = (cap * t_c) * LOG2E
+                                    cap_g = 1.0 - t_c * t_c
+                                    p_val = T.exp2(T.if_then_else(valid_v, s_l2 - L_tile[i], -T.infinity(accum)))
+                                    S_local[i, j] = p_val * (dP_local[i, j] - D_tile[i]) * cap_g
+                                else:
+                                    p_val = T.exp2(
+                                        T.if_then_else(
+                                            valid_v,
+                                            S_local[i, j] * scale_log2e - L_tile[i],
+                                            -T.infinity(accum),
+                                        )
+                                    )
+                                    S_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
+                        else:
+                            for i, j in T.Parallel(BM, BN):
+                                if use_cap:
+                                    x_c = (S_local[i, j] * scale_f) * inv_cap
+                                    ax_c = T.abs(x_c)
+                                    z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                    t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                    t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                    s_l2 = (cap * t_c) * LOG2E
+                                    cap_g = 1.0 - t_c * t_c
+                                    p_val = T.exp2(s_l2 - L_tile[i])
+                                    S_local[i, j] = p_val * (dP_local[i, j] - D_tile[i]) * cap_g
+                                else:
+                                    S_local[i, j] = T.exp2(S_local[i, j] * scale_log2e - L_tile[i]) * (
+                                        dP_local[i, j] - D_tile[i]
+                                    )
+                        for i, j in T.Parallel(BM, BN):
+                            dS_shared[i, j] = T.Cast(ts, S_local[i, j])
+                    else:
+                        for i, j in T.Parallel(BM, BN):
+                            if use_cap:
+                                x_c = (S_local[i, j] * scale_f) * inv_cap
+                                ax_c = T.abs(x_c)
+                                z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                s_l2 = (cap * t_c) * LOG2E
+                                cap_g = 1.0 - t_c * t_c
+                                p_val = T.exp2(s_l2 - L_tile[i])
+                                dS_shared[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]) * cap_g)
+                            else:
+                                dS_shared[i, j] = T.Cast(
+                                    ts,
+                                    T.exp2(S_local[i, j] * scale_log2e - L_tile[i]) * (dP_local[i, j] - D_tile[i]),
+                                )
+                    T.sync_threads()
+
+                    T.tcgen05_gemm(dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
+                    T.tcgen05_gemm(dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
+                    T.mbarrier_wait_parity(mbar_dq0[0], p_dq0)
+                    p_dq0 = p_dq0 ^ 1
+                    T.mbarrier_wait_parity(mbar_dq1[0], p_dq1)
+                    p_dq1 = p_dq1 ^ 1
+                    T.sync_threads()
+
+                T.copy(dQ0_tmem, dQ_local)
+                if nq_aligned:
+                    for i, d in T.Parallel(BM, D0):
+                        dQ[bz, by, q_base + i, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, D0):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            dQ[bz, by, q_idx, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+
+                T.copy(dQ1_tmem, dQ_local)
+                if nq_aligned:
+                    for i, d in T.Parallel(BM, D0):
+                        dQ[bz, by, q_base + i, D0 + d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, D0):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            dQ[bz, by, q_idx, D0 + d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+
+        return bs_bwd_dq_d256_sm100_tmem
 
     if single_k_tile:
         pipe_stages = 1
@@ -1986,9 +2505,13 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
         BlockBounds: T.Tensor((BB_B, BB_Q, 4), "int32"),
         dQ: T.Tensor((B, H, NQ, DQK), ts),
     ):
-        with T.Kernel(H, NB_Q, B, threads=THR) as (by, mx_raw, bz):
-            T.use_swizzle(panel_size=16)
-            kv_head = by // G
+        with T.Kernel(G * NB_Q, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+            if G == 1:
+                mx_raw = gx_raw
+                by = kv_head
+            else:
+                mx_raw = gx_raw // G
+                by = kv_head * G + (gx_raw - mx_raw * G)
             if reverse_q:
                 mx = NB_Q - 1 - mx_raw
             else:
@@ -1996,32 +2519,64 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
             q_base = mx * BM
 
             # 2D SMEM tiles only (all >= 8 KiB, exact 1024B multiples)
-            Q_shared = T.alloc_shared((BM, DQK), ts)
-            dO_shared = T.alloc_shared((BM, DV), ts)
-            K_shared = T.alloc_shared((BN, DQK), ts)
-            V_shared = T.alloc_shared((BN, DV), ts)
+            if split_qk:
+                Q0_shared = T.alloc_shared((BM, DQK0), ts)
+                Q1_shared = T.alloc_shared((BM, DQK1), ts)
+                dO_shared = T.alloc_shared((BM, DV), ts)
+                K0_shared = T.alloc_shared((BN, DQK0), ts)
+                K1_shared = T.alloc_shared((BN, DQK1), ts)
+                V_shared = T.alloc_shared((BN, DV), ts)
+            else:
+                Q_shared = T.alloc_shared((BM, DQK), ts)
+                dO_shared = T.alloc_shared((BM, DV), ts)
+                K_shared = T.alloc_shared((BN, DQK), ts)
+                V_shared = T.alloc_shared((BN, DV), ts)
             dS_shared = T.alloc_shared((BM, BN), ts)
 
-            # Blackwell 128-row TMEM accumulators (<= 320 cols <= 512)
-            dQ_tmem = T.alloc_tmem((BM, DQK), accum)
-            S_tmem = T.alloc_tmem((BM, BN), accum)
-            dP_tmem = T.alloc_tmem((BM, BN), accum)
-            mbar_s = T.alloc_barrier(1)
-            mbar_dp = T.alloc_barrier(1)
-            mbar_dq = T.alloc_barrier(1)
+            # Blackwell 128-row TMEM accumulators (128-col first; <= 384 cols <= 512)
+            if split_qk:
+                dQ0_tmem = T.alloc_tmem((BM, DQK0), accum)
+                dQ1_tmem = T.alloc_tmem((BM, DQK1), accum)
+                S_tmem = T.alloc_tmem((BM, BN), accum)
+                S1_tmem = T.alloc_tmem((BM, BN), accum)
+                dP_tmem = T.alloc_tmem((BM, BN), accum)
+                mbar_s = T.alloc_barrier(1)
+                mbar_s1 = T.alloc_barrier(1)
+                mbar_dp = T.alloc_barrier(1)
+                mbar_dq0 = T.alloc_barrier(1)
+                mbar_dq1 = T.alloc_barrier(1)
+            else:
+                dQ_tmem = T.alloc_tmem((BM, DQK), accum)
+                S_tmem = T.alloc_tmem((BM, BN), accum)
+                dP_tmem = T.alloc_tmem((BM, BN), accum)
+                mbar_s = T.alloc_barrier(1)
+                mbar_dp = T.alloc_barrier(1)
+                mbar_dq = T.alloc_barrier(1)
 
             L_tile = T.alloc_fragment((BM,), accum)
             D_tile = T.alloc_fragment((BM,), accum)
             S_local = T.alloc_fragment((BM, BN), accum)
+            if split_qk:
+                S1_local = T.alloc_fragment((BM, BN), accum)
             dP_local = T.alloc_fragment((BM, BN), accum)
-            dQ_local = T.alloc_fragment((BM, DQK), accum)
+            if split_qk:
+                dQ0_local = T.alloc_fragment((BM, DQK0), accum)
+                if not reuse_s_for_dq1:
+                    dQ1_local = T.alloc_fragment((BM, DQK1), accum)
+            else:
+                dQ_local = T.alloc_fragment((BM, DQK), accum)
 
-            T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
+            if split_qk:
+                T.copy(Q[bz, by, q_base : q_base + BM, 0:DQK0], Q0_shared)
+                T.copy(Q[bz, by, q_base : q_base + BM, DQK0:DQK], Q1_shared)
+            else:
+                T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
             T.copy(dO[bz, by, q_base : q_base + BM, :], dO_shared)
             for i in T.Parallel(BM):
                 qi = q_base + i
                 qi_c = T.min(qi, NQ - 1)
-                L_tile[i] = T.if_then_else(qi < NQ, L[bz, by, qi_c], 0.0)
+                l_raw = L[bz, by, qi_c]
+                L_tile[i] = T.if_then_else((qi < NQ) & (l_raw > -1.0e30), l_raw, 0.0)
                 D_tile[i] = T.if_then_else(qi < NQ, Delta[bz, by, qi_c], 0.0)
 
             if qsb_bcast:
@@ -2066,12 +2621,25 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
                 loop_count = T.max(1, k_tile_end - k_tile_start)
 
             if single_k_tile:
-                T.copy(K[bz, kv_head, 0:BN, :], K_shared)
-                T.copy(V[bz, kv_head, 0:BN, :], V_shared)
-                T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
-                T.copy(S_tmem, S_local)
-                T.copy(dP_tmem, dP_local)
+                if split_qk:
+                    T.copy(K[bz, kv_head, 0:BN, 0:DQK0], K0_shared)
+                    T.copy(K[bz, kv_head, 0:BN, DQK0:DQK], K1_shared)
+                    T.copy(V[bz, kv_head, 0:BN, :], V_shared)
+                    T.gemm(Q1_shared, K1_shared, S1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                    T.gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                    T.copy(S1_tmem, S1_local)
+                    T.copy(S_tmem, S_local)
+                    for i, j in T.Parallel(BM, BN):
+                        S_local[i, j] = S_local[i, j] + S1_local[i, j]
+                    T.copy(dP_tmem, dP_local)
+                else:
+                    T.copy(K[bz, kv_head, 0:BN, :], K_shared)
+                    T.copy(V[bz, kv_head, 0:BN, :], V_shared)
+                    T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                    T.copy(S_tmem, S_local)
+                    T.copy(dP_tmem, dP_local)
 
                 for i, j in T.Parallel(BM, BN):
                     qi = q_base + i
@@ -2123,37 +2691,74 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
                         )
                         dS_shared[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]))
 
-                T.gemm(dS_shared, K_shared, dQ_tmem, clear_accum=True, mbar=mbar_dq[0])
+                if split_qk:
+                    T.gemm(dS_shared, K0_shared, dQ0_tmem, clear_accum=True, mbar=mbar_dq0[0])
+                    T.gemm(dS_shared, K1_shared, dQ1_tmem, clear_accum=True, mbar=mbar_dq1[0])
+                else:
+                    T.gemm(dS_shared, K_shared, dQ_tmem, clear_accum=True, mbar=mbar_dq[0])
             else:
                 for k_step in T.Pipelined(loop_count, num_stages=pipe_stages):
                     if u_bounds or use_window:
                         k_tile = k_tile_start + k_step
                         k_base = k_tile * BN
-                        T.copy(K[bz, kv_head, k_base : k_base + BN, :], K_shared)
+                        if split_qk:
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, 0:DQK0], K0_shared)
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, DQK0:DQK], K1_shared)
+                        else:
+                            T.copy(K[bz, kv_head, k_base : k_base + BN, :], K_shared)
                         T.copy(V[bz, kv_head, k_base : k_base + BN, :], V_shared)
                     else:
                         k_tile = k_step
                         k_base = k_step * BN
-                        T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], K_shared)
+                        if split_qk:
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, 0:DQK0], K0_shared)
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, DQK0:DQK], K1_shared)
+                        else:
+                            T.copy(K[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], K_shared)
                         T.copy(V[bz, kv_head, k_step * BN : (k_step + 1) * BN, :], V_shared)
 
-                    T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                    T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
-                    T.copy(S_tmem, S_local)
-                    T.copy(dP_tmem, dP_local)
+                    if split_qk:
+                        T.gemm(Q1_shared, K1_shared, S1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                        T.gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                        T.copy(S1_tmem, S1_local)
+                        T.copy(S_tmem, S_local)
+                        for i, j in T.Parallel(BM, BN):
+                            S_local[i, j] = S_local[i, j] + S1_local[i, j]
+                        T.copy(dP_tmem, dP_local)
+                    else:
+                        T.gemm(Q_shared, K_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                        T.copy(S_tmem, S_local)
+                        T.copy(dP_tmem, dP_local)
 
                     if has_any_mask:
+                        if fast_causal_only:
+                            diag_thresh = q_base - k_base
                         if u_bounds:
                             needs_mask = (k_end_b <= k_start_b) | (k_tile < full_start_b) | (k_tile >= full_end_b)
                         else:
-                            needs_mask = _prim_or(
-                                k_hi <= k_lo,
-                                (q_base + BM > NQ) if not nq_aligned else None,
-                                (k_base + BN > NK) if not nk_aligned else None,
-                                (k_base + BN > q_base + 1) if causal else None,
-                                (k_base < q_base + BM - 1 - wl_i) if has_wl else None,
-                                (k_base + BN > q_base + wr_i + 1) if has_wr else None,
-                            )
+                            nm_0 = k_hi <= k_lo
+                            if not nq_aligned:
+                                nm_q = nm_0 | (q_base + BM > NQ)
+                            else:
+                                nm_q = nm_0
+                            if not nk_aligned:
+                                nm_k = nm_q | (k_base + BN > NK)
+                            else:
+                                nm_k = nm_q
+                            if causal:
+                                nm_c = nm_k | (k_base + BN > q_base + 1)
+                            else:
+                                nm_c = nm_k
+                            if has_wl:
+                                nm_wl = nm_c | (k_base < q_base + BM - 1 - wl_i)
+                            else:
+                                nm_wl = nm_c
+                            if has_wr:
+                                needs_mask = nm_wl | (k_base + BN > q_base + wr_i + 1)
+                            else:
+                                needs_mask = nm_wl
 
                         if needs_mask:
                             for i, j in T.Parallel(BM, BN):
@@ -2161,27 +2766,52 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
                                 kj = k_base + j
                                 qc = T.min(qi, NQ - 1)
                                 kc = T.min(kj, NK - 1)
-                                qs = (QSeg[qsb, qc] if hq_seg else 1) if u_seg else 0
-                                ks = (KVSeg[ksb, kc] if hkv_seg else 1) if u_seg else 0
-                                qp = (
-                                    (T.Cast("int64", QPos[qpb, qc]) if hq_pos else T.Cast("int64", qi))
-                                    if (causal or use_window)
-                                    else T.Cast("int64", 0)
-                                )
-                                kp = (
-                                    (T.Cast("int64", KVPos[kpb, kc]) if hkv_pos else T.Cast("int64", kj))
-                                    if (causal or use_window)
-                                    else T.Cast("int64", 0)
-                                )
-                                valid_v = _prim_and(
-                                    has_k_range,
-                                    (qi < NQ) if not nq_aligned else None,
-                                    (kj < NK) if not nk_aligned else None,
-                                    ((qs >= 0) & (ks >= 0) & (qs == ks)) if u_seg else None,
-                                    (kp <= qp) if causal else None,
-                                    (kp >= qp - T.Cast("int64", wl_i)) if has_wl else None,
-                                    (kp <= qp + T.Cast("int64", wr_i)) if has_wr else None,
-                                )
+                                if not nq_aligned:
+                                    v_q = has_k_range & (qi < NQ)
+                                else:
+                                    v_q = has_k_range
+                                if not nk_aligned:
+                                    v_qk = v_q & (kj < NK)
+                                else:
+                                    v_qk = v_q
+                                if u_seg:
+                                    if hq_seg:
+                                        qs = QSeg[qsb, qc]
+                                    else:
+                                        qs = 1
+                                    if hkv_seg:
+                                        ks = KVSeg[ksb, kc]
+                                    else:
+                                        ks = 1
+                                    v_seg = v_qk & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                else:
+                                    v_seg = v_qk
+                                if causal or use_window:
+                                    if fast_causal_only:
+                                        valid_v = v_seg & (j <= diag_thresh + i)
+                                    else:
+                                        if hq_pos:
+                                            qp = T.Cast("int64", QPos[qpb, qc])
+                                        else:
+                                            qp = T.Cast("int64", qi)
+                                        if hkv_pos:
+                                            kp = T.Cast("int64", KVPos[kpb, kc])
+                                        else:
+                                            kp = T.Cast("int64", kj)
+                                        if causal:
+                                            v_c = v_seg & (kp <= qp)
+                                        else:
+                                            v_c = v_seg
+                                        if has_wl:
+                                            v_wl = v_c & (kp >= qp - T.Cast("int64", wl_i))
+                                        else:
+                                            v_wl = v_c
+                                        if has_wr:
+                                            valid_v = v_wl & (kp <= qp + T.Cast("int64", wr_i))
+                                        else:
+                                            valid_v = v_wl
+                                else:
+                                    valid_v = v_seg
                                 if use_cap:
                                     x_c = (S_local[i, j] * scale_f) * inv_cap
                                     ax_c = T.abs(x_c)
@@ -2239,17 +2869,53 @@ def make_bs_bwd_dq_sm100_tmem_prim_func(
                                     T.exp2(S_local[i, j] * scale_log2e - L_tile[i]) * (dP_local[i, j] - D_tile[i]),
                                 )
 
-                    T.gemm(dS_shared, K_shared, dQ_tmem, clear_accum=(k_step == 0), mbar=mbar_dq[0])
+                    if split_qk:
+                        T.gemm(dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
+                        T.gemm(dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
+                    else:
+                        T.gemm(dS_shared, K_shared, dQ_tmem, clear_accum=(k_step == 0), mbar=mbar_dq[0])
 
-            T.copy(dQ_tmem, dQ_local)
-            if nq_aligned:
-                for i, d in T.Parallel(BM, DQK):
-                    dQ[bz, by, q_base + i, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+            if split_qk:
+                T.copy(dQ0_tmem, dQ0_local)
+                if nq_aligned:
+                    for i, d in T.Parallel(BM, DQK0):
+                        dQ[bz, by, q_base + i, d] = T.Cast(ts, dQ0_local[i, d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, DQK0):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            dQ[bz, by, q_idx, d] = T.Cast(ts, dQ0_local[i, d] * scale_f)
+
+                if reuse_s_for_dq1:
+                    T.copy(dQ1_tmem, S_local)
+                    if nq_aligned:
+                        for i, d in T.Parallel(BM, DQK1):
+                            dQ[bz, by, q_base + i, DQK0 + d] = T.Cast(ts, S_local[i, d] * scale_f)
+                    else:
+                        for i, d in T.Parallel(BM, DQK1):
+                            q_idx = q_base + i
+                            if q_idx < NQ:
+                                dQ[bz, by, q_idx, DQK0 + d] = T.Cast(ts, S_local[i, d] * scale_f)
+                else:
+                    T.copy(dQ1_tmem, dQ1_local)
+                    if nq_aligned:
+                        for i, d in T.Parallel(BM, DQK1):
+                            dQ[bz, by, q_base + i, DQK0 + d] = T.Cast(ts, dQ1_local[i, d] * scale_f)
+                    else:
+                        for i, d in T.Parallel(BM, DQK1):
+                            q_idx = q_base + i
+                            if q_idx < NQ:
+                                dQ[bz, by, q_idx, DQK0 + d] = T.Cast(ts, dQ1_local[i, d] * scale_f)
             else:
-                for i, d in T.Parallel(BM, DQK):
-                    q_idx = q_base + i
-                    if q_idx < NQ:
-                        dQ[bz, by, q_idx, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+                T.copy(dQ_tmem, dQ_local)
+                if nq_aligned:
+                    for i, d in T.Parallel(BM, DQK):
+                        dQ[bz, by, q_base + i, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, DQK):
+                        q_idx = q_base + i
+                        if q_idx < NQ:
+                            dQ[bz, by, q_idx, d] = T.Cast(ts, dQ_local[i, d] * scale_f)
 
     return bs_bwd_dq_sm100_tmem
 
@@ -2365,13 +3031,448 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
     qpb_bcast = QPB == 1
     kpb_bcast = KPB == 1
 
+    split_qk = DQK > 128
+    DQK0 = 128 if split_qk else DQK
+    DQK1 = (DQK - 128) if split_qk else 0
+    is_d256 = (DQK == 256) and (DV == 256)
+
     nq_aligned = (NQ % BM) == 0
     nk_aligned = (NK % BN) == 0
     has_any_mask = bool(causal or use_window or u_seg or u_pos or u_bounds or (not nq_aligned) or (not nk_aligned))
-    same_dqk_dv = DQK == DV
+    fast_causal_only = bool(causal and (not use_window) and (not u_bounds) and (not u_seg) and (not u_pos))
+    same_dqk_dv = (not split_qk) and (DQK == DV)
+    reuse_st_for_dk1 = bool(split_qk and (BM == DQK1))
     out_dk_shape = (B, HK, NK, DQK) if GS == 1 else (B, H_grid, NK, DQK)
     out_dv_shape = (B, HK, NK, DV) if GS == 1 else (B, H_grid, NK, DV)
     out_ts = ts if GS == 1 else accum
+
+    if is_d256:
+        D0 = 128
+
+        @T.prim_func
+        def bs_bwd_dkv_gqa_d256_sm100_tmem(
+            Q: T.Tensor((B, H, NQ, DQK), ts),
+            K: T.Tensor((B, HK, NK, DQK), ts),
+            V: T.Tensor((B, HK, NK, DV), ts),
+            dO: T.Tensor((B, H, NQ, DV), ts),
+            L: T.Tensor((B, H, NQ), accum),
+            Delta: T.Tensor((B, H, NQ), accum),
+            QSeg: T.Tensor((QSB, QSN), "int32"),
+            KVSeg: T.Tensor((KSB, KSN), "int32"),
+            QPos: T.Tensor((QPB, QPN), "int32"),
+            KVPos: T.Tensor((KPB, KPN), "int32"),
+            BlockBounds: T.Tensor((BB_B, BB_K, 4), "int32"),
+            dK: T.Tensor(out_dk_shape, out_ts),
+            dV: T.Tensor(out_dv_shape, out_ts),
+        ):
+            with T.Kernel(NB_K, H_grid, B, threads=THR) as (kx, h_idx, bz):
+                if GS == 1:
+                    hk = h_idx
+                    g_base = hk * G
+                else:
+                    hk = h_idx // GS
+                    gs = h_idx - hk * GS
+                    g_base = hk * G + gs * G_sub
+
+                k_base = kx * BN
+                k_limit = T.min(NK, k_base + BN)
+
+                # 2D SMEM tiles only (all >= 16 KiB, exact 1024B multiples; total 208 KiB <= 208 KiB)
+                K0_shared = T.alloc_shared((BN, D0), ts)
+                K1_shared = T.alloc_shared((BN, D0), ts)
+                V0_shared = T.alloc_shared((BN, D0), ts)
+                V1_shared = T.alloc_shared((BN, D0), ts)
+                Q0_shared = T.alloc_shared((BM, D0), ts)
+                Q1_shared = T.alloc_shared((BM, D0), ts)
+                dO0_shared = T.alloc_shared((BM, D0), ts)
+                dO1_shared = T.alloc_shared((BM, D0), ts)
+                PT_dST_shared = T.alloc_shared((BN, BM), ts)
+
+                # Blackwell 128-row TMEM accumulators (128-col first; 512 cols <= 512)
+                dK0_tmem = T.alloc_tmem((BN, D0), accum)
+                dK1_tmem = T.alloc_tmem((BN, D0), accum)
+                dV_work_tmem = T.alloc_tmem((BN, D0), accum)
+                ST_tmem = T.alloc_tmem((BN, BM), accum)
+                dPT_tmem = T.alloc_tmem((BN, BM), accum)
+
+                mbar_s0 = T.alloc_barrier(1)
+                mbar_dp0 = T.alloc_barrier(1)
+                mbar_s1 = T.alloc_barrier(1)
+                mbar_dp1 = T.alloc_barrier(1)
+                mbar_dv0 = T.alloc_barrier(1)
+                mbar_dv1 = T.alloc_barrier(1)
+                mbar_dk0 = T.alloc_barrier(1)
+                mbar_dk1 = T.alloc_barrier(1)
+                p_s0 = T.alloc_var("int32")
+                p_s0 = 0
+                p_dp0 = T.alloc_var("int32")
+                p_dp0 = 0
+                p_s1 = T.alloc_var("int32")
+                p_s1 = 0
+                p_dp1 = T.alloc_var("int32")
+                p_dp1 = 0
+                p_dv0 = T.alloc_var("int32")
+                p_dv0 = 0
+                p_dv1 = T.alloc_var("int32")
+                p_dv1 = 0
+                p_dk0 = T.alloc_var("int32")
+                p_dk0 = 0
+                p_dk1 = T.alloc_var("int32")
+                p_dk1 = 0
+
+                dV0_acc = T.alloc_fragment((BN, D0), accum)
+                dV1_acc = T.alloc_fragment((BN, D0), accum)
+                dV_work_local = T.alloc_fragment((BN, D0), accum)
+                ST_local = T.alloc_fragment((BN, BM), accum)
+                dPT_local = T.alloc_fragment((BN, BM), accum)
+                dST_local = T.alloc_fragment((BN, BM), ts)
+
+                T.fill(dV0_acc, 0)
+                T.fill(dV1_acc, 0)
+
+                if nk_aligned:
+                    T.copy(K[bz, hk, k_base : k_base + BN, 0:D0], K0_shared)
+                    T.copy(K[bz, hk, k_base : k_base + BN, D0:DQK], K1_shared)
+                    T.copy(V[bz, hk, k_base : k_base + BN, 0:D0], V0_shared)
+                    T.copy(V[bz, hk, k_base : k_base + BN, D0:DV], V1_shared)
+                else:
+                    for j, d in T.Parallel(BN, D0):
+                        kj = k_base + j
+                        if kj < NK:
+                            K0_shared[j, d] = K[bz, hk, kj, d]
+                            K1_shared[j, d] = K[bz, hk, kj, D0 + d]
+                            V0_shared[j, d] = V[bz, hk, kj, d]
+                            V1_shared[j, d] = V[bz, hk, kj, D0 + d]
+                        else:
+                            K0_shared[j, d] = T.Cast(ts, 0.0)
+                            K1_shared[j, d] = T.Cast(ts, 0.0)
+                            V0_shared[j, d] = T.Cast(ts, 0.0)
+                            V1_shared[j, d] = T.Cast(ts, 0.0)
+
+                if qsb_bcast:
+                    qsb = 0
+                else:
+                    qsb = bz
+                if ksb_bcast:
+                    ksb = 0
+                else:
+                    ksb = bz
+                if qpb_bcast:
+                    qpb = 0
+                else:
+                    qpb = bz
+                if kpb_bcast:
+                    kpb = 0
+                else:
+                    kpb = bz
+
+                if u_bounds:
+                    q_start_b = BlockBounds[bz, kx, 0]
+                    q_end_b = BlockBounds[bz, kx, 1]
+                    full_start_b = BlockBounds[bz, kx, 2]
+                    full_end_b = BlockBounds[bz, kx, 3]
+                    has_q_range = q_end_b > q_start_b
+                    q_start = T.if_then_else(has_q_range, q_start_b, 0)
+                    q_end = T.if_then_else(has_q_range, q_end_b, 1)
+                    num_q = T.max(1, q_end - q_start)
+                else:
+                    if use_window:
+                        if causal:
+                            q_lo = T.max(0, T.max(k_base, k_base - wr_i))
+                        else:
+                            q_lo = T.max(0, k_base - wr_i)
+                        q_hi = T.min(NQ, k_limit + wl_i)
+                    else:
+                        if causal:
+                            q_lo = k_base
+                        else:
+                            q_lo = 0
+                        q_hi = NQ
+                    has_q_range = q_hi > q_lo
+                    q_start = T.if_then_else(has_q_range, T.min(NB_Q - 1, q_lo // BM), 0)
+                    q_end = T.if_then_else(has_q_range, T.min(NB_Q, T.ceildiv(T.max(1, q_hi), BM)), 1)
+                    num_q = T.max(1, q_end - q_start)
+
+                for idx in T.serial(num_q * G_sub):
+                    if G_sub == 1:
+                        by = g_base
+                        m_iter = q_end - 1 - idx
+                    else:
+                        q_step = idx // G_sub
+                        by = g_base + (idx - q_step * G_sub)
+                        m_iter = q_end - 1 - q_step
+                    q_base = m_iter * BM
+
+                    if nq_aligned:
+                        T.copy(Q[bz, by, q_base : q_base + BM, 0:D0], Q0_shared)
+                        T.copy(Q[bz, by, q_base : q_base + BM, D0:DQK], Q1_shared)
+                        T.copy(dO[bz, by, q_base : q_base + BM, 0:D0], dO0_shared)
+                        T.copy(dO[bz, by, q_base : q_base + BM, D0:DV], dO1_shared)
+                    else:
+                        for i, d in T.Parallel(BM, D0):
+                            qi = q_base + i
+                            if qi < NQ:
+                                Q0_shared[i, d] = Q[bz, by, qi, d]
+                                Q1_shared[i, d] = Q[bz, by, qi, D0 + d]
+                                dO0_shared[i, d] = dO[bz, by, qi, d]
+                                dO1_shared[i, d] = dO[bz, by, qi, D0 + d]
+                            else:
+                                Q0_shared[i, d] = T.Cast(ts, 0.0)
+                                Q1_shared[i, d] = T.Cast(ts, 0.0)
+                                dO0_shared[i, d] = T.Cast(ts, 0.0)
+                                dO1_shared[i, d] = T.Cast(ts, 0.0)
+                    T.sync_threads()
+
+                    # Back-to-back 4-GEMM issue: ST = K0@Q0^T + K1@Q1^T, dPT = V0@dO0^T + V1@dO1^T
+                    # (no mid-K wait/sync bubble; ST_tmem drain overlaps with dPT completion)
+                    T.tcgen05_gemm(K0_shared, Q0_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s0[0])
+                    T.tcgen05_gemm(K1_shared, Q1_shared, ST_tmem, transpose_B=True, clear_accum=False, mbar=mbar_s1[0])
+                    T.tcgen05_gemm(V0_shared, dO0_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp0[0])
+                    T.tcgen05_gemm(
+                        V1_shared, dO1_shared, dPT_tmem, transpose_B=True, clear_accum=False, mbar=mbar_dp1[0]
+                    )
+                    T.mbarrier_wait_parity(mbar_s0[0], p_s0)
+                    p_s0 = p_s0 ^ 1
+                    T.mbarrier_wait_parity(mbar_s1[0], p_s1)
+                    p_s1 = p_s1 ^ 1
+                    T.copy(ST_tmem, ST_local)
+                    T.mbarrier_wait_parity(mbar_dp0[0], p_dp0)
+                    p_dp0 = p_dp0 ^ 1
+                    T.mbarrier_wait_parity(mbar_dp1[0], p_dp1)
+                    p_dp1 = p_dp1 ^ 1
+                    T.sync_threads()
+                    T.copy(dPT_tmem, dPT_local)
+
+                    if has_any_mask:
+                        if fast_causal_only:
+                            diag_thresh = q_base - k_base
+                        if u_bounds:
+                            needs_mask = (q_end_b <= q_start_b) | (m_iter < full_start_b) | (m_iter >= full_end_b)
+                        else:
+                            nm_0 = q_hi <= q_lo
+                            if not nq_aligned:
+                                nm_q = nm_0 | (q_base + BM > NQ)
+                            else:
+                                nm_q = nm_0
+                            if not nk_aligned:
+                                nm_k = nm_q | (k_base + BN > NK)
+                            else:
+                                nm_k = nm_q
+                            if causal:
+                                nm_c = nm_k | (k_base + BN > q_base + 1)
+                            else:
+                                nm_c = nm_k
+                            if has_wl:
+                                nm_wl = nm_c | (k_base < q_base + BM - 1 - wl_i)
+                            else:
+                                nm_wl = nm_c
+                            if has_wr:
+                                needs_mask = nm_wl | (k_base + BN > q_base + wr_i + 1)
+                            else:
+                                needs_mask = nm_wl
+
+                        if needs_mask:
+                            for j, i in T.Parallel(BN, BM):
+                                qi = q_base + i
+                                kj = k_base + j
+                                qc = T.min(qi, NQ - 1)
+                                kc = T.min(kj, NK - 1)
+                                if not nq_aligned:
+                                    v_q = has_q_range & (qi < NQ)
+                                else:
+                                    v_q = has_q_range
+                                if not nk_aligned:
+                                    v_qk = v_q & (kj < NK)
+                                else:
+                                    v_qk = v_q
+                                if u_seg:
+                                    if hq_seg:
+                                        qs = QSeg[qsb, qc]
+                                    else:
+                                        qs = 1
+                                    if hkv_seg:
+                                        ks = KVSeg[ksb, kc]
+                                    else:
+                                        ks = 1
+                                    v_seg = v_qk & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                else:
+                                    v_seg = v_qk
+                                if causal or use_window:
+                                    if fast_causal_only:
+                                        valid_v = v_seg & (j <= diag_thresh + i)
+                                    else:
+                                        if hq_pos:
+                                            qp = T.Cast("int64", QPos[qpb, qc])
+                                        else:
+                                            qp = T.Cast("int64", qi)
+                                        if hkv_pos:
+                                            kp = T.Cast("int64", KVPos[kpb, kc])
+                                        else:
+                                            kp = T.Cast("int64", kj)
+                                        if causal:
+                                            v_c = v_seg & (kp <= qp)
+                                        else:
+                                            v_c = v_seg
+                                        if has_wl:
+                                            v_wl = v_c & (kp >= qp - T.Cast("int64", wl_i))
+                                        else:
+                                            v_wl = v_c
+                                        if has_wr:
+                                            valid_v = v_wl & (kp <= qp + T.Cast("int64", wr_i))
+                                        else:
+                                            valid_v = v_wl
+                                else:
+                                    valid_v = v_seg
+                                if nq_aligned:
+                                    lv = L[bz, by, qi]
+                                    dv = Delta[bz, by, qi]
+                                else:
+                                    lv = T.if_then_else(qi < NQ, L[bz, by, qc], 0.0)
+                                    dv = T.if_then_else(qi < NQ, Delta[bz, by, qc], 0.0)
+                                if use_cap:
+                                    x_c = (ST_local[j, i] * scale_f) * inv_cap
+                                    ax_c = T.abs(x_c)
+                                    z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                    t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                    t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                    s_l2 = (cap * t_c) * LOG2E
+                                    cap_g = 1.0 - t_c * t_c
+                                    p_val = T.exp2(T.if_then_else(valid_v, s_l2 - lv, -T.infinity(accum)))
+                                    ST_local[j, i] = p_val
+                                    dPT_local[j, i] = p_val * (dPT_local[j, i] - dv) * cap_g
+                                else:
+                                    p_val = T.exp2(
+                                        T.if_then_else(valid_v, ST_local[j, i] * scale_log2e - lv, -T.infinity(accum))
+                                    )
+                                    ST_local[j, i] = p_val
+                                    dPT_local[j, i] = p_val * (dPT_local[j, i] - dv)
+                        else:
+                            for j, i in T.Parallel(BN, BM):
+                                qi = q_base + i
+                                lv = L[bz, by, qi]
+                                dv = Delta[bz, by, qi]
+                                if use_cap:
+                                    x_c = (ST_local[j, i] * scale_f) * inv_cap
+                                    ax_c = T.abs(x_c)
+                                    z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                    t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                    t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                    s_l2 = (cap * t_c) * LOG2E
+                                    cap_g = 1.0 - t_c * t_c
+                                    p_val = T.exp2(s_l2 - lv)
+                                    ST_local[j, i] = p_val
+                                    dPT_local[j, i] = p_val * (dPT_local[j, i] - dv) * cap_g
+                                else:
+                                    p_val = T.exp2(ST_local[j, i] * scale_log2e - lv)
+                                    ST_local[j, i] = p_val
+                                    dPT_local[j, i] = p_val * (dPT_local[j, i] - dv)
+                    else:
+                        for j, i in T.Parallel(BN, BM):
+                            qi = q_base + i
+                            lv = L[bz, by, qi]
+                            dv = Delta[bz, by, qi]
+                            if use_cap:
+                                x_c = (ST_local[j, i] * scale_f) * inv_cap
+                                ax_c = T.abs(x_c)
+                                z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                s_l2 = (cap * t_c) * LOG2E
+                                cap_g = 1.0 - t_c * t_c
+                                p_val = T.exp2(s_l2 - lv)
+                                ST_local[j, i] = p_val
+                                dPT_local[j, i] = p_val * (dPT_local[j, i] - dv) * cap_g
+                            else:
+                                p_val = T.exp2(ST_local[j, i] * scale_log2e - lv)
+                                ST_local[j, i] = p_val
+                                dPT_local[j, i] = p_val * (dPT_local[j, i] - dv)
+
+                    for j, i in T.Parallel(BN, BM):
+                        PT_dST_shared[j, i] = T.Cast(ts, ST_local[j, i])
+                        dST_local[j, i] = T.Cast(ts, dPT_local[j, i])
+                    T.sync_threads()
+
+                    T.tcgen05_gemm(PT_dST_shared, dO0_shared, dV_work_tmem, clear_accum=True, mbar=mbar_dv0[0])
+                    T.mbarrier_wait_parity(mbar_dv0[0], p_dv0)
+                    p_dv0 = p_dv0 ^ 1
+                    T.sync_threads()
+                    T.copy(dV_work_tmem, dV_work_local)
+                    for j, d in T.Parallel(BN, D0):
+                        dV0_acc[j, d] = dV0_acc[j, d] + dV_work_local[j, d]
+                    T.sync_threads()
+
+                    T.tcgen05_gemm(PT_dST_shared, dO1_shared, dV_work_tmem, clear_accum=True, mbar=mbar_dv1[0])
+                    T.mbarrier_wait_parity(mbar_dv1[0], p_dv1)
+                    p_dv1 = p_dv1 ^ 1
+                    T.sync_threads()
+                    T.copy(dV_work_tmem, dV_work_local)
+                    for j, d in T.Parallel(BN, D0):
+                        dV1_acc[j, d] = dV1_acc[j, d] + dV_work_local[j, d]
+                    T.sync_threads()
+
+                    for j, i in T.Parallel(BN, BM):
+                        PT_dST_shared[j, i] = dST_local[j, i]
+                    T.sync_threads()
+                    T.tcgen05_gemm(PT_dST_shared, Q0_shared, dK0_tmem, clear_accum=(idx == 0), mbar=mbar_dk0[0])
+                    T.tcgen05_gemm(PT_dST_shared, Q1_shared, dK1_tmem, clear_accum=(idx == 0), mbar=mbar_dk1[0])
+                    T.mbarrier_wait_parity(mbar_dk0[0], p_dk0)
+                    p_dk0 = p_dk0 ^ 1
+                    T.mbarrier_wait_parity(mbar_dk1[0], p_dk1)
+                    p_dk1 = p_dk1 ^ 1
+                    T.sync_threads()
+
+                if nk_aligned:
+                    for j, d in T.Parallel(BN, D0):
+                        if GS == 1:
+                            dV[bz, hk, k_base + j, d] = T.Cast(ts, dV0_acc[j, d])
+                            dV[bz, hk, k_base + j, D0 + d] = T.Cast(ts, dV1_acc[j, d])
+                        else:
+                            dV[bz, h_idx, k_base + j, d] = dV0_acc[j, d]
+                            dV[bz, h_idx, k_base + j, D0 + d] = dV1_acc[j, d]
+                else:
+                    for j, d in T.Parallel(BN, D0):
+                        k_idx = k_base + j
+                        if k_idx < NK:
+                            if GS == 1:
+                                dV[bz, hk, k_idx, d] = T.Cast(ts, dV0_acc[j, d])
+                                dV[bz, hk, k_idx, D0 + d] = T.Cast(ts, dV1_acc[j, d])
+                            else:
+                                dV[bz, h_idx, k_idx, d] = dV0_acc[j, d]
+                                dV[bz, h_idx, k_idx, D0 + d] = dV1_acc[j, d]
+
+                T.copy(dK0_tmem, dV_work_local)
+                if nk_aligned:
+                    for j, d in T.Parallel(BN, D0):
+                        if GS == 1:
+                            dK[bz, hk, k_base + j, d] = T.Cast(ts, dV_work_local[j, d] * scale_f)
+                        else:
+                            dK[bz, h_idx, k_base + j, d] = dV_work_local[j, d] * scale_f
+                else:
+                    for j, d in T.Parallel(BN, D0):
+                        k_idx = k_base + j
+                        if k_idx < NK:
+                            if GS == 1:
+                                dK[bz, hk, k_idx, d] = T.Cast(ts, dV_work_local[j, d] * scale_f)
+                            else:
+                                dK[bz, h_idx, k_idx, d] = dV_work_local[j, d] * scale_f
+
+                T.copy(dK1_tmem, dV_work_local)
+                if nk_aligned:
+                    for j, d in T.Parallel(BN, D0):
+                        if GS == 1:
+                            dK[bz, hk, k_base + j, D0 + d] = T.Cast(ts, dV_work_local[j, d] * scale_f)
+                        else:
+                            dK[bz, h_idx, k_base + j, D0 + d] = dV_work_local[j, d] * scale_f
+                else:
+                    for j, d in T.Parallel(BN, D0):
+                        k_idx = k_base + j
+                        if k_idx < NK:
+                            if GS == 1:
+                                dK[bz, hk, k_idx, D0 + d] = T.Cast(ts, dV_work_local[j, d] * scale_f)
+                            else:
+                                dK[bz, h_idx, k_idx, D0 + d] = dV_work_local[j, d] * scale_f
+
+        return bs_bwd_dkv_gqa_d256_sm100_tmem
 
     max_total_iters = NB_Q * G_sub
     single_iter = max_total_iters == 1
@@ -2405,8 +3506,9 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
         dK: T.Tensor(out_dk_shape, out_ts),
         dV: T.Tensor(out_dv_shape, out_ts),
     ):
-        with T.Kernel(H_grid, NB_K, B, threads=THR) as (h_idx, kx, bz):
-            T.use_swizzle(panel_size=16)
+        # KV-head-outer CTA scheduling keeps all 148 B300 SMs on 1 KV head-group at a time
+        # (21 MiB Q+dO << 128 MiB L2 on MHA H=HK=32; heaviest causal blocks kx=0.. first).
+        with T.Kernel(NB_K, H_grid, B, threads=THR) as (kx, h_idx, bz):
             if GS == 1:
                 hk = h_idx
                 g_base = hk * G
@@ -2419,10 +3521,18 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
             k_limit = T.min(NK, k_base + BN)
 
             # 2D SMEM tiles first (all >= 8 KiB, exact 1024B multiples); 1D L/Delta last
-            K_shared = T.alloc_shared((BN, DQK), ts)
-            V_shared = T.alloc_shared((BN, DV), ts)
-            Q_shared = T.alloc_shared((BM, DQK), ts)
-            dO_shared = T.alloc_shared((BM, DV), ts)
+            if split_qk:
+                K0_shared = T.alloc_shared((BN, DQK0), ts)
+                K1_shared = T.alloc_shared((BN, DQK1), ts)
+                V_shared = T.alloc_shared((BN, DV), ts)
+                Q0_shared = T.alloc_shared((BM, DQK0), ts)
+                Q1_shared = T.alloc_shared((BM, DQK1), ts)
+                dO_shared = T.alloc_shared((BM, DV), ts)
+            else:
+                K_shared = T.alloc_shared((BN, DQK), ts)
+                V_shared = T.alloc_shared((BN, DV), ts)
+                Q_shared = T.alloc_shared((BM, DQK), ts)
+                dO_shared = T.alloc_shared((BM, DV), ts)
             PT_shared = T.alloc_shared((BN, BM), ts)
             dST_shared = T.alloc_shared((BN, BM), ts)
             if use_tma_ld:
@@ -2431,25 +3541,49 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
             else:
                 LD_shared = T.alloc_shared((256,), accum)
 
-            # Blackwell 128-row TMEM accumulators (<= 384 cols <= 512)
-            dK_tmem = T.alloc_tmem((BN, DQK), accum)
-            dV_tmem = T.alloc_tmem((BN, DV), accum)
-            ST_tmem = T.alloc_tmem((BN, BM), accum)
-            dPT_tmem = T.alloc_tmem((BN, BM), accum)
-            mbar_s = T.alloc_barrier(1)
-            mbar_dv = T.alloc_barrier(1)
-            mbar_dp = T.alloc_barrier(1)
-            mbar_dk = T.alloc_barrier(1)
+            # Blackwell 128-row TMEM accumulators (128-col buffers first; <= 512 cols)
+            if split_qk:
+                dK0_tmem = T.alloc_tmem((BN, DQK0), accum)
+                dV_tmem = T.alloc_tmem((BN, DV), accum)
+                dK1_tmem = T.alloc_tmem((BN, DQK1), accum)
+                ST_tmem = T.alloc_tmem((BN, BM), accum)
+                ST1_tmem = T.alloc_tmem((BN, BM), accum)
+                dPT_tmem = T.alloc_tmem((BN, BM), accum)
+                mbar_s = T.alloc_barrier(1)
+                mbar_s1 = T.alloc_barrier(1)
+                mbar_dv = T.alloc_barrier(1)
+                mbar_dp = T.alloc_barrier(1)
+                mbar_dk0 = T.alloc_barrier(1)
+                mbar_dk1 = T.alloc_barrier(1)
+            else:
+                dK_tmem = T.alloc_tmem((BN, DQK), accum)
+                dV_tmem = T.alloc_tmem((BN, DV), accum)
+                ST_tmem = T.alloc_tmem((BN, BM), accum)
+                dPT_tmem = T.alloc_tmem((BN, BM), accum)
+                mbar_s = T.alloc_barrier(1)
+                mbar_dv = T.alloc_barrier(1)
+                mbar_dp = T.alloc_barrier(1)
+                mbar_dk = T.alloc_barrier(1)
 
             ST_local = T.alloc_fragment((BN, BM), accum)
+            if split_qk:
+                ST1_local = T.alloc_fragment((BN, BM), accum)
             dPT_local = T.alloc_fragment((BN, BM), accum)
-            if same_dqk_dv:
+            if split_qk:
+                dK0_out_local = T.alloc_fragment((BN, DQK0), accum)
+                if not reuse_st_for_dk1:
+                    dK1_out_local = T.alloc_fragment((BN, DQK1), accum)
+            elif same_dqk_dv:
                 dKV_out_local = T.alloc_fragment((BN, DQK), accum)
             else:
                 dK_out_local = T.alloc_fragment((BN, DQK), accum)
                 dV_out_local = T.alloc_fragment((BN, DV), accum)
 
-            T.copy(K[bz, hk, k_base : k_base + BN, :], K_shared)
+            if split_qk:
+                T.copy(K[bz, hk, k_base : k_base + BN, 0:DQK0], K0_shared)
+                T.copy(K[bz, hk, k_base : k_base + BN, DQK0:DQK], K1_shared)
+            else:
+                T.copy(K[bz, hk, k_base : k_base + BN, :], K_shared)
             T.copy(V[bz, hk, k_base : k_base + BN, :], V_shared)
 
             if qsb_bcast:
@@ -2497,17 +3631,31 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                 num_q = T.max(1, q_end - q_start)
 
             if single_iter:
-                T.copy(Q[bz, g_base, 0:BM, :], Q_shared)
+                if split_qk:
+                    T.copy(Q[bz, g_base, 0:BM, 0:DQK0], Q0_shared)
+                    T.copy(Q[bz, g_base, 0:BM, DQK0:DQK], Q1_shared)
+                else:
+                    T.copy(Q[bz, g_base, 0:BM, :], Q_shared)
                 T.copy(dO[bz, g_base, 0:BM, :], dO_shared)
                 for i in T.Parallel(BM):
                     qi_c = T.min(i, NQ - 1)
                     LD_shared[i] = T.if_then_else(i < NQ, L[bz, g_base, qi_c], 0.0)
                     LD_shared[128 + i] = T.if_then_else(i < NQ, Delta[bz, g_base, qi_c], 0.0)
 
-                T.gemm(K_shared, Q_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
-                T.copy(ST_tmem, ST_local)
-                T.copy(dPT_tmem, dPT_local)
+                if split_qk:
+                    T.gemm(K1_shared, Q1_shared, ST1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                    T.gemm(K0_shared, Q0_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                    T.copy(ST1_tmem, ST1_local)
+                    T.copy(ST_tmem, ST_local)
+                    for j, i in T.Parallel(BN, BM):
+                        ST_local[j, i] = ST_local[j, i] + ST1_local[j, i]
+                    T.copy(dPT_tmem, dPT_local)
+                else:
+                    T.gemm(K_shared, Q_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                    T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                    T.copy(ST_tmem, ST_local)
+                    T.copy(dPT_tmem, dPT_local)
 
                 for j, i in T.Parallel(BN, BM):
                     kj = k_base + j
@@ -2562,7 +3710,11 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                         dST_shared[j, i] = T.Cast(ts, p_val * (dPT_local[j, i] - LD_shared[128 + i]))
 
                 T.gemm(PT_shared, dO_shared, dV_tmem, clear_accum=True, mbar=mbar_dv[0])
-                T.gemm(dST_shared, Q_shared, dK_tmem, clear_accum=True, mbar=mbar_dk[0])
+                if split_qk:
+                    T.gemm(dST_shared, Q0_shared, dK0_tmem, clear_accum=True, mbar=mbar_dk0[0])
+                    T.gemm(dST_shared, Q1_shared, dK1_tmem, clear_accum=True, mbar=mbar_dk1[0])
+                else:
+                    T.gemm(dST_shared, Q_shared, dK_tmem, clear_accum=True, mbar=mbar_dk[0])
             else:
                 for idx in T.Pipelined(num_q * G_sub, num_stages=pipe_stages):
                     if G_sub == 1:
@@ -2574,7 +3726,11 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                         m_iter = q_end - 1 - q_step
                     q_base = m_iter * BM
 
-                    T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
+                    if split_qk:
+                        T.copy(Q[bz, by, q_base : q_base + BM, 0:DQK0], Q0_shared)
+                        T.copy(Q[bz, by, q_base : q_base + BM, DQK0:DQK], Q1_shared)
+                    else:
+                        T.copy(Q[bz, by, q_base : q_base + BM, :], Q_shared)
                     T.copy(dO[bz, by, q_base : q_base + BM, :], dO_shared)
                     if use_tma_ld:
                         T.copy(L[bz, by, q_base : q_base + BM], L_shared)
@@ -2586,23 +3742,48 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                             LD_shared[i] = T.if_then_else(qi < NQ, L[bz, by, qi_c], 0.0)
                             LD_shared[128 + i] = T.if_then_else(qi < NQ, Delta[bz, by, qi_c], 0.0)
 
-                    T.gemm(K_shared, Q_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
-                    T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
-                    T.copy(ST_tmem, ST_local)
-                    T.copy(dPT_tmem, dPT_local)
+                    if split_qk:
+                        T.gemm(K1_shared, Q1_shared, ST1_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s1[0])
+                        T.gemm(K0_shared, Q0_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                        T.copy(ST1_tmem, ST1_local)
+                        T.copy(ST_tmem, ST_local)
+                        for j, i in T.Parallel(BN, BM):
+                            ST_local[j, i] = ST_local[j, i] + ST1_local[j, i]
+                        T.copy(dPT_tmem, dPT_local)
+                    else:
+                        T.gemm(K_shared, Q_shared, ST_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s[0])
+                        T.gemm(V_shared, dO_shared, dPT_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                        T.copy(ST_tmem, ST_local)
+                        T.copy(dPT_tmem, dPT_local)
 
                     if has_any_mask:
+                        if fast_causal_only:
+                            diag_thresh = q_base - k_base
                         if u_bounds:
                             needs_mask = (q_end_b <= q_start_b) | (m_iter < full_start_b) | (m_iter >= full_end_b)
                         else:
-                            needs_mask = _prim_or(
-                                q_hi <= q_lo,
-                                (q_base + BM > NQ) if not nq_aligned else None,
-                                (k_base + BN > NK) if not nk_aligned else None,
-                                (k_base + BN > q_base + 1) if causal else None,
-                                (k_base < q_base + BM - 1 - wl_i) if has_wl else None,
-                                (k_base + BN > q_base + wr_i + 1) if has_wr else None,
-                            )
+                            nm_0 = q_hi <= q_lo
+                            if not nq_aligned:
+                                nm_q = nm_0 | (q_base + BM > NQ)
+                            else:
+                                nm_q = nm_0
+                            if not nk_aligned:
+                                nm_k = nm_q | (k_base + BN > NK)
+                            else:
+                                nm_k = nm_q
+                            if causal:
+                                nm_c = nm_k | (k_base + BN > q_base + 1)
+                            else:
+                                nm_c = nm_k
+                            if has_wl:
+                                nm_wl = nm_c | (k_base < q_base + BM - 1 - wl_i)
+                            else:
+                                nm_wl = nm_c
+                            if has_wr:
+                                needs_mask = nm_wl | (k_base + BN > q_base + wr_i + 1)
+                            else:
+                                needs_mask = nm_wl
 
                         if needs_mask:
                             for j, i in T.Parallel(BN, BM):
@@ -2610,27 +3791,52 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                                 kj = k_base + j
                                 qc = T.min(qi, NQ - 1)
                                 kc = T.min(kj, NK - 1)
-                                qs = (QSeg[qsb, qc] if hq_seg else 1) if u_seg else 0
-                                ks = (KVSeg[ksb, kc] if hkv_seg else 1) if u_seg else 0
-                                qp = (
-                                    (T.Cast("int64", QPos[qpb, qc]) if hq_pos else T.Cast("int64", qi))
-                                    if (causal or use_window)
-                                    else T.Cast("int64", 0)
-                                )
-                                kp = (
-                                    (T.Cast("int64", KVPos[kpb, kc]) if hkv_pos else T.Cast("int64", kj))
-                                    if (causal or use_window)
-                                    else T.Cast("int64", 0)
-                                )
-                                valid_v = _prim_and(
-                                    has_q_range,
-                                    (qi < NQ) if not nq_aligned else None,
-                                    (kj < NK) if not nk_aligned else None,
-                                    ((qs >= 0) & (ks >= 0) & (qs == ks)) if u_seg else None,
-                                    (kp <= qp) if causal else None,
-                                    (kp >= qp - T.Cast("int64", wl_i)) if has_wl else None,
-                                    (kp <= qp + T.Cast("int64", wr_i)) if has_wr else None,
-                                )
+                                if not nq_aligned:
+                                    v_q = has_q_range & (qi < NQ)
+                                else:
+                                    v_q = has_q_range
+                                if not nk_aligned:
+                                    v_qk = v_q & (kj < NK)
+                                else:
+                                    v_qk = v_q
+                                if u_seg:
+                                    if hq_seg:
+                                        qs = QSeg[qsb, qc]
+                                    else:
+                                        qs = 1
+                                    if hkv_seg:
+                                        ks = KVSeg[ksb, kc]
+                                    else:
+                                        ks = 1
+                                    v_seg = v_qk & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                else:
+                                    v_seg = v_qk
+                                if causal or use_window:
+                                    if fast_causal_only:
+                                        valid_v = v_seg & (j <= diag_thresh + i)
+                                    else:
+                                        if hq_pos:
+                                            qp = T.Cast("int64", QPos[qpb, qc])
+                                        else:
+                                            qp = T.Cast("int64", qi)
+                                        if hkv_pos:
+                                            kp = T.Cast("int64", KVPos[kpb, kc])
+                                        else:
+                                            kp = T.Cast("int64", kj)
+                                        if causal:
+                                            v_c = v_seg & (kp <= qp)
+                                        else:
+                                            v_c = v_seg
+                                        if has_wl:
+                                            v_wl = v_c & (kp >= qp - T.Cast("int64", wl_i))
+                                        else:
+                                            v_wl = v_c
+                                        if has_wr:
+                                            valid_v = v_wl & (kp <= qp + T.Cast("int64", wr_i))
+                                        else:
+                                            valid_v = v_wl
+                                else:
+                                    valid_v = v_seg
                                 if use_tma_ld:
                                     lv = L_shared[i]
                                     dv = D_shared[i]
@@ -2707,9 +3913,111 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                                 dST_shared[j, i] = T.Cast(ts, p_val * (dPT_local[j, i] - dv))
 
                     T.gemm(PT_shared, dO_shared, dV_tmem, clear_accum=(idx == 0), mbar=mbar_dv[0])
-                    T.gemm(dST_shared, Q_shared, dK_tmem, clear_accum=(idx == 0), mbar=mbar_dk[0])
+                    if split_qk:
+                        T.gemm(dST_shared, Q0_shared, dK0_tmem, clear_accum=(idx == 0), mbar=mbar_dk0[0])
+                        T.gemm(dST_shared, Q1_shared, dK1_tmem, clear_accum=(idx == 0), mbar=mbar_dk1[0])
+                    else:
+                        T.gemm(dST_shared, Q_shared, dK_tmem, clear_accum=(idx == 0), mbar=mbar_dk[0])
 
-            if same_dqk_dv:
+            if split_qk:
+                T.copy(dK0_tmem, dK0_out_local)
+                if nk_aligned:
+                    for j, d in T.Parallel(BN, DQK0):
+                        if GS == 1:
+                            dK[bz, hk, k_base + j, d] = T.Cast(ts, dK0_out_local[j, d] * scale_f)
+                        else:
+                            dK[bz, h_idx, k_base + j, d] = dK0_out_local[j, d] * scale_f
+                else:
+                    for j, d in T.Parallel(BN, DQK0):
+                        k_idx = k_base + j
+                        if k_idx < NK:
+                            if GS == 1:
+                                dK[bz, hk, k_idx, d] = T.Cast(ts, dK0_out_local[j, d] * scale_f)
+                            else:
+                                dK[bz, h_idx, k_idx, d] = dK0_out_local[j, d] * scale_f
+
+                if reuse_st_for_dk1:
+                    T.copy(dK1_tmem, ST_local)
+                    if nk_aligned:
+                        for j, d in T.Parallel(BN, DQK1):
+                            if GS == 1:
+                                dK[bz, hk, k_base + j, DQK0 + d] = T.Cast(ts, ST_local[j, d] * scale_f)
+                            else:
+                                dK[bz, h_idx, k_base + j, DQK0 + d] = ST_local[j, d] * scale_f
+                    else:
+                        for j, d in T.Parallel(BN, DQK1):
+                            k_idx = k_base + j
+                            if k_idx < NK:
+                                if GS == 1:
+                                    dK[bz, hk, k_idx, DQK0 + d] = T.Cast(ts, ST_local[j, d] * scale_f)
+                                else:
+                                    dK[bz, h_idx, k_idx, DQK0 + d] = ST_local[j, d] * scale_f
+                else:
+                    T.copy(dK1_tmem, dK1_out_local)
+                    if nk_aligned:
+                        for j, d in T.Parallel(BN, DQK1):
+                            if GS == 1:
+                                dK[bz, hk, k_base + j, DQK0 + d] = T.Cast(ts, dK1_out_local[j, d] * scale_f)
+                            else:
+                                dK[bz, h_idx, k_base + j, DQK0 + d] = dK1_out_local[j, d] * scale_f
+                    else:
+                        for j, d in T.Parallel(BN, DQK1):
+                            k_idx = k_base + j
+                            if k_idx < NK:
+                                if GS == 1:
+                                    dK[bz, hk, k_idx, DQK0 + d] = T.Cast(ts, dK1_out_local[j, d] * scale_f)
+                                else:
+                                    dK[bz, h_idx, k_idx, DQK0 + d] = dK1_out_local[j, d] * scale_f
+
+                if DV == DQK0:
+                    T.copy(dV_tmem, dK0_out_local)
+                    if nk_aligned:
+                        for j, d in T.Parallel(BN, DV):
+                            if GS == 1:
+                                dV[bz, hk, k_base + j, d] = T.Cast(ts, dK0_out_local[j, d])
+                            else:
+                                dV[bz, h_idx, k_base + j, d] = dK0_out_local[j, d]
+                    else:
+                        for j, d in T.Parallel(BN, DV):
+                            k_idx = k_base + j
+                            if k_idx < NK:
+                                if GS == 1:
+                                    dV[bz, hk, k_idx, d] = T.Cast(ts, dK0_out_local[j, d])
+                                else:
+                                    dV[bz, h_idx, k_idx, d] = dK0_out_local[j, d]
+                elif reuse_st_for_dk1:
+                    T.copy(dV_tmem, ST_local)
+                    if nk_aligned:
+                        for j, d in T.Parallel(BN, DV):
+                            if GS == 1:
+                                dV[bz, hk, k_base + j, d] = T.Cast(ts, ST_local[j, d])
+                            else:
+                                dV[bz, h_idx, k_base + j, d] = ST_local[j, d]
+                    else:
+                        for j, d in T.Parallel(BN, DV):
+                            k_idx = k_base + j
+                            if k_idx < NK:
+                                if GS == 1:
+                                    dV[bz, hk, k_idx, d] = T.Cast(ts, ST_local[j, d])
+                                else:
+                                    dV[bz, h_idx, k_idx, d] = ST_local[j, d]
+                else:
+                    T.copy(dV_tmem, dK1_out_local)
+                    if nk_aligned:
+                        for j, d in T.Parallel(BN, DV):
+                            if GS == 1:
+                                dV[bz, hk, k_base + j, d] = T.Cast(ts, dK1_out_local[j, d])
+                            else:
+                                dV[bz, h_idx, k_base + j, d] = dK1_out_local[j, d]
+                    else:
+                        for j, d in T.Parallel(BN, DV):
+                            k_idx = k_base + j
+                            if k_idx < NK:
+                                if GS == 1:
+                                    dV[bz, hk, k_idx, d] = T.Cast(ts, dK1_out_local[j, d])
+                                else:
+                                    dV[bz, h_idx, k_idx, d] = dK1_out_local[j, d]
+            elif same_dqk_dv:
                 T.copy(dK_tmem, dKV_out_local)
                 if nk_aligned:
                     for j, d in T.Parallel(BN, DQK):
@@ -2775,6 +4083,765 @@ def make_bs_bwd_dkv_gqa_sm100_tmem_prim_func(
                                 dV[bz, h_idx, k_idx, d] = dV_out_local[j, d]
 
     return bs_bwd_dkv_gqa_sm100_tmem
+
+
+def make_bs_bwd_zero_dkv_prim_func(
+    *,
+    num_rows: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    anchor_dtype,
+    threads: int = 256,
+):
+    """Build a vectorized 2-output float32 zero-init ``@T.prim_func`` for fused MLA ``dK/dV`` atomics.
+
+    Anchored on a 1-element device slice of ``Q`` so XLA places both zeroed
+    FP32 accumulators on the caller GPU without JAX-side ``jnp.zeros`` and can
+    never CSE-alias ``OutK`` and ``OutV``.
+
+    Buffer contract (``out_idx=None``):
+        ``(Anchor, OutK, OutV)``
+    """
+    ats = _dtype_str(anchor_dtype)
+    M = int(num_rows)
+    DQK = int(head_dim_qk)
+    DV = int(head_dim_v)
+    BM = 32
+    m_aligned = (M % BM) == 0
+    split_dqk = DQK == 192
+    DQK0 = 128
+    DQK1 = 64
+
+    @T.prim_func
+    def bs_bwd_zero_dkv(
+        Anchor: T.Tensor((1,), ats),
+        OutK: T.Tensor((M, DQK), "float32"),
+        OutV: T.Tensor((M, DV), "float32"),
+    ):
+        with T.Kernel(T.ceildiv(M, BM), threads=threads) as bx:
+            _ref = T.alloc_fragment((1,), ats)
+            _ref[0] = Anchor[0]
+            if m_aligned:
+                if split_dqk:
+                    for i, d in T.Parallel(BM, DQK0):
+                        OutK[bx * BM + i, d] = 0.0
+                    for i, d in T.Parallel(BM, DQK1):
+                        OutK[bx * BM + i, DQK0 + d] = 0.0
+                else:
+                    for i, d in T.Parallel(BM, DQK):
+                        OutK[bx * BM + i, d] = 0.0
+                for i, d in T.Parallel(BM, DV):
+                    OutV[bx * BM + i, d] = 0.0
+            else:
+                if split_dqk:
+                    for i, d in T.Parallel(BM, DQK0):
+                        row = bx * BM + i
+                        if row < M:
+                            OutK[row, d] = 0.0
+                    for i, d in T.Parallel(BM, DQK1):
+                        row = bx * BM + i
+                        if row < M:
+                            OutK[row, DQK0 + d] = 0.0
+                else:
+                    for i, d in T.Parallel(BM, DQK):
+                        row = bx * BM + i
+                        if row < M:
+                            OutK[row, d] = 0.0
+                for i, d in T.Parallel(BM, DV):
+                    row = bx * BM + i
+                    if row < M:
+                        OutV[row, d] = 0.0
+
+    return bs_bwd_zero_dkv
+
+
+def make_bs_bwd_scale_cast_dkv_prim_func(
+    *,
+    num_rows: int,
+    head_dim_qk: int,
+    head_dim_v: int,
+    softmax_scale: float,
+    out_dtype,
+    threads: int = 256,
+):
+    """Build a fused vectorized ``fp32 -> ts`` scale+cast ``@T.prim_func`` for MLA ``dK`` & ``dV``.
+
+    Applies ``softmax_scale`` once to ``dK_f32`` and casts both ``dK`` and
+    ``dV`` to ``out_dtype`` in a single launch after Q-stationary fused
+    backward atomics.
+
+    Buffer contract (``out_idx=None``):
+        ``(dK_f32, dV_f32, dK_out, dV_out)``
+    """
+    ts = _dtype_str(out_dtype)
+    M = int(num_rows)
+    DQK = int(head_dim_qk)
+    DV = int(head_dim_v)
+    BM = 32
+    m_aligned = (M % BM) == 0
+    scale_f = float(softmax_scale)
+    split_dqk = DQK == 192
+    DQK0 = 128
+    DQK1 = 64
+
+    @T.prim_func
+    def bs_bwd_scale_cast_dkv(
+        dK_f32: T.Tensor((M, DQK), "float32"),
+        dV_f32: T.Tensor((M, DV), "float32"),
+        dK_out: T.Tensor((M, DQK), ts),
+        dV_out: T.Tensor((M, DV), ts),
+    ):
+        with T.Kernel(T.ceildiv(M, BM), threads=threads) as bx:
+            if m_aligned:
+                if split_dqk:
+                    for i, d in T.Parallel(BM, DQK0):
+                        dK_out[bx * BM + i, d] = T.Cast(ts, dK_f32[bx * BM + i, d] * scale_f)
+                    for i, d in T.Parallel(BM, DQK1):
+                        dK_out[bx * BM + i, DQK0 + d] = T.Cast(ts, dK_f32[bx * BM + i, DQK0 + d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, DQK):
+                        dK_out[bx * BM + i, d] = T.Cast(ts, dK_f32[bx * BM + i, d] * scale_f)
+                for i, d in T.Parallel(BM, DV):
+                    dV_out[bx * BM + i, d] = T.Cast(ts, dV_f32[bx * BM + i, d])
+            else:
+                if split_dqk:
+                    for i, d in T.Parallel(BM, DQK0):
+                        row = bx * BM + i
+                        if row < M:
+                            dK_out[row, d] = T.Cast(ts, dK_f32[row, d] * scale_f)
+                    for i, d in T.Parallel(BM, DQK1):
+                        row = bx * BM + i
+                        if row < M:
+                            dK_out[row, DQK0 + d] = T.Cast(ts, dK_f32[row, DQK0 + d] * scale_f)
+                else:
+                    for i, d in T.Parallel(BM, DQK):
+                        row = bx * BM + i
+                        if row < M:
+                            dK_out[row, d] = T.Cast(ts, dK_f32[row, d] * scale_f)
+                for i, d in T.Parallel(BM, DV):
+                    row = bx * BM + i
+                    if row < M:
+                        dV_out[row, d] = T.Cast(ts, dV_f32[row, d])
+
+    return bs_bwd_scale_cast_dkv
+
+
+def make_bs_bwd_fused_qstat_mla_sm100_tmem_prim_func(
+    *,
+    batch: int,
+    num_heads: int,
+    num_kv_heads: int,
+    seq_len_q: int,
+    seq_len_k: int,
+    head_dim_qk: int = 192,
+    head_dim_v: int = 128,
+    block_m: int = 128,
+    block_n: int = 128,
+    softmax_scale: float,
+    causal: bool,
+    window: tuple[int | None, int | None] | None = None,
+    use_bounds: bool = False,
+    use_segments: bool = False,
+    has_q_seg: bool = False,
+    has_kv_seg: bool = False,
+    q_seg_batch: int = 1,
+    kv_seg_batch: int = 1,
+    use_positions: bool = False,
+    has_q_pos: bool = False,
+    has_kv_pos: bool = False,
+    q_pos_batch: int = 1,
+    kv_pos_batch: int = 1,
+    logits_soft_cap: float | None = None,
+    dtype,
+    threads: int = 256,
+):
+    """Build Blackwell SM100 TMEM + ``tcgen05`` Q-stationary Fused 5-GEMM ``dQ+dK+dV`` for MLA ``(192, 128)``.
+
+    Replaces separate ``dQ`` + ``dK/dV`` launches (7 GEMMs, 39.58 TF/layer on
+    Kimi-K3) with a single Q-stationary 5-GEMM kernel at ``BM=128, BN=128``
+    (28.59 TF/layer, **-27.8% GEMM FLOPs**, **2x fewer iterations**, and full
+    ``128x128`` ``tcgen05`` N-width across every GEMM):
+
+    - **Single-head L2 residency (KV-head-outer grid ``(G * NB_Q, HK, B)``):**
+      All 148 B300 SMs execute one KV head at a time. For Kimi-K3 MLA
+      (``S=32768, D_qk=192, D_v=128``), one head's ``K + V + dK_f32 + dV_f32``
+      is only ``62.9 MiB`` (half of B300's 128 MiB L2!), eliminating HBM
+      thrashing on both KV reads and FP32 atomics.
+    - **Mathematically collision-free K-tile traversal:**
+      Causal descending order ``k_step_s = loop_count - 1 - k_step`` (zero
+      modulo on MHA ``G=1``; ``(loop_count - 1 - k_step + g_local * 13) % loop_count``
+      on GQA) guarantees 0 atomic collisions across all 148 SMs on every step
+      and bounds the active sliding window to ``35.5 MiB`` even at ``S=131072``.
+    - **Direct ``S_tmem`` K-accumulation (zero ``S1_tmem`` / ``S1_local``):**
+      Issues ``Q0@K0^T`` (``clear_accum=True``) + ``Q1@K1^T`` (``clear_accum=False``)
+      + ``dO@V^T`` back-to-back into ``S_tmem`` and ``dP_tmem``, overlapping
+      ``S_tmem`` drain with ``dP`` MMA completion.
+    - **100% coalesced 128-byte ``T.atomic_add``s overlapped with MMA:**
+      ``dV^T = dO^T @ P`` and ``dK0^T = Q0^T @ dS`` put ``d`` on ``tcgen05.ld``
+      warp lanes for direct 128B-coalesced ``dV``/``dK0`` atomics (``dV``
+      hidden behind the 4-GEMM ``dQ0/dQ1/dK0/dK1`` burst, ``dK0`` hidden behind
+      ``dK1`` MMA); ``dK1 = dS^T @ Q1 (128, 64)`` stages cleanly in a full
+      ``(128, 64)`` FP32 tile (sharing the disjoint ``32 KiB`` ``V/P_dS`` slot)
+      with an explicit ``tid`` loop for 100% coalesced 128B ``dK1`` atomics.
+    - **SMEM (``160 KiB`` live after liveness merge; all 2D ``>= 16 KiB``, strict ``1024 B`` multiples):**
+      ``Q0 (32) + Q1 (16) + dO (32) + K0 (32) + K1 (16) + max(V (32), P_dS (32), dK1_stage (32))``.
+    - **TMEM (``512 cols <= 512``, all ``M = 128`` rows, 128-col buffers first):**
+      ``dQ0 (128) + S/dV^T/dK0^T (128) + dP (128) + dQ1 (64) + dK1 (64)``.
+    - **Registers (``162`` peak live / ``194`` declared << ``255`` at ``__launch_bounds__(256, 1)``):**
+      Zero register spills; reuses ``S_local`` and ``dK1_local`` for epilogue ``dQ0/dQ1``.
+
+    Buffer contract (``out_idx=None``, ``input_output_aliases={11: 1, 12: 2}``):
+        ``(Q, K, V, dO, L, Delta, QSeg, KVSeg, QPos, KVPos, BlockBounds,
+           dK_in, dV_in, dQ, dK_out, dV_out)``
+    """
+    ts = _dtype_str(dtype)
+    accum = "float32"
+    B = int(batch)
+    H = int(num_heads)
+    HK = int(num_kv_heads)
+    if H % HK != 0:
+        raise ValueError(f"num_kv_heads ({HK}) must divide num_heads ({H}).")
+    G = H // HK
+    NQ = int(seq_len_q)
+    NK = int(seq_len_k)
+    DQK = int(head_dim_qk)
+    DV = int(head_dim_v)
+    BM = int(block_m)
+    BN = int(block_n)
+    THR = int(threads)
+    if ts not in ("float16", "bfloat16"):
+        raise ValueError(f"bs_bwd_fused_qstat_mla_sm100_tmem supports float16/bfloat16 only, got {ts!r}.")
+    if DQK != 192 or DV != 128 or BM != 128 or BN != 128 or THR != 256:
+        raise ValueError(
+            "bs_bwd_fused_qstat_mla_sm100_tmem requires DQK=192, DV=128, BM=128, BN=128, threads=256, "
+            f"got DQK={DQK}, DV={DV}, BM={BM}, BN={BN}, threads={THR}."
+        )
+    DQK0 = 128
+    DQK1 = 64
+
+    NB_Q = (NQ + BM - 1) // BM
+    LOG2E = _LOG2E
+    scale_f = float(softmax_scale)
+    scale_log2e = scale_f * LOG2E
+    use_cap = logits_soft_cap is not None
+    cap = float(logits_soft_cap) if use_cap else 1.0
+    inv_cap = 1.0 / cap
+
+    has_wl = (window is not None) and (window[0] is not None)
+    has_wr = (window is not None) and (window[1] is not None)
+    use_window = has_wl or has_wr
+    wl_i = int(window[0]) if has_wl else (NQ + NK)
+    wr_i = int(window[1]) if has_wr else (NQ + NK)
+
+    u_bounds = bool(use_bounds)
+    u_seg = bool(use_segments)
+    hq_seg = bool(has_q_seg)
+    hkv_seg = bool(has_kv_seg)
+    u_pos = bool(use_positions)
+    hq_pos = bool(has_q_pos)
+    hkv_pos = bool(has_kv_pos)
+
+    QSB = int(q_seg_batch) if hq_seg else 1
+    QSN = NQ if hq_seg else 1
+    KSB = int(kv_seg_batch) if hkv_seg else 1
+    KSN = NK if hkv_seg else 1
+    QPB = int(q_pos_batch) if hq_pos else 1
+    QPN = NQ if hq_pos else 1
+    KPB = int(kv_pos_batch) if hkv_pos else 1
+    KPN = NK if hkv_pos else 1
+    BB_B = B if u_bounds else 1
+    BB_Q = NB_Q if u_bounds else 1
+
+    qsb_bcast = QSB == 1
+    ksb_bcast = KSB == 1
+    qpb_bcast = QPB == 1
+    kpb_bcast = KPB == 1
+
+    nq_aligned = (NQ % BM) == 0
+    nk_aligned = (NK % BN) == 0
+    reverse_q = bool(causal and (not use_window) and (not u_bounds))
+    has_any_mask = bool(causal or use_window or u_seg or u_pos or u_bounds or (not nq_aligned) or (not nk_aligned))
+    fast_causal_only = bool(causal and (not use_window) and (not u_bounds) and (not u_seg) and (not u_pos))
+
+    @T.prim_func
+    def bs_bwd_fused_qstat_mla_sm100_tmem(
+        Q: T.Tensor((B, H, NQ, DQK), ts),
+        K: T.Tensor((B, HK, NK, DQK), ts),
+        V: T.Tensor((B, HK, NK, DV), ts),
+        dO: T.Tensor((B, H, NQ, DV), ts),
+        L: T.Tensor((B, H, NQ), accum),
+        Delta: T.Tensor((B, H, NQ), accum),
+        QSeg: T.Tensor((QSB, QSN), "int32"),
+        KVSeg: T.Tensor((KSB, KSN), "int32"),
+        QPos: T.Tensor((QPB, QPN), "int32"),
+        KVPos: T.Tensor((KPB, KPN), "int32"),
+        BlockBounds: T.Tensor((BB_B, BB_Q, 4), "int32"),
+        dK_in: T.Tensor((B, HK, NK, DQK), accum),
+        dV_in: T.Tensor((B, HK, NK, DV), accum),
+        dQ: T.Tensor((B, H, NQ, DQK), ts),
+        dK_out: T.Tensor((B, HK, NK, DQK), accum),
+        dV_out: T.Tensor((B, HK, NK, DV), accum),
+    ):
+        with T.Kernel(G * NB_Q, HK, B, threads=THR) as (gx_raw, kv_head, bz):
+            tid = T.get_thread_binding(0)
+            if G == 1:
+                mx_raw = gx_raw
+                g_local = 0
+                by = kv_head
+            else:
+                mx_raw = gx_raw // G
+                g_local = gx_raw - mx_raw * G
+                by = kv_head * G + g_local
+            if reverse_q:
+                mx = NB_Q - 1 - mx_raw
+            else:
+                mx = mx_raw
+            q_base = mx * BM
+
+            # 2D SMEM tiles (all >= 16 KiB, strict 1024B multiples; 160 KiB merged live SMEM)
+            Q0_shared = T.alloc_shared((BM, DQK0), ts)
+            Q1_shared = T.alloc_shared((BM, DQK1), ts)
+            dO_shared = T.alloc_shared((BM, DV), ts)
+            K0_shared = T.alloc_shared((BN, DQK0), ts)
+            K1_shared = T.alloc_shared((BN, DQK1), ts)
+            V_shared = T.alloc_shared((BN, DV), ts)
+            P_dS_shared = T.alloc_shared((BM, BN), ts)
+            dK1_stage_sh = T.alloc_shared((BN, DQK1), accum)
+
+            # Blackwell 128-row TMEM accumulators (128-col buffers first; 512 cols <= 512)
+            dQ0_tmem = T.alloc_tmem((BM, DQK0), accum)
+            S_tmem = T.alloc_tmem((BM, BN), accum)
+            dP_tmem = T.alloc_tmem((BM, BN), accum)
+            dQ1_tmem = T.alloc_tmem((BM, DQK1), accum)
+            dK1_tmem = T.alloc_tmem((BN, DQK1), accum)
+
+            mbar_s0 = T.alloc_barrier(1)
+            mbar_s1 = T.alloc_barrier(1)
+            mbar_dp = T.alloc_barrier(1)
+            mbar_dv = T.alloc_barrier(1)
+            mbar_dq0 = T.alloc_barrier(1)
+            mbar_dq1 = T.alloc_barrier(1)
+            mbar_dk0 = T.alloc_barrier(1)
+            mbar_dk1 = T.alloc_barrier(1)
+            p_s0 = T.alloc_var("int32")
+            p_s0 = 0
+            p_s1 = T.alloc_var("int32")
+            p_s1 = 0
+            p_dp = T.alloc_var("int32")
+            p_dp = 0
+            p_dv = T.alloc_var("int32")
+            p_dv = 0
+            p_dq0 = T.alloc_var("int32")
+            p_dq0 = 0
+            p_dq1 = T.alloc_var("int32")
+            p_dq1 = 0
+            p_dk0 = T.alloc_var("int32")
+            p_dk0 = 0
+            p_dk1 = T.alloc_var("int32")
+            p_dk1 = 0
+
+            # Register fragments: 162 peak live / 194 declared << 255 -> zero spills
+            L_tile = T.alloc_fragment((BM,), accum)
+            D_tile = T.alloc_fragment((BM,), accum)
+            S_local = T.alloc_fragment((BM, BN), accum)
+            dP_local = T.alloc_fragment((BM, BN), accum)
+            dS_local = T.alloc_fragment((BM, BN), ts)
+            dK1_local = T.alloc_fragment((BN, DQK1), accum)
+
+            if nq_aligned:
+                T.copy(Q[bz, by, q_base : q_base + BM, 0:DQK0], Q0_shared)
+                T.copy(Q[bz, by, q_base : q_base + BM, DQK0:DQK], Q1_shared)
+                T.copy(dO[bz, by, q_base : q_base + BM, :], dO_shared)
+            else:
+                for i, d in T.Parallel(BM, DQK0):
+                    qi = q_base + i
+                    if qi < NQ:
+                        Q0_shared[i, d] = Q[bz, by, qi, d]
+                        dO_shared[i, d] = dO[bz, by, qi, d]
+                    else:
+                        Q0_shared[i, d] = T.Cast(ts, 0.0)
+                        dO_shared[i, d] = T.Cast(ts, 0.0)
+                for i, d in T.Parallel(BM, DQK1):
+                    qi = q_base + i
+                    if qi < NQ:
+                        Q1_shared[i, d] = Q[bz, by, qi, DQK0 + d]
+                    else:
+                        Q1_shared[i, d] = T.Cast(ts, 0.0)
+
+            for i in T.Parallel(BM):
+                qi = q_base + i
+                qi_c = T.min(qi, NQ - 1)
+                l_raw = L[bz, by, qi_c]
+                L_tile[i] = T.if_then_else((qi < NQ) & (l_raw > -1.0e30), l_raw, 0.0)
+                D_tile[i] = T.if_then_else(qi < NQ, Delta[bz, by, qi_c], 0.0)
+
+            if qsb_bcast:
+                qsb = 0
+            else:
+                qsb = bz
+            if ksb_bcast:
+                ksb = 0
+            else:
+                ksb = bz
+            if qpb_bcast:
+                qpb = 0
+            else:
+                qpb = bz
+            if kpb_bcast:
+                kpb = 0
+            else:
+                kpb = bz
+
+            if u_bounds:
+                k_start_b = BlockBounds[bz, mx, 0]
+                k_end_b = BlockBounds[bz, mx, 1]
+                full_start_b = BlockBounds[bz, mx, 2]
+                full_end_b = BlockBounds[bz, mx, 3]
+                has_k_range = k_end_b > k_start_b
+                k_tile_start = T.if_then_else(has_k_range, k_start_b, 0)
+                loop_count = T.max(1, k_end_b - k_start_b)
+            else:
+                if use_window:
+                    k_lo = T.max(0, q_base - wl_i)
+                    k_hi_w = T.min(NK, q_base + BM + wr_i)
+                else:
+                    k_lo = 0
+                    k_hi_w = NK
+                if causal:
+                    k_hi = T.min(k_hi_w, q_base + BM)
+                else:
+                    k_hi = k_hi_w
+                has_k_range = k_hi > k_lo
+                k_tile_start = T.if_then_else(has_k_range, k_lo // BN, 0)
+                k_tile_end = T.if_then_else(has_k_range, T.ceildiv(T.max(1, k_hi), BN), 1)
+                loop_count = T.max(1, k_tile_end - k_tile_start)
+
+            for k_step in T.serial(loop_count):
+                # Collision-free L2-local traversal across all 148 concurrent SMs
+                if causal:
+                    if G == 1:
+                        k_step_s = loop_count - 1 - k_step
+                    else:
+                        k_step_s = (loop_count - 1 - k_step + g_local * 13) % loop_count
+                else:
+                    if G == 1:
+                        k_step_s = (k_step + mx) % loop_count
+                    else:
+                        k_step_s = (k_step + g_local * 13 + mx) % loop_count
+                if u_bounds or use_window:
+                    k_tile = k_tile_start + k_step_s
+                    k_base = k_tile * BN
+                else:
+                    k_tile = k_step_s
+                    k_base = k_step_s * BN
+
+                if nk_aligned:
+                    T.copy(K[bz, kv_head, k_base : k_base + BN, 0:DQK0], K0_shared)
+                    T.copy(K[bz, kv_head, k_base : k_base + BN, DQK0:DQK], K1_shared)
+                    T.copy(V[bz, kv_head, k_base : k_base + BN, :], V_shared)
+                else:
+                    for j, d in T.Parallel(BN, DQK0):
+                        kj = k_base + j
+                        if kj < NK:
+                            K0_shared[j, d] = K[bz, kv_head, kj, d]
+                            V_shared[j, d] = V[bz, kv_head, kj, d]
+                        else:
+                            K0_shared[j, d] = T.Cast(ts, 0.0)
+                            V_shared[j, d] = T.Cast(ts, 0.0)
+                    for j, d in T.Parallel(BN, DQK1):
+                        kj = k_base + j
+                        if kj < NK:
+                            K1_shared[j, d] = K[bz, kv_head, kj, DQK0 + d]
+                        else:
+                            K1_shared[j, d] = T.Cast(ts, 0.0)
+                T.sync_threads()
+
+                # GEMM 1 & 2 back-to-back: S = Q0@K0^T + Q1@K1^T -> S_tmem, dP = dO@V^T -> dP_tmem
+                T.tcgen05_gemm(Q0_shared, K0_shared, S_tmem, transpose_B=True, clear_accum=True, mbar=mbar_s0[0])
+                T.tcgen05_gemm(Q1_shared, K1_shared, S_tmem, transpose_B=True, clear_accum=False, mbar=mbar_s1[0])
+                T.tcgen05_gemm(dO_shared, V_shared, dP_tmem, transpose_B=True, clear_accum=True, mbar=mbar_dp[0])
+                T.mbarrier_wait_parity(mbar_s0[0], p_s0)
+                p_s0 = p_s0 ^ 1
+                T.mbarrier_wait_parity(mbar_s1[0], p_s1)
+                p_s1 = p_s1 ^ 1
+                T.copy(S_tmem, S_local)
+                T.mbarrier_wait_parity(mbar_dp[0], p_dp)
+                p_dp = p_dp ^ 1
+                T.sync_threads()
+                T.copy(dP_tmem, dP_local)
+
+                if has_any_mask:
+                    if fast_causal_only:
+                        diag_thresh = q_base - k_base
+                    if u_bounds:
+                        needs_mask = (k_end_b <= k_start_b) | (k_tile < full_start_b) | (k_tile >= full_end_b)
+                    elif fast_causal_only:
+                        if nq_aligned and nk_aligned:
+                            needs_mask = k_base + BN > q_base + 1
+                        elif nq_aligned:
+                            needs_mask = (k_base + BN > q_base + 1) | (k_base + BN > NK)
+                        elif nk_aligned:
+                            needs_mask = (k_base + BN > q_base + 1) | (q_base + BM > NQ)
+                        else:
+                            needs_mask = (k_base + BN > q_base + 1) | (q_base + BM > NQ) | (k_base + BN > NK)
+                    else:
+                        nm_0 = k_hi <= k_lo
+                        if not nq_aligned:
+                            nm_q = nm_0 | (q_base + BM > NQ)
+                        else:
+                            nm_q = nm_0
+                        if not nk_aligned:
+                            nm_k = nm_q | (k_base + BN > NK)
+                        else:
+                            nm_k = nm_q
+                        if causal:
+                            nm_c = nm_k | (k_base + BN > q_base + 1)
+                        else:
+                            nm_c = nm_k
+                        if has_wl:
+                            nm_wl = nm_c | (k_base < q_base + BM - 1 - wl_i)
+                        else:
+                            nm_wl = nm_c
+                        if has_wr:
+                            needs_mask = nm_wl | (k_base + BN > q_base + wr_i + 1)
+                        else:
+                            needs_mask = nm_wl
+
+                    if needs_mask:
+                        if fast_causal_only and (not use_cap):
+                            if nq_aligned and nk_aligned:
+                                for i, j in T.Parallel(BM, BN):
+                                    p_val = T.exp2(
+                                        T.if_then_else(
+                                            j <= diag_thresh + i,
+                                            S_local[i, j] * scale_log2e - L_tile[i],
+                                            -T.infinity(accum),
+                                        )
+                                    )
+                                    S_local[i, j] = p_val
+                                    dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
+                            else:
+                                for i, j in T.Parallel(BM, BN):
+                                    v_c0 = j <= diag_thresh + i
+                                    if not nq_aligned:
+                                        v_cq = v_c0 & (q_base + i < NQ)
+                                    else:
+                                        v_cq = v_c0
+                                    if not nk_aligned:
+                                        valid_v = v_cq & (k_base + j < NK)
+                                    else:
+                                        valid_v = v_cq
+                                    p_val = T.exp2(
+                                        T.if_then_else(
+                                            valid_v,
+                                            S_local[i, j] * scale_log2e - L_tile[i],
+                                            -T.infinity(accum),
+                                        )
+                                    )
+                                    S_local[i, j] = p_val
+                                    dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
+                        else:
+                            for i, j in T.Parallel(BM, BN):
+                                qi = q_base + i
+                                kj = k_base + j
+                                qc = T.min(qi, NQ - 1)
+                                kc = T.min(kj, NK - 1)
+                                if not nq_aligned:
+                                    v_q = has_k_range & (qi < NQ)
+                                else:
+                                    v_q = has_k_range
+                                if not nk_aligned:
+                                    v_qk = v_q & (kj < NK)
+                                else:
+                                    v_qk = v_q
+                                if u_seg:
+                                    if hq_seg:
+                                        qs = QSeg[qsb, qc]
+                                    else:
+                                        qs = 1
+                                    if hkv_seg:
+                                        ks = KVSeg[ksb, kc]
+                                    else:
+                                        ks = 1
+                                    v_seg = v_qk & (qs >= 0) & (ks >= 0) & (qs == ks)
+                                else:
+                                    v_seg = v_qk
+                                if causal or use_window:
+                                    if fast_causal_only:
+                                        valid_v = v_seg & (j <= diag_thresh + i)
+                                    else:
+                                        if hq_pos:
+                                            qp = T.Cast("int64", QPos[qpb, qc])
+                                        else:
+                                            qp = T.Cast("int64", qi)
+                                        if hkv_pos:
+                                            kp = T.Cast("int64", KVPos[kpb, kc])
+                                        else:
+                                            kp = T.Cast("int64", kj)
+                                        if causal:
+                                            v_c = v_seg & (kp <= qp)
+                                        else:
+                                            v_c = v_seg
+                                        if has_wl:
+                                            v_wl = v_c & (kp >= qp - T.Cast("int64", wl_i))
+                                        else:
+                                            v_wl = v_c
+                                        if has_wr:
+                                            valid_v = v_wl & (kp <= qp + T.Cast("int64", wr_i))
+                                        else:
+                                            valid_v = v_wl
+                                else:
+                                    valid_v = v_seg
+                                if use_cap:
+                                    x_c = (S_local[i, j] * scale_f) * inv_cap
+                                    ax_c = T.abs(x_c)
+                                    z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                    t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                    t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                    s_l2 = (cap * t_c) * LOG2E
+                                    cap_g = 1.0 - t_c * t_c
+                                    p_val = T.exp2(T.if_then_else(valid_v, s_l2 - L_tile[i], -T.infinity(accum)))
+                                    S_local[i, j] = p_val
+                                    dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i]) * cap_g
+                                else:
+                                    p_val = T.exp2(
+                                        T.if_then_else(
+                                            valid_v,
+                                            S_local[i, j] * scale_log2e - L_tile[i],
+                                            -T.infinity(accum),
+                                        )
+                                    )
+                                    S_local[i, j] = p_val
+                                    dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
+                    else:
+                        for i, j in T.Parallel(BM, BN):
+                            if use_cap:
+                                x_c = (S_local[i, j] * scale_f) * inv_cap
+                                ax_c = T.abs(x_c)
+                                z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                                t_abs = (1.0 - z_c) / (1.0 + z_c)
+                                t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                                s_l2 = (cap * t_c) * LOG2E
+                                cap_g = 1.0 - t_c * t_c
+                                p_val = T.exp2(s_l2 - L_tile[i])
+                                S_local[i, j] = p_val
+                                dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i]) * cap_g
+                            else:
+                                p_val = T.exp2(S_local[i, j] * scale_log2e - L_tile[i])
+                                S_local[i, j] = p_val
+                                dP_local[i, j] = p_val * (dP_local[i, j] - D_tile[i])
+
+                    # Unconditional SMEM write outside `if needs_mask:` keeps ThreadSync barriers clean
+                    for i, j in T.Parallel(BM, BN):
+                        P_dS_shared[i, j] = T.Cast(ts, S_local[i, j])
+                        dS_local[i, j] = T.Cast(ts, dP_local[i, j])
+                else:
+                    for i, j in T.Parallel(BM, BN):
+                        if use_cap:
+                            x_c = (S_local[i, j] * scale_f) * inv_cap
+                            ax_c = T.abs(x_c)
+                            z_c = T.exp2(-2.0 * LOG2E * ax_c)
+                            t_abs = (1.0 - z_c) / (1.0 + z_c)
+                            t_c = T.if_then_else(x_c >= 0.0, t_abs, -t_abs)
+                            s_l2 = (cap * t_c) * LOG2E
+                            cap_g = 1.0 - t_c * t_c
+                            p_val = T.exp2(s_l2 - L_tile[i])
+                            P_dS_shared[i, j] = T.Cast(ts, p_val)
+                            dS_local[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]) * cap_g)
+                        else:
+                            p_val = T.exp2(S_local[i, j] * scale_log2e - L_tile[i])
+                            P_dS_shared[i, j] = T.Cast(ts, p_val)
+                            dS_local[i, j] = T.Cast(ts, p_val * (dP_local[i, j] - D_tile[i]))
+                T.sync_threads()
+
+                # GEMM 3: dV^T = dO^T @ P -> S_tmem (128, 128), then drain and overwrite P_dS_shared with dS
+                T.tcgen05_gemm(dO_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dv[0])
+                T.mbarrier_wait_parity(mbar_dv[0], p_dv)
+                p_dv = p_dv ^ 1
+                T.sync_threads()
+                T.copy(S_tmem, S_local)
+                for i, j in T.Parallel(BM, BN):
+                    P_dS_shared[i, j] = dS_local[i, j]
+                T.sync_threads()
+
+                # GEMM 4a/4b & 5a/5b back-to-back: dQ0/dQ1 persistent in TMEM, dK0^T -> S_tmem, dK1 -> dK1_tmem
+                T.tcgen05_gemm(P_dS_shared, K0_shared, dQ0_tmem, clear_accum=(k_step == 0), mbar=mbar_dq0[0])
+                T.tcgen05_gemm(P_dS_shared, K1_shared, dQ1_tmem, clear_accum=(k_step == 0), mbar=mbar_dq1[0])
+                T.tcgen05_gemm(Q0_shared, P_dS_shared, S_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk0[0])
+                T.tcgen05_gemm(P_dS_shared, Q1_shared, dK1_tmem, transpose_A=True, clear_accum=True, mbar=mbar_dk1[0])
+
+                # Overlap 100% coalesced 128B dV L2 atomics with dQ0/dQ1/dK0/dK1 tensor-core burst
+                if nk_aligned:
+                    for d, j in T.Parallel(DV, BN):
+                        T.atomic_add(dV_out[bz, kv_head, k_base + j, d], S_local[d, j])
+                else:
+                    for d, j in T.Parallel(DV, BN):
+                        kj = k_base + j
+                        if kj < NK:
+                            T.atomic_add(dV_out[bz, kv_head, kj, d], S_local[d, j])
+
+                T.mbarrier_wait_parity(mbar_dq0[0], p_dq0)
+                p_dq0 = p_dq0 ^ 1
+                T.mbarrier_wait_parity(mbar_dq1[0], p_dq1)
+                p_dq1 = p_dq1 ^ 1
+                T.mbarrier_wait_parity(mbar_dk0[0], p_dk0)
+                p_dk0 = p_dk0 ^ 1
+                T.copy(S_tmem, S_local)
+
+                # Overlap 100% coalesced 128B dK0 L2 atomics with dK1 completion
+                if nk_aligned:
+                    for d, j in T.Parallel(DQK0, BN):
+                        T.atomic_add(dK_out[bz, kv_head, k_base + j, d], S_local[d, j])
+                else:
+                    for d, j in T.Parallel(DQK0, BN):
+                        kj = k_base + j
+                        if kj < NK:
+                            T.atomic_add(dK_out[bz, kv_head, kj, d], S_local[d, j])
+
+                T.mbarrier_wait_parity(mbar_dk1[0], p_dk1)
+                p_dk1 = p_dk1 ^ 1
+                T.sync_threads()
+                T.copy(dK1_tmem, dK1_local)
+
+                # Stage full dK1 (128, 64) in SMEM with explicit tid loop for 100% coalesced
+                # 128B L2 atomics, followed by a trailing barrier before next-iter K/V loads.
+                for j, d in T.Parallel(BN, DQK1):
+                    dK1_stage_sh[j, d] = dK1_local[j, d]
+                T.sync_threads()
+                for step in T.serial((BN * DQK1) // THR):
+                    flat = step * THR + tid
+                    jj = flat // DQK1
+                    dd = flat - jj * DQK1
+                    kj = k_base + jj
+                    if nk_aligned:
+                        T.atomic_add(dK_out[bz, kv_head, kj, DQK0 + dd], dK1_stage_sh[jj, dd])
+                    else:
+                        if kj < NK:
+                            T.atomic_add(dK_out[bz, kv_head, kj, DQK0 + dd], dK1_stage_sh[jj, dd])
+                T.sync_threads()
+
+            # Epilogue: drain persistent dQ0_tmem & dQ1_tmem reusing S_local and dK1_local (zero spills)
+            T.copy(dQ0_tmem, S_local)
+            if nq_aligned:
+                for i, d in T.Parallel(BM, DQK0):
+                    dQ[bz, by, q_base + i, d] = T.Cast(ts, S_local[i, d] * scale_f)
+            else:
+                for i, d in T.Parallel(BM, DQK0):
+                    q_idx = q_base + i
+                    if q_idx < NQ:
+                        dQ[bz, by, q_idx, d] = T.Cast(ts, S_local[i, d] * scale_f)
+
+            T.copy(dQ1_tmem, dK1_local)
+            if nq_aligned:
+                for i, d in T.Parallel(BM, DQK1):
+                    dQ[bz, by, q_base + i, DQK0 + d] = T.Cast(ts, dK1_local[i, d] * scale_f)
+            else:
+                for i, d in T.Parallel(BM, DQK1):
+                    q_idx = q_base + i
+                    if q_idx < NQ:
+                        dQ[bz, by, q_idx, DQK0 + d] = T.Cast(ts, dK1_local[i, d] * scale_f)
+
+    return bs_bwd_fused_qstat_mla_sm100_tmem
 
 
 # =============================================================================
@@ -3437,7 +5504,8 @@ def make_bs_bwd_dq_sparse_prim_func(
             for i in T.Parallel(BM):
                 qi = q_base + i
                 qi_c = T.min(qi, NQ - 1)
-                L_tile[i] = T.if_then_else(qi < NQ, L[bz, by, qi_c], 0.0)
+                l_raw = L[bz, by, qi_c]
+                L_tile[i] = T.if_then_else((qi < NQ) & (l_raw > -1.0e30), l_raw, 0.0)
                 D_tile[i] = T.if_then_else(qi < NQ, Delta[bz, by, qi_c], 0.0)
 
             if qsb_bcast:

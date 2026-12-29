@@ -53,11 +53,42 @@ _GATHER_SUM_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
 
 
-def _select_gather_vec_config(rows: int, hv: int) -> tuple[int, int]:
-    """Choose ``(block_v, rows_per_cta)`` for 128-bit vectorized ``moe_row_gather`` (no dot).
+def _select_full_row_vec_tiles(hv: int, *, max_tiles: int = 4) -> tuple[int, int]:
+    """Choose ``(block_v, tiles_per_cta)`` so one CTA covers full ``hv`` with power-of-two ``block_v``.
 
-    Balances 148-SM saturation on small B300 decode batches (``B=1..128``)
-    against multi-row CTA amortization on 131K-token training batches.
+    Maps every production hidden width up to ``HV <= 1024`` (``H <= 8192`` bf16 /
+    ``H <= 4096`` fp32, when ``max_tiles=4``) or ``HV <= 768`` (``H <= 6144`` bf16,
+    when ``max_tiles=3``) into ``H_TILES = 1`` CTA so each row's indices/weights are
+    loaded once, non-power-of-two ``HV`` (``288``/``320``/``336``) incur zero idle
+    tail-CTA planes, and each thread issues ``2..4`` back-to-back ``LDG.E.128`` loads.
+    """
+    if hv <= 32:
+        return 32, 1
+    if hv <= 64:
+        return 64, 1
+    if hv <= 128:
+        return 128, 1
+    if hv <= 256:
+        return 128, 2
+    if hv <= 384:
+        return 128, 3
+    if hv <= 512:
+        return 256, 2
+    if hv <= 768 or max_tiles <= 3:
+        return 256, 3
+    return 256, 4
+
+
+def _select_gather_vec_config(rows: int, hv: int) -> tuple[int, int, int]:
+    """Choose ``(block_v, rows_per_cta, tiles_per_cta)`` for 128-bit vectorized ``moe_row_gather``.
+
+    * ``rows <= 1024`` (small B300 decode ``B=1..128``): ``tiles_per_cta=1``,
+      ``rows_per_cta=1``, ``block_v in {32, 64}`` so ``rows * H_TILES``
+      saturates all 148 SMs.
+    * ``1024 < rows <= 16384`` (prefill / medium batches): full-row CTA
+      (``H_TILES=1`` for ``hv <= 1024``) with ``rows_per_cta=2``.
+    * ``rows > 16384`` (131K training batches): full-row CTA (``H_TILES=1`` for
+      ``hv <= 1024``) with ``rows_per_cta=4`` for peak B300 HBM3e bandwidth.
     """
     if rows <= 1024:
         rpc = 1
@@ -66,13 +97,10 @@ def _select_gather_vec_config(rows: int, hv: int) -> tuple[int, int]:
             bv = 64
         else:
             bv = 32
-        return bv, rpc
-    if rows <= 16384:
-        rpc = 2
-    else:
-        rpc = 4
-    bv = 128 if hv >= 128 else (64 if hv >= 64 else 32)
-    return bv, rpc
+        return bv, rpc, 1
+    rpc = 2 if rows <= 16384 else 4
+    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=4)
+    return bv, rpc, ht
 
 
 def _select_gather_dot_vec_block(hv: int) -> int:
@@ -84,25 +112,29 @@ def _select_gather_dot_vec_block(hv: int) -> int:
     return 32
 
 
-def _select_gather_sum_vec_config(tokens: int, hv: int) -> tuple[int, int]:
-    """Choose ``(block_v, rows_per_cta)`` for 128-bit vectorized ``moe_row_gather_sum``.
+def _select_gather_sum_vec_config(tokens: int, hv: int) -> tuple[int, int, int]:
+    """Choose ``(block_v, rows_per_cta, tiles_per_cta)`` for 128-bit vectorized ``moe_row_gather_sum``.
 
-    * ``tokens <= 64`` (small decode ``B=1..64``): ``block_v=32`` (1 warp,
-      ``BH=256`` bf16) so ``tokens * H_TILES`` saturates all 148 B300 SMs.
-    * ``64 < tokens <= 512`` (``B=128`` decode): ``block_v=64`` (2 warps,
-      ``BH=512`` bf16), ``rpc=1``.
-    * ``512 < tokens <= 8192`` (prefill): ``block_v=128``, ``rpc=2``.
-    * ``tokens > 8192`` (131K training): ``block_v=128`` (4 warps, ``BH=1024``
-      bf16), ``rpc=4`` to stream at peak HBM3e bandwidth.
+    * ``tokens <= 64`` (small decode ``B=1..64``): ``block_v=32, rpc=1, tpc=1``
+      (1 warp, ``BH=256`` bf16) so ``tokens * H_TILES`` saturates all 148 B300 SMs.
+    * ``64 < tokens <= 512`` (``B=128..512`` decode): ``block_v=64`` (2 warps),
+      ``rpc=1, tpc=1``.
+    * ``512 < tokens <= 8192`` (prefill): full-row CTA (``H_TILES=1`` for
+      ``hv <= 768``), ``rpc=2``.
+    * ``tokens > 8192`` (131K training): full-row CTA (``H_TILES=1`` for
+      ``hv <= 768``; balanced ``256x2`` tiles for ``hv > 768``), ``rpc=4`` to
+      stream at peak HBM3e bandwidth without register spills.
     """
     if tokens <= 64:
-        return 32, 1
+        return 32, 1, 1
     if tokens <= 512:
         bv = 64 if hv >= 64 else 32
-        return bv, 1
+        return bv, 1, 1
     rpc = 2 if tokens <= 8192 else 4
-    bv = 128 if hv >= 128 else (64 if hv >= 64 else 32)
-    return bv, rpc
+    if hv > 768:
+        return 256, rpc, 2
+    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=3)
+    return bv, rpc, ht
 
 
 def _get_gather_ffi(
@@ -120,11 +152,12 @@ def _get_gather_ffi(
     if use_vec:
         vec = vec_width_for_dtype(x_dtype)
         hv = hidden // vec
-        block_dim, rpc = _select_gather_vec_config(rows, hv)
+        block_dim, rpc, tiles_per_cta = _select_gather_vec_config(rows, hv)
         out_spec = jax.ShapeDtypeStruct((rows, hv, vec), out_dtype)
     else:
         block_dim = 128 if hidden >= 128 else (64 if hidden >= 64 else 32)
         rpc = 4 if rows > 16384 else (2 if rows > 1024 else 1)
+        tiles_per_cta = 1
         out_spec = jax.ShapeDtypeStruct((rows, hidden), out_dtype)
 
     prim_key = (
@@ -136,6 +169,7 @@ def _get_gather_ffi(
         bool(use_vec),
         int(block_dim),
         int(rpc),
+        int(tiles_per_cta),
     )
     call_key = (prim_key, int(rows))
     with _LOCK:
@@ -155,6 +189,7 @@ def _get_gather_ffi(
                     has_valid_rows=has_valid_rows,
                     block_v=block_dim,
                     rows_per_cta=rpc,
+                    tiles_per_cta=tiles_per_cta,
                 )
             else:
                 prim = make_moe_row_gather_gen_prim_func(
@@ -274,13 +309,14 @@ def _get_gather_sum_ffi(
     if use_vec:
         vec = vec_width_for_dtype(y_dtype)
         hv = hidden // vec
-        block_dim, rpc = _select_gather_sum_vec_config(tokens, hv)
+        block_dim, rpc, tiles_per_cta = _select_gather_sum_vec_config(tokens, hv)
         out_spec = jax.ShapeDtypeStruct((tokens, hv, vec), out_dtype)
     else:
         block_dim = 64 if tokens <= 512 else 128
         if hidden < block_dim:
             block_dim = 64 if hidden >= 64 else 32
         rpc = 4 if tokens > 8192 else (2 if tokens > 512 else 1)
+        tiles_per_cta = 1
         out_spec = jax.ShapeDtypeStruct((tokens, hidden), out_dtype)
 
     prim_key = (
@@ -293,6 +329,7 @@ def _get_gather_sum_ffi(
         bool(use_vec),
         int(block_dim),
         int(rpc),
+        int(tiles_per_cta),
     )
     call_key = (prim_key, int(tokens))
     with _LOCK:
@@ -313,6 +350,7 @@ def _get_gather_sum_ffi(
                     skip_negative=skip_negative,
                     block_v=block_dim,
                     rows_per_cta=rpc,
+                    tiles_per_cta=tiles_per_cta,
                 )
             else:
                 prim = make_moe_row_gather_sum_gen_prim_func(

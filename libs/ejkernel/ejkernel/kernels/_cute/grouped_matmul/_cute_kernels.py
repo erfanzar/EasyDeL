@@ -44,11 +44,19 @@ _FFI_COMPILED_CACHE = {}
 _FFI_REGISTERED_TARGETS = set()
 _FFI_KEEP_ALIVE = {}
 
+_CUTE_EPILOGUE_FUSE_ACTS = {
+    None: 0,
+    "relu2": 1,
+    "silu": 2,
+    "gelu": 3,
+}
 _CUTE_SUPPORTED_FUSE_ACTS = {
     None: 0,
     "relu2": 1,
     "silu": 2,
     "gelu": 3,
+    "swiglu": 4,
+    "geglu": 5,
 }
 _ALL_KNOWN_FUSE_ACTS = frozenset({"relu2", "silu", "gelu", "swiglu", "geglu"})
 _GATED_FUSE_ACTS = frozenset({"swiglu", "geglu"})
@@ -103,8 +111,10 @@ def _next_pow2(val):
 def _normalize_cute_fuse_act(fuse_act):
     """Validate and canonicalize ``fuse_act`` into ``(name, act_mode, is_gated)``.
 
-    Returns ``act_mode = -1`` for known activations handled via fallback
-    (``"swiglu"``, ``"geglu"``) and raises ``ValueError`` for unknown names.
+    Returns ``act_mode >= 0`` for all supported activations (``0..3`` fused
+    in the CuTe epilogue, ``4..5`` for gated ``"swiglu"``/``"geglu"`` using
+    the 2-CTA CuTe GEMM + FP32 gated activation) and raises ``ValueError``
+    for unknown names.
     """
     if fuse_act is None:
         return None, 0, False
@@ -112,7 +122,7 @@ def _normalize_cute_fuse_act(fuse_act):
     if name not in _ALL_KNOWN_FUSE_ACTS:
         raise ValueError(f"Unsupported fuse_act={fuse_act!r}; expected one of None or {sorted(_ALL_KNOWN_FUSE_ACTS)}.")
     if name in _CUTE_SUPPORTED_FUSE_ACTS:
-        return name, _CUTE_SUPPORTED_FUSE_ACTS[name], False
+        return name, _CUTE_SUPPORTED_FUSE_ACTS[name], name in _GATED_FUSE_ACTS
     return name, -1, name in _GATED_FUSE_ACTS
 
 
@@ -194,14 +204,8 @@ def _get_num_sms():
 
 
 def _get_persistent_num_sms():
-    """Return persistent CTA grid budget, reserving SMs for NCCL collectives on multi-GPU Blackwell nodes."""
+    """Return persistent CTA grid budget using all physical SMs (even-aligned for 2-CTA clusters)."""
     num_sms = _get_num_sms()
-    if num_sms > 132:
-        try:
-            if jax.device_count("gpu") > 1:
-                num_sms = max(132, num_sms - 16)
-        except Exception:
-            pass
     if num_sms >= 2:
         num_sms -= num_sms % 2
     return max(2, int(num_sms))
@@ -291,6 +295,8 @@ def is_cute_grouped_matmul_eligible(
     if fuse_act is not None:
         name = str(fuse_act).strip().lower()
         if name not in _CUTE_SUPPORTED_FUSE_ACTS:
+            return False
+        if name in _GATED_FUSE_ACTS and (n_i % 2) != 0:
             return False
 
     return True
@@ -997,20 +1003,6 @@ if _HAS_CUTLASS_SM100:
         )
 
     @_dsl_user_op
-    def _mbar_arrive_local_release_cluster(mbar_u32: _cutlass.Uint32, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [mbar_u32.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .b64 tok;\n  mbarrier.arrive.release.cluster.shared::cta.b64 tok, [$0];\n}",
-            "r,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
     def _mbar_arrive_local_release_cta(mbar_u32: _cutlass.Uint32, *, loc=None, ip=None):
         _mlir_llvm.inline_asm(
             None,
@@ -1045,7 +1037,7 @@ if _HAS_CUTLASS_SM100:
             self.is_two_cta = bool(use_2cta)
             self.dynamic_sched = bool(dynamic_sched)
             self.transpose_rhs = bool(transpose_rhs)
-            self.act_mode = int(_CUTE_SUPPORTED_FUSE_ACTS[fuse_act])
+            self.act_mode = int(_CUTE_EPILOGUE_FUSE_ACTS[fuse_act])
             self.cta_group = _tcgen05.CtaGroup.TWO if self.is_two_cta else _tcgen05.CtaGroup.ONE
             self.cluster_m = 2 if self.is_two_cta else 1
             self.num_clusters = max(1, int(num_sms) // self.cluster_m)
@@ -1104,59 +1096,229 @@ if _HAS_CUTLASS_SM100:
         ):
             tidx, _, _ = _cute.arch.thread_idx()
             num_e = mGroupSizes.shape[0]
-            row_cursor = _cutlass.Int32(0)
-            tile_idx = _cutlass.Int32(0)
-            work_cursor = _cutlass.Int32(0)
+            num_e_i32 = _cutlass.Int32(num_e)
             bm_i32 = _cutlass.Int32(self.bm_tile)
             bm_m1 = _cutlass.Int32(self.bm_tile - 1)
             panel_m_i32 = _cutlass.Int32(self.panel_m)
             panel_work = panel_m_i32 * num_n_tiles
+            bm_is_pow2 = (self.bm_tile & (self.bm_tile - 1)) == 0
+            bm_shift = self.bm_tile.bit_length() - 1
+            panel_is_pow2 = (self.panel_m & (self.panel_m - 1)) == 0
+            panel_shift = self.panel_m.bit_length() - 1
 
-            for e in _cutlass.range(0, num_e):
-                g = mGroupSizes[e]
-                if g < _cutlass.Int32(0):
-                    g = _cutlass.Int32(0)
-                rem_global = m_rows - row_cursor
-                if g > rem_global:
-                    g = rem_global
-                if g > _cutlass.Int32(0):
-                    n_mt = (g + bm_m1) // bm_i32
-                    mt_iters = (n_mt + _cutlass.Int32(127)) // _cutlass.Int32(128)
-                    for it in _cutlass.range(0, mt_iters):
-                        mt = it * _cutlass.Int32(128) + tidx
-                        if mt < n_mt:
+            if _cutlass.const_expr(isinstance(num_e, int) and num_e <= 1024):
+                bs_steps = (num_e - 1).bit_length()
+                num_chunks = _cutlass.Int32(1)
+            else:
+                bs_steps = 10
+                num_chunks = (num_e_i32 + _cutlass.Int32(1023)) >> _cutlass.Int32(10)
+
+            smem = _cu_utils.SmemAllocator()
+            s_g_eff = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1024,)), byte_alignment=16)
+            s_row_start = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1024,)), byte_alignment=16)
+            s_tile_start = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1028,)), byte_alignment=16)
+            s_scan_a = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((256,)), byte_alignment=16)
+            s_scan_b = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((256,)), byte_alignment=16)
+
+            row_cursor = _cutlass.Int32(0)
+            tile_cursor = _cutlass.Int32(0)
+
+            t4 = tidx << _cutlass.Int32(2)
+            for chunk_idx in _cutlass.range(0, num_chunks):
+                base_e = chunk_idx << _cutlass.Int32(10)
+                chunk_e = num_e_i32 - base_e
+                if chunk_e > _cutlass.Int32(1024):
+                    chunk_e = _cutlass.Int32(1024)
+                rem_m = m_rows - row_cursor
+
+                for k_ld in _cutlass.range_constexpr(4):
+                    loc_i = _cutlass.Int32(k_ld * 256) + tidx
+                    val_g = _cutlass.Int32(0)
+                    if loc_i < chunk_e:
+                        val_g = mGroupSizes[base_e + loc_i]
+                        if val_g < _cutlass.Int32(0):
+                            val_g = _cutlass.Int32(0)
+                        if val_g > rem_m:
+                            val_g = rem_m
+                    s_g_eff[loc_i] = val_g
+                _cute.arch.sync_threads()
+
+                v0 = s_g_eff[t4]
+                v1 = s_g_eff[t4 + _cutlass.Int32(1)]
+                v2 = s_g_eff[t4 + _cutlass.Int32(2)]
+                v3 = s_g_eff[t4 + _cutlass.Int32(3)]
+                p1 = v0
+                r1 = rem_m - p1
+                c1 = v1
+                if c1 > r1:
+                    c1 = r1
+                p2 = p1 + c1
+                r2 = rem_m - p2
+                c2 = v2
+                if c2 > r2:
+                    c2 = r2
+                p3 = p2 + c2
+                r3 = rem_m - p3
+                c3 = v3
+                if c3 > r3:
+                    c3 = r3
+                t_sum = p3 + c3
+                s_scan_a[tidx] = t_sum
+                _cute.arch.sync_threads()
+
+                for bit in _cutlass.range_constexpr(8):
+                    offset = 1 << bit
+                    if _cutlass.const_expr((bit & 1) == 0):
+                        val = s_scan_a[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            other = s_scan_a[tidx - _cutlass.Int32(offset)]
+                            room = rem_m - other
+                            if val > room:
+                                val = room
+                            val = other + val
+                        s_scan_b[tidx] = val
+                    else:
+                        val = s_scan_b[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            other = s_scan_b[tidx - _cutlass.Int32(offset)]
+                            room = rem_m - other
+                            if val > room:
+                                val = room
+                            val = other + val
+                        s_scan_a[tidx] = val
+                    _cute.arch.sync_threads()
+
+                chunk_rows = s_scan_a[255]
+                blk_base = _cutlass.Int32(0)
+                if tidx > _cutlass.Int32(0):
+                    blk_base = s_scan_a[tidx - _cutlass.Int32(1)]
+                s0 = blk_base
+                rm0 = rem_m - blk_base
+                d1 = p1
+                if d1 > rm0:
+                    d1 = rm0
+                s1 = blk_base + d1
+                d2 = p2
+                if d2 > rm0:
+                    d2 = rm0
+                s2 = blk_base + d2
+                d3 = p3
+                if d3 > rm0:
+                    d3 = rm0
+                s3 = blk_base + d3
+                d4 = t_sum
+                if d4 > rm0:
+                    d4 = rm0
+                s4 = blk_base + d4
+
+                g0 = s1 - s0
+                g1 = s2 - s1
+                g2 = s3 - s2
+                g3 = s4 - s3
+                s_row_start[t4] = row_cursor + s0
+                s_row_start[t4 + _cutlass.Int32(1)] = row_cursor + s1
+                s_row_start[t4 + _cutlass.Int32(2)] = row_cursor + s2
+                s_row_start[t4 + _cutlass.Int32(3)] = row_cursor + s3
+                s_g_eff[t4] = g0
+                s_g_eff[t4 + _cutlass.Int32(1)] = g1
+                s_g_eff[t4 + _cutlass.Int32(2)] = g2
+                s_g_eff[t4 + _cutlass.Int32(3)] = g3
+
+                if _cutlass.const_expr(bm_is_pow2):
+                    n0 = (g0 + bm_m1) >> _cutlass.Int32(bm_shift)
+                    n1 = (g1 + bm_m1) >> _cutlass.Int32(bm_shift)
+                    n2 = (g2 + bm_m1) >> _cutlass.Int32(bm_shift)
+                    n3 = (g3 + bm_m1) >> _cutlass.Int32(bm_shift)
+                else:
+                    n0 = (g0 + bm_m1) // bm_i32
+                    n1 = (g1 + bm_m1) // bm_i32
+                    n2 = (g2 + bm_m1) // bm_i32
+                    n3 = (g3 + bm_m1) // bm_i32
+
+                _cute.arch.sync_threads()
+                s_scan_a[tidx] = n0 + n1 + n2 + n3
+                _cute.arch.sync_threads()
+
+                for bit in _cutlass.range_constexpr(8):
+                    offset = 1 << bit
+                    if _cutlass.const_expr((bit & 1) == 0):
+                        val = s_scan_a[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            val = s_scan_a[tidx - _cutlass.Int32(offset)] + val
+                        s_scan_b[tidx] = val
+                    else:
+                        val = s_scan_b[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            val = s_scan_b[tidx - _cutlass.Int32(offset)] + val
+                        s_scan_a[tidx] = val
+                    _cute.arch.sync_threads()
+
+                chunk_tiles = s_scan_a[255]
+                mt_base = _cutlass.Int32(0)
+                if tidx > _cutlass.Int32(0):
+                    mt_base = s_scan_a[tidx - _cutlass.Int32(1)]
+                s_tile_start[t4] = mt_base
+                s_tile_start[t4 + _cutlass.Int32(1)] = mt_base + n0
+                s_tile_start[t4 + _cutlass.Int32(2)] = mt_base + n0 + n1
+                s_tile_start[t4 + _cutlass.Int32(3)] = mt_base + n0 + n1 + n2
+                if tidx == _cutlass.Int32(255):
+                    s_tile_start[1024] = chunk_tiles
+                _cute.arch.sync_threads()
+
+                t_iters = (chunk_tiles + _cutlass.Int32(255)) >> _cutlass.Int32(8)
+                for it in _cutlass.range(0, t_iters):
+                    t = (it << _cutlass.Int32(8)) + tidx
+                    if t < chunk_tiles:
+                        lo = _cutlass.Int32(0)
+                        hi = chunk_e - _cutlass.Int32(1)
+                        if _cutlass.const_expr(bs_steps > 0):
+                            for _bs in _cutlass.range_constexpr(bs_steps):
+                                mid = (lo + hi) >> _cutlass.Int32(1)
+                                if s_tile_start[mid + _cutlass.Int32(1)] <= t:
+                                    lo = mid + _cutlass.Int32(1)
+                                else:
+                                    hi = mid
+                        loc_e = lo
+                        e_tile_start = s_tile_start[loc_e]
+                        n_mt = s_tile_start[loc_e + _cutlass.Int32(1)] - e_tile_start
+                        g_eff = s_g_eff[loc_e]
+                        mt = t - e_tile_start
+                        if _cutlass.const_expr(bm_is_pow2):
+                            off = mt << _cutlass.Int32(bm_shift)
+                        else:
                             off = mt * bm_i32
-                            cnt = g - off
-                            if cnt > bm_i32:
-                                cnt = bm_i32
-                            mTileGroup[tile_idx + mt] = e
-                            mTileRowStart[tile_idx + mt] = row_cursor + off
-                            mTileRowCount[tile_idx + mt] = cnt
+                        cnt = g_eff - off
+                        if cnt > bm_i32:
+                            cnt = bm_i32
+                        t_global = tile_cursor + t
+                        mTileGroup[t_global] = base_e + loc_e
+                        mTileRowStart[t_global] = s_row_start[loc_e] + off
+                        mTileRowCount[t_global] = cnt
 
-                    exp_work = n_mt * num_n_tiles
-                    w_iters = (exp_work + _cutlass.Int32(127)) // _cutlass.Int32(128)
-                    for it in _cutlass.range(0, w_iters):
-                        w_loc = it * _cutlass.Int32(128) + tidx
-                        if w_loc < exp_work:
-                            p_idx = w_loc // panel_work
+                        if _cutlass.const_expr(panel_is_pow2):
+                            p_idx = mt >> _cutlass.Int32(panel_shift)
+                            p_start = p_idx << _cutlass.Int32(panel_shift)
+                        else:
+                            p_idx = mt // panel_m_i32
                             p_start = p_idx * panel_m_i32
-                            p_m = n_mt - p_start
-                            if p_m > panel_m_i32:
-                                p_m = panel_m_i32
-                            rem = w_loc - p_idx * panel_work
-                            nt = rem // p_m
-                            mt = p_start + (rem - nt * p_m)
-                            mWorkPack[work_cursor + w_loc] = ((tile_idx + mt) << _cutlass.Int32(12)) | nt
+                        p_m = n_mt - p_start
+                        if p_m > panel_m_i32:
+                            p_m = panel_m_i32
+                        mt_in_panel = mt - p_start
+                        w_base = (tile_cursor + e_tile_start) * num_n_tiles + p_idx * panel_work + mt_in_panel
+                        t_shifted = t_global << _cutlass.Int32(12)
+                        for nt in _cutlass.range(0, num_n_tiles):
+                            mWorkPack[w_base + nt * p_m] = t_shifted | nt
 
-                    tile_idx = tile_idx + n_mt
-                    work_cursor = work_cursor + exp_work
-                    row_cursor = row_cursor + g
+                row_cursor = row_cursor + chunk_rows
+                tile_cursor = tile_cursor + chunk_tiles
+                _cute.arch.sync_threads()
 
             if tidx == _cutlass.Int32(0):
-                mMeta[0] = tile_idx
+                mMeta[0] = tile_cursor
                 mMeta[1] = row_cursor
                 mMeta[2] = _cutlass.Int32(0)
-                mMeta[3] = work_cursor
+                mMeta[3] = tile_cursor * num_n_tiles
 
         @_cute.kernel
         def persistent_kernel(
@@ -1891,7 +2053,7 @@ if _HAS_CUTLASS_SM100:
                 mMeta,
                 mA.shape[0],
                 num_n_tiles_dyn,
-            ).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
 
             self.persistent_kernel(
                 tiled_mma_zero,
@@ -2003,47 +2165,280 @@ if _HAS_CUTLASS_SM100:
             num_n_tiles: _cutlass.Int32,
         ):
             tidx, _, _ = _cute.arch.thread_idx()
+            warp_idx = tidx >> _cutlass.Int32(5)
+            lane_id = tidx & _cutlass.Int32(31)
             num_e = mGroupSizes.shape[0]
-            row_cursor = _cutlass.Int32(0)
-            work_cursor = _cutlass.Int32(0)
+            num_e_i32 = _cutlass.Int32(num_e)
             exp_work = num_m_tiles * num_n_tiles
             panel_m_i32 = _cutlass.Int32(self.panel_m)
             panel_work = panel_m_i32 * num_n_tiles
-            w_iters = (exp_work + _cutlass.Int32(127)) // _cutlass.Int32(128)
+            panel_is_pow2 = (self.panel_m & (self.panel_m - 1)) == 0
+            panel_shift = self.panel_m.bit_length() - 1
 
-            for e in _cutlass.range(0, num_e):
-                g = mGroupSizes[e]
-                if g < _cutlass.Int32(0):
-                    g = _cutlass.Int32(0)
-                rem_global = m_rows - row_cursor
-                if g > rem_global:
-                    g = rem_global
-                if tidx == _cutlass.Int32(0):
-                    mGroupStarts[e] = row_cursor
-                    mGroupSizesEff[e] = g
-                row_cursor = row_cursor + g
+            if _cutlass.const_expr(isinstance(num_e, int) and num_e <= 1024):
+                sort_n = _next_pow2(num_e)
+                log2_sort_n = sort_n.bit_length() - 1
+                num_chunks = _cutlass.Int32(1)
+            else:
+                sort_n = 1024
+                log2_sort_n = 10
+                num_chunks = (num_e_i32 + _cutlass.Int32(1023)) >> _cutlass.Int32(10)
 
-                for it in _cutlass.range(0, w_iters):
-                    w_loc = it * _cutlass.Int32(128) + tidx
-                    if w_loc < exp_work:
-                        p_idx = w_loc // panel_work
-                        p_start = p_idx * panel_m_i32
+            smem = _cu_utils.SmemAllocator()
+            s_key = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1024,)), byte_alignment=16)
+            s_val = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1024,)), byte_alignment=16)
+            s_scan_a = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((256,)), byte_alignment=16)
+            s_scan_b = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((256,)), byte_alignment=16)
+            s_mn = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((2048,)), byte_alignment=16)
+
+            if exp_work <= _cutlass.Int32(2048):
+                mt_iters = (num_m_tiles + _cutlass.Int32(7)) >> _cutlass.Int32(3)
+                nt_iters = (num_n_tiles + _cutlass.Int32(31)) >> _cutlass.Int32(5)
+                for mt_it in _cutlass.range(0, mt_iters):
+                    mt = (mt_it << _cutlass.Int32(3)) + warp_idx
+                    if mt < num_m_tiles:
+                        if _cutlass.const_expr(panel_is_pow2):
+                            p_idx = mt >> _cutlass.Int32(panel_shift)
+                            p_start = p_idx << _cutlass.Int32(panel_shift)
+                        else:
+                            p_idx = mt // panel_m_i32
+                            p_start = p_idx * panel_m_i32
                         p_m = num_m_tiles - p_start
                         if p_m > panel_m_i32:
                             p_m = panel_m_i32
-                        rem = w_loc - p_idx * panel_work
-                        nt = rem // p_m
-                        mt = p_start + (rem - nt * p_m)
-                        mWorkExpert[work_cursor + w_loc] = e
-                        mWorkMN[work_cursor + w_loc] = (mt << _cutlass.Int32(12)) | nt
+                        mt_in_panel = mt - p_start
+                        w_base = p_idx * panel_work + mt_in_panel
+                        mt_shifted = mt << _cutlass.Int32(12)
+                        for nt_it in _cutlass.range(0, nt_iters):
+                            nt = (nt_it << _cutlass.Int32(5)) + lane_id
+                            if nt < num_n_tiles:
+                                s_mn[w_base + nt * p_m] = mt_shifted | nt
+            _cute.arch.sync_threads()
 
-                work_cursor = work_cursor + exp_work
+            row_cursor = _cutlass.Int32(0)
+
+            t4 = tidx << _cutlass.Int32(2)
+            for chunk_idx in _cutlass.range(0, num_chunks):
+                base_e = chunk_idx << _cutlass.Int32(10)
+                chunk_e = num_e_i32 - base_e
+                if chunk_e > _cutlass.Int32(1024):
+                    chunk_e = _cutlass.Int32(1024)
+                rem_m = m_rows - row_cursor
+
+                for k_ld in _cutlass.range_constexpr(4):
+                    loc_i = _cutlass.Int32(k_ld * 256) + tidx
+                    val_g = _cutlass.Int32(0)
+                    if loc_i < chunk_e:
+                        val_g = mGroupSizes[base_e + loc_i]
+                        if val_g < _cutlass.Int32(0):
+                            val_g = _cutlass.Int32(0)
+                        if val_g > rem_m:
+                            val_g = rem_m
+                    s_key[loc_i] = val_g
+                _cute.arch.sync_threads()
+
+                v0 = s_key[t4]
+                v1 = s_key[t4 + _cutlass.Int32(1)]
+                v2 = s_key[t4 + _cutlass.Int32(2)]
+                v3 = s_key[t4 + _cutlass.Int32(3)]
+                p1 = v0
+                r1 = rem_m - p1
+                c1 = v1
+                if c1 > r1:
+                    c1 = r1
+                p2 = p1 + c1
+                r2 = rem_m - p2
+                c2 = v2
+                if c2 > r2:
+                    c2 = r2
+                p3 = p2 + c2
+                r3 = rem_m - p3
+                c3 = v3
+                if c3 > r3:
+                    c3 = r3
+                t_sum = p3 + c3
+                s_scan_a[tidx] = t_sum
+                _cute.arch.sync_threads()
+
+                for bit in _cutlass.range_constexpr(8):
+                    offset = 1 << bit
+                    if _cutlass.const_expr((bit & 1) == 0):
+                        val = s_scan_a[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            other = s_scan_a[tidx - _cutlass.Int32(offset)]
+                            room = rem_m - other
+                            if val > room:
+                                val = room
+                            val = other + val
+                        s_scan_b[tidx] = val
+                    else:
+                        val = s_scan_b[tidx]
+                        if tidx >= _cutlass.Int32(offset):
+                            other = s_scan_b[tidx - _cutlass.Int32(offset)]
+                            room = rem_m - other
+                            if val > room:
+                                val = room
+                            val = other + val
+                        s_scan_a[tidx] = val
+                    _cute.arch.sync_threads()
+
+                chunk_rows = s_scan_a[255]
+                blk_base = _cutlass.Int32(0)
+                if tidx > _cutlass.Int32(0):
+                    blk_base = s_scan_a[tidx - _cutlass.Int32(1)]
+                s0 = blk_base
+                rm0 = rem_m - blk_base
+                d1 = p1
+                if d1 > rm0:
+                    d1 = rm0
+                s1 = blk_base + d1
+                d2 = p2
+                if d2 > rm0:
+                    d2 = rm0
+                s2 = blk_base + d2
+                d3 = p3
+                if d3 > rm0:
+                    d3 = rm0
+                s3 = blk_base + d3
+                d4 = t_sum
+                if d4 > rm0:
+                    d4 = rm0
+                s4 = blk_base + d4
+
+                g0 = s1 - s0
+                g1 = s2 - s1
+                g2 = s3 - s2
+                g3 = s4 - s3
+
+                loc0 = t4
+                if loc0 < chunk_e:
+                    mGroupStarts[base_e + loc0] = row_cursor + s0
+                    mGroupSizesEff[base_e + loc0] = g0
+                    s_key[loc0] = g0
+                else:
+                    s_key[loc0] = _cutlass.Int32(-1)
+                s_val[loc0] = base_e + loc0
+
+                loc1 = t4 + _cutlass.Int32(1)
+                if loc1 < chunk_e:
+                    mGroupStarts[base_e + loc1] = row_cursor + s1
+                    mGroupSizesEff[base_e + loc1] = g1
+                    s_key[loc1] = g1
+                else:
+                    s_key[loc1] = _cutlass.Int32(-1)
+                s_val[loc1] = base_e + loc1
+
+                loc2 = t4 + _cutlass.Int32(2)
+                if loc2 < chunk_e:
+                    mGroupStarts[base_e + loc2] = row_cursor + s2
+                    mGroupSizesEff[base_e + loc2] = g2
+                    s_key[loc2] = g2
+                else:
+                    s_key[loc2] = _cutlass.Int32(-1)
+                s_val[loc2] = base_e + loc2
+
+                loc3 = t4 + _cutlass.Int32(3)
+                if loc3 < chunk_e:
+                    mGroupStarts[base_e + loc3] = row_cursor + s3
+                    mGroupSizesEff[base_e + loc3] = g3
+                    s_key[loc3] = g3
+                else:
+                    s_key[loc3] = _cutlass.Int32(-1)
+                s_val[loc3] = base_e + loc3
+                _cute.arch.sync_threads()
+
+                if _cutlass.const_expr(log2_sort_n > 0):
+                    half_n = sort_n // 2
+                    pair_iters = (half_n + 255) // 256
+                    for k_bit in _cutlass.range_constexpr(0, log2_sort_n):
+                        k_size = 2 << k_bit
+                        for j_rev in _cutlass.range_constexpr(0, k_bit + 1):
+                            j_bit = k_bit - j_rev
+                            j_dist = 1 << j_bit
+                            low_mask = j_dist - 1
+                            for p_it in _cutlass.range_constexpr(0, pair_iters):
+                                p = _cutlass.Int32(p_it * 256) + tidx
+                                if p < _cutlass.Int32(half_n):
+                                    i_lo = ((p >> _cutlass.Int32(j_bit)) << _cutlass.Int32(j_bit + 1)) | (
+                                        p & _cutlass.Int32(low_mask)
+                                    )
+                                    i_hi = i_lo | _cutlass.Int32(j_dist)
+                                    ka = s_key[i_lo]
+                                    kb = s_key[i_hi]
+                                    va = s_val[i_lo]
+                                    vb = s_val[i_hi]
+                                    do_swap = _cutlass.Int32(0)
+                                    if _cutlass.const_expr(k_size == sort_n):
+                                        if kb > ka:
+                                            do_swap = _cutlass.Int32(1)
+                                        if (kb == ka) & (vb < va):
+                                            do_swap = _cutlass.Int32(1)
+                                    else:
+                                        if (i_lo & _cutlass.Int32(k_size)) == _cutlass.Int32(0):
+                                            if kb > ka:
+                                                do_swap = _cutlass.Int32(1)
+                                            if (kb == ka) & (vb < va):
+                                                do_swap = _cutlass.Int32(1)
+                                        else:
+                                            if ka > kb:
+                                                do_swap = _cutlass.Int32(1)
+                                            if (ka == kb) & (va < vb):
+                                                do_swap = _cutlass.Int32(1)
+                                    if do_swap != _cutlass.Int32(0):
+                                        s_key[i_lo] = kb
+                                        s_key[i_hi] = ka
+                                        s_val[i_lo] = vb
+                                        s_val[i_hi] = va
+                            _cute.arch.sync_threads()
+
+                rank_iters = (chunk_e + _cutlass.Int32(7)) >> _cutlass.Int32(3)
+                if exp_work <= _cutlass.Int32(2048):
+                    w_warp_iters = (exp_work + _cutlass.Int32(31)) >> _cutlass.Int32(5)
+                    for r_it in _cutlass.range(0, rank_iters):
+                        r_loc = (r_it << _cutlass.Int32(3)) + warp_idx
+                        if r_loc < chunk_e:
+                            e_sorted = s_val[r_loc]
+                            w_out_base = (base_e + r_loc) * exp_work
+                            for w_it in _cutlass.range(0, w_warp_iters):
+                                w_loc = (w_it << _cutlass.Int32(5)) + lane_id
+                                if w_loc < exp_work:
+                                    mWorkExpert[w_out_base + w_loc] = e_sorted
+                                    mWorkMN[w_out_base + w_loc] = s_mn[w_loc]
+                else:
+                    nt_iters_fb = (num_n_tiles + _cutlass.Int32(31)) >> _cutlass.Int32(5)
+                    for r_it in _cutlass.range(0, rank_iters):
+                        r_loc = (r_it << _cutlass.Int32(3)) + warp_idx
+                        if r_loc < chunk_e:
+                            e_sorted = s_val[r_loc]
+                            w_out_base = (base_e + r_loc) * exp_work
+                            for mt in _cutlass.range(0, num_m_tiles):
+                                if _cutlass.const_expr(panel_is_pow2):
+                                    p_idx = mt >> _cutlass.Int32(panel_shift)
+                                    p_start = p_idx << _cutlass.Int32(panel_shift)
+                                else:
+                                    p_idx = mt // panel_m_i32
+                                    p_start = p_idx * panel_m_i32
+                                p_m = num_m_tiles - p_start
+                                if p_m > panel_m_i32:
+                                    p_m = panel_m_i32
+                                mt_in_panel = mt - p_start
+                                w_base = w_out_base + p_idx * panel_work + mt_in_panel
+                                mt_shifted = mt << _cutlass.Int32(12)
+                                for nt_it in _cutlass.range(0, nt_iters_fb):
+                                    nt = (nt_it << _cutlass.Int32(5)) + lane_id
+                                    if nt < num_n_tiles:
+                                        w_pos = w_base + nt * p_m
+                                        mWorkExpert[w_pos] = e_sorted
+                                        mWorkMN[w_pos] = mt_shifted | nt
+
+                row_cursor = row_cursor + chunk_rows
+                _cute.arch.sync_threads()
 
             if tidx == _cutlass.Int32(0):
-                mMeta[0] = num_e
+                mMeta[0] = num_e_i32
                 mMeta[1] = row_cursor
                 mMeta[2] = _cutlass.Int32(0)
-                mMeta[3] = work_cursor
+                mMeta[3] = num_e_i32 * exp_work
 
         @_cute.kernel
         def persistent_kernel(
@@ -2134,7 +2529,7 @@ if _HAS_CUTLASS_SM100:
                     _mbar_init_cnt(tail_ready_u32 + _cutlass.Uint32(s_i * 8), _cutlass.Uint32(1))
                 if _cutlass.const_expr(self.is_two_cta):
                     _mbar_init_cnt(tail_wake_u32, _cutlass.Uint32(1))
-                    _mbar_init_cnt(tail_done_u32, _cutlass.Uint32(2))
+                    _mbar_init_cnt(tail_done_u32, _cutlass.Uint32(1))
                 if _cutlass.const_expr(self.dynamic_sched):
                     empty_cnt_u32 = _cutlass.Uint32(self.empty_cnt_host)
                     for s_i in _cutlass.range_constexpr(self.sched_stages):
@@ -2517,11 +2912,13 @@ if _HAS_CUTLASS_SM100:
                                     s_active = _cutlass.Int32(0)
 
                 elif warp_idx == 7:
-                    ab_tail = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, self.num_ab_stages)
+                    ab_mod = _cutlass.Int32(0)
                     sA_base_u32 = _cutlass.Uint32(sA.iterator.toint())
                     sB_base_u32 = _cutlass.Uint32(sB.iterator.toint())
                     w7_tail_seq = _cutlass.Int32(0)
                     tail_phase = _cutlass.Uint32(0)
+                    ab_stages_pow2 = (self.num_ab_stages & (self.num_ab_stages - 1)) == 0
+                    two_s_const = self.num_ab_stages * 2
 
                     if _cutlass.const_expr(self.dynamic_sched):
                         step_7 = _cutlass.Int32(0)
@@ -2547,11 +2944,19 @@ if _HAS_CUTLASS_SM100:
                                 if g_size > _cutlass.Int32(0):
                                     num_full = g_size >> _cutlass.Int32(6)
                                     rem = g_size & _cutlass.Int32(63)
-                                    for _k_skip in _cutlass.range(0, num_full):
-                                        ab_tail.advance()
+                                    ab_tot = ab_mod + num_full
+                                    if _cutlass.const_expr(ab_stages_pow2):
+                                        ab_mod = ab_tot & _cutlass.Int32(two_s_const - 1)
+                                    else:
+                                        two_s_i32 = _cutlass.Int32(two_s_const)
+                                        ab_mod = ab_tot - (ab_tot // two_s_i32) * two_s_i32
 
                                     if rem > _cutlass.Int32(0):
-                                        ab_idx = ab_tail.index
+                                        ab_idx = ab_mod
+                                        ab_phase = _cutlass.Int32(0)
+                                        if ab_idx >= _cutlass.Int32(self.num_ab_stages):
+                                            ab_idx = ab_idx - _cutlass.Int32(self.num_ab_stages)
+                                            ab_phase = _cutlass.Int32(1)
                                         t_slot = w7_tail_seq & _cutlass.Int32(7)
                                         t_phase = (w7_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
 
@@ -2559,7 +2964,10 @@ if _HAS_CUTLASS_SM100:
                                             _mbar_wait_drhs_tiss_d(
                                                 tail_issued_u32 + _cutlass.Uint32(t_slot * 8), _cutlass.Uint32(t_phase)
                                             )
-                                            pipe_ab.consumer_wait(ab_tail)
+                                            ab_tail_state = _cu_pipe.PipelineState(
+                                                self.num_ab_stages, _cutlass.Int32(0), ab_idx, ab_phase
+                                            )
+                                            pipe_ab.consumer_wait(ab_tail_state)
                                             if _cutlass.const_expr(self.is_two_cta):
                                                 if lane_id == _cutlass.Int32(0):
                                                     _mbar_arrive_peer1_release(tail_wake_u32)
@@ -2648,8 +3056,6 @@ if _HAS_CUTLASS_SM100:
 
                                         if _cutlass.const_expr(self.is_two_cta):
                                             if is_leader_cta:
-                                                if lane_id == _cutlass.Int32(0):
-                                                    _mbar_arrive_local_release_cluster(tail_done_u32)
                                                 _mbar_wait_drhs_tdone_d(tail_done_u32, tail_phase)
                                                 if lane_id == _cutlass.Int32(0):
                                                     _mbar_arrive_local_release_cta(
@@ -2666,7 +3072,9 @@ if _HAS_CUTLASS_SM100:
                                                 )
 
                                         w7_tail_seq = w7_tail_seq + _cutlass.Int32(1)
-                                        ab_tail.advance()
+                                        ab_mod = ab_mod + _cutlass.Int32(1)
+                                        if ab_mod == _cutlass.Int32(two_s_const):
+                                            ab_mod = _cutlass.Int32(0)
                     else:
                         for step in _cutlass.range(0, num_local_tiles):
                             work_idx_7 = cluster_id + step * num_clusters_i32
@@ -2675,11 +3083,19 @@ if _HAS_CUTLASS_SM100:
                             if g_size > _cutlass.Int32(0):
                                 num_full = g_size >> _cutlass.Int32(6)
                                 rem = g_size & _cutlass.Int32(63)
-                                for _k_skip in _cutlass.range(0, num_full):
-                                    ab_tail.advance()
+                                ab_tot = ab_mod + num_full
+                                if _cutlass.const_expr(ab_stages_pow2):
+                                    ab_mod = ab_tot & _cutlass.Int32(two_s_const - 1)
+                                else:
+                                    two_s_i32 = _cutlass.Int32(two_s_const)
+                                    ab_mod = ab_tot - (ab_tot // two_s_i32) * two_s_i32
 
                                 if rem > _cutlass.Int32(0):
-                                    ab_idx = ab_tail.index
+                                    ab_idx = ab_mod
+                                    ab_phase = _cutlass.Int32(0)
+                                    if ab_idx >= _cutlass.Int32(self.num_ab_stages):
+                                        ab_idx = ab_idx - _cutlass.Int32(self.num_ab_stages)
+                                        ab_phase = _cutlass.Int32(1)
                                     t_slot = w7_tail_seq & _cutlass.Int32(7)
                                     t_phase = (w7_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
 
@@ -2687,7 +3103,10 @@ if _HAS_CUTLASS_SM100:
                                         _mbar_wait_drhs_tiss_s(
                                             tail_issued_u32 + _cutlass.Uint32(t_slot * 8), _cutlass.Uint32(t_phase)
                                         )
-                                        pipe_ab.consumer_wait(ab_tail)
+                                        ab_tail_state = _cu_pipe.PipelineState(
+                                            self.num_ab_stages, _cutlass.Int32(0), ab_idx, ab_phase
+                                        )
+                                        pipe_ab.consumer_wait(ab_tail_state)
                                         if _cutlass.const_expr(self.is_two_cta):
                                             if lane_id == _cutlass.Int32(0):
                                                 _mbar_arrive_peer1_release(tail_wake_u32)
@@ -2776,8 +3195,6 @@ if _HAS_CUTLASS_SM100:
 
                                     if _cutlass.const_expr(self.is_two_cta):
                                         if is_leader_cta:
-                                            if lane_id == _cutlass.Int32(0):
-                                                _mbar_arrive_local_release_cluster(tail_done_u32)
                                             _mbar_wait_drhs_tdone_s(tail_done_u32, tail_phase)
                                             if lane_id == _cutlass.Int32(0):
                                                 _mbar_arrive_local_release_cta(
@@ -2792,7 +3209,9 @@ if _HAS_CUTLASS_SM100:
                                             _mbar_arrive_local_release_cta(tail_ready_u32 + _cutlass.Uint32(t_slot * 8))
 
                                     w7_tail_seq = w7_tail_seq + _cutlass.Int32(1)
-                                    ab_tail.advance()
+                                    ab_mod = ab_mod + _cutlass.Int32(1)
+                                    if ab_mod == _cutlass.Int32(two_s_const):
+                                        ab_mod = _cutlass.Int32(0)
 
             else:
                 if _cutlass.const_expr(_REG_INC is not None):
@@ -3155,7 +3574,7 @@ if _HAS_CUTLASS_SM100:
                 mX.shape[0],
                 num_m_tiles_dyn,
                 num_n_tiles_dyn,
-            ).launch(grid=(1, 1, 1), block=(128, 1, 1), stream=stream)
+            ).launch(grid=(1, 1, 1), block=(256, 1, 1), stream=stream)
 
             self.persistent_kernel(
                 tiled_mma_zero,

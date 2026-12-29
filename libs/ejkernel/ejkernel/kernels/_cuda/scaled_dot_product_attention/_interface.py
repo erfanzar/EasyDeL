@@ -417,8 +417,6 @@ def _is_cudnn_eligible(
     causal: bool = False,
 ) -> bool:
     """Return True when ``jax.nn.dot_product_attention(implementation='cudnn')`` supports the call."""
-    from ejkernel.callib._tilelang_ffi import get_gpu_compute_capability
-
     if query.dtype not in (jnp.bfloat16, jnp.float16):
         return False
     if key.dtype != query.dtype or value.dtype != query.dtype:
@@ -430,9 +428,10 @@ def _is_cudnn_eligible(
     head_dim = int(query.shape[-1])
     if head_dim != int(key.shape[-1]) or head_dim != int(value.shape[-1]):
         return False
-    cc = get_gpu_compute_capability()
-    max_cudnn_hd = 256 if (cc is not None and cc >= 90) else 128
-    if head_dim <= 0 or head_dim > max_cudnn_hd or head_dim % 8 != 0:
+    # JAX 0.11.x XLA cuDNN FlashAttention backward rejects hidden_dim > 128 even on Hopper/Blackwell
+    # (cuda_dnn.cc: "Num hidden_dim should be less than or equal to 128"). Cap to 128 so head_dim=256
+    # models (e.g. Qwen3.5-MoE) route cleanly to O(N) TileLang/Triton FlashAttention instead of crashing.
+    if head_dim <= 0 or head_dim > 128 or head_dim % 8 != 0:
         return False
     num_q_heads = int(query.shape[2])
     num_kv_heads = int(key.shape[2])
@@ -593,6 +592,45 @@ def scaled_dot_product_attention(
             value,
             softmax_scale=softmax_scale,
         )
+    if not use_cudnn and (
+        query.dtype in (jnp.bfloat16, jnp.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and query.ndim == 4
+        and key.ndim == 4
+        and value.ndim == 4
+        and int(query.shape[0]) > 0
+        and int(query.shape[1]) > 0
+        and int(key.shape[1]) > 0
+        and int(query.shape[-1]) == int(key.shape[-1]) == int(value.shape[-1])
+        and int(query.shape[-1]) > 128
+        and attention_mask is None
+        and cum_seqlens_q is None
+        and cum_seqlens_k is None
+    ):
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        flash_impl = None
+        if has_tilelang_ffi_support():
+            try:
+                flash_impl = kernel_registry.get("flash_attention", platform=Platform.TILELANG, backend=Backend.GPU)
+            except ValueError:
+                flash_impl = None
+        if flash_impl is None:
+            try:
+                flash_impl = kernel_registry.get("flash_attention", platform=Platform.TRITON, backend=Backend.GPU)
+            except ValueError:
+                flash_impl = None
+        if flash_impl is not None:
+            return flash_impl(
+                query=query,
+                key=key,
+                value=value,
+                bias=bias,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                sliding_window=sliding_window,
+            )
     return jax.nn.dot_product_attention(
         query=query,
         key=key,
