@@ -51,9 +51,11 @@ from spectrax import nn
 from easydel.infra.sequence_packing import (
     causal_depthwise_conv1d_sp,
     normalize_packed_segment_ids,
+    resolve_sp_halo_context,
     segmented_depthwise_causal_conv1d,
 )
 from easydel.layers.norms import lowfloats
+from easydel.utils.helpers import check_bool_flag
 
 
 def shift_conv_state_left(
@@ -135,6 +137,8 @@ def apply_conv_with_state(
     reuse_partial_state: bool = False,
     segment_ids: Array | None = None,
     sp_axis: str = "sp",
+    fused_mesh: tp.Any = None,
+    fused_batch_axis: tp.Any = None,
 ) -> tuple[
     Float[Array, "batch seq_len dim"],
     Float[Array, "batch dim d_conv"] | None,
@@ -244,19 +248,58 @@ def apply_conv_with_state(
         bias_value = None if bias is None else bias.value
         conv_dtype = getattr(conv_layer, "dtype", None) or jnp.promote_types(x.dtype, weight.dtype)
         prefix = conv_state[:, :, 1:].transpose(0, 2, 1) if has_prefix and conv_state is not None else None
-        output = causal_depthwise_conv1d_sp(
-            x,
-            weight,
-            seq_dim=1,
-            bias=bias_value,
-            prefix=prefix,
-            compute_dtype=conv_dtype,
-            accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
-            output_dtype=output_dtype,
-            sp_axis=sp_axis,
-        )
-        if activation is not None:
-            output = activation(output).astype(output_dtype)
+        _, active_sp, _, _ = resolve_sp_halo_context(x, seq_len, d_conv - 1, seq_dim=1, sp_axis=sp_axis)
+        act_name = "silu" if activation is jax.nn.silu else (None if activation is None else "unsupported")
+        if (
+            jax.default_backend() == "gpu"
+            and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and active_sp is None
+            and prefix is None
+            and act_name != "unsupported"
+            and x.dtype in (jnp.bfloat16, jnp.float16, jnp.float32)
+        ):
+            from ejkernel.modules import causal_conv1d as _ejkernel_causal_conv1d
+            from jax.sharding import PartitionSpec
+
+            kernel_2d = weight[:, 0, :].T
+            conv_mesh = conv_in_specs = conv_out_specs = None
+            ambient = jax.sharding.get_abstract_mesh()
+            if (ambient.empty or not ambient.manual_axes) and fused_mesh is not None and fused_batch_axis is not None:
+                conv_mesh = fused_mesh
+                conv_in_specs = (
+                    PartitionSpec(fused_batch_axis, None, None),
+                    PartitionSpec(None, None),
+                    PartitionSpec(None),
+                    PartitionSpec(fused_batch_axis, None, None),
+                    PartitionSpec(fused_batch_axis, None),
+                )
+                conv_out_specs = PartitionSpec(fused_batch_axis, None, None)
+            output = _ejkernel_causal_conv1d(
+                x,
+                kernel_2d,
+                bias_value,
+                None,
+                None,
+                activation=act_name,
+                return_conv_state=False,
+                mesh=conv_mesh,
+                in_specs=conv_in_specs,
+                out_specs=conv_out_specs,
+            ).astype(output_dtype)
+        else:
+            output = causal_depthwise_conv1d_sp(
+                x,
+                weight,
+                seq_dim=1,
+                bias=bias_value,
+                prefix=prefix,
+                compute_dtype=conv_dtype,
+                accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+                output_dtype=output_dtype,
+                sp_axis=sp_axis,
+            )
+            if activation is not None:
+                output = activation(output).astype(output_dtype)
     else:
         conv_input = (
             jnp.concatenate((conv_state[:, :, 1:].transpose(0, 2, 1).astype(x.dtype), x), axis=1) if has_prefix else x

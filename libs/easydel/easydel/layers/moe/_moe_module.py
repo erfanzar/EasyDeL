@@ -939,6 +939,168 @@ def _try_gpu_dual_gated_gmm(
         return None
 
 
+@partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14))
+def _fused_down_gmm_unpermute(
+    h: jax.Array,
+    wd_kernel: jax.Array,
+    weights: jax.Array,
+    group_sizes: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+) -> jax.Array:
+    """Fuse MoE ``down_proj`` grouped matmul with weighted ``unpermute`` to eliminate remat recomputation.
+
+    Uses the exact inner-product adjoint identity ``<g, h @ W_d> == <g @ W_d^T, h>``
+    in backward so the router-weight gradient ``d(weights)`` is computed directly from
+    the already-needed ``dlhs`` contraction ``u = g @ W_d^T`` and ``h`` (already saved as
+    ``moe_up_fwd``), never reading ``y = h @ W_d`` in backward and eliminating 100% of
+    ``down_proj`` forward recomputation under gradient checkpointing at 0.00 GiB extra HBM.
+    """
+    gmm_kws: dict[str, tp.Any] = {"preferred_element_type": preferred_element_type}
+    if gmm_precision is not None:
+        gmm_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        gmm_kws["platform"] = gmm_platform
+    down_out = grouped_matmul(h, wd_kernel, group_sizes, **gmm_kws)
+    return unpermute(
+        down_out,
+        sorted_selected_experts,
+        weights,
+        batch_size=batch_size,
+        sequence_length=sequence_length,
+        use_custom_sort_vjp=True,
+        row_gather_kernel=row_gather_kernel,
+        weight_modif_fn=output_weights_hook,
+        num_experts_per_tok=num_experts_per_tok,
+        dtype=dtype,
+        inverse_selected_experts=inv_indices,
+    )
+
+
+def _fused_down_gmm_unpermute_fwd(
+    h: jax.Array,
+    wd_kernel: jax.Array,
+    weights: jax.Array,
+    group_sizes: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inv_indices: jax.Array,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+):
+    out = _fused_down_gmm_unpermute(
+        h,
+        wd_kernel,
+        weights,
+        group_sizes,
+        sorted_selected_experts,
+        inv_indices,
+        batch_size,
+        sequence_length,
+        num_experts_per_tok,
+        dtype,
+        preferred_element_type,
+        gmm_precision,
+        gmm_platform,
+        row_gather_kernel,
+        output_weights_hook,
+    )
+    return out, (h, wd_kernel, weights, group_sizes, sorted_selected_experts, inv_indices)
+
+
+def _fused_down_gmm_unpermute_bwd(
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    dout: jax.Array,
+):
+    from ejkernel.modules import grouped_matmul_drhs, moe_row_gather
+
+    from ._communication_utils import row_gather_dispatch_unsupported_reason
+
+    h, wd_kernel, weights, group_sizes, sorted_selected_experts, inv_indices = res
+    tokens = batch_size * sequence_length
+    dout_2d = jnp.reshape(dout, (tokens, -1))
+    w_in = jnp.reshape(weights, (tokens, num_experts_per_tok))
+    if output_weights_hook is not None:
+        w_eff, w_hook_vjp = jax.vjp(output_weights_hook, w_in)
+    else:
+        w_eff, w_hook_vjp = w_in, None
+
+    w_sorted = jnp.take(jnp.ravel(w_eff), sorted_selected_experts, axis=0)
+    tok_idx = (sorted_selected_experts // num_experts_per_tok).astype(jnp.int32)
+    use_gather_kernel = (row_gather_kernel is None or row_gather_kernel) and row_gather_dispatch_unsupported_reason(
+        dout_2d, num_experts_per_tok
+    ) is None
+    if use_gather_kernel:
+        g_sorted, _ = moe_row_gather(dout_2d.astype(dtype), tok_idx, out_dtype=dtype)
+    else:
+        g_sorted = jnp.take(dout_2d, tok_idx, axis=0).astype(dtype)
+
+    gmm_kws: dict[str, tp.Any] = {
+        "preferred_element_type": preferred_element_type,
+        "transpose_rhs": True,
+    }
+    if gmm_precision is not None:
+        gmm_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        gmm_kws["platform"] = gmm_platform
+
+    # Unscaled dlhs u = g_sorted @ W_d^T yields both exact router-weight gradient
+    # <u, h> == <g_sorted, h @ W_d> and exact dh = w_sorted * u without recomputing y.
+    u = grouped_matmul(g_sorted, wd_kernel, group_sizes, **gmm_kws)
+    u_f32 = u.astype(jnp.float32)
+    h_f32 = h.astype(jnp.float32)
+    w_f32 = w_sorted.astype(jnp.float32)
+    dw_sorted = jnp.sum(u_f32 * h_f32, axis=-1)
+    dh = (w_f32[:, None] * u_f32).astype(h.dtype)
+    h_scaled = (w_f32[:, None] * h_f32).astype(h.dtype)
+
+    dwd = grouped_matmul_drhs(
+        h_scaled,
+        g_sorted,
+        group_sizes,
+        num_groups=int(wd_kernel.shape[0]),
+        transpose_rhs=False,
+        preferred_element_type=wd_kernel.dtype,
+        precision=jax.lax.Precision.DEFAULT if gmm_precision is None else gmm_precision,
+        platform=gmm_platform,
+    )
+
+    dw_eff = jnp.take(dw_sorted, inv_indices, axis=0).reshape(tokens, num_experts_per_tok).astype(w_eff.dtype)
+    if w_hook_vjp is not None:
+        (dw_in,) = w_hook_vjp(dw_eff)
+    else:
+        dw_in = dw_eff
+    dw = dw_in.reshape(weights.shape).astype(weights.dtype)
+    return dh, dwd, dw, None, None, None
+
+
+_fused_down_gmm_unpermute.defvjp(_fused_down_gmm_unpermute_fwd, _fused_down_gmm_unpermute_bwd)
+
+
 def _wrap_select_hook_with_scale(
     base_select: Callable[..., tuple[jax.Array, jax.Array]] | None,
     scale: jax.Array | None,
@@ -4747,6 +4909,7 @@ class BaseMoeModule(spx.Module, ABC):
                 unwritten_down_tail: bool = False,
                 explicit_kernels: tuple[jax.Array | None, ...] | None = None,
                 skip_tail_mask: bool = False,
+                return_before_down: bool = False,
             ) -> jax.Array:
                 """Grouped-matmul expert FFN core over expert-sorted rows.
 
@@ -5219,6 +5382,9 @@ class BaseMoeModule(spx.Module, ABC):
                     intermediate_layer = ffn_activation(layer_w0, layer_w1)
                     if not skip_tail_mask:
                         intermediate_layer = _mask_dispatch_tail(intermediate_layer, group_sizes)
+
+                if return_before_down:
+                    return intermediate_layer
 
                 intermediate_output = _expert_gmm(
                     intermediate_layer,
@@ -5812,6 +5978,53 @@ class BaseMoeModule(spx.Module, ABC):
                         global_sorted_experts=selected_experts,
                         use_custom_sort_vjp=True,
                     )
+
+            can_fuse_down_unpermute = (
+                jax.default_backend() == "gpu"
+                and not is_inference_mode()
+                and ep_size == 1
+                and tp_size == 1
+                and not self.config.use_ring_of_experts
+                and post_expert_norm_weight is None
+                and wd_bias is None
+                and quant_rule is None
+                and not use_quantized_ragged_dot
+                and not dense_gmm_tile_fallback
+                and wd_grouped_platform is None
+                and gmm_kws.get("cfg") is None
+                and wd_kernel is not None
+                and not isinstance(wd_kernel, tuple)
+                and wd_kernel.ndim == 3
+            )
+            if can_fuse_down_unpermute:
+                intermediate_layer = _expert_ffn(
+                    x,
+                    group_sizes,
+                    selected_experts,
+                    return_before_down=True,
+                )
+                inv_idx = (
+                    inverse_selected_experts.astype(jnp.int32)
+                    if inverse_selected_experts is not None
+                    else jnp.argsort(sorted_selected_experts).astype(jnp.int32)
+                )
+                return _fused_down_gmm_unpermute(
+                    intermediate_layer,
+                    wd_kernel,
+                    weights,
+                    group_sizes,
+                    sorted_selected_experts,
+                    inv_idx,
+                    batch_size,
+                    sequence_length,
+                    self.num_experts_per_tok,
+                    self.dtype,
+                    gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                    gmm_kws.get("precision"),
+                    gmm_kws.get("platform"),
+                    row_gather_kernel,
+                    output_weights_hook,
+                )
 
             intermediate_output = _expert_ffn(x, group_sizes, selected_experts)
 

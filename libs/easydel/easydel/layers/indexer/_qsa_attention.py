@@ -670,6 +670,7 @@ def qsa_indexer_select(
     # would incorrectly route normal training into packed-QSA paths.
     explicit_packed_segments = (
         mask_info is not None
+        and not getattr(mask_info, "all_valid", False)
         and not getattr(mask_info, "padding_only", False)
         and getattr(mask_info, "_q_segment_ids", None) is not None
     )
@@ -821,6 +822,7 @@ def qsa_indexer_select_block_sparse(
     batch, seq_len = hidden_states.shape[:2]
     explicit_packed_segments = (
         mask_info is not None
+        and not getattr(mask_info, "all_valid", False)
         and not getattr(mask_info, "padding_only", False)
         and getattr(mask_info, "_q_segment_ids", None) is not None
     )

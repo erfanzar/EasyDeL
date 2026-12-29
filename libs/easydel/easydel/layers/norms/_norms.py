@@ -68,10 +68,13 @@ def _ejkernel_rms_norm_ops():
             rms_norm_tilelang_available,
         )
         from ejkernel.modules.operations.rms_norm import (
+            rms_norm as ejkernel_rms_norm,
+        )
+        from ejkernel.modules.operations.rms_norm import (
             rms_norm_gated as ejkernel_rms_norm_gated,
         )
 
-        return ejkernel_rms_norm_gated, rms_norm_tilelang_available, int(TILELANG_MAX_DIM)
+        return ejkernel_rms_norm, ejkernel_rms_norm_gated, rms_norm_tilelang_available, int(TILELANG_MAX_DIM)
     except Exception:
         return None
 
@@ -272,7 +275,9 @@ def _resolve_tilelang_norm_sharding(
             if int(mesh_shape.get(nm, 1)) > 1
         )
     )
-    is_concrete_named = isinstance(x, jax.Array) and isinstance(x_sharding, NamedSharding)
+    is_concrete_named = (
+        isinstance(x, jax.Array) and not isinstance(x, jax.core.Tracer) and isinstance(x_sharding, NamedSharding)
+    )
 
     if isinstance(x_sharding, NamedSharding) and (all_explicit or is_concrete_named):
         active_mesh_size = int(getattr(active_mesh, "size", 1))
@@ -367,7 +372,7 @@ def _try_gpu_tilelang_rms_norm_gated(
     ops = _ejkernel_rms_norm_ops()
     if ops is None:
         return None
-    ejkernel_rms_norm_gated, tl_available, max_dim = ops
+    _ejkernel_rms_norm, ejkernel_rms_norm_gated, tl_available, max_dim = ops
     if not tl_available():
         return None
     if x.ndim < 1 or int(x.size) == 0:
@@ -386,16 +391,6 @@ def _try_gpu_tilelang_rms_norm_gated(
 
     eligible, mesh, x_spec, g_spec, w_spec = _resolve_tilelang_norm_sharding(x, weight=weight, gate=gate)
     if not eligible:
-        return None
-
-    from easydel.utils.inference_mode import is_inference_mode
-
-    in_inference = is_inference_mode()
-    if mesh is not None and not in_inference:
-        # Wrapping a custom_vjp TileLang FFI kernel inside jax.shard_map under
-        # multi-GPU auto-sharded remat training inflates XLA temporary HBM
-        # (+324 GiB on 8x B300 52L 131K). Keep TileLang active on single-GPU /
-        # manual shard_map (mesh is None) and multi-GPU inference only.
         return None
 
     n_rows = int(x.size) // dim
@@ -417,6 +412,76 @@ def _try_gpu_tilelang_rms_norm_gated(
         n_groups=int(n_groups),
         norm_before_gate=bool(norm_before_gate),
         rms_norm=bool(rms_norm),
+        platform="tilelang",
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=x_spec if mesh is not None else None,
+    )
+
+
+def _try_gpu_tilelang_rms_norm(
+    x: Array,
+    weight: Array | None,
+    *,
+    eps: float,
+    scale_offset: float,
+    group_size: int | None,
+    fp32_scale: bool,
+    compute_dtype: DTypeLike,
+    output_dtype: DTypeLike,
+) -> Array | None:
+    """Dispatch ``RMSNorm.forward`` to TileLang GPU when ``local_n_rows >= 4096``, else ``None``."""
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if isinstance(eps, jax.Array) or isinstance(scale_offset, jax.Array):
+        return None
+    ops = _ejkernel_rms_norm_ops()
+    if ops is None:
+        return None
+    ejkernel_rms_norm, _, tl_available, max_dim = ops
+    if not tl_available():
+        return None
+    if x.ndim < 1 or int(x.size) == 0:
+        return None
+    dim = int(x.shape[-1])
+    if not (1 <= dim <= max_dim):
+        return None
+    if group_size is not None and (int(group_size) <= 0 or dim % int(group_size) != 0):
+        return None
+    if jnp.dtype(x.dtype) not in _TILELANG_NORM_DTYPES:
+        return None
+    if weight is not None and (
+        weight.ndim != 1 or int(weight.shape[0]) != dim or jnp.dtype(weight.dtype) not in _TILELANG_NORM_DTYPES
+    ):
+        return None
+    comp_dt = jnp.dtype(compute_dtype)
+    out_dt = jnp.dtype(output_dtype)
+    if comp_dt not in _TILELANG_NORM_DTYPES or out_dt not in _TILELANG_NORM_DTYPES:
+        return None
+
+    eligible, mesh, x_spec, _, w_spec = _resolve_tilelang_norm_sharding(x, weight=weight)
+    if not eligible:
+        return None
+
+    n_rows = int(x.size) // dim
+    if mesh is not None and x_spec is not None:
+        row_shards = math.prod(_pspec_entry_prod(mesh, entry) for entry in x_spec[:-1])
+        local_n_rows = n_rows // max(1, row_shards)
+    else:
+        local_n_rows = n_rows
+    if local_n_rows < _TILELANG_RMS_NORM_GATED_MIN_ROWS:
+        return None
+
+    in_specs = ((x_spec, w_spec) if weight is not None else (x_spec,)) if mesh is not None else None
+    return ejkernel_rms_norm(
+        x,
+        weight,
+        eps=float(eps),
+        scale_offset=float(scale_offset),
+        group_size=None if group_size is None else int(group_size),
+        fp32_scale=bool(fp32_scale),
+        compute_dtype=comp_dt,
+        output_dtype=out_dt,
         platform="tilelang",
         mesh=mesh,
         in_specs=in_specs,
@@ -593,6 +658,26 @@ class RMSNorm(spx.Module):
     def forward(self, x: Float[Array, "... dim"]) -> Float[Array, "... dim"]:
         """Apply RMS normalization and optional learned scale to ``x``."""
         org_dtype = x.dtype
+        weight_arr = self.weight.value if (self.with_scale and self.weight is not None) else None
+        if self.fp32_scale:
+            target = org_dtype if self.output_dtype is None else self.output_dtype
+            tl_out_dt = jnp.bfloat16 if target in lowfloats else target
+            tl_comp_dt = jnp.float32
+        else:
+            tl_comp_dt = self.dtype
+            tl_out_dt = org_dtype
+        tl_out = _try_gpu_tilelang_rms_norm(
+            x,
+            weight_arr,
+            eps=self.eps,
+            scale_offset=self.scale_offset,
+            group_size=self.group_size,
+            fp32_scale=self.fp32_scale,
+            compute_dtype=tl_comp_dt,
+            output_dtype=tl_out_dt,
+        )
+        if tl_out is not None:
+            return tl_out
         if self.fp32_scale:
             output = self._norm(x.astype(jnp.float32))
             if self.with_scale:

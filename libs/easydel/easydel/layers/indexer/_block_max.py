@@ -24,6 +24,7 @@ from functools import partial
 import jax
 import spectrax as spx
 from jax import numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
 from easydel.layers.linears import ColumnParallelLinear
@@ -31,6 +32,278 @@ from easydel.layers.linears import ColumnParallelLinear
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec
 
 __all__ = ("BlockMaxIndexer", "BlockMaxIndexerConfig", "block_sparse_attention")
+
+
+def _is_batch_or_jvp_tracer(*arrays: object) -> bool:
+    """Return True when any operand is inside ``vmap`` or forward-mode ``jvp``."""
+    from jax._src.interpreters import ad, batching
+
+    return any(isinstance(arr, (batching.BatchTracer, ad.JVPTracer)) for arr in arrays if arr is not None)
+
+
+def _array_named_sharding(arr: object) -> NamedSharding | None:
+    sharding = getattr(arr, "sharding", None)
+    if isinstance(sharding, NamedSharding) and not sharding.mesh.empty:
+        return sharding
+    aval = getattr(arr, "aval", None)
+    aval_sharding = getattr(aval, "sharding", None)
+    if isinstance(aval_sharding, NamedSharding) and not aval_sharding.mesh.empty:
+        return aval_sharding
+    return None
+
+
+def _spec_axis_size(mesh: jax.sharding.Mesh, entry: tp.Any) -> int:
+    if entry is None:
+        return 1
+    names = entry if isinstance(entry, tuple) else (entry,)
+    size = 1
+    for name in names:
+        if name in mesh.shape:
+            size *= int(mesh.shape[name])
+    return size
+
+
+def _normalize_spec(spec: PartitionSpec, ndim: int) -> tuple[tp.Any, ...]:
+    raw = tuple(spec)
+    return raw[:ndim] + (None,) * max(0, ndim - len(raw))
+
+
+def _resolve_gpu_mesh(ref_arr: Array):
+    """Return ``(can_run, mesh_or_None)`` for a TileLang custom call.
+
+    When ``can_run`` is ``True`` and ``mesh`` is ``None``, invoke TileLang
+    directly (single device or inside an active all-manual ``shard_map``).
+    When ``mesh`` is returned, wrap the call in ``shard_map`` over ``mesh``.
+    """
+    ambient = jax.sharding.get_abstract_mesh()
+    if not ambient.empty and ambient.manual_axes:
+        has_live_auto = any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+        return (not has_live_auto), None
+
+    incontext_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+    jax_mesh = getattr(incontext_mesh, "jax_mesh", incontext_mesh) if incontext_mesh is not None else None
+    arr_sharding = _array_named_sharding(ref_arr)
+    arr_mesh = arr_sharding.mesh if arr_sharding is not None else None
+
+    active_mesh = None
+    for candidate in (jax_mesh, arr_mesh, ambient if not ambient.empty else None):
+        if candidate is not None and int(getattr(candidate, "size", 1)) > 1:
+            active_mesh = candidate
+            break
+
+    if active_mesh is None:
+        if jax.device_count() > 1:
+            return False, None
+        return True, None
+    return True, active_mesh
+
+
+def _try_gpu_tilelang_block_sparse_attention(
+    query_states: Array,
+    key_states: Array,
+    value_states: Array,
+    block_starts: Array,
+    *,
+    block_size: int,
+    softmax_scale: float,
+    selected_block_scores: Array | None,
+    tail_indices: Array | None,
+    causal: bool,
+    q_positions: Array | None,
+    kv_positions: Array | None,
+    q_phys_indices: Array | None,
+    key_valid: Array | None,
+    q_segment_ids: Array | None,
+    kv_segment_ids: Array | None,
+    softmax_dtype: jnp.dtype,
+    precision: jax.lax.PrecisionLike,
+) -> Array | None:
+    """Dispatch ``block_sparse_attention`` to differentiable TileLang GPU kernels when eligible."""
+    from easydel.utils.helpers import check_bool_flag
+
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if _is_batch_or_jvp_tracer(
+        query_states,
+        key_states,
+        value_states,
+        block_starts,
+        selected_block_scores,
+        tail_indices,
+        q_positions,
+        kv_positions,
+        q_phys_indices,
+        key_valid,
+        q_segment_ids,
+        kv_segment_ids,
+    ):
+        return None
+
+    batch, q_len, num_heads, head_dim = (int(x) for x in query_states.shape)
+    _, kv_len, num_kv_heads, _ = (int(x) for x in key_states.shape)
+    value_dim = int(value_states.shape[-1])
+    idx_heads = int(block_starts.shape[1])
+    if (
+        batch == 0
+        or q_len == 0
+        or kv_len == 0
+        or head_dim <= 0
+        or head_dim > 256
+        or value_dim <= 0
+        or value_dim > 256
+        or query_states.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32)
+        or key_states.dtype != query_states.dtype
+        or value_states.dtype != query_states.dtype
+    ):
+        return None
+
+    try:
+        from ejkernel.callib import has_tilelang_ffi_support
+    except Exception:
+        return None
+    if not has_tilelang_ffi_support():
+        return None
+
+    can_run, active_mesh = _resolve_gpu_mesh(query_states)
+    if not can_run:
+        return None
+
+    from ejkernel.modules.operations.qsa_block_sparse_attention import qsa_block_sparse_attention
+
+    eff_kv_seg = q_segment_ids if (q_segment_ids is not None and kv_segment_ids is None) else kv_segment_ids
+    eff_q_phys = q_phys_indices
+
+    shard_kwargs: dict[str, tp.Any] = {}
+    if active_mesh is not None:
+        mesh_shape = dict(active_mesh.shape)
+        axis_types = getattr(active_mesh, "axis_types", None)
+        axis_names = getattr(active_mesh, "axis_names", ())
+        all_explicit = bool(
+            axis_types is not None
+            and all(
+                at in (AxisType.Explicit, AxisType.Manual)
+                for nm, at in zip(axis_names, axis_types, strict=True)
+                if int(mesh_shape.get(nm, 1)) > 1
+            )
+        )
+        q_sharding = _array_named_sharding(query_states)
+        k_sharding = _array_named_sharding(key_states)
+        is_concrete_named = (
+            isinstance(query_states, jax.Array)
+            and not isinstance(query_states, jax.core.Tracer)
+            and isinstance(q_sharding, NamedSharding)
+        )
+
+        b_ax: tp.Any = None
+        q_ax: tp.Any = None
+        h_ax: tp.Any = None
+        kv_h_ax: tp.Any = None
+        idx_h_ax: tp.Any = None
+
+        if isinstance(q_sharding, NamedSharding) and (all_explicit or is_concrete_named):
+            q_spec = _normalize_spec(q_sharding.spec, 4)
+            k_spec = _normalize_spec(k_sharding.spec, 4) if isinstance(k_sharding, NamedSharding) else (None,) * 4
+            if q_spec[3] is not None or k_spec[1] is not None or k_spec[3] is not None:
+                return None
+            b_ax = q_spec[0]
+            if k_spec[0] not in (None, b_ax):
+                return None
+            q_ax = q_spec[1]
+            h_ax = q_spec[2]
+            if h_ax is not None:
+                h_sz = _spec_axis_size(active_mesh, h_ax)
+                if (
+                    k_spec[2] != h_ax
+                    or num_heads % h_sz != 0
+                    or num_kv_heads % h_sz != 0
+                    or (num_heads // h_sz) % (num_kv_heads // h_sz) != 0
+                ):
+                    return None
+                kv_h_ax = h_ax
+                if idx_heads == 1:
+                    idx_h_ax = None
+                elif idx_heads % h_sz == 0:
+                    idx_h_ax = h_ax
+                else:
+                    return None
+            elif k_spec[2] is not None:
+                return None
+            b_sz = _spec_axis_size(active_mesh, b_ax)
+            q_sz = _spec_axis_size(active_mesh, q_ax)
+            if batch % b_sz != 0 or q_len % q_sz != 0:
+                return None
+        else:
+            dp_fsdp = tuple(nm for nm in ("dp", "fsdp") if int(mesh_shape.get(nm, 1)) > 1)
+            b_prod = math.prod(int(mesh_shape[nm]) for nm in dp_fsdp) if dp_fsdp else 1
+            if dp_fsdp and batch % b_prod == 0:
+                b_ax = dp_fsdp[0] if len(dp_fsdp) == 1 else dp_fsdp
+            elif int(mesh_shape.get("dp", 1)) > 1 and batch % int(mesh_shape["dp"]) == 0:
+                b_ax = "dp"
+            elif int(mesh_shape.get("fsdp", 1)) > 1 and batch % int(mesh_shape["fsdp"]) == 0:
+                b_ax = "fsdp"
+
+            tp_sz = int(mesh_shape.get("tp", 1))
+            if tp_sz > 1:
+                if (
+                    num_heads % tp_sz == 0
+                    and num_kv_heads % tp_sz == 0
+                    and (num_heads // tp_sz) % (num_kv_heads // tp_sz) == 0
+                    and (idx_heads == 1 or idx_heads % tp_sz == 0)
+                ):
+                    h_ax = "tp"
+                    kv_h_ax = "tp"
+                    idx_h_ax = None if idx_heads == 1 else "tp"
+                else:
+                    return None
+
+            sp_sz = int(mesh_shape.get("sp", 1))
+            if sp_sz > 1 and q_len % sp_sz == 0:
+                q_ax = "sp"
+
+        if q_ax is not None and causal and eff_q_phys is None and q_positions is None:
+            eff_q_phys = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch, q_len))
+
+        in_specs = (
+            PartitionSpec(b_ax, q_ax, h_ax, None),  # query
+            PartitionSpec(b_ax, None, kv_h_ax, None),  # key
+            PartitionSpec(b_ax, None, kv_h_ax, None),  # value
+            PartitionSpec(b_ax, idx_h_ax, q_ax, None),  # block_starts
+            PartitionSpec(b_ax, idx_h_ax, q_ax, None),  # selected_block_scores
+            PartitionSpec(b_ax, idx_h_ax, q_ax, None),  # tail_indices
+            PartitionSpec(b_ax, q_ax),  # q_positions
+            PartitionSpec(b_ax, None),  # kv_positions
+            PartitionSpec(b_ax, q_ax),  # q_phys_indices
+            PartitionSpec(b_ax, None),  # key_valid
+            PartitionSpec(b_ax, q_ax),  # q_segment_ids
+            PartitionSpec(b_ax, None),  # kv_segment_ids
+        )
+        shard_kwargs = dict(
+            mesh=active_mesh,
+            in_specs=in_specs,
+            out_specs=PartitionSpec(b_ax, q_ax, h_ax, None),
+        )
+
+    return qsa_block_sparse_attention(
+        query_states,
+        key_states,
+        value_states,
+        block_starts,
+        selected_block_scores,
+        tail_indices,
+        q_positions,
+        kv_positions,
+        eff_q_phys,
+        key_valid,
+        q_segment_ids,
+        eff_kv_seg,
+        block_size=int(block_size),
+        softmax_scale=float(softmax_scale),
+        causal=bool(causal),
+        softmax_dtype=softmax_dtype,
+        precision=precision,
+        platform="tilelang",
+        **shard_kwargs,
+    )
 
 
 def block_sparse_attention(
@@ -114,6 +387,28 @@ def block_sparse_attention(
         raise ValueError(f"block_size must be positive, got {block_size}.")
     if q_len == 0 or kv_len == 0:
         return jnp.zeros((batch, q_len, num_heads, value_dim), dtype=query_states.dtype)
+
+    gpu_out = _try_gpu_tilelang_block_sparse_attention(
+        query_states,
+        key_states,
+        value_states,
+        block_starts,
+        block_size=int(block_size),
+        softmax_scale=float(softmax_scale),
+        selected_block_scores=selected_block_scores,
+        tail_indices=tail_indices,
+        causal=bool(causal),
+        q_positions=q_positions,
+        kv_positions=kv_positions,
+        q_phys_indices=q_phys_indices,
+        key_valid=key_valid,
+        q_segment_ids=q_segment_ids,
+        kv_segment_ids=kv_segment_ids,
+        softmax_dtype=softmax_dtype,
+        precision=precision,
+    )
+    if gpu_out is not None:
+        return gpu_out
 
     acc_dtype = jnp.promote_types(softmax_dtype, jnp.float32)
     eff_precision = jax.lax.Precision.HIGHEST if (precision is None and query_states.dtype == jnp.float32) else precision

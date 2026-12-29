@@ -229,14 +229,14 @@ class EasyDeLGradientCheckPointers(StrEnum):
         SAVE_FROM_BOTH_POLICIES: Combines inclusion and exclusion policies.
             Uses both include and exclude lists for maximum flexibility.
         SAVE_ATTN_FWD: Save only attention forward outputs and log-sum-exp (``attn_fwd_out``,
-            ``attn_fwd_lse``, and raw cuDNN/Flash forward primitives) while recomputing
-            everything else.
-        SAVE_ATTN_SSM_FWD: Save attention forward outputs/LSE plus chunked SSM-2 forward
-            outputs and compact chunk boundary states (``ssm_fwd_out``, ``ssm_fwd_dA_cumsum``,
-            ``ssm_fwd_prev_states``, ``ssm_fwd_chunk_gates``) to eliminate both attention and
-            SSM-2 forward recomputation.
-        SAVE_ATTN_SSM_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 forward
-            outputs/chunk boundary states, and routed MoE up-projection grouped-matmul
+            ``attn_fwd_lse``, raw cuDNN/Flash forward primitives, and TileLang Flash /
+            BlockSparse / CWA / DSA / QSA forward kernels) while recomputing everything else.
+        SAVE_ATTN_SSM_FWD: Save attention forward outputs/LSE plus chunked linear-attention /
+            SSM forward outputs and compact chunk boundary states (``ssm_fwd_*``,
+            ``gdr_fwd_*``, ``kda_fwd_*``) to eliminate both attention and SSM-2 / GDN / KDA
+            forward recomputation across hybrid architectures.
+        SAVE_ATTN_SSM_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 / GDN / KDA
+            forward outputs/chunk boundary states, and routed MoE up-projection grouped-matmul
             outputs (while leaving MoE down-projection outputs DCE'd and dense projections
             recomputed) to maximize long-context hybrid MoE training throughput within HBM
             budget.
@@ -244,14 +244,14 @@ class EasyDeLGradientCheckPointers(StrEnum):
             attention QKV projections (``attn_qkv`` / ``attn_{query,key,value}``) and
             shared-expert up projections (``moe_shared_up``).
         SAVE_ATTN_SSM_INPROJ_MOE_FWD: Save attention forward outputs/LSE + QKV projections,
-            chunked SSM-2 forward outputs/states plus Mamba-2 ``in_proj`` projections
-            (``ssm_input_proj``, strided across Mamba-2 layers on deep stacks), and routed
-            MoE up-projection grouped-matmul outputs (``moe_up_fwd``), trading away
-            FSDP-overlapped ``moe_shared_up`` for higher-ROI critical-path Mamba-2
-            ``in_proj`` and 5-way split elimination.
+            chunked SSM-2 / GDN / KDA forward outputs/states plus linear-attention ``in_proj``
+            projections (``ssm_input_proj``, strided across Mamba-2 layers on deep stacks),
+            and routed MoE up-projection grouped-matmul outputs (``moe_up_fwd``), trading away
+            FSDP-overlapped ``moe_shared_up`` for higher-ROI critical-path ``in_proj``
+            elimination.
         SAVE_ATTN_SSM_MOE_DOWN_FWD: Save attention forward outputs/LSE + QKV projections,
-            chunked SSM-2 forward outputs/states, and routed MoE up-projection plus
-            down-projection grouped-matmul outputs (``moe_up_fwd`` and routed
+            chunked SSM-2 / GDN / KDA forward outputs/states, and routed MoE up-projection
+            plus down-projection grouped-matmul outputs (``moe_up_fwd`` and routed
             ``mlp_down``, strided across MoE layers on deep stacks) to eliminate both
             routed MoE GMM forward recomputations on the critical path.
 
@@ -474,7 +474,13 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "attn_value",
     "attn_weights",
     "embeddings",
+    "gdr_fwd_out",
+    "gdr_fwd_prev_h",
+    "gdr_fwd_v_new",
     "indexer_topk",
+    "kda_fwd_out",
+    "kda_fwd_prev_h",
+    "kda_fwd_v_new",
     "layer_output",
     "lm_head_output",
     "mhc_coefficients",

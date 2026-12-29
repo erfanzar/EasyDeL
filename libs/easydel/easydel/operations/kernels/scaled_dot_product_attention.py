@@ -139,23 +139,44 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
         q_cast, k_cast, v_cast = query.astype(dtype), key.astype(dtype), value.astype(dtype)
         bias_cast = bias_computed.astype(dtype) if bias_computed is not None else None
 
-        query_sharding = self.create_stable_sharding(shardings.query, [0, 2], dep=q_cast)
-        key_sharding = self.create_stable_sharding(shardings.key, [0, 2], dep=k_cast)
-        value_sharding = self.create_stable_sharding(shardings.value, [0, 2], dep=v_cast)
-        bias_sharding = self.create_stable_sharding(shardings.bias, dep=bias_computed)
-        cum_q_sharding = self.create_stable_sharding(PartitionSpec(shardings.query[0]), dep=cum_seqlens_q)
-        cum_k_sharding = self.create_stable_sharding(PartitionSpec(shardings.query[0]), dep=cum_seqlens_k)
-        output_sharding = self.create_stable_sharding(shardings.output, [0, 2])
+        query_sharding = self.create_stable_sharding(shardings.query, [0, 2], dep=q_cast, tensor=q_cast)
+        key_sharding = self.create_stable_sharding(shardings.key, [0, 2], dep=k_cast, tensor=k_cast)
+        value_sharding = self.create_stable_sharding(shardings.value, [0, 2], dep=v_cast, tensor=v_cast)
+        bias_sharding = self.create_stable_sharding(shardings.bias, dep=bias_computed, tensor=bias_cast)
+        cum_q_sharding = self.create_stable_sharding(
+            PartitionSpec(shardings.query[0]), dep=cum_seqlens_q, tensor=cum_seqlens_q
+        )
+        cum_k_sharding = self.create_stable_sharding(
+            PartitionSpec(shardings.query[0]), dep=cum_seqlens_k, tensor=cum_seqlens_k
+        )
+        output_sharding = self.create_stable_sharding(shardings.output, [0, 2], tensor=q_cast)
         mask_info = align_mask_info_to_qkv_specs(
             mask_info, query_spec=query_sharding, key_spec=key_sharding, layout="bthd"
         )
 
+        # Native GSPMD sharding (without explicit ``shard_map``) is ONLY valid when
+        # ``scaled_dot_product_attention`` stays on native ``jax.nn.dot_product_attention``
+        # (cuDNN, which requires bf16/fp16 and ``head_dim <= 128`` on JAX 0.11.x).
+        # For ``head_dim > 128`` (e.g. Qwen3.5-MoE D=256), GPU SDPA dispatches to
+        # TileLang/Triton TVM-FFI ``flash_attention`` custom_calls, which lack GSPMD
+        # sharding rules and would otherwise AllGather+replicate the full batch on
+        # every GPU; those MUST run inside ``shard_map`` via ``mesh``/``in_specs``.
+        head_dim = int(q_cast.shape[-1])
         use_native_cudnn_gspmd = (
             jax.default_backend() == "gpu"
             and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and jnp.dtype(q_cast.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+            and head_dim > 0
+            and head_dim <= 128
+            and head_dim % 8 == 0
+            and int(k_cast.shape[-1]) == head_dim
+            and int(v_cast.shape[-1]) == head_dim
             and bias_cast is None
             and cum_seqlens_q is None
             and cum_seqlens_k is None
+            and query_sharding is not None
+            and key_sharding is not None
+            and value_sharding is not None
             and query_sharding[1] is None
             and key_sharding[1] is None
             and value_sharding[1] is None

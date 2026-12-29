@@ -91,7 +91,7 @@ def _resolve_qwen4_mtp_context(
 def _packed_mtp_next_ids(input_ids: Array, mask_info: MaskInfo) -> tuple[Array, Array | None]:
     """Shift input IDs left by one token without crossing packed document boundaries."""
     next_ids = jnp.concatenate([input_ids[:, 1:], jnp.zeros((input_ids.shape[0], 1), input_ids.dtype)], axis=-1)
-    segments = getattr(mask_info, "_q_segment_ids", None)
+    segments = None if getattr(mask_info, "all_valid", False) else getattr(mask_info, "_q_segment_ids", None)
     if segments is None:
         return next_ids, None
     if segments.ndim == 3:
@@ -346,7 +346,7 @@ def _qwen4_get_rope_index(
                 return pos_arr[1:], zeros_delta
             return pos_arr, zeros_delta
 
-        if segment_ids is None and mask_info is not None:
+        if segment_ids is None and mask_info is not None and not getattr(mask_info, "all_valid", False):
             q_seg = getattr(mask_info, "_q_segment_ids", None)
             if q_seg is not None and not getattr(mask_info, "padding_only", False):
                 segment_ids = q_seg

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import sys
 import types
 import typing as tp
 import warnings
@@ -76,6 +77,12 @@ _SAVE_SSM_FWD_NAMES: frozenset[str] = frozenset(
         "ssm_fwd_dA_cumsum",
         "ssm_fwd_prev_states",
         "ssm_fwd_chunk_gates",
+        "gdr_fwd_out",
+        "gdr_fwd_prev_h",
+        "gdr_fwd_v_new",
+        "kda_fwd_out",
+        "kda_fwd_prev_h",
+        "kda_fwd_v_new",
     }
 )
 _SAVE_MOE_UP_FWD_NAMES: frozenset[str] = frozenset({"moe_up_fwd"})
@@ -92,7 +99,23 @@ _SAVE_SSM_INPROJ_FWD_NAMES: frozenset[str] = frozenset({"ssm_input_proj"})
 _SAVE_MOE_DOWN_FWD_NAMES: frozenset[str] = frozenset({"mlp_down"})
 _SAVE_ATTN_TILELANG_PREFIXES: tuple[str, ...] = (
     "flash_attn_fwd",
+    "fa_fwd",
+    "bs_fwd",
     "cwa_fwd",
+    "cwa_sparse_ent_fwd",
+    "dsa_sparse_fwd",
+    "dsa_gather_fwd",
+    "qsa_block_sparse_fwd",
+)
+SELECTIVE_FWD_REMAT_POLICIES: frozenset[str] = frozenset(
+    {
+        "save_attn_fwd",
+        "save_attn_ssm_fwd",
+        "save_attn_ssm_moe_fwd",
+        "save_attn_ssm_moe_proj_fwd",
+        "save_attn_ssm_inproj_moe_fwd",
+        "save_attn_ssm_moe_down_fwd",
+    }
 )
 
 
@@ -130,13 +153,14 @@ def _save_attn_fwd_policy(prim, *avals, **params) -> bool:
 
 
 def _save_ssm_fwd_policy(prim, *avals, **params) -> bool:
-    """Save only chunked SSM-2 forward outputs and compact chunk boundary states.
+    """Save chunked SSM-2 / GDN / KDA forward outputs and compact chunk boundary states.
 
-    Matches the explicit ``checkpoint_name`` tags emitted inside ``_ssm2_fwd`` /
-    ``_ssm2_seg_fwd`` (``"ssm_fwd_out"``, ``"ssm_fwd_dA_cumsum"``,
-    ``"ssm_fwd_prev_states"``, ``"ssm_fwd_chunk_gates"``) so JAX DCE removes all
-    three chunked SSD forward stages from the backward remat body while
-    recomputing cheap elementwise/projection steps.
+    Matches the explicit ``checkpoint_name`` tags emitted inside TileLang SSM-2
+    (``ssm_fwd_{out,dA_cumsum,prev_states,chunk_gates}``), TileLang GDR
+    (``gdr_fwd_{out,prev_h,v_new}``), and TileLang KDA
+    (``kda_fwd_{out,prev_h,v_new}``) so JAX DCE removes the sequential state
+    recurrence and chunk-output forward stages from the backward remat body
+    while recomputing cheap elementwise/projection steps.
     """
     del avals
     if getattr(prim, "name", "") == "name":
@@ -242,6 +266,46 @@ def _save_attn_ssm_moe_down_fwd_policy(prim, *avals, **params) -> bool:
     )
 
 
+def _save_attn_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention forward outputs/LSE plus routed MoE up-projection GMM outputs."""
+    return _save_attn_fwd_policy(prim, *avals, **params) or _save_moe_up_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM-2 / GDN / KDA forward outputs/states plus routed MoE up-projection GMM outputs."""
+    return _save_ssm_fwd_policy(prim, *avals, **params) or _save_moe_up_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_proj_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV projections plus routed and shared MoE up projections."""
+    return _save_attn_proj_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM-2 / GDN / KDA fwd plus routed and shared MoE up projections."""
+    return _save_ssm_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_proj_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV projections plus routed MoE up-projection GMM outputs."""
+    return _save_attn_proj_fwd_policy(prim, *avals, **params) or _save_moe_up_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_inproj_moe_up_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM-2 / GDN / KDA fwd + ``in_proj`` plus routed MoE up-projection GMM outputs."""
+    return _save_ssm_inproj_fwd_policy(prim, *avals, **params) or _save_moe_up_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_proj_moe_up_down_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention fwd + QKV projections plus routed MoE up and down GMM outputs."""
+    return _save_attn_proj_fwd_policy(prim, *avals, **params) or _save_moe_up_down_fwd_policy(prim, *avals, **params)
+
+
+def _save_ssm_moe_up_down_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM-2 / GDN / KDA fwd plus routed MoE up and down GMM outputs."""
+    return _save_ssm_fwd_policy(prim, *avals, **params) or _save_moe_up_down_fwd_policy(prim, *avals, **params)
+
+
 _SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
     {
         _save_attn_fwd_policy,
@@ -256,6 +320,14 @@ _SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
         _save_moe_up_down_fwd_policy,
         _save_attn_ssm_inproj_moe_fwd_policy,
         _save_attn_ssm_moe_down_fwd_policy,
+        _save_attn_moe_up_fwd_policy,
+        _save_ssm_moe_up_fwd_policy,
+        _save_attn_proj_moe_up_proj_fwd_policy,
+        _save_ssm_moe_up_proj_fwd_policy,
+        _save_attn_proj_moe_up_fwd_policy,
+        _save_ssm_inproj_moe_up_fwd_policy,
+        _save_attn_proj_moe_up_down_fwd_policy,
+        _save_ssm_moe_up_down_fwd_policy,
     }
 )
 
@@ -723,13 +795,15 @@ def auto_remat(
         if static_argnums is None:
             static_argnums = ()
 
+        raw_forward = module.forward
         rematted_forward = spx.remat(
-            fn=module.forward,
+            fn=raw_forward,
             prevent_cse=prevent_cse,
             policy=policy,
             mutable=["rng"],
         )
         setattr(rematted_forward, "_easydel_auto_remat_wrapped", True)  # noqa
+        setattr(rematted_forward, "_easydel_auto_remat_raw_forward", raw_forward)  # noqa
         module.forward = rematted_forward
 
         outs += (module,)
@@ -737,6 +811,141 @@ def auto_remat(
     if len(outs) == 1:
         return outs[0]
     return outs
+
+
+_REMAT_SUBCLASS_CACHE: dict[tuple[type[spx.Module], str, bool], type[spx.Module]] = {}
+
+
+def _remat_subclass_for_policy(
+    base_cls: type[M],
+    policy_key: str,
+    policy_fn: tp.Callable,
+    *,
+    prevent_cse: bool = True,
+) -> type[M]:
+    """Return a cached subclass of ``base_cls`` rematted with ``policy_fn``.
+
+    Leaves ``base_cls.forward`` unmutated (and unwraps any prior ``auto_remat``
+    wrapper recorded on ``base_cls.forward``) so multiple models or heterogeneous
+    layer types in the same process never clobber or double-wrap each other, while
+    returning a single deterministic class per ``(base_cls, policy_key)`` so
+    ``ModuleList.scan`` keeps homogeneous layers in the same scan segment.
+    """
+    cache_key = (base_cls, policy_key, bool(prevent_cse))
+    cached = _REMAT_SUBCLASS_CACHE.get(cache_key)
+    if cached is not None:
+        return tp.cast(type[M], cached)
+
+    raw_forward = getattr(base_cls.forward, "_easydel_auto_remat_raw_forward", base_cls.forward)
+    cls_name = f"_{base_cls.__name__}Remat_{policy_key}"
+    sub_cls = type(
+        cls_name,
+        (base_cls,),
+        {
+            "__module__": base_cls.__module__,
+            "__qualname__": cls_name,
+            "__doc__": f"Selective-remat specialization of :class:`{base_cls.__name__}` (``{policy_key}``).",
+            "forward": raw_forward,
+        },
+    )
+    mod = sys.modules.get(base_cls.__module__)
+    if mod is not None and not hasattr(mod, cls_name):
+        setattr(mod, cls_name, sub_cls)
+    rematted = auto_remat(sub_cls, policy=policy_fn, prevent_cse=prevent_cse)
+    _REMAT_SUBCLASS_CACHE[cache_key] = rematted
+    return tp.cast(type[M], rematted)
+
+
+def resolve_hybrid_remat_layer_cls(
+    base_cls: type[M],
+    *,
+    policy: EasyDeLGradientCheckPointers | str | tp.Callable,
+    is_full_attention: bool,
+    is_moe: bool,
+    save_names: list[str] | None = None,
+    exclude_names: list[str] | None = None,
+    prevent_cse: bool = True,
+) -> type[M]:
+    """Resolve the rematerialized decoder-layer class for a hybrid attention/MoE layer.
+
+    For non-selective policies (``nothing_saveable``, ``""``, ``save_only_these_names``,
+    etc.), delegates directly to :func:`auto_remat` on ``base_cls`` with unchanged
+    behavior. For selective forward policies (``save_attn_fwd``, ``save_attn_ssm_fwd``,
+    ``save_attn_ssm_moe_fwd``, ``save_attn_ssm_moe_proj_fwd``,
+    ``save_attn_ssm_inproj_moe_fwd``, ``save_attn_ssm_moe_down_fwd``), returns a cached
+    remat subclass tailored to ``(is_full_attention, is_moe)`` so:
+
+    * ``save_attn_fwd`` remats linear-attention layers with ``nothing_saveable``;
+    * dense MLP layers never accidentally save ``mlp_down`` under ``save_attn_ssm_moe_down_fwd``;
+    * repeating hybrid scan patterns (e.g. ``[G, G, G, F]``) preserve homogeneous
+      ``ModuleList.scan`` segmentation without mutating ``base_cls``.
+    """
+    gc_name = policy.value if hasattr(policy, "value") else policy
+    if not isinstance(gc_name, str) or gc_name not in SELECTIVE_FWD_REMAT_POLICIES:
+        return auto_remat(
+            base_cls,
+            policy=policy,
+            prevent_cse=prevent_cse,
+            save_names=save_names,
+            exclude_names=exclude_names,
+        )
+
+    if gc_name == "save_attn_fwd":
+        key, fn = (
+            ("attn_fwd", _save_attn_fwd_policy)
+            if is_full_attention
+            else ("nothing", jax.checkpoint_policies.nothing_saveable)
+        )
+    elif gc_name == "save_attn_ssm_fwd":
+        key, fn = ("attn_fwd", _save_attn_fwd_policy) if is_full_attention else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_proj_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_proj_moe_up_proj_fwd", _save_attn_proj_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("attn_proj_fwd", _save_attn_proj_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_proj_fwd", _save_ssm_moe_up_proj_fwd_policy)
+                if is_moe
+                else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_inproj_moe_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_proj_moe_up_fwd", _save_attn_proj_moe_up_fwd_policy)
+                if is_moe
+                else ("attn_proj_fwd", _save_attn_proj_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_inproj_moe_up_fwd", _save_ssm_inproj_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_inproj_fwd", _save_ssm_inproj_fwd_policy)
+            )
+    else:  # "save_attn_ssm_moe_down_fwd"
+        if is_full_attention:
+            key, fn = (
+                ("attn_proj_moe_up_down_fwd", _save_attn_proj_moe_up_down_fwd_policy)
+                if is_moe
+                else ("attn_proj_fwd", _save_attn_proj_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_down_fwd", _save_ssm_moe_up_down_fwd_policy)
+                if is_moe
+                else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+
+    return _remat_subclass_for_policy(base_cls, key, fn, prevent_cse=prevent_cse)
 
 
 # Main FLOP counting function

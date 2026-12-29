@@ -84,7 +84,7 @@ from easydel.infra.modeling_outputs import (
     DecoderLayerOutput,
     ModelOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat
+from easydel.infra.utils import ACT2FN, resolve_hybrid_remat_layer_cls
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -744,7 +744,9 @@ class Qwen4ExpMLP(spx.Module):
 
     def forward(self, x: Float[Array, "... hidden"]) -> Float[Array, "... hidden"]:
         """``down(silu(gate(x)) * up(x))``."""
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        gate = checkpoint_name(self.gate_proj(x), "moe_shared_up")
+        up = checkpoint_name(self.up_proj(x), "moe_shared_up")
+        return self.down_proj(self.act_fn(gate) * up)
 
 
 class Qwen4ExpMLPStack(GatedMoEExperts):
@@ -1307,9 +1309,11 @@ class Qwen4ExpMTPHead(spx.Module):
             precision=precision,
             rngs=rngs,
         )
-        remat = auto_remat(
+        remat = resolve_hybrid_remat_layer_cls(
             Qwen4ExpMTPLayer,
             policy=config.gradient_checkpointing,
+            is_full_attention=True,
+            is_moe=True,
             save_names=config.gradient_checkpointing_targets,
             exclude_names=config.gradient_checkpointing_targets,
         )
@@ -1517,14 +1521,16 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
                 rngs=rngs,
             )
 
-        remat_layer = auto_remat(
-            Qwen4ExpDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
         self.layers = nn.ModuleList([])
         for i in range(config.num_hidden_layers):
+            remat_layer = resolve_hybrid_remat_layer_cls(
+                Qwen4ExpDecoderLayer,
+                policy=config.gradient_checkpointing,
+                is_full_attention=config.is_full_attention_layer(i),
+                is_moe=True,
+                save_names=config.gradient_checkpointing_targets,
+                exclude_names=config.gradient_checkpointing_targets,
+            )
             with self.assign_layer_stage(i, total_layers=config.num_hidden_layers):
                 self.layers.append(
                     remat_layer(
@@ -1724,7 +1730,7 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
         # never read padding (reference behavior).
         ple_ids = None
         conv_mask = None
-        ple_segment_ids = getattr(mask_info, "_q_segment_ids", None)
+        ple_segment_ids = None if getattr(mask_info, "all_valid", False) else getattr(mask_info, "_q_segment_ids", None)
         if ple_segment_ids is not None and ple_segment_ids.ndim == 3:
             ple_segment_ids = ple_segment_ids[:, 0, :]
         if self.config.ple_layer_ids:
@@ -1965,7 +1971,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpOperationsCacheMixin, BaseCausalLMModule[Qwen
             logits = self.compute_lm_logits(self.prepare_lm_head_inputs(base.last_hidden_state))
         router_attention_mask = attention_mask
         if router_attention_mask is None and mask_info is not None:
-            q_seg = getattr(mask_info, "_q_segment_ids", None)
+            q_seg = None if getattr(mask_info, "all_valid", False) else getattr(mask_info, "_q_segment_ids", None)
             if q_seg is not None:
                 router_attention_mask = (q_seg[:, 0, :] if q_seg.ndim == 3 else q_seg) >= 0
         aux_loss = self.compute_aux_loss(base, attention_mask=router_attention_mask)

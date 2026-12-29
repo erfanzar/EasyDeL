@@ -61,7 +61,7 @@ from easydel.infra.modeling_outputs import (
     MoeCausalLMOutput,
     MoeModelOutput,
 )
-from easydel.infra.utils import ACT2FN, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, blockwise_ffn, resolve_hybrid_remat_layer_cls
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -1228,14 +1228,16 @@ class KimiLinearModel(EasyDeLBaseModule):
                 rngs=rngs,
             )
 
-        remat_layer_block = auto_remat(
-            KimiDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
         self.layers = nn.ModuleList([])
         for layer_idx in range(config.num_hidden_layers):
+            remat_layer_block = resolve_hybrid_remat_layer_cls(
+                KimiDecoderLayer,
+                policy=config.gradient_checkpointing,
+                is_full_attention=not config.is_kda_layer(layer_idx),
+                is_moe=config.is_moe_layer(layer_idx),
+                save_names=config.gradient_checkpointing_targets,
+                exclude_names=config.gradient_checkpointing_targets,
+            )
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
                 self.layers.append(
                     remat_layer_block(

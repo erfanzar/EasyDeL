@@ -49,14 +49,158 @@ import typing as tp
 import jax
 import spectrax as spx
 from jax import numpy as jnp
+from jax.sharding import AxisType, NamedSharding, PartitionSpec
 from jaxtyping import Array, Bool, Float, Int
 
 from ..linears import ColumnParallelLinear
 from ..norms import RMSNorm
 from ..rotary import apply_rope_split_half
+from ._block_max import (
+    _array_named_sharding,
+    _is_batch_or_jvp_tracer,
+    _normalize_spec,
+    _resolve_gpu_mesh,
+    _spec_axis_size,
+)
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec
 
 __all__ = ("BlockTopKIndexer", "BlockTopKLazyScores", "BlockTopKSelection", "apply_partial_rope")
+
+
+def _try_gpu_tilelang_block_topk_select(
+    *,
+    q_roped: Array,
+    block_keys: Array,
+    complete: Array,
+    block_end: Array,
+    q_idx: Array,
+    q_valid: Array,
+    block_seg: Array | None,
+    q_seg: Array | None,
+    k_pick: int,
+    precision: jax.lax.PrecisionLike,
+) -> tuple[Array, Array] | None:
+    """Dispatch ``BlockTopKIndexer.select_block_sparse`` scoring + top-k to TileLang GPU when eligible."""
+    from easydel.utils.helpers import check_bool_flag
+
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if _is_batch_or_jvp_tracer(q_roped, block_keys, complete, block_end, q_idx, q_valid, block_seg, q_seg):
+        return None
+
+    batch, q_len, num_heads, head_dim = (int(x) for x in q_roped.shape)
+    num_blocks = int(block_keys.shape[1])
+    k_int = int(k_pick)
+    if (
+        batch == 0
+        or q_len == 0
+        or num_blocks == 0
+        or k_int <= 0
+        or k_int > 1024
+        or num_heads <= 0
+        or num_heads > 32
+        or head_dim <= 0
+        or head_dim > 256
+        or q_roped.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32)
+        or block_keys.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32)
+    ):
+        return None
+
+    try:
+        from ejkernel.callib import has_tilelang_ffi_support
+    except Exception:
+        return None
+    if not has_tilelang_ffi_support():
+        return None
+
+    can_run, active_mesh = _resolve_gpu_mesh(q_roped)
+    if not can_run:
+        return None
+
+    from ejkernel.modules.operations.qsa_block_topk_select import qsa_block_topk_select
+
+    shard_kwargs: dict[str, tp.Any] = {}
+    if active_mesh is not None:
+        mesh_shape = dict(active_mesh.shape)
+        axis_types = getattr(active_mesh, "axis_types", None)
+        axis_names = getattr(active_mesh, "axis_names", ())
+        all_explicit = bool(
+            axis_types is not None
+            and all(
+                at in (AxisType.Explicit, AxisType.Manual)
+                for nm, at in zip(axis_names, axis_types, strict=True)
+                if int(mesh_shape.get(nm, 1)) > 1
+            )
+        )
+        q_sharding = _array_named_sharding(q_roped)
+        k_sharding = _array_named_sharding(block_keys)
+        is_concrete_named = (
+            isinstance(q_roped, jax.Array)
+            and not isinstance(q_roped, jax.core.Tracer)
+            and isinstance(q_sharding, NamedSharding)
+        )
+
+        b_ax: tp.Any = None
+        q_ax: tp.Any = None
+        if isinstance(q_sharding, NamedSharding) and (all_explicit or is_concrete_named):
+            q_spec = _normalize_spec(q_sharding.spec, 4)
+            k_spec = _normalize_spec(k_sharding.spec, 3) if isinstance(k_sharding, NamedSharding) else (None,) * 3
+            if q_spec[2] is not None or q_spec[3] is not None or k_spec[1] is not None or k_spec[2] is not None:
+                return None
+            b_ax = q_spec[0]
+            if k_spec[0] not in (None, b_ax):
+                return None
+            q_ax = q_spec[1]
+            b_sz = _spec_axis_size(active_mesh, b_ax)
+            q_sz = _spec_axis_size(active_mesh, q_ax)
+            if batch % b_sz != 0 or q_len % q_sz != 0:
+                return None
+        else:
+            dp_fsdp = tuple(nm for nm in ("dp", "fsdp") if int(mesh_shape.get(nm, 1)) > 1)
+            b_prod = math.prod(int(mesh_shape[nm]) for nm in dp_fsdp) if dp_fsdp else 1
+            if dp_fsdp and batch % b_prod == 0:
+                b_ax = dp_fsdp[0] if len(dp_fsdp) == 1 else dp_fsdp
+            elif int(mesh_shape.get("dp", 1)) > 1 and batch % int(mesh_shape["dp"]) == 0:
+                b_ax = "dp"
+            elif int(mesh_shape.get("fsdp", 1)) > 1 and batch % int(mesh_shape["fsdp"]) == 0:
+                b_ax = "fsdp"
+
+            sp_sz = int(mesh_shape.get("sp", 1))
+            if sp_sz > 1 and q_len % sp_sz == 0:
+                q_ax = "sp"
+
+        in_specs = (
+            PartitionSpec(b_ax, q_ax, None, None),  # q_roped
+            PartitionSpec(b_ax, None, None),  # block_keys
+            PartitionSpec(b_ax, None),  # complete
+            PartitionSpec(b_ax, None),  # block_end
+            PartitionSpec(b_ax, q_ax),  # q_idx
+            PartitionSpec(b_ax, q_ax),  # q_valid
+            PartitionSpec(b_ax, None),  # block_seg
+            PartitionSpec(b_ax, q_ax),  # q_seg
+        )
+        out_ps = PartitionSpec(b_ax, q_ax, None)
+        shard_kwargs = dict(
+            mesh=active_mesh,
+            in_specs=in_specs,
+            out_specs=(out_ps, out_ps),
+        )
+
+    return qsa_block_topk_select(
+        q_roped,
+        block_keys,
+        complete,
+        block_end,
+        q_idx,
+        q_valid,
+        block_seg,
+        q_seg,
+        k_pick=k_int,
+        sm_scale=1.0 / math.sqrt(head_dim),
+        precision=precision,
+        platform="tilelang",
+        **shard_kwargs,
+    )
 
 
 class BlockTopKLazyScores(tp.NamedTuple):
@@ -613,6 +757,50 @@ class BlockTopKIndexer(BaseIndexer):
                 block_starts=jnp.zeros((batch, 1, 0, k_pick), jnp.int32),
                 selected_scores=jnp.zeros((batch, 1, 0, k_pick), jnp.float32),
                 tail_indices=jnp.zeros((batch, 1, 0, max(ratio - 1, 0)), jnp.int32),
+                lazy_scores=lazy_scores,
+                q_indices=info["q_idx"],
+                visible=info["visible"],
+                q_segment_ids=info["q_seg"],
+                kv_segment_ids=info["kv_seg"],
+            )
+
+        gpu_picked = _try_gpu_tilelang_block_topk_select(
+            q_roped=info["q_roped"],
+            block_keys=info["block_keys"],
+            complete=info["complete"],
+            block_end=info["block_end"],
+            q_idx=info["q_idx"],
+            q_valid=info["q_valid"],
+            block_seg=info["block_seg"],
+            q_seg=info["q_seg"],
+            k_pick=k_pick,
+            precision=getattr(self, "precision", None),
+        )
+        if gpu_picked is not None:
+            picked_idx, blk_scores = gpu_picked
+            picked_idx = jax.ad_checkpoint.checkpoint_name(picked_idx, "attn_fwd_out")
+            blk_scores = jax.ad_checkpoint.checkpoint_name(blk_scores, "attn_fwd_out")
+            picked_valid = picked_idx >= 0
+            safe_picked = jnp.clip(picked_idx, 0, max_blocks - 1)
+            blk_starts = jnp.where(
+                picked_valid,
+                jnp.take_along_axis(info["start_pos"][:, None, :], safe_picked, axis=2),
+                -1,
+            )
+            q_idx_arr = info["q_idx"]
+            q_seg_start = info["q_seg_start"]
+            q_live_valid = info["q_live"] & info["q_valid"]
+            rel_q = q_idx_arr - q_seg_start
+            n_complete = jnp.where(q_live_valid, (rel_q + 1) // ratio, 0)
+            tail_start = q_seg_start + n_complete * ratio
+            tail_offsets = jnp.arange(max(ratio - 1, 0), dtype=jnp.int32)
+            tails = tail_start[..., None] + tail_offsets
+            tail_valid = (tails <= q_idx_arr[..., None]) & q_live_valid[..., None]
+            tails = jnp.where(tail_valid, tails, -1)
+            return BlockTopKSelection(
+                block_starts=blk_starts[:, None, :, :],
+                selected_scores=blk_scores[:, None, :, :],
+                tail_indices=tails[:, None, :, :],
                 lazy_scores=lazy_scores,
                 q_indices=info["q_idx"],
                 visible=info["visible"],

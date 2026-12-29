@@ -546,6 +546,27 @@ class KernelDeltaAttention(spx.Module):
             )
 
         conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
+        resolver = self.config.runtime_sharding_resolver
+        conv_mesh = conv_b_ax = None
+        if jax.default_backend() == "gpu" and cache_view is None and segment_ids is None:
+            from easydel.infra.sharding import is_mpmd_mesh, resolve_stage_mesh
+
+            raw_mesh = getattr(self.config, "mesh", None)
+            if raw_mesh is not None and not is_mpmd_mesh(raw_mesh):
+                stage_mesh = resolve_stage_mesh(raw_mesh, arr=query)
+                jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
+                if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and resolver is not None:
+                    h_spec = resolver.with_mesh(stage_mesh).resolve(
+                        dynamic_axes=common_types.HiddenStateSharding,
+                        shape=query.shape,
+                    )
+                    cand_b_ax = h_spec[0] if len(h_spec) == 3 else None
+                    tp_ax = h_spec[2] if len(h_spec) == 3 else None
+                    b_size = int(mesh_axis_size(stage_mesh, cand_b_ax))
+                    tp_size = int(mesh_axis_size(stage_mesh, tp_ax))
+                    if b_size > 1 and tp_size <= 1 and batch_size % b_size == 0:
+                        conv_mesh = jax_mesh
+                        conv_b_ax = cand_b_ax
         conv_states = {}
         convolved = {}
         for name, stream in (("q", query), ("k", key), ("v", value)):
@@ -558,9 +579,10 @@ class KernelDeltaAttention(spx.Module):
                 output_dtype=conv_output_dtype,
                 reuse_partial_state=True,
                 segment_ids=segment_ids,
+                fused_mesh=conv_mesh,
+                fused_batch_axis=conv_b_ax,
             )
 
-        resolver = self.config.runtime_sharding_resolver
         query = apply_logical_sharding(
             convolved["q"].reshape(batch_size, seq_len, self.num_heads, self.head_k_dim),
             dynamic_axes=common_types.AttnQSharding,
@@ -596,7 +618,15 @@ class KernelDeltaAttention(spx.Module):
             # training still resets at every boundary.
             continue_initial_state=cache_view is not None,
             chunk_impl=self._chunk_impl(),
-            chunk_precision=self.config.kda_chunk_precision,
+            chunk_precision=(
+                self._serving_chunk_precision()
+                if (
+                    jax.default_backend() == "gpu"
+                    and self.config.kda_chunk_impl is None
+                    and jnp.dtype(self.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+                )
+                else self.config.kda_chunk_precision
+            ),
             fallback_to_scan=self.config.kda_chunk_impl is None,
             # The safe gate keeps every log-decay in [lower_bound, 0), so the bound is a valid ``decay_lower_bound``
             # promise; the softplus gate passes None.
