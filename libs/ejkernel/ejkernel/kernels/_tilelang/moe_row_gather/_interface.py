@@ -52,11 +52,14 @@ def _gpu_environment_unsupported_reason() -> str | None:
     return None
 
 
-def row_gather_unsupported_reason(x, indices, scale=None, dot_with=None, out_dtype=None) -> str | None:
+def row_gather_unsupported_reason(
+    x, indices, scale=None, dot_with=None, out_dtype=None, *, skip_negative: bool = False
+) -> str | None:
     """Why TileLang ``moe_row_gather`` cannot run for these arguments (``None``: it can).
 
     Only ``.shape`` / ``.dtype`` are read, so ``jax.ShapeDtypeStruct`` arguments work.
     """
+    _ = skip_negative
     env_reason = _gpu_environment_unsupported_reason()
     if env_reason is not None:
         return env_reason
@@ -122,22 +125,24 @@ def moe_row_gather(
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
     valid_rows: Int[Array, ""] | None = None,
+    skip_negative: bool = False,
 ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
     """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>`` via TileLang GPU.
 
     Args:
         x: ``[src_rows, hidden]`` source rows (float16, bfloat16, or float32).
-        indices: ``[rows]`` row ids (clamped to range).
+        indices: ``[rows]`` row ids (clamped to range; negative = inactive row under ``skip_negative``).
         scale: Optional ``[rows]`` fp32 factor applied before casting back to ``x.dtype``.
         dot_with: Optional ``[rows, hidden]``; returns the fp32 dot of each gathered (unscaled) row with it.
         out_dtype: Optional output dtype override (float16, bfloat16, float32, or int8).
         valid_rows: Optional scalar int32 prefix bound. When provided, only source rows ``[0, valid_rows)`` are
             read and output rows at or past ``valid_rows`` are skipped.
+        skip_negative: When ``True``, negative indices issue zero source/dot reads and output exact zero.
 
     Returns:
         ``(out [rows, hidden], dot [rows] fp32 or None)``.
     """
-    return moe_row_gather_tilelang(x, indices, scale, dot_with, out_dtype, valid_rows)
+    return moe_row_gather_tilelang(x, indices, scale, dot_with, out_dtype, valid_rows, skip_negative)
 
 
 @kernel_registry.register("moe_row_gather_sum", Platform.TILELANG, Backend.GPU, priority=20)

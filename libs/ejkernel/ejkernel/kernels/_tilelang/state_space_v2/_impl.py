@@ -59,6 +59,7 @@ from ._kernel import (
     make_chunk_bwd_dh_out_sm100_tmem_prim_func,
     make_chunk_bwd_dx_ddt_prim_func,
     make_chunk_bwd_dx_ddt_sm100_tmem_prim_func,
+    make_chunk_bwd_stage3_fused_sm100_tmem_prim_func,
     make_chunk_cumsum_and_states_prim_func,
     make_chunk_cumsum_and_states_sm100_tmem_prim_func,
     make_chunk_output_prim_func,
@@ -139,6 +140,13 @@ def _can_use_sm100_tmem(chunk_size: int, head_dim: int, ssm_state_size: int, dty
     )
 
 
+def _can_use_sm100_fused_stage3(chunk_size: int, head_dim: int, ssm_state_size: int, dtype) -> bool:
+    """Return True when Backward Stage 3 qualifies for single-kernel fused SM100 TMEM."""
+    return _can_use_sm100_tmem(chunk_size, head_dim, ssm_state_size, dtype) and (
+        int(head_dim) == 64 and int(ssm_state_size) == 128
+    )
+
+
 @functools.lru_cache(maxsize=1)
 def _get_smem_budget_bytes() -> int:
     """Return a safe per-CTA SMEM budget for the active NVIDIA GPU architecture."""
@@ -181,6 +189,7 @@ _BWD_DH_OUT_CACHE: dict[tuple, callable] = {}
 _BWD_STATE_PASS_CACHE: dict[tuple, callable] = {}
 _BWD_DB_DC_CACHE: dict[tuple, callable] = {}
 _BWD_DX_DDT_CACHE: dict[tuple, callable] = {}
+_BWD_STAGE3_FUSED_CACHE: dict[tuple, callable] = {}
 _REDUCE_BHC_CACHE: dict[tuple, callable] = {}
 _REDUCE_BHC_PAIR_CACHE: dict[tuple, callable] = {}
 _FFI_CACHE: dict[tuple, callable] = {}
@@ -328,6 +337,7 @@ def _get_state_passing_ffi(B, S, H, P, N, L, state_dtype=jnp.float32, has_segmen
             prim,
             output_shape_dtype=out_specs,
             input_output_aliases={0: 0},
+            pass_configs=_pass_configs_for_dtype(st_dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _STATE_PASS_CACHE[key] = ffi
@@ -451,6 +461,7 @@ def _get_bwd_state_passing_ffi(B, S, H, P, N, L, state_dtype=jnp.float32, has_se
                 jax.ShapeDtypeStruct((B, H, P, N), jnp.float32),
             ),
             input_output_aliases={0: 0},
+            pass_configs=_pass_configs_for_dtype(st_dtype),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_STATE_PASS_CACHE[key] = ffi
@@ -587,6 +598,58 @@ def _get_bwd_dx_ddt_ffi(B, S, H, G, P, N, L, dtype, state_dtype=jnp.float32, has
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _BWD_DX_DDT_CACHE[key] = ffi
+        return ffi
+
+
+def _get_bwd_stage3_fused_ffi(
+    B,
+    S,
+    H,
+    G,
+    P,
+    N,
+    L,
+    dtype,
+    bc_out_dtype=None,
+    state_dtype=jnp.float32,
+    has_segment_ids: bool = False,
+):
+    NC = math.ceil(S / L)
+    has_seg = bool(has_segment_ids)
+    eff_bc_dtype = jnp.float32 if bc_out_dtype is None else jnp.dtype(bc_out_dtype)
+    st_dtype = jnp.dtype(state_dtype)
+    key = (B, S, H, G, P, N, L, str(jnp.dtype(dtype)), str(eff_bc_dtype), str(st_dtype), has_seg)
+    with _LOCK:
+        cached = _BWD_STAGE3_FUSED_CACHE.get(key)
+        if cached is not None:
+            return cached
+        prim = make_chunk_bwd_stage3_fused_sm100_tmem_prim_func(
+            batch=B,
+            seq_len=S,
+            num_heads=H,
+            n_groups=G,
+            head_dim=P,
+            ssm_state_size=N,
+            chunk_size=L,
+            dtype=dtype,
+            bc_out_dtype=eff_bc_dtype,
+            state_dtype=st_dtype,
+            has_segment_ids=has_seg,
+        )
+        ffi = build_tilelang_call(
+            prim,
+            output_shape_dtype=(
+                jax.ShapeDtypeStruct((B, S, H, P), dtype),
+                jax.ShapeDtypeStruct((B, S, G, N), eff_bc_dtype),
+                jax.ShapeDtypeStruct((B, S, G, N), eff_bc_dtype),
+                jax.ShapeDtypeStruct((B, S, H), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, NC), jnp.float32),
+                jax.ShapeDtypeStruct((B, H, NC), jnp.float32),
+            ),
+            pass_configs=_pass_configs_for_dtype(dtype),
+            compile_flags=_DEFAULT_COMPILE_FLAGS,
+        )
+        _BWD_STAGE3_FUSED_CACHE[key] = ffi
         return ffi
 
 
@@ -959,40 +1022,65 @@ def _ssm2_bwd(chunk_size: int, residual, g):
         dH_out = _get_bwd_dh_out_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(dY_ts, C_ts, dA_cumsum)
         dZ, dH0 = _get_bwd_state_passing_ffi(B, S, H, P, N, L, state_dtype=st_dtype)(dH_out, dA_cumsum, dHf_f32)
         bc_out_dtype = Bp.dtype if Bp.dtype == C.dtype else jnp.float32
-        dBp, dC, ds1, dS_inter = _get_bwd_db_dc_ffi(
-            B,
-            S,
-            H,
-            G,
-            P,
-            N,
-            L,
-            x.dtype,
-            bc_out_dtype=bc_out_dtype,
-            state_dtype=st_dtype,
-        )(
-            x,
-            Bp_ts,
-            C_ts,
-            dt_f32,
-            dA_cumsum,
-            prev_states,
-            dY_ts,
-            dZ,
-        )
-        dX, dDt, dA_bhc, dD_bhc = _get_bwd_dx_ddt_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(
-            x,
-            A_f32,
-            Bp_ts,
-            C_ts,
-            D_f32,
-            dt_f32,
-            dA_cumsum,
-            dY_ts,
-            dZ,
-            ds1,
-            dS_inter,
-        )
+        if _can_use_sm100_fused_stage3(L, P, N, x.dtype):
+            dX, dBp, dC, dDt, dA_bhc, dD_bhc = _get_bwd_stage3_fused_ffi(
+                B,
+                S,
+                H,
+                G,
+                P,
+                N,
+                L,
+                x.dtype,
+                bc_out_dtype=bc_out_dtype,
+                state_dtype=st_dtype,
+            )(
+                x,
+                A_f32,
+                Bp_ts,
+                C_ts,
+                D_f32,
+                dt_f32,
+                dA_cumsum,
+                prev_states,
+                dY_ts,
+                dZ,
+            )
+        else:
+            dBp, dC, ds1, dS_inter = _get_bwd_db_dc_ffi(
+                B,
+                S,
+                H,
+                G,
+                P,
+                N,
+                L,
+                x.dtype,
+                bc_out_dtype=bc_out_dtype,
+                state_dtype=st_dtype,
+            )(
+                x,
+                Bp_ts,
+                C_ts,
+                dt_f32,
+                dA_cumsum,
+                prev_states,
+                dY_ts,
+                dZ,
+            )
+            dX, dDt, dA_bhc, dD_bhc = _get_bwd_dx_ddt_ffi(B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype)(
+                x,
+                A_f32,
+                Bp_ts,
+                C_ts,
+                D_f32,
+                dt_f32,
+                dA_cumsum,
+                dY_ts,
+                dZ,
+                ds1,
+                dS_inter,
+            )
         dA, dD = _get_reduce_bhc_pair(B, H, NC, A.dtype, D.dtype)(dA_bhc, dD_bhc)
         return (
             dX,
@@ -1166,45 +1254,72 @@ def _ssm2_seg_bwd(chunk_size: int, residual, g):
             chunk_gates,
         )
         bc_out_dtype = Bp.dtype if Bp.dtype == C.dtype else jnp.float32
-        dBp, dC, ds1, dS_inter = _get_bwd_db_dc_ffi(
-            B,
-            S,
-            H,
-            G,
-            P,
-            N,
-            L,
-            x.dtype,
-            bc_out_dtype=bc_out_dtype,
-            state_dtype=st_dtype,
-            has_segment_ids=True,
-        )(
-            x,
-            Bp_ts,
-            C_ts,
-            dt_f32,
-            dA_cumsum,
-            prev_states,
-            dY_ts,
-            dZ,
-            seg_i32,
-        )
-        dX, dDt, dA_bhc, dD_bhc = _get_bwd_dx_ddt_ffi(
-            B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype, has_segment_ids=True
-        )(
-            x,
-            A_f32,
-            Bp_ts,
-            C_ts,
-            D_f32,
-            dt_f32,
-            dA_cumsum,
-            dY_ts,
-            dZ,
-            ds1,
-            dS_inter,
-            seg_i32,
-        )
+        if _can_use_sm100_fused_stage3(L, P, N, x.dtype):
+            dX, dBp, dC, dDt, dA_bhc, dD_bhc = _get_bwd_stage3_fused_ffi(
+                B,
+                S,
+                H,
+                G,
+                P,
+                N,
+                L,
+                x.dtype,
+                bc_out_dtype=bc_out_dtype,
+                state_dtype=st_dtype,
+                has_segment_ids=True,
+            )(
+                x,
+                A_f32,
+                Bp_ts,
+                C_ts,
+                D_f32,
+                dt_f32,
+                dA_cumsum,
+                prev_states,
+                dY_ts,
+                dZ,
+                seg_i32,
+            )
+        else:
+            dBp, dC, ds1, dS_inter = _get_bwd_db_dc_ffi(
+                B,
+                S,
+                H,
+                G,
+                P,
+                N,
+                L,
+                x.dtype,
+                bc_out_dtype=bc_out_dtype,
+                state_dtype=st_dtype,
+                has_segment_ids=True,
+            )(
+                x,
+                Bp_ts,
+                C_ts,
+                dt_f32,
+                dA_cumsum,
+                prev_states,
+                dY_ts,
+                dZ,
+                seg_i32,
+            )
+            dX, dDt, dA_bhc, dD_bhc = _get_bwd_dx_ddt_ffi(
+                B, S, H, G, P, N, L, x.dtype, state_dtype=st_dtype, has_segment_ids=True
+            )(
+                x,
+                A_f32,
+                Bp_ts,
+                C_ts,
+                D_f32,
+                dt_f32,
+                dA_cumsum,
+                dY_ts,
+                dZ,
+                ds1,
+                dS_inter,
+                seg_i32,
+            )
         dA, dD = _get_reduce_bhc_pair(B, H, NC, A.dtype, D.dtype)(dA_bhc, dD_bhc)
         return (
             dX,

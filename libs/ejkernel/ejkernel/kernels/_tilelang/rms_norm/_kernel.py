@@ -66,6 +66,15 @@ except ModuleNotFoundError:  # pragma: no cover - tilelang is optional on CPU/TP
 
 from ejkernel.callib._tilelang_ffi import tilelang_dynamic
 
+from ._gated_vec_pure import (
+    build_rms_norm_gated_bwd_full_group_pure,
+    build_rms_norm_gated_bwd_group_pack_pure,
+    build_rms_norm_gated_bwd_multi_row_pure,
+    build_rms_norm_gated_fwd_full_group_pure,
+    build_rms_norm_gated_fwd_group_pack_pure,
+    build_rms_norm_gated_fwd_multi_row_pure,
+    resolve_gated_pure_vec_mode,
+)
 from ._vec_pure import (
     build_rms_norm_bwd_vec_pure,
     build_rms_norm_fwd_vec_pure,
@@ -191,6 +200,20 @@ def _vec_width_for_group(group_size: int, x_dtype=jnp.bfloat16) -> int:
     if (g % 2 == 0) and g >= 64:
         return 2
     return 1
+
+
+def _gated_vec_width(dim: int, n_groups: int, x_dtype=jnp.bfloat16, *, threads: int | None = None) -> int:
+    """Choose inner vector width ``VEC`` for ``rms_norm_gated``.
+
+    Unlocks 128-bit ``VEC = 8`` for 16-bit ``G == 128`` when ``NG == 1``
+    (``multi_row``) or ``NG % 4 == 0`` (``group_pack``), matching the
+    register-resident pure-vec ``rms_norm_gated`` kernels.
+    """
+    ng = int(n_groups)
+    g = int(dim) // ng
+    if threads is None and int(jnp.dtype(x_dtype).itemsize) == 2 and g == 128 and (ng == 1 or (ng % 4) == 0):
+        return 8
+    return _vec_width_for_group(g, x_dtype)
 
 
 def _resolve_rms_tiling(
@@ -2307,6 +2330,63 @@ def make_rms_norm_gated_fwd_prim_func(
     eps_f = float(eps)
     G_f = float(G)
 
+    g_vec = _gated_vec_width(D, NG, x_dtype, threads=threads)
+    g_itemsize = int(jnp.dtype(x_dtype).itemsize)
+    pure_mode, pure_factor, pure_bv, pure_ht = resolve_gated_pure_vec_mode(D, NG, g_vec, g_itemsize, threads=threads)
+    if pure_mode == "multi_row":
+        return build_rms_norm_gated_fwd_multi_row_pure(
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            wr=pure_factor,
+            threads=pure_bv,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            save_stats=SAVE_STATS,
+            eps_f=eps_f,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+        )
+    if pure_mode == "group_pack":
+        return build_rms_norm_gated_fwd_group_pack_pure(
+            ng=NG,
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            gr=pure_factor,
+            threads=pure_bv,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            save_stats=SAVE_STATS,
+            eps_f=eps_f,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+        )
+    if pure_mode == "full_group":
+        return build_rms_norm_gated_fwd_full_group_pure(
+            ng=NG,
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            bv=pure_bv,
+            ht=pure_ht,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            save_stats=SAVE_STATS,
+            eps_f=eps_f,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+        )
+
     VEC, auto_threads, auto_tiles = _resolve_rms_tiling(G, x_dtype=x_dtype, is_bwd=False)
     GV = G // VEC
     if threads is not None and int(threads) >= 32:
@@ -3329,6 +3409,60 @@ def make_rms_norm_gated_bwd_dx_dw_prim_func(
     GATE_BEFORE_NORM = HAS_GATE and (not NORM_BEFORE_GATE)
     GATE_AFTER_NORM = HAS_GATE and NORM_BEFORE_GATE
     G_f = float(G)
+
+    g_vec = _gated_vec_width(D, NG, x_dtype, threads=threads)
+    g_itemsize = int(jnp.dtype(x_dtype).itemsize)
+    pure_mode, pure_factor, pure_bv, pure_ht = resolve_gated_pure_vec_mode(D, NG, g_vec, g_itemsize, threads=threads)
+    if pure_mode == "multi_row":
+        return build_rms_norm_gated_bwd_multi_row_pure(
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            wr=pure_factor,
+            threads=pure_bv,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+            dy_ts=dy_ts,
+        )
+    if pure_mode == "group_pack":
+        return build_rms_norm_gated_bwd_group_pack_pure(
+            ng=NG,
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            gr=pure_factor,
+            threads=pure_bv,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+            dy_ts=dy_ts,
+        )
+    if pure_mode == "full_group":
+        return build_rms_norm_gated_bwd_full_group_pure(
+            ng=NG,
+            g=G,
+            gv=G // g_vec,
+            vec=g_vec,
+            bv=pure_bv,
+            ht=pure_ht,
+            has_gate=HAS_GATE,
+            use_silu=USE_SILU,
+            norm_before_gate=NORM_BEFORE_GATE,
+            rms_norm=RMS_NORM,
+            x_ts=x_ts,
+            g_ts=g_ts,
+            w_ts=w_ts,
+            dy_ts=dy_ts,
+        )
 
     VEC, auto_threads, auto_tiles = _resolve_rms_tiling(G, x_dtype=x_dtype, is_bwd=True)
     GV = G // VEC

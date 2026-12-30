@@ -2981,21 +2981,25 @@ def make_qsa_build_tile_mask_128_prim_func(
     has_kv_pos: bool,
     has_q_phys: bool,
     has_segments: bool,
+    has_tails: bool = False,
+    tail_width: int = 0,
 ):
     """Build coalesced per-tile 128-bit query masks ``(MaskLo, MaskHi, BlockHasMask)``.
 
     Replaces the 3-launch inverted-index build (``inv_count + inv_scan + inv_scatter``)
     with ONE zero-atomic 64-thread kernel for TMA-direct ``BN = 128`` SM100 TMEM
-    ``bwd_dkv``. Grid ``(NUM_QB, B_IDX * ceildiv(TILES, 64))`` assigns each CTA
-    64 consecutive queries and 64 consecutive KV tiles (~75 KiB padded SMEM ->
-    3 CTAs/SM, 2,048 CTAs at ``S = 32768``): 2 warps perform 128-byte coalesced
-    ``BlockStarts`` staging, all 64 threads accumulate their own query's 128-bit
-    tile masks in parallel (100% active lanes, zero bank conflicts, zero atomics),
-    and flush coalesced 512-byte stores into ``MaskLo/MaskHi [B_IDX, TILES, QL]``
-    plus the per-64-query-block skip flag ``BlockHasMask [B_IDX, TILES, NUM_QB]``.
+    kernels (``CuteQsaFwd256``, ``CuteQsaBwdDQ256``, and ``CuteQsaBwdDKV256``).
+    Grid ``(NUM_QB, B_IDX * ceildiv(TILES, 64))`` assigns each CTA 64 consecutive
+    queries and 64 consecutive KV tiles (~75 KiB padded SMEM -> 3 CTAs/SM, 2,048 CTAs
+    at ``S = 32768``): skips strictly causal upper-triangle tile chunks with zero
+    ``BlockStarts`` reads, stages 128-byte coalesced ``BlockStarts`` across 2 warps,
+    accumulates per-query 128-bit tile masks (optionally ORing ``TailIndices`` when
+    ``has_tails=True``), flushes coalesced 512-byte stores into ``MaskLo/MaskHi``,
+    and emits a 4-bit 16-query sub-block activity mask in ``BlockHasMask`` (non-zero
+    iff any of the 64 queries attends the tile; bits 0..3 correspond to 16-query slices).
 
     Buffer contract (``out_idx=None``):
-        Inputs: ``(BlockStarts, QPos, QPhys, QSeg)``
+        Inputs: ``(BlockStarts, QPos, QPhys, QSeg, TailIndices)``
         Outputs: ``(MaskLo, MaskHi, BlockHasMask)``
     """
     if T is None:
@@ -3015,10 +3019,16 @@ def make_qsa_build_tile_mask_128_prim_func(
     HAS_KV_POS = bool(has_kv_pos) and HAS_Q_POS
     HAS_Q_PHYS = bool(has_q_phys)
     HAS_SEG = bool(has_segments)
+    HAS_TAILS = bool(has_tails) and int(tail_width) > 0
+    T_TAIL = int(tail_width) if HAS_TAILS else 0
+    T_BUF = max(1, T_TAIL)
+    FAST_CAUSAL_SKIP = CAUSAL and (not HAS_Q_POS) and (not HAS_Q_PHYS)
 
     QPOS_R = R if HAS_Q_POS else 1
     QPHYS_R = R if HAS_Q_PHYS else 1
     SEG_R = R if HAS_SEG else 1
+    TAIL_R = R if HAS_TAILS else 1
+    TAIL_H = HIDX if HAS_TAILS else 1
 
     TILES = (KV + INV_TILE_K_128 - 1) // INV_TILE_K_128
     NUM_QB = (QL + 63) // 64
@@ -3040,6 +3050,7 @@ def make_qsa_build_tile_mask_128_prim_func(
         QPos: T.Tensor((QPOS_R,), "int32"),
         QPhys: T.Tensor((QPHYS_R,), "int32"),
         QSeg: T.Tensor((SEG_R,), "int32"),
+        TailIndices: T.Tensor((TAIL_R, TAIL_H, T_BUF), "int32"),
         MaskLo: T.Tensor((B_IDX, TILES, QL), "int64"),
         MaskHi: T.Tensor((B_IDX, TILES, QL), "int64"),
         BlockHasMask: T.Tensor((B_IDX, TILES, NUM_QB), "int32"),
@@ -3071,6 +3082,8 @@ def make_qsa_build_tile_mask_128_prim_func(
                 _opt_ref[0] = QPhys[0]
             if not HAS_SEG:
                 _opt_ref[0] = QSeg[0]
+            if not HAS_TAILS:
+                _opt_ref[0] = TailIndices[0, 0, 0]
 
             # 1-thread-per-query padded 2D SMEM (75.2 KiB -> 3 CTAs/SM, zero bank conflicts,
             # zero atomics, 100% active threads across all 64 queries in parallel).
@@ -3124,124 +3137,156 @@ def make_qsa_build_tile_mask_128_prim_func(
             T.sync_threads()
 
             q_lim_c = qlim_sh[tid]
+            do_scan = T.if_then_else((t_base << INV_TILE_SHIFT_128) <= (q_base + 63), 1, 0) if FAST_CAUSAL_SKIP else 1
 
-            for bc in T.serial(BLK_CHUNKS):
-                base_k = bc * BLK_TILE
-                k_len = T.min(BLK_TILE, K_BLOCKS - base_k)
-                # Coalesced 128-byte loads of 32 consecutive BlockStarts per query across 2 warps.
-                for q_step in T.serial(32):
-                    q_l = warp_id * 32 + q_step
-                    q_g_ld = q_base + q_l
-                    row_ld = b * QL + T.min(q_g_ld, QL - 1)
-                    if (qact_sh[q_l] != 0) & (lane < k_len):
-                        st_ld = BlockStarts[row_ld, idx_h, base_k + lane]
-                        Starts_sh[q_l, lane] = T.if_then_else((st_ld >= 0) & (st_ld <= qlim_sh[q_l]), st_ld, -1)
+            for _sc in T.serial(do_scan):
+                for bc in T.serial(BLK_CHUNKS):
+                    base_k = bc * BLK_TILE
+                    k_len = T.min(BLK_TILE, K_BLOCKS - base_k)
+                    # Coalesced 128-byte loads of 32 consecutive BlockStarts per query across 2 warps.
+                    for q_step in T.serial(32):
+                        q_l = warp_id * 32 + q_step
+                        q_g_ld = q_base + q_l
+                        row_ld = b * QL + T.min(q_g_ld, QL - 1)
+                        if (qact_sh[q_l] != 0) & (lane < k_len):
+                            st_ld = BlockStarts[row_ld, idx_h, base_k + lane]
+                            Starts_sh[q_l, lane] = T.if_then_else((st_ld >= 0) & (st_ld <= qlim_sh[q_l]), st_ld, -1)
+                        else:
+                            Starts_sh[q_l, lane] = -1
+                    T.sync_threads()
+
+                    if FAST_SMALL_BS:
+                        for k in T.serial(k_len):
+                            st_v = Starts_sh[tid, k]
+                            if st_v >= 0:
+                                bend_v = T.min(st_v + BS - 1, q_lim_c)
+                                t0_s = st_v >> INV_TILE_SHIFT_128
+                                t1_s = bend_v >> INV_TILE_SHIFT_128
+                                if (t0_s >= t_base) & (t0_s < t_end):
+                                    tl0 = T.min(T.max(t0_s - t_base, 0), T_CHUNK - 1)
+                                    lo_v = st_v & INV_TILE_MASK_128
+                                    hi_v = T.if_then_else(t1_s == t0_s, bend_v & INV_TILE_MASK_128, INV_TILE_MASK_128)
+                                    span_lo_v = T.min(hi_v, 63) - lo_v + 1
+                                    bits_lo_v = T.if_then_else(
+                                        lo_v < 64,
+                                        T.if_then_else(
+                                            span_lo_v >= 64,
+                                            all_ones64,
+                                            ((one64 << T.Cast("uint64", span_lo_v & 63)) - one64)
+                                            << T.Cast("uint64", lo_v & 63),
+                                        ),
+                                        zero64,
+                                    )
+                                    lo_hi_v = T.max(lo_v, 64) - 64
+                                    span_hi_v = (hi_v - 64) - lo_hi_v + 1
+                                    bits_hi_v = T.if_then_else(
+                                        hi_v >= 64,
+                                        T.if_then_else(
+                                            span_hi_v >= 64,
+                                            all_ones64,
+                                            ((one64 << T.Cast("uint64", span_hi_v & 63)) - one64)
+                                            << T.Cast("uint64", lo_hi_v & 63),
+                                        ),
+                                        zero64,
+                                    )
+                                    MaskLo_sh[tl0, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskLo_sh[tl0, tid]) | bits_lo_v
+                                    )
+                                    MaskHi_sh[tl0, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskHi_sh[tl0, tid]) | bits_hi_v
+                                    )
+                                if (t1_s != t0_s) & (t1_s >= t_base) & (t1_s < t_end):
+                                    tl1 = T.min(T.max(t1_s - t_base, 0), T_CHUNK - 1)
+                                    hi_v = bend_v & INV_TILE_MASK_128
+                                    span_lo_v = T.min(hi_v, 63) + 1
+                                    bits_lo_v = T.if_then_else(
+                                        span_lo_v >= 64,
+                                        all_ones64,
+                                        (one64 << T.Cast("uint64", span_lo_v & 63)) - one64,
+                                    )
+                                    span_hi_v = (hi_v - 64) + 1
+                                    bits_hi_v = T.if_then_else(
+                                        hi_v >= 64,
+                                        T.if_then_else(
+                                            span_hi_v >= 64,
+                                            all_ones64,
+                                            (one64 << T.Cast("uint64", span_hi_v & 63)) - one64,
+                                        ),
+                                        zero64,
+                                    )
+                                    MaskLo_sh[tl1, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskLo_sh[tl1, tid]) | bits_lo_v
+                                    )
+                                    MaskHi_sh[tl1, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskHi_sh[tl1, tid]) | bits_hi_v
+                                    )
                     else:
-                        Starts_sh[q_l, lane] = -1
-                T.sync_threads()
+                        for k in T.serial(k_len):
+                            st_v = Starts_sh[tid, k]
+                            if st_v >= 0:
+                                bend_v = T.min(st_v + BS - 1, q_lim_c)
+                                t0_s = T.max(st_v >> INV_TILE_SHIFT_128, t_base)
+                                t1_s = T.min(bend_v >> INV_TILE_SHIFT_128, t_end - 1)
+                                nspan_v = T.max(0, t1_s - t0_s + 1)
+                                for dt in T.serial(nspan_v):
+                                    t_s = t0_s + dt
+                                    tl_s = T.min(T.max(t_s - t_base, 0), T_CHUNK - 1)
+                                    lo_v = T.max(st_v, t_s << INV_TILE_SHIFT_128) - (t_s << INV_TILE_SHIFT_128)
+                                    hi_v = T.min(bend_v, (t_s << INV_TILE_SHIFT_128) + INV_TILE_MASK_128) - (
+                                        t_s << INV_TILE_SHIFT_128
+                                    )
+                                    span_lo_v = T.min(hi_v, 63) - lo_v + 1
+                                    bits_lo_v = T.if_then_else(
+                                        lo_v < 64,
+                                        T.if_then_else(
+                                            span_lo_v >= 64,
+                                            all_ones64,
+                                            ((one64 << T.Cast("uint64", span_lo_v & 63)) - one64)
+                                            << T.Cast("uint64", lo_v & 63),
+                                        ),
+                                        zero64,
+                                    )
+                                    lo_hi_v = T.max(lo_v, 64) - 64
+                                    span_hi_v = (hi_v - 64) - lo_hi_v + 1
+                                    bits_hi_v = T.if_then_else(
+                                        hi_v >= 64,
+                                        T.if_then_else(
+                                            span_hi_v >= 64,
+                                            all_ones64,
+                                            ((one64 << T.Cast("uint64", span_hi_v & 63)) - one64)
+                                            << T.Cast("uint64", lo_hi_v & 63),
+                                        ),
+                                        zero64,
+                                    )
+                                    MaskLo_sh[tl_s, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskLo_sh[tl_s, tid]) | bits_lo_v
+                                    )
+                                    MaskHi_sh[tl_s, tid] = T.Cast(
+                                        "int64", T.Cast("uint64", MaskHi_sh[tl_s, tid]) | bits_hi_v
+                                    )
+                    T.sync_threads()
 
-                if FAST_SMALL_BS:
-                    for k in T.serial(k_len):
-                        st_v = Starts_sh[tid, k]
-                        if st_v >= 0:
-                            bend_v = T.min(st_v + BS - 1, q_lim_c)
-                            t0_s = st_v >> INV_TILE_SHIFT_128
-                            t1_s = bend_v >> INV_TILE_SHIFT_128
-                            if (t0_s >= t_base) & (t0_s < t_end):
-                                tl0 = T.min(T.max(t0_s - t_base, 0), T_CHUNK - 1)
-                                lo_v = st_v & INV_TILE_MASK_128
-                                hi_v = T.if_then_else(t1_s == t0_s, bend_v & INV_TILE_MASK_128, INV_TILE_MASK_128)
-                                span_lo_v = T.min(hi_v, 63) - lo_v + 1
-                                bits_lo_v = T.if_then_else(
-                                    lo_v < 64,
-                                    T.if_then_else(
-                                        span_lo_v >= 64,
-                                        all_ones64,
-                                        ((one64 << T.Cast("uint64", span_lo_v & 63)) - one64)
-                                        << T.Cast("uint64", lo_v & 63),
-                                    ),
-                                    zero64,
-                                )
-                                lo_hi_v = T.max(lo_v, 64) - 64
-                                span_hi_v = (hi_v - 64) - lo_hi_v + 1
-                                bits_hi_v = T.if_then_else(
-                                    hi_v >= 64,
-                                    T.if_then_else(
-                                        span_hi_v >= 64,
-                                        all_ones64,
-                                        ((one64 << T.Cast("uint64", span_hi_v & 63)) - one64)
-                                        << T.Cast("uint64", lo_hi_v & 63),
-                                    ),
-                                    zero64,
-                                )
-                                MaskLo_sh[tl0, tid] = T.Cast("int64", T.Cast("uint64", MaskLo_sh[tl0, tid]) | bits_lo_v)
-                                MaskHi_sh[tl0, tid] = T.Cast("int64", T.Cast("uint64", MaskHi_sh[tl0, tid]) | bits_hi_v)
-                            if (t1_s != t0_s) & (t1_s >= t_base) & (t1_s < t_end):
-                                tl1 = T.min(T.max(t1_s - t_base, 0), T_CHUNK - 1)
-                                hi_v = bend_v & INV_TILE_MASK_128
-                                span_lo_v = T.min(hi_v, 63) + 1
-                                bits_lo_v = T.if_then_else(
-                                    span_lo_v >= 64,
-                                    all_ones64,
-                                    (one64 << T.Cast("uint64", span_lo_v & 63)) - one64,
-                                )
-                                span_hi_v = (hi_v - 64) + 1
-                                bits_hi_v = T.if_then_else(
-                                    hi_v >= 64,
-                                    T.if_then_else(
-                                        span_hi_v >= 64,
-                                        all_ones64,
-                                        (one64 << T.Cast("uint64", span_hi_v & 63)) - one64,
-                                    ),
-                                    zero64,
-                                )
-                                MaskLo_sh[tl1, tid] = T.Cast("int64", T.Cast("uint64", MaskLo_sh[tl1, tid]) | bits_lo_v)
-                                MaskHi_sh[tl1, tid] = T.Cast("int64", T.Cast("uint64", MaskHi_sh[tl1, tid]) | bits_hi_v)
-                else:
-                    for k in T.serial(k_len):
-                        st_v = Starts_sh[tid, k]
-                        if st_v >= 0:
-                            bend_v = T.min(st_v + BS - 1, q_lim_c)
-                            t0_s = T.max(st_v >> INV_TILE_SHIFT_128, t_base)
-                            t1_s = T.min(bend_v >> INV_TILE_SHIFT_128, t_end - 1)
-                            nspan_v = T.max(0, t1_s - t0_s + 1)
-                            for dt in T.serial(nspan_v):
-                                t_s = t0_s + dt
-                                tl_s = T.min(T.max(t_s - t_base, 0), T_CHUNK - 1)
-                                lo_v = T.max(st_v, t_s << INV_TILE_SHIFT_128) - (t_s << INV_TILE_SHIFT_128)
-                                hi_v = T.min(bend_v, (t_s << INV_TILE_SHIFT_128) + INV_TILE_MASK_128) - (
-                                    t_s << INV_TILE_SHIFT_128
-                                )
-                                span_lo_v = T.min(hi_v, 63) - lo_v + 1
-                                bits_lo_v = T.if_then_else(
-                                    lo_v < 64,
-                                    T.if_then_else(
-                                        span_lo_v >= 64,
-                                        all_ones64,
-                                        ((one64 << T.Cast("uint64", span_lo_v & 63)) - one64)
-                                        << T.Cast("uint64", lo_v & 63),
-                                    ),
-                                    zero64,
-                                )
-                                lo_hi_v = T.max(lo_v, 64) - 64
-                                span_hi_v = (hi_v - 64) - lo_hi_v + 1
-                                bits_hi_v = T.if_then_else(
-                                    hi_v >= 64,
-                                    T.if_then_else(
-                                        span_hi_v >= 64,
-                                        all_ones64,
-                                        ((one64 << T.Cast("uint64", span_hi_v & 63)) - one64)
-                                        << T.Cast("uint64", lo_hi_v & 63),
-                                    ),
-                                    zero64,
-                                )
-                                MaskLo_sh[tl_s, tid] = T.Cast(
-                                    "int64", T.Cast("uint64", MaskLo_sh[tl_s, tid]) | bits_lo_v
-                                )
-                                MaskHi_sh[tl_s, tid] = T.Cast(
-                                    "int64", T.Cast("uint64", MaskHi_sh[tl_s, tid]) | bits_hi_v
-                                )
-                T.sync_threads()
+                if HAS_TAILS:
+                    if qact_sh[tid] != 0:
+                        for r_t in T.serial(T_TAIL):
+                            tk_t = TailIndices[row, idx_h, r_t]
+                            if (tk_t >= 0) & (tk_t <= q_lim_c):
+                                t_ts = tk_t >> INV_TILE_SHIFT_128
+                                if (t_ts >= t_base) & (t_ts < t_end):
+                                    tl_t = T.min(T.max(t_ts - t_base, 0), T_CHUNK - 1)
+                                    loc_t = tk_t & INV_TILE_MASK_128
+                                    if loc_t < 64:
+                                        MaskLo_sh[tl_t, tid] = T.Cast(
+                                            "int64",
+                                            T.Cast("uint64", MaskLo_sh[tl_t, tid]) | (one64 << T.Cast("uint64", loc_t)),
+                                        )
+                                    else:
+                                        MaskHi_sh[tl_t, tid] = T.Cast(
+                                            "int64",
+                                            T.Cast("uint64", MaskHi_sh[tl_t, tid])
+                                            | (one64 << T.Cast("uint64", loc_t - 64)),
+                                        )
+                    T.sync_threads()
 
             # Coalesced 512-byte stores of all 64 consecutive queries per tile into MaskLo/MaskHi.
             for t_loc in T.serial(T_CHUNK):
@@ -3251,7 +3296,7 @@ def make_qsa_build_tile_mask_128_prim_func(
                     MaskHi[bi, t_g, q_i] = MaskHi_sh[t_loc, tid]
             T.sync_threads()
 
-            # Parallel per-tile non-zero reduction across all 64 queries in qb.
+            # Parallel per-tile 4-bit (16-Q sub-block) activity mask across all 64 queries in qb.
             t_g_out = t_base + tid
             if t_g_out < TILES:
                 any_v = 0
@@ -3259,7 +3304,7 @@ def make_qsa_build_tile_mask_128_prim_func(
                     if ((q_base + q_loc) < QL) & (
                         (MaskLo_sh[tid, q_loc] != T.Cast("int64", 0)) | (MaskHi_sh[tid, q_loc] != T.Cast("int64", 0))
                     ):
-                        any_v = 1
+                        any_v = any_v | (1 << (q_loc >> 4))
                 BlockHasMask[bi, t_g_out, qb] = any_v
 
     return qsa_build_tile_mask_128

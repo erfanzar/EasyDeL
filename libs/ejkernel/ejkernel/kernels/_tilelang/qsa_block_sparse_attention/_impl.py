@@ -103,18 +103,73 @@ _CAST_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
 
 
-def _get_cute_sm100_dkv_helpers():
-    """Lazily return Blackwell CuTe SM100 QSA ``bwd_dkv`` FFI builder when available."""
+def _get_cute_sm100_qsa_helpers():
+    """Lazily return Blackwell CuTe SM100 QSA ``(fwd, bwd_dq, bwd_dkv)`` FFI builders when available."""
     try:
         from ..._cute.qsa_block_sparse_attention import (
             get_cute_qsa_bwd_dkv_d256_ffi,
-            has_blackwell_cute_qsa_dkv_support,
+            get_cute_qsa_bwd_dq_d256_ffi,
+            get_cute_qsa_fwd_d256_ffi,
+            has_blackwell_cute_qsa_support,
         )
     except Exception:
         return None
-    if not has_blackwell_cute_qsa_dkv_support():
+    if not has_blackwell_cute_qsa_support():
         return None
-    return get_cute_qsa_bwd_dkv_d256_ffi
+    return (
+        get_cute_qsa_fwd_d256_ffi,
+        get_cute_qsa_bwd_dq_d256_ffi,
+        get_cute_qsa_bwd_dkv_d256_ffi,
+    )
+
+
+def _get_cute_sm100_dkv_helpers():
+    """Lazily return Blackwell CuTe SM100 QSA ``bwd_dkv`` FFI builder when available."""
+    helpers = _get_cute_sm100_qsa_helpers()
+    return None if helpers is None else helpers[2]
+
+
+def _get_cute_sm100_mask_helper():
+    """Lazily return Blackwell CuTe SM100 QSA ``build_tile_mask_128`` FFI builder when available."""
+    try:
+        from ..._cute.qsa_block_sparse_attention import (
+            get_cute_qsa_build_tile_mask_128_ffi,
+            has_blackwell_cute_qsa_support,
+        )
+    except Exception:
+        return None
+    if not has_blackwell_cute_qsa_support():
+        return None
+    return get_cute_qsa_build_tile_mask_128_ffi
+
+
+def _use_cute_sm100_qsa_d256(
+    *,
+    batch: int,
+    q_len: int,
+    kv_len: int,
+    idx_heads: int,
+    head_dim: int,
+    value_dim: int,
+    k_blocks: int,
+    dtype,
+) -> bool:
+    """Return True when Blackwell SM100 2-CTA CuTe QSA ``D=256`` fwd/bwd fast path applies."""
+    tiles_128 = (int(kv_len) + INV_TILE_K_128 - 1) // INV_TILE_K_128
+    num_qp = (int(q_len) + 127) // 128
+    return (
+        _is_sm100_tmem_gpu()
+        and (_get_cute_sm100_qsa_helpers() is not None)
+        and (jnp.dtype(dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)))
+        and (int(head_dim) == 256)
+        and (int(value_dim) == 256)
+        and (int(k_blocks) > 0)
+        and (int(k_blocks) <= 1024)
+        and (int(q_len) >= 64)
+        and (tiles_128 <= 512)
+        and (num_qp <= 512)
+        and (int(batch) * int(idx_heads) * tiles_128 * int(q_len) <= 33_554_432)
+    )
 
 
 def _select_tma_dkv_g_splits(
@@ -131,6 +186,32 @@ def _select_tma_dkv_g_splits(
     tiles = (int(kv_len) + INV_TILE_K_128 - 1) // INV_TILE_K_128
     base_ctas = int(batch) * num_groups * tiles
     if base_ctas < 768 and (q_per_group % 2) == 0 and q_per_group >= 4:
+        return 2
+    return 1
+
+
+def _select_cute_dkv_g_splits(
+    *,
+    batch: int,
+    kv_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    idx_heads: int,
+) -> int:
+    """Select 2-CTA cluster head-group split count ``g_splits`` for CuTe SM100 ``bwd_dkv``.
+
+    Each 2-CTA ``CuteQsaBwdDKV256Kernel`` cluster covers ``256`` KV tokens
+    (two ``128``-token QSA tiles). Splitting ``q_per_group`` by 2 whenever
+    ``q_per_group >= 8`` (or ``base_clusters <= 512`` with ``q_per_group >= 4``)
+    cuts longest sink/causal cluster latency in half (1.55x-1.86x faster on
+    clustered B300 workloads and faster/parity on random) while enabling
+    ``use_k_grp8`` L2 reuse at ``h_total >= 8``.
+    """
+    num_groups = math.lcm(int(idx_heads), int(num_kv_heads))
+    q_per_group = int(num_heads) // num_groups
+    k_clusters = (int(kv_len) + 255) // 256
+    base_clusters = int(batch) * num_groups * k_clusters
+    if (q_per_group % 2) == 0 and (q_per_group >= 8 or (base_clusters <= 512 and q_per_group >= 4)):
         return 2
     return 1
 
@@ -1199,9 +1280,15 @@ def _get_build_tile_mask_128_ffi(
     has_kv_pos: bool,
     has_q_phys: bool,
     has_segments: bool,
+    has_tails: bool = False,
+    tail_width: int = 0,
 ):
     tiles = (kv_len + INV_TILE_K_128 - 1) // INV_TILE_K_128
     num_qb = (q_len + 63) // 64
+    tails_b = bool(has_tails) and int(tail_width) > 0
+    tw_i = int(tail_width) if tails_b else 0
+    get_cute_mask_ffi = _get_cute_sm100_mask_helper() if _is_sm100_tmem_gpu() else None
+    use_cute_mask = get_cute_mask_ffi is not None
     key = (
         batch,
         q_len,
@@ -1214,11 +1301,32 @@ def _get_build_tile_mask_128_ffi(
         bool(has_kv_pos),
         bool(has_q_phys),
         bool(has_segments),
+        tails_b,
+        tw_i,
+        use_cute_mask,
     )
     with _LOCK:
         cached = _BUILD_MASK_128_CACHE.get(key)
         if cached is not None:
             return cached
+        if use_cute_mask:
+            _wrapped = get_cute_mask_ffi(
+                batch=batch,
+                q_len=q_len,
+                kv_len=kv_len,
+                idx_heads=idx_heads,
+                k_blocks=k_blocks,
+                block_size=block_size,
+                causal=causal,
+                has_q_pos=has_q_pos,
+                has_kv_pos=has_kv_pos,
+                has_q_phys=has_q_phys,
+                has_segments=has_segments,
+                has_tails=tails_b,
+                tail_width=tw_i,
+            )
+            _BUILD_MASK_128_CACHE[key] = _wrapped
+            return _wrapped
         prim = make_qsa_build_tile_mask_128_prim_func(
             batch=batch,
             q_len=q_len,
@@ -1231,9 +1339,11 @@ def _get_build_tile_mask_128_ffi(
             has_kv_pos=has_kv_pos,
             has_q_phys=has_q_phys,
             has_segments=has_segments,
+            has_tails=tails_b,
+            tail_width=tw_i,
         )
         b_idx = batch * idx_heads
-        ffi = build_tilelang_call(
+        raw_ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
                 jax.ShapeDtypeStruct((b_idx, tiles, q_len), jnp.int64),
@@ -1244,8 +1354,14 @@ def _get_build_tile_mask_128_ffi(
             compile_flags=_DEFAULT_COMPILE_FLAGS,
             pass_configs=_SPARSE_PASS_CONFIGS,
         )
-        _BUILD_MASK_128_CACHE[key] = ffi
-        return ffi
+
+        def _wrapped(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, tail_3d=None):
+            if tail_3d is None:
+                tail_3d = jnp.empty((1, 1, 1), dtype=jnp.int32)
+            return raw_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, tail_3d)
+
+        _BUILD_MASK_128_CACHE[key] = _wrapped
+        return _wrapped
 
 
 def _get_bwd_dkv_tma_d256_sm100_tmem_ffi(
@@ -1443,42 +1559,101 @@ def _qsa_block_sparse_core(
     _, kv_len, hkv, _ = (int(x) for x in key.shape)
     dv = int(value.shape[-1])
     idx_heads = int(blk_starts_3d.shape[1])
-    fwd_ffi = _get_fwd_ffi(
+    if _use_cute_sm100_qsa_d256(
         batch=b,
         q_len=q_len,
         kv_len=kv_len,
-        num_heads=hq,
-        num_kv_heads=hkv,
         idx_heads=idx_heads,
         head_dim=d,
         value_dim=dv,
         k_blocks=k_blocks,
-        block_size=block_size,
-        tail_width=tail_width,
-        has_tails=has_tails,
-        causal=causal,
-        has_q_pos=has_q_pos,
-        has_kv_pos=has_kv_pos,
-        has_q_phys=has_q_phys,
-        has_key_valid=has_key_valid,
-        has_segments=has_segments,
-        softmax_scale=softmax_scale,
         dtype=query.dtype,
-        save_lse=False,
-    )
-    out_3d, _ = fwd_ffi(
-        query.reshape(b * q_len, hq, d),
-        key,
-        value,
-        blk_starts_3d,
-        tail_3d,
-        q_pos_1d,
-        kv_pos_2d,
-        q_phys_1d,
-        key_valid_2d,
-        q_seg_1d,
-        kv_seg_2d,
-    )
+    ):
+        get_cute_fwd_ffi, _, _ = _get_cute_sm100_qsa_helpers()
+        tails_active = bool(has_tails) and int(tail_width) > 0
+        build_mask_ffi = _get_build_tile_mask_128_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_segments=has_segments,
+            has_tails=tails_active,
+            tail_width=tail_width,
+        )
+        mask_lo, mask_hi, block_has_mask = build_mask_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, tail_3d)
+        cute_fwd_ffi = get_cute_fwd_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+            save_lse=False,
+        )
+        out_3d, _ = cute_fwd_ffi(
+            query.reshape(b * q_len, hq, d),
+            key,
+            value,
+            mask_lo,
+            mask_hi,
+            block_has_mask,
+            q_pos_1d,
+            kv_pos_2d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+        )
+    else:
+        fwd_ffi = _get_fwd_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            head_dim=d,
+            value_dim=dv,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            tail_width=tail_width,
+            has_tails=has_tails,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+            save_lse=False,
+        )
+        out_3d, _ = fwd_ffi(
+            query.reshape(b * q_len, hq, d),
+            key,
+            value,
+            blk_starts_3d,
+            tail_3d,
+            q_pos_1d,
+            kv_pos_2d,
+            q_phys_1d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+        )
     out_3d = jax.ad_checkpoint.checkpoint_name(out_3d, "attn_fwd_out")
     return out_3d.reshape(b, q_len, hq, dv)
 
@@ -1515,42 +1690,101 @@ def _qsa_block_sparse_core_fwd(
     _, kv_len, hkv, _ = (int(x) for x in key.shape)
     dv = int(value.shape[-1])
     idx_heads = int(blk_starts_3d.shape[1])
-    fwd_ffi = _get_fwd_ffi(
+    if _use_cute_sm100_qsa_d256(
         batch=b,
         q_len=q_len,
         kv_len=kv_len,
-        num_heads=hq,
-        num_kv_heads=hkv,
         idx_heads=idx_heads,
         head_dim=d,
         value_dim=dv,
         k_blocks=k_blocks,
-        block_size=block_size,
-        tail_width=tail_width,
-        has_tails=has_tails,
-        causal=causal,
-        has_q_pos=has_q_pos,
-        has_kv_pos=has_kv_pos,
-        has_q_phys=has_q_phys,
-        has_key_valid=has_key_valid,
-        has_segments=has_segments,
-        softmax_scale=softmax_scale,
         dtype=query.dtype,
-        save_lse=True,
-    )
-    out_3d, lse_2d = fwd_ffi(
-        query.reshape(b * q_len, hq, d),
-        key,
-        value,
-        blk_starts_3d,
-        tail_3d,
-        q_pos_1d,
-        kv_pos_2d,
-        q_phys_1d,
-        key_valid_2d,
-        q_seg_1d,
-        kv_seg_2d,
-    )
+    ):
+        get_cute_fwd_ffi, _, _ = _get_cute_sm100_qsa_helpers()
+        tails_active = bool(has_tails) and int(tail_width) > 0
+        build_mask_ffi = _get_build_tile_mask_128_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_segments=has_segments,
+            has_tails=tails_active,
+            tail_width=tail_width,
+        )
+        mask_lo, mask_hi, block_has_mask = build_mask_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, tail_3d)
+        cute_fwd_ffi = get_cute_fwd_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+            save_lse=True,
+        )
+        out_3d, lse_2d = cute_fwd_ffi(
+            query.reshape(b * q_len, hq, d),
+            key,
+            value,
+            mask_lo,
+            mask_hi,
+            block_has_mask,
+            q_pos_1d,
+            kv_pos_2d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+        )
+    else:
+        fwd_ffi = _get_fwd_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            head_dim=d,
+            value_dim=dv,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            tail_width=tail_width,
+            has_tails=has_tails,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+            save_lse=True,
+        )
+        out_3d, lse_2d = fwd_ffi(
+            query.reshape(b * q_len, hq, d),
+            key,
+            value,
+            blk_starts_3d,
+            tail_3d,
+            q_pos_1d,
+            kv_pos_2d,
+            q_phys_1d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+        )
     out_3d = jax.ad_checkpoint.checkpoint_name(out_3d, "attn_fwd_out")
     lse_2d = jax.ad_checkpoint.checkpoint_name(lse_2d, "attn_fwd_lse")
     out = out_3d.reshape(b, q_len, hq, dv)
@@ -1616,6 +1850,16 @@ def _qsa_block_sparse_core_bwd(
     q_3d = query.reshape(rows, hq, d)
     tiles = (kv_len + INV_TILE_K - 1) // INV_TILE_K
     tiles_128 = (kv_len + INV_TILE_K_128 - 1) // INV_TILE_K_128
+    use_cute_qsa_d256 = _use_cute_sm100_qsa_d256(
+        batch=b,
+        q_len=q_len,
+        kv_len=kv_len,
+        idx_heads=idx_heads,
+        head_dim=d,
+        value_dim=dv,
+        k_blocks=k_blocks,
+        dtype=query.dtype,
+    )
     use_sm100_dkv_128 = (
         _is_sm100_tmem_gpu()
         and (jnp.dtype(query.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16)))
@@ -1624,7 +1868,7 @@ def _qsa_block_sparse_core_bwd(
         and (tiles_128 <= INV_MAX_TILES)
     )
     use_sm100_tma_dkv_128 = (
-        use_sm100_dkv_128 and (tiles_128 <= 512) and (b * idx_heads * tiles_128 * q_len <= 16_777_216)
+        use_sm100_dkv_128 and (tiles_128 <= 512) and (b * idx_heads * tiles_128 * q_len <= 33_554_432)
     )
     _bm_dkv, _thr_dkv, dkv_fits_smem, _pipe_dkv = _select_bwd_dkv_schedule(
         head_dim=d,
@@ -1637,7 +1881,123 @@ def _qsa_block_sparse_core_bwd(
         and (use_sm100_dkv_128 or ((tiles <= INV_MAX_TILES) and dkv_fits_smem))
     )
 
-    if use_split_bwd:
+    if use_cute_qsa_d256:
+        _, get_cute_dq_ffi, get_cute_dkv_ffi = _get_cute_sm100_qsa_helpers()
+        num_groups = math.lcm(idx_heads, hkv)
+        kv_repeat = num_groups // hkv
+        tails_active = bool(has_tails) and int(tail_width) > 0
+        dkv_g_splits = _select_cute_dkv_g_splits(
+            batch=b,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+        )
+        # Tails are fused directly into (MaskLo, MaskHi, BlockHasMask):
+        # zero tail atomics and zero dK/dV pre-zeroing whenever kv_repeat == 1 and dkv_g_splits == 1!
+        build_mask_ffi = _get_build_tile_mask_128_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_segments=has_segments,
+            has_tails=tails_active,
+            tail_width=tail_width,
+        )
+        mask_lo, mask_hi, block_has_mask = build_mask_ffi(blk_starts_3d, q_pos_1d, q_phys_1d, q_seg_1d, tail_3d)
+        zero_dste = (
+            _zero_f32(key, (rows, idx_heads, k_blocks)) if ste_active else jnp.empty((1, 1, 1), dtype=jnp.float32)
+        )
+        cute_dq_ffi = get_cute_dq_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            k_blocks=k_blocks,
+            block_size=block_size,
+            has_ste=ste_active,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+        )
+        dq_3d, dste_f32 = cute_dq_ffi(
+            q_3d,
+            key,
+            value,
+            do_t,
+            lse_2d,
+            delta_2d,
+            mask_lo,
+            mask_hi,
+            block_has_mask,
+            blk_starts_3d,
+            q_pos_1d,
+            kv_pos_2d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+            zero_dste,
+        )
+        need_zero_dkv = (kv_repeat > 1) or (dkv_g_splits > 1)
+        dk_dkv_in = (
+            _zero_f32(key, (b, kv_len, hkv, d)) if need_zero_dkv else jnp.empty((b, kv_len, hkv, d), dtype=jnp.float32)
+        )
+        dv_dkv_in = (
+            _zero_f32(value, (b, kv_len, hkv, dv))
+            if need_zero_dkv
+            else jnp.empty((b, kv_len, hkv, dv), dtype=jnp.float32)
+        )
+        cute_dkv_ffi = get_cute_dkv_ffi(
+            batch=b,
+            q_len=q_len,
+            kv_len=kv_len,
+            num_heads=hq,
+            num_kv_heads=hkv,
+            idx_heads=idx_heads,
+            has_tails=False,
+            causal=causal,
+            has_q_pos=has_q_pos,
+            has_kv_pos=has_kv_pos,
+            has_q_phys=has_q_phys,
+            has_key_valid=has_key_valid,
+            has_segments=has_segments,
+            softmax_scale=softmax_scale,
+            dtype=query.dtype,
+            g_splits=dkv_g_splits,
+        )
+        dk_f32, dv_f32 = cute_dkv_ffi(
+            query,
+            key,
+            value,
+            do_t.reshape(b, q_len, hq, dv),
+            lse_2d,
+            delta_2d,
+            mask_lo,
+            mask_hi,
+            block_has_mask,
+            q_pos_1d,
+            kv_pos_2d,
+            q_phys_1d,
+            key_valid_2d,
+            q_seg_1d,
+            kv_seg_2d,
+            dk_dkv_in,
+            dv_dkv_in,
+        )
+    elif use_split_bwd:
         num_groups = math.lcm(idx_heads, hkv)
         kv_repeat = num_groups // hkv
         tails_active = bool(has_tails) and int(tail_width) > 0

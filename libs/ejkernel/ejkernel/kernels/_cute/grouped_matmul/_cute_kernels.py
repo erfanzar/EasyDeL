@@ -502,6 +502,7 @@ def _make_sw128_k_layout(rows, cols, stages=None):
 
 
 def _build_cvt8_ptx_body(fuse_act):
+    """Build fused 8x FP32 -> 4x BF16x2 + 128-bit ``STS.128`` PTX epilogue body."""
     if fuse_act is None:
         return (
             "{\n"
@@ -572,6 +573,68 @@ def _build_cvt8_ptx_body(fuse_act):
     raise ValueError(f"Unsupported fuse_act for CuTe PTX epilogue: {fuse_act!r}")
 
 
+def _build_cvt2_pack_f32_ptx_body(fuse_act):
+    """Build pure-ALU (no ``~{memory}``) PTX converting 2x FP32 -> packed BF16x2 in FP32 reg."""
+    if fuse_act is None:
+        return "{\n  .reg .b32 o0;\n  cvt.rn.bf16x2.f32 o0, $2, $1;\n  mov.b32 $0, o0;\n}"
+    if fuse_act == "relu2":
+        return (
+            "{\n"
+            "  .reg .f32 a0, a1;\n"
+            "  .reg .b32 o0;\n"
+            "  max.f32 a0, $1, 0f00000000;\n"
+            "  mul.rn.f32 a0, a0, a0;\n"
+            "  max.f32 a1, $2, 0f00000000;\n"
+            "  mul.rn.f32 a1, a1, a1;\n"
+            "  cvt.rn.bf16x2.f32 o0, a1, a0;\n"
+            "  mov.b32 $0, o0;\n"
+            "}"
+        )
+    if fuse_act == "silu":
+        return (
+            "{\n"
+            "  .reg .f32 a0, a1, t0, t1;\n"
+            "  .reg .b32 o0;\n"
+            "  mul.rn.f32 t0, $1, 0fBFB8AA3B;\n"
+            "  ex2.approx.ftz.f32 t0, t0;\n"
+            "  add.rn.f32 t0, t0, 0f3F800000;\n"
+            "  rcp.approx.ftz.f32 t0, t0;\n"
+            "  mul.rn.f32 a0, $1, t0;\n"
+            "  mul.rn.f32 t1, $2, 0fBFB8AA3B;\n"
+            "  ex2.approx.ftz.f32 t1, t1;\n"
+            "  add.rn.f32 t1, t1, 0f3F800000;\n"
+            "  rcp.approx.ftz.f32 t1, t1;\n"
+            "  mul.rn.f32 a1, $2, t1;\n"
+            "  cvt.rn.bf16x2.f32 o0, a1, a0;\n"
+            "  mov.b32 $0, o0;\n"
+            "}"
+        )
+    if fuse_act == "gelu":
+        return (
+            "{\n"
+            "  .reg .f32 a0, a1, x2, u, hx;\n"
+            "  .reg .b32 o0;\n"
+            "  mul.rn.f32 x2, $1, $1;\n"
+            "  fma.rn.f32 u, 0f3D372713, x2, 0f3F800000;\n"
+            "  mul.rn.f32 u, u, $1;\n"
+            "  mul.rn.f32 u, u, 0f3F4C422A;\n"
+            "  tanh.approx.f32 u, u;\n"
+            "  mul.rn.f32 hx, $1, 0f3F000000;\n"
+            "  fma.rn.f32 a0, hx, u, hx;\n"
+            "  mul.rn.f32 x2, $2, $2;\n"
+            "  fma.rn.f32 u, 0f3D372713, x2, 0f3F800000;\n"
+            "  mul.rn.f32 u, u, $2;\n"
+            "  mul.rn.f32 u, u, 0f3F4C422A;\n"
+            "  tanh.approx.f32 u, u;\n"
+            "  mul.rn.f32 hx, $2, 0f3F000000;\n"
+            "  fma.rn.f32 a1, hx, u, hx;\n"
+            "  cvt.rn.bf16x2.f32 o0, a1, a0;\n"
+            "  mov.b32 $0, o0;\n"
+            "}"
+        )
+    raise ValueError(f"Unsupported fuse_act for CuTe PTX epilogue: {fuse_act!r}")
+
+
 def _build_gated_act_fwd_ptx_body(fuse_act: str) -> str:
     """Build 128-bit (8x bf16) single-pass PTX body for fused SwiGLU/GeGLU forward."""
     if fuse_act == "swiglu":
@@ -579,8 +642,8 @@ def _build_gated_act_fwd_ptx_body(fuse_act: str) -> str:
             "{",
             "  .reg .b32 g0, g1, g2, g3, u0, u1, u2, u3, t0, t1;",
             "  .reg .f32 fg, fu, s, o0, o1, tmp;",
-            "  ld.global.v4.b32 {g0, g1, g2, g3}, [$0];",
-            "  ld.global.v4.b32 {u0, u1, u2, u3}, [$1];",
+            "  ld.global.nc.v4.b32 {g0, g1, g2, g3}, [$0];",
+            "  ld.global.nc.v4.b32 {u0, u1, u2, u3}, [$1];",
         ]
         for i in range(4):
             lines.extend(
@@ -616,8 +679,8 @@ def _build_gated_act_fwd_ptx_body(fuse_act: str) -> str:
             "{",
             "  .reg .b32 g0, g1, g2, g3, u0, u1, u2, u3, t0, t1;",
             "  .reg .f32 fg, fu, fg2, inner, th, hx, o0, o1, tmp;",
-            "  ld.global.v4.b32 {g0, g1, g2, g3}, [$0];",
-            "  ld.global.v4.b32 {u0, u1, u2, u3}, [$1];",
+            "  ld.global.nc.v4.b32 {g0, g1, g2, g3}, [$0];",
+            "  ld.global.nc.v4.b32 {u0, u1, u2, u3}, [$1];",
         ]
         for i in range(4):
             lines.extend(
@@ -668,9 +731,9 @@ def _build_gated_act_bwd_ptx_body(fuse_act: str) -> str:
             "{",
             "  .reg .b32 g0, g1, g2, g3, u0, u1, u2, u3, d0, d1, d2, d3, t0, t1, t2;",
             "  .reg .f32 fg, fu, fd, s, om_s, sg, dg0, dg1, du0, du1, tmp;",
-            "  ld.global.v4.b32 {g0, g1, g2, g3}, [$0];",
-            "  ld.global.v4.b32 {u0, u1, u2, u3}, [$1];",
-            "  ld.global.v4.b32 {d0, d1, d2, d3}, [$2];",
+            "  ld.global.nc.v4.b32 {g0, g1, g2, g3}, [$0];",
+            "  ld.global.nc.v4.b32 {u0, u1, u2, u3}, [$1];",
+            "  ld.global.nc.v4.b32 {d0, d1, d2, d3}, [$2];",
         ]
         for i in range(4):
             lines.extend(
@@ -721,9 +784,9 @@ def _build_gated_act_bwd_ptx_body(fuse_act: str) -> str:
             "  .reg .b32 g0, g1, g2, g3, u0, u1, u2, u3, d0, d1, d2, d3, t0, t1, t2;",
             "  .reg .f32 fg, fu, fd, fg2, inner, th, th2, sech2, op_th, h_op_th, gelu_g, d_in, d_gelu;",
             "  .reg .f32 dg0, dg1, du0, du1, tmp;",
-            "  ld.global.v4.b32 {g0, g1, g2, g3}, [$0];",
-            "  ld.global.v4.b32 {u0, u1, u2, u3}, [$1];",
-            "  ld.global.v4.b32 {d0, d1, d2, d3}, [$2];",
+            "  ld.global.nc.v4.b32 {g0, g1, g2, g3}, [$0];",
+            "  ld.global.nc.v4.b32 {u0, u1, u2, u3}, [$1];",
+            "  ld.global.nc.v4.b32 {d0, d1, d2, d3}, [$2];",
         ]
         for i in range(4):
             lines.extend(
@@ -800,6 +863,10 @@ if _HAS_CUTLASS_SM100:
     _PTX_CVT8_RELU2 = _build_cvt8_ptx_body("relu2")
     _PTX_CVT8_SILU = _build_cvt8_ptx_body("silu")
     _PTX_CVT8_GELU = _build_cvt8_ptx_body("gelu")
+    _PTX_CVT2_NONE_F32 = _build_cvt2_pack_f32_ptx_body(None)
+    _PTX_CVT2_RELU2_F32 = _build_cvt2_pack_f32_ptx_body("relu2")
+    _PTX_CVT2_SILU_F32 = _build_cvt2_pack_f32_ptx_body("silu")
+    _PTX_CVT2_GELU_F32 = _build_cvt2_pack_f32_ptx_body("gelu")
     _PTX_SWIGLU_FWD8 = _build_gated_act_fwd_ptx_body("swiglu")
     _PTX_GEGLU_FWD8 = _build_gated_act_fwd_ptx_body("geglu")
     _PTX_SWIGLU_BWD8 = _build_gated_act_bwd_ptx_body("swiglu")
@@ -1062,6 +1129,99 @@ if _HAS_CUTLASS_SM100:
         )
 
     @_dsl_user_op
+    def _cvt2_none_pack_f32(f0: _cutlass.Float32, f1: _cutlass.Float32, *, loc=None, ip=None) -> _cutlass.Float32:
+        f32_ty = _mlir_ir.F32Type.get()
+        res = _mlir_llvm.inline_asm(
+            f32_ty,
+            [f0.ir_value(loc=loc, ip=ip), f1.ir_value(loc=loc, ip=ip)],
+            _PTX_CVT2_NONE_F32,
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return _cutlass.Float32(getattr(res, "res", res))
+
+    @_dsl_user_op
+    def _cvt2_relu2_pack_f32(f0: _cutlass.Float32, f1: _cutlass.Float32, *, loc=None, ip=None) -> _cutlass.Float32:
+        f32_ty = _mlir_ir.F32Type.get()
+        res = _mlir_llvm.inline_asm(
+            f32_ty,
+            [f0.ir_value(loc=loc, ip=ip), f1.ir_value(loc=loc, ip=ip)],
+            _PTX_CVT2_RELU2_F32,
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return _cutlass.Float32(getattr(res, "res", res))
+
+    @_dsl_user_op
+    def _cvt2_silu_pack_f32(f0: _cutlass.Float32, f1: _cutlass.Float32, *, loc=None, ip=None) -> _cutlass.Float32:
+        f32_ty = _mlir_ir.F32Type.get()
+        res = _mlir_llvm.inline_asm(
+            f32_ty,
+            [f0.ir_value(loc=loc, ip=ip), f1.ir_value(loc=loc, ip=ip)],
+            _PTX_CVT2_SILU_F32,
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return _cutlass.Float32(getattr(res, "res", res))
+
+    @_dsl_user_op
+    def _cvt2_gelu_pack_f32(f0: _cutlass.Float32, f1: _cutlass.Float32, *, loc=None, ip=None) -> _cutlass.Float32:
+        f32_ty = _mlir_ir.F32Type.get()
+        res = _mlir_llvm.inline_asm(
+            f32_ty,
+            [f0.ir_value(loc=loc, ip=ip), f1.ir_value(loc=loc, ip=ip)],
+            _PTX_CVT2_GELU_F32,
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+        return _cutlass.Float32(getattr(res, "res", res))
+
+    @_dsl_user_op
+    def _st_shared_v4_f32(
+        addr_u32: _cutlass.Uint32,
+        p0: _cutlass.Float32,
+        p1: _cutlass.Float32,
+        p2: _cutlass.Float32,
+        p3: _cutlass.Float32,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        _mlir_llvm.inline_asm(
+            None,
+            [
+                addr_u32.ir_value(loc=loc, ip=ip),
+                p0.ir_value(loc=loc, ip=ip),
+                p1.ir_value(loc=loc, ip=ip),
+                p2.ir_value(loc=loc, ip=ip),
+                p3.ir_value(loc=loc, ip=ip),
+            ],
+            "st.shared::cta.v4.f32 [$0], {$1, $2, $3, $4};",
+            "r,f,f,f,f,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    @_dsl_user_op
     def _lds128_stg128(s_addr_u32: _cutlass.Uint32, g_addr_i64: _cutlass.Int64, *, loc=None, ip=None):
         _mlir_llvm.inline_asm(
             None,
@@ -1084,7 +1244,7 @@ if _HAS_CUTLASS_SM100:
         _mlir_llvm.inline_asm(
             None,
             [g_addr_i64.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .u32 z;\n  mov.u32 z, 0;\n  st.global.v4.u32 [$0], {z, z, z, z};\n}",
+            "{\n  .reg .u32 z;\n  mov.u32 z, 0;\n  st.global.cs.v4.u32 [$0], {z, z, z, z};\n}",
             "l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
@@ -1421,6 +1581,7 @@ if _HAS_CUTLASS_SM100:
             panel_m=8,
             dynamic_sched=True,
             use_reg_reconfig=False,
+            prepack_epi=False,
             num_sms=148,
         ):
             self.is_two_cta = bool(use_2cta)
@@ -1431,6 +1592,7 @@ if _HAS_CUTLASS_SM100:
                 raise ValueError("cluster_n > 1 requires use_2cta=True.")
             self.dynamic_sched = bool(dynamic_sched)
             self.use_reg_reconfig = bool(use_reg_reconfig)
+            self.prepack_epi = bool(prepack_epi)
             self.transpose_rhs = bool(transpose_rhs)
             self.act_mode = int(_CUTE_EPILOGUE_FUSE_ACTS[fuse_act])
             self.cta_group = _tcgen05.CtaGroup.TWO if self.is_two_cta else _tcgen05.CtaGroup.ONE
@@ -2023,37 +2185,37 @@ if _HAS_CUTLASS_SM100:
                                     tCt_acc = tCt_acc_staged[None, None, None, acc_prod.index]
                                     if num_k_tiles > _cutlass.Int32(0):
                                         pipe_ab.consumer_wait(ab_cons)
-                                        ab_idx = ab_cons.index
-                                        tCrA_s = tCrA[None, None, None, ab_idx]
-                                        tCrB_s = tCrB[None, None, None, ab_idx]
+                                        ab_idx_0 = ab_cons.index
+                                        tCrA_s0 = tCrA[None, None, None, ab_idx_0]
+                                        tCrB_s0 = tCrB[None, None, None, ab_idx_0]
                                         _cute.gemm(
                                             tiled_mma_zero,
                                             tCt_acc,
-                                            tCrA_s[None, None, 0],
-                                            tCrB_s[None, None, 0],
+                                            tCrA_s0[None, None, 0],
+                                            tCrB_s0[None, None, 0],
                                             tCt_acc,
                                         )
                                         for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_acc,
                                                 tCt_acc,
-                                                tCrA_s[None, None, k_i],
-                                                tCrB_s[None, None, k_i],
+                                                tCrA_s0[None, None, k_i],
+                                                tCrB_s0[None, None, k_i],
                                                 tCt_acc,
                                             )
                                         pipe_ab.consumer_release(ab_cons)
                                         ab_cons.advance()
                                     for _k_tile in _cutlass.range(1, num_k_tiles):
                                         pipe_ab.consumer_wait(ab_cons)
-                                        ab_idx = ab_cons.index
-                                        tCrA_s = tCrA[None, None, None, ab_idx]
-                                        tCrB_s = tCrB[None, None, None, ab_idx]
+                                        ab_idx_l = ab_cons.index
+                                        tCrA_sl = tCrA[None, None, None, ab_idx_l]
+                                        tCrB_sl = tCrB[None, None, None, ab_idx_l]
                                         for k_i in _cutlass.range_constexpr(num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_acc,
                                                 tCt_acc,
-                                                tCrA_s[None, None, k_i],
-                                                tCrB_s[None, None, k_i],
+                                                tCrA_sl[None, None, k_i],
+                                                tCrB_sl[None, None, k_i],
                                                 tCt_acc,
                                             )
                                         pipe_ab.consumer_release(ab_cons)
@@ -2066,37 +2228,37 @@ if _HAS_CUTLASS_SM100:
                                 tCt_acc = tCt_acc_staged[None, None, None, acc_prod.index]
                                 if num_k_tiles > _cutlass.Int32(0):
                                     pipe_ab.consumer_wait(ab_cons)
-                                    ab_idx = ab_cons.index
-                                    tCrA_s = tCrA[None, None, None, ab_idx]
-                                    tCrB_s = tCrB[None, None, None, ab_idx]
+                                    ab_idx_0 = ab_cons.index
+                                    tCrA_s0 = tCrA[None, None, None, ab_idx_0]
+                                    tCrB_s0 = tCrB[None, None, None, ab_idx_0]
                                     _cute.gemm(
                                         tiled_mma_zero,
                                         tCt_acc,
-                                        tCrA_s[None, None, 0],
-                                        tCrB_s[None, None, 0],
+                                        tCrA_s0[None, None, 0],
+                                        tCrB_s0[None, None, 0],
                                         tCt_acc,
                                     )
                                     for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                         _cute.gemm(
                                             tiled_mma_acc,
                                             tCt_acc,
-                                            tCrA_s[None, None, k_i],
-                                            tCrB_s[None, None, k_i],
+                                            tCrA_s0[None, None, k_i],
+                                            tCrB_s0[None, None, k_i],
                                             tCt_acc,
                                         )
                                     pipe_ab.consumer_release(ab_cons)
                                     ab_cons.advance()
                                 for _k_tile in _cutlass.range(1, num_k_tiles):
                                     pipe_ab.consumer_wait(ab_cons)
-                                    ab_idx = ab_cons.index
-                                    tCrA_s = tCrA[None, None, None, ab_idx]
-                                    tCrB_s = tCrB[None, None, None, ab_idx]
+                                    ab_idx_l = ab_cons.index
+                                    tCrA_sl = tCrA[None, None, None, ab_idx_l]
+                                    tCrB_sl = tCrB[None, None, None, ab_idx_l]
                                     for k_i in _cutlass.range_constexpr(num_k_blocks):
                                         _cute.gemm(
                                             tiled_mma_acc,
                                             tCt_acc,
-                                            tCrA_s[None, None, k_i],
-                                            tCrB_s[None, None, k_i],
+                                            tCrA_sl[None, None, k_i],
+                                            tCrB_sl[None, None, k_i],
                                             tCt_acc,
                                         )
                                     pipe_ab.consumer_release(ab_cons)
@@ -2139,6 +2301,39 @@ if _HAS_CUTLASS_SM100:
                                 s_step = s_step + _cutlass.Int32(1)
                                 if w_next >= total_work:
                                     s_active = _cutlass.Int32(0)
+
+                elif warp_idx == 7:
+                    # Concurrent 128-bit streaming tail-row zeroing overlapped with TMA/MMA/epilogue.
+                    # Active rows occupy [0, total_assigned) and tail rows occupy [total_assigned, m_rows),
+                    # which are strictly disjoint in GMEM.
+                    total_assigned_7 = mMeta[1]
+                    if (total_assigned_7 > _cutlass.Int32(0)) & (total_assigned_7 < m_rows):
+                        tail_rows_7 = m_rows - total_assigned_7
+                        grid_ctas_7 = _cutlass.Int32(self.grid_ctas)
+                        num_tail_7 = _cutlass.Int32(0)
+                        if linear_cta_id < tail_rows_7:
+                            num_tail_7 = (tail_rows_7 - linear_cta_id + grid_ctas_7 - _cutlass.Int32(1)) // grid_ctas_7
+                        mC_base_7 = _cutlass.Int64(mC.iterator.toint())
+                        n_cols_7_i64 = _cutlass.Int64(n_cols)
+                        if _cutlass.const_expr(isinstance(n_cols, int) and (n_cols % 8) == 0):
+                            n_vec8_7 = _cutlass.Int32(n_cols // 8)
+                            n_vsteps_7 = (n_vec8_7 + _cutlass.Int32(31)) >> _cutlass.Int32(5)
+                            for r_step_7 in _cutlass.range(0, num_tail_7):
+                                g_r_7 = total_assigned_7 + linear_cta_id + r_step_7 * grid_ctas_7
+                                row_base_7 = mC_base_7 + (_cutlass.Int64(g_r_7) * n_cols_7_i64) * _cutlass.Int64(2)
+                                for v_step_7 in _cutlass.range(0, n_vsteps_7):
+                                    v_idx_7 = (v_step_7 << _cutlass.Int32(5)) + lane_id
+                                    if v_idx_7 < n_vec8_7:
+                                        _stg128_zero(row_base_7 + (_cutlass.Int64(v_idx_7) << _cutlass.Int64(4)))
+                        else:
+                            zero_bf16_7 = _cutlass.BFloat16(0.0)
+                            num_c_steps_7 = (n_cols + _cutlass.Int32(31)) >> _cutlass.Int32(5)
+                            for r_step_7 in _cutlass.range(0, num_tail_7):
+                                g_r_7 = total_assigned_7 + linear_cta_id + r_step_7 * grid_ctas_7
+                                for c_step_7 in _cutlass.range(0, num_c_steps_7):
+                                    g_c_7 = (c_step_7 << _cutlass.Int32(5)) + lane_id
+                                    if g_c_7 < n_cols:
+                                        mC[g_r_7, g_c_7] = zero_bf16_7
 
             else:
                 if _cutlass.const_expr(self.use_reg_reconfig and _REG_INC is not None):
@@ -2227,65 +2422,113 @@ if _HAS_CUTLASS_SM100:
                                             pipe_acc.consumer_release(acc_cons)
                                             acc_cons.advance()
 
+                                        if _cutlass.const_expr(self.prepack_epi):
+                                            # Zero-fence register pack overlaps previous TMA store drain.
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                b = c8 * 8
+                                                p4 = c8 * 4
+                                                if _cutlass.const_expr(self.act_mode == 0):
+                                                    tDr_f32[p4 + 0] = _cvt2_none_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                    tDr_f32[p4 + 1] = _cvt2_none_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                    tDr_f32[p4 + 2] = _cvt2_none_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                    tDr_f32[p4 + 3] = _cvt2_none_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+                                                elif _cutlass.const_expr(self.act_mode == 1):
+                                                    tDr_f32[p4 + 0] = _cvt2_relu2_pack_f32(
+                                                        tDr_f32[b + 0], tDr_f32[b + 1]
+                                                    )
+                                                    tDr_f32[p4 + 1] = _cvt2_relu2_pack_f32(
+                                                        tDr_f32[b + 2], tDr_f32[b + 3]
+                                                    )
+                                                    tDr_f32[p4 + 2] = _cvt2_relu2_pack_f32(
+                                                        tDr_f32[b + 4], tDr_f32[b + 5]
+                                                    )
+                                                    tDr_f32[p4 + 3] = _cvt2_relu2_pack_f32(
+                                                        tDr_f32[b + 6], tDr_f32[b + 7]
+                                                    )
+                                                elif _cutlass.const_expr(self.act_mode == 2):
+                                                    tDr_f32[p4 + 0] = _cvt2_silu_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                    tDr_f32[p4 + 1] = _cvt2_silu_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                    tDr_f32[p4 + 2] = _cvt2_silu_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                    tDr_f32[p4 + 3] = _cvt2_silu_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+                                                else:
+                                                    tDr_f32[p4 + 0] = _cvt2_gelu_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                    tDr_f32[p4 + 1] = _cvt2_gelu_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                    tDr_f32[p4 + 2] = _cvt2_gelu_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                    tDr_f32[p4 + 3] = _cvt2_gelu_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+
                                         if warp_idx == 0:
                                             _cute.arch.cp_async_bulk_wait_group(1, read=True)
                                         epi_bar.arrive_and_wait()
 
                                         stg_off_u32 = _cutlass.Uint32(epi_stg) * _cutlass.Uint32(16384)
                                         sC_stg_row_base = sC_row_base_0 + stg_off_u32
-                                        for c8 in _cutlass.range_constexpr(8):
-                                            addr = sC_stg_row_base + (
-                                                (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
-                                            )
-                                            b = c8 * 8
-                                            if _cutlass.const_expr(self.act_mode == 0):
-                                                _cvt8_none_sts128(
-                                                    addr,
-                                                    tDr_f32[b + 0],
-                                                    tDr_f32[b + 1],
-                                                    tDr_f32[b + 2],
-                                                    tDr_f32[b + 3],
-                                                    tDr_f32[b + 4],
-                                                    tDr_f32[b + 5],
-                                                    tDr_f32[b + 6],
-                                                    tDr_f32[b + 7],
+                                        if _cutlass.const_expr(self.prepack_epi):
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                addr = sC_stg_row_base + (
+                                                    (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
                                                 )
-                                            elif _cutlass.const_expr(self.act_mode == 1):
-                                                _cvt8_relu2_sts128(
+                                                p4 = c8 * 4
+                                                _st_shared_v4_f32(
                                                     addr,
-                                                    tDr_f32[b + 0],
-                                                    tDr_f32[b + 1],
-                                                    tDr_f32[b + 2],
-                                                    tDr_f32[b + 3],
-                                                    tDr_f32[b + 4],
-                                                    tDr_f32[b + 5],
-                                                    tDr_f32[b + 6],
-                                                    tDr_f32[b + 7],
+                                                    tDr_f32[p4 + 0],
+                                                    tDr_f32[p4 + 1],
+                                                    tDr_f32[p4 + 2],
+                                                    tDr_f32[p4 + 3],
                                                 )
-                                            elif _cutlass.const_expr(self.act_mode == 2):
-                                                _cvt8_silu_sts128(
-                                                    addr,
-                                                    tDr_f32[b + 0],
-                                                    tDr_f32[b + 1],
-                                                    tDr_f32[b + 2],
-                                                    tDr_f32[b + 3],
-                                                    tDr_f32[b + 4],
-                                                    tDr_f32[b + 5],
-                                                    tDr_f32[b + 6],
-                                                    tDr_f32[b + 7],
+                                        else:
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                addr = sC_stg_row_base + (
+                                                    (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
                                                 )
-                                            else:
-                                                _cvt8_gelu_sts128(
-                                                    addr,
-                                                    tDr_f32[b + 0],
-                                                    tDr_f32[b + 1],
-                                                    tDr_f32[b + 2],
-                                                    tDr_f32[b + 3],
-                                                    tDr_f32[b + 4],
-                                                    tDr_f32[b + 5],
-                                                    tDr_f32[b + 6],
-                                                    tDr_f32[b + 7],
-                                                )
+                                                b = c8 * 8
+                                                if _cutlass.const_expr(self.act_mode == 0):
+                                                    _cvt8_none_sts128(
+                                                        addr,
+                                                        tDr_f32[b + 0],
+                                                        tDr_f32[b + 1],
+                                                        tDr_f32[b + 2],
+                                                        tDr_f32[b + 3],
+                                                        tDr_f32[b + 4],
+                                                        tDr_f32[b + 5],
+                                                        tDr_f32[b + 6],
+                                                        tDr_f32[b + 7],
+                                                    )
+                                                elif _cutlass.const_expr(self.act_mode == 1):
+                                                    _cvt8_relu2_sts128(
+                                                        addr,
+                                                        tDr_f32[b + 0],
+                                                        tDr_f32[b + 1],
+                                                        tDr_f32[b + 2],
+                                                        tDr_f32[b + 3],
+                                                        tDr_f32[b + 4],
+                                                        tDr_f32[b + 5],
+                                                        tDr_f32[b + 6],
+                                                        tDr_f32[b + 7],
+                                                    )
+                                                elif _cutlass.const_expr(self.act_mode == 2):
+                                                    _cvt8_silu_sts128(
+                                                        addr,
+                                                        tDr_f32[b + 0],
+                                                        tDr_f32[b + 1],
+                                                        tDr_f32[b + 2],
+                                                        tDr_f32[b + 3],
+                                                        tDr_f32[b + 4],
+                                                        tDr_f32[b + 5],
+                                                        tDr_f32[b + 6],
+                                                        tDr_f32[b + 7],
+                                                    )
+                                                else:
+                                                    _cvt8_gelu_sts128(
+                                                        addr,
+                                                        tDr_f32[b + 0],
+                                                        tDr_f32[b + 1],
+                                                        tDr_f32[b + 2],
+                                                        tDr_f32[b + 3],
+                                                        tDr_f32[b + 4],
+                                                        tDr_f32[b + 5],
+                                                        tDr_f32[b + 6],
+                                                        tDr_f32[b + 7],
+                                                    )
                                         _cute.arch.fence_view_async_shared()
                                         epi_bar.arrive_and_wait()
 
@@ -2370,65 +2613,105 @@ if _HAS_CUTLASS_SM100:
                                         pipe_acc.consumer_release(acc_cons)
                                         acc_cons.advance()
 
+                                    if _cutlass.const_expr(self.prepack_epi):
+                                        # Zero-fence register pack overlaps previous TMA store drain.
+                                        for c8 in _cutlass.range_constexpr(8):
+                                            b = c8 * 8
+                                            p4 = c8 * 4
+                                            if _cutlass.const_expr(self.act_mode == 0):
+                                                tDr_f32[p4 + 0] = _cvt2_none_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                tDr_f32[p4 + 1] = _cvt2_none_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                tDr_f32[p4 + 2] = _cvt2_none_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                tDr_f32[p4 + 3] = _cvt2_none_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+                                            elif _cutlass.const_expr(self.act_mode == 1):
+                                                tDr_f32[p4 + 0] = _cvt2_relu2_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                tDr_f32[p4 + 1] = _cvt2_relu2_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                tDr_f32[p4 + 2] = _cvt2_relu2_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                tDr_f32[p4 + 3] = _cvt2_relu2_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+                                            elif _cutlass.const_expr(self.act_mode == 2):
+                                                tDr_f32[p4 + 0] = _cvt2_silu_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                tDr_f32[p4 + 1] = _cvt2_silu_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                tDr_f32[p4 + 2] = _cvt2_silu_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                tDr_f32[p4 + 3] = _cvt2_silu_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+                                            else:
+                                                tDr_f32[p4 + 0] = _cvt2_gelu_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                tDr_f32[p4 + 1] = _cvt2_gelu_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                tDr_f32[p4 + 2] = _cvt2_gelu_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                tDr_f32[p4 + 3] = _cvt2_gelu_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+
                                     if warp_idx == 0:
                                         _cute.arch.cp_async_bulk_wait_group(1, read=True)
                                     epi_bar.arrive_and_wait()
 
                                     stg_off_u32 = _cutlass.Uint32(epi_stg) * _cutlass.Uint32(16384)
                                     sC_stg_row_base = sC_row_base_0 + stg_off_u32
-                                    for c8 in _cutlass.range_constexpr(8):
-                                        addr = sC_stg_row_base + (
-                                            (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
-                                        )
-                                        b = c8 * 8
-                                        if _cutlass.const_expr(self.act_mode == 0):
-                                            _cvt8_none_sts128(
-                                                addr,
-                                                tDr_f32[b + 0],
-                                                tDr_f32[b + 1],
-                                                tDr_f32[b + 2],
-                                                tDr_f32[b + 3],
-                                                tDr_f32[b + 4],
-                                                tDr_f32[b + 5],
-                                                tDr_f32[b + 6],
-                                                tDr_f32[b + 7],
+                                    if _cutlass.const_expr(self.prepack_epi):
+                                        for c8 in _cutlass.range_constexpr(8):
+                                            addr = sC_stg_row_base + (
+                                                (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
                                             )
-                                        elif _cutlass.const_expr(self.act_mode == 1):
-                                            _cvt8_relu2_sts128(
+                                            p4 = c8 * 4
+                                            _st_shared_v4_f32(
                                                 addr,
-                                                tDr_f32[b + 0],
-                                                tDr_f32[b + 1],
-                                                tDr_f32[b + 2],
-                                                tDr_f32[b + 3],
-                                                tDr_f32[b + 4],
-                                                tDr_f32[b + 5],
-                                                tDr_f32[b + 6],
-                                                tDr_f32[b + 7],
+                                                tDr_f32[p4 + 0],
+                                                tDr_f32[p4 + 1],
+                                                tDr_f32[p4 + 2],
+                                                tDr_f32[p4 + 3],
                                             )
-                                        elif _cutlass.const_expr(self.act_mode == 2):
-                                            _cvt8_silu_sts128(
-                                                addr,
-                                                tDr_f32[b + 0],
-                                                tDr_f32[b + 1],
-                                                tDr_f32[b + 2],
-                                                tDr_f32[b + 3],
-                                                tDr_f32[b + 4],
-                                                tDr_f32[b + 5],
-                                                tDr_f32[b + 6],
-                                                tDr_f32[b + 7],
+                                    else:
+                                        for c8 in _cutlass.range_constexpr(8):
+                                            addr = sC_stg_row_base + (
+                                                (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
                                             )
-                                        else:
-                                            _cvt8_gelu_sts128(
-                                                addr,
-                                                tDr_f32[b + 0],
-                                                tDr_f32[b + 1],
-                                                tDr_f32[b + 2],
-                                                tDr_f32[b + 3],
-                                                tDr_f32[b + 4],
-                                                tDr_f32[b + 5],
-                                                tDr_f32[b + 6],
-                                                tDr_f32[b + 7],
-                                            )
+                                            b = c8 * 8
+                                            if _cutlass.const_expr(self.act_mode == 0):
+                                                _cvt8_none_sts128(
+                                                    addr,
+                                                    tDr_f32[b + 0],
+                                                    tDr_f32[b + 1],
+                                                    tDr_f32[b + 2],
+                                                    tDr_f32[b + 3],
+                                                    tDr_f32[b + 4],
+                                                    tDr_f32[b + 5],
+                                                    tDr_f32[b + 6],
+                                                    tDr_f32[b + 7],
+                                                )
+                                            elif _cutlass.const_expr(self.act_mode == 1):
+                                                _cvt8_relu2_sts128(
+                                                    addr,
+                                                    tDr_f32[b + 0],
+                                                    tDr_f32[b + 1],
+                                                    tDr_f32[b + 2],
+                                                    tDr_f32[b + 3],
+                                                    tDr_f32[b + 4],
+                                                    tDr_f32[b + 5],
+                                                    tDr_f32[b + 6],
+                                                    tDr_f32[b + 7],
+                                                )
+                                            elif _cutlass.const_expr(self.act_mode == 2):
+                                                _cvt8_silu_sts128(
+                                                    addr,
+                                                    tDr_f32[b + 0],
+                                                    tDr_f32[b + 1],
+                                                    tDr_f32[b + 2],
+                                                    tDr_f32[b + 3],
+                                                    tDr_f32[b + 4],
+                                                    tDr_f32[b + 5],
+                                                    tDr_f32[b + 6],
+                                                    tDr_f32[b + 7],
+                                                )
+                                            else:
+                                                _cvt8_gelu_sts128(
+                                                    addr,
+                                                    tDr_f32[b + 0],
+                                                    tDr_f32[b + 1],
+                                                    tDr_f32[b + 2],
+                                                    tDr_f32[b + 3],
+                                                    tDr_f32[b + 4],
+                                                    tDr_f32[b + 5],
+                                                    tDr_f32[b + 6],
+                                                    tDr_f32[b + 7],
+                                                )
                                     _cute.arch.fence_view_async_shared()
                                     epi_bar.arrive_and_wait()
 
@@ -2479,21 +2762,33 @@ if _HAS_CUTLASS_SM100:
                     _cute.arch.cp_async_bulk_wait_group(0, read=True)
                 epi_bar.arrive_and_wait()
 
+                # When total_assigned > 0, Warp 7 already zeroed [total_assigned, m_rows) concurrently.
+                # Only handle the all-empty edge case (total_assigned == 0) here with 128-bit streaming stores.
                 total_assigned = mMeta[1]
-                if total_assigned < m_rows:
-                    tail_rows = m_rows - total_assigned
+                if (total_assigned == _cutlass.Int32(0)) & (m_rows > _cutlass.Int32(0)):
                     grid_ctas_i32 = _cutlass.Int32(self.grid_ctas)
                     num_tail_rows = _cutlass.Int32(0)
-                    if linear_cta_id < tail_rows:
-                        num_tail_rows = (tail_rows - linear_cta_id + grid_ctas_i32 - _cutlass.Int32(1)) // grid_ctas_i32
-                    zero_bf16 = _cutlass.BFloat16(0.0)
-                    num_c_steps = (n_cols + _cutlass.Int32(127)) // _cutlass.Int32(128)
-                    for r_step in _cutlass.range(0, num_tail_rows):
-                        g_r = total_assigned + linear_cta_id + r_step * grid_ctas_i32
-                        for c_step in _cutlass.range(0, num_c_steps):
-                            g_c = c_step * _cutlass.Int32(128) + tidx_epi
-                            if g_c < n_cols:
-                                mC[g_r, g_c] = zero_bf16
+                    if linear_cta_id < m_rows:
+                        num_tail_rows = (m_rows - linear_cta_id + grid_ctas_i32 - _cutlass.Int32(1)) // grid_ctas_i32
+                    if _cutlass.const_expr(isinstance(n_cols, int) and (n_cols % 8) == 0):
+                        n_vec8 = _cutlass.Int32(n_cols // 8)
+                        n_vsteps = (n_vec8 + _cutlass.Int32(127)) >> _cutlass.Int32(7)
+                        for r_step in _cutlass.range(0, num_tail_rows):
+                            g_r = linear_cta_id + r_step * grid_ctas_i32
+                            row_base = mC_base_i64 + (_cutlass.Int64(g_r) * n_cols_i64) * _cutlass.Int64(2)
+                            for v_step in _cutlass.range(0, n_vsteps):
+                                v_idx = (v_step << _cutlass.Int32(7)) + tidx_epi
+                                if v_idx < n_vec8:
+                                    _stg128_zero(row_base + (_cutlass.Int64(v_idx) << _cutlass.Int64(4)))
+                    else:
+                        zero_bf16 = _cutlass.BFloat16(0.0)
+                        num_c_steps = (n_cols + _cutlass.Int32(127)) >> _cutlass.Int32(7)
+                        for r_step in _cutlass.range(0, num_tail_rows):
+                            g_r = linear_cta_id + r_step * grid_ctas_i32
+                            for c_step in _cutlass.range(0, num_c_steps):
+                                g_c = (c_step << _cutlass.Int32(7)) + tidx_epi
+                                if g_c < n_cols:
+                                    mC[g_r, g_c] = zero_bf16
 
             if _cutlass.const_expr(self.is_two_cta):
                 _cute.arch.cluster_arrive_relaxed()
@@ -2610,6 +2905,7 @@ if _HAS_CUTLASS_SM100:
             panel_m=8,
             dynamic_sched=True,
             use_reg_reconfig=False,
+            prepack_epi=True,
             num_sms=148,
         ):
             self.is_two_cta = bool(use_2cta)
@@ -2620,6 +2916,7 @@ if _HAS_CUTLASS_SM100:
                 raise ValueError("cluster_n > 1 requires use_2cta=True.")
             self.dynamic_sched = bool(dynamic_sched)
             self.use_reg_reconfig = bool(use_reg_reconfig)
+            self.prepack_epi = bool(prepack_epi)
             self.cta_group = _tcgen05.CtaGroup.TWO if self.is_two_cta else _tcgen05.CtaGroup.ONE
             self.cluster_m = 2 if self.is_two_cta else 1
             self.cluster_size = self.cluster_m * self.cluster_n
@@ -2634,8 +2931,8 @@ if _HAS_CUTLASS_SM100:
                 raise ValueError(f"Unsupported bn_cta={self.bn_cta} for 128-bit SMEM row zeroing.")
             self.bk_red = int(bk_red)
             self.num_ab_stages = int(ab_stages)
-            if self.num_ab_stages > 7:
-                raise ValueError("8-slot tail_issued/tail_ready rings require num_ab_stages <= 7.")
+            if self.num_ab_stages > 15:
+                raise ValueError("16-slot tail_issued/tail_ready rings require num_ab_stages <= 15.")
             self.num_acc_stages = int(acc_stages)
             self.panel_m = int(panel_m)
             self.sched_stages = 8
@@ -2662,8 +2959,8 @@ if _HAS_CUTLASS_SM100:
             class _DrhsSharedStorage:
                 ab_mbar: _cute.struct.MemRange[_cutlass.Int64, ab_mbar_cnt]
                 acc_mbar: _cute.struct.MemRange[_cutlass.Int64, acc_mbar_cnt]
-                tail_issued_mbar: _cute.struct.MemRange[_cutlass.Int64, 8]
-                tail_ready_mbar: _cute.struct.MemRange[_cutlass.Int64, 8]
+                tail_issued_mbar: _cute.struct.MemRange[_cutlass.Int64, 16]
+                tail_ready_mbar: _cute.struct.MemRange[_cutlass.Int64, 16]
                 tail_sync_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 sched_full_mbar: _cute.struct.MemRange[_cutlass.Int64, sched_stages]
                 sched_empty_mbar: _cute.struct.MemRange[_cutlass.Int64, sched_stages]
@@ -3042,7 +3339,7 @@ if _HAS_CUTLASS_SM100:
                 swork_base_u32 = _cutlass.Uint32(storage.s_work.data_ptr().toint())
 
             if tidx == _cutlass.Int32(0):
-                for s_i in _cutlass.range_constexpr(8):
+                for s_i in _cutlass.range_constexpr(16):
                     _mbar_init_cnt(tail_issued_u32 + _cutlass.Uint32(s_i * 8), _cutlass.Uint32(1))
                     _mbar_init_cnt(tail_ready_u32 + _cutlass.Uint32(s_i * 8), _cutlass.Uint32(1))
                 if _cutlass.const_expr(self.is_two_cta):
@@ -3154,7 +3451,11 @@ if _HAS_CUTLASS_SM100:
                                         )
                                     else:
                                         tAsA, tAgA = _cpasync.tma_partition(
-                                            tma_atom_a, 0, _cute.make_layout(1), sA_grp, _cute.group_modes(tCgA, 0, 3)
+                                            tma_atom_a,
+                                            0,
+                                            _cute.make_layout(1),
+                                            sA_grp,
+                                            _cute.group_modes(tCgA, 0, 3),
                                         )
                                     gB_shifted = _cute.domain_offset((0, g_start), tma_tensor_b)
                                     gB_nk = _cute.local_tile(gB_shifted, (self.bn_tile, self.bk_red), (n_tile, None))
@@ -3177,7 +3478,10 @@ if _HAS_CUTLASS_SM100:
                                             )
                                         else:
                                             _cute.copy(
-                                                tma_atom_a, tAgA[None, k_tile], tAsA[None, ab_idx], tma_bar_ptr=tma_bar
+                                                tma_atom_a,
+                                                tAgA[None, k_tile],
+                                                tAsA[None, ab_idx],
+                                                tma_bar_ptr=tma_bar,
                                             )
                                         _cute.copy(
                                             tma_atom_b, tBgB[None, k_tile], tBsB[None, ab_idx], tma_bar_ptr=tma_bar
@@ -3187,7 +3491,7 @@ if _HAS_CUTLASS_SM100:
                                     if rem > _cutlass.Int32(0):
                                         if is_leader_cta:
                                             w4_bar.arrive_and_wait()
-                                            t_slot = w4_tail_seq & _cutlass.Int32(7)
+                                            t_slot = w4_tail_seq & _cutlass.Int32(15)
                                             if lane_id == _cutlass.Int32(0):
                                                 _mbar_arrive_local_release_cta(
                                                     tail_issued_u32 + _cutlass.Uint32(t_slot * 8)
@@ -3262,7 +3566,7 @@ if _HAS_CUTLASS_SM100:
                                 if rem > _cutlass.Int32(0):
                                     if is_leader_cta:
                                         w4_bar.arrive_and_wait()
-                                        t_slot = w4_tail_seq & _cutlass.Int32(7)
+                                        t_slot = w4_tail_seq & _cutlass.Int32(15)
                                         if lane_id == _cutlass.Int32(0):
                                             _mbar_arrive_local_release_cta(tail_issued_u32 + _cutlass.Uint32(t_slot * 8))
                                         w4_tail_seq = w4_tail_seq + _cutlass.Int32(1)
@@ -3311,66 +3615,67 @@ if _HAS_CUTLASS_SM100:
 
                                         if num_full > _cutlass.Int32(0):
                                             pipe_ab.consumer_wait(ab_cons)
-                                            ab_idx = ab_cons.index
-                                            tCrA_s = tCrA[None, None, None, ab_idx]
-                                            tCrB_s = tCrB[None, None, None, ab_idx]
+                                            ab_idx_0 = ab_cons.index
+                                            tCrA_s0 = tCrA[None, None, None, ab_idx_0]
+                                            tCrB_s0 = tCrB[None, None, None, ab_idx_0]
                                             _cute.gemm(
                                                 tiled_mma_zero,
                                                 tCt_acc,
-                                                tCrA_s[None, None, 0],
-                                                tCrB_s[None, None, 0],
+                                                tCrA_s0[None, None, 0],
+                                                tCrB_s0[None, None, 0],
                                                 tCt_acc,
                                             )
                                             for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                                 _cute.gemm(
                                                     tiled_mma_acc,
                                                     tCt_acc,
-                                                    tCrA_s[None, None, k_i],
-                                                    tCrB_s[None, None, k_i],
+                                                    tCrA_s0[None, None, k_i],
+                                                    tCrB_s0[None, None, k_i],
                                                     tCt_acc,
                                                 )
                                             pipe_ab.consumer_release(ab_cons)
                                             ab_cons.advance()
                                             for _k_tile in _cutlass.range(1, num_full):
                                                 pipe_ab.consumer_wait(ab_cons)
-                                                ab_idx = ab_cons.index
-                                                tCrA_s = tCrA[None, None, None, ab_idx]
-                                                tCrB_s = tCrB[None, None, None, ab_idx]
+                                                ab_idx_l = ab_cons.index
+                                                tCrA_sl = tCrA[None, None, None, ab_idx_l]
+                                                tCrB_sl = tCrB[None, None, None, ab_idx_l]
                                                 for k_i in _cutlass.range_constexpr(num_k_blocks):
                                                     _cute.gemm(
                                                         tiled_mma_acc,
                                                         tCt_acc,
-                                                        tCrA_s[None, None, k_i],
-                                                        tCrB_s[None, None, k_i],
+                                                        tCrA_sl[None, None, k_i],
+                                                        tCrB_sl[None, None, k_i],
                                                         tCt_acc,
                                                     )
                                                 pipe_ab.consumer_release(ab_cons)
                                                 ab_cons.advance()
 
                                         if rem > _cutlass.Int32(0):
-                                            t_slot = w5_tail_seq & _cutlass.Int32(7)
-                                            t_phase = (w5_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
+                                            t_slot = w5_tail_seq & _cutlass.Int32(15)
+                                            t_phase = (w5_tail_seq >> _cutlass.Int32(4)) & _cutlass.Int32(1)
                                             _mbar_wait_drhs_w5tail_d(
-                                                tail_ready_u32 + _cutlass.Uint32(t_slot * 8), _cutlass.Uint32(t_phase)
+                                                tail_ready_u32 + _cutlass.Uint32(t_slot * 8),
+                                                _cutlass.Uint32(t_phase),
                                             )
                                             w5_tail_seq = w5_tail_seq + _cutlass.Int32(1)
-                                            ab_idx = ab_cons.index
-                                            tCrA_s = tCrA[None, None, None, ab_idx]
-                                            tCrB_s = tCrB[None, None, None, ab_idx]
+                                            ab_idx_t = ab_cons.index
+                                            tCrA_st = tCrA[None, None, None, ab_idx_t]
+                                            tCrB_st = tCrB[None, None, None, ab_idx_t]
                                             if num_full == _cutlass.Int32(0):
                                                 _cute.gemm(
                                                     tiled_mma_zero,
                                                     tCt_acc,
-                                                    tCrA_s[None, None, 0],
-                                                    tCrB_s[None, None, 0],
+                                                    tCrA_st[None, None, 0],
+                                                    tCrB_st[None, None, 0],
                                                     tCt_acc,
                                                 )
                                                 for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                                     _cute.gemm(
                                                         tiled_mma_acc,
                                                         tCt_acc,
-                                                        tCrA_s[None, None, k_i],
-                                                        tCrB_s[None, None, k_i],
+                                                        tCrA_st[None, None, k_i],
+                                                        tCrB_st[None, None, k_i],
                                                         tCt_acc,
                                                     )
                                             else:
@@ -3378,8 +3683,8 @@ if _HAS_CUTLASS_SM100:
                                                     _cute.gemm(
                                                         tiled_mma_acc,
                                                         tCt_acc,
-                                                        tCrA_s[None, None, k_i],
-                                                        tCrB_s[None, None, k_i],
+                                                        tCrA_st[None, None, k_i],
+                                                        tCrB_st[None, None, k_i],
                                                         tCt_acc,
                                                     )
                                             pipe_ab.consumer_release(ab_cons)
@@ -3404,66 +3709,66 @@ if _HAS_CUTLASS_SM100:
 
                                     if num_full > _cutlass.Int32(0):
                                         pipe_ab.consumer_wait(ab_cons)
-                                        ab_idx = ab_cons.index
-                                        tCrA_s = tCrA[None, None, None, ab_idx]
-                                        tCrB_s = tCrB[None, None, None, ab_idx]
+                                        ab_idx_0 = ab_cons.index
+                                        tCrA_s0 = tCrA[None, None, None, ab_idx_0]
+                                        tCrB_s0 = tCrB[None, None, None, ab_idx_0]
                                         _cute.gemm(
                                             tiled_mma_zero,
                                             tCt_acc,
-                                            tCrA_s[None, None, 0],
-                                            tCrB_s[None, None, 0],
+                                            tCrA_s0[None, None, 0],
+                                            tCrB_s0[None, None, 0],
                                             tCt_acc,
                                         )
                                         for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_acc,
                                                 tCt_acc,
-                                                tCrA_s[None, None, k_i],
-                                                tCrB_s[None, None, k_i],
+                                                tCrA_s0[None, None, k_i],
+                                                tCrB_s0[None, None, k_i],
                                                 tCt_acc,
                                             )
                                         pipe_ab.consumer_release(ab_cons)
                                         ab_cons.advance()
                                         for _k_tile in _cutlass.range(1, num_full):
                                             pipe_ab.consumer_wait(ab_cons)
-                                            ab_idx = ab_cons.index
-                                            tCrA_s = tCrA[None, None, None, ab_idx]
-                                            tCrB_s = tCrB[None, None, None, ab_idx]
+                                            ab_idx_l = ab_cons.index
+                                            tCrA_sl = tCrA[None, None, None, ab_idx_l]
+                                            tCrB_sl = tCrB[None, None, None, ab_idx_l]
                                             for k_i in _cutlass.range_constexpr(num_k_blocks):
                                                 _cute.gemm(
                                                     tiled_mma_acc,
                                                     tCt_acc,
-                                                    tCrA_s[None, None, k_i],
-                                                    tCrB_s[None, None, k_i],
+                                                    tCrA_sl[None, None, k_i],
+                                                    tCrB_sl[None, None, k_i],
                                                     tCt_acc,
                                                 )
                                             pipe_ab.consumer_release(ab_cons)
                                             ab_cons.advance()
 
                                     if rem > _cutlass.Int32(0):
-                                        t_slot = w5_tail_seq & _cutlass.Int32(7)
-                                        t_phase = (w5_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
+                                        t_slot = w5_tail_seq & _cutlass.Int32(15)
+                                        t_phase = (w5_tail_seq >> _cutlass.Int32(4)) & _cutlass.Int32(1)
                                         _mbar_wait_drhs_w5tail_s(
                                             tail_ready_u32 + _cutlass.Uint32(t_slot * 8), _cutlass.Uint32(t_phase)
                                         )
                                         w5_tail_seq = w5_tail_seq + _cutlass.Int32(1)
-                                        ab_idx = ab_cons.index
-                                        tCrA_s = tCrA[None, None, None, ab_idx]
-                                        tCrB_s = tCrB[None, None, None, ab_idx]
+                                        ab_idx_t = ab_cons.index
+                                        tCrA_st = tCrA[None, None, None, ab_idx_t]
+                                        tCrB_st = tCrB[None, None, None, ab_idx_t]
                                         if num_full == _cutlass.Int32(0):
                                             _cute.gemm(
                                                 tiled_mma_zero,
                                                 tCt_acc,
-                                                tCrA_s[None, None, 0],
-                                                tCrB_s[None, None, 0],
+                                                tCrA_st[None, None, 0],
+                                                tCrB_st[None, None, 0],
                                                 tCt_acc,
                                             )
                                             for k_i in _cutlass.range_constexpr(1, num_k_blocks):
                                                 _cute.gemm(
                                                     tiled_mma_acc,
                                                     tCt_acc,
-                                                    tCrA_s[None, None, k_i],
-                                                    tCrB_s[None, None, k_i],
+                                                    tCrA_st[None, None, k_i],
+                                                    tCrB_st[None, None, k_i],
                                                     tCt_acc,
                                                 )
                                         else:
@@ -3471,8 +3776,8 @@ if _HAS_CUTLASS_SM100:
                                                 _cute.gemm(
                                                     tiled_mma_acc,
                                                     tCt_acc,
-                                                    tCrA_s[None, None, k_i],
-                                                    tCrB_s[None, None, k_i],
+                                                    tCrA_st[None, None, k_i],
+                                                    tCrB_st[None, None, k_i],
                                                     tCt_acc,
                                                 )
                                         pipe_ab.consumer_release(ab_cons)
@@ -3567,12 +3872,13 @@ if _HAS_CUTLASS_SM100:
                                         if ab_idx >= _cutlass.Int32(self.num_ab_stages):
                                             ab_idx = ab_idx - _cutlass.Int32(self.num_ab_stages)
                                             ab_phase = _cutlass.Int32(1)
-                                        t_slot = w7_tail_seq & _cutlass.Int32(7)
-                                        t_phase = (w7_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
+                                        t_slot = w7_tail_seq & _cutlass.Int32(15)
+                                        t_phase = (w7_tail_seq >> _cutlass.Int32(4)) & _cutlass.Int32(1)
 
                                         if is_leader_cta:
                                             _mbar_wait_drhs_tiss_d(
-                                                tail_issued_u32 + _cutlass.Uint32(t_slot * 8), _cutlass.Uint32(t_phase)
+                                                tail_issued_u32 + _cutlass.Uint32(t_slot * 8),
+                                                _cutlass.Uint32(t_phase),
                                             )
                                             ab_tail_state = _cu_pipe.PipelineState(
                                                 self.num_ab_stages, _cutlass.Int32(0), ab_idx, ab_phase
@@ -3716,8 +4022,8 @@ if _HAS_CUTLASS_SM100:
                                     if ab_idx >= _cutlass.Int32(self.num_ab_stages):
                                         ab_idx = ab_idx - _cutlass.Int32(self.num_ab_stages)
                                         ab_phase = _cutlass.Int32(1)
-                                    t_slot = w7_tail_seq & _cutlass.Int32(7)
-                                    t_phase = (w7_tail_seq >> _cutlass.Int32(3)) & _cutlass.Int32(1)
+                                    t_slot = w7_tail_seq & _cutlass.Int32(15)
+                                    t_phase = (w7_tail_seq >> _cutlass.Int32(4)) & _cutlass.Int32(1)
 
                                     if is_leader_cta:
                                         _mbar_wait_drhs_tiss_s(
@@ -3952,28 +4258,51 @@ if _HAS_CUTLASS_SM100:
                                                 pipe_acc.consumer_release(acc_cons)
                                                 acc_cons.advance()
 
+                                            if _cutlass.const_expr(self.prepack_epi):
+                                                for c8 in _cutlass.range_constexpr(8):
+                                                    b = c8 * 8
+                                                    p4 = c8 * 4
+                                                    tDr_f32[p4 + 0] = _cvt2_none_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                    tDr_f32[p4 + 1] = _cvt2_none_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                    tDr_f32[p4 + 2] = _cvt2_none_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                    tDr_f32[p4 + 3] = _cvt2_none_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+
                                             if warp_idx == 0:
                                                 _cute.arch.cp_async_bulk_wait_group(1, read=True)
                                             epi_bar.arrive_and_wait()
 
                                             stg_off_u32 = _cutlass.Uint32(epi_stg) * _cutlass.Uint32(16384)
                                             sC_stg_row_base = sC_row_base_0 + stg_off_u32
-                                            for c8 in _cutlass.range_constexpr(8):
-                                                addr = sC_stg_row_base + (
-                                                    (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
-                                                )
-                                                b = c8 * 8
-                                                _cvt8_none_sts128(
-                                                    addr,
-                                                    tDr_f32[b + 0],
-                                                    tDr_f32[b + 1],
-                                                    tDr_f32[b + 2],
-                                                    tDr_f32[b + 3],
-                                                    tDr_f32[b + 4],
-                                                    tDr_f32[b + 5],
-                                                    tDr_f32[b + 6],
-                                                    tDr_f32[b + 7],
-                                                )
+                                            if _cutlass.const_expr(self.prepack_epi):
+                                                for c8 in _cutlass.range_constexpr(8):
+                                                    addr = sC_stg_row_base + (
+                                                        (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
+                                                    )
+                                                    p4 = c8 * 4
+                                                    _st_shared_v4_f32(
+                                                        addr,
+                                                        tDr_f32[p4 + 0],
+                                                        tDr_f32[p4 + 1],
+                                                        tDr_f32[p4 + 2],
+                                                        tDr_f32[p4 + 3],
+                                                    )
+                                            else:
+                                                for c8 in _cutlass.range_constexpr(8):
+                                                    addr = sC_stg_row_base + (
+                                                        (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
+                                                    )
+                                                    b = c8 * 8
+                                                    _cvt8_none_sts128(
+                                                        addr,
+                                                        tDr_f32[b + 0],
+                                                        tDr_f32[b + 1],
+                                                        tDr_f32[b + 2],
+                                                        tDr_f32[b + 3],
+                                                        tDr_f32[b + 4],
+                                                        tDr_f32[b + 5],
+                                                        tDr_f32[b + 6],
+                                                        tDr_f32[b + 7],
+                                                    )
                                             _cute.arch.fence_view_async_shared()
                                             epi_bar.arrive_and_wait()
 
@@ -4085,28 +4414,51 @@ if _HAS_CUTLASS_SM100:
                                             pipe_acc.consumer_release(acc_cons)
                                             acc_cons.advance()
 
+                                        if _cutlass.const_expr(self.prepack_epi):
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                b = c8 * 8
+                                                p4 = c8 * 4
+                                                tDr_f32[p4 + 0] = _cvt2_none_pack_f32(tDr_f32[b + 0], tDr_f32[b + 1])
+                                                tDr_f32[p4 + 1] = _cvt2_none_pack_f32(tDr_f32[b + 2], tDr_f32[b + 3])
+                                                tDr_f32[p4 + 2] = _cvt2_none_pack_f32(tDr_f32[b + 4], tDr_f32[b + 5])
+                                                tDr_f32[p4 + 3] = _cvt2_none_pack_f32(tDr_f32[b + 6], tDr_f32[b + 7])
+
                                         if warp_idx == 0:
                                             _cute.arch.cp_async_bulk_wait_group(1, read=True)
                                         epi_bar.arrive_and_wait()
 
                                         stg_off_u32 = _cutlass.Uint32(epi_stg) * _cutlass.Uint32(16384)
                                         sC_stg_row_base = sC_row_base_0 + stg_off_u32
-                                        for c8 in _cutlass.range_constexpr(8):
-                                            addr = sC_stg_row_base + (
-                                                (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
-                                            )
-                                            b = c8 * 8
-                                            _cvt8_none_sts128(
-                                                addr,
-                                                tDr_f32[b + 0],
-                                                tDr_f32[b + 1],
-                                                tDr_f32[b + 2],
-                                                tDr_f32[b + 3],
-                                                tDr_f32[b + 4],
-                                                tDr_f32[b + 5],
-                                                tDr_f32[b + 6],
-                                                tDr_f32[b + 7],
-                                            )
+                                        if _cutlass.const_expr(self.prepack_epi):
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                addr = sC_stg_row_base + (
+                                                    (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
+                                                )
+                                                p4 = c8 * 4
+                                                _st_shared_v4_f32(
+                                                    addr,
+                                                    tDr_f32[p4 + 0],
+                                                    tDr_f32[p4 + 1],
+                                                    tDr_f32[p4 + 2],
+                                                    tDr_f32[p4 + 3],
+                                                )
+                                        else:
+                                            for c8 in _cutlass.range_constexpr(8):
+                                                addr = sC_stg_row_base + (
+                                                    (_cutlass.Uint32(c8) ^ sC_sw_bits) * _cutlass.Uint32(16)
+                                                )
+                                                b = c8 * 8
+                                                _cvt8_none_sts128(
+                                                    addr,
+                                                    tDr_f32[b + 0],
+                                                    tDr_f32[b + 1],
+                                                    tDr_f32[b + 2],
+                                                    tDr_f32[b + 3],
+                                                    tDr_f32[b + 4],
+                                                    tDr_f32[b + 5],
+                                                    tDr_f32[b + 6],
+                                                    tDr_f32[b + 7],
+                                                )
                                         _cute.arch.fence_view_async_shared()
                                         epi_bar.arrive_and_wait()
 
@@ -4264,15 +4616,16 @@ if _HAS_CUTLASS_SM100:
             )
 
     class CuteGatedActFwdKernel:
-        """128-bit coalesced single-pass Blackwell CuTe SwiGLU/GeGLU forward kernel."""
+        """Persistent 128-bit coalesced Blackwell CuTe SwiGLU/GeGLU forward kernel."""
 
-        def __init__(self, *, fuse_act: str):
+        def __init__(self, *, fuse_act: str, num_sms: int = 148):
             if fuse_act not in ("swiglu", "geglu"):
                 raise ValueError(f"Unsupported gated act forward: {fuse_act!r}")
             self.is_swiglu = fuse_act == "swiglu"
+            self.max_grid_ctas = max(1, int(num_sms) * 8)
 
         @_cute.kernel
-        def kernel(self, mPre: _cute.Tensor, mOut: _cute.Tensor):
+        def kernel(self, mPre: _cute.Tensor, mOut: _cute.Tensor, grid_ctas_i32: _cutlass.Int32):
             tidx, _, _ = _cute.arch.thread_idx()
             bidx, _, _ = _cute.arch.block_idx()
             m_rows = mOut.shape[0]
@@ -4281,15 +4634,21 @@ if _HAS_CUTLASS_SM100:
             total_vecs = m_rows * i_vec
             i_vec_is_pow2 = isinstance(i_vec, int) and (i_vec & (i_vec - 1)) == 0
             i_vec_shift = i_vec.bit_length() - 1 if i_vec_is_pow2 else 0
-            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 31)
+            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 30)
 
             pre_base = _cutlass.Int64(mPre.iterator.toint())
             out_base = _cutlass.Int64(mOut.iterator.toint())
             half_row_bytes = _cutlass.Int64(i_vec * 16)
 
             if _cutlass.const_expr(fits_i32):
-                idx32 = bidx * _cutlass.Int32(256) + tidx
-                if idx32 < _cutlass.Int32(total_vecs):
+                grid_thr32 = grid_ctas_i32 << _cutlass.Int32(8)
+                gid32 = (bidx << _cutlass.Int32(8)) + tidx
+                tot32 = _cutlass.Int32(total_vecs)
+                n_it32 = _cutlass.Int32(0)
+                if gid32 < tot32:
+                    n_it32 = (tot32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                for it32 in _cutlass.range(0, n_it32):
+                    idx32 = gid32 + it32 * grid_thr32
                     if _cutlass.const_expr(i_vec_is_pow2):
                         row32 = idx32 >> _cutlass.Int32(i_vec_shift)
                     else:
@@ -4304,8 +4663,14 @@ if _HAS_CUTLASS_SM100:
                     else:
                         _geglu_fwd8_gmem(gate_addr, up_addr, out_addr)
             else:
-                idx64 = _cutlass.Int64(bidx) * _cutlass.Int64(256) + _cutlass.Int64(tidx)
-                if idx64 < _cutlass.Int64(total_vecs):
+                grid_thr64 = _cutlass.Int64(grid_ctas_i32) << _cutlass.Int64(8)
+                gid64 = (_cutlass.Int64(bidx) << _cutlass.Int64(8)) + _cutlass.Int64(tidx)
+                tot64 = _cutlass.Int64(total_vecs)
+                n_it64 = _cutlass.Int64(0)
+                if gid64 < tot64:
+                    n_it64 = (tot64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                for it64 in _cutlass.range(0, n_it64):
+                    idx64 = gid64 + it64 * grid_thr64
                     if _cutlass.const_expr(i_vec_is_pow2):
                         row64 = idx64 >> _cutlass.Int64(i_vec_shift)
                     else:
@@ -4324,22 +4689,167 @@ if _HAS_CUTLASS_SM100:
             i_vec = mOut.shape[1] // 8
             total_vecs = mOut.shape[0] * i_vec
             grid_x = (total_vecs + 255) // 256
-            self.kernel(mPre, mOut).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+            if grid_x > self.max_grid_ctas:
+                grid_x = self.max_grid_ctas
+            if grid_x < 1:
+                grid_x = 1
+            self.kernel(mPre, mOut, _cutlass.Int32(grid_x)).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    class CuteGatedActMaskedFwdKernel:
+        """Persistent 128-bit Blackwell CuTe SwiGLU/GeGLU forward skipping unassigned tail reads."""
+
+        def __init__(self, *, fuse_act: str, num_sms: int = 148):
+            if fuse_act not in ("swiglu", "geglu"):
+                raise ValueError(f"Unsupported gated act forward: {fuse_act!r}")
+            self.is_swiglu = fuse_act == "swiglu"
+            self.max_grid_ctas = max(1, int(num_sms) * 8)
+
+        @_cute.kernel
+        def kernel(
+            self,
+            mPre: _cute.Tensor,
+            mGroupSizes: _cute.Tensor,
+            mOut: _cute.Tensor,
+            grid_ctas_i32: _cutlass.Int32,
+        ):
+            tidx, _, _ = _cute.arch.thread_idx()
+            bidx, _, _ = _cute.arch.block_idx()
+            m_rows = mOut.shape[0]
+            i_cols = mOut.shape[1]
+            i_vec = i_cols // 8
+            total_vecs = m_rows * i_vec
+            i_vec_is_pow2 = isinstance(i_vec, int) and (i_vec & (i_vec - 1)) == 0
+            i_vec_shift = i_vec.bit_length() - 1 if i_vec_is_pow2 else 0
+            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 30)
+
+            smem = _cu_utils.SmemAllocator()
+            s_red = smem.allocate_tensor(_cutlass.Int64, _cute.make_layout((256,)), byte_alignment=16)
+            num_e = mGroupSizes.shape[0]
+            num_e_i32 = _cutlass.Int32(num_e)
+            loc_sum = _cutlass.Int64(0)
+            e_iters = (num_e_i32 + _cutlass.Int32(255)) >> _cutlass.Int32(8)
+            for e_it in _cutlass.range(0, e_iters):
+                e_idx = (e_it << _cutlass.Int32(8)) + tidx
+                if e_idx < num_e_i32:
+                    gv = mGroupSizes[e_idx]
+                    if gv > _cutlass.Int32(0):
+                        loc_sum = loc_sum + _cutlass.Int64(gv)
+            s_red[tidx] = loc_sum
+            _cute.arch.sync_threads()
+            for s_step in _cutlass.range_constexpr(8):
+                stride = 128 >> s_step
+                if tidx < _cutlass.Int32(stride):
+                    s_red[tidx] = s_red[tidx] + s_red[tidx + _cutlass.Int32(stride)]
+                _cute.arch.sync_threads()
+            tot_assigned_64 = s_red[0]
+            m_rows_64 = _cutlass.Int64(m_rows)
+            if tot_assigned_64 > m_rows_64:
+                tot_assigned_64 = m_rows_64
+
+            pre_base = _cutlass.Int64(mPre.iterator.toint())
+            out_base = _cutlass.Int64(mOut.iterator.toint())
+            half_row_bytes = _cutlass.Int64(i_vec * 16)
+
+            if _cutlass.const_expr(fits_i32):
+                grid_thr32 = grid_ctas_i32 << _cutlass.Int32(8)
+                gid32 = (bidx << _cutlass.Int32(8)) + tidx
+                tot32 = _cutlass.Int32(total_vecs)
+                act32 = _cutlass.Int32(tot_assigned_64) * _cutlass.Int32(i_vec)
+                n_act32 = _cutlass.Int32(0)
+                if gid32 < act32:
+                    n_act32 = (act32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                for it_a in _cutlass.range(0, n_act32):
+                    idx32 = gid32 + it_a * grid_thr32
+                    if _cutlass.const_expr(i_vec_is_pow2):
+                        row32 = idx32 >> _cutlass.Int32(i_vec_shift)
+                    else:
+                        row32 = idx32 // _cutlass.Int32(i_vec)
+                    idx64 = _cutlass.Int64(idx32)
+                    gate_off = (idx64 + _cutlass.Int64(row32) * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                    gate_addr = pre_base + gate_off
+                    up_addr = gate_addr + half_row_bytes
+                    out_addr = out_base + (idx64 << _cutlass.Int64(4))
+                    if _cutlass.const_expr(self.is_swiglu):
+                        _swiglu_fwd8_gmem(gate_addr, up_addr, out_addr)
+                    else:
+                        _geglu_fwd8_gmem(gate_addr, up_addr, out_addr)
+
+                tail32 = tot32 - act32
+                if tail32 > _cutlass.Int32(0):
+                    n_tail32 = _cutlass.Int32(0)
+                    if gid32 < tail32:
+                        n_tail32 = (tail32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                    for it_t in _cutlass.range(0, n_tail32):
+                        t_idx64 = _cutlass.Int64(act32 + gid32 + it_t * grid_thr32)
+                        _stg128_zero(out_base + (t_idx64 << _cutlass.Int64(4)))
+            else:
+                grid_thr64 = _cutlass.Int64(grid_ctas_i32) << _cutlass.Int64(8)
+                gid64 = (_cutlass.Int64(bidx) << _cutlass.Int64(8)) + _cutlass.Int64(tidx)
+                tot64 = _cutlass.Int64(total_vecs)
+                act64 = tot_assigned_64 * _cutlass.Int64(i_vec)
+                n_act64 = _cutlass.Int64(0)
+                if gid64 < act64:
+                    n_act64 = (act64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                for it_a in _cutlass.range(0, n_act64):
+                    idx64 = gid64 + it_a * grid_thr64
+                    if _cutlass.const_expr(i_vec_is_pow2):
+                        row64 = idx64 >> _cutlass.Int64(i_vec_shift)
+                    else:
+                        row64 = idx64 // _cutlass.Int64(i_vec)
+                    gate_off = (idx64 + row64 * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                    gate_addr = pre_base + gate_off
+                    up_addr = gate_addr + half_row_bytes
+                    out_addr = out_base + (idx64 << _cutlass.Int64(4))
+                    if _cutlass.const_expr(self.is_swiglu):
+                        _swiglu_fwd8_gmem(gate_addr, up_addr, out_addr)
+                    else:
+                        _geglu_fwd8_gmem(gate_addr, up_addr, out_addr)
+
+                tail64 = tot64 - act64
+                if tail64 > _cutlass.Int64(0):
+                    n_tail64 = _cutlass.Int64(0)
+                    if gid64 < tail64:
+                        n_tail64 = (tail64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                    for it_t in _cutlass.range(0, n_tail64):
+                        t_idx64 = act64 + gid64 + it_t * grid_thr64
+                        _stg128_zero(out_base + (t_idx64 << _cutlass.Int64(4)))
+
+        @_cute.jit
+        def __call__(
+            self,
+            stream: _cuda_drv.CUstream,
+            mPre: _cute.Tensor,
+            mGroupSizes: _cute.Tensor,
+            mOut: _cute.Tensor,
+        ):
+            i_vec = mOut.shape[1] // 8
+            total_vecs = mOut.shape[0] * i_vec
+            grid_x = (total_vecs + 255) // 256
+            if grid_x > self.max_grid_ctas:
+                grid_x = self.max_grid_ctas
+            if grid_x < 1:
+                grid_x = 1
+            self.kernel(mPre, mGroupSizes, mOut, _cutlass.Int32(grid_x)).launch(
+                grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
+            )
 
     class CuteGatedActBwdKernel:
-        """128-bit coalesced single-pass Blackwell CuTe SwiGLU/GeGLU backward kernel.
+        """Persistent 128-bit coalesced single-pass Blackwell CuTe SwiGLU/GeGLU backward kernel."""
 
-        Reads ``pre=[gate, up]`` and ``dout`` once and writes ``dpre=[d_gate, d_up]``
-        directly in one pass, avoiding XLA's ``input_concatenate_fusion``.
-        """
-
-        def __init__(self, *, fuse_act: str):
+        def __init__(self, *, fuse_act: str, num_sms: int = 148):
             if fuse_act not in ("swiglu", "geglu"):
                 raise ValueError(f"Unsupported gated act backward: {fuse_act!r}")
             self.is_swiglu = fuse_act == "swiglu"
+            self.max_grid_ctas = max(1, int(num_sms) * 8)
 
         @_cute.kernel
-        def kernel(self, mPre: _cute.Tensor, mDout: _cute.Tensor, mDpre: _cute.Tensor):
+        def kernel(
+            self,
+            mPre: _cute.Tensor,
+            mDout: _cute.Tensor,
+            mDpre: _cute.Tensor,
+            grid_ctas_i32: _cutlass.Int32,
+        ):
             tidx, _, _ = _cute.arch.thread_idx()
             bidx, _, _ = _cute.arch.block_idx()
             m_rows = mDout.shape[0]
@@ -4348,7 +4858,7 @@ if _HAS_CUTLASS_SM100:
             total_vecs = m_rows * i_vec
             i_vec_is_pow2 = isinstance(i_vec, int) and (i_vec & (i_vec - 1)) == 0
             i_vec_shift = i_vec.bit_length() - 1 if i_vec_is_pow2 else 0
-            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 31)
+            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 30)
 
             pre_base = _cutlass.Int64(mPre.iterator.toint())
             dout_base = _cutlass.Int64(mDout.iterator.toint())
@@ -4356,8 +4866,14 @@ if _HAS_CUTLASS_SM100:
             half_row_bytes = _cutlass.Int64(i_vec * 16)
 
             if _cutlass.const_expr(fits_i32):
-                idx32 = bidx * _cutlass.Int32(256) + tidx
-                if idx32 < _cutlass.Int32(total_vecs):
+                grid_thr32 = grid_ctas_i32 << _cutlass.Int32(8)
+                gid32 = (bidx << _cutlass.Int32(8)) + tidx
+                tot32 = _cutlass.Int32(total_vecs)
+                n_it32 = _cutlass.Int32(0)
+                if gid32 < tot32:
+                    n_it32 = (tot32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                for it32 in _cutlass.range(0, n_it32):
+                    idx32 = gid32 + it32 * grid_thr32
                     if _cutlass.const_expr(i_vec_is_pow2):
                         row32 = idx32 >> _cutlass.Int32(i_vec_shift)
                     else:
@@ -4374,8 +4890,14 @@ if _HAS_CUTLASS_SM100:
                     else:
                         _geglu_bwd8_gmem(gate_addr, up_addr, dout_addr, dgate_addr, dup_addr)
             else:
-                idx64 = _cutlass.Int64(bidx) * _cutlass.Int64(256) + _cutlass.Int64(tidx)
-                if idx64 < _cutlass.Int64(total_vecs):
+                grid_thr64 = _cutlass.Int64(grid_ctas_i32) << _cutlass.Int64(8)
+                gid64 = (_cutlass.Int64(bidx) << _cutlass.Int64(8)) + _cutlass.Int64(tidx)
+                tot64 = _cutlass.Int64(total_vecs)
+                n_it64 = _cutlass.Int64(0)
+                if gid64 < tot64:
+                    n_it64 = (tot64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                for it64 in _cutlass.range(0, n_it64):
+                    idx64 = gid64 + it64 * grid_thr64
                     if _cutlass.const_expr(i_vec_is_pow2):
                         row64 = idx64 >> _cutlass.Int64(i_vec_shift)
                     else:
@@ -4396,17 +4918,185 @@ if _HAS_CUTLASS_SM100:
             i_vec = mDout.shape[1] // 8
             total_vecs = mDout.shape[0] * i_vec
             grid_x = (total_vecs + 255) // 256
-            self.kernel(mPre, mDout, mDpre).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+            if grid_x > self.max_grid_ctas:
+                grid_x = self.max_grid_ctas
+            if grid_x < 1:
+                grid_x = 1
+            self.kernel(mPre, mDout, mDpre, _cutlass.Int32(grid_x)).launch(
+                grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
+            )
+
+    class CuteGatedActMaskedBwdKernel:
+        """Persistent 128-bit Blackwell CuTe SwiGLU/GeGLU backward skipping unassigned tail reads."""
+
+        def __init__(self, *, fuse_act: str, num_sms: int = 148):
+            if fuse_act not in ("swiglu", "geglu"):
+                raise ValueError(f"Unsupported gated act backward: {fuse_act!r}")
+            self.is_swiglu = fuse_act == "swiglu"
+            self.max_grid_ctas = max(1, int(num_sms) * 8)
+
+        @_cute.kernel
+        def kernel(
+            self,
+            mPre: _cute.Tensor,
+            mDout: _cute.Tensor,
+            mGroupSizes: _cute.Tensor,
+            mDpre: _cute.Tensor,
+            grid_ctas_i32: _cutlass.Int32,
+        ):
+            tidx, _, _ = _cute.arch.thread_idx()
+            bidx, _, _ = _cute.arch.block_idx()
+            m_rows = mDout.shape[0]
+            i_cols = mDout.shape[1]
+            i_vec = i_cols // 8
+            total_vecs = m_rows * i_vec
+            i_vec_is_pow2 = isinstance(i_vec, int) and (i_vec & (i_vec - 1)) == 0
+            i_vec_shift = i_vec.bit_length() - 1 if i_vec_is_pow2 else 0
+            fits_i32 = isinstance(total_vecs, int) and total_vecs < (1 << 30)
+
+            smem = _cu_utils.SmemAllocator()
+            s_red = smem.allocate_tensor(_cutlass.Int64, _cute.make_layout((256,)), byte_alignment=16)
+            num_e = mGroupSizes.shape[0]
+            num_e_i32 = _cutlass.Int32(num_e)
+            loc_sum = _cutlass.Int64(0)
+            e_iters = (num_e_i32 + _cutlass.Int32(255)) >> _cutlass.Int32(8)
+            for e_it in _cutlass.range(0, e_iters):
+                e_idx = (e_it << _cutlass.Int32(8)) + tidx
+                if e_idx < num_e_i32:
+                    gv = mGroupSizes[e_idx]
+                    if gv > _cutlass.Int32(0):
+                        loc_sum = loc_sum + _cutlass.Int64(gv)
+            s_red[tidx] = loc_sum
+            _cute.arch.sync_threads()
+            for s_step in _cutlass.range_constexpr(8):
+                stride = 128 >> s_step
+                if tidx < _cutlass.Int32(stride):
+                    s_red[tidx] = s_red[tidx] + s_red[tidx + _cutlass.Int32(stride)]
+                _cute.arch.sync_threads()
+            tot_assigned_64 = s_red[0]
+            m_rows_64 = _cutlass.Int64(m_rows)
+            if tot_assigned_64 > m_rows_64:
+                tot_assigned_64 = m_rows_64
+
+            pre_base = _cutlass.Int64(mPre.iterator.toint())
+            dout_base = _cutlass.Int64(mDout.iterator.toint())
+            dpre_base = _cutlass.Int64(mDpre.iterator.toint())
+            half_row_bytes = _cutlass.Int64(i_vec * 16)
+
+            if _cutlass.const_expr(fits_i32):
+                grid_thr32 = grid_ctas_i32 << _cutlass.Int32(8)
+                gid32 = (bidx << _cutlass.Int32(8)) + tidx
+                tot32 = _cutlass.Int32(total_vecs)
+                act32 = _cutlass.Int32(tot_assigned_64) * _cutlass.Int32(i_vec)
+                n_act32 = _cutlass.Int32(0)
+                if gid32 < act32:
+                    n_act32 = (act32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                for it_a in _cutlass.range(0, n_act32):
+                    idx32 = gid32 + it_a * grid_thr32
+                    if _cutlass.const_expr(i_vec_is_pow2):
+                        row32 = idx32 >> _cutlass.Int32(i_vec_shift)
+                    else:
+                        row32 = idx32 // _cutlass.Int32(i_vec)
+                    idx64 = _cutlass.Int64(idx32)
+                    gate_off = (idx64 + _cutlass.Int64(row32) * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                    gate_addr = pre_base + gate_off
+                    up_addr = gate_addr + half_row_bytes
+                    dout_addr = dout_base + (idx64 << _cutlass.Int64(4))
+                    dgate_addr = dpre_base + gate_off
+                    dup_addr = dgate_addr + half_row_bytes
+                    if _cutlass.const_expr(self.is_swiglu):
+                        _swiglu_bwd8_gmem(gate_addr, up_addr, dout_addr, dgate_addr, dup_addr)
+                    else:
+                        _geglu_bwd8_gmem(gate_addr, up_addr, dout_addr, dgate_addr, dup_addr)
+
+                tail32 = tot32 - act32
+                if tail32 > _cutlass.Int32(0):
+                    n_tail32 = _cutlass.Int32(0)
+                    if gid32 < tail32:
+                        n_tail32 = (tail32 - gid32 + grid_thr32 - _cutlass.Int32(1)) // grid_thr32
+                    for it_t in _cutlass.range(0, n_tail32):
+                        t_idx32 = act32 + gid32 + it_t * grid_thr32
+                        if _cutlass.const_expr(i_vec_is_pow2):
+                            t_row32 = t_idx32 >> _cutlass.Int32(i_vec_shift)
+                        else:
+                            t_row32 = t_idx32 // _cutlass.Int32(i_vec)
+                        t_idx64 = _cutlass.Int64(t_idx32)
+                        t_off = (t_idx64 + _cutlass.Int64(t_row32) * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                        _stg128_zero(dpre_base + t_off)
+                        _stg128_zero(dpre_base + t_off + half_row_bytes)
+            else:
+                grid_thr64 = _cutlass.Int64(grid_ctas_i32) << _cutlass.Int64(8)
+                gid64 = (_cutlass.Int64(bidx) << _cutlass.Int64(8)) + _cutlass.Int64(tidx)
+                tot64 = _cutlass.Int64(total_vecs)
+                act64 = tot_assigned_64 * _cutlass.Int64(i_vec)
+                n_act64 = _cutlass.Int64(0)
+                if gid64 < act64:
+                    n_act64 = (act64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                for it_a in _cutlass.range(0, n_act64):
+                    idx64 = gid64 + it_a * grid_thr64
+                    if _cutlass.const_expr(i_vec_is_pow2):
+                        row64 = idx64 >> _cutlass.Int64(i_vec_shift)
+                    else:
+                        row64 = idx64 // _cutlass.Int64(i_vec)
+                    gate_off = (idx64 + row64 * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                    gate_addr = pre_base + gate_off
+                    up_addr = gate_addr + half_row_bytes
+                    dout_addr = dout_base + (idx64 << _cutlass.Int64(4))
+                    dgate_addr = dpre_base + gate_off
+                    dup_addr = dgate_addr + half_row_bytes
+                    if _cutlass.const_expr(self.is_swiglu):
+                        _swiglu_bwd8_gmem(gate_addr, up_addr, dout_addr, dgate_addr, dup_addr)
+                    else:
+                        _geglu_bwd8_gmem(gate_addr, up_addr, dout_addr, dgate_addr, dup_addr)
+
+                tail64 = tot64 - act64
+                if tail64 > _cutlass.Int64(0):
+                    n_tail64 = _cutlass.Int64(0)
+                    if gid64 < tail64:
+                        n_tail64 = (tail64 - gid64 + grid_thr64 - _cutlass.Int64(1)) // grid_thr64
+                    for it_t in _cutlass.range(0, n_tail64):
+                        t_idx64 = act64 + gid64 + it_t * grid_thr64
+                        if _cutlass.const_expr(i_vec_is_pow2):
+                            t_row64 = t_idx64 >> _cutlass.Int64(i_vec_shift)
+                        else:
+                            t_row64 = t_idx64 // _cutlass.Int64(i_vec)
+                        t_off = (t_idx64 + t_row64 * _cutlass.Int64(i_vec)) << _cutlass.Int64(4)
+                        _stg128_zero(dpre_base + t_off)
+                        _stg128_zero(dpre_base + t_off + half_row_bytes)
+
+        @_cute.jit
+        def __call__(
+            self,
+            stream: _cuda_drv.CUstream,
+            mPre: _cute.Tensor,
+            mDout: _cute.Tensor,
+            mGroupSizes: _cute.Tensor,
+            mDpre: _cute.Tensor,
+        ):
+            i_vec = mDout.shape[1] // 8
+            total_vecs = mDout.shape[0] * i_vec
+            grid_x = (total_vecs + 255) // 256
+            if grid_x > self.max_grid_ctas:
+                grid_x = self.max_grid_ctas
+            if grid_x < 1:
+                grid_x = 1
+            self.kernel(mPre, mDout, mGroupSizes, mDpre, _cutlass.Int32(grid_x)).launch(
+                grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
+            )
 else:  # pragma: no cover
     CuteGmmFwdKernel = None
     CuteGmmDrhsKernel = None
     CuteGatedActFwdKernel = None
+    CuteGatedActMaskedFwdKernel = None
     CuteGatedActBwdKernel = None
+    CuteGatedActMaskedBwdKernel = None
 
 
 __all__ = (
     "CuteGatedActBwdKernel",
     "CuteGatedActFwdKernel",
+    "CuteGatedActMaskedBwdKernel",
+    "CuteGatedActMaskedFwdKernel",
     "CuteGmmDrhsKernel",
     "CuteGmmFwdKernel",
     "_build_cute_gmm_ffi_call",

@@ -28,6 +28,8 @@ from ejkernel.errors import EjkernelRuntimeError
 
 from ._kernel import (
     DEFAULT_NUM_CTAS,
+    LARGE_CTAS_MIN_PAIRS,
+    LARGE_NUM_CTAS,
     MAX_EXPERTS,
     SINGLE_CTA_MAX_PAIRS,
     make_moe_route_sort_block_hist_prim_func,
@@ -192,9 +194,10 @@ def moe_route_sort_tilelang(
         order, positions, group_sizes = ffi(keys_i32)
         return order, positions, group_sizes
 
-    hist_ffi = _get_block_hist_ffi(num_experts=num_experts_int, num_ctas=DEFAULT_NUM_CTAS)
-    scan_ffi = _get_block_scan_ffi(num_experts=num_experts_int, num_ctas=DEFAULT_NUM_CTAS)
-    scatter_ffi = _get_block_scatter_ffi(pairs=pairs, num_experts=num_experts_int, num_ctas=DEFAULT_NUM_CTAS)
+    num_ctas = LARGE_NUM_CTAS if pairs >= LARGE_CTAS_MIN_PAIRS else DEFAULT_NUM_CTAS
+    hist_ffi = _get_block_hist_ffi(num_experts=num_experts_int, num_ctas=num_ctas)
+    scan_ffi = _get_block_scan_ffi(num_experts=num_experts_int, num_ctas=num_ctas)
+    scatter_ffi = _get_block_scatter_ffi(pairs=pairs, num_experts=num_experts_int, num_ctas=num_ctas)
 
     block_counts = hist_ffi(keys_i32)
     block_offsets, group_sizes = scan_ffi(block_counts)

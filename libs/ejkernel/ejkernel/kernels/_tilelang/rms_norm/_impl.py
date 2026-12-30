@@ -41,7 +41,12 @@ from jax import lax
 from ejkernel.callib._tilelang_call import build_tilelang_call
 from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
 
+from ._gated_vec_pure import (
+    resolve_gated_pure_vec_mode,
+    resolve_gated_pure_vec_row_blocks,
+)
 from ._kernel import (
+    _gated_vec_width,
     _resolve_packed_mode,
     _resolve_rms_pure_vec_tiling,
     _resolve_rms_tiling,
@@ -57,6 +62,10 @@ from ._kernel import (
 )
 
 _DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
+_FAST_MATH_COMPILE_FLAGS: tuple[str, ...] = (
+    "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
+    "--use_fast_math",
+)
 _SM100_SAFE_PASS_CONFIGS: dict[str, bool] = {
     "tl.disable_tma_lower": True,
     "tl.disable_warp_specialized": True,
@@ -73,12 +82,159 @@ _GATED_BWD_FFI_CACHE: dict[tuple, callable] = {}
 _DW_RED_PRIM_CACHE: dict[tuple, object] = {}
 _DW_RED_FFI_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
+_LOW_PREC_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16)})
+_ALL_PREC_DTYPES = frozenset({jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
+
+
+@functools.lru_cache(maxsize=1)
+def _has_cute_sm100_rms() -> bool:
+    """Return True when Blackwell SM100/SM103 CuTe DSL RMSNorm / RMSNormGated kernels are available."""
+    try:
+        from ..._cute.rms_norm import has_blackwell_cute_rms_norm_support
+
+        return bool(has_blackwell_cute_rms_norm_support())
+    except Exception:
+        return False
+
+
+def _use_cute_sm100_rms_norm(
+    *,
+    dim: int,
+    group_size: int,
+    x_dtype,
+    w_dtype,
+    other_dtype=None,
+    compute_dtype=None,
+) -> bool:
+    """Return True when CuTe SM100 0/1-barrier ``RMSNorm`` fast path applies."""
+    if not _has_cute_sm100_rms():
+        return False
+    if jnp.dtype(x_dtype) not in _LOW_PREC_DTYPES:
+        return False
+    if jnp.dtype(w_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    if other_dtype is not None and jnp.dtype(other_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    if compute_dtype is not None and jnp.dtype(compute_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    from ..._cute.rms_norm import resolve_cute_rms_tiling
+
+    ng = int(dim) // int(group_size)
+    mode, _, _ = resolve_cute_rms_tiling(int(group_size), ng)
+    return mode != "none"
+
+
+def _use_cute_sm100_rms_norm_bwd(
+    *,
+    dim: int,
+    group_size: int,
+    x_dtype,
+    w_dtype,
+    dy_dtype,
+) -> bool:
+    """Return True when CuTe SM100 ``RMSNorm`` backward fast path applies (independent of Fwd)."""
+    return _use_cute_sm100_rms_norm(
+        dim=dim,
+        group_size=group_size,
+        x_dtype=x_dtype,
+        w_dtype=w_dtype,
+        other_dtype=dy_dtype,
+    )
+
+
+def _use_cute_sm100_rms_norm_gated(
+    *,
+    dim: int,
+    n_groups: int,
+    has_gate: bool,
+    x_dtype,
+    gate_dtype,
+    w_dtype,
+    dy_dtype=None,
+) -> bool:
+    """Return True when CuTe SM100 0/1-barrier ``RMSNormGated`` fast path applies.
+
+    Measured on B300 (job 38672): CuTe SM100 wins ``1.10x-1.61x`` fwd and
+    ``1.45x-1.47x`` bwd on grouped (``n_groups >= 2``) and large-group
+    (``dim // n_groups >= 1024``) workloads, while W13 TileLang
+    ``multi_row_pure`` wins on ungrouped small-head ``n_groups == 1, D <= 512``
+    (Kimi-K3 / Qwen3.5 / Qwen4 ``D=128``). Route strictly to the winner.
+    """
+    if not _has_cute_sm100_rms():
+        return False
+    ng = int(n_groups)
+    d = int(dim)
+    if ng <= 0 or (d % ng) != 0:
+        return False
+    if ng == 1 and d <= 512:
+        return False
+    if jnp.dtype(x_dtype) not in _LOW_PREC_DTYPES:
+        return False
+    if has_gate and jnp.dtype(gate_dtype) not in _LOW_PREC_DTYPES:
+        return False
+    if jnp.dtype(w_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    if dy_dtype is not None and jnp.dtype(dy_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    from ..._cute.rms_norm import resolve_cute_rms_gated_tiling
+
+    mode, _, _ = resolve_cute_rms_gated_tiling(d, ng)
+    return mode != "none"
+
+
+def _use_cute_sm100_rms_norm_gated_f32_128(
+    *,
+    dim: int,
+    n_groups: int,
+    has_gate: bool,
+    activation: str,
+    x_dtype,
+    gate_dtype,
+    w_dtype,
+    dy_dtype=None,
+) -> bool:
+    """Return True when CuTe SM100 0-barrier ``FP32 D=128 NG=1`` ``RMSNormGated`` fast path applies.
+
+    Directly targets **Kimi-K3** (20 KDA layers) where ``kda_chunk`` emits
+    ``float32`` head outputs ``(..., 128)`` paired with ``bfloat16`` gates and
+    previously fell through to legacy 1-warp ``rms_norm_gated_{fwd,bwd}_vec_reg``.
+    """
+    if not _has_cute_sm100_rms():
+        return False
+    if int(dim) != 128 or int(n_groups) != 1:
+        return False
+    if str(activation) not in ("silu", "sigmoid"):
+        return False
+    if jnp.dtype(x_dtype) != jnp.dtype(jnp.float32):
+        return False
+    if has_gate and jnp.dtype(gate_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    if jnp.dtype(w_dtype) not in _ALL_PREC_DTYPES:
+        return False
+    return dy_dtype is None or jnp.dtype(dy_dtype) in _ALL_PREC_DTYPES
+
+
+def _use_cute_sm100_dw_reduce(*, dim: int, w_dtype) -> bool:
+    """Return True when CuTe SM100 single-wave ``DWPartials`` reducer applies."""
+    return _has_cute_sm100_rms() and int(dim) >= 128 and (int(dim) % 4) == 0 and jnp.dtype(w_dtype) in _ALL_PREC_DTYPES
 
 
 def _pass_configs_for_dtypes(*dtypes) -> dict[str, bool]:
     """Return SM100-safe pass configs (exact IEEE FP32 math, no TMA/warp-spec)."""
     _ = dtypes
     return _SM100_SAFE_PASS_CONFIGS
+
+
+def _gated_compile_flags(x_dtype, gate_dtype, has_gate: bool) -> tuple[str, ...]:
+    """Use fast SFU ``MUFU.EX2``/``MUFU.RCP`` for 16-bit gated norms; exact IEEE for fp32."""
+    if jnp.dtype(x_dtype).itemsize <= 2 and ((not has_gate) or jnp.dtype(gate_dtype).itemsize <= 2):
+        return _FAST_MATH_COMPILE_FLAGS
+    return _DEFAULT_COMPILE_FLAGS
+
+
+def _gated_kernel_tensor_shape(n: int, ng: int, g: int, vec: int) -> tuple[int, ...]:
+    """Return zero-copy tensor shape matching the ``rms_norm_gated`` pure-vec or fallback kernel."""
+    return _vec_shape(n, ng, g, vec)
 
 
 def _vec_shape(n: int, ng: int, g: int, vec: int) -> tuple[int, ...]:
@@ -291,9 +447,9 @@ def _get_rms_gated_fwd_ffi(
     d = int(dim)
     ng = int(n_groups)
     g = d // ng
-    vec = _vec_width_for_group(g, x_dtype)
-    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
+    vec = _gated_vec_width(d, ng, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, gate_dtype)
+    compile_flags = _gated_compile_flags(x_dtype, gate_dtype, bool(has_gate))
     prim_key = (
         d,
         ng,
@@ -330,7 +486,7 @@ def _get_rms_gated_fwd_ffi(
                 threads=threads,
             )
             _GATED_FWD_PRIM_CACHE[prim_key] = prim
-        out_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
+        out_shape = _gated_kernel_tensor_shape(n, ng, g, vec)
         rstd_shape = (n, ng) if save_stats else (1, 1)
         mean_shape = (n, ng) if (save_stats and not rms_norm) else (1, 1)
         ffi = build_tilelang_call(
@@ -341,7 +497,7 @@ def _get_rms_gated_fwd_ffi(
                 jax.ShapeDtypeStruct(mean_shape, jnp.float32),
             ),
             pass_configs=pass_configs,
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=compile_flags,
         )
         _GATED_FWD_FFI_CACHE[call_key] = ffi
         return ffi
@@ -369,9 +525,9 @@ def _get_rms_gated_bwd_ffi(
     d = int(dim)
     ng = int(n_groups)
     g = d // ng
-    vec = _vec_width_for_group(g, x_dtype)
-    pack_mode, _, _ = _resolve_packed_mode(d, g, x_dtype, threads=threads)
+    vec = _gated_vec_width(d, ng, x_dtype, threads=threads)
     pass_configs = _pass_configs_for_dtypes(x_dtype, gate_dtype, dy_dtype)
+    compile_flags = _gated_compile_flags(x_dtype, gate_dtype, bool(has_gate))
     prim_key = (
         d,
         ng,
@@ -406,12 +562,12 @@ def _get_rms_gated_bwd_ffi(
                 threads=threads,
             )
             _GATED_BWD_PRIM_CACHE[prim_key] = prim
-        dx_shape = _kernel_tensor_shape(n, ng, g, vec, pack_mode)
+        dx_shape = _gated_kernel_tensor_shape(n, ng, g, vec)
         if has_gate:
             gate_out_shape = dx_shape
         else:
             gate_out_shape = _dummy_shape(len(dx_shape))
-        dw_partials_shape = _kernel_tensor_shape(pb, ng, g, vec, pack_mode)
+        dw_partials_shape = _gated_kernel_tensor_shape(pb, ng, g, vec)
         ffi = build_tilelang_call(
             prim,
             output_shape_dtype=(
@@ -420,7 +576,7 @@ def _get_rms_gated_bwd_ffi(
                 jax.ShapeDtypeStruct(dw_partials_shape, jnp.float32),
             ),
             pass_configs=pass_configs,
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
+            compile_flags=compile_flags,
         )
         _GATED_BWD_FFI_CACHE[call_key] = ffi
         return ffi
@@ -465,16 +621,44 @@ def _rms_norm_core(
     compute_dtype_str: str,
     output_dtype_str: str,
 ) -> jax.Array:
-    """Fused TileLang ``RMSNorm`` primal (does not emit ``Rstd`` in inference)."""
+    """Fused ``RMSNorm`` primal (does not emit ``Rstd`` in inference)."""
     orig_shape = x.shape
-    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
+    d = int(x.shape[-1])
+    n = int(x.size) // d
+    g = int(group_size)
     has_weight = weight is not None
+    w_dt = weight.dtype if has_weight else x.dtype
     comp_dt = jnp.dtype(compute_dtype_str)
     out_dt = jnp.dtype(output_dtype_str)
+    if _use_cute_sm100_rms_norm(
+        dim=d, group_size=g, x_dtype=x.dtype, w_dtype=w_dt, other_dtype=out_dt, compute_dtype=comp_dt
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        w_1d = weight.reshape(d) if has_weight else x_2d.reshape(-1)[:1]
+        cute_ffi = get_cute_rms_norm_fwd_ffi(
+            num_rows=n,
+            dim=d,
+            group_size=g,
+            has_weight=has_weight,
+            eps=float(eps),
+            scale_offset=float(scale_offset),
+            fp32_scale=bool(fp32_scale),
+            x_dtype=x.dtype,
+            w_dtype=w_1d.dtype,
+            compute_dtype=comp_dt,
+            out_dtype=out_dt,
+            save_rstd=False,
+        )
+        out_2d, _ = cute_ffi(x_2d, w_1d)
+        return out_2d.reshape(orig_shape)
+
+    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, g)
     ffi = _get_rms_fwd_ffi(
         num_rows=n,
         dim=d,
-        group_size=int(group_size),
+        group_size=g,
         has_weight=has_weight,
         eps=float(eps),
         scale_offset=float(scale_offset),
@@ -501,14 +685,42 @@ def _rms_norm_fwd(
 ):
     """VJP forward saving only ``(x, weight, rstd)`` (zero FP32 full activations)."""
     orig_shape = x.shape
-    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, int(group_size))
+    d = int(x.shape[-1])
+    n = int(x.size) // d
+    g = int(group_size)
     has_weight = weight is not None
+    w_dt = weight.dtype if has_weight else x.dtype
     comp_dt = jnp.dtype(compute_dtype_str)
     out_dt = jnp.dtype(output_dtype_str)
+    if _use_cute_sm100_rms_norm(
+        dim=d, group_size=g, x_dtype=x.dtype, w_dtype=w_dt, other_dtype=out_dt, compute_dtype=comp_dt
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        w_1d = weight.reshape(d) if has_weight else x_2d.reshape(-1)[:1]
+        cute_ffi = get_cute_rms_norm_fwd_ffi(
+            num_rows=n,
+            dim=d,
+            group_size=g,
+            has_weight=has_weight,
+            eps=float(eps),
+            scale_offset=float(scale_offset),
+            fp32_scale=bool(fp32_scale),
+            x_dtype=x.dtype,
+            w_dtype=w_1d.dtype,
+            compute_dtype=comp_dt,
+            out_dtype=out_dt,
+            save_rstd=True,
+        )
+        out_2d, rstd = cute_ffi(x_2d, w_1d)
+        return out_2d.reshape(orig_shape), (x, weight, rstd)
+
+    x_view, w_view, n, d, _, _, _, _, _ = _prepare_rms_inputs(x, weight, g)
     ffi = _get_rms_fwd_ffi(
         num_rows=n,
         dim=d,
-        group_size=int(group_size),
+        group_size=g,
         has_weight=has_weight,
         eps=float(eps),
         scale_offset=float(scale_offset),
@@ -533,18 +745,54 @@ def _rms_norm_bwd(
     residuals: tuple[jax.Array, jax.Array | None, jax.Array],
     dy: jax.Array,
 ) -> tuple[jax.Array, jax.Array | None]:
-    """Two-stage atomic-free true-LDG128 TileLang backward for ``RMSNorm``."""
+    """Two-stage atomic-free backward for ``RMSNorm``."""
     _ = eps, fp32_scale, compute_dtype_str, output_dtype_str
     x, weight, rstd = residuals
     x, dy = lax.optimization_barrier((x, dy))
 
     orig_shape = x.shape
+    d = int(x.shape[-1])
+    n = int(x.size) // d
     g = int(group_size)
-    x_view, w_view, n, d, ng, vec, pack_mode, pack_factor, pack_threads = _prepare_rms_inputs(x, weight, g)
+    has_weight = weight is not None
+    w_dt = weight.dtype if has_weight else x.dtype
     dy_dt = dy.dtype if jnp.dtype(dy.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
+
+    if _use_cute_sm100_rms_norm_bwd(dim=d, group_size=g, x_dtype=x.dtype, w_dtype=w_dt, dy_dtype=dy_dt):
+        from ..._cute.rms_norm import (
+            get_cute_dw_reduce_ffi,
+            get_cute_rms_norm_bwd_ffi,
+            resolve_cute_rms_bwd_blocks,
+        )
+
+        x_2d = x.reshape(n, d)
+        w_1d = weight.reshape(d) if has_weight else x_2d.reshape(-1)[:1]
+        dy_2d = (dy if dy.dtype == dy_dt else dy.astype(dy_dt)).reshape(n, d)
+        pb = resolve_cute_rms_bwd_blocks(n, d, g) if has_weight else 1
+        bwd_ffi = get_cute_rms_norm_bwd_ffi(
+            num_rows=n,
+            num_blocks=pb,
+            dim=d,
+            group_size=g,
+            has_weight=has_weight,
+            scale_offset=float(scale_offset),
+            x_dtype=x.dtype,
+            w_dtype=w_1d.dtype,
+            dy_dtype=dy_2d.dtype,
+        )
+        dx_2d, dw_partials = bwd_ffi(x_2d, w_1d, dy_2d, rstd)
+        if not has_weight:
+            return dx_2d.reshape(orig_shape), None
+        if _use_cute_sm100_dw_reduce(dim=d, w_dtype=weight.dtype):
+            red_ffi = get_cute_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        else:
+            red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        dw = red_ffi(dw_partials.reshape(pb, d))
+        return dx_2d.reshape(orig_shape), dw
+
+    x_view, w_view, n, d, ng, vec, pack_mode, pack_factor, pack_threads = _prepare_rms_inputs(x, weight, g)
     dy_view = dy.astype(dy_dt).reshape(_kernel_tensor_shape(n, ng, g, vec, pack_mode))
 
-    has_weight = weight is not None
     if not has_weight:
         pb = 1
     elif pack_mode != "none":
@@ -573,7 +821,12 @@ def _rms_norm_bwd(
     if not has_weight:
         return dx_view.reshape(orig_shape), None
 
-    red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+    if _use_cute_sm100_dw_reduce(dim=d, w_dtype=weight.dtype):
+        from ..._cute.rms_norm import get_cute_dw_reduce_ffi
+
+        red_ffi = get_cute_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+    else:
+        red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
     dw = red_ffi(dw_partials.reshape(pb, d))
     return dx_view.reshape(orig_shape), dw
 
@@ -586,23 +839,16 @@ def _prepare_gated_inputs(
     gate: jax.Array | None,
     weight: jax.Array,
     n_groups: int,
-) -> tuple[jax.Array, jax.Array, jax.Array, int, int, int, int, str, int, int]:
-    """Build zero-copy kernel views ``(x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads)``."""
+) -> tuple[jax.Array, jax.Array, jax.Array, int, int, int, int, str, int, int, int]:
+    """Build zero-copy kernel views for ``rms_norm_gated``."""
     d = int(x.shape[-1])
     n = int(x.size) // d
     ng = int(n_groups)
     g = d // ng
-    vec = _vec_width_for_group(g, x.dtype)
-    pack_mode, pack_factor, pack_threads = _resolve_packed_mode(d, g, x.dtype)
-    if pack_mode == "multi_row":
-        x_view = x.reshape(n, g)
-        g_view = gate.reshape(n, g) if gate is not None else x_view[:1, :1]
-        w_view = weight.reshape(g)
-    elif pack_mode == "group_pack":
-        x_view = x.reshape(n, ng, g)
-        g_view = gate.reshape(n, ng, g) if gate is not None else x_view[:1, :1, :1]
-        w_view = weight.reshape(ng, g)
-    elif vec >= 2:
+    vec = _gated_vec_width(d, ng, x.dtype)
+    itemsize = int(jnp.dtype(x.dtype).itemsize)
+    pure_mode, pure_factor, pure_bv, pure_ht = resolve_gated_pure_vec_mode(d, ng, vec, itemsize)
+    if vec >= 2:
         gv = g // vec
         x_view = x.reshape(n, ng, gv, vec)
         g_view = gate.reshape(n, ng, gv, vec) if gate is not None else x_view[:1, :1, :1, :1]
@@ -611,7 +857,7 @@ def _prepare_gated_inputs(
         x_view = x.reshape(n, ng, g)
         g_view = gate.reshape(n, ng, g) if gate is not None else x_view[:1, :1, :1]
         w_view = weight.reshape(ng, g)
-    return x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads
+    return x_view, g_view, w_view, n, d, g, vec, pure_mode, pure_factor, pure_bv, pure_ht
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
@@ -625,11 +871,67 @@ def _rms_norm_gated_core(
     norm_before_gate: bool,
     rms_norm: bool,
 ) -> jax.Array:
-    """Fused TileLang ``RMSNormGated`` primal (does not emit ``Rstd``/``Mean`` in inference)."""
+    """Fused ``RMSNormGated`` primal (does not emit ``Rstd``/``Mean`` in inference)."""
     orig_shape = x.shape
+    d = int(x.shape[-1])
+    n = int(x.size) // d
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     has_gate = gate is not None
+    g_dt = gate.dtype if has_gate else x.dtype
+    if _use_cute_sm100_rms_norm_gated_f32_128(
+        dim=d,
+        n_groups=ng,
+        has_gate=has_gate,
+        activation=activation,
+        x_dtype=x.dtype,
+        gate_dtype=g_dt,
+        w_dtype=weight.dtype,
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_gated_f32_128_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        cute_ffi = get_cute_rms_norm_gated_f32_128_fwd_ffi(
+            num_rows=n,
+            has_gate=has_gate,
+            eps=float(eps),
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            save_stats=False,
+        )
+        out_2d, _, _ = cute_ffi(x_2d, g_2d, w_1d)
+        return out_2d.reshape(orig_shape)
+
+    if _use_cute_sm100_rms_norm_gated(
+        dim=d, n_groups=ng, has_gate=has_gate, x_dtype=x.dtype, gate_dtype=g_dt, w_dtype=weight.dtype
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_gated_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        cute_ffi = get_cute_rms_norm_gated_fwd_ffi(
+            num_rows=n,
+            dim=d,
+            n_groups=ng,
+            has_gate=has_gate,
+            eps=float(eps),
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            x_dtype=x.dtype,
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            save_stats=False,
+        )
+        out_2d, _, _ = cute_ffi(x_2d, g_2d, w_1d)
+        return out_2d.reshape(orig_shape)
+
+    x_view, g_view, w_view, n, d, _, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     ffi = _get_rms_gated_fwd_ffi(
         num_rows=n,
         dim=d,
@@ -660,9 +962,67 @@ def _rms_norm_gated_fwd(
 ):
     """VJP forward saving only ``(x, gate, weight, rstd, mean)``."""
     orig_shape = x.shape
+    d = int(x.shape[-1])
+    n = int(x.size) // d
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     has_gate = gate is not None
+    g_dt = gate.dtype if has_gate else x.dtype
+    if _use_cute_sm100_rms_norm_gated_f32_128(
+        dim=d,
+        n_groups=ng,
+        has_gate=has_gate,
+        activation=activation,
+        x_dtype=x.dtype,
+        gate_dtype=g_dt,
+        w_dtype=weight.dtype,
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_gated_f32_128_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        cute_ffi = get_cute_rms_norm_gated_f32_128_fwd_ffi(
+            num_rows=n,
+            has_gate=has_gate,
+            eps=float(eps),
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            save_stats=True,
+        )
+        out_2d, rstd, mean_out = cute_ffi(x_2d, g_2d, w_1d)
+        mean_res = None if rms_norm else mean_out
+        return out_2d.reshape(orig_shape), (x, gate, weight, rstd, mean_res)
+
+    if _use_cute_sm100_rms_norm_gated(
+        dim=d, n_groups=ng, has_gate=has_gate, x_dtype=x.dtype, gate_dtype=g_dt, w_dtype=weight.dtype
+    ):
+        from ..._cute.rms_norm import get_cute_rms_norm_gated_fwd_ffi
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        cute_ffi = get_cute_rms_norm_gated_fwd_ffi(
+            num_rows=n,
+            dim=d,
+            n_groups=ng,
+            has_gate=has_gate,
+            eps=float(eps),
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            x_dtype=x.dtype,
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            save_stats=True,
+        )
+        out_2d, rstd, mean_out = cute_ffi(x_2d, g_2d, w_1d)
+        mean_res = None if rms_norm else mean_out
+        return out_2d.reshape(orig_shape), (x, gate, weight, rstd, mean_res)
+
+    x_view, g_view, w_view, n, d, _, _, _, _, _, _ = _prepare_gated_inputs(x, gate, weight, ng)
     ffi = _get_rms_gated_fwd_ffi(
         num_rows=n,
         dim=d,
@@ -691,7 +1051,7 @@ def _rms_norm_gated_bwd(
     residuals: tuple[jax.Array, jax.Array | None, jax.Array, jax.Array, jax.Array | None],
     dy: jax.Array,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array]:
-    """Two-stage atomic-free true-LDG128 TileLang backward for ``RMSNormGated``."""
+    """Two-stage atomic-free backward for ``RMSNormGated``."""
     _ = eps
     x, gate, weight, rstd, mean = residuals
     if gate is not None:
@@ -700,18 +1060,107 @@ def _rms_norm_gated_bwd(
         x, dy = lax.optimization_barrier((x, dy))
 
     orig_shape = x.shape
+    d = int(x.shape[-1])
+    n = int(x.size) // d
     ng = int(n_groups)
-    x_view, g_view, w_view, n, d, g, vec, pack_mode, pack_factor, pack_threads = _prepare_gated_inputs(
-        x, gate, weight, ng
-    )
-    dy_dt = dy.dtype if jnp.dtype(dy.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
-    dy_view = dy.astype(dy_dt).reshape(_kernel_tensor_shape(n, ng, g, vec, pack_mode))
-
     has_gate = gate is not None
+    g_dt = gate.dtype if has_gate else x.dtype
+    dy_dt = dy.dtype if jnp.dtype(dy.dtype) in (jnp.float16, jnp.bfloat16, jnp.float32) else jnp.float32
     mean_in = rstd[:1, :1] if (rms_norm or mean is None) else mean
 
-    if pack_mode != "none":
-        pb = resolve_packed_row_blocks(n, ng, pack_mode, pack_factor, pack_threads)
+    if _use_cute_sm100_rms_norm_gated_f32_128(
+        dim=d,
+        n_groups=ng,
+        has_gate=has_gate,
+        activation=activation,
+        x_dtype=x.dtype,
+        gate_dtype=g_dt,
+        w_dtype=weight.dtype,
+        dy_dtype=dy_dt,
+    ):
+        from ..._cute.rms_norm import (
+            get_cute_dw_reduce_ffi,
+            get_cute_rms_norm_gated_f32_128_bwd_ffi,
+            resolve_cute_rms_gated_f32_128_bwd_blocks,
+        )
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        dy_2d = (dy if dy.dtype == dy_dt else dy.astype(dy_dt)).reshape(n, d)
+        pb = resolve_cute_rms_gated_f32_128_bwd_blocks(n)
+        bwd_ffi = get_cute_rms_norm_gated_f32_128_bwd_ffi(
+            num_rows=n,
+            num_blocks=pb,
+            has_gate=has_gate,
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            dy_dtype=dy_2d.dtype,
+        )
+        dx_2d, dgate_2d, dw_partials = bwd_ffi(x_2d, g_2d, w_1d, dy_2d, rstd, mean_in)
+        if _use_cute_sm100_dw_reduce(dim=d, w_dtype=weight.dtype):
+            red_ffi = get_cute_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        else:
+            red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        dw = red_ffi(dw_partials.reshape(pb, d))
+        dgate = dgate_2d.reshape(orig_shape) if has_gate else None
+        return dx_2d.reshape(orig_shape), dgate, dw
+
+    if _use_cute_sm100_rms_norm_gated(
+        dim=d, n_groups=ng, has_gate=has_gate, x_dtype=x.dtype, gate_dtype=g_dt, w_dtype=weight.dtype, dy_dtype=dy_dt
+    ):
+        from ..._cute.rms_norm import (
+            get_cute_dw_reduce_ffi,
+            get_cute_rms_norm_gated_bwd_ffi,
+            resolve_cute_rms_gated_bwd_blocks,
+        )
+
+        x_2d = x.reshape(n, d)
+        g_2d = gate.reshape(n, d) if has_gate else x_2d[:1, :1]
+        w_1d = weight.reshape(d)
+        dy_2d = (dy if dy.dtype == dy_dt else dy.astype(dy_dt)).reshape(n, d)
+        pb = resolve_cute_rms_gated_bwd_blocks(n, d, ng)
+        bwd_ffi = get_cute_rms_norm_gated_bwd_ffi(
+            num_rows=n,
+            num_blocks=pb,
+            dim=d,
+            n_groups=ng,
+            has_gate=has_gate,
+            activation=str(activation),
+            norm_before_gate=bool(norm_before_gate),
+            rms_norm=bool(rms_norm),
+            x_dtype=x.dtype,
+            gate_dtype=g_2d.dtype,
+            w_dtype=weight.dtype,
+            dy_dtype=dy_2d.dtype,
+        )
+        dx_2d, dgate_2d, dw_partials = bwd_ffi(x_2d, g_2d, w_1d, dy_2d, rstd, mean_in)
+        if _use_cute_sm100_dw_reduce(dim=d, w_dtype=weight.dtype):
+            red_ffi = get_cute_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        else:
+            red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+        dw = red_ffi(dw_partials.reshape(pb, d))
+        dgate = dgate_2d.reshape(orig_shape) if has_gate else None
+        return dx_2d.reshape(orig_shape), dgate, dw
+
+    x_view, g_view, w_view, n, d, g, vec, pure_mode, pure_factor, pure_bv, pure_ht = _prepare_gated_inputs(
+        x, gate, weight, ng
+    )
+    dy_view = dy.astype(dy_dt).reshape(_gated_kernel_tensor_shape(n, ng, g, vec))
+
+    if pure_mode != "none":
+        pb = resolve_gated_pure_vec_row_blocks(
+            n,
+            ng,
+            pure_mode,
+            pure_factor,
+            pure_bv,
+            pure_ht,
+            norm_before_gate=bool(norm_before_gate),
+        )
     else:
         _, bwd_threads, bwd_tiles = _resolve_rms_tiling(g, x_dtype=x.dtype, is_bwd=True)
         pb = resolve_num_row_blocks(n, ng, bwd_threads, bwd_tiles)
@@ -732,7 +1181,12 @@ def _rms_norm_gated_bwd(
     )
     dx_view, dgate_view, dw_partials = bwd_ffi(x_view, g_view, w_view, dy_view, rstd, mean_in)
 
-    red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+    if _use_cute_sm100_dw_reduce(dim=d, w_dtype=weight.dtype):
+        from ..._cute.rms_norm import get_cute_dw_reduce_ffi
+
+        red_ffi = get_cute_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
+    else:
+        red_ffi = _get_dw_reduce_ffi(num_blocks=pb, dim=d, w_dtype=weight.dtype)
     dw = red_ffi(dw_partials.reshape(pb, d))
 
     dgate = dgate_view.reshape(orig_shape) if has_gate else None

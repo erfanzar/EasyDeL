@@ -5367,6 +5367,24 @@ def _moe_row_gather_sum_packed_wrapper(op_fn: Callable[..., Any], platform: str)
     return _fn
 
 
+def _gen_moe_row_scatter_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    k1, k2 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 2)
+    tokens = int(config["src_rows"])
+    k = int(config["k"])
+    num_out_rows = tokens * k
+    x = jax.random.normal(k1, (tokens, int(config["hidden"])), dtype=dtype)
+    dst_indices = jax.random.permutation(k2, num_out_rows).astype(jnp.int32).reshape(tokens, k)
+    return (x, dst_indices, num_out_rows)
+
+
+def _moe_row_scatter_wrapper(op_fn: Callable[..., Any], platform: str):
+    def _fn(x, dst_indices, num_out_rows):
+        return op_fn(x, dst_indices, num_out_rows, platform=platform)[0]
+
+    return _fn
+
+
 def _cfgs_moe_group_topk_select():
     return [
         {"tokens": 128, "experts": 128, "k": 6, "n_group": 1, "topk_group": 1},
@@ -5851,6 +5869,24 @@ def _gen_gated_residual_inject_inputs(config: dict[str, Any]):
     sublayer = jax.random.normal(k1, (rows, hidden), dtype=dtype)
     weights = 2.0 * jax.nn.sigmoid(jax.random.normal(k2, (rows, hc), dtype=dtype))
     return (hyper, sublayer, weights)
+
+
+def _cfgs_gated_residual_inject_rms_norm():
+    return [
+        {"rows": 4096, "hc": 4, "hidden": 2048},
+        {"rows": 4096, "hc": 4, "hidden": 2560},
+    ]
+
+
+def _gen_gated_residual_inject_rms_norm_inputs(config: dict[str, Any]):
+    dtype = _default_dtype()
+    rows, hc, hidden = config["rows"], config["hc"], config["hidden"]
+    k0, k1, k2, k3 = jax.random.split(jax.random.PRNGKey(config.get("seed", 0)), 4)
+    hyper = jax.random.normal(k0, (rows, hc * hidden), dtype=dtype)
+    sublayer = jax.random.normal(k1, (rows, hidden), dtype=dtype)
+    weights = 2.0 * jax.nn.sigmoid(jax.random.normal(k2, (rows, hc), dtype=dtype))
+    norm_weight = jax.random.normal(k3, (hc * hidden,), dtype=dtype)
+    return (hyper, sublayer, weights, norm_weight)
 
 
 def _cfgs_rms_norm():
@@ -6388,6 +6424,15 @@ SPECS.update(
             wrapper_factory=_moe_row_gather_sum_packed_wrapper,
             static_kwargs=["hidden", "pair_width"],
         ),
+        "moe_row_scatter": OpBenchmarkSpec(
+            op_name="moe_row_scatter",
+            algorithm="moe_row_scatter",
+            op_fn=ops.moe_row_scatter,
+            input_generator=_gen_moe_row_scatter_inputs,
+            configs=_cfgs_moe_row_gather(),
+            wrapper_factory=_moe_row_scatter_wrapper,
+            static_kwargs=["num_out_rows"],
+        ),
         "packed_compressed_window_attention": OpBenchmarkSpec(
             op_name="packed_compressed_window_attention",
             algorithm="packed_compressed_window_attention",
@@ -6469,6 +6514,14 @@ SPECS.update(
             op_fn=ops.gated_residual_inject,
             input_generator=_gen_gated_residual_inject_inputs,
             configs=_cfgs_gated_residual_inject(),
+            bench_bwd=True,
+        ),
+        "gated_residual_inject_rms_norm": OpBenchmarkSpec(
+            op_name="gated_residual_inject_rms_norm",
+            algorithm="gated_residual_inject_rms_norm",
+            op_fn=ops.gated_residual_inject_rms_norm,
+            input_generator=_gen_gated_residual_inject_rms_norm_inputs,
+            configs=_cfgs_gated_residual_inject_rms_norm(),
             bench_bwd=True,
         ),
         "gated_residual_mix_mean": OpBenchmarkSpec(

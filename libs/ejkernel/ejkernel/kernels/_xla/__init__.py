@@ -123,7 +123,11 @@ from .fused_mlp import fused_mlp_bf16_xla, fused_mlp_w4a4_xla, fused_mlp_xla
 from .fused_renyi_entropy import fused_renyi_entropy
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
-from .gated_residual import gated_residual_inject, gated_residual_mix_mean
+from .gated_residual import (
+    gated_residual_inject,
+    gated_residual_inject_rms_norm,
+    gated_residual_mix_mean,
+)
 from .gdn_compute_schedule_v2 import compute_schedule_table_v2
 from .gdn_spec_window import gdn_spec_window_states
 from .gla import recurrent_gla
@@ -144,7 +148,13 @@ from .moe_decode_fused_w8a8 import moe_decode_fused_w8a8
 from .moe_group_topk_select import moe_group_topk_select
 from .moe_local_ffn import moe_local_ffn
 from .moe_route_sort import moe_route_sort
-from .moe_row_gather import moe_row_gather, moe_row_gather_quantized, moe_row_gather_sum, moe_row_gather_sum_packed
+from .moe_row_gather import (
+    moe_row_gather,
+    moe_row_gather_quantized,
+    moe_row_gather_sum,
+    moe_row_gather_sum_packed,
+    moe_row_scatter,
+)
 from .multi_latent_ragged_page_attention import multi_latent_ragged_page_attention
 from .multi_latent_ragged_page_attention_v2 import multi_latent_ragged_page_attention_v2
 from .native_sparse_attention import apply_native_sparse_attention
@@ -229,6 +239,7 @@ __all__ = [
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
     "gated_residual_inject",
+    "gated_residual_inject_rms_norm",
     "gated_residual_mix_mean",
     "gdn_spec_window_states",
     "grouped_matmul",
@@ -259,6 +270,7 @@ __all__ = [
     "moe_row_gather_quantized",
     "moe_row_gather_sum",
     "moe_row_gather_sum_packed",
+    "moe_row_scatter",
     "multi_latent_ragged_page_attention",
     "multi_latent_ragged_page_attention_v2",
     "packed_compressed_window_attention",

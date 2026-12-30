@@ -14,6 +14,6 @@
 
 """XLA reference implementations for Qwen4-style gated residual hyper-connections."""
 
-from ._interface import gated_residual_inject, gated_residual_mix_mean
+from ._interface import gated_residual_inject, gated_residual_inject_rms_norm, gated_residual_mix_mean
 
-__all__ = ("gated_residual_inject", "gated_residual_mix_mean")
+__all__ = ("gated_residual_inject", "gated_residual_inject_rms_norm", "gated_residual_mix_mean")

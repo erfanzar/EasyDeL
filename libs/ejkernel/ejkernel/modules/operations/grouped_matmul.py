@@ -1825,3 +1825,138 @@ def grouped_matmul_drhs(
             rhs_group_dimensions=(),
         ),
     )
+
+
+def grouped_matmul_down_bwd_fused(
+    g_sorted: Float[Array, "m k"],
+    wd_kernel: Float[Array, "num_groups k n"] | Float[Array, "num_groups n k"],
+    group_sizes: Int[Array, "num_groups_or_shards"],
+    h: Float[Array, "m n"],
+    w_sorted: Float[Array, "m"],
+    *,
+    transpose_rhs: bool = True,
+    dh_act_bwd: Literal["relu2"] | None = None,
+    preferred_element_type: DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    platform: Literal["cute", "triton", "tilelang", "pallas", "xla", "auto"] | None = None,
+) -> tuple[Array, Array, Array]:
+    """Compute fused MoE down-projection backward ``(dh, h_scaled, dw_sorted)``.
+
+    Given expert-sorted output gradients ``g_sorted [M, K]``, down-projection
+    weights ``wd_kernel [E, N, K]`` (when ``transpose_rhs=True``, or
+    ``[E, K, N]`` otherwise), saved activations ``h [M, N]``, and per-row router
+    weights ``w_sorted [M]``, computes:
+
+        - ``u = g_sorted @ wd_kernel^T`` (grouped per ``group_sizes``)
+        - ``dw_sorted = sum(u.f32 * h.f32, axis=-1)`` (``[M]`` float32)
+        - ``dh = (w_sorted[:, None].f32 * u.f32).astype(out_dtype)`` (``[M, N]``),
+          or when ``dh_act_bwd="relu2"`` fuses the preceding ``relu2`` backward
+          ``dh = (w_sorted[:, None].f32 * u.f32 * (2.0 * sqrt(max(h.f32, 0.0)))).astype(out_dtype)``
+          using ``h`` already in registers (zero extra HBM reads/writes)
+        - ``h_scaled = (w_sorted[:, None].f32 * h.f32).astype(out_dtype)`` (``[M, N]``)
+
+    Unassigned capacity-padding tail rows (``row >= sum(group_sizes[:E])``) are
+    guaranteed exact zero in ``dh``, ``h_scaled``, and ``dw_sorted``.
+
+    On Blackwell SM100+ GPUs (BF16, eligible aligned dimensions), executes in a
+    single fused 2-CTA ``tcgen05`` CuTe kernel without materializing ``u`` in
+    HBM; on all other backends/dtypes/shapes (and when ``platform="xla"``),
+    falls back cleanly to ``grouped_matmul`` + masked FP32 elementwise math.
+
+    Args:
+        g_sorted: Expert-sorted output gradients ``[m, k]``.
+        wd_kernel: Down-projection expert weights ``[num_groups, n, k]`` if
+            ``transpose_rhs`` else ``[num_groups, k, n]``.
+        group_sizes: Per-expert row counts ``[num_groups_or_shards]`` int32.
+        h: Saved expert-sorted down-projection input activations ``[m, n]``.
+        w_sorted: Per-row router weights ``[m]`` (``float32`` or ``bfloat16``).
+        transpose_rhs: Whether ``wd_kernel`` is stored as ``[num_groups, n, k]``
+            (default ``True``).
+        dh_act_bwd: Optional activation backward to fuse into ``dh`` (``None``
+            or ``"relu2"``).
+        preferred_element_type: Output dtype for ``dh`` and ``h_scaled``
+            (defaults to ``h.dtype``). ``dw_sorted`` is always ``float32``.
+        precision: JAX matmul precision setting.
+        platform: Optional explicit backend override.
+
+    Returns:
+        Tuple ``(dh, h_scaled, dw_sorted)`` with shapes ``([m, n], [m, n], [m])``.
+    """
+    canonical_dh_act = None if dh_act_bwd is None else str(dh_act_bwd).strip().lower()
+    if canonical_dh_act not in (None, "relu2"):
+        raise ValueError(f"Unsupported dh_act_bwd={dh_act_bwd!r}; expected None or 'relu2'.")
+
+    out_dtype = jnp.dtype(h.dtype if preferred_element_type is None else preferred_element_type)
+    eff_precision = jax.lax.Precision.DEFAULT if precision is None else precision
+    m, k = int(g_sorted.shape[0]), int(g_sorted.shape[1])
+    g = int(wd_kernel.shape[0])
+    n = int(wd_kernel.shape[1] if transpose_rhs else wd_kernel.shape[2])
+    gs_len = int(group_sizes.shape[0])
+    plat = None if platform is None else str(platform).strip().lower()
+
+    if (
+        plat in (None, "auto", "cute")
+        and has_cute_ffi_support()
+        and jax.default_backend() == "gpu"
+        and jnp.dtype(h.dtype) == jnp.dtype(jnp.bfloat16)
+        and tuple(h.shape) == (m, n)
+        and tuple(w_sorted.shape) == (m,)
+    ):
+        try:
+            from ejkernel.kernels._cute.grouped_matmul._cute_down_bwd_kernel import (
+                grouped_matmul_cute_down_bwd_fused,
+            )
+            from ejkernel.kernels._cute.grouped_matmul._cute_kernels import is_cute_grouped_matmul_eligible
+
+            if is_cute_grouped_matmul_eligible(
+                m,
+                k,
+                n,
+                g,
+                gs_len,
+                g_sorted.dtype,
+                wd_kernel.dtype,
+                jnp.bfloat16,
+                precision=eff_precision,
+                require_large_m=(plat in (None, "auto")),
+            ):
+                dh, h_scaled, dw_sorted = grouped_matmul_cute_down_bwd_fused(
+                    g_sorted,
+                    wd_kernel,
+                    group_sizes,
+                    h,
+                    w_sorted,
+                    transpose_rhs=bool(transpose_rhs),
+                    dh_act_bwd=canonical_dh_act,
+                )
+                if jnp.dtype(dh.dtype) != out_dtype:
+                    dh = dh.astype(out_dtype)
+                if jnp.dtype(h_scaled.dtype) != out_dtype:
+                    h_scaled = h_scaled.astype(out_dtype)
+                return dh, h_scaled, dw_sorted
+        except Exception:
+            if plat == "cute":
+                raise
+
+    fallback_plat = "xla" if plat in ("xla", "cute") else plat
+    u = grouped_matmul(
+        g_sorted,
+        wd_kernel,
+        group_sizes,
+        preferred_element_type=out_dtype,
+        transpose_rhs=bool(transpose_rhs),
+        precision=eff_precision,
+        platform=fallback_plat,
+    )
+    assigned = jnp.minimum(jnp.int32(m), jnp.sum(jnp.asarray(group_sizes, dtype=jnp.int32)[:g]))
+    valid_mask = jnp.arange(m, dtype=jnp.int32) < assigned
+    u_f32 = u.astype(jnp.float32)
+    h_f32 = h.astype(jnp.float32)
+    w_f32 = jnp.where(valid_mask, w_sorted.astype(jnp.float32), jnp.float32(0.0))
+    dw_sorted = jnp.where(valid_mask, jnp.sum(u_f32 * h_f32, axis=-1), jnp.float32(0.0))
+    dh_f32 = w_f32[:, None] * u_f32
+    if canonical_dh_act == "relu2":
+        dh_f32 = dh_f32 * (2.0 * jnp.sqrt(jnp.maximum(h_f32, jnp.float32(0.0))))
+    dh = jnp.where(valid_mask[:, None], dh_f32, jnp.float32(0.0)).astype(out_dtype)
+    h_scaled = jnp.where(valid_mask[:, None], w_f32[:, None] * h_f32, jnp.float32(0.0)).astype(out_dtype)
+    return dh, h_scaled, dw_sorted

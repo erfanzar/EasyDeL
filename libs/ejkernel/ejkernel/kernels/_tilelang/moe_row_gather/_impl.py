@@ -57,22 +57,21 @@ _GATHER_SUM_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
 
 
-def _select_full_row_vec_tiles(hv: int, *, max_tiles: int = 4, allow_non_pow2: bool = False) -> tuple[int, int]:
-    """Choose ``(block_v, tiles_per_cta)`` so one CTA covers full ``hv`` with high warp utilization.
+def _select_full_row_vec_tiles(hv: int, *, max_tiles: int = 4) -> tuple[int, int]:
+    """Choose strictly 4-SMSP-balanced ``(block_v, tiles_per_cta)`` covering full ``hv``.
 
     Maps every production hidden width up to ``HV <= 1024`` (``H <= 8192`` bf16 /
     ``H <= 4096`` fp32, when ``max_tiles=4``) or ``HV <= 768`` (``H <= 6144`` bf16,
-    when ``max_tiles=3``) into ``H_TILES = 1`` CTA so each row's indices/weights are
-    loaded once and non-power-of-two ``HV`` incur zero idle tail-CTA planes.
+    when ``max_tiles=3``) into ``H_TILES = 1`` CTA using strictly power-of-two
+    ``block_v in {32, 64, 128, 256}`` (4 or 8 warps = 1 or 2 warps per Blackwell
+    SMSP, avoiding 5-warp ``160`` and 6-warp ``192`` SMSP imbalance):
 
-    When ``allow_non_pow2=True`` (direct-register paths with no ``T.copy``/``T.Parallel``
-    power-of-two fragment constraint), ``256 < hv <= 320`` (e.g. Kimi-K3 ``HV=288``,
-    Qwen4-Exp ``HV=320``) uses ``(160, 2)`` (5 warps) and ``320 < hv <= 384`` (e.g.
-    Nemotron 3.5 ``HV=336``, Qwen4-Exp ``HV=384``) uses ``(192, 2)`` (6 warps) so
-    ``HT = 2`` unlocks 2-row / 2-K paired ``LDG.E.128`` loads (2x HBM3e MLP) at
-    87.5-100% warp utilization. When ``allow_non_pow2=False`` (``T.copy`` scaled/cast
-    path), ``256 < hv <= 512`` uses power-of-two ``(256, 2)`` to keep ``HT = 2`` paired
-    row gathers while satisfying fragment alignment.
+    * ``HV <= 256`` (Qwen4-MoE / Qwen3.5 ``H=2048``): ``(128, 2)`` (4 warps, 100% active)
+    * ``256 < HV <= 384`` (Kimi-K3 ``H=2304``, Qwen4-Exp ``H=2560/3072``, Nemotron 3.5 ``H=2688``):
+      ``(128, 3)`` (4 warps = 1 warp/SMSP, paired 2-row 6-load MLP)
+    * ``384 < HV <= 512`` (``H=4096``): ``(256, 2)`` (8 warps = 2 warps/SMSP)
+    * ``512 < HV <= 768`` (``H=5120/6144``): ``(256, 3)``
+    * ``HV > 768`` (``H=8192``): ``(256, 4)``
     """
     if hv <= 32:
         return 32, 1
@@ -82,11 +81,8 @@ def _select_full_row_vec_tiles(hv: int, *, max_tiles: int = 4, allow_non_pow2: b
         return 128, 1
     if hv <= 256:
         return 128, 2
-    if allow_non_pow2:
-        if hv <= 320:
-            return 160, 2
-        if hv <= 384:
-            return 192, 2
+    if hv <= 384 and max_tiles >= 3:
+        return 128, 3
     if hv <= 512:
         return 256, 2
     if hv <= 768 or max_tiles <= 3:
@@ -121,27 +117,25 @@ def _select_gather_vec_config(rows: int, hv: int, *, direct_copy: bool = False) 
         rpc = 2
     else:
         rpc = 4
-    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=4, allow_non_pow2=True)
+    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=4)
     return bv, rpc, ht
 
 
 def _select_gather_dot_vec_config(rows: int, hv: int) -> tuple[int, int, int]:
     """Choose ``(block_v, rows_per_cta, tiles_per_cta)`` for 128-bit fused gather + row dot.
 
-    For ``hv <= 512`` (covering all production models up to ``H = 4096`` bf16),
-    uses single-pass full-row ``T.vectorized`` CTAs (``tiles_per_cta in {1, 2}``)
-    with ``rows_per_cta = 4`` for large batches so 4 rows share a single
-    batched SMEM dot reduction instead of 2 barriers per row. For ``hv > 512``,
-    uses ``tiles_per_cta = 0`` (streaming 1-row-per-CTA path).
+    For ``hv <= 1024`` (covering all production models up to ``H = 8192`` bf16 /
+    ``H = 4096`` fp32), uses strictly 4-SMSP-balanced single-pass full-row
+    ``T.vectorized`` CTAs (``tiles_per_cta in {1, 2, 3, 4}``, ``block_v in {32, 64, 128, 256}``)
+    with ``rows_per_cta <= block_v // 32`` so all ``rows_per_cta`` rows share
+    one 2-barrier warp-strided SMEM dot reduction (4x fewer CTA barriers than
+    the legacy binary tree). For ``hv > 1024``, uses ``tiles_per_cta = 0``
+    (streaming 1-row-per-CTA path).
     """
-    if hv <= 512:
-        bv, ht = _select_full_row_vec_tiles(hv, max_tiles=2, allow_non_pow2=True)
-        if rows > 4096:
-            rpc = 4
-        elif rows > 256:
-            rpc = 2
-        else:
-            rpc = 1
+    if hv <= 1024:
+        bv, ht = _select_full_row_vec_tiles(hv, max_tiles=4)
+        num_warps = max(1, bv // 32)
+        rpc = min(4, num_warps) if rows > 32768 else 1
         return bv, rpc, ht
     return 256, 1, 0
 
@@ -153,13 +147,15 @@ def _select_gather_sum_vec_config(tokens: int, hv: int, *, k: int = 8) -> tuple[
       (1 warp, ``BH=256`` bf16) so ``tokens * H_TILES`` saturates all 148 B300 SMs.
     * ``64 < tokens <= 512`` (``B=128..512`` decode): ``block_v=64`` (2 warps),
       ``rpc=1, tpc=1``.
-    * ``tokens > 512`` and ``k >= 4`` (training/prefill quad-K gather-sum):
-      uses ``tiles_per_cta = 1`` with full-warp ``block_v in {32, 64, 128, 160, 192, 256}``
-      (``H_TILES = 2`` for ``H=2048..3072`` bf16) and ``rpc = 2``. Keeping ``HT = 1``
-      cuts live registers from ~110 to ~40/thread (eliminating SM100 occupancy loss
-      and local spills) while issuing 4 back-to-back ``LDG.E.128`` loads per quad.
-    * ``k == 1`` EP pack/gather: full-row ``HT <= 2`` with ``rpc = 8`` for ``tokens > 65536``
-      (4-row quad MLP).
+    * ``tokens > 512`` and ``k >= 4`` (training/prefill quad-K gather-sum, both
+      ``skip_negative=False`` and ``skip_negative=True``):
+      uses ``tiles_per_cta = 1`` with strictly 4-SMSP-balanced power-of-two
+      ``block_v in {128, 256}`` (``H=2048 -> BV=256, H_TILES=1`` cutting index/weight
+      loads in half; ``H=2304..3072 -> BV=128, H_TILES=3`` with 1 warp/SMSP and
+      75-100% active warps; ``H >= 4096 -> BV=256``) and ``rpc = 4``. Keeping
+      ``HT = 1`` holds registers to ~40/thread (75-100% SM100 occupancy) while
+      issuing 4 back-to-back ``LDG.E.128`` loads per quad.
+    * ``k == 1`` EP pack/gather: full-row ``HT <= 3`` with ``rpc = 8`` for ``tokens > 65536``.
     """
     if tokens <= 64:
         return 32, 1, 1
@@ -168,18 +164,16 @@ def _select_gather_sum_vec_config(tokens: int, hv: int, *, k: int = 8) -> tuple[
         return bv, 1, 1
     if int(k) >= 4:
         if hv <= 32:
-            bv = 32
-        elif hv <= 64:
-            bv = 64
-        elif hv <= 256:
-            bv = 128
-        elif hv <= 320:
-            bv = 160
-        elif hv <= 384:
-            bv = 192
-        else:
-            bv = 256
-        return bv, 2, 1
+            return 32, 2, 1
+        if hv <= 64:
+            return 64, 2, 1
+        if hv <= 128:
+            return 128, 4, 1
+        if hv <= 256:
+            return 256, 4, 1
+        if hv <= 384:
+            return 128, 4, 1
+        return 256, 4, 1
     if int(k) == 1 and tokens > 65536:
         rpc = 8
     elif tokens <= 8192:
@@ -188,7 +182,7 @@ def _select_gather_sum_vec_config(tokens: int, hv: int, *, k: int = 8) -> tuple[
         rpc = 4
     if hv > 768:
         return 256, rpc, 2
-    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=3, allow_non_pow2=True)
+    bv, ht = _select_full_row_vec_tiles(hv, max_tiles=3)
     return bv, rpc, ht
 
 
@@ -202,6 +196,7 @@ def _get_gather_ffi(
     has_scale: bool,
     has_valid_rows: bool,
     use_vec: bool,
+    skip_negative: bool = False,
 ):
     """Build or retrieve the cached TileLang ``moe_row_gather`` (no dot) FFI callable."""
     if use_vec:
@@ -222,6 +217,7 @@ def _get_gather_ffi(
         str(jnp.dtype(out_dtype)),
         bool(has_scale),
         bool(has_valid_rows),
+        bool(skip_negative),
         bool(use_vec),
         int(block_dim),
         int(rpc),
@@ -243,6 +239,7 @@ def _get_gather_ffi(
                     out_dtype=out_dtype,
                     has_scale=has_scale,
                     has_valid_rows=has_valid_rows,
+                    skip_negative=skip_negative,
                     block_v=block_dim,
                     rows_per_cta=rpc,
                     tiles_per_cta=tiles_per_cta,
@@ -256,6 +253,7 @@ def _get_gather_ffi(
                     out_dtype=out_dtype,
                     has_scale=has_scale,
                     has_valid_rows=has_valid_rows,
+                    skip_negative=skip_negative,
                     block_h=block_dim,
                     rows_per_cta=rpc,
                 )
@@ -282,6 +280,7 @@ def _get_gather_dot_ffi(
     has_scale: bool,
     has_valid_rows: bool,
     use_vec: bool,
+    skip_negative: bool = False,
 ):
     """Build or retrieve the cached TileLang ``moe_row_gather`` (with fused dot) FFI callable."""
     if use_vec:
@@ -306,6 +305,7 @@ def _get_gather_dot_ffi(
         str(jnp.dtype(out_dtype)),
         bool(has_scale),
         bool(has_valid_rows),
+        bool(skip_negative),
         bool(use_vec),
         int(bv),
         int(rpc),
@@ -328,6 +328,7 @@ def _get_gather_dot_ffi(
                     out_dtype=out_dtype,
                     has_scale=has_scale,
                     has_valid_rows=has_valid_rows,
+                    skip_negative=skip_negative,
                     block_v=bv,
                     rows_per_cta=rpc,
                     tiles_per_cta=tiles_per_cta,
@@ -342,6 +343,7 @@ def _get_gather_dot_ffi(
                     out_dtype=out_dtype,
                     has_scale=has_scale,
                     has_valid_rows=has_valid_rows,
+                    skip_negative=skip_negative,
                 )
             _GATHER_DOT_PRIM_CACHE[prim_key] = prim
 
@@ -446,6 +448,7 @@ def moe_row_gather_tilelang(
     dot_with: Array | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
     valid_rows: Array | None = None,
+    skip_negative: bool = False,
 ) -> tuple[Array, Array | None]:
     """Execute ``moe_row_gather`` on NVIDIA GPU via one fused TileLang kernel."""
     if not has_tilelang_ffi_support():
@@ -531,6 +534,7 @@ def moe_row_gather_tilelang(
             out_dtype=resolved_out_dtype,
             has_scale=has_scale,
             has_valid_rows=has_valid_rows,
+            skip_negative=bool(skip_negative),
             use_vec=use_vec,
         )
         out_raw, dot_out = ffi(x_in, idx_i32, scale_f32, dw_in, vr_i32)
@@ -544,6 +548,7 @@ def moe_row_gather_tilelang(
         out_dtype=resolved_out_dtype,
         has_scale=has_scale,
         has_valid_rows=has_valid_rows,
+        skip_negative=bool(skip_negative),
         use_vec=use_vec,
     )
     out_raw = ffi(x_in, idx_i32, scale_f32, vr_i32)

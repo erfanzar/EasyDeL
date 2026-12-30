@@ -30,6 +30,7 @@ from ._cute_impl_fwd import (
 )
 from ._cute_kernels import (
     CuteGatedActBwdKernel,
+    CuteGatedActMaskedBwdKernel,
     CuteGmmDrhsKernel,
     _build_cute_gmm_ffi_call,
     _get_persistent_num_sms,
@@ -81,12 +82,20 @@ def _fuse_act_bwd_from_pre_jax(pre: jax.Array, dout: jax.Array, fuse_act: str) -
 
 
 @jax.named_scope("ejk_grouped_matmul_cute_gated_act_bwd")
-def grouped_matmul_cute_gated_act_bwd(pre: jax.Array, dout: jax.Array, fuse_act: str) -> jax.Array:
-    """Apply fused 128-bit Blackwell CuTe SwiGLU/GeGLU backward when eligible, else JAX.
+def grouped_matmul_cute_gated_act_bwd(
+    pre: jax.Array,
+    dout: jax.Array,
+    fuse_act: str,
+    *,
+    group_sizes: jax.Array | None = None,
+) -> jax.Array:
+    """Apply persistent 128-bit Blackwell CuTe SwiGLU/GeGLU backward when eligible, else JAX.
 
     Reads ``pre=[gate, up]`` and ``dout`` once and writes ``dpre=[d_gate, d_up]``
     directly into the concatenated ``[M, 2*I]`` output buffer, eliminating XLA's
-    ``input_concatenate_fusion``.
+    ``input_concatenate_fusion``. When ``group_sizes`` is provided, skips reads
+    on unassigned capacity-padding tail rows and zeroes them with streaming
+    128-bit stores.
     """
     dout_bf16 = dout if dout.dtype == jnp.bfloat16 else dout.astype(jnp.bfloat16)
     if (
@@ -104,13 +113,25 @@ def grouped_matmul_cute_gated_act_bwd(pre: jax.Array, dout: jax.Array, fuse_act:
     ):
         m_rows = int(dout_bf16.shape[0])
         i_cols = int(dout_bf16.shape[1])
+        num_sms = _get_persistent_num_sms()
         pre_sd = jax.ShapeDtypeStruct((m_rows, 2 * i_cols), jnp.bfloat16)
         dout_sd = jax.ShapeDtypeStruct((m_rows, i_cols), jnp.bfloat16)
+        if group_sizes is not None and CuteGatedActMaskedBwdKernel is not None:
+            gs = jnp.asarray(group_sizes, dtype=jnp.int32)
+            gs_sd = jax.ShapeDtypeStruct((int(gs.shape[0]),), jnp.int32)
+            ffi_call = _build_cute_gmm_ffi_call(
+                CuteGatedActMaskedBwdKernel(fuse_act=fuse_act, num_sms=num_sms),
+                in_specs=(pre_sd, dout_sd, gs_sd),
+                out_specs=(pre_sd,),
+                tag=f"gated_mbwd_{fuse_act}_sm{num_sms}",
+            )
+            (dpre,) = ffi_call(pre, dout_bf16, gs)
+            return dpre
         ffi_call = _build_cute_gmm_ffi_call(
-            CuteGatedActBwdKernel(fuse_act=fuse_act),
+            CuteGatedActBwdKernel(fuse_act=fuse_act, num_sms=num_sms),
             in_specs=(pre_sd, dout_sd),
             out_specs=(pre_sd,),
-            tag=f"gated_bwd_{fuse_act}",
+            tag=f"gated_bwd_{fuse_act}_sm{num_sms}",
         )
         (dpre,) = ffi_call(pre, dout_bf16)
         return dpre
@@ -142,8 +163,8 @@ def _select_drhs_tile(
       FSDP, Qwen3.5 FSDP ``up_drhs``, and Nemotron 3.5 FSDP) with ``dn >= 256``:
       * When ``avg_rows >= 16384`` (per-expert activations exceed L2) and
         ``cdiv(dn, 128) * 128`` saves >=6% N-padding over ``256`` (e.g.
-        Nemotron 3.5 EP=8 ``up_drhs dn=1856`` where 2-CTA ``256x128`` 7-stage
-        measured +2.0% faster than ``256x256``): 2-CTA ``256x128`` (7 AB stages,
+        Nemotron 3.5 EP=8 ``up_drhs dn=1856`` where 2-CTA ``256x128`` 8-stage
+        measured +2.0% faster than ``256x256``): 2-CTA ``256x128`` (8 AB stages,
         4 TMEM stages).
       * When ``dn <= 2048`` and ``cdiv(dn, 192) * 192`` saves at least 15%
         padding over ``cdiv(dn, 256) * 256`` (e.g. ``dn == 384``): 2-CTA
@@ -151,7 +172,7 @@ def _select_drhs_tile(
       * Otherwise: 2-CTA ``256x256`` (6 AB stages, ``MN_SW128``, 225 KiB SMEM,
         +50% L2 TMA arithmetic intensity vs 1-CTA ``128x256``).
     - ``dn == 192``: 2-CTA ``256x192`` (6 AB stages, ``bn_cta=96`` ``MN_SW64``).
-    - ``dn == 128``: 2-CTA ``256x128`` (7 AB stages, 4 TMEM stages, ``bn_cta=64``).
+    - ``dn == 128``: 2-CTA ``256x128`` (8 AB stages, 4 TMEM stages, ``bn_cta=64``).
     """
     dm = n if transpose_rhs else k
     dn = k if transpose_rhs else n
@@ -178,7 +199,7 @@ def _select_drhs_tile(
                 bm_tile=256,
                 bn_tile=128,
                 bk=64,
-                ab_stages=7,
+                ab_stages=8,
                 acc_stages=4,
                 panel_m=8,
                 dynamic_sched=True,
@@ -244,7 +265,7 @@ def _select_drhs_tile(
                 bm_tile=256,
                 bn_tile=128,
                 bk=64,
-                ab_stages=7,
+                ab_stages=8,
                 acc_stages=4,
                 panel_m=8,
                 dynamic_sched=True,
@@ -290,7 +311,7 @@ def _select_drhs_tile(
         bm_tile=256,
         bn_tile=128,
         bk=64,
-        ab_stages=7,
+        ab_stages=8,
         acc_stages=4,
         panel_m=8,
         dynamic_sched=True,
@@ -310,6 +331,7 @@ def grouped_matmul_cute_drhs(
     cluster_n: int = 1,
     dynamic_sched: bool | None = None,
     use_reg_reconfig: bool = False,
+    prepack_epi: bool = True,
     panel_m: int | None = None,
 ) -> jax.Array:
     """Execute the persistent Blackwell SM100+ CuTe weight-gradient ``drhs`` kernel.
@@ -332,6 +354,8 @@ def grouped_matmul_cute_drhs(
         dynamic_sched: Optional override for persistent work scheduling.
         use_reg_reconfig: Whether to emit ``setmaxnreg`` reconfiguration
             (default ``False``: 256 threads fit full 255 regs/thr on SM100).
+        prepack_epi: Whether to pre-pack FP32 accumulators into BF16x2 in registers
+            before waiting on TMA store drain (default ``True`` on ``drhs``).
         panel_m: Optional override for M-panel swizzle height.
 
     Returns:
@@ -346,6 +370,7 @@ def grouped_matmul_cute_drhs(
     eff_dyn = spec.dynamic_sched if dynamic_sched is None else bool(dynamic_sched)
     eff_panel_m = spec.panel_m if panel_m is None else max(1, int(panel_m))
     eff_reg_cfg = bool(use_reg_reconfig)
+    eff_prepack = bool(prepack_epi)
     num_sms = _get_persistent_num_sms()
     kernel_obj = CuteGmmDrhsKernel(
         use_2cta=spec.use_2cta,
@@ -358,6 +383,7 @@ def grouped_matmul_cute_drhs(
         panel_m=eff_panel_m,
         dynamic_sched=eff_dyn,
         use_reg_reconfig=eff_reg_cfg,
+        prepack_epi=eff_prepack,
         num_sms=num_sms,
     )
 
@@ -378,7 +404,7 @@ def grouped_matmul_cute_drhs(
     tag = (
         f"drhs_c{kernel_obj.cluster_m}x{kernel_obj.cluster_n}_bm{spec.bm_tile}_bn{spec.bn_tile}"
         f"_s{spec.ab_stages}_a{spec.acc_stages}_pm{eff_panel_m}"
-        f"_dyn{int(eff_dyn)}_rc{int(eff_reg_cfg)}_tr{int(transpose_rhs)}_sm{kernel_obj.grid_ctas}"
+        f"_dyn{int(eff_dyn)}_rc{int(eff_reg_cfg)}_pp{int(eff_prepack)}_tr{int(transpose_rhs)}_sm{kernel_obj.grid_ctas}"
     )
     ffi_call = _build_cute_gmm_ffi_call(
         kernel_obj,
@@ -456,7 +482,8 @@ def _grouped_matmul_cute_fwd_rule(
     )
     pre = jax.ad_checkpoint.checkpoint_name(pre, "moe_up_fwd")
     if fuse_act in ("swiglu", "geglu"):
-        out = grouped_matmul_cute_gated_act_fwd(pre, fuse_act)
+        gs_g = jnp.asarray(group_sizes, dtype=jnp.int32)[: int(rhs.shape[0])]
+        out = grouped_matmul_cute_gated_act_fwd(pre, fuse_act, group_sizes=gs_g)
     else:
         out = _apply_fuse_act_jax(pre, fuse_act).astype(jnp.bfloat16)
     return out, (lhs, rhs, group_sizes, pre)
@@ -480,7 +507,8 @@ def _grouped_matmul_cute_bwd_rule(
         dout_cast = (dout.astype(jnp.float32) * (2.0 * jnp.sqrt(y_f32))).astype(jnp.bfloat16)
     elif fuse_act in ("swiglu", "geglu"):
         assert saved is not None
-        dout_cast = grouped_matmul_cute_gated_act_bwd(saved, dout, fuse_act)
+        gs_g = jnp.asarray(group_sizes, dtype=jnp.int32)[: int(rhs.shape[0])]
+        dout_cast = grouped_matmul_cute_gated_act_bwd(saved, dout, fuse_act, group_sizes=gs_g)
     else:
         assert saved is not None
         dout_cast = _fuse_act_bwd_from_pre_jax(saved, dout, fuse_act).astype(jnp.bfloat16)

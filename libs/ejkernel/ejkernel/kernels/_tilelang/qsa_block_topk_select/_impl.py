@@ -622,6 +622,89 @@ def _get_bwd_warp_fp32_ffi(
         return ffi
 
 
+def _has_cute_sm100_topk() -> bool:
+    """Return True when Blackwell SM100/SM103 CuTe DSL QSA top-k kernels are available."""
+    try:
+        from ..._cute.qsa_block_topk_select import has_blackwell_cute_qsa_topk_support
+
+        return bool(has_blackwell_cute_qsa_topk_support())
+    except Exception:
+        return False
+
+
+def _use_cute_sm100_score(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    head_dim: int,
+    num_blocks: int,
+    k_pick: int,
+    q_dtype,
+    k_dtype,
+) -> bool:
+    """Return True when CuTe SM100 warp-specialized ``tcgen05`` Stage-1 scorer applies."""
+    supported_dtypes = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+    return (
+        _has_cute_sm100_topk()
+        and (0 < int(batch) <= 65535)
+        and (1 <= int(num_heads) <= 16)
+        and (8 <= int(head_dim) <= 256)
+        and ((int(head_dim) % 8) == 0)
+        and (0 < int(num_blocks) <= 16384)
+        and (int(batch) * int(q_len) * int(num_blocks) <= 536_870_912)
+        and (0 < int(k_pick) <= 2048)
+        and (jnp.dtype(q_dtype) in supported_dtypes)
+        and (jnp.dtype(k_dtype) in supported_dtypes)
+    )
+
+
+def _use_cute_sm100_radix(*, batch: int, q_len: int, num_blocks: int, k_pick: int) -> bool:
+    """Return True when CuTe SM100 3-pass (11+11+10-bit) SMEM radix selector applies."""
+    _ = q_len
+    return (
+        _has_cute_sm100_topk()
+        and (0 < int(batch) <= 65535)
+        and (0 < int(num_blocks) <= 16384)
+        and (0 < int(k_pick) <= 2048)
+    )
+
+
+def _use_cute_sm100_bwd(
+    *,
+    batch: int,
+    q_len: int,
+    num_heads: int,
+    head_dim: int,
+    num_blocks: int,
+    k_pick: int,
+    q_dtype,
+    k_dtype,
+) -> bool:
+    """Return True when CuTe SM100 register-resident IEEE-FP32 ``red.v4.f32`` backward wins.
+
+    B300 hardware profiling (Job 38608) shows single-pass CuTe backward beats
+    TileLang ``bwd_warp_fp32`` on low-precision ``D=256`` (``8.753`` vs
+    ``9.403 ms``, ``1.07x``), while TileLang ``bwd_warp_fp32`` is faster on
+    ``float32`` and ``D=128``; gate strictly to ``bf16``/``fp16`` with ``D >= 256``
+    for zero regressions across all Qwen4 shapes and dtypes.
+    """
+    low_dtypes = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+    rows = int(batch) * int(q_len)
+    return (
+        _has_cute_sm100_topk()
+        and (0 < int(batch) <= 65535)
+        and (1 <= int(num_heads) <= 4)
+        and (int(head_dim) == 256)
+        and (int(num_blocks) > 0)
+        and (0 < int(k_pick) <= 1024)
+        and (rows * int(num_heads) * int(head_dim) < (1 << 30))
+        and (int(batch) * int(num_blocks) * int(head_dim) < (1 << 30))
+        and (jnp.dtype(q_dtype) in low_dtypes)
+        and (jnp.dtype(k_dtype) in low_dtypes)
+    )
+
+
 def _use_sm100_two_stage_fwd(*, batch: int, q_len: int, num_heads: int, head_dim: int, num_blocks: int, k_pick: int):
     """Return True when Blackwell SM100 TMEM two-stage scorer + SMEM radix top-k applies."""
     return (
@@ -774,17 +857,41 @@ def _run_topk_fwd_impl(
     b, q_len, h, d = (int(x) for x in q_roped.shape)
     p = int(block_keys.shape[1])
     if _use_sm100_two_stage_fwd(batch=b, q_len=q_len, num_heads=h, head_dim=d, num_blocks=p, k_pick=k_pick):
-        score_ffi = _get_fwd_score_sm100_tmem_ffi(
+        if _use_cute_sm100_score(
             batch=b,
             q_len=q_len,
             num_heads=h,
             head_dim=d,
             num_blocks=p,
-            sm_scale=sm_scale,
-            has_segments=has_segments,
+            k_pick=k_pick,
             q_dtype=q_roped.dtype,
             k_dtype=block_keys.dtype,
-        )
+        ):
+            from ..._cute.qsa_block_topk_select import get_cute_qsa_topk_score_ffi
+
+            score_ffi = get_cute_qsa_topk_score_ffi(
+                batch=b,
+                q_len=q_len,
+                num_heads=h,
+                head_dim=d,
+                num_blocks=p,
+                sm_scale=sm_scale,
+                has_segments=has_segments,
+                q_dtype=q_roped.dtype,
+                k_dtype=block_keys.dtype,
+            )
+        else:
+            score_ffi = _get_fwd_score_sm100_tmem_ffi(
+                batch=b,
+                q_len=q_len,
+                num_heads=h,
+                head_dim=d,
+                num_blocks=p,
+                sm_scale=sm_scale,
+                has_segments=has_segments,
+                q_dtype=q_roped.dtype,
+                k_dtype=block_keys.dtype,
+            )
         score_keys, q_active_end = score_ffi(
             q_roped,
             block_keys,
@@ -795,7 +902,12 @@ def _run_topk_fwd_impl(
             block_seg_i32,
             q_seg_i32,
         )
-        radix_ffi = _get_fwd_radix_select_ffi(batch=b, q_len=q_len, num_blocks=p, k_pick=k_pick)
+        if _use_cute_sm100_radix(batch=b, q_len=q_len, num_blocks=p, k_pick=k_pick):
+            from ..._cute.qsa_block_topk_select import get_cute_qsa_topk_radix_select_ffi
+
+            radix_ffi = get_cute_qsa_topk_radix_select_ffi(batch=b, q_len=q_len, num_blocks=p, k_pick=k_pick)
+        else:
+            radix_ffi = _get_fwd_radix_select_ffi(batch=b, q_len=q_len, num_blocks=p, k_pick=k_pick)
         return radix_ffi(score_keys, q_active_end)
 
     fwd_ffi = _get_fwd_ffi(
@@ -902,6 +1014,41 @@ def _qsa_block_topk_core_bwd(
     d_scores_f32 = _cast_flat(d_scores, jnp.float32).reshape(rows, k_pick)
     picked_2d = picked_idx.reshape(rows, k_pick)
     q_3d = q_roped.reshape(rows, h, d)
+
+    if _use_cute_sm100_bwd(
+        batch=b,
+        q_len=q_len,
+        num_heads=h,
+        head_dim=d,
+        num_blocks=p,
+        k_pick=k_pick,
+        q_dtype=q_roped.dtype,
+        k_dtype=block_keys.dtype,
+    ):
+        from ..._cute.qsa_block_topk_select import get_cute_qsa_topk_bwd_ffi
+
+        zero_dk = _zero_f32(block_keys, (b, p, d))
+        cute_bwd_ffi = get_cute_qsa_topk_bwd_ffi(
+            batch=b,
+            q_len=q_len,
+            num_heads=h,
+            head_dim=d,
+            num_blocks=p,
+            k_pick=k_pick,
+            sm_scale=sm_scale,
+            q_dtype=q_roped.dtype,
+            k_dtype=block_keys.dtype,
+        )
+        dq_3d, dk_f32 = cute_bwd_ffi(
+            q_3d,
+            block_keys,
+            picked_2d,
+            d_scores_f32,
+            zero_dk,
+        )
+        dq = dq_3d.reshape(b, q_len, h, d)
+        dk = _cast_flat(dk_f32, block_keys.dtype)
+        return dq, dk, None, None, None, None, None, None
 
     groups_i, num_chunks_i, _qc, max_entries_i = topk_bwd_inv_layout(q_len, p, k_pick)
     _bk_dq, _thr_dq, dq_fits_smem = _select_bwd_dq_schedule(head_dim=d, q_dtype=q_roped.dtype, k_dtype=block_keys.dtype)

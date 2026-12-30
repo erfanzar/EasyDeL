@@ -14,11 +14,13 @@
 
 """CuTe DSL grouped matrix multiplication kernel implementations."""
 
+from ._cute_down_bwd_kernel import grouped_matmul_cute_down_bwd_fused
 from ._cute_kernels import has_blackwell_cute_gmm_support, is_cute_grouped_matmul_eligible
 from ._interface import grouped_matmul
 
 __all__ = (
     "grouped_matmul",
+    "grouped_matmul_cute_down_bwd_fused",
     "has_blackwell_cute_gmm_support",
     "is_cute_grouped_matmul_eligible",
 )

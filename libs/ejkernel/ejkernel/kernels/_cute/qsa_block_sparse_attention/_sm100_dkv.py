@@ -14,31 +14,35 @@
 
 """Blackwell SM100/SM103 CUTLASS CuTe DSL 2-CTA ``tcgen05`` QSA sparse ``bwd_dkv`` (``D=256``).
 
-Implements :class:`CuteQsaBwdDKV256Kernel`, a warp-specialized 2-CTA cooperative
-``tcgen05.mma`` (``CtaGroup.TWO``, ``cluster=(2, 1, 1)``, ``BN_cluster=256`` =
-two adjacent ``128``-KV QSA tiles, ``BM=128`` = two adjacent ``64``-Q QSA
-blocks) backward ``dK/dV`` kernel for ``D = 256`` matching the exact buffer,
-base-2 ``LSE``, bitmask (``MaskLo/MaskHi/BlockHasMask``), tail-accumulation,
-and masking contract of ``qsa_block_sparse_bwd_dkv_tma_d256_sm100_tmem``.
-
-Architecture (512 threads = 4 warpgroups, 224.5 KiB SMEM, 512 TMEM cols, 0 spills):
-- **WG3 (warps 12–15, 56 regs):** Async hardware TMA producer (4-stage unified
-  ``sQdO`` ring + stationary ``sK``/``sV`` loaded once across all ``G`` query
-  heads) and leader-CTA 2-CTA ``tcgen05`` MMA issuer.
-- **WG0 (warps 0–3, 80 regs):** Q-columns ``0..63`` (``qb0 = 2*qp``) sparse
-  bitmask-gated ``ex2.approx.ftz.f32`` Softmax + fused ``dS`` + coalesced FP32
-  ``dK`` epilogue draining persistent TMEM ``dK0``/``dK1``.
-- **WG1 (warps 4–7, 208 regs):** Q-columns ``64..127`` (``qb1 = 2*qp + 1``)
-  sparse bitmask-gated Softmax + fused ``dS`` + zero-spill ``Repetition.x16``
-  register accumulator for ``dV[:, 0:128]`` + coalesced FP32 epilogue.
-- **WG2 (warps 8–11, 168 regs):** Dedicated zero-spill ``Repetition.x16``
-  register accumulator for ``dV[:, 128:256]`` + coalesced FP32 epilogue.
-- **Cluster-uniform ``BlockHasMask`` skipping:** When all four ``(kx0/kx1,
-  qb0/qb1)`` QSA block flags are zero, every warp skips the Q-pair with zero
-  TMA transfers and zero ``tcgen05`` GEMMs.
-- **Hoisted warp-aligned ``MaskLo``/``MaskHi`` loads:** Loaded once per active
-  Q-pair outside the ``G``-head loop (8x–12x reuse on Qwen4-MoE/Exp), unpacked
-  to 32-bit warp-band masks in registers, and broadcast via ``shfl.sync.idx``.
+Implements :class:`CuteQsaBwdDKV256Kernel` v13, a warp-specialized 2-CTA
+cooperative ``tcgen05.mma`` (``CtaGroup.TWO``, ``cluster=(2, 1, 1)``,
+``BN_cluster=256`` = two adjacent ``128``-KV QSA tiles, ``BM=128`` = two
+adjacent ``64``-Q QSA blocks) backward ``dK/dV`` kernel for ``D = 256``
+combining FA4 Mode 2 pipelining with B300-ablation-verified QSA optimizations:
+- **Single shared 32 KiB ``sP`` buffer** (``P`` overwritten in-place by packed
+  ``dS`` after ``dV1``), freeing 32 KiB SMEM to double the unified ``sQdO``
+  ring from 4 to **8 buffers (64 KiB, full 2-GEMM TMA lookahead)**!
+- **``k_tile``-outer LPT grid** (with ``use_k_grp8`` for ``h_total >= 8``):
+  launches all heaviest ``k_tile=0`` clusters and clustered sink tiles at
+  ``t=0`` in Wave 0, eliminating wave-tail stragglers on both random and
+  clustered workloads.
+- **B300-verified zero-regression WG0+WG1 upgrades (``38718`` ablation):**
+  1. Coalesced ``(B*Hq, Q)`` ``mLSE``/``mDelta`` layout (16x-24x fewer sectors).
+  2. Warp-uniform 64-bit base pointers ``m2_mask_base_i64`` / ``m2_lse_gbase_i64``
+     / ``m2_delta_gbase_i64`` with ``_ldg32_nc_{u32,f32}`` (drops 3-D mask &
+     2-D LSE/Delta descriptors from WG0/WG1's live register set).
+  3. 5-stage ``lop3 0xe4`` warp-shuffle 32x32 bit-transpose (0 warp ballots
+     on standard masks; 32-iter ballot fallback preserved for segments/``kv_pos``).
+  4. Pipelined read-only ``_ds2_from_spt_pack_ro`` (no ``~{memory}`` clobber),
+     hoisted ``sD`` subtracts, immediate-bit ``_MASKED_EXP2_PACK2``, and WG2
+     early ``pipe_dv.consumer_release`` before ``w2_acc7`` adds.
+  5. Optional ``use_fa4_x32`` mode (``Ld32x32b.x32`` keeping ``m2_ds_pack`` dead
+     in Step A & Step C, 2x fewer TMEM loads/fences, 50% early ``pipe_dpt``
+     release) for clean A/B benchmarking toward Dense FA4 ``32.1 ms``.
+- **WG2 (160 regs, 0 spills):** Dedicated ``dV0[:, 0:128]`` register
+  accumulator (``pipe_dv``, early release) + coalesced FP32 epilogue.
+- **WG3 (48 regs, 0 spills):** 8-stage TMA producer + zero-bubble 1-step
+  lookahead leader-CTA 2-CTA ``tcgen05`` MMA issuer.
 
 Note:
     Intentionally omits ``from __future__ import annotations`` so CuTe DSL
@@ -46,921 +50,67 @@ Note:
     objects at decoration and compilation time.
 """
 
-import functools
-import hashlib
 import math
-import os
-import threading
-
-os.environ.setdefault("CUTE_DSL_ENABLE_TVM_FFI", "1")
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ....callib._cute_ffi import preinit_cute_tvm_ffi_cuda_library
-
-_LOG2E = 1.4426950408889634
-_QSA_INV_TILE_K_128 = 128
-_QSA_BM_64 = 64
-
-_QSA_DKV_CACHE_LOCK = threading.Lock()
-_QSA_DKV_COMPILED_CACHE = {}
-_QSA_DKV_REGISTERED_TARGETS = set()
-_QSA_DKV_KEEP_ALIVE = {}
-
-try:
-    import cuda.bindings.driver as _cuda_drv
-    import cutlass as _cutlass
-    import cutlass.cute as _cute
-    import cutlass.pipeline as _cu_pipe
-    import cutlass.utils as _cu_utils
-    import jax_tvm_ffi as _jax_tvm_ffi
-    from cutlass._mlir import ir as _mlir_ir
-    from cutlass._mlir.dialects import llvm as _mlir_llvm
-    from cutlass.cute.nvgpu import cpasync as _cpasync
-    from cutlass.cute.nvgpu import tcgen05 as _tcgen05
-    from cutlass.cutlass_dsl import dsl_user_op as _dsl_user_op
-
-    _sm100_utils = None
-    for _mod_path in ("cutlass.utils.blackwell_helpers", "cutlass.utils.sm100"):
-        try:
-            _sm100_utils = __import__(_mod_path, fromlist=["*"])
-            break
-        except Exception:
-            continue
-    _HAS_CUTLASS_SM100 = _sm100_utils is not None and hasattr(_sm100_utils, "make_smem_layout_a")
-    _CUTLASS_IMPORT_ERR = None
-except Exception as _exc:  # pragma: no cover
-    _HAS_CUTLASS_SM100 = False
-    _CUTLASS_IMPORT_ERR = _exc
-    _cuda_drv = None
-    _cutlass = None
-    _cute = None
-    _cu_pipe = None
-    _cu_utils = None
-    _jax_tvm_ffi = None
-    _mlir_ir = None
-    _mlir_llvm = None
-    _cpasync = None
-    _tcgen05 = None
-    _dsl_user_op = None
-    _sm100_utils = None
-
-
-@functools.lru_cache(maxsize=1)
-def _get_nvidia_compute_capability():
-    """Return integer NVIDIA SM compute capability (e.g. 100 for SM100, 103 for SM103), or ``None``."""
-    try:
-        if jax.default_backend() != "gpu":
-            return None
-        devices = jax.devices("gpu")
-        if devices:
-            dev0 = devices[0]
-            kind = str(getattr(dev0, "device_kind", "") or "").upper()
-            if (
-                kind
-                and "NVIDIA" not in kind
-                and not any(
-                    tag in kind for tag in ("B300", "B200", "GB300", "GB200", "H100", "H200", "A100", "L40", "RTX")
-                )
-            ):
-                return None
-            cc = getattr(dev0, "compute_capability", None)
-            if cc is not None:
-                if isinstance(cc, str) and "." in cc:
-                    major, minor = cc.split(".", 1)
-                    return int(major) * 10 + int(minor[:1] or 0)
-                if isinstance(cc, tuple) and len(cc) >= 2:
-                    return int(cc[0]) * 10 + int(cc[1])
-                cc_int = round(cc * 10) if isinstance(cc, float) else int(cc)
-                return cc_int * 10 if cc_int < 20 else cc_int
-        if _cuda_drv is not None:
-            err, dev = _cuda_drv.cuDeviceGet(0)
-            if int(err) == 0:
-                err_maj, maj = _cuda_drv.cuDeviceGetAttribute(
-                    _cuda_drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-                    dev,
-                )
-                err_min, min_v = _cuda_drv.cuDeviceGetAttribute(
-                    _cuda_drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-                    dev,
-                )
-                if int(err_maj) == 0 and int(err_min) == 0:
-                    return int(maj) * 10 + int(min_v)
-    except Exception:
-        return None
-    return None
-
-
-@functools.lru_cache(maxsize=1)
-def has_blackwell_cute_qsa_dkv_support():
-    """Return True when Blackwell SM100/SM103 CuTe DSL ``tcgen05`` QSA ``bwd_dkv`` is available."""
-    if not _HAS_CUTLASS_SM100:
-        return False
-    cc = _get_nvidia_compute_capability()
-    return cc is not None and 100 <= cc < 120
-
-
-def _require_cutlass_sm100():
-    if not _HAS_CUTLASS_SM100:
-        raise RuntimeError(
-            f"Blackwell CUTLASS CuTe DSL (tcgen05 + blackwell_helpers + jax_tvm_ffi) required: {_CUTLASS_IMPORT_ERR!r}"
-        )
-
-
-def _dtype_to_cutlass(dtype):
-    dt = np.dtype(dtype)
-    if dt == np.dtype(jnp.bfloat16):
-        return _cutlass.BFloat16
-    mapping = {
-        np.dtype(np.float16): _cutlass.Float16,
-        np.dtype(np.float32): _cutlass.Float32,
-        np.dtype(np.int32): _cutlass.Int32,
-        np.dtype(np.int64): _cutlass.Int64,
-    }
-    if dt not in mapping:
-        raise TypeError(f"Unsupported CuTe QSA dtype: {dt}")
-    return mapping[dt]
-
-
-def _make_fake_tensor(shape, dtype, *, assumed_align=16):
-    cdtype = _dtype_to_cutlass(dtype)
-    rank = len(shape)
-    stride_order = tuple(range(rank - 1, -1, -1))
-    return _cute.runtime.make_fake_compact_tensor(
-        cdtype,
-        tuple(int(d) for d in shape),
-        stride_order=stride_order,
-        assumed_align=assumed_align,
-    )
-
-
-def _register_tvm_ffi_target(target_name, compiled):
-    with _QSA_DKV_CACHE_LOCK:
-        if target_name in _QSA_DKV_REGISTERED_TARGETS:
-            return
-        preinited = preinit_cute_tvm_ffi_cuda_library(compiled)
-        last_err = None
-        for platform in ("gpu", "cuda", "CUDA", None):
-            kwargs = {"allow_cuda_graph": True}
-            if platform is not None:
-                kwargs["platform"] = platform
-            try:
-                _jax_tvm_ffi.register_ffi_target(target_name, preinited, **kwargs)
-                _QSA_DKV_KEEP_ALIVE[target_name] = preinited
-                _QSA_DKV_REGISTERED_TARGETS.add(target_name)
-                return
-            except TypeError:
-                kwargs.pop("allow_cuda_graph", None)
-                try:
-                    _jax_tvm_ffi.register_ffi_target(target_name, preinited, **kwargs)
-                    _QSA_DKV_KEEP_ALIVE[target_name] = preinited
-                    _QSA_DKV_REGISTERED_TARGETS.add(target_name)
-                    return
-                except Exception as exc:
-                    last_err = exc
-            except Exception as exc:
-                last_err = exc
-        raise RuntimeError(f"Failed to register CuTe QSA TVM-FFI target {target_name}: {last_err!r}") from last_err
-
-
-def _build_cute_qsa_ffi_call(
-    kernel_obj,
-    *,
-    in_specs,
-    out_specs,
-    tag,
-    compile_options="--enable-tvm-ffi",
-    input_output_aliases=None,
-):
-    """Compile and cache a concrete-shape CuTe QSA TVM-FFI target returning a JAX FFI callable."""
-    _require_cutlass_sm100()
-    in_sd = tuple(jax.ShapeDtypeStruct(tuple(int(d) for d in s.shape), s.dtype) for s in in_specs)
-    out_sd = tuple(jax.ShapeDtypeStruct(tuple(int(d) for d in s.shape), s.dtype) for s in out_specs)
-    alias_map = dict(input_output_aliases or {})
-    alias_key = tuple(sorted(alias_map.items()))
-    cache_key = (
-        tag,
-        tuple((s.shape, str(s.dtype)) for s in in_sd),
-        tuple((s.shape, str(s.dtype)) for s in out_sd),
-        compile_options,
-        alias_key,
-    )
-
-    with _QSA_DKV_CACHE_LOCK:
-        cached = _QSA_DKV_COMPILED_CACHE.get(cache_key)
-
-    if cached is None:
-        fake_stream = _cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-        in_fake = [_make_fake_tensor(s.shape, s.dtype, assumed_align=16) for s in in_sd]
-        out_fake = [_make_fake_tensor(s.shape, s.dtype, assumed_align=16) for s in out_sd]
-        compiled = _cute.compile(kernel_obj, fake_stream, *in_fake, *out_fake, options=compile_options)
-        digest = hashlib.sha256(repr(cache_key).encode("utf-8")).hexdigest()[:24]
-        target_name = f"ejkernel_cute_qsa_dkv_{tag}_{digest}"
-        _register_tvm_ffi_target(target_name, compiled)
-        with _QSA_DKV_CACHE_LOCK:
-            _QSA_DKV_COMPILED_CACHE[cache_key] = (target_name, compiled)
-    else:
-        target_name, _ = cached
-
-    try:
-        return jax.ffi.ffi_call(
-            target_name,
-            result_shape_dtypes=out_sd,
-            input_output_aliases=alias_map,
-            vmap_method="sequential",
-        )
-    except TypeError:
-        return jax.ffi.ffi_call(
-            target_name,
-            result_shape_dtypes=out_sd,
-            input_output_aliases=alias_map,
-        )
-
-
-def _operand_major_mode():
-    if hasattr(_cute.nvgpu, "OperandMajorMode"):
-        return _cute.nvgpu.OperandMajorMode
-    return _tcgen05.OperandMajorMode
-
-
-def _permute_tensor(tensor, mode):
-    return _cute.make_tensor(tensor.iterator, _cute.select(tensor.layout, mode=mode))
-
-
-def _resolve_reg_alloc_fns():
-    inc = getattr(_cute.arch, "setmaxregister_increase", None) or getattr(_cute.arch, "warpgroup_reg_alloc", None)
-    dec = getattr(_cute.arch, "setmaxregister_decrease", None) or getattr(_cute.arch, "warpgroup_reg_dealloc", None)
-    return inc, dec
-
-
-def _resolve_tma_ab_makers():
-    make_a = None
-    make_b = None
-    for mod in (_cute.nvgpu, _cpasync, _tcgen05, _sm100_utils, _cu_utils):
-        if mod is None:
-            continue
-        if make_a is None and hasattr(mod, "make_tiled_tma_atom_A"):
-            make_a = mod.make_tiled_tma_atom_A
-        if make_b is None and hasattr(mod, "make_tiled_tma_atom_B"):
-            make_b = mod.make_tiled_tma_atom_B
-    if make_a is None or make_b is None:
-        raise RuntimeError("Unable to locate make_tiled_tma_atom_A / make_tiled_tma_atom_B.")
-    return make_a, make_b
-
-
-def _make_mma_op_f16_bf16(elem_dtype, mma_tiler_mn, cta_group, a_source, a_major, b_major):
-    if _sm100_utils is not None and hasattr(_sm100_utils, "make_trivial_tiled_mma"):
-        return _sm100_utils.make_trivial_tiled_mma(
-            elem_dtype,
-            elem_dtype,
-            a_major,
-            b_major,
-            _cutlass.Float32,
-            cta_group,
-            mma_tiler_mn,
-            a_source,
-        )
-    op = _tcgen05.MmaF16BF16Op(
-        elem_dtype,
-        _cutlass.Float32,
-        (mma_tiler_mn[0], mma_tiler_mn[1], 16),
-        cta_group,
-        a_source,
-        a_major,
-        b_major,
-    )
-    return _cute.make_tiled_mma(op)
-
-
-def _alloc_smem_tensor(smem, dtype, layout, byte_alignment=1024):
-    if hasattr(layout, "outer") and hasattr(layout, "inner"):
-        return smem.allocate_tensor(
-            element_type=dtype,
-            layout=layout.outer,
-            byte_alignment=byte_alignment,
-            swizzle=layout.inner,
-        )
-    return smem.allocate_tensor(dtype, layout, byte_alignment=byte_alignment)
-
-
-def _alias_smem_tensor(base_tensor, layout):
-    """Create a tensor view over *base_tensor*'s swizzled SMEM pointer with *layout*."""
-    if hasattr(layout, "outer") and hasattr(layout, "inner"):
-        return _cute.make_tensor(base_tensor.iterator, layout.outer)
-    return _cute.make_tensor(base_tensor.iterator, layout)
-
+from ._sm100_common import (
+    _HAS_CUTLASS_SM100,
+    _LOG2E,
+    _MAJOR_MODE,
+    _MAKE_TMA_A,
+    _MAKE_TMA_B,
+    _QSA_BM_64,
+    _QSA_INV_TILE_K_128,
+    _REG_DEC,
+    _REG_INC,
+    _alias_smem_tensor,
+    _alloc_smem_tensor,
+    _build_cute_qsa_ffi_call,
+    _cpasync,
+    _cu_pipe,
+    _cu_utils,
+    _cuda_drv,
+    _cute,
+    _cutlass,
+    _make_mma_op_f16_bf16,
+    _permute_tensor,
+    _require_cutlass_sm100,
+    _sm100_utils,
+    _tcgen05,
+    has_blackwell_cute_qsa_dkv_support,
+)
 
 if _HAS_CUTLASS_SM100:
-    _REG_INC, _REG_DEC = _resolve_reg_alloc_fns()
-    _MAKE_TMA_A, _MAKE_TMA_B = _resolve_tma_ab_makers()
-    _MAJOR_MODE = _operand_major_mode()
-
-    _PTX_CVT8_BF16 = (
-        "{\n"
-        "  .reg .b32 p0, p1, p2, p3;\n"
-        "  cvt.rn.bf16x2.f32 p0, $2, $1;\n"
-        "  cvt.rn.bf16x2.f32 p1, $4, $3;\n"
-        "  cvt.rn.bf16x2.f32 p2, $6, $5;\n"
-        "  cvt.rn.bf16x2.f32 p3, $8, $7;\n"
-        "  st.shared::cta.v4.u32 [$0], {p0, p1, p2, p3};\n"
-        "}"
+    from ._sm100_common import (
+        _MASKED_EXP2_PACK2_BF16,
+        _MASKED_EXP2_PACK2_F16,
+        _SHFL_I32,
+        _bit_transpose_32x32_u32,
+        _ds2_from_spt_pack_ro_bf16_f32,
+        _ds2_from_spt_pack_ro_f16_f32,
+        _exp2_f32,
+        _fence_mbar_init_cluster,
+        _fma_f32,
+        _ldg32_nc_f32,
+        _ldg32_nc_u32,
+        _lds128_add_stg128_f32x4,
+        _lds128_red_add_f32x4,
+        _lds128_stg128,
+        _make_qsa_mbar_wait,
+        _mbar_arrive_cta0_release,
+        _mbar_arrive_local_release_cta,
+        _mbar_init_cnt,
+        _pack2_bf16_f32,
+        _pack2_f16_f32,
+        _popc_u32,
+        _st_shared_v4_f32,
+        _stg128_zero,
+        _vote_ballot_nz_u32,
+        _vote_ballot_u32,
     )
-
-    _PTX_CVT8_F16 = (
-        "{\n"
-        "  .reg .b32 p0, p1, p2, p3;\n"
-        "  cvt.rn.f16x2.f32 p0, $2, $1;\n"
-        "  cvt.rn.f16x2.f32 p1, $4, $3;\n"
-        "  cvt.rn.f16x2.f32 p2, $6, $5;\n"
-        "  cvt.rn.f16x2.f32 p3, $8, $7;\n"
-        "  st.shared::cta.v4.u32 [$0], {p0, p1, p2, p3};\n"
-        "}"
-    )
-
-    _PTX_DS8_BF16_FROM_SPT_DIFF = (
-        "{\n"
-        "  .reg .b32 p0, p1, p2, p3, u0, u1, o0, o1, o2, o3;\n"
-        "  .reg .f32 fp0, fp1, t0, t1;\n"
-        "  ld.shared::cta.v4.u32 {p0, p1, p2, p3}, [$0];\n"
-        "  shl.b32 u0, p0, 16; and.b32 u1, p0, 0xffff0000;\n"
-        "  mov.b32 fp0, u0; mov.b32 fp1, u1;\n"
-        "  mul.f32 t0, fp0, $2; mul.f32 t1, fp1, $3;\n"
-        "  cvt.rn.bf16x2.f32 o0, t1, t0;\n"
-        "  shl.b32 u0, p1, 16; and.b32 u1, p1, 0xffff0000;\n"
-        "  mov.b32 fp0, u0; mov.b32 fp1, u1;\n"
-        "  mul.f32 t0, fp0, $4; mul.f32 t1, fp1, $5;\n"
-        "  cvt.rn.bf16x2.f32 o1, t1, t0;\n"
-        "  shl.b32 u0, p2, 16; and.b32 u1, p2, 0xffff0000;\n"
-        "  mov.b32 fp0, u0; mov.b32 fp1, u1;\n"
-        "  mul.f32 t0, fp0, $6; mul.f32 t1, fp1, $7;\n"
-        "  cvt.rn.bf16x2.f32 o2, t1, t0;\n"
-        "  shl.b32 u0, p3, 16; and.b32 u1, p3, 0xffff0000;\n"
-        "  mov.b32 fp0, u0; mov.b32 fp1, u1;\n"
-        "  mul.f32 t0, fp0, $8; mul.f32 t1, fp1, $9;\n"
-        "  cvt.rn.bf16x2.f32 o3, t1, t0;\n"
-        "  st.shared::cta.v4.u32 [$1], {o0, o1, o2, o3};\n"
-        "}"
-    )
-
-    _PTX_DS8_F16_FROM_SPT_DIFF = (
-        "{\n"
-        "  .reg .b32 p0, p1, p2, p3, o0, o1, o2, o3;\n"
-        "  .reg .b16 h0, h1;\n"
-        "  .reg .f32 fp0, fp1, t0, t1;\n"
-        "  ld.shared::cta.v4.u32 {p0, p1, p2, p3}, [$0];\n"
-        "  mov.b32 {h0, h1}, p0;\n"
-        "  cvt.f32.f16 fp0, h0; cvt.f32.f16 fp1, h1;\n"
-        "  mul.f32 t0, fp0, $2; mul.f32 t1, fp1, $3;\n"
-        "  cvt.rn.f16x2.f32 o0, t1, t0;\n"
-        "  mov.b32 {h0, h1}, p1;\n"
-        "  cvt.f32.f16 fp0, h0; cvt.f32.f16 fp1, h1;\n"
-        "  mul.f32 t0, fp0, $4; mul.f32 t1, fp1, $5;\n"
-        "  cvt.rn.f16x2.f32 o1, t1, t0;\n"
-        "  mov.b32 {h0, h1}, p2;\n"
-        "  cvt.f32.f16 fp0, h0; cvt.f32.f16 fp1, h1;\n"
-        "  mul.f32 t0, fp0, $6; mul.f32 t1, fp1, $7;\n"
-        "  cvt.rn.f16x2.f32 o2, t1, t0;\n"
-        "  mov.b32 {h0, h1}, p3;\n"
-        "  cvt.f32.f16 fp0, h0; cvt.f32.f16 fp1, h1;\n"
-        "  mul.f32 t0, fp0, $8; mul.f32 t1, fp1, $9;\n"
-        "  cvt.rn.f16x2.f32 o3, t1, t0;\n"
-        "  st.shared::cta.v4.u32 [$1], {o0, o1, o2, o3};\n"
-        "}"
-    )
-
-    def _make_shfl_idx_f32(lane_imm: int):
-        asm_str = (
-            "{\n"
-            "  .reg .b32 _a, _d;\n"
-            "  mov.b32 _a, $1;\n"
-            f"  shfl.sync.idx.b32 _d, _a, {lane_imm}, 31, 0xffffffff;\n"
-            "  mov.b32 $0, _d;\n"
-            "}"
-        )
-
-        @_dsl_user_op
-        def _shfl_op(val: _cutlass.Float32, *, loc=None, ip=None) -> _cutlass.Float32:
-            f32_ty = _mlir_ir.F32Type.get()
-            res = _mlir_llvm.inline_asm(
-                f32_ty,
-                [val.ir_value(loc=loc, ip=ip)],
-                asm_str,
-                "=f,f",
-                has_side_effects=False,
-                is_align_stack=False,
-                asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-                loc=loc,
-                ip=ip,
-            )
-            return _cutlass.Float32(getattr(res, "res", res))
-
-        return _shfl_op
-
-    def _make_shfl_idx_u32(lane_imm: int):
-        asm_str = f"shfl.sync.idx.b32 $0, $1, {lane_imm}, 31, 0xffffffff;"
-
-        @_dsl_user_op
-        def _shfl_op(val: _cutlass.Uint32, *, loc=None, ip=None) -> _cutlass.Uint32:
-            i32_ty = _mlir_ir.IntegerType.get_signless(32)
-            res = _mlir_llvm.inline_asm(
-                i32_ty,
-                [val.ir_value(loc=loc, ip=ip)],
-                asm_str,
-                "=r,r",
-                has_side_effects=False,
-                is_align_stack=False,
-                asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-                loc=loc,
-                ip=ip,
-            )
-            return _cutlass.Uint32(getattr(res, "res", res))
-
-        return _shfl_op
-
-    def _make_shfl_idx_i32(lane_imm: int):
-        asm_str = f"shfl.sync.idx.b32 $0, $1, {lane_imm}, 31, 0xffffffff;"
-
-        @_dsl_user_op
-        def _shfl_op(val: _cutlass.Int32, *, loc=None, ip=None) -> _cutlass.Int32:
-            i32_ty = _mlir_ir.IntegerType.get_signless(32)
-            res = _mlir_llvm.inline_asm(
-                i32_ty,
-                [val.ir_value(loc=loc, ip=ip)],
-                asm_str,
-                "=r,r",
-                has_side_effects=False,
-                is_align_stack=False,
-                asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-                loc=loc,
-                ip=ip,
-            )
-            return _cutlass.Int32(getattr(res, "res", res))
-
-        return _shfl_op
-
-    _SHFL_F32 = tuple(_make_shfl_idx_f32(_lane) for _lane in range(32))
-    _SHFL_U32 = tuple(_make_shfl_idx_u32(_lane) for _lane in range(32))
-    _SHFL_I32 = tuple(_make_shfl_idx_i32(_lane) for _lane in range(32))
-
-    @_dsl_user_op
-    def _bit_mask_u32(bit_idx_i32: _cutlass.Int32, *, loc=None, ip=None) -> _cutlass.Uint32:
-        i32_ty = _mlir_ir.IntegerType.get_signless(32)
-        res = _mlir_llvm.inline_asm(
-            i32_ty,
-            [bit_idx_i32.ir_value(loc=loc, ip=ip)],
-            "shl.b32 $0, 1, $1;",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return _cutlass.Uint32(getattr(res, "res", res))
-
-    @_dsl_user_op
-    def _i64_select_u32(val_i64: _cutlass.Int64, is_hi_i32: _cutlass.Int32, *, loc=None, ip=None) -> _cutlass.Uint32:
-        i32_ty = _mlir_ir.IntegerType.get_signless(32)
-        res = _mlir_llvm.inline_asm(
-            i32_ty,
-            [val_i64.ir_value(loc=loc, ip=ip), is_hi_i32.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .u32 _lo, _hi;\n"
-            "  .reg .pred _p;\n"
-            "  mov.b64 {_lo, _hi}, $1;\n"
-            "  setp.ne.s32 _p, $2, 0;\n"
-            "  selp.u32 $0, _hi, _lo, _p;\n"
-            "}",
-            "=r,l,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return _cutlass.Uint32(getattr(res, "res", res))
-
-    @_dsl_user_op
-    def _eq_mask_u32(
-        a_i32: _cutlass.Int32, b_i32: _cutlass.Int32, mask_u32: _cutlass.Uint32, *, loc=None, ip=None
-    ) -> _cutlass.Uint32:
-        i32_ty = _mlir_ir.IntegerType.get_signless(32)
-        res = _mlir_llvm.inline_asm(
-            i32_ty,
-            [a_i32.ir_value(loc=loc, ip=ip), b_i32.ir_value(loc=loc, ip=ip), mask_u32.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .pred _p;\n  setp.eq.s32 _p, $1, $2;\n  selp.u32 $0, $3, 0, _p;\n}",
-            "=r,r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return _cutlass.Uint32(getattr(res, "res", res))
-
-    @_dsl_user_op
-    def _le_mask_u32(
-        a_i32: _cutlass.Int32, b_i32: _cutlass.Int32, mask_u32: _cutlass.Uint32, *, loc=None, ip=None
-    ) -> _cutlass.Uint32:
-        i32_ty = _mlir_ir.IntegerType.get_signless(32)
-        res = _mlir_llvm.inline_asm(
-            i32_ty,
-            [a_i32.ir_value(loc=loc, ip=ip), b_i32.ir_value(loc=loc, ip=ip), mask_u32.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .pred _p;\n  setp.le.s32 _p, $1, $2;\n  selp.u32 $0, $3, 0, _p;\n}",
-            "=r,r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return _cutlass.Uint32(getattr(res, "res", res))
-
-    @_dsl_user_op
-    def _masked_exp2_f32(
-        st_val: _cutlass.Float32,
-        scale_l2: _cutlass.Float32,
-        neg_lv: _cutlass.Float32,
-        mask_word_u32: _cutlass.Uint32,
-        bit_mask_u32: _cutlass.Uint32,
-        *,
-        loc=None,
-        ip=None,
-    ) -> _cutlass.Float32:
-        f32_ty = _mlir_ir.F32Type.get()
-        res = _mlir_llvm.inline_asm(
-            f32_ty,
-            [
-                st_val.ir_value(loc=loc, ip=ip),
-                scale_l2.ir_value(loc=loc, ip=ip),
-                neg_lv.ir_value(loc=loc, ip=ip),
-                mask_word_u32.ir_value(loc=loc, ip=ip),
-                bit_mask_u32.ir_value(loc=loc, ip=ip),
-            ],
-            "{\n"
-            "  .reg .u32 _m;\n"
-            "  .reg .pred _p;\n"
-            "  .reg .f32 _x;\n"
-            "  and.b32 _m, $4, $5;\n"
-            "  setp.ne.u32 _p, _m, 0;\n"
-            "  fma.rn.f32 _x, $1, $2, $3;\n"
-            "  mov.f32 $0, 0f00000000;\n"
-            "  @_p ex2.approx.ftz.f32 $0, _x;\n"
-            "}",
-            "=f,f,f,f,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-        return _cutlass.Float32(getattr(res, "res", res))
-
-    @_dsl_user_op
-    def _cvt8_bf16_sts128(
-        addr_u32: _cutlass.Uint32,
-        f0: _cutlass.Float32,
-        f1: _cutlass.Float32,
-        f2: _cutlass.Float32,
-        f3: _cutlass.Float32,
-        f4: _cutlass.Float32,
-        f5: _cutlass.Float32,
-        f6: _cutlass.Float32,
-        f7: _cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        _mlir_llvm.inline_asm(
-            None,
-            [
-                addr_u32.ir_value(loc=loc, ip=ip),
-                f0.ir_value(loc=loc, ip=ip),
-                f1.ir_value(loc=loc, ip=ip),
-                f2.ir_value(loc=loc, ip=ip),
-                f3.ir_value(loc=loc, ip=ip),
-                f4.ir_value(loc=loc, ip=ip),
-                f5.ir_value(loc=loc, ip=ip),
-                f6.ir_value(loc=loc, ip=ip),
-                f7.ir_value(loc=loc, ip=ip),
-            ],
-            _PTX_CVT8_BF16,
-            "r,f,f,f,f,f,f,f,f,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _cvt8_f16_sts128(
-        addr_u32: _cutlass.Uint32,
-        f0: _cutlass.Float32,
-        f1: _cutlass.Float32,
-        f2: _cutlass.Float32,
-        f3: _cutlass.Float32,
-        f4: _cutlass.Float32,
-        f5: _cutlass.Float32,
-        f6: _cutlass.Float32,
-        f7: _cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        _mlir_llvm.inline_asm(
-            None,
-            [
-                addr_u32.ir_value(loc=loc, ip=ip),
-                f0.ir_value(loc=loc, ip=ip),
-                f1.ir_value(loc=loc, ip=ip),
-                f2.ir_value(loc=loc, ip=ip),
-                f3.ir_value(loc=loc, ip=ip),
-                f4.ir_value(loc=loc, ip=ip),
-                f5.ir_value(loc=loc, ip=ip),
-                f6.ir_value(loc=loc, ip=ip),
-                f7.ir_value(loc=loc, ip=ip),
-            ],
-            _PTX_CVT8_F16,
-            "r,f,f,f,f,f,f,f,f,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _ds8_bf16_from_spt_diff_sts128(
-        addr_p_u32: _cutlass.Uint32,
-        addr_ds_u32: _cutlass.Uint32,
-        df0: _cutlass.Float32,
-        df1: _cutlass.Float32,
-        df2: _cutlass.Float32,
-        df3: _cutlass.Float32,
-        df4: _cutlass.Float32,
-        df5: _cutlass.Float32,
-        df6: _cutlass.Float32,
-        df7: _cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        _mlir_llvm.inline_asm(
-            None,
-            [
-                addr_p_u32.ir_value(loc=loc, ip=ip),
-                addr_ds_u32.ir_value(loc=loc, ip=ip),
-                df0.ir_value(loc=loc, ip=ip),
-                df1.ir_value(loc=loc, ip=ip),
-                df2.ir_value(loc=loc, ip=ip),
-                df3.ir_value(loc=loc, ip=ip),
-                df4.ir_value(loc=loc, ip=ip),
-                df5.ir_value(loc=loc, ip=ip),
-                df6.ir_value(loc=loc, ip=ip),
-                df7.ir_value(loc=loc, ip=ip),
-            ],
-            _PTX_DS8_BF16_FROM_SPT_DIFF,
-            "r,r,f,f,f,f,f,f,f,f,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _ds8_f16_from_spt_diff_sts128(
-        addr_p_u32: _cutlass.Uint32,
-        addr_ds_u32: _cutlass.Uint32,
-        df0: _cutlass.Float32,
-        df1: _cutlass.Float32,
-        df2: _cutlass.Float32,
-        df3: _cutlass.Float32,
-        df4: _cutlass.Float32,
-        df5: _cutlass.Float32,
-        df6: _cutlass.Float32,
-        df7: _cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        _mlir_llvm.inline_asm(
-            None,
-            [
-                addr_p_u32.ir_value(loc=loc, ip=ip),
-                addr_ds_u32.ir_value(loc=loc, ip=ip),
-                df0.ir_value(loc=loc, ip=ip),
-                df1.ir_value(loc=loc, ip=ip),
-                df2.ir_value(loc=loc, ip=ip),
-                df3.ir_value(loc=loc, ip=ip),
-                df4.ir_value(loc=loc, ip=ip),
-                df5.ir_value(loc=loc, ip=ip),
-                df6.ir_value(loc=loc, ip=ip),
-                df7.ir_value(loc=loc, ip=ip),
-            ],
-            _PTX_DS8_F16_FROM_SPT_DIFF,
-            "r,r,f,f,f,f,f,f,f,f,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _st_shared_v4_f32(
-        s_addr_u32: _cutlass.Uint32,
-        f0: _cutlass.Float32,
-        f1: _cutlass.Float32,
-        f2: _cutlass.Float32,
-        f3: _cutlass.Float32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        _mlir_llvm.inline_asm(
-            None,
-            [
-                s_addr_u32.ir_value(loc=loc, ip=ip),
-                f0.ir_value(loc=loc, ip=ip),
-                f1.ir_value(loc=loc, ip=ip),
-                f2.ir_value(loc=loc, ip=ip),
-                f3.ir_value(loc=loc, ip=ip),
-            ],
-            "st.shared::cta.v4.f32 [$0], {$1, $2, $3, $4};",
-            "r,f,f,f,f,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _lds128_stg128(s_addr_u32: _cutlass.Uint32, g_addr_i64: _cutlass.Int64, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [s_addr_u32.ir_value(loc=loc, ip=ip), g_addr_i64.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .u32 v0, v1, v2, v3;\n"
-            "  ld.shared::cta.v4.u32 {v0, v1, v2, v3}, [$0];\n"
-            "  st.global.v4.u32 [$1], {v0, v1, v2, v3};\n"
-            "}",
-            "r,l,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _lds128_add_stg128_f32x4(s_addr_u32: _cutlass.Uint32, g_addr_i64: _cutlass.Int64, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [s_addr_u32.ir_value(loc=loc, ip=ip), g_addr_i64.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .f32 s0, s1, s2, s3, g0, g1, g2, g3;\n"
-            "  ld.shared::cta.v4.f32 {s0, s1, s2, s3}, [$0];\n"
-            "  ld.global.v4.f32 {g0, g1, g2, g3}, [$1];\n"
-            "  add.f32 g0, g0, s0;\n"
-            "  add.f32 g1, g1, s1;\n"
-            "  add.f32 g2, g2, s2;\n"
-            "  add.f32 g3, g3, s3;\n"
-            "  st.global.v4.f32 [$1], {g0, g1, g2, g3};\n"
-            "}",
-            "r,l,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _lds128_red_add_f32x4(s_addr_u32: _cutlass.Uint32, g_addr_i64: _cutlass.Int64, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [s_addr_u32.ir_value(loc=loc, ip=ip), g_addr_i64.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .f32 f0, f1, f2, f3;\n"
-            "  ld.shared::cta.v4.f32 {f0, f1, f2, f3}, [$0];\n"
-            "  red.relaxed.gpu.global.add.f32 [$1], f0;\n"
-            "  red.relaxed.gpu.global.add.f32 [$1+4], f1;\n"
-            "  red.relaxed.gpu.global.add.f32 [$1+8], f2;\n"
-            "  red.relaxed.gpu.global.add.f32 [$1+12], f3;\n"
-            "}",
-            "r,l,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _stg128_zero(g_addr_i64: _cutlass.Int64, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [g_addr_i64.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .u32 z;\n  mov.u32 z, 0;\n  st.global.v4.u32 [$0], {z, z, z, z};\n}",
-            "l,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _mbar_init_cnt(mbar_u32: _cutlass.Uint32, cnt_u32: _cutlass.Uint32, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [mbar_u32.ir_value(loc=loc, ip=ip), cnt_u32.ir_value(loc=loc, ip=ip)],
-            "mbarrier.init.shared::cta.b64 [$0], $1;",
-            "r,r,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _fence_mbar_init_cluster(*, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [],
-            "fence.mbarrier_init.release.cluster;",
-            "~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _mbar_arrive_local_release_cta(mbar_u32: _cutlass.Uint32, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [mbar_u32.ir_value(loc=loc, ip=ip)],
-            "{\n  .reg .b64 tok;\n  mbarrier.arrive.release.cta.shared::cta.b64 tok, [$0];\n}",
-            "r,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    @_dsl_user_op
-    def _mbar_arrive_cta0_release(mbar_u32: _cutlass.Uint32, *, loc=None, ip=None):
-        _mlir_llvm.inline_asm(
-            None,
-            [mbar_u32.ir_value(loc=loc, ip=ip)],
-            "{\n"
-            "  .reg .u32 m_c0;\n"
-            "  mapa.shared::cluster.u32 m_c0, $0, 0;\n"
-            "  mbarrier.arrive.release.cluster.shared::cluster.b64 _, [m_c0], 1;\n"
-            "}",
-            "r,~{memory}",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-
-    def _make_qsa_mbar_wait(label_tag):
-        lbl = f"L_ejk_qsa_mw_{label_tag}"
-        asm_str = (
-            "{\n"
-            "  .reg .pred p_done;\n"
-            f"{lbl}:\n"
-            "  mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p_done, [$0], $1, 10000000;\n"
-            f"  @!p_done bra {lbl};\n"
-            "}"
-        )
-
-        @_dsl_user_op
-        def _mbar_wait_op(mbar_u32: _cutlass.Uint32, phase_u32: _cutlass.Uint32, *, loc=None, ip=None):
-            _mlir_llvm.inline_asm(
-                None,
-                [mbar_u32.ir_value(loc=loc, ip=ip), phase_u32.ir_value(loc=loc, ip=ip)],
-                asm_str,
-                "r,r,~{memory}",
-                has_side_effects=True,
-                is_align_stack=False,
-                asm_dialect=_mlir_llvm.AsmDialect.AD_ATT,
-                loc=loc,
-                ip=ip,
-            )
-
-        return _mbar_wait_op
 
     _mw_qsa_pfull = _make_qsa_mbar_wait("dkv_pfull")
     _mw_qsa_dstfull = _make_qsa_mbar_wait("dkv_dstfull")
@@ -968,7 +118,7 @@ if _HAS_CUTLASS_SM100:
     _mw_qsa_epi_dk = _make_qsa_mbar_wait("dkv_epi_dk")
 
     class CuteQsaBwdDKV256Kernel:
-        """2-CTA ``cta_group=2`` warp-specialized sparse QSA ``dK/dV`` kernel for ``D=256``."""
+        """2-CTA ``cta_group=2`` warp-specialized sparse QSA ``dK/dV`` kernel (v13) for ``D=256``."""
 
         def __init__(
             self,
@@ -990,6 +140,7 @@ if _HAS_CUTLASS_SM100:
             is_fp16,
             is_bshd,
             g_splits=1,
+            use_fa4_x32=False,
         ):
             self.batch = int(batch)
             self.q_len = int(q_len)
@@ -1023,6 +174,7 @@ if _HAS_CUTLASS_SM100:
                 raise ValueError(f"g_splits ({self.g_splits}) must divide q_per_group ({self.q_per_group}).")
             self.g_sub = self.q_per_group // self.g_splits
             self.h_grid = self.num_groups * self.g_splits
+            self.h_total = self.batch * self.h_grid
             self.use_atomic = (self.kv_repeat > 1) or (self.g_splits > 1)
 
             self.cta_group = _tcgen05.CtaGroup.TWO
@@ -1040,19 +192,23 @@ if _HAS_CUTLASS_SM100:
             self.num_threads = 512
             self.tma_warp_id = 12
             self.mma_warp_id = 13
-            # 512 thr = 4 WGs of 128 thr; 80 + 208 + 168 + 56 = 512 regs (65,536 regs/SM, 0 spills!)
-            self.reg_wg0 = 80
-            self.reg_wg1 = 208
-            self.reg_wg2 = 168
-            self.reg_wg_tma = 56
+            # 512 thr = 4 WGs of 128 thr; symmetric WG0+WG1: 152 + 152 + 160 + 48 = 512 regs (65,536/SM, 0 spills!)
+            self.reg_wg0 = 152
+            self.reg_wg1 = 152
+            self.reg_wg2 = 160
+            self.reg_wg_tma = 48
 
-            # SMEM: sK(64)+sV(64)+sQdO(32, 4 stages)+sPT(32)+sdST(32)+storage(0.4) = 224.4 KiB <= 227 KiB
-            self.num_qdo_bufs = 4
+            # SMEM: sK(64)+sV(64)+sQdO(64, 8b)+sP(32)+sActiveQp(1)+sL(0.5)+sD(0.5)+aux(0.45) = 226.45 KiB <= 227 KiB
+            self.num_qdo_bufs = 8
             self.tiles_128 = (self.kv_len + _QSA_INV_TILE_K_128 - 1) // _QSA_INV_TILE_K_128
             self.num_qb = (self.q_len + _QSA_BM_64 - 1) // _QSA_BM_64
             self.num_k_tiles = (self.kv_len + self.bn_tile - 1) // self.bn_tile
             self.num_qp_total = (self.q_len + self.bm_tile - 1) // self.bm_tile
-            self.use_k_grp8 = (self.h_grid >= 8) and (self.num_k_tiles >= 16) and ((self.num_k_tiles % 8) == 0)
+            if self.num_qp_total > 512:
+                raise ValueError(f"CuteQsaBwdDKV256Kernel supports num_qp_total <= 512, got {self.num_qp_total}.")
+            # k_tile-outer LPT launches ALL heaviest k_tile=0 clusters (incl. clustered sinks!) at t=0 in Wave 0!
+            self.use_fa4_x32 = bool(use_fa4_x32)
+            self.use_k_grp8 = (self.h_total >= 8) and (self.num_k_tiles >= 16) and ((self.num_k_tiles % 8) == 0)
 
             self.kv_slice_tx_bytes = self.bn_tile * self.bk * 2  # 32 KiB / cluster
             self.q_slice_tx_bytes = self.bm_tile * self.bk * 2  # 16 KiB / cluster
@@ -1068,8 +224,10 @@ if _HAS_CUTLASS_SM100:
                 st_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 dpt_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 dv_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
+                dv1_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 dk_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 ptdst_done_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
+                sdst_done_mbar: _cute.struct.MemRange[_cutlass.Int64, 2]
                 pt_full_mbar: _cute.struct.MemRange[_cutlass.Int64, 1]
                 dst_full_mbar: _cute.struct.MemRange[_cutlass.Int64, 1]
                 epi_mbar0: _cute.struct.MemRange[_cutlass.Int64, 1]
@@ -1115,24 +273,30 @@ if _HAS_CUTLASS_SM100:
             sQdOk_layout: _cute.ComposedLayout,
             sQdOmn_layout: _cute.ComposedLayout,
             sPT_layout: _cute.ComposedLayout,
-            sdST_layout: _cute.ComposedLayout,
         ):
             tidx, _, _ = _cute.arch.thread_idx()
-            bidx, _, bidz = _cute.arch.block_idx()
+            bidx, _, _ = _cute.arch.block_idx()
             warp_idx = _cute.arch.make_warp_uniform(_cute.arch.warp_idx())
             cta_rank = _cute.arch.make_warp_uniform(_cute.arch.block_idx_in_cluster())
             is_leader_cta = cta_rank == _cutlass.Int32(0)
 
+            # LPT k_tile-outer grid (with use_k_grp8 L2 reuse): launches all heavy k_tile=0 clusters in Wave 0!
             cluster_x = bidx >> _cutlass.Int32(1)
-            bz = bidz
             if _cutlass.const_expr(self.use_k_grp8):
-                grp_block = cluster_x // _cutlass.Int32(self.h_grid * 8)
-                grp_rem = cluster_x - grp_block * _cutlass.Int32(self.h_grid * 8)
-                h_idx = grp_rem >> _cutlass.Int32(3)
+                grp_block = cluster_x // _cutlass.Int32(self.h_total * 8)
+                grp_rem = cluster_x - grp_block * _cutlass.Int32(self.h_total * 8)
+                bh_idx = grp_rem >> _cutlass.Int32(3)
                 k_tile = (grp_block << _cutlass.Int32(3)) + (grp_rem & _cutlass.Int32(7))
             else:
-                k_tile = cluster_x // _cutlass.Int32(self.h_grid)
-                h_idx = cluster_x - k_tile * _cutlass.Int32(self.h_grid)
+                k_tile = cluster_x // _cutlass.Int32(self.h_total)
+                bh_idx = cluster_x - k_tile * _cutlass.Int32(self.h_total)
+
+            if _cutlass.const_expr(self.batch == 1):
+                bz = _cutlass.Int32(0)
+                h_idx = bh_idx
+            else:
+                bz = bh_idx // _cutlass.Int32(self.h_grid)
+                h_idx = bh_idx - bz * _cutlass.Int32(self.h_grid)
 
             if _cutlass.const_expr(self.g_splits == 1):
                 grp = h_idx
@@ -1194,7 +358,11 @@ if _HAS_CUTLASS_SM100:
             sQdOk = _alloc_smem_tensor(smem, self.elem_dtype, sQdOk_layout, byte_alignment=1024)
             sQdOmn = _alias_smem_tensor(sQdOk, sQdOmn_layout)
             sPT = _alloc_smem_tensor(smem, self.elem_dtype, sPT_layout, byte_alignment=1024)
-            sdST = _alloc_smem_tensor(smem, self.elem_dtype, sdST_layout, byte_alignment=1024)
+            sActiveQp = smem.allocate_tensor(_cutlass.Int16, _cute.make_layout((512,)), byte_alignment=16)
+            sL = smem.allocate_tensor(_cutlass.Float32, _cute.make_layout((128,)), byte_alignment=16)
+            sD = smem.allocate_tensor(_cutlass.Float32, _cute.make_layout((128,)), byte_alignment=16)
+            sLseOk = smem.allocate_tensor(_cutlass.Uint32, _cute.make_layout((4,)), byte_alignment=16)
+            sNumActive = smem.allocate_tensor(_cutlass.Int32, _cute.make_layout((1,)), byte_alignment=16)
             storage = smem.allocate(self.shared_storage)
 
             cta_layout_vmnk = _cute.make_layout((self.cluster_m, 1, 1, 1))
@@ -1232,6 +400,13 @@ if _HAS_CUTLASS_SM100:
                 barrier_storage=storage.dv_mbar.data_ptr(),
                 num_stages=1,
                 producer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread),
+                consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 256),
+                cta_layout_vmnk=cta_layout_vmnk,
+            )
+            pipe_dv1 = _cu_pipe.PipelineUmmaAsync.create(
+                barrier_storage=storage.dv1_mbar.data_ptr(),
+                num_stages=1,
+                producer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread),
                 consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 512),
                 cta_layout_vmnk=cta_layout_vmnk,
             )
@@ -1239,11 +414,18 @@ if _HAS_CUTLASS_SM100:
                 barrier_storage=storage.dk_mbar.data_ptr(),
                 num_stages=1,
                 producer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread),
-                consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 256),
+                consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 512),
                 cta_layout_vmnk=cta_layout_vmnk,
             )
             pipe_ptdst_done = _cu_pipe.PipelineUmmaAsync.create(
                 barrier_storage=storage.ptdst_done_mbar.data_ptr(),
+                num_stages=1,
+                producer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread),
+                consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 512),
+                cta_layout_vmnk=cta_layout_vmnk,
+            )
+            pipe_sdst_done = _cu_pipe.PipelineUmmaAsync.create(
+                barrier_storage=storage.sdst_done_mbar.data_ptr(),
                 num_stages=1,
                 producer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread),
                 consumer_group=_cu_pipe.CooperativeGroup(_cu_pipe.Agent.Thread, 512),
@@ -1254,6 +436,7 @@ if _HAS_CUTLASS_SM100:
             wg0_bar = _cu_pipe.NamedBarrier(barrier_id=2, num_threads=128)
             wg1_bar = _cu_pipe.NamedBarrier(barrier_id=3, num_threads=128)
             wg2_bar = _cu_pipe.NamedBarrier(barrier_id=4, num_threads=128)
+            wg3_bar = _cu_pipe.NamedBarrier(barrier_id=5, num_threads=128)
 
             pt_full_u32 = _cutlass.Uint32(storage.pt_full_mbar.data_ptr().toint())
             dst_full_u32 = _cutlass.Uint32(storage.dst_full_mbar.data_ptr().toint())
@@ -1264,7 +447,7 @@ if _HAS_CUTLASS_SM100:
                 if is_leader_cta:
                     _mbar_init_cnt(pt_full_u32, _cutlass.Uint32(4))
                     _mbar_init_cnt(dst_full_u32, _cutlass.Uint32(4))
-                _mbar_init_cnt(epi0_u32, _cutlass.Uint32(1))
+                _mbar_init_cnt(epi0_u32, _cutlass.Uint32(2))
                 _mbar_init_cnt(epi1_u32, _cutlass.Uint32(1))
                 _fence_mbar_init_cluster()
 
@@ -1275,12 +458,60 @@ if _HAS_CUTLASS_SM100:
                 is_two_cta=True,
                 two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar.ptr,
             )
+
+            # ---- Prologue: WG3 compacts active descending Q-pairs into sActiveQp[512] via warp-ballot ----
+            if tidx >= _cutlass.Int32(384):
+                p_t3 = tidx - _cutlass.Int32(384)
+                for p_it in _cutlass.range_constexpr(4):
+                    p_qs = _cutlass.Int32(p_it * 128) + p_t3
+                    if p_qs < num_qp_run:
+                        p_qp = _cutlass.Int32(self.num_qp_total - 1) - p_qs
+                        p_qb0 = p_qp << _cutlass.Int32(1)
+                        p_qb1 = p_qb0 + _cutlass.Int32(1)
+                        p_act = _cutlass.Int32(0)
+                        if mBlockHasMask[bi, kx0, p_qb0] != _cutlass.Int32(0):
+                            p_act = _cutlass.Int32(1)
+                        if p_qb1 < num_qb_i32:
+                            if mBlockHasMask[bi, kx0, p_qb1] != _cutlass.Int32(0):
+                                p_act = _cutlass.Int32(1)
+                        if kx1 < tiles_i32:
+                            if mBlockHasMask[bi, kx1, p_qb0] != _cutlass.Int32(0):
+                                p_act = _cutlass.Int32(1)
+                            if p_qb1 < num_qb_i32:
+                                if mBlockHasMask[bi, kx1, p_qb1] != _cutlass.Int32(0):
+                                    p_act = _cutlass.Int32(1)
+                        sActiveQp[p_qs] = _cutlass.Int16(p_act)
+                wg3_bar.arrive_and_wait()
+                if p_t3 < _cutlass.Int32(32):
+                    p_cnt = _cutlass.Int32(0)
+                    p_pre_mask = (_cutlass.Uint32(1) << _cutlass.Uint32(p_t3)) - _cutlass.Uint32(1)
+                    p_base = _cutlass.Int32(0)
+                    while p_base < num_qp_run:
+                        p_qs_c = p_base + p_t3
+                        p_v = _cutlass.Int32(0)
+                        if p_qs_c < num_qp_run:
+                            if sActiveQp[p_qs_c] != _cutlass.Int16(0):
+                                p_v = _cutlass.Int32(1)
+                        p_bm = _vote_ballot_u32(p_v)
+                        p_pre = _popc_u32(p_bm & p_pre_mask)
+                        if p_v != _cutlass.Int32(0):
+                            p_qp_w = _cutlass.Int32(self.num_qp_total - 1) - p_qs_c
+                            sActiveQp[p_cnt + p_pre] = _cutlass.Int16(p_qp_w)
+                        p_cnt = p_cnt + _popc_u32(p_bm)
+                        p_base = p_base + _cutlass.Int32(32)
+                    if p_t3 == _cutlass.Int32(0):
+                        sNumActive[0] = p_cnt
+
+            tmem_bar.arrive_and_wait()
             _cute.arch.cluster_arrive_relaxed()
             _cute.arch.cluster_wait()
 
             tmem.allocate(self.tmem_alloc_cols)
             tmem.wait_for_alloc()
             tmem_base = tmem.retrieve_ptr(_cutlass.Float32)
+
+            num_active_qp = sNumActive[0]
+            total_iters = num_active_qp * _cutlass.Int32(self.g_sub)
 
             tiled_mma_k_zero.set(_tcgen05.Field.ACCUMULATE, False)
             tiled_mma_k_acc.set(_tcgen05.Field.ACCUMULATE, True)
@@ -1295,7 +526,7 @@ if _HAS_CUTLASS_SM100:
                     _REG_DEC(self.reg_wg_tma)
 
                 if warp_idx == _cutlass.Int32(self.tma_warp_id):
-                    if num_qp_run > _cutlass.Int32(0):
+                    if total_iters > _cutlass.Int32(0):
                         tma_thr_k = tiled_mma_k_zero.get_slice(cta_rank)
                         tma_thr_mn = tiled_mma_mn_zero.get_slice(cta_rank)
                         tma_sK_grp = _cute.group_modes(sK, 0, 3)
@@ -1303,7 +534,7 @@ if _HAS_CUTLASS_SM100:
                         tma_sQdOk_grp = _cute.group_modes(sQdOk, 0, 3)
                         tma_sQdOmn_grp = _cute.group_modes(sQdOmn, 0, 3)
 
-                        # Load stationary K and V ONCE across all G query heads & Q-pairs.
+                        # Load stationary K and V ONCE across all G heads & active Q-pairs.
                         tma_kv_prod = _cu_pipe.make_pipeline_state(
                             _cu_pipe.PipelineUserType.Producer, self.num_k_qk + self.num_k_v
                         )
@@ -1345,84 +576,82 @@ if _HAS_CUTLASS_SM100:
                             _cu_pipe.PipelineUserType.Producer, self.num_qdo_bufs
                         )
 
-                        for tma_q_step in _cutlass.range(0, num_qp_run):
-                            tma_qp = _cutlass.Int32(self.num_qp_total - 1) - tma_q_step
-                            tma_qb0 = tma_qp << _cutlass.Int32(1)
-                            tma_qb1 = tma_qb0 + _cutlass.Int32(1)
-                            tma_act = _cutlass.Int32(0)
-                            if mBlockHasMask[bi, kx0, tma_qb0] != _cutlass.Int32(0):
-                                tma_act = _cutlass.Int32(1)
-                            if tma_qb1 < num_qb_i32:
-                                if mBlockHasMask[bi, kx0, tma_qb1] != _cutlass.Int32(0):
-                                    tma_act = _cutlass.Int32(1)
-                            if kx1 < tiles_i32:
-                                if mBlockHasMask[bi, kx1, tma_qb0] != _cutlass.Int32(0):
-                                    tma_act = _cutlass.Int32(1)
-                                if tma_qb1 < num_qb_i32:
-                                    if mBlockHasMask[bi, kx1, tma_qb1] != _cutlass.Int32(0):
-                                        tma_act = _cutlass.Int32(1)
+                        # FA4-v11 Mode 2 zero-bubble 1-step lookahead FIFO (zero integer division):
+                        # Prologue: Q_k[0], dO_k[0]
+                        # Loop (qp, g): dO_mn[cur], [if next: Q_k[next]], Q_mn[cur], [if next: dO_k[next]]
+                        tma_qp0 = _cutlass.Int32(sActiveQp[0])
+                        tma_qt0_tma = q_tile_base_tma + tma_qp0
+                        if _cutlass.const_expr(self.is_bshd):
+                            tma_q_sl0 = g_base
+                        else:
+                            tma_q_sl0 = bz * _cutlass.Int32(self.num_heads) + g_base
 
-                            tma_g_run = _cutlass.Int32(0)
-                            if tma_act != _cutlass.Int32(0):
-                                tma_g_run = _cutlass.Int32(self.g_sub)
+                        tma_gQk0 = _cute.local_tile(
+                            tma_tensor_qk[None, None, tma_q_sl0], (self.bm_tile, self.bk), (tma_qt0_tma, None)
+                        )
+                        tma_tCgQk0 = tma_thr_k.partition_B(tma_gQk0)
+                        tma_tBsQk0, tma_tBgQk0 = _cpasync.tma_partition(
+                            tma_atom_qk, 0, _cute.make_layout(1), tma_sQdOk_grp, _cute.group_modes(tma_tCgQk0, 0, 3)
+                        )
+                        for tma_kk0 in _cutlass.range_constexpr(self.num_k_qk):
+                            pipe_qdok.producer_acquire(tma_qdok_prod)
+                            tma_bar_qk0 = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                            _cute.copy(
+                                tma_atom_qk,
+                                tma_tBgQk0[None, tma_kk0],
+                                tma_tBsQk0[None, tma_qdok_prod.index],
+                                tma_bar_ptr=tma_bar_qk0,
+                            )
+                            tma_qdok_prod.advance()
 
-                            tma_qt_tma = q_tile_base_tma + tma_qp
+                        tma_gdOk0 = _cute.local_tile(
+                            tma_tensor_dok[None, None, tma_q_sl0], (self.bm_tile, self.bk), (tma_qt0_tma, None)
+                        )
+                        tma_tCgdOk0 = tma_thr_k.partition_B(tma_gdOk0)
+                        tma_tBsdOk0, tma_tBgdOk0 = _cpasync.tma_partition(
+                            tma_atom_dok, 0, _cute.make_layout(1), tma_sQdOk_grp, _cute.group_modes(tma_tCgdOk0, 0, 3)
+                        )
+                        for tma_kv0 in _cutlass.range_constexpr(self.num_k_v):
+                            pipe_qdok.producer_acquire(tma_qdok_prod)
+                            tma_bar_dok0 = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                            _cute.copy(
+                                tma_atom_dok,
+                                tma_tBgdOk0[None, tma_kv0],
+                                tma_tBsdOk0[None, tma_qdok_prod.index],
+                                tma_bar_ptr=tma_bar_dok0,
+                            )
+                            tma_qdok_prod.advance()
+
+                        for tma_q_step in _cutlass.range(0, num_active_qp):
+                            tma_qp = _cutlass.Int32(sActiveQp[tma_q_step])
                             tma_q_sub0 = q_sub_base_tma + (tma_qp << _cutlass.Int32(1))
-
-                            for tma_g_loc in _cutlass.range(0, tma_g_run):
+                            for tma_g_loc in _cutlass.range(0, self.g_sub):
                                 tma_by = g_base + tma_g_loc
                                 if _cutlass.const_expr(self.is_bshd):
                                     tma_q_sl = tma_by
                                 else:
                                     tma_q_sl = bz * _cutlass.Int32(self.num_heads) + tma_by
 
-                                tma_gQk_h = tma_tensor_qk[None, None, tma_q_sl]
-                                tma_gQk_nk = _cute.local_tile(tma_gQk_h, (self.bm_tile, self.bk), (tma_qt_tma, None))
-                                tma_tCgQk = tma_thr_k.partition_B(tma_gQk_nk)
-                                tma_tBsQk, tma_tBgQk = _cpasync.tma_partition(
-                                    tma_atom_qk,
-                                    0,
-                                    _cute.make_layout(1),
-                                    tma_sQdOk_grp,
-                                    _cute.group_modes(tma_tCgQk, 0, 3),
-                                )
-                                for tma_kk_d in _cutlass.range_constexpr(self.num_k_qk):
-                                    pipe_qdok.producer_acquire(tma_qdok_prod)
-                                    tma_bar_qk_d = pipe_qdok.producer_get_barrier(tma_qdok_prod)
-                                    _cute.copy(
-                                        tma_atom_qk,
-                                        tma_tBgQk[None, tma_kk_d],
-                                        tma_tBsQk[None, tma_qdok_prod.index],
-                                        tma_bar_ptr=tma_bar_qk_d,
+                                tma_has_next = _cutlass.Int32(0)
+                                tma_qt1_tma = q_tile_base_tma + tma_qp
+                                tma_by1 = tma_by + _cutlass.Int32(1)
+                                if tma_g_loc + _cutlass.Int32(1) < _cutlass.Int32(self.g_sub):
+                                    tma_has_next = _cutlass.Int32(1)
+                                elif tma_q_step + _cutlass.Int32(1) < num_active_qp:
+                                    tma_has_next = _cutlass.Int32(1)
+                                    tma_qt1_tma = q_tile_base_tma + _cutlass.Int32(
+                                        sActiveQp[tma_q_step + _cutlass.Int32(1)]
                                     )
-                                    tma_qdok_prod.advance()
+                                    tma_by1 = g_base
+                                if _cutlass.const_expr(self.is_bshd):
+                                    tma_q_sl1 = tma_by1
+                                else:
+                                    tma_q_sl1 = bz * _cutlass.Int32(self.num_heads) + tma_by1
 
-                                tma_gdOk_h = tma_tensor_dok[None, None, tma_q_sl]
-                                tma_gdOk_nk = _cute.local_tile(tma_gdOk_h, (self.bm_tile, self.bk), (tma_qt_tma, None))
-                                tma_tCgdOk = tma_thr_k.partition_B(tma_gdOk_nk)
-                                tma_tBsdOk, tma_tBgdOk = _cpasync.tma_partition(
-                                    tma_atom_dok,
-                                    0,
-                                    _cute.make_layout(1),
-                                    tma_sQdOk_grp,
-                                    _cute.group_modes(tma_tCgdOk, 0, 3),
-                                )
-                                for tma_kv_d in _cutlass.range_constexpr(self.num_k_v):
-                                    pipe_qdok.producer_acquire(tma_qdok_prod)
-                                    tma_bar_dok_d = pipe_qdok.producer_get_barrier(tma_qdok_prod)
-                                    _cute.copy(
-                                        tma_atom_dok,
-                                        tma_tBgdOk[None, tma_kv_d],
-                                        tma_tBsdOk[None, tma_qdok_prod.index],
-                                        tma_bar_ptr=tma_bar_dok_d,
-                                    )
-                                    tma_qdok_prod.advance()
-
+                                # 1. dO_mn[cur] for dV0 + dV1
                                 tma_gdOmn_h = tma_tensor_domn[None, None, tma_q_sl]
-                                for tma_vh_d in _cutlass.range_constexpr(self.num_dv_halves):
-                                    tma_gdOmn_vh = _cute.local_tile(
-                                        tma_gdOmn_h, (self.bm_tile, self.bk), (tma_vh_d, None)
-                                    )
+                                for tma_vh in _cutlass.range_constexpr(self.num_dv_halves):
+                                    tma_gdOmn_vh = _cute.local_tile(tma_gdOmn_h, (self.bm_tile, self.bk), (tma_vh, None))
                                     tma_tCgdOmn = tma_thr_mn.partition_B(tma_gdOmn_vh)
                                     tma_tBsdOmn, tma_tBgdOmn = _cpasync.tma_partition(
                                         tma_atom_domn,
@@ -1431,20 +660,47 @@ if _HAS_CUTLASS_SM100:
                                         tma_sQdOmn_grp,
                                         _cute.group_modes(tma_tCgdOmn, 0, 3),
                                     )
-                                    for tma_qs_d0 in _cutlass.range_constexpr(2):
+                                    for tma_qs0 in _cutlass.range_constexpr(2):
                                         pipe_qdok.producer_acquire(tma_qdok_prod)
-                                        tma_bar_domn_d = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                                        tma_bar_domn = pipe_qdok.producer_get_barrier(tma_qdok_prod)
                                         _cute.copy(
                                             tma_atom_domn,
-                                            tma_tBgdOmn[None, tma_q_sub0 + _cutlass.Int32(tma_qs_d0)],
+                                            tma_tBgdOmn[None, tma_q_sub0 + _cutlass.Int32(tma_qs0)],
                                             tma_tBsdOmn[None, tma_qdok_prod.index],
-                                            tma_bar_ptr=tma_bar_domn_d,
+                                            tma_bar_ptr=tma_bar_domn,
                                         )
                                         tma_qdok_prod.advance()
 
+                                # 2. Lookahead Q_k[next] for ST[next]
+                                if tma_has_next != _cutlass.Int32(0):
+                                    tma_gQk1 = _cute.local_tile(
+                                        tma_tensor_qk[None, None, tma_q_sl1],
+                                        (self.bm_tile, self.bk),
+                                        (tma_qt1_tma, None),
+                                    )
+                                    tma_tCgQk1 = tma_thr_k.partition_B(tma_gQk1)
+                                    tma_tBsQk1, tma_tBgQk1 = _cpasync.tma_partition(
+                                        tma_atom_qk,
+                                        0,
+                                        _cute.make_layout(1),
+                                        tma_sQdOk_grp,
+                                        _cute.group_modes(tma_tCgQk1, 0, 3),
+                                    )
+                                    for tma_kk1 in _cutlass.range_constexpr(self.num_k_qk):
+                                        pipe_qdok.producer_acquire(tma_qdok_prod)
+                                        tma_bar_qk1 = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                                        _cute.copy(
+                                            tma_atom_qk,
+                                            tma_tBgQk1[None, tma_kk1],
+                                            tma_tBsQk1[None, tma_qdok_prod.index],
+                                            tma_bar_ptr=tma_bar_qk1,
+                                        )
+                                        tma_qdok_prod.advance()
+
+                                # 3. Q_mn[cur] for dK0 + dK1
                                 tma_gQmn_h = tma_tensor_qmn[None, None, tma_q_sl]
-                                for tma_dh_d in _cutlass.range_constexpr(self.num_dk_halves):
-                                    tma_gQmn_dh = _cute.local_tile(tma_gQmn_h, (self.bm_tile, self.bk), (tma_dh_d, None))
+                                for tma_dh in _cutlass.range_constexpr(self.num_dk_halves):
+                                    tma_gQmn_dh = _cute.local_tile(tma_gQmn_h, (self.bm_tile, self.bk), (tma_dh, None))
                                     tma_tCgQmn = tma_thr_mn.partition_B(tma_gQmn_dh)
                                     tma_tBsQmn, tma_tBgQmn = _cpasync.tma_partition(
                                         tma_atom_qmn,
@@ -1453,19 +709,45 @@ if _HAS_CUTLASS_SM100:
                                         tma_sQdOmn_grp,
                                         _cute.group_modes(tma_tCgQmn, 0, 3),
                                     )
-                                    for tma_qs_d1 in _cutlass.range_constexpr(2):
+                                    for tma_qs1 in _cutlass.range_constexpr(2):
                                         pipe_qdok.producer_acquire(tma_qdok_prod)
-                                        tma_bar_qmn_d = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                                        tma_bar_qmn = pipe_qdok.producer_get_barrier(tma_qdok_prod)
                                         _cute.copy(
                                             tma_atom_qmn,
-                                            tma_tBgQmn[None, tma_q_sub0 + _cutlass.Int32(tma_qs_d1)],
+                                            tma_tBgQmn[None, tma_q_sub0 + _cutlass.Int32(tma_qs1)],
                                             tma_tBsQmn[None, tma_qdok_prod.index],
-                                            tma_bar_ptr=tma_bar_qmn_d,
+                                            tma_bar_ptr=tma_bar_qmn,
+                                        )
+                                        tma_qdok_prod.advance()
+
+                                # 4. Lookahead dO_k[next] for dPT[next]
+                                if tma_has_next != _cutlass.Int32(0):
+                                    tma_gdOk1 = _cute.local_tile(
+                                        tma_tensor_dok[None, None, tma_q_sl1],
+                                        (self.bm_tile, self.bk),
+                                        (tma_qt1_tma, None),
+                                    )
+                                    tma_tCgdOk1 = tma_thr_k.partition_B(tma_gdOk1)
+                                    tma_tBsdOk1, tma_tBgdOk1 = _cpasync.tma_partition(
+                                        tma_atom_dok,
+                                        0,
+                                        _cute.make_layout(1),
+                                        tma_sQdOk_grp,
+                                        _cute.group_modes(tma_tCgdOk1, 0, 3),
+                                    )
+                                    for tma_kv1 in _cutlass.range_constexpr(self.num_k_v):
+                                        pipe_qdok.producer_acquire(tma_qdok_prod)
+                                        tma_bar_dok1 = pipe_qdok.producer_get_barrier(tma_qdok_prod)
+                                        _cute.copy(
+                                            tma_atom_dok,
+                                            tma_tBgdOk1[None, tma_kv1],
+                                            tma_tBsdOk1[None, tma_qdok_prod.index],
+                                            tma_bar_ptr=tma_bar_dok1,
                                         )
                                         tma_qdok_prod.advance()
 
                 elif warp_idx == _cutlass.Int32(self.mma_warp_id):
-                    if is_leader_cta & (num_qp_run > _cutlass.Int32(0)):
+                    if is_leader_cta & (total_iters > _cutlass.Int32(0)):
                         mma_kv_cons = _cu_pipe.make_pipeline_state(
                             _cu_pipe.PipelineUserType.Consumer, self.num_k_qk + self.num_k_v
                         )
@@ -1475,82 +757,213 @@ if _HAS_CUTLASS_SM100:
                         mma_st_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
                         mma_dpt_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
                         mma_dv_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
+                        mma_dv1_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
                         mma_dk_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
                         mma_ptdst_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
+                        mma_sdst_prod = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Producer, 1)
 
                         mma_tCrK = tiled_mma_k_zero.make_fragment_A(sK)
                         mma_tCrV = tiled_mma_k_zero.make_fragment_A(sV)
                         mma_tCrQdOk = tiled_mma_k_zero.make_fragment_B(sQdOk)
                         mma_tCrPT = tiled_mma_mn_zero.make_fragment_A(sPT)
-                        mma_tCrdST = tiled_mma_mn_zero.make_fragment_A(sdST)
+                        mma_tCrdST = mma_tCrPT
                         mma_tCrQdOmn = tiled_mma_mn_zero.make_fragment_B(sQdOmn)
                         mma_num_k_blocks = _cute.size(mma_tCrK, mode=[2])
 
                         mma_tCt_st = tCt_acc_staged[None, None, None, 0]
                         mma_tCt_dpt = tCt_acc_staged[None, None, None, 1]
-                        mma_tCt_dv0 = tCt_acc_staged[None, None, None, 0]
-                        mma_tCt_dv1 = tCt_acc_staged[None, None, None, 1]
 
                         for _mma_s in _cutlass.range_constexpr(self.num_k_qk + self.num_k_v):
                             pipe_kv.consumer_wait(mma_kv_cons)
                             mma_kv_cons.advance()
 
                         pipe_dk.producer_acquire(mma_dk_prod)
-                        mma_active_idx = _cutlass.Int32(0)
+                        pipe_dv.producer_acquire(mma_dv_prod)
+                        pipe_dv1.producer_acquire(mma_dv1_prod)
 
-                        for mma_q_step in _cutlass.range(0, num_qp_run):
-                            mma_qp = _cutlass.Int32(self.num_qp_total - 1) - mma_q_step
-                            mma_qb0 = mma_qp << _cutlass.Int32(1)
-                            mma_qb1 = mma_qb0 + _cutlass.Int32(1)
-                            mma_act = _cutlass.Int32(0)
-                            if mBlockHasMask[bi, kx0, mma_qb0] != _cutlass.Int32(0):
-                                mma_act = _cutlass.Int32(1)
-                            if mma_qb1 < num_qb_i32:
-                                if mBlockHasMask[bi, kx0, mma_qb1] != _cutlass.Int32(0):
-                                    mma_act = _cutlass.Int32(1)
-                            if kx1 < tiles_i32:
-                                if mBlockHasMask[bi, kx1, mma_qb0] != _cutlass.Int32(0):
-                                    mma_act = _cutlass.Int32(1)
-                                if mma_qb1 < num_qb_i32:
-                                    if mBlockHasMask[bi, kx1, mma_qb1] != _cutlass.Int32(0):
-                                        mma_act = _cutlass.Int32(1)
+                        # Prologue: ST[0] -> Stage 0, dPT[0] -> Stage 1
+                        pipe_st.producer_acquire(mma_st_prod)
+                        for mma_kk0 in _cutlass.range_constexpr(self.num_k_qk):
+                            pipe_qdok.consumer_wait(mma_qdok_cons)
+                            mma_tCrK_0 = mma_tCrK[None, None, None, mma_kk0]
+                            mma_tCrQk_0 = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
+                            if _cutlass.const_expr(mma_kk0 == 0):
+                                _cute.gemm(
+                                    tiled_mma_k_zero,
+                                    mma_tCt_st,
+                                    mma_tCrK_0[None, None, 0],
+                                    mma_tCrQk_0[None, None, 0],
+                                    mma_tCt_st,
+                                )
+                                for mma_ki0a in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                    _cute.gemm(
+                                        tiled_mma_k_acc,
+                                        mma_tCt_st,
+                                        mma_tCrK_0[None, None, mma_ki0a],
+                                        mma_tCrQk_0[None, None, mma_ki0a],
+                                        mma_tCt_st,
+                                    )
+                            else:
+                                for mma_ki0b in _cutlass.range_constexpr(mma_num_k_blocks):
+                                    _cute.gemm(
+                                        tiled_mma_k_acc,
+                                        mma_tCt_st,
+                                        mma_tCrK_0[None, None, mma_ki0b],
+                                        mma_tCrQk_0[None, None, mma_ki0b],
+                                        mma_tCt_st,
+                                    )
+                            pipe_qdok.consumer_release(mma_qdok_cons)
+                            mma_qdok_cons.advance()
+                        pipe_st.producer_commit(mma_st_prod)
+                        mma_st_prod.advance()
 
-                            mma_g_run = _cutlass.Int32(0)
-                            if mma_act != _cutlass.Int32(0):
-                                mma_g_run = _cutlass.Int32(self.g_sub)
+                        pipe_dpt.producer_acquire(mma_dpt_prod)
+                        for mma_kv0 in _cutlass.range_constexpr(self.num_k_v):
+                            pipe_qdok.consumer_wait(mma_qdok_cons)
+                            mma_tCrV_0 = mma_tCrV[None, None, None, mma_kv0]
+                            mma_tCrdOk_0 = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
+                            if _cutlass.const_expr(mma_kv0 == 0):
+                                _cute.gemm(
+                                    tiled_mma_k_zero,
+                                    mma_tCt_dpt,
+                                    mma_tCrV_0[None, None, 0],
+                                    mma_tCrdOk_0[None, None, 0],
+                                    mma_tCt_dpt,
+                                )
+                                for mma_ki0c in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                    _cute.gemm(
+                                        tiled_mma_k_acc,
+                                        mma_tCt_dpt,
+                                        mma_tCrV_0[None, None, mma_ki0c],
+                                        mma_tCrdOk_0[None, None, mma_ki0c],
+                                        mma_tCt_dpt,
+                                    )
+                            else:
+                                for mma_ki0d in _cutlass.range_constexpr(mma_num_k_blocks):
+                                    _cute.gemm(
+                                        tiled_mma_k_acc,
+                                        mma_tCt_dpt,
+                                        mma_tCrV_0[None, None, mma_ki0d],
+                                        mma_tCrdOk_0[None, None, mma_ki0d],
+                                        mma_tCt_dpt,
+                                    )
+                            pipe_qdok.consumer_release(mma_qdok_cons)
+                            mma_qdok_cons.advance()
+                        pipe_dpt.producer_commit(mma_dpt_prod)
+                        mma_dpt_prod.advance()
 
-                            for _mma_g in _cutlass.range(0, mma_g_run):
+                        for mma_idx in _cutlass.range(0, total_iters):
+                            _mw_qsa_pfull(pt_full_u32, _cutlass.Uint32(mma_idx & _cutlass.Int32(1)))
+                            pipe_ptdst_done.producer_acquire(mma_ptdst_prod)
+
+                            # GEMM 3a: dV0[idx] -> Stage 0, commit pipe_dv IMMEDIATELY for WG2!
+                            for mma_qs_v0 in _cutlass.range_constexpr(2):
+                                pipe_qdok.consumer_wait(mma_qdok_cons)
+                                mma_tCrPT_v0 = mma_tCrPT[None, None, None, mma_qs_v0]
+                                mma_tCrdOmn_v0 = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
+                                if _cutlass.const_expr(mma_qs_v0 == 0):
+                                    _cute.gemm(
+                                        tiled_mma_mn_zero,
+                                        mma_tCt_st,
+                                        mma_tCrPT_v0[None, None, 0],
+                                        mma_tCrdOmn_v0[None, None, 0],
+                                        mma_tCt_st,
+                                    )
+                                    for mma_ki_v0a in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                        _cute.gemm(
+                                            tiled_mma_mn_acc,
+                                            mma_tCt_st,
+                                            mma_tCrPT_v0[None, None, mma_ki_v0a],
+                                            mma_tCrdOmn_v0[None, None, mma_ki_v0a],
+                                            mma_tCt_st,
+                                        )
+                                else:
+                                    for mma_ki_v0b in _cutlass.range_constexpr(mma_num_k_blocks):
+                                        _cute.gemm(
+                                            tiled_mma_mn_acc,
+                                            mma_tCt_st,
+                                            mma_tCrPT_v0[None, None, mma_ki_v0b],
+                                            mma_tCrdOmn_v0[None, None, mma_ki_v0b],
+                                            mma_tCt_st,
+                                        )
+                                pipe_qdok.consumer_release(mma_qdok_cons)
+                                mma_qdok_cons.advance()
+                            pipe_dv.producer_commit(mma_dv_prod)
+                            mma_dv_prod.advance()
+
+                            # Stage 1 released early by WG0+WG1 right after Ld32x32b.x32 of dPT[idx] (0c wait!)
+                            pipe_dpt.producer_acquire(mma_dpt_prod)
+
+                            # GEMM 3b: dV1[idx] -> Stage 1, commit pipe_dv1 for WG0+WG1 (drains during ST[idx+1]!)
+                            for mma_qs_v1 in _cutlass.range_constexpr(2):
+                                pipe_qdok.consumer_wait(mma_qdok_cons)
+                                mma_tCrPT_v1 = mma_tCrPT[None, None, None, mma_qs_v1]
+                                mma_tCrdOmn_v1 = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
+                                if _cutlass.const_expr(mma_qs_v1 == 0):
+                                    _cute.gemm(
+                                        tiled_mma_mn_zero,
+                                        mma_tCt_dpt,
+                                        mma_tCrPT_v1[None, None, 0],
+                                        mma_tCrdOmn_v1[None, None, 0],
+                                        mma_tCt_dpt,
+                                    )
+                                    for mma_ki_v1a in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                        _cute.gemm(
+                                            tiled_mma_mn_acc,
+                                            mma_tCt_dpt,
+                                            mma_tCrPT_v1[None, None, mma_ki_v1a],
+                                            mma_tCrdOmn_v1[None, None, mma_ki_v1a],
+                                            mma_tCt_dpt,
+                                        )
+                                else:
+                                    for mma_ki_v1b in _cutlass.range_constexpr(mma_num_k_blocks):
+                                        _cute.gemm(
+                                            tiled_mma_mn_acc,
+                                            mma_tCt_dpt,
+                                            mma_tCrPT_v1[None, None, mma_ki_v1b],
+                                            mma_tCrdOmn_v1[None, None, mma_ki_v1b],
+                                            mma_tCt_dpt,
+                                        )
+                                pipe_qdok.consumer_release(mma_qdok_cons)
+                                mma_qdok_cons.advance()
+                            pipe_dv1.producer_commit(mma_dv1_prod)
+                            mma_dv1_prod.advance()
+
+                            # sP is now 100% FREE for WG0+WG1 to overwrite in-place with packed dS[idx] during ST[idx+1]!
+                            pipe_ptdst_done.producer_commit(mma_ptdst_prod)
+                            mma_ptdst_prod.advance()
+
+                            # LOOKAHEAD GEMM 1: ST[idx+1] -> Stage 0 (WG2 drained dV0 during dV1 -> 0c wait!)
+                            if mma_idx + _cutlass.Int32(1) < total_iters:
                                 pipe_dv.producer_acquire(mma_dv_prod)
-
-                                # GEMM 1: ST = K @ Q^T -> stage 0
                                 pipe_st.producer_acquire(mma_st_prod)
-                                for mma_kk in _cutlass.range_constexpr(self.num_k_qk):
+                                for mma_kk_n in _cutlass.range_constexpr(self.num_k_qk):
                                     pipe_qdok.consumer_wait(mma_qdok_cons)
-                                    mma_tCrK_d = mma_tCrK[None, None, None, mma_kk]
-                                    mma_tCrQk_d = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
-                                    if _cutlass.const_expr(mma_kk == 0):
+                                    mma_tCrK_n = mma_tCrK[None, None, None, mma_kk_n]
+                                    mma_tCrQk_n = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
+                                    if _cutlass.const_expr(mma_kk_n == 0):
                                         _cute.gemm(
                                             tiled_mma_k_zero,
                                             mma_tCt_st,
-                                            mma_tCrK_d[None, None, 0],
-                                            mma_tCrQk_d[None, None, 0],
+                                            mma_tCrK_n[None, None, 0],
+                                            mma_tCrQk_n[None, None, 0],
                                             mma_tCt_st,
                                         )
-                                        for mma_ki_s0 in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                        for mma_ki_na in _cutlass.range_constexpr(1, mma_num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_k_acc,
                                                 mma_tCt_st,
-                                                mma_tCrK_d[None, None, mma_ki_s0],
-                                                mma_tCrQk_d[None, None, mma_ki_s0],
+                                                mma_tCrK_n[None, None, mma_ki_na],
+                                                mma_tCrQk_n[None, None, mma_ki_na],
                                                 mma_tCt_st,
                                             )
                                     else:
-                                        for mma_ki_s1 in _cutlass.range_constexpr(mma_num_k_blocks):
+                                        for mma_ki_nb in _cutlass.range_constexpr(mma_num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_k_acc,
                                                 mma_tCt_st,
-                                                mma_tCrK_d[None, None, mma_ki_s1],
-                                                mma_tCrQk_d[None, None, mma_ki_s1],
+                                                mma_tCrK_n[None, None, mma_ki_nb],
+                                                mma_tCrQk_n[None, None, mma_ki_nb],
                                                 mma_tCt_st,
                                             )
                                     pipe_qdok.consumer_release(mma_qdok_cons)
@@ -1558,35 +971,78 @@ if _HAS_CUTLASS_SM100:
                                 pipe_st.producer_commit(mma_st_prod)
                                 mma_st_prod.advance()
 
-                                # GEMM 2: dPT = V @ dO^T -> stage 1 (overlaps WG0+WG1 Step A exp2!)
-                                pipe_dpt.producer_acquire(mma_dpt_prod)
-                                for mma_kv in _cutlass.range_constexpr(self.num_k_v):
+                            # Step B Phase 2 finished writing dS[idx] into sP during ST[idx+1] (~1,300c ago -> 0c wait!)
+                            _mw_qsa_dstfull(dst_full_u32, _cutlass.Uint32(mma_idx & _cutlass.Int32(1)))
+
+                            # GEMM 4: dK0/dK1[idx] += dST[idx] @ Q[idx] -> persistent stages 2 & 3
+                            pipe_sdst_done.producer_acquire(mma_sdst_prod)
+                            for mma_dh in _cutlass.range_constexpr(self.num_dk_halves):
+                                mma_tCt_dk_d = tCt_acc_staged[None, None, None, _cutlass.Int32(2 + mma_dh)]
+                                for mma_qs_k in _cutlass.range_constexpr(2):
                                     pipe_qdok.consumer_wait(mma_qdok_cons)
-                                    mma_tCrV_d = mma_tCrV[None, None, None, mma_kv]
-                                    mma_tCrdOk_d = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
-                                    if _cutlass.const_expr(mma_kv == 0):
+                                    mma_tCrdST_d = mma_tCrdST[None, None, None, mma_qs_k]
+                                    mma_tCrQmn_d = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
+                                    if (mma_idx == _cutlass.Int32(0)) & _cutlass.const_expr(mma_qs_k == 0):
+                                        _cute.gemm(
+                                            tiled_mma_mn_zero,
+                                            mma_tCt_dk_d,
+                                            mma_tCrdST_d[None, None, 0],
+                                            mma_tCrQmn_d[None, None, 0],
+                                            mma_tCt_dk_d,
+                                        )
+                                        for mma_ki_k0 in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                            _cute.gemm(
+                                                tiled_mma_mn_acc,
+                                                mma_tCt_dk_d,
+                                                mma_tCrdST_d[None, None, mma_ki_k0],
+                                                mma_tCrQmn_d[None, None, mma_ki_k0],
+                                                mma_tCt_dk_d,
+                                            )
+                                    else:
+                                        for mma_ki_k1 in _cutlass.range_constexpr(mma_num_k_blocks):
+                                            _cute.gemm(
+                                                tiled_mma_mn_acc,
+                                                mma_tCt_dk_d,
+                                                mma_tCrdST_d[None, None, mma_ki_k1],
+                                                mma_tCrQmn_d[None, None, mma_ki_k1],
+                                                mma_tCt_dk_d,
+                                            )
+                                    pipe_qdok.consumer_release(mma_qdok_cons)
+                                    mma_qdok_cons.advance()
+                            pipe_sdst_done.producer_commit(mma_sdst_prod)
+                            mma_sdst_prod.advance()
+
+                            # LOOKAHEAD GEMM 2: dPT[idx+1] -> Stage 1 (pipe_dpt already acquired before dV1;
+                            # WG0+WG1 finished draining dV1 ~2,600c ago -> 0c wait!)
+                            if mma_idx + _cutlass.Int32(1) < total_iters:
+                                pipe_dv1.producer_acquire(mma_dv1_prod)
+                                for mma_kv_n in _cutlass.range_constexpr(self.num_k_v):
+                                    pipe_qdok.consumer_wait(mma_qdok_cons)
+                                    mma_tCrV_n = mma_tCrV[None, None, None, mma_kv_n]
+                                    mma_tCrdOk_n = mma_tCrQdOk[None, None, None, mma_qdok_cons.index]
+                                    if _cutlass.const_expr(mma_kv_n == 0):
                                         _cute.gemm(
                                             tiled_mma_k_zero,
                                             mma_tCt_dpt,
-                                            mma_tCrV_d[None, None, 0],
-                                            mma_tCrdOk_d[None, None, 0],
+                                            mma_tCrV_n[None, None, 0],
+                                            mma_tCrdOk_n[None, None, 0],
                                             mma_tCt_dpt,
                                         )
-                                        for mma_ki_p0 in _cutlass.range_constexpr(1, mma_num_k_blocks):
+                                        for mma_ki_nc in _cutlass.range_constexpr(1, mma_num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_k_acc,
                                                 mma_tCt_dpt,
-                                                mma_tCrV_d[None, None, mma_ki_p0],
-                                                mma_tCrdOk_d[None, None, mma_ki_p0],
+                                                mma_tCrV_n[None, None, mma_ki_nc],
+                                                mma_tCrdOk_n[None, None, mma_ki_nc],
                                                 mma_tCt_dpt,
                                             )
                                     else:
-                                        for mma_ki_p1 in _cutlass.range_constexpr(mma_num_k_blocks):
+                                        for mma_ki_nd in _cutlass.range_constexpr(mma_num_k_blocks):
                                             _cute.gemm(
                                                 tiled_mma_k_acc,
                                                 mma_tCt_dpt,
-                                                mma_tCrV_d[None, None, mma_ki_p1],
-                                                mma_tCrdOk_d[None, None, mma_ki_p1],
+                                                mma_tCrV_n[None, None, mma_ki_nd],
+                                                mma_tCrdOk_n[None, None, mma_ki_nd],
                                                 mma_tCt_dpt,
                                             )
                                     pipe_qdok.consumer_release(mma_qdok_cons)
@@ -1594,975 +1050,1018 @@ if _HAS_CUTLASS_SM100:
                                 pipe_dpt.producer_commit(mma_dpt_prod)
                                 mma_dpt_prod.advance()
 
-                                # Wait for sPT ready -> start dV0 (stage 0) in parallel with Step B (dPT->sdST)!
-                                _mw_qsa_pfull(pt_full_u32, _cutlass.Uint32(mma_active_idx & _cutlass.Int32(1)))
-                                pipe_ptdst_done.producer_acquire(mma_ptdst_prod)
-
-                                # GEMM 3a: dV0 -> stage 0
-                                for mma_qs_v0 in _cutlass.range_constexpr(2):
-                                    pipe_qdok.consumer_wait(mma_qdok_cons)
-                                    mma_tCrPT_v0 = mma_tCrPT[None, None, None, mma_qs_v0]
-                                    mma_tCrdOmn_v0 = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
-                                    if _cutlass.const_expr(mma_qs_v0 == 0):
-                                        _cute.gemm(
-                                            tiled_mma_mn_zero,
-                                            mma_tCt_dv0,
-                                            mma_tCrPT_v0[None, None, 0],
-                                            mma_tCrdOmn_v0[None, None, 0],
-                                            mma_tCt_dv0,
-                                        )
-                                        for mma_ki_v0a in _cutlass.range_constexpr(1, mma_num_k_blocks):
-                                            _cute.gemm(
-                                                tiled_mma_mn_acc,
-                                                mma_tCt_dv0,
-                                                mma_tCrPT_v0[None, None, mma_ki_v0a],
-                                                mma_tCrdOmn_v0[None, None, mma_ki_v0a],
-                                                mma_tCt_dv0,
-                                            )
-                                    else:
-                                        for mma_ki_v0b in _cutlass.range_constexpr(mma_num_k_blocks):
-                                            _cute.gemm(
-                                                tiled_mma_mn_acc,
-                                                mma_tCt_dv0,
-                                                mma_tCrPT_v0[None, None, mma_ki_v0b],
-                                                mma_tCrdOmn_v0[None, None, mma_ki_v0b],
-                                                mma_tCt_dv0,
-                                            )
-                                    pipe_qdok.consumer_release(mma_qdok_cons)
-                                    mma_qdok_cons.advance()
-
-                                # Step B done -> stage 1 (dPT) released and sdST visible!
-                                _mw_qsa_dstfull(dst_full_u32, _cutlass.Uint32(mma_active_idx & _cutlass.Int32(1)))
-
-                                # GEMM 3b: dV1 -> stage 1, then wake WG1 & WG2 immediately!
-                                for mma_qs_v1 in _cutlass.range_constexpr(2):
-                                    pipe_qdok.consumer_wait(mma_qdok_cons)
-                                    mma_tCrPT_v1 = mma_tCrPT[None, None, None, mma_qs_v1]
-                                    mma_tCrdOmn_v1 = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
-                                    if _cutlass.const_expr(mma_qs_v1 == 0):
-                                        _cute.gemm(
-                                            tiled_mma_mn_zero,
-                                            mma_tCt_dv1,
-                                            mma_tCrPT_v1[None, None, 0],
-                                            mma_tCrdOmn_v1[None, None, 0],
-                                            mma_tCt_dv1,
-                                        )
-                                        for mma_ki_v1a in _cutlass.range_constexpr(1, mma_num_k_blocks):
-                                            _cute.gemm(
-                                                tiled_mma_mn_acc,
-                                                mma_tCt_dv1,
-                                                mma_tCrPT_v1[None, None, mma_ki_v1a],
-                                                mma_tCrdOmn_v1[None, None, mma_ki_v1a],
-                                                mma_tCt_dv1,
-                                            )
-                                    else:
-                                        for mma_ki_v1b in _cutlass.range_constexpr(mma_num_k_blocks):
-                                            _cute.gemm(
-                                                tiled_mma_mn_acc,
-                                                mma_tCt_dv1,
-                                                mma_tCrPT_v1[None, None, mma_ki_v1b],
-                                                mma_tCrdOmn_v1[None, None, mma_ki_v1b],
-                                                mma_tCt_dv1,
-                                            )
-                                    pipe_qdok.consumer_release(mma_qdok_cons)
-                                    mma_qdok_cons.advance()
-                                pipe_dv.producer_commit(mma_dv_prod)
-                                mma_dv_prod.advance()
-
-                                # GEMM 4: dK0/dK1 += dST @ Q -> persistent stages 2 & 3 (overlaps dV drain!)
-                                for mma_dh in _cutlass.range_constexpr(self.num_dk_halves):
-                                    mma_tCt_dk_d = tCt_acc_staged[None, None, None, _cutlass.Int32(2 + mma_dh)]
-                                    for mma_qs_k in _cutlass.range_constexpr(2):
-                                        pipe_qdok.consumer_wait(mma_qdok_cons)
-                                        mma_tCrdST_d = mma_tCrdST[None, None, None, mma_qs_k]
-                                        mma_tCrQmn_d = mma_tCrQdOmn[None, None, None, mma_qdok_cons.index]
-                                        if (mma_active_idx == _cutlass.Int32(0)) & _cutlass.const_expr(mma_qs_k == 0):
-                                            _cute.gemm(
-                                                tiled_mma_mn_zero,
-                                                mma_tCt_dk_d,
-                                                mma_tCrdST_d[None, None, 0],
-                                                mma_tCrQmn_d[None, None, 0],
-                                                mma_tCt_dk_d,
-                                            )
-                                            for mma_ki_k0 in _cutlass.range_constexpr(1, mma_num_k_blocks):
-                                                _cute.gemm(
-                                                    tiled_mma_mn_acc,
-                                                    mma_tCt_dk_d,
-                                                    mma_tCrdST_d[None, None, mma_ki_k0],
-                                                    mma_tCrQmn_d[None, None, mma_ki_k0],
-                                                    mma_tCt_dk_d,
-                                                )
-                                        else:
-                                            for mma_ki_k1 in _cutlass.range_constexpr(mma_num_k_blocks):
-                                                _cute.gemm(
-                                                    tiled_mma_mn_acc,
-                                                    mma_tCt_dk_d,
-                                                    mma_tCrdST_d[None, None, mma_ki_k1],
-                                                    mma_tCrQmn_d[None, None, mma_ki_k1],
-                                                    mma_tCt_dk_d,
-                                                )
-                                        pipe_qdok.consumer_release(mma_qdok_cons)
-                                        mma_qdok_cons.advance()
-
-                                pipe_ptdst_done.producer_commit(mma_ptdst_prod)
-                                mma_ptdst_prod.advance()
-                                mma_active_idx = mma_active_idx + _cutlass.Int32(1)
-
                         pipe_dk.producer_commit(mma_dk_prod)
                         mma_dk_prod.advance()
 
-            elif warp_idx < _cutlass.Int32(4):
-                # ---- WG0: Q-cols 0..63 (qb0) Sparse Softmax/dS + FP32 dK Epilogue ----
-                if _cutlass.const_expr(_REG_DEC is not None):
-                    _REG_DEC(self.reg_wg0)
-
-                w0_tidx = tidx
-                w0_st_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w0_dpt_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w0_dk_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w0_ptdst_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-
-                w0_sample = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
-                w0_sub16 = _cute.local_tile(w0_sample, (self.bn_cta, 16), (0, 0))
-                w0_atom_t2r = _cute.make_copy_atom(
-                    _tcgen05.Ld32x32bOp(repeat=_tcgen05.Repetition.x16, pack=_tcgen05.Pack.NONE),
-                    _cutlass.Float32,
-                )
-                w0_tiled_t2r = _tcgen05.make_tmem_copy(w0_atom_t2r, w0_sub16)
-                w0_thr_t2r = w0_tiled_t2r.get_slice(w0_tidx)
-                w0_c_sub16 = _cute.make_identity_tensor((self.bn_cta, 16))
-                w0_tDc = w0_thr_t2r.partition_D(w0_c_sub16)
-                w0_row_loc = w0_tDc[0][0]
-                w0_tDr_tmp = _cute.make_rmem_tensor(w0_tDc.shape, _cutlass.Float32)
-
-                w0_sPT_base = _cutlass.Uint32(sPT.iterator.toint())
-                w0_sdST_base = _cutlass.Uint32(sdST.iterator.toint())
-                w0_sPT_row = w0_sPT_base + _cutlass.Uint32(w0_row_loc) * _cutlass.Uint32(128)
-                w0_sdST_row = w0_sdST_base + _cutlass.Uint32(w0_row_loc) * _cutlass.Uint32(128)
-                w0_sPT_sw = (w0_sPT_row >> _cutlass.Uint32(7)) & _cutlass.Uint32(7)
-                w0_sdST_sw = (w0_sdST_row >> _cutlass.Uint32(7)) & _cutlass.Uint32(7)
-
-                w0_my_k = my_k_base + w0_row_loc
-                w0_scale_l2 = _cutlass.Float32(self.scale_log2e)
-                w0_seq_q = _cutlass.Int32(self.q_len)
-                w0_seq_k = _cutlass.Int32(self.kv_len)
-                w0_lane_id = w0_tidx & _cutlass.Int32(31)
-
-                # Loop-invariant row-level validity & warp-aligned MaskLo/MaskHi selector
-                w0_use_hi_mask = w0_row_loc >> _cutlass.Int32(6)
-                w0_is_hi_word = (w0_row_loc >> _cutlass.Int32(5)) & _cutlass.Int32(1)
-                w0_my_k_safe = w0_my_k
-                if w0_my_k_safe >= w0_seq_k:
-                    w0_my_k_safe = _cutlass.Int32(0)
-                w0_row_ok = w0_my_k < w0_seq_k
-                if _cutlass.const_expr(self.has_key_valid):
-                    w0_row_ok = w0_row_ok & (mKeyValid[bz, w0_my_k_safe] != _cutlass.Int32(0))
-                w0_my_kv_seg = _cutlass.Int32(0)
-                if _cutlass.const_expr(self.has_segments):
-                    w0_my_kv_seg = mKVSeg[bz, w0_my_k_safe]
-                    w0_row_ok = w0_row_ok & (w0_my_kv_seg >= _cutlass.Int32(0))
-                w0_my_kv_pos = _cutlass.Int32(0)
-                if _cutlass.const_expr(self.need_kv_pos):
-                    w0_my_kv_pos = mKVPos[bz, w0_my_k_safe]
-                w0_bit_mask = _cutlass.Uint32(0)
-                if w0_row_ok:
-                    w0_bit_mask = _bit_mask_u32(w0_row_loc & _cutlass.Int32(31))
-
-                w0_tCt_st_2d = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
-                w0_tCt_dpt_2d = tCt_acc_staged[None, None, None, 1][(None, None), 0, 0]
-                w0_active_cnt = _cutlass.Int32(0)
-
-                for w0_q_step in _cutlass.range(0, num_qp_run):
-                    w0_qp = _cutlass.Int32(self.num_qp_total - 1) - w0_q_step
-                    w0_qb0 = w0_qp << _cutlass.Int32(1)
-                    w0_qb1 = w0_qb0 + _cutlass.Int32(1)
-                    w0_act = _cutlass.Int32(0)
-                    if mBlockHasMask[bi, kx0, w0_qb0] != _cutlass.Int32(0):
-                        w0_act = _cutlass.Int32(1)
-                    if w0_qb1 < num_qb_i32:
-                        if mBlockHasMask[bi, kx0, w0_qb1] != _cutlass.Int32(0):
-                            w0_act = _cutlass.Int32(1)
-                    if kx1 < tiles_i32:
-                        if mBlockHasMask[bi, kx1, w0_qb0] != _cutlass.Int32(0):
-                            w0_act = _cutlass.Int32(1)
-                        if w0_qb1 < num_qb_i32:
-                            if mBlockHasMask[bi, kx1, w0_qb1] != _cutlass.Int32(0):
-                                w0_act = _cutlass.Int32(1)
-
-                    w0_g_run = _cutlass.Int32(0)
-                    w0_m_lo_qp = _cutlass.Uint32(0)
-                    w0_m_hi_qp = _cutlass.Uint32(0)
-                    w0_qseg_lo = _cutlass.Int32(-1)
-                    w0_qseg_hi = _cutlass.Int32(-1)
-                    w0_qpos_lo = _cutlass.Int32(-1)
-                    w0_qpos_hi = _cutlass.Int32(-1)
-                    w0_q_base = w0_qp * _cutlass.Int32(self.bm_tile)
-                    w0_qi_lo = w0_q_base + w0_lane_id
-                    w0_qi_hi = w0_qi_lo + _cutlass.Int32(32)
-                    w0_qr_lo = bz * w0_seq_q + w0_qi_lo
-                    w0_qr_hi = bz * w0_seq_q + w0_qi_hi
-
-                    if w0_act != _cutlass.Int32(0):
-                        w0_g_run = _cutlass.Int32(self.g_sub)
-                        # Hoist MaskLo/MaskHi & QSeg/QPos loads ONCE across all G_SUB query heads!
-                        if (w0_qi_lo < w0_seq_q) & (my_kx < tiles_i32):
-                            w0_qok_lo = _cutlass.Int32(1)
-                            if _cutlass.const_expr(self.has_segments):
-                                w0_qseg_lo = mQSeg[w0_qr_lo]
-                                if w0_qseg_lo < _cutlass.Int32(0):
-                                    w0_qok_lo = _cutlass.Int32(0)
-                            if _cutlass.const_expr(self.need_kv_pos):
-                                w0_qpos_lo = mQPos[w0_qr_lo]
-                            if w0_qok_lo != _cutlass.Int32(0):
-                                w0_raw64_lo = _cutlass.Int64(0)
-                                if w0_use_hi_mask != _cutlass.Int32(0):
-                                    w0_raw64_lo = mMaskHi[bi, my_kx_safe, w0_qi_lo]
-                                else:
-                                    w0_raw64_lo = mMaskLo[bi, my_kx_safe, w0_qi_lo]
-                                w0_m_lo_qp = _i64_select_u32(w0_raw64_lo, w0_is_hi_word)
-                        if (w0_qi_hi < w0_seq_q) & (my_kx < tiles_i32):
-                            w0_qok_hi = _cutlass.Int32(1)
-                            if _cutlass.const_expr(self.has_segments):
-                                w0_qseg_hi = mQSeg[w0_qr_hi]
-                                if w0_qseg_hi < _cutlass.Int32(0):
-                                    w0_qok_hi = _cutlass.Int32(0)
-                            if _cutlass.const_expr(self.need_kv_pos):
-                                w0_qpos_hi = mQPos[w0_qr_hi]
-                            if w0_qok_hi != _cutlass.Int32(0):
-                                w0_raw64_hi = _cutlass.Int64(0)
-                                if w0_use_hi_mask != _cutlass.Int32(0):
-                                    w0_raw64_hi = mMaskHi[bi, my_kx_safe, w0_qi_hi]
-                                else:
-                                    w0_raw64_hi = mMaskLo[bi, my_kx_safe, w0_qi_hi]
-                                w0_m_hi_qp = _i64_select_u32(w0_raw64_hi, w0_is_hi_word)
-
-                    for w0_g_loc in _cutlass.range(0, w0_g_run):
-                        w0_by = g_base + w0_g_loc
-
-                        # Pure-register LSE/Delta load (cols 0..63, base-2 LSE <= -1e29 masks row)
-                        w0_neg_l_lo = _cutlass.Float32(0.0)
-                        w0_d_lo = _cutlass.Float32(0.0)
-                        w0_m_lo = _cutlass.Uint32(0)
-                        if w0_qi_lo < w0_seq_q:
-                            w0_lr_lo = mLSE[w0_qr_lo, w0_by]
-                            if w0_lr_lo > _cutlass.Float32(-1.0e29):
-                                w0_neg_l_lo = _cutlass.Float32(0.0) - w0_lr_lo
-                                w0_d_lo = mDelta[w0_qr_lo, w0_by]
-                                w0_m_lo = w0_m_lo_qp
-                        w0_neg_l_hi = _cutlass.Float32(0.0)
-                        w0_d_hi = _cutlass.Float32(0.0)
-                        w0_m_hi = _cutlass.Uint32(0)
-                        if w0_qi_hi < w0_seq_q:
-                            w0_lr_hi = mLSE[w0_qr_hi, w0_by]
-                            if w0_lr_hi > _cutlass.Float32(-1.0e29):
-                                w0_neg_l_hi = _cutlass.Float32(0.0) - w0_lr_hi
-                                w0_d_hi = mDelta[w0_qr_hi, w0_by]
-                                w0_m_hi = w0_m_hi_qp
-
-                        # Step A (overlaps dPT MMA!): bitmask-gated exp2 -> sPT[0:16KiB]
-                        pipe_st.consumer_wait(w0_st_cons)
-                        if w0_active_cnt >= _cutlass.Int32(1):
-                            pipe_ptdst_done.consumer_wait(w0_ptdst_cons)
-                            pipe_ptdst_done.consumer_release(w0_ptdst_cons)
-                            w0_ptdst_cons.advance()
-
-                        for w0_c16 in _cutlass.range_constexpr(4):
-                            w0_tDt_st = w0_thr_t2r.partition_S(
-                                _cute.local_tile(w0_tCt_st_2d, (self.bn_cta, 16), (0, w0_c16))
-                            )
-                            _cute.copy(w0_tiled_t2r, w0_tDt_st, w0_tDr_tmp)
-                            _cute.arch.fence_view_async_tmem_load()
-
-                            w0_nl_src = (w0_neg_l_lo, w0_neg_l_lo, w0_neg_l_hi, w0_neg_l_hi)[w0_c16]
-                            w0_m_src = (w0_m_lo, w0_m_lo, w0_m_hi, w0_m_hi)[w0_c16]
-                            w0_qs_src = (w0_qseg_lo, w0_qseg_lo, w0_qseg_hi, w0_qseg_hi)[w0_c16]
-                            w0_qp_src = (w0_qpos_lo, w0_qpos_lo, w0_qpos_hi, w0_qpos_hi)[w0_c16]
-                            w0_lane_base = (w0_c16 & 1) * 16
-
-                            for w0_i in _cutlass.range_constexpr(16):
-                                w0_lb = w0_lane_base + w0_i
-                                w0_bm_i = w0_bit_mask
-                                if _cutlass.const_expr(self.has_segments):
-                                    w0_bm_i = _eq_mask_u32(w0_my_kv_seg, _SHFL_I32[w0_lb](w0_qs_src), w0_bm_i)
-                                if _cutlass.const_expr(self.need_kv_pos):
-                                    w0_bm_i = _le_mask_u32(w0_my_kv_pos, _SHFL_I32[w0_lb](w0_qp_src), w0_bm_i)
-                                w0_tDr_tmp[w0_i] = _masked_exp2_f32(
-                                    w0_tDr_tmp[w0_i],
-                                    w0_scale_l2,
-                                    _SHFL_F32[w0_lb](w0_nl_src),
-                                    _SHFL_U32[w0_lb](w0_m_src),
-                                    w0_bm_i,
-                                )
-                            for w0_h8 in _cutlass.range_constexpr(2):
-                                w0_apf = w0_sPT_row + (
-                                    (_cutlass.Uint32(w0_c16 * 2 + w0_h8) ^ w0_sPT_sw) * _cutlass.Uint32(16)
-                                )
-                                w0_b = w0_h8 * 8
-                                if _cutlass.const_expr(self.is_fp16):
-                                    _cvt8_f16_sts128(
-                                        w0_apf,
-                                        w0_tDr_tmp[w0_b + 0],
-                                        w0_tDr_tmp[w0_b + 1],
-                                        w0_tDr_tmp[w0_b + 2],
-                                        w0_tDr_tmp[w0_b + 3],
-                                        w0_tDr_tmp[w0_b + 4],
-                                        w0_tDr_tmp[w0_b + 5],
-                                        w0_tDr_tmp[w0_b + 6],
-                                        w0_tDr_tmp[w0_b + 7],
-                                    )
-                                else:
-                                    _cvt8_bf16_sts128(
-                                        w0_apf,
-                                        w0_tDr_tmp[w0_b + 0],
-                                        w0_tDr_tmp[w0_b + 1],
-                                        w0_tDr_tmp[w0_b + 2],
-                                        w0_tDr_tmp[w0_b + 3],
-                                        w0_tDr_tmp[w0_b + 4],
-                                        w0_tDr_tmp[w0_b + 5],
-                                        w0_tDr_tmp[w0_b + 6],
-                                        w0_tDr_tmp[w0_b + 7],
-                                    )
-
-                        pipe_st.consumer_release(w0_st_cons)
-                        w0_st_cons.advance()
-                        _cute.arch.fence_view_async_shared()
-                        wg0_bar.arrive_and_wait()
-                        if w0_tidx == _cutlass.Int32(0):
-                            if is_leader_cta:
-                                _mbar_arrive_local_release_cta(pt_full_u32)
-                            else:
-                                _mbar_arrive_cta0_release(pt_full_u32)
-
-                        # Step B (100% hidden under dV0 MMA!): fused P*(dPT-Delta) -> sdST[0:16KiB]
-                        pipe_dpt.consumer_wait(w0_dpt_cons)
-                        for w0_c16b in _cutlass.range_constexpr(4):
-                            w0_tDt_dpt = w0_thr_t2r.partition_S(
-                                _cute.local_tile(w0_tCt_dpt_2d, (self.bn_cta, 16), (0, w0_c16b))
-                            )
-                            _cute.copy(w0_tiled_t2r, w0_tDt_dpt, w0_tDr_tmp)
-                            _cute.arch.fence_view_async_tmem_load()
-                            w0_d_src = (w0_d_lo, w0_d_lo, w0_d_hi, w0_d_hi)[w0_c16b]
-                            w0_dbase = (w0_c16b & 1) * 16
-                            for w0_h8b in _cutlass.range_constexpr(2):
-                                w0_c8b = w0_c16b * 2 + w0_h8b
-                                w0_ap_rd = w0_sPT_row + ((_cutlass.Uint32(w0_c8b) ^ w0_sPT_sw) * _cutlass.Uint32(16))
-                                w0_ads_wr = w0_sdST_row + ((_cutlass.Uint32(w0_c8b) ^ w0_sdST_sw) * _cutlass.Uint32(16))
-                                w0_bb = w0_h8b * 8
-                                w0_dl = w0_dbase + w0_bb
-                                if _cutlass.const_expr(self.is_fp16):
-                                    _ds8_f16_from_spt_diff_sts128(
-                                        w0_ap_rd,
-                                        w0_ads_wr,
-                                        w0_tDr_tmp[w0_bb + 0] - _SHFL_F32[w0_dl + 0](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 1] - _SHFL_F32[w0_dl + 1](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 2] - _SHFL_F32[w0_dl + 2](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 3] - _SHFL_F32[w0_dl + 3](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 4] - _SHFL_F32[w0_dl + 4](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 5] - _SHFL_F32[w0_dl + 5](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 6] - _SHFL_F32[w0_dl + 6](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 7] - _SHFL_F32[w0_dl + 7](w0_d_src),
-                                    )
-                                else:
-                                    _ds8_bf16_from_spt_diff_sts128(
-                                        w0_ap_rd,
-                                        w0_ads_wr,
-                                        w0_tDr_tmp[w0_bb + 0] - _SHFL_F32[w0_dl + 0](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 1] - _SHFL_F32[w0_dl + 1](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 2] - _SHFL_F32[w0_dl + 2](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 3] - _SHFL_F32[w0_dl + 3](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 4] - _SHFL_F32[w0_dl + 4](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 5] - _SHFL_F32[w0_dl + 5](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 6] - _SHFL_F32[w0_dl + 6](w0_d_src),
-                                        w0_tDr_tmp[w0_bb + 7] - _SHFL_F32[w0_dl + 7](w0_d_src),
-                                    )
-                        pipe_dpt.consumer_release(w0_dpt_cons)
-                        w0_dpt_cons.advance()
-                        _cute.arch.fence_view_async_shared()
-                        wg0_bar.arrive_and_wait()
-                        if w0_tidx == _cutlass.Int32(0):
-                            if is_leader_cta:
-                                _mbar_arrive_local_release_cta(dst_full_u32)
-                            else:
-                                _mbar_arrive_cta0_release(dst_full_u32)
-                        w0_active_cnt = w0_active_cnt + _cutlass.Int32(1)
-
-                if w0_active_cnt > _cutlass.Int32(0):
-                    pipe_ptdst_done.consumer_wait(w0_ptdst_cons)
-                    pipe_ptdst_done.consumer_release(w0_ptdst_cons)
-                    w0_ptdst_cons.advance()
-
-                # Epilogue: wait for WG1 & WG2 to finish using sPT for dV FP32 store, then store dK FP32!
-                _mw_qsa_epi_dk(epi1_u32, _cutlass.Uint32(0))
-                if num_qp_run > _cutlass.Int32(0):
-                    pipe_dk.consumer_wait(w0_dk_cons)
-
-                w0_r_loc_f = w0_tidx >> _cutlass.Int32(4)
-                w0_c4_vec = w0_tidx & _cutlass.Int32(15)
-                w0_c4_u32 = _cutlass.Uint32(w0_c4_vec)
-                w0_c4_col = w0_c4_vec << _cutlass.Int32(2)
-                w0_my_cnt = _cutlass.Int32(self.kv_len) - my_k_base
-                if w0_my_cnt < _cutlass.Int32(0):
-                    w0_my_cnt = _cutlass.Int32(0)
-                if w0_my_cnt > _cutlass.Int32(self.bn_cta):
-                    w0_my_cnt = _cutlass.Int32(self.bn_cta)
-
-                w0_mdK_base = _cutlass.Int64(mdK_out.iterator.toint())
-                w0_k_head_base = (
-                    _cutlass.Int64(bz) * _cutlass.Int64(self.kv_len * self.num_kv_heads) + _cutlass.Int64(kv_head)
-                ) * _cutlass.Int64(self.dk)
-                w0_k_row_stride = _cutlass.Int64(self.num_kv_heads * self.dk)
-                w0_scale_f = _cutlass.Float32(self.scale_f)
-
-                if w0_active_cnt > _cutlass.Int32(0):
-                    w0_sE_row = w0_sPT_base + _cutlass.Uint32(w0_row_loc) * _cutlass.Uint32(256)
-                    w0_sE_sw = _cutlass.Uint32(w0_row_loc) & _cutlass.Uint32(15)
-                    for w0_dh in _cutlass.range_constexpr(self.num_dk_halves):
-                        w0_tCt_dk_2d = tCt_acc_staged[None, None, None, _cutlass.Int32(2 + w0_dh)][(None, None), 0, 0]
-                        for w0_sub64 in _cutlass.range_constexpr(2):
-                            for w0_q16 in _cutlass.range_constexpr(4):
-                                w0_tDt_dk = w0_thr_t2r.partition_S(
-                                    _cute.local_tile(w0_tCt_dk_2d, (self.bn_cta, 16), (0, w0_sub64 * 4 + w0_q16))
-                                )
-                                _cute.copy(w0_tiled_t2r, w0_tDt_dk, w0_tDr_tmp)
-                                _cute.arch.fence_view_async_tmem_load()
-                                for w0_k4 in _cutlass.range_constexpr(4):
-                                    w0_eaddr = w0_sE_row + (
-                                        (_cutlass.Uint32(w0_q16 * 4 + w0_k4) ^ w0_sE_sw) * _cutlass.Uint32(16)
-                                    )
-                                    w0_eb = w0_k4 * 4
-                                    _st_shared_v4_f32(
-                                        w0_eaddr,
-                                        w0_tDr_tmp[w0_eb + 0] * w0_scale_f,
-                                        w0_tDr_tmp[w0_eb + 1] * w0_scale_f,
-                                        w0_tDr_tmp[w0_eb + 2] * w0_scale_f,
-                                        w0_tDr_tmp[w0_eb + 3] * w0_scale_f,
-                                    )
-                            wg0_bar.arrive_and_wait()
-                            w0_g_col = _cutlass.Int64(w0_dh * 128 + w0_sub64 * 64) + _cutlass.Int64(w0_c4_col)
-                            for w0_rb in _cutlass.range_constexpr(16):
-                                w0_r = _cutlass.Int32(w0_rb * 8) + w0_r_loc_f
-                                if w0_r < w0_my_cnt:
-                                    w0_sw_c4 = w0_c4_u32 ^ (_cutlass.Uint32(w0_r) & _cutlass.Uint32(15))
-                                    w0_s_addr = (
-                                        w0_sPT_base
-                                        + _cutlass.Uint32(w0_r) * _cutlass.Uint32(256)
-                                        + w0_sw_c4 * _cutlass.Uint32(16)
-                                    )
-                                    w0_g_addr = w0_mdK_base + (
-                                        w0_k_head_base + _cutlass.Int64(my_k_base + w0_r) * w0_k_row_stride + w0_g_col
-                                    ) * _cutlass.Int64(4)
-                                    if _cutlass.const_expr(self.use_atomic):
-                                        _lds128_red_add_f32x4(w0_s_addr, w0_g_addr)
-                                    elif _cutlass.const_expr(self.has_tails):
-                                        _lds128_add_stg128_f32x4(w0_s_addr, w0_g_addr)
-                                    else:
-                                        _lds128_stg128(w0_s_addr, w0_g_addr)
-                            wg0_bar.arrive_and_wait()
-                else:
-                    if _cutlass.const_expr((not self.use_atomic) and (not self.has_tails)):
-                        for w0_sub_z in _cutlass.range_constexpr(4):
-                            w0_g_col_z = _cutlass.Int64(w0_sub_z * 64) + _cutlass.Int64(w0_c4_col)
-                            for w0_rb_z in _cutlass.range_constexpr(16):
-                                w0_r_z = _cutlass.Int32(w0_rb_z * 8) + w0_r_loc_f
-                                if w0_r_z < w0_my_cnt:
-                                    _stg128_zero(
-                                        w0_mdK_base
-                                        + (
-                                            w0_k_head_base
-                                            + _cutlass.Int64(my_k_base + w0_r_z) * w0_k_row_stride
-                                            + w0_g_col_z
-                                        )
-                                        * _cutlass.Int64(4)
-                                    )
-
-                if num_qp_run > _cutlass.Int32(0):
-                    pipe_dk.consumer_release(w0_dk_cons)
-                    w0_dk_cons.advance()
-
             elif warp_idx < _cutlass.Int32(8):
-                # ---- WG1: Q-cols 64..127 (qb1) Sparse Softmax/dS + dV[:, 0:128] Reg Acc + FP32 Epilogue ----
+                # ---- Symmetric zero-spill WG0 (cols 0..63, dV1[128:192], dK[0:64,128:192]) &
+                #      WG1 (cols 64..127, dV1[192:256], dK[64:128,192:256]) ----
                 if _cutlass.const_expr(_REG_INC is not None):
-                    _REG_INC(self.reg_wg1)
+                    _REG_INC(self.reg_wg0)
 
-                w1_tidx = tidx - _cutlass.Int32(128)
-                w1_st_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w1_dpt_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w1_ptdst_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w1_dv_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_half_id = warp_idx >> _cutlass.Int32(2)
+                m2_tidx = tidx - (m2_half_id << _cutlass.Int32(7))
+                m2_col_half_off = m2_half_id * _cutlass.Int32(64)
+                m2_col16_base = m2_half_id * _cutlass.Int32(4)
+                m2_col32_base = m2_half_id * _cutlass.Int32(2)
+                m2_lse_ok_base = m2_half_id * _cutlass.Int32(2)
 
-                w1_sample = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
-                w1_sub16 = _cute.local_tile(w1_sample, (self.bn_cta, 16), (0, 0))
-                w1_atom_t2r = _cute.make_copy_atom(
-                    _tcgen05.Ld32x32bOp(repeat=_tcgen05.Repetition.x16, pack=_tcgen05.Pack.NONE),
-                    _cutlass.Float32,
-                )
-                w1_tiled_t2r = _tcgen05.make_tmem_copy(w1_atom_t2r, w1_sub16)
-                w1_thr_t2r = w1_tiled_t2r.get_slice(w1_tidx)
-                w1_c_sub16 = _cute.make_identity_tensor((self.bn_cta, 16))
-                w1_tDc = w1_thr_t2r.partition_D(w1_c_sub16)
-                w1_row_loc = w1_tDc[0][0]
-                w1_tDr_tmp = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
+                m2_st_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_dpt_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_ptdst_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_sdst_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_dv1_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
+                m2_dk_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
 
-                w1_acc0 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc1 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc2 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc3 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc4 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc5 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc6 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc7 = _cute.make_rmem_tensor(w1_tDc.shape, _cutlass.Float32)
-                w1_acc0.fill(_cutlass.Float32(0.0))
-                w1_acc1.fill(_cutlass.Float32(0.0))
-                w1_acc2.fill(_cutlass.Float32(0.0))
-                w1_acc3.fill(_cutlass.Float32(0.0))
-                w1_acc4.fill(_cutlass.Float32(0.0))
-                w1_acc5.fill(_cutlass.Float32(0.0))
-                w1_acc6.fill(_cutlass.Float32(0.0))
-                w1_acc7.fill(_cutlass.Float32(0.0))
+                m2_sample = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
+                if _cutlass.const_expr(self.use_fa4_x32):
+                    m2_sub32 = _cute.local_tile(m2_sample, (self.bn_cta, 32), (0, 0))
+                    m2_atom_t2r = _cute.make_copy_atom(
+                        _tcgen05.Ld32x32bOp(repeat=_tcgen05.Repetition.x32, pack=_tcgen05.Pack.NONE),
+                        _cutlass.Float32,
+                    )
+                    m2_tiled_t2r = _tcgen05.make_tmem_copy(m2_atom_t2r, m2_sub32)
+                    m2_thr_t2r = m2_tiled_t2r.get_slice(m2_tidx)
+                    m2_c_sub32 = _cute.make_identity_tensor((self.bn_cta, 32))
+                    m2_tDc = m2_thr_t2r.partition_D(m2_c_sub32)
+                    m2_row_loc = m2_tDc[0][0]
+                    # FA4 Mode 2 layout: 64 dV1 acc + 32 tmp (96 regs in Step A/C; +32 ds_pack ONLY in Step B!)
+                    m2_tDr_tmp = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_ds_pack = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc0 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc1 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc0.fill(_cutlass.Float32(0.0))
+                    m2_acc1.fill(_cutlass.Float32(0.0))
+                else:
+                    m2_sub16 = _cute.local_tile(m2_sample, (self.bn_cta, 16), (0, 0))
+                    m2_atom_t2r = _cute.make_copy_atom(
+                        _tcgen05.Ld32x32bOp(repeat=_tcgen05.Repetition.x16, pack=_tcgen05.Pack.NONE),
+                        _cutlass.Float32,
+                    )
+                    m2_tiled_t2r = _tcgen05.make_tmem_copy(m2_atom_t2r, m2_sub16)
+                    m2_thr_t2r = m2_tiled_t2r.get_slice(m2_tidx)
+                    m2_c_sub16 = _cute.make_identity_tensor((self.bn_cta, 16))
+                    m2_tDc = m2_thr_t2r.partition_D(m2_c_sub16)
+                    m2_row_loc = m2_tDc[0][0]
+                    # 64 FP32 dV1 acc (4x16) + 32 packed dS (2x16) + 16 tmp = 112 tensor regs (0 spills in 152 cap!)
+                    m2_tDr_tmp = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_dsp0 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_dsp1 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc0 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc1 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc2 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc3 = _cute.make_rmem_tensor(m2_tDc.shape, _cutlass.Float32)
+                    m2_acc0.fill(_cutlass.Float32(0.0))
+                    m2_acc1.fill(_cutlass.Float32(0.0))
+                    m2_acc2.fill(_cutlass.Float32(0.0))
+                    m2_acc3.fill(_cutlass.Float32(0.0))
 
-                w1_sPT_base = _cutlass.Uint32(sPT.iterator.toint())
-                w1_sdST_base = _cutlass.Uint32(sdST.iterator.toint())
-                w1_sPT_row = w1_sPT_base + _cutlass.Uint32(16384) + _cutlass.Uint32(w1_row_loc) * _cutlass.Uint32(128)
-                w1_sdST_row = w1_sdST_base + _cutlass.Uint32(16384) + _cutlass.Uint32(w1_row_loc) * _cutlass.Uint32(128)
-                w1_sPT_sw = (w1_sPT_row >> _cutlass.Uint32(7)) & _cutlass.Uint32(7)
-                w1_sdST_sw = (w1_sdST_row >> _cutlass.Uint32(7)) & _cutlass.Uint32(7)
+                m2_sP_base = _cutlass.Uint32(sPT.iterator.toint())
+                m2_sE_base = m2_sP_base + _cutlass.Uint32(m2_half_id) * _cutlass.Uint32(16384)
+                m2_sP_row = m2_sE_base + _cutlass.Uint32(m2_row_loc) * _cutlass.Uint32(128)
+                m2_sP_sw = (m2_sP_row >> _cutlass.Uint32(7)) & _cutlass.Uint32(7)
 
-                w1_my_k = my_k_base + w1_row_loc
-                w1_scale_l2 = _cutlass.Float32(self.scale_log2e)
-                w1_seq_q = _cutlass.Int32(self.q_len)
-                w1_seq_k = _cutlass.Int32(self.kv_len)
-                w1_lane_id = w1_tidx & _cutlass.Int32(31)
+                m2_my_k = my_k_base + m2_row_loc
+                m2_scale_l2 = _cutlass.Float32(self.scale_log2e)
+                m2_seq_q = _cutlass.Int32(self.q_len)
+                m2_seq_k = _cutlass.Int32(self.kv_len)
+                m2_lane_id = m2_tidx & _cutlass.Int32(31)
 
-                w1_use_hi_mask = w1_row_loc >> _cutlass.Int32(6)
-                w1_is_hi_word = (w1_row_loc >> _cutlass.Int32(5)) & _cutlass.Int32(1)
-                w1_my_k_safe = w1_my_k
-                if w1_my_k_safe >= w1_seq_k:
-                    w1_my_k_safe = _cutlass.Int32(0)
-                w1_row_ok = w1_my_k < w1_seq_k
+                # Warp-uniform 64-bit base pointers (drops 3-D mask & 2-D LSE/Delta descriptors from live regs!)
+                m2_use_hi_init = m2_row_loc >> _cutlass.Int32(6)
+                m2_is_hi_init = (m2_row_loc >> _cutlass.Int32(5)) & _cutlass.Int32(1)
+                m2_mask_row_bytes = (
+                    (_cutlass.Int64(bi) * _cutlass.Int64(self.tiles_128) + _cutlass.Int64(my_kx_safe))
+                    * _cutlass.Int64(self.q_len)
+                    * _cutlass.Int64(8)
+                ) + _cutlass.Int64(m2_is_hi_init << _cutlass.Int32(2))
+                m2_mask_base_i64 = _cutlass.Int64(mMaskLo.iterator.toint()) + m2_mask_row_bytes
+                if m2_use_hi_init != _cutlass.Int32(0):
+                    m2_mask_base_i64 = _cutlass.Int64(mMaskHi.iterator.toint()) + m2_mask_row_bytes
+                m2_lse_gbase_i64 = _cutlass.Int64(mLSE.iterator.toint()) + _cutlass.Int64(
+                    bz * _cutlass.Int32(self.num_heads) + g_base
+                ) * _cutlass.Int64(self.q_len * 4)
+                m2_delta_gbase_i64 = _cutlass.Int64(mDelta.iterator.toint()) + _cutlass.Int64(
+                    bz * _cutlass.Int32(self.num_heads) + g_base
+                ) * _cutlass.Int64(self.q_len * 4)
+
+                m2_my_k_safe = m2_my_k
+                if m2_my_k_safe >= m2_seq_k:
+                    m2_my_k_safe = _cutlass.Int32(0)
+                m2_row_ok = m2_my_k < m2_seq_k
                 if _cutlass.const_expr(self.has_key_valid):
-                    w1_row_ok = w1_row_ok & (mKeyValid[bz, w1_my_k_safe] != _cutlass.Int32(0))
-                w1_my_kv_seg = _cutlass.Int32(0)
+                    m2_row_ok = m2_row_ok & (mKeyValid[bz, m2_my_k_safe] != _cutlass.Int32(0))
+                m2_my_kv_seg = _cutlass.Int32(0)
                 if _cutlass.const_expr(self.has_segments):
-                    w1_my_kv_seg = mKVSeg[bz, w1_my_k_safe]
-                    w1_row_ok = w1_row_ok & (w1_my_kv_seg >= _cutlass.Int32(0))
-                w1_my_kv_pos = _cutlass.Int32(0)
+                    m2_my_kv_seg = mKVSeg[bz, m2_my_k_safe]
+                    m2_row_ok = m2_row_ok & (m2_my_kv_seg >= _cutlass.Int32(0))
+                m2_my_kv_pos = _cutlass.Int32(0)
                 if _cutlass.const_expr(self.need_kv_pos):
-                    w1_my_kv_pos = mKVPos[bz, w1_my_k_safe]
-                w1_bit_mask = _cutlass.Uint32(0)
-                if w1_row_ok:
-                    w1_bit_mask = _bit_mask_u32(w1_row_loc & _cutlass.Int32(31))
+                    m2_my_kv_pos = mKVPos[bz, m2_my_k_safe]
 
-                w1_tCt_st_2d = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
-                w1_tCt_dpt_2d = tCt_acc_staged[None, None, None, 1][(None, None), 0, 0]
-                w1_active_cnt = _cutlass.Int32(0)
+                m2_tCt_st_2d = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
+                m2_tCt_dpt_2d = tCt_acc_staged[None, None, None, 1][(None, None), 0, 0]
+                m2_idx = _cutlass.Int32(0)
 
-                for w1_q_step in _cutlass.range(0, num_qp_run):
-                    w1_qp = _cutlass.Int32(self.num_qp_total - 1) - w1_q_step
-                    w1_qb0 = w1_qp << _cutlass.Int32(1)
-                    w1_qb1 = w1_qb0 + _cutlass.Int32(1)
-                    w1_act = _cutlass.Int32(0)
-                    if mBlockHasMask[bi, kx0, w1_qb0] != _cutlass.Int32(0):
-                        w1_act = _cutlass.Int32(1)
-                    if w1_qb1 < num_qb_i32:
-                        if mBlockHasMask[bi, kx0, w1_qb1] != _cutlass.Int32(0):
-                            w1_act = _cutlass.Int32(1)
-                    if kx1 < tiles_i32:
-                        if mBlockHasMask[bi, kx1, w1_qb0] != _cutlass.Int32(0):
-                            w1_act = _cutlass.Int32(1)
-                        if w1_qb1 < num_qb_i32:
-                            if mBlockHasMask[bi, kx1, w1_qb1] != _cutlass.Int32(0):
-                                w1_act = _cutlass.Int32(1)
+                for m2_q_step in _cutlass.range(0, num_active_qp):
+                    m2_qp = _cutlass.Int32(sActiveQp[m2_q_step])
+                    m2_q_base = m2_qp * _cutlass.Int32(self.bm_tile)
+                    m2_qi_lo = m2_q_base + m2_col_half_off + m2_lane_id
+                    m2_qi_hi = m2_qi_lo + _cutlass.Int32(32)
+                    m2_qr_lo = bz * m2_seq_q + m2_qi_lo
+                    m2_qr_hi = bz * m2_seq_q + m2_qi_hi
 
-                    w1_g_run = _cutlass.Int32(0)
-                    w1_m_lo_qp = _cutlass.Uint32(0)
-                    w1_m_hi_qp = _cutlass.Uint32(0)
-                    w1_qseg_lo = _cutlass.Int32(-1)
-                    w1_qseg_hi = _cutlass.Int32(-1)
-                    w1_qpos_lo = _cutlass.Int32(-1)
-                    w1_qpos_hi = _cutlass.Int32(-1)
-                    w1_q_base = w1_qp * _cutlass.Int32(self.bm_tile)
-                    w1_qi_lo = w1_q_base + _cutlass.Int32(64) + w1_lane_id
-                    w1_qi_hi = w1_qi_lo + _cutlass.Int32(32)
-                    w1_qr_lo = bz * w1_seq_q + w1_qi_lo
-                    w1_qr_hi = bz * w1_seq_q + w1_qi_hi
+                    # 1-time 32x32 bit-transpose per active Q-pair (amortized over g_sub heads!):
+                    # Single _ldg32_nc_u32 per half + 5-stage warp-shuffle butterfly (~40c, 0 ballots!).
+                    m2_raw_lo = _cutlass.Uint32(0)
+                    m2_raw_hi = _cutlass.Uint32(0)
+                    m2_qseg_lo = _cutlass.Int32(-1)
+                    m2_qseg_hi = _cutlass.Int32(-1)
+                    m2_qpos_lo = _cutlass.Int32(-1)
+                    m2_qpos_hi = _cutlass.Int32(-1)
+                    if (m2_qi_lo < m2_seq_q) & (my_kx < tiles_i32):
+                        m2_qok_lo = _cutlass.Int32(1)
+                        if _cutlass.const_expr(self.has_segments):
+                            m2_qseg_lo = mQSeg[m2_qr_lo]
+                            if m2_qseg_lo < _cutlass.Int32(0):
+                                m2_qok_lo = _cutlass.Int32(0)
+                        if _cutlass.const_expr(self.need_kv_pos):
+                            m2_qpos_lo = mQPos[m2_qr_lo]
+                        if m2_qok_lo != _cutlass.Int32(0):
+                            m2_raw_lo = _ldg32_nc_u32(m2_mask_base_i64 + _cutlass.Int64(m2_qi_lo) * _cutlass.Int64(8))
+                    if (m2_qi_hi < m2_seq_q) & (my_kx < tiles_i32):
+                        m2_qok_hi = _cutlass.Int32(1)
+                        if _cutlass.const_expr(self.has_segments):
+                            m2_qseg_hi = mQSeg[m2_qr_hi]
+                            if m2_qseg_hi < _cutlass.Int32(0):
+                                m2_qok_hi = _cutlass.Int32(0)
+                        if _cutlass.const_expr(self.need_kv_pos):
+                            m2_qpos_hi = mQPos[m2_qr_hi]
+                        if m2_qok_hi != _cutlass.Int32(0):
+                            m2_raw_hi = _ldg32_nc_u32(m2_mask_base_i64 + _cutlass.Int64(m2_qi_hi) * _cutlass.Int64(8))
 
-                    if w1_act != _cutlass.Int32(0):
-                        w1_g_run = _cutlass.Int32(self.g_sub)
-                        if (w1_qi_lo < w1_seq_q) & (my_kx < tiles_i32):
-                            w1_qok_lo = _cutlass.Int32(1)
+                    m2_qm_lo_qp = _cutlass.Uint32(0)
+                    m2_qm_hi_qp = _cutlass.Uint32(0)
+                    if _cutlass.const_expr((not self.has_segments) and (not self.need_kv_pos)):
+                        m2_qm_lo_qp = _bit_transpose_32x32_u32(m2_raw_lo, m2_lane_id)
+                        m2_qm_hi_qp = _bit_transpose_32x32_u32(m2_raw_hi, m2_lane_id)
+                    else:
+                        for m2_rb in _cutlass.range_constexpr(32):
+                            m2_bit_m = _cutlass.Uint32(1 << m2_rb)
+                            m2_bl = _cutlass.Int32(0)
+                            if (m2_raw_lo & m2_bit_m) != _cutlass.Uint32(0):
+                                m2_bl = _cutlass.Int32(1)
+                            m2_bh = _cutlass.Int32(0)
+                            if (m2_raw_hi & m2_bit_m) != _cutlass.Uint32(0):
+                                m2_bh = _cutlass.Int32(1)
                             if _cutlass.const_expr(self.has_segments):
-                                w1_qseg_lo = mQSeg[w1_qr_lo]
-                                if w1_qseg_lo < _cutlass.Int32(0):
-                                    w1_qok_lo = _cutlass.Int32(0)
+                                m2_ks_r = _SHFL_I32[m2_rb](m2_my_kv_seg)
+                                if m2_qseg_lo != m2_ks_r:
+                                    m2_bl = _cutlass.Int32(0)
+                                if m2_qseg_hi != m2_ks_r:
+                                    m2_bh = _cutlass.Int32(0)
                             if _cutlass.const_expr(self.need_kv_pos):
-                                w1_qpos_lo = mQPos[w1_qr_lo]
-                            if w1_qok_lo != _cutlass.Int32(0):
-                                w1_raw64_lo = _cutlass.Int64(0)
-                                if w1_use_hi_mask != _cutlass.Int32(0):
-                                    w1_raw64_lo = mMaskHi[bi, my_kx_safe, w1_qi_lo]
-                                else:
-                                    w1_raw64_lo = mMaskLo[bi, my_kx_safe, w1_qi_lo]
-                                w1_m_lo_qp = _i64_select_u32(w1_raw64_lo, w1_is_hi_word)
-                        if (w1_qi_hi < w1_seq_q) & (my_kx < tiles_i32):
-                            w1_qok_hi = _cutlass.Int32(1)
-                            if _cutlass.const_expr(self.has_segments):
-                                w1_qseg_hi = mQSeg[w1_qr_hi]
-                                if w1_qseg_hi < _cutlass.Int32(0):
-                                    w1_qok_hi = _cutlass.Int32(0)
-                            if _cutlass.const_expr(self.need_kv_pos):
-                                w1_qpos_hi = mQPos[w1_qr_hi]
-                            if w1_qok_hi != _cutlass.Int32(0):
-                                w1_raw64_hi = _cutlass.Int64(0)
-                                if w1_use_hi_mask != _cutlass.Int32(0):
-                                    w1_raw64_hi = mMaskHi[bi, my_kx_safe, w1_qi_hi]
-                                else:
-                                    w1_raw64_hi = mMaskLo[bi, my_kx_safe, w1_qi_hi]
-                                w1_m_hi_qp = _i64_select_u32(w1_raw64_hi, w1_is_hi_word)
+                                m2_kp_r = _SHFL_I32[m2_rb](m2_my_kv_pos)
+                                if m2_kp_r > m2_qpos_lo:
+                                    m2_bl = _cutlass.Int32(0)
+                                if m2_kp_r > m2_qpos_hi:
+                                    m2_bh = _cutlass.Int32(0)
+                            m2_bm_l = _vote_ballot_u32(m2_bl)
+                            m2_bm_h = _vote_ballot_u32(m2_bh)
+                            if m2_lane_id == _cutlass.Int32(m2_rb):
+                                m2_qm_lo_qp = m2_bm_l
+                                m2_qm_hi_qp = m2_bm_h
+                    m2_qm_lo_row = _cutlass.Uint32(0)
+                    m2_qm_hi_row = _cutlass.Uint32(0)
+                    if m2_row_ok:
+                        m2_qm_lo_row = m2_qm_lo_qp
+                        m2_qm_hi_row = m2_qm_hi_qp
 
-                    for w1_g_loc in _cutlass.range(0, w1_g_run):
-                        w1_by = g_base + w1_g_loc
+                    for m2_g_loc in _cutlass.range(0, self.g_sub):
+                        m2_g_byte_off = _cutlass.Int64(m2_g_loc) * _cutlass.Int64(self.q_len * 4)
 
-                        # Pure-register LSE/Delta load (cols 64..127)
-                        w1_neg_l_lo = _cutlass.Float32(0.0)
-                        w1_d_lo = _cutlass.Float32(0.0)
-                        w1_m_lo = _cutlass.Uint32(0)
-                        if w1_qi_lo < w1_seq_q:
-                            w1_lr_lo = mLSE[w1_qr_lo, w1_by]
-                            if w1_lr_lo > _cutlass.Float32(-1.0e29):
-                                w1_neg_l_lo = _cutlass.Float32(0.0) - w1_lr_lo
-                                w1_d_lo = mDelta[w1_qr_lo, w1_by]
-                                w1_m_lo = w1_m_lo_qp
-                        w1_neg_l_hi = _cutlass.Float32(0.0)
-                        w1_d_hi = _cutlass.Float32(0.0)
-                        w1_m_hi = _cutlass.Uint32(0)
-                        if w1_qi_hi < w1_seq_q:
-                            w1_lr_hi = mLSE[w1_qr_hi, w1_by]
-                            if w1_lr_hi > _cutlass.Float32(-1.0e29):
-                                w1_neg_l_hi = _cutlass.Float32(0.0) - w1_lr_hi
-                                w1_d_hi = mDelta[w1_qr_hi, w1_by]
-                                w1_m_hi = w1_m_hi_qp
-
-                        # Step A (overlaps dPT MMA!): bitmask-gated exp2 -> sPT[16:32KiB]
-                        pipe_st.consumer_wait(w1_st_cons)
-                        if w1_active_cnt >= _cutlass.Int32(1):
-                            pipe_ptdst_done.consumer_wait(w1_ptdst_cons)
-                            pipe_ptdst_done.consumer_release(w1_ptdst_cons)
-                            w1_ptdst_cons.advance()
-
-                        for w1_c16 in _cutlass.range_constexpr(4):
-                            w1_tDt_st = w1_thr_t2r.partition_S(
-                                _cute.local_tile(w1_tCt_st_2d, (self.bn_cta, 16), (0, 4 + w1_c16))
-                            )
-                            _cute.copy(w1_tiled_t2r, w1_tDt_st, w1_tDr_tmp)
-                            _cute.arch.fence_view_async_tmem_load()
-
-                            w1_nl_src = (w1_neg_l_lo, w1_neg_l_lo, w1_neg_l_hi, w1_neg_l_hi)[w1_c16]
-                            w1_m_src = (w1_m_lo, w1_m_lo, w1_m_hi, w1_m_hi)[w1_c16]
-                            w1_qs_src = (w1_qseg_lo, w1_qseg_lo, w1_qseg_hi, w1_qseg_hi)[w1_c16]
-                            w1_qp_src = (w1_qpos_lo, w1_qpos_lo, w1_qpos_hi, w1_qpos_hi)[w1_c16]
-                            w1_lane_base = (w1_c16 & 1) * 16
-
-                            for w1_i in _cutlass.range_constexpr(16):
-                                w1_lb = w1_lane_base + w1_i
-                                w1_bm_i = w1_bit_mask
-                                if _cutlass.const_expr(self.has_segments):
-                                    w1_bm_i = _eq_mask_u32(w1_my_kv_seg, _SHFL_I32[w1_lb](w1_qs_src), w1_bm_i)
-                                if _cutlass.const_expr(self.need_kv_pos):
-                                    w1_bm_i = _le_mask_u32(w1_my_kv_pos, _SHFL_I32[w1_lb](w1_qp_src), w1_bm_i)
-                                w1_tDr_tmp[w1_i] = _masked_exp2_f32(
-                                    w1_tDr_tmp[w1_i],
-                                    w1_scale_l2,
-                                    _SHFL_F32[w1_lb](w1_nl_src),
-                                    _SHFL_U32[w1_lb](w1_m_src),
-                                    w1_bm_i,
+                        # 100% Coalesced (B*Hq, Q) SMEM broadcast for sL, sD, sLseOk (overlaps dK[idx-1] MMA!)
+                        if m2_tidx < _cutlass.Int32(64):
+                            m2_qi_l = m2_q_base + m2_col_half_off + m2_tidx
+                            m2_nl = _cutlass.Float32(0.0)
+                            m2_lok = _cutlass.Int32(0)
+                            if m2_qi_l < m2_seq_q:
+                                m2_lr = _ldg32_nc_f32(
+                                    m2_lse_gbase_i64 + m2_g_byte_off + _cutlass.Int64(m2_qi_l) * _cutlass.Int64(4)
                                 )
-                            for w1_h8 in _cutlass.range_constexpr(2):
-                                w1_apf = w1_sPT_row + (
-                                    (_cutlass.Uint32(w1_c16 * 2 + w1_h8) ^ w1_sPT_sw) * _cutlass.Uint32(16)
+                                if m2_lr > _cutlass.Float32(-1.0e29):
+                                    m2_nl = _cutlass.Float32(0.0) - m2_lr
+                                    m2_lok = _cutlass.Int32(1)
+                            sL[m2_col_half_off + m2_tidx] = m2_nl
+                            m2_lok_bm = _vote_ballot_u32(m2_lok)
+                            if m2_lane_id == _cutlass.Int32(0):
+                                sLseOk[m2_lse_ok_base + (m2_tidx >> _cutlass.Int32(5))] = m2_lok_bm
+                        else:
+                            m2_di = m2_tidx - _cutlass.Int32(64)
+                            m2_qi_d = m2_q_base + m2_col_half_off + m2_di
+                            m2_dv = _cutlass.Float32(0.0)
+                            if m2_qi_d < m2_seq_q:
+                                m2_dv = _ldg32_nc_f32(
+                                    m2_delta_gbase_i64 + m2_g_byte_off + _cutlass.Int64(m2_qi_d) * _cutlass.Int64(4)
                                 )
-                                w1_b = w1_h8 * 8
-                                if _cutlass.const_expr(self.is_fp16):
-                                    _cvt8_f16_sts128(
-                                        w1_apf,
-                                        w1_tDr_tmp[w1_b + 0],
-                                        w1_tDr_tmp[w1_b + 1],
-                                        w1_tDr_tmp[w1_b + 2],
-                                        w1_tDr_tmp[w1_b + 3],
-                                        w1_tDr_tmp[w1_b + 4],
-                                        w1_tDr_tmp[w1_b + 5],
-                                        w1_tDr_tmp[w1_b + 6],
-                                        w1_tDr_tmp[w1_b + 7],
-                                    )
+                            sD[m2_col_half_off + m2_di] = m2_dv
+                        if m2_half_id == _cutlass.Int32(0):
+                            wg0_bar.arrive_and_wait()
+                        else:
+                            wg1_bar.arrive_and_wait()
+                        m2_qm_lo = m2_qm_lo_row & sLseOk[m2_lse_ok_base]
+                        m2_qm_hi = m2_qm_hi_row & sLseOk[m2_lse_ok_base + _cutlass.Int32(1)]
+
+                        if _cutlass.const_expr(self.use_fa4_x32):
+                            # ---- FA4 Mode 2 .x32 Path (m2_ds_pack 100% DEAD in Step A & Step C!) ----
+                            pipe_st.consumer_wait(m2_st_cons)
+                            m2_any2_bits = _cutlass.Int32(0)
+                            for m2_c32 in _cutlass.range_constexpr(2):
+                                m2_c_off = m2_col_half_off + _cutlass.Int32(m2_c32 * 32)
+                                if _cutlass.const_expr(m2_c32 == 0):
+                                    m2_m32 = m2_qm_lo
                                 else:
-                                    _cvt8_bf16_sts128(
-                                        w1_apf,
-                                        w1_tDr_tmp[w1_b + 0],
-                                        w1_tDr_tmp[w1_b + 1],
-                                        w1_tDr_tmp[w1_b + 2],
-                                        w1_tDr_tmp[w1_b + 3],
-                                        w1_tDr_tmp[w1_b + 4],
-                                        w1_tDr_tmp[w1_b + 5],
-                                        w1_tDr_tmp[w1_b + 6],
-                                        w1_tDr_tmp[w1_b + 7],
+                                    m2_m32 = m2_qm_hi
+                                m2_any32 = _vote_ballot_nz_u32(m2_m32)
+                                if m2_any32 != _cutlass.Uint32(0):
+                                    m2_any2_bits = m2_any2_bits | _cutlass.Int32(1 << m2_c32)
+                                    m2_tDt_st = m2_thr_t2r.partition_S(
+                                        _cute.local_tile(
+                                            m2_tCt_st_2d, (self.bn_cta, 32), (0, m2_col32_base + _cutlass.Int32(m2_c32))
+                                        )
                                     )
+                                    _cute.copy(m2_tiled_t2r, m2_tDt_st, m2_tDr_tmp)
+                                    _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_c32 == 1):
+                                    pipe_st.consumer_release(m2_st_cons)
+                                    m2_st_cons.advance()
 
-                        pipe_st.consumer_release(w1_st_cons)
-                        w1_st_cons.advance()
-                        _cute.arch.fence_view_async_shared()
-                        wg1_bar.arrive_and_wait()
-                        if w1_tidx == _cutlass.Int32(0):
-                            if is_leader_cta:
-                                _mbar_arrive_local_release_cta(pt_full_u32)
-                            else:
-                                _mbar_arrive_cta0_release(pt_full_u32)
-
-                        # Step B (100% hidden under dV0 MMA!): fused P*(dPT-Delta) -> sdST[16:32KiB]
-                        pipe_dpt.consumer_wait(w1_dpt_cons)
-                        for w1_c16b in _cutlass.range_constexpr(4):
-                            w1_tDt_dpt = w1_thr_t2r.partition_S(
-                                _cute.local_tile(w1_tCt_dpt_2d, (self.bn_cta, 16), (0, 4 + w1_c16b))
-                            )
-                            _cute.copy(w1_tiled_t2r, w1_tDt_dpt, w1_tDr_tmp)
-                            _cute.arch.fence_view_async_tmem_load()
-                            w1_d_src = (w1_d_lo, w1_d_lo, w1_d_hi, w1_d_hi)[w1_c16b]
-                            w1_dbase = (w1_c16b & 1) * 16
-                            for w1_h8b in _cutlass.range_constexpr(2):
-                                w1_c8b = w1_c16b * 2 + w1_h8b
-                                w1_ap_rd = w1_sPT_row + ((_cutlass.Uint32(w1_c8b) ^ w1_sPT_sw) * _cutlass.Uint32(16))
-                                w1_ads_wr = w1_sdST_row + ((_cutlass.Uint32(w1_c8b) ^ w1_sdST_sw) * _cutlass.Uint32(16))
-                                w1_bb = w1_h8b * 8
-                                w1_dl = w1_dbase + w1_bb
-                                if _cutlass.const_expr(self.is_fp16):
-                                    _ds8_f16_from_spt_diff_sts128(
-                                        w1_ap_rd,
-                                        w1_ads_wr,
-                                        w1_tDr_tmp[w1_bb + 0] - _SHFL_F32[w1_dl + 0](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 1] - _SHFL_F32[w1_dl + 1](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 2] - _SHFL_F32[w1_dl + 2](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 3] - _SHFL_F32[w1_dl + 3](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 4] - _SHFL_F32[w1_dl + 4](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 5] - _SHFL_F32[w1_dl + 5](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 6] - _SHFL_F32[w1_dl + 6](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 7] - _SHFL_F32[w1_dl + 7](w1_d_src),
-                                    )
+                                # In-place pack 32 cols -> m2_tDr_tmp[0..15] (overlaps dK[idx-1] for c32==0!)
+                                if m2_any32 == _cutlass.Uint32(0):
+                                    for m2_zp in _cutlass.range_constexpr(16):
+                                        m2_tDr_tmp[m2_zp] = _cutlass.Float32(0.0)
+                                elif _vote_ballot_nz_u32(m2_m32 ^ _cutlass.Uint32(0xFFFFFFFF)) == _cutlass.Uint32(0):
+                                    for m2_pf in _cutlass.range_constexpr(16):
+                                        m2_bf = m2_pf * 2
+                                        m2_cbf = m2_c_off + _cutlass.Int32(m2_bf)
+                                        m2_ef0 = _exp2_f32(
+                                            _fma_f32(m2_tDr_tmp[m2_bf + 0], m2_scale_l2, sL[m2_cbf + _cutlass.Int32(0)])
+                                        )
+                                        m2_ef1 = _exp2_f32(
+                                            _fma_f32(m2_tDr_tmp[m2_bf + 1], m2_scale_l2, sL[m2_cbf + _cutlass.Int32(1)])
+                                        )
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_tDr_tmp[m2_pf] = _pack2_f16_f32(m2_ef0, m2_ef1)
+                                        else:
+                                            m2_tDr_tmp[m2_pf] = _pack2_bf16_f32(m2_ef0, m2_ef1)
                                 else:
-                                    _ds8_bf16_from_spt_diff_sts128(
-                                        w1_ap_rd,
-                                        w1_ads_wr,
-                                        w1_tDr_tmp[w1_bb + 0] - _SHFL_F32[w1_dl + 0](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 1] - _SHFL_F32[w1_dl + 1](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 2] - _SHFL_F32[w1_dl + 2](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 3] - _SHFL_F32[w1_dl + 3](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 4] - _SHFL_F32[w1_dl + 4](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 5] - _SHFL_F32[w1_dl + 5](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 6] - _SHFL_F32[w1_dl + 6](w1_d_src),
-                                        w1_tDr_tmp[w1_bb + 7] - _SHFL_F32[w1_dl + 7](w1_d_src),
+                                    m2_mlo16 = m2_m32 & _cutlass.Uint32(0xFFFF)
+                                    m2_mhi16 = m2_m32 >> _cutlass.Uint32(16)
+                                    for m2_ps0 in _cutlass.range_constexpr(8):
+                                        m2_bs0 = m2_ps0 * 2
+                                        m2_cbs0 = m2_c_off + _cutlass.Int32(m2_bs0)
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_tDr_tmp[m2_ps0] = _MASKED_EXP2_PACK2_F16[m2_ps0](
+                                                m2_tDr_tmp[m2_bs0 + 0],
+                                                m2_tDr_tmp[m2_bs0 + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs0 + _cutlass.Int32(0)],
+                                                sL[m2_cbs0 + _cutlass.Int32(1)],
+                                                m2_mlo16,
+                                            )
+                                        else:
+                                            m2_tDr_tmp[m2_ps0] = _MASKED_EXP2_PACK2_BF16[m2_ps0](
+                                                m2_tDr_tmp[m2_bs0 + 0],
+                                                m2_tDr_tmp[m2_bs0 + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs0 + _cutlass.Int32(0)],
+                                                sL[m2_cbs0 + _cutlass.Int32(1)],
+                                                m2_mlo16,
+                                            )
+                                    for m2_ps1 in _cutlass.range_constexpr(8):
+                                        m2_bs1 = 16 + m2_ps1 * 2
+                                        m2_cbs1 = m2_c_off + _cutlass.Int32(m2_bs1)
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_tDr_tmp[8 + m2_ps1] = _MASKED_EXP2_PACK2_F16[m2_ps1](
+                                                m2_tDr_tmp[m2_bs1 + 0],
+                                                m2_tDr_tmp[m2_bs1 + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs1 + _cutlass.Int32(0)],
+                                                sL[m2_cbs1 + _cutlass.Int32(1)],
+                                                m2_mhi16,
+                                            )
+                                        else:
+                                            m2_tDr_tmp[8 + m2_ps1] = _MASKED_EXP2_PACK2_BF16[m2_ps1](
+                                                m2_tDr_tmp[m2_bs1 + 0],
+                                                m2_tDr_tmp[m2_bs1 + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs1 + _cutlass.Int32(0)],
+                                                sL[m2_cbs1 + _cutlass.Int32(1)],
+                                                m2_mhi16,
+                                            )
+
+                                if _cutlass.const_expr(m2_c32 == 0):
+                                    if m2_idx >= _cutlass.Int32(1):
+                                        pipe_sdst_done.consumer_wait(m2_sdst_cons)
+                                        pipe_sdst_done.consumer_release(m2_sdst_cons)
+                                        m2_sdst_cons.advance()
+
+                                for m2_wp4 in _cutlass.range_constexpr(4):
+                                    m2_wpb = m2_wp4 * 4
+                                    _st_shared_v4_f32(
+                                        m2_sP_row
+                                        + ((_cutlass.Uint32(m2_c32 * 4 + m2_wp4) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                        m2_tDr_tmp[m2_wpb + 0],
+                                        m2_tDr_tmp[m2_wpb + 1],
+                                        m2_tDr_tmp[m2_wpb + 2],
+                                        m2_tDr_tmp[m2_wpb + 3],
                                     )
-                        pipe_dpt.consumer_release(w1_dpt_cons)
-                        w1_dpt_cons.advance()
-                        _cute.arch.fence_view_async_shared()
-                        wg1_bar.arrive_and_wait()
-                        if w1_tidx == _cutlass.Int32(0):
-                            if is_leader_cta:
-                                _mbar_arrive_local_release_cta(dst_full_u32)
+                            _cute.arch.fence_view_async_shared()
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
                             else:
-                                _mbar_arrive_cta0_release(dst_full_u32)
+                                wg1_bar.arrive_and_wait()
+                            if m2_tidx == _cutlass.Int32(0):
+                                if is_leader_cta:
+                                    _mbar_arrive_local_release_cta(pt_full_u32)
+                                else:
+                                    _mbar_arrive_cta0_release(pt_full_u32)
 
-                        # Step C: drain dV0 from stage 0 into zero-spill regs (overlaps dK0+dK1 MMA!)
-                        pipe_dv.consumer_wait(w1_dv_cons)
-                        for w1_v16 in _cutlass.range_constexpr(8):
-                            w1_tDt_v = w1_thr_t2r.partition_S(
-                                _cute.local_tile(w1_tCt_st_2d, (self.bn_cta, 16), (0, w1_v16))
-                            )
-                            _cute.copy(w1_tiled_t2r, w1_tDt_v, w1_tDr_tmp)
-                            _cute.arch.fence_view_async_tmem_load()
-                            if _cutlass.const_expr(w1_v16 == 0):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc0[w1_j] = w1_acc0[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 1):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc1[w1_j] = w1_acc1[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 2):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc2[w1_j] = w1_acc2[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 3):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc3[w1_j] = w1_acc3[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 4):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc4[w1_j] = w1_acc4[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 5):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc5[w1_j] = w1_acc5[w1_j] + w1_tDr_tmp[w1_j]
-                            elif _cutlass.const_expr(w1_v16 == 6):
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc6[w1_j] = w1_acc6[w1_j] + w1_tDr_tmp[w1_j]
+                            # Step B Phase 1 (50% early pipe_dpt release + hoisted sD + pipelined _ds2_ro!)
+                            pipe_dpt.consumer_wait(m2_dpt_cons)
+                            for m2_c32b in _cutlass.range_constexpr(2):
+                                m2_any32b = m2_any2_bits & _cutlass.Int32(1 << m2_c32b)
+                                if m2_any32b != _cutlass.Int32(0):
+                                    m2_tDt_dpt = m2_thr_t2r.partition_S(
+                                        _cute.local_tile(
+                                            m2_tCt_dpt_2d,
+                                            (self.bn_cta, 32),
+                                            (0, m2_col32_base + _cutlass.Int32(m2_c32b)),
+                                        )
+                                    )
+                                    _cute.copy(m2_tiled_t2r, m2_tDt_dpt, m2_tDr_tmp)
+                                    _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_c32b == 1):
+                                    pipe_dpt.consumer_release(m2_dpt_cons)
+                                    m2_dpt_cons.advance()
+
+                                if m2_any32b == _cutlass.Int32(0):
+                                    for m2_pz in _cutlass.range_constexpr(16):
+                                        m2_ds_pack[m2_c32b * 16 + m2_pz] = _cutlass.Float32(0.0)
+                                else:
+                                    m2_dbase = m2_col_half_off + _cutlass.Int32(m2_c32b * 32)
+                                    for m2_sd_r in _cutlass.range_constexpr(8):
+                                        m2_sb_r = m2_sd_r * 4
+                                        m2_sl_r = m2_dbase + _cutlass.Int32(m2_sb_r)
+                                        m2_tDr_tmp[m2_sb_r + 0] = (
+                                            m2_tDr_tmp[m2_sb_r + 0] - sD[m2_sl_r + _cutlass.Int32(0)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 1] = (
+                                            m2_tDr_tmp[m2_sb_r + 1] - sD[m2_sl_r + _cutlass.Int32(1)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 2] = (
+                                            m2_tDr_tmp[m2_sb_r + 2] - sD[m2_sl_r + _cutlass.Int32(2)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 3] = (
+                                            m2_tDr_tmp[m2_sb_r + 3] - sD[m2_sl_r + _cutlass.Int32(3)]
+                                        )
+                                    for m2_chb in _cutlass.range_constexpr(4):
+                                        m2_c8b = m2_c32b * 4 + m2_chb
+                                        m2_p_chunk = m2_sP_row + (
+                                            (_cutlass.Uint32(m2_c8b) ^ m2_sP_sw) * _cutlass.Uint32(16)
+                                        )
+                                        m2_bb = m2_chb * 8
+                                        m2_pk = m2_c8b * 4
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_ds_pack[m2_pk + 0] = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk, m2_tDr_tmp[m2_bb + 0], m2_tDr_tmp[m2_bb + 1]
+                                            )
+                                            m2_ds_pack[m2_pk + 1] = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(4),
+                                                m2_tDr_tmp[m2_bb + 2],
+                                                m2_tDr_tmp[m2_bb + 3],
+                                            )
+                                            m2_ds_pack[m2_pk + 2] = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(8),
+                                                m2_tDr_tmp[m2_bb + 4],
+                                                m2_tDr_tmp[m2_bb + 5],
+                                            )
+                                            m2_ds_pack[m2_pk + 3] = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(12),
+                                                m2_tDr_tmp[m2_bb + 6],
+                                                m2_tDr_tmp[m2_bb + 7],
+                                            )
+                                        else:
+                                            m2_ds_pack[m2_pk + 0] = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk, m2_tDr_tmp[m2_bb + 0], m2_tDr_tmp[m2_bb + 1]
+                                            )
+                                            m2_ds_pack[m2_pk + 1] = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(4),
+                                                m2_tDr_tmp[m2_bb + 2],
+                                                m2_tDr_tmp[m2_bb + 3],
+                                            )
+                                            m2_ds_pack[m2_pk + 2] = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(8),
+                                                m2_tDr_tmp[m2_bb + 4],
+                                                m2_tDr_tmp[m2_bb + 5],
+                                            )
+                                            m2_ds_pack[m2_pk + 3] = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(12),
+                                                m2_tDr_tmp[m2_bb + 6],
+                                                m2_tDr_tmp[m2_bb + 7],
+                                            )
+
+                            # Step B Phase 2: wait sP free from dV0+dV1, overwrite sP in-place, arrive dst_full!
+                            pipe_ptdst_done.consumer_wait(m2_ptdst_cons)
+                            pipe_ptdst_done.consumer_release(m2_ptdst_cons)
+                            m2_ptdst_cons.advance()
+                            for m2_w8 in _cutlass.range_constexpr(8):
+                                m2_wb = m2_w8 * 4
+                                _st_shared_v4_f32(
+                                    m2_sP_row + ((_cutlass.Uint32(m2_w8) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                    m2_ds_pack[m2_wb + 0],
+                                    m2_ds_pack[m2_wb + 1],
+                                    m2_ds_pack[m2_wb + 2],
+                                    m2_ds_pack[m2_wb + 3],
+                                )
+                            _cute.arch.fence_view_async_shared()
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
                             else:
-                                for w1_j in _cutlass.range_constexpr(16):
-                                    w1_acc7[w1_j] = w1_acc7[w1_j] + w1_tDr_tmp[w1_j]
-                        pipe_dv.consumer_release(w1_dv_cons)
-                        w1_dv_cons.advance()
-                        w1_active_cnt = w1_active_cnt + _cutlass.Int32(1)
+                                wg1_bar.arrive_and_wait()
+                            if m2_tidx == _cutlass.Int32(0):
+                                if is_leader_cta:
+                                    _mbar_arrive_local_release_cta(dst_full_u32)
+                                else:
+                                    _mbar_arrive_cta0_release(dst_full_u32)
 
-                if w1_active_cnt > _cutlass.Int32(0):
-                    pipe_ptdst_done.consumer_wait(w1_ptdst_cons)
-                    pipe_ptdst_done.consumer_release(w1_ptdst_cons)
-                    w1_ptdst_cons.advance()
+                            # Step C: drain dV1 via 2x Ld32x32b.x32 (m2_ds_pack 100% DEAD -> 96 regs!)
+                            pipe_dv1.consumer_wait(m2_dv1_cons)
+                            for m2_v32 in _cutlass.range_constexpr(2):
+                                m2_tDt_v = m2_thr_t2r.partition_S(
+                                    _cute.local_tile(
+                                        m2_tCt_dpt_2d, (self.bn_cta, 32), (0, m2_col32_base + _cutlass.Int32(m2_v32))
+                                    )
+                                )
+                                _cute.copy(m2_tiled_t2r, m2_tDt_v, m2_tDr_tmp)
+                                _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_v32 == 1):
+                                    pipe_dv1.consumer_release(m2_dv1_cons)
+                                    m2_dv1_cons.advance()
+                                if _cutlass.const_expr(m2_v32 == 0):
+                                    for m2_jg0 in _cutlass.range_constexpr(8):
+                                        m2_jb0 = m2_jg0 * 4
+                                        m2_acc0[m2_jb0 + 0] = m2_acc0[m2_jb0 + 0] + m2_tDr_tmp[m2_jb0 + 0]
+                                        m2_acc0[m2_jb0 + 1] = m2_acc0[m2_jb0 + 1] + m2_tDr_tmp[m2_jb0 + 1]
+                                        m2_acc0[m2_jb0 + 2] = m2_acc0[m2_jb0 + 2] + m2_tDr_tmp[m2_jb0 + 2]
+                                        m2_acc0[m2_jb0 + 3] = m2_acc0[m2_jb0 + 3] + m2_tDr_tmp[m2_jb0 + 3]
+                                else:
+                                    for m2_jg1 in _cutlass.range_constexpr(8):
+                                        m2_jb1 = m2_jg1 * 4
+                                        m2_acc1[m2_jb1 + 0] = m2_acc1[m2_jb1 + 0] + m2_tDr_tmp[m2_jb1 + 0]
+                                        m2_acc1[m2_jb1 + 1] = m2_acc1[m2_jb1 + 1] + m2_tDr_tmp[m2_jb1 + 1]
+                                        m2_acc1[m2_jb1 + 2] = m2_acc1[m2_jb1 + 2] + m2_tDr_tmp[m2_jb1 + 2]
+                                        m2_acc1[m2_jb1 + 3] = m2_acc1[m2_jb1 + 3] + m2_tDr_tmp[m2_jb1 + 3]
+                        else:
+                            # ---- Locked Zero-Spill v13_base .x16 Path (A1 + A3 + A4b + A5, 112 tensor regs) ----
+                            pipe_st.consumer_wait(m2_st_cons)
+                            m2_any_bits = _cutlass.Int32(0)
 
-                # Epilogue: store dV[:, 0:128] FP32 using sPT[0..32KiB], then signal epi0_u32!
-                w1_r_loc_f = w1_tidx >> _cutlass.Int32(4)
-                w1_c4_vec = w1_tidx & _cutlass.Int32(15)
-                w1_c4_u32 = _cutlass.Uint32(w1_c4_vec)
-                w1_c4_col = w1_c4_vec << _cutlass.Int32(2)
-                w1_my_cnt = _cutlass.Int32(self.kv_len) - my_k_base
-                if w1_my_cnt < _cutlass.Int32(0):
-                    w1_my_cnt = _cutlass.Int32(0)
-                if w1_my_cnt > _cutlass.Int32(self.bn_cta):
-                    w1_my_cnt = _cutlass.Int32(self.bn_cta)
+                            for m2_c16 in _cutlass.range_constexpr(4):
+                                m2_c_off = m2_col_half_off + _cutlass.Int32(m2_c16 * 16)
+                                if _cutlass.const_expr(m2_c16 == 0):
+                                    m2_m16 = m2_qm_lo & _cutlass.Uint32(0xFFFF)
+                                elif _cutlass.const_expr(m2_c16 == 1):
+                                    m2_m16 = m2_qm_lo >> _cutlass.Uint32(16)
+                                elif _cutlass.const_expr(m2_c16 == 2):
+                                    m2_m16 = m2_qm_hi & _cutlass.Uint32(0xFFFF)
+                                else:
+                                    m2_m16 = m2_qm_hi >> _cutlass.Uint32(16)
+                                m2_any16 = _vote_ballot_nz_u32(m2_m16)
+                                if m2_any16 != _cutlass.Uint32(0):
+                                    m2_any_bits = m2_any_bits | _cutlass.Int32(1 << m2_c16)
+                                    m2_tDt_st = m2_thr_t2r.partition_S(
+                                        _cute.local_tile(
+                                            m2_tCt_st_2d, (self.bn_cta, 16), (0, m2_col16_base + _cutlass.Int32(m2_c16))
+                                        )
+                                    )
+                                    _cute.copy(m2_tiled_t2r, m2_tDt_st, m2_tDr_tmp)
+                                    _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_c16 == 3):
+                                    pipe_st.consumer_release(m2_st_cons)
+                                    m2_st_cons.advance()
 
-                w1_mdV_base = _cutlass.Int64(mdV_out.iterator.toint())
-                w1_v_head_base = (
+                                if m2_any16 == _cutlass.Uint32(0):
+                                    for m2_zp in _cutlass.range_constexpr(8):
+                                        if _cutlass.const_expr(m2_c16 < 2):
+                                            m2_dsp0[m2_c16 * 8 + m2_zp] = _cutlass.Float32(0.0)
+                                        else:
+                                            m2_dsp1[(m2_c16 - 2) * 8 + m2_zp] = _cutlass.Float32(0.0)
+                                elif _vote_ballot_nz_u32(m2_m16 ^ _cutlass.Uint32(0xFFFF)) == _cutlass.Uint32(0):
+                                    for m2_pf in _cutlass.range_constexpr(8):
+                                        m2_bf = m2_pf * 2
+                                        m2_cbf = m2_c_off + _cutlass.Int32(m2_bf)
+                                        m2_ef0 = _exp2_f32(
+                                            _fma_f32(m2_tDr_tmp[m2_bf + 0], m2_scale_l2, sL[m2_cbf + _cutlass.Int32(0)])
+                                        )
+                                        m2_ef1 = _exp2_f32(
+                                            _fma_f32(m2_tDr_tmp[m2_bf + 1], m2_scale_l2, sL[m2_cbf + _cutlass.Int32(1)])
+                                        )
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_pkf = _pack2_f16_f32(m2_ef0, m2_ef1)
+                                        else:
+                                            m2_pkf = _pack2_bf16_f32(m2_ef0, m2_ef1)
+                                        if _cutlass.const_expr(m2_c16 < 2):
+                                            m2_dsp0[m2_c16 * 8 + m2_pf] = m2_pkf
+                                        else:
+                                            m2_dsp1[(m2_c16 - 2) * 8 + m2_pf] = m2_pkf
+                                else:
+                                    for m2_ps in _cutlass.range_constexpr(8):
+                                        m2_bs = m2_ps * 2
+                                        m2_cbs = m2_c_off + _cutlass.Int32(m2_bs)
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_pks = _MASKED_EXP2_PACK2_F16[m2_ps](
+                                                m2_tDr_tmp[m2_bs + 0],
+                                                m2_tDr_tmp[m2_bs + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs + _cutlass.Int32(0)],
+                                                sL[m2_cbs + _cutlass.Int32(1)],
+                                                m2_m16,
+                                            )
+                                        else:
+                                            m2_pks = _MASKED_EXP2_PACK2_BF16[m2_ps](
+                                                m2_tDr_tmp[m2_bs + 0],
+                                                m2_tDr_tmp[m2_bs + 1],
+                                                m2_scale_l2,
+                                                sL[m2_cbs + _cutlass.Int32(0)],
+                                                sL[m2_cbs + _cutlass.Int32(1)],
+                                                m2_m16,
+                                            )
+                                        if _cutlass.const_expr(m2_c16 < 2):
+                                            m2_dsp0[m2_c16 * 8 + m2_ps] = m2_pks
+                                        else:
+                                            m2_dsp1[(m2_c16 - 2) * 8 + m2_ps] = m2_pks
+
+                            # Step A Phase 2: wait sP free from dK[idx-1], burst 8x STS.128 -> sP, wake pt_full!
+                            if m2_idx >= _cutlass.Int32(1):
+                                pipe_sdst_done.consumer_wait(m2_sdst_cons)
+                                pipe_sdst_done.consumer_release(m2_sdst_cons)
+                                m2_sdst_cons.advance()
+                            for m2_wp4 in _cutlass.range_constexpr(4):
+                                m2_wpb = m2_wp4 * 4
+                                _st_shared_v4_f32(
+                                    m2_sP_row + ((_cutlass.Uint32(m2_wp4) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                    m2_dsp0[m2_wpb + 0],
+                                    m2_dsp0[m2_wpb + 1],
+                                    m2_dsp0[m2_wpb + 2],
+                                    m2_dsp0[m2_wpb + 3],
+                                )
+                                _st_shared_v4_f32(
+                                    m2_sP_row + ((_cutlass.Uint32(m2_wp4 + 4) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                    m2_dsp1[m2_wpb + 0],
+                                    m2_dsp1[m2_wpb + 1],
+                                    m2_dsp1[m2_wpb + 2],
+                                    m2_dsp1[m2_wpb + 3],
+                                )
+                            _cute.arch.fence_view_async_shared()
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
+                            else:
+                                wg1_bar.arrive_and_wait()
+                            if m2_tidx == _cutlass.Int32(0):
+                                if is_leader_cta:
+                                    _mbar_arrive_local_release_cta(pt_full_u32)
+                                else:
+                                    _mbar_arrive_cta0_release(pt_full_u32)
+
+                            # Step B Phase 1: 4x Ld32x32b.x16 + hoisted sD + pipelined read-only _ds2_ro
+                            pipe_dpt.consumer_wait(m2_dpt_cons)
+                            for m2_c16b in _cutlass.range_constexpr(4):
+                                m2_any16b = m2_any_bits & _cutlass.Int32(1 << m2_c16b)
+                                if m2_any16b != _cutlass.Int32(0):
+                                    m2_tDt_dpt = m2_thr_t2r.partition_S(
+                                        _cute.local_tile(
+                                            m2_tCt_dpt_2d,
+                                            (self.bn_cta, 16),
+                                            (0, m2_col16_base + _cutlass.Int32(m2_c16b)),
+                                        )
+                                    )
+                                    _cute.copy(m2_tiled_t2r, m2_tDt_dpt, m2_tDr_tmp)
+                                    _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_c16b == 3):
+                                    pipe_dpt.consumer_release(m2_dpt_cons)
+                                    m2_dpt_cons.advance()
+
+                                if m2_any16b == _cutlass.Int32(0):
+                                    for m2_pz in _cutlass.range_constexpr(8):
+                                        if _cutlass.const_expr(m2_c16b < 2):
+                                            m2_dsp0[m2_c16b * 8 + m2_pz] = _cutlass.Float32(0.0)
+                                        else:
+                                            m2_dsp1[(m2_c16b - 2) * 8 + m2_pz] = _cutlass.Float32(0.0)
+                                else:
+                                    m2_dbase = m2_col_half_off + _cutlass.Int32(m2_c16b * 16)
+                                    for m2_sd_r in _cutlass.range_constexpr(4):
+                                        m2_sb_r = m2_sd_r * 4
+                                        m2_sl_r = m2_dbase + _cutlass.Int32(m2_sb_r)
+                                        m2_tDr_tmp[m2_sb_r + 0] = (
+                                            m2_tDr_tmp[m2_sb_r + 0] - sD[m2_sl_r + _cutlass.Int32(0)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 1] = (
+                                            m2_tDr_tmp[m2_sb_r + 1] - sD[m2_sl_r + _cutlass.Int32(1)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 2] = (
+                                            m2_tDr_tmp[m2_sb_r + 2] - sD[m2_sl_r + _cutlass.Int32(2)]
+                                        )
+                                        m2_tDr_tmp[m2_sb_r + 3] = (
+                                            m2_tDr_tmp[m2_sb_r + 3] - sD[m2_sl_r + _cutlass.Int32(3)]
+                                        )
+                                    for m2_h8b in _cutlass.range_constexpr(2):
+                                        m2_c8b = m2_c16b * 2 + m2_h8b
+                                        m2_p_chunk = m2_sP_row + (
+                                            (_cutlass.Uint32(m2_c8b) ^ m2_sP_sw) * _cutlass.Uint32(16)
+                                        )
+                                        m2_bb = m2_h8b * 8
+                                        if _cutlass.const_expr(self.is_fp16):
+                                            m2_d0 = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk, m2_tDr_tmp[m2_bb + 0], m2_tDr_tmp[m2_bb + 1]
+                                            )
+                                            m2_d1 = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(4),
+                                                m2_tDr_tmp[m2_bb + 2],
+                                                m2_tDr_tmp[m2_bb + 3],
+                                            )
+                                            m2_d2 = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(8),
+                                                m2_tDr_tmp[m2_bb + 4],
+                                                m2_tDr_tmp[m2_bb + 5],
+                                            )
+                                            m2_d3 = _ds2_from_spt_pack_ro_f16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(12),
+                                                m2_tDr_tmp[m2_bb + 6],
+                                                m2_tDr_tmp[m2_bb + 7],
+                                            )
+                                        else:
+                                            m2_d0 = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk, m2_tDr_tmp[m2_bb + 0], m2_tDr_tmp[m2_bb + 1]
+                                            )
+                                            m2_d1 = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(4),
+                                                m2_tDr_tmp[m2_bb + 2],
+                                                m2_tDr_tmp[m2_bb + 3],
+                                            )
+                                            m2_d2 = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(8),
+                                                m2_tDr_tmp[m2_bb + 4],
+                                                m2_tDr_tmp[m2_bb + 5],
+                                            )
+                                            m2_d3 = _ds2_from_spt_pack_ro_bf16_f32(
+                                                m2_p_chunk + _cutlass.Uint32(12),
+                                                m2_tDr_tmp[m2_bb + 6],
+                                                m2_tDr_tmp[m2_bb + 7],
+                                            )
+                                        if _cutlass.const_expr(m2_c16b < 2):
+                                            m2_pk0 = m2_c16b * 8 + m2_h8b * 4
+                                            m2_dsp0[m2_pk0 + 0] = m2_d0
+                                            m2_dsp0[m2_pk0 + 1] = m2_d1
+                                            m2_dsp0[m2_pk0 + 2] = m2_d2
+                                            m2_dsp0[m2_pk0 + 3] = m2_d3
+                                        else:
+                                            m2_pk1 = (m2_c16b - 2) * 8 + m2_h8b * 4
+                                            m2_dsp1[m2_pk1 + 0] = m2_d0
+                                            m2_dsp1[m2_pk1 + 1] = m2_d1
+                                            m2_dsp1[m2_pk1 + 2] = m2_d2
+                                            m2_dsp1[m2_pk1 + 3] = m2_d3
+
+                            # Step B Phase 2: wait sP free from dV0+dV1, overwrite sP in-place, arrive dst_full!
+                            pipe_ptdst_done.consumer_wait(m2_ptdst_cons)
+                            pipe_ptdst_done.consumer_release(m2_ptdst_cons)
+                            m2_ptdst_cons.advance()
+                            for m2_w4 in _cutlass.range_constexpr(4):
+                                m2_wb = m2_w4 * 4
+                                _st_shared_v4_f32(
+                                    m2_sP_row + ((_cutlass.Uint32(m2_w4) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                    m2_dsp0[m2_wb + 0],
+                                    m2_dsp0[m2_wb + 1],
+                                    m2_dsp0[m2_wb + 2],
+                                    m2_dsp0[m2_wb + 3],
+                                )
+                                _st_shared_v4_f32(
+                                    m2_sP_row + ((_cutlass.Uint32(m2_w4 + 4) ^ m2_sP_sw) * _cutlass.Uint32(16)),
+                                    m2_dsp1[m2_wb + 0],
+                                    m2_dsp1[m2_wb + 1],
+                                    m2_dsp1[m2_wb + 2],
+                                    m2_dsp1[m2_wb + 3],
+                                )
+                            _cute.arch.fence_view_async_shared()
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
+                            else:
+                                wg1_bar.arrive_and_wait()
+                            if m2_tidx == _cutlass.Int32(0):
+                                if is_leader_cta:
+                                    _mbar_arrive_local_release_cta(dst_full_u32)
+                                else:
+                                    _mbar_arrive_cta0_release(dst_full_u32)
+
+                            # Step C: drain dV1 via 4x Ld32x32b.x16 & release Stage 1!
+                            pipe_dv1.consumer_wait(m2_dv1_cons)
+                            for m2_v16 in _cutlass.range_constexpr(4):
+                                m2_tDt_v = m2_thr_t2r.partition_S(
+                                    _cute.local_tile(
+                                        m2_tCt_dpt_2d, (self.bn_cta, 16), (0, m2_col16_base + _cutlass.Int32(m2_v16))
+                                    )
+                                )
+                                _cute.copy(m2_tiled_t2r, m2_tDt_v, m2_tDr_tmp)
+                                _cute.arch.fence_view_async_tmem_load()
+                                if _cutlass.const_expr(m2_v16 == 3):
+                                    pipe_dv1.consumer_release(m2_dv1_cons)
+                                    m2_dv1_cons.advance()
+                                if _cutlass.const_expr(m2_v16 == 0):
+                                    for m2_jg0 in _cutlass.range_constexpr(4):
+                                        m2_jb0 = m2_jg0 * 4
+                                        m2_acc0[m2_jb0 + 0] = m2_acc0[m2_jb0 + 0] + m2_tDr_tmp[m2_jb0 + 0]
+                                        m2_acc0[m2_jb0 + 1] = m2_acc0[m2_jb0 + 1] + m2_tDr_tmp[m2_jb0 + 1]
+                                        m2_acc0[m2_jb0 + 2] = m2_acc0[m2_jb0 + 2] + m2_tDr_tmp[m2_jb0 + 2]
+                                        m2_acc0[m2_jb0 + 3] = m2_acc0[m2_jb0 + 3] + m2_tDr_tmp[m2_jb0 + 3]
+                                elif _cutlass.const_expr(m2_v16 == 1):
+                                    for m2_jg1 in _cutlass.range_constexpr(4):
+                                        m2_jb1 = m2_jg1 * 4
+                                        m2_acc1[m2_jb1 + 0] = m2_acc1[m2_jb1 + 0] + m2_tDr_tmp[m2_jb1 + 0]
+                                        m2_acc1[m2_jb1 + 1] = m2_acc1[m2_jb1 + 1] + m2_tDr_tmp[m2_jb1 + 1]
+                                        m2_acc1[m2_jb1 + 2] = m2_acc1[m2_jb1 + 2] + m2_tDr_tmp[m2_jb1 + 2]
+                                        m2_acc1[m2_jb1 + 3] = m2_acc1[m2_jb1 + 3] + m2_tDr_tmp[m2_jb1 + 3]
+                                elif _cutlass.const_expr(m2_v16 == 2):
+                                    for m2_jg2 in _cutlass.range_constexpr(4):
+                                        m2_jb2 = m2_jg2 * 4
+                                        m2_acc2[m2_jb2 + 0] = m2_acc2[m2_jb2 + 0] + m2_tDr_tmp[m2_jb2 + 0]
+                                        m2_acc2[m2_jb2 + 1] = m2_acc2[m2_jb2 + 1] + m2_tDr_tmp[m2_jb2 + 1]
+                                        m2_acc2[m2_jb2 + 2] = m2_acc2[m2_jb2 + 2] + m2_tDr_tmp[m2_jb2 + 2]
+                                        m2_acc2[m2_jb2 + 3] = m2_acc2[m2_jb2 + 3] + m2_tDr_tmp[m2_jb2 + 3]
+                                else:
+                                    for m2_jg3 in _cutlass.range_constexpr(4):
+                                        m2_jb3 = m2_jg3 * 4
+                                        m2_acc3[m2_jb3 + 0] = m2_acc3[m2_jb3 + 0] + m2_tDr_tmp[m2_jb3 + 0]
+                                        m2_acc3[m2_jb3 + 1] = m2_acc3[m2_jb3 + 1] + m2_tDr_tmp[m2_jb3 + 1]
+                                        m2_acc3[m2_jb3 + 2] = m2_acc3[m2_jb3 + 2] + m2_tDr_tmp[m2_jb3 + 2]
+                                        m2_acc3[m2_jb3 + 3] = m2_acc3[m2_jb3 + 3] + m2_tDr_tmp[m2_jb3 + 3]
+                        m2_idx = m2_idx + _cutlass.Int32(1)
+
+                # Wait for final dK MMA to finish reading sP before reusing sP for epilogue!
+                if total_iters > _cutlass.Int32(0):
+                    pipe_sdst_done.consumer_wait(m2_sdst_cons)
+                    pipe_sdst_done.consumer_release(m2_sdst_cons)
+                    m2_sdst_cons.advance()
+
+                # ---- Parallel Epilogue 1: WG0 dV[:, 128:192] (sP[0:16K]) || WG1 dV[:, 192:256] (sP[16:32K]) ----
+                m2_r_loc = m2_tidx >> _cutlass.Int32(3)
+                m2_c4_vec = m2_tidx & _cutlass.Int32(7)
+                m2_c4_u32 = _cutlass.Uint32(m2_c4_vec)
+                m2_c4_col = m2_c4_vec << _cutlass.Int32(2)
+                m2_my_cnt = _cutlass.Int32(self.kv_len) - my_k_base
+                if m2_my_cnt < _cutlass.Int32(0):
+                    m2_my_cnt = _cutlass.Int32(0)
+                if m2_my_cnt > _cutlass.Int32(self.bn_cta):
+                    m2_my_cnt = _cutlass.Int32(self.bn_cta)
+
+                m2_mdV_base = _cutlass.Int64(mdV_out.iterator.toint())
+                m2_v_head_base = (
                     _cutlass.Int64(bz) * _cutlass.Int64(self.kv_len * self.num_kv_heads) + _cutlass.Int64(kv_head)
                 ) * _cutlass.Int64(self.dv)
-                w1_v_row_stride = _cutlass.Int64(self.num_kv_heads * self.dv)
+                m2_v_row_stride = _cutlass.Int64(self.num_kv_heads * self.dv)
 
-                if w1_active_cnt > _cutlass.Int32(0):
-                    w1_sE_row = w1_sPT_base + _cutlass.Uint32(w1_row_loc) * _cutlass.Uint32(256)
-                    w1_sE_sw = _cutlass.Uint32(w1_row_loc) & _cutlass.Uint32(15)
-
-                    # Sub-tile 0: cols 0..63 (w1_acc0..w1_acc3)
-                    for w1_k4a in _cutlass.range_constexpr(4):
-                        w1_ba = w1_k4a * 4
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(0 + w1_k4a) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc0[w1_ba + 0],
-                            w1_acc0[w1_ba + 1],
-                            w1_acc0[w1_ba + 2],
-                            w1_acc0[w1_ba + 3],
+                if total_iters > _cutlass.Int32(0):
+                    for m2_sp_v in _cutlass.range_constexpr(2):
+                        if _cutlass.const_expr(self.use_fa4_x32):
+                            for m2_v8 in _cutlass.range_constexpr(8):
+                                m2_b8 = m2_v8 * 4
+                                m2_p8 = m2_sP_row + ((_cutlass.Uint32(m2_v8) ^ m2_sP_sw) * _cutlass.Uint32(16))
+                                if _cutlass.const_expr(m2_sp_v == 0):
+                                    _st_shared_v4_f32(
+                                        m2_p8,
+                                        m2_acc0[m2_b8 + 0],
+                                        m2_acc0[m2_b8 + 1],
+                                        m2_acc0[m2_b8 + 2],
+                                        m2_acc0[m2_b8 + 3],
+                                    )
+                                else:
+                                    _st_shared_v4_f32(
+                                        m2_p8,
+                                        m2_acc1[m2_b8 + 0],
+                                        m2_acc1[m2_b8 + 1],
+                                        m2_acc1[m2_b8 + 2],
+                                        m2_acc1[m2_b8 + 3],
+                                    )
+                        else:
+                            for m2_v4 in _cutlass.range_constexpr(4):
+                                m2_b4 = m2_v4 * 4
+                                m2_p4_lo = m2_sP_row + ((_cutlass.Uint32(m2_v4) ^ m2_sP_sw) * _cutlass.Uint32(16))
+                                m2_p4_hi = m2_sP_row + ((_cutlass.Uint32(m2_v4 + 4) ^ m2_sP_sw) * _cutlass.Uint32(16))
+                                if _cutlass.const_expr(m2_sp_v == 0):
+                                    _st_shared_v4_f32(
+                                        m2_p4_lo,
+                                        m2_acc0[m2_b4 + 0],
+                                        m2_acc0[m2_b4 + 1],
+                                        m2_acc0[m2_b4 + 2],
+                                        m2_acc0[m2_b4 + 3],
+                                    )
+                                    _st_shared_v4_f32(
+                                        m2_p4_hi,
+                                        m2_acc1[m2_b4 + 0],
+                                        m2_acc1[m2_b4 + 1],
+                                        m2_acc1[m2_b4 + 2],
+                                        m2_acc1[m2_b4 + 3],
+                                    )
+                                else:
+                                    _st_shared_v4_f32(
+                                        m2_p4_lo,
+                                        m2_acc2[m2_b4 + 0],
+                                        m2_acc2[m2_b4 + 1],
+                                        m2_acc2[m2_b4 + 2],
+                                        m2_acc2[m2_b4 + 3],
+                                    )
+                                    _st_shared_v4_f32(
+                                        m2_p4_hi,
+                                        m2_acc3[m2_b4 + 0],
+                                        m2_acc3[m2_b4 + 1],
+                                        m2_acc3[m2_b4 + 2],
+                                        m2_acc3[m2_b4 + 3],
+                                    )
+                        if m2_half_id == _cutlass.Int32(0):
+                            wg0_bar.arrive_and_wait()
+                        else:
+                            wg1_bar.arrive_and_wait()
+                        m2_gc_v = (
+                            _cutlass.Int64(128 + m2_sp_v * 32)
+                            + _cutlass.Int64(m2_col_half_off)
+                            + _cutlass.Int64(m2_c4_col)
                         )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(4 + w1_k4a) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc1[w1_ba + 0],
-                            w1_acc1[w1_ba + 1],
-                            w1_acc1[w1_ba + 2],
-                            w1_acc1[w1_ba + 3],
-                        )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(8 + w1_k4a) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc2[w1_ba + 0],
-                            w1_acc2[w1_ba + 1],
-                            w1_acc2[w1_ba + 2],
-                            w1_acc2[w1_ba + 3],
-                        )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(12 + w1_k4a) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc3[w1_ba + 0],
-                            w1_acc3[w1_ba + 1],
-                            w1_acc3[w1_ba + 2],
-                            w1_acc3[w1_ba + 3],
-                        )
-                    wg1_bar.arrive_and_wait()
-                    w1_g_col0 = _cutlass.Int64(w1_c4_col)
-                    for w1_rb0 in _cutlass.range_constexpr(16):
-                        w1_r0 = _cutlass.Int32(w1_rb0 * 8) + w1_r_loc_f
-                        if w1_r0 < w1_my_cnt:
-                            w1_sw0 = w1_c4_u32 ^ (_cutlass.Uint32(w1_r0) & _cutlass.Uint32(15))
-                            w1_sa0 = (
-                                w1_sPT_base
-                                + _cutlass.Uint32(w1_r0) * _cutlass.Uint32(256)
-                                + w1_sw0 * _cutlass.Uint32(16)
-                            )
-                            w1_ga0 = w1_mdV_base + (
-                                w1_v_head_base + _cutlass.Int64(my_k_base + w1_r0) * w1_v_row_stride + w1_g_col0
-                            ) * _cutlass.Int64(4)
-                            if _cutlass.const_expr(self.use_atomic):
-                                _lds128_red_add_f32x4(w1_sa0, w1_ga0)
-                            elif _cutlass.const_expr(self.has_tails):
-                                _lds128_add_stg128_f32x4(w1_sa0, w1_ga0)
-                            else:
-                                _lds128_stg128(w1_sa0, w1_ga0)
-                    wg1_bar.arrive_and_wait()
-
-                    # Sub-tile 1: cols 64..127 (w1_acc4..w1_acc7)
-                    for w1_k4b in _cutlass.range_constexpr(4):
-                        w1_ebb = w1_k4b * 4
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(0 + w1_k4b) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc4[w1_ebb + 0],
-                            w1_acc4[w1_ebb + 1],
-                            w1_acc4[w1_ebb + 2],
-                            w1_acc4[w1_ebb + 3],
-                        )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(4 + w1_k4b) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc5[w1_ebb + 0],
-                            w1_acc5[w1_ebb + 1],
-                            w1_acc5[w1_ebb + 2],
-                            w1_acc5[w1_ebb + 3],
-                        )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(8 + w1_k4b) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc6[w1_ebb + 0],
-                            w1_acc6[w1_ebb + 1],
-                            w1_acc6[w1_ebb + 2],
-                            w1_acc6[w1_ebb + 3],
-                        )
-                        _st_shared_v4_f32(
-                            w1_sE_row + ((_cutlass.Uint32(12 + w1_k4b) ^ w1_sE_sw) * _cutlass.Uint32(16)),
-                            w1_acc7[w1_ebb + 0],
-                            w1_acc7[w1_ebb + 1],
-                            w1_acc7[w1_ebb + 2],
-                            w1_acc7[w1_ebb + 3],
-                        )
-                    wg1_bar.arrive_and_wait()
-                    w1_g_col1 = _cutlass.Int64(64) + w1_g_col0
-                    for w1_rb1 in _cutlass.range_constexpr(16):
-                        w1_r1 = _cutlass.Int32(w1_rb1 * 8) + w1_r_loc_f
-                        if w1_r1 < w1_my_cnt:
-                            w1_sw1 = w1_c4_u32 ^ (_cutlass.Uint32(w1_r1) & _cutlass.Uint32(15))
-                            w1_sa1 = (
-                                w1_sPT_base
-                                + _cutlass.Uint32(w1_r1) * _cutlass.Uint32(256)
-                                + w1_sw1 * _cutlass.Uint32(16)
-                            )
-                            w1_ga1 = w1_mdV_base + (
-                                w1_v_head_base + _cutlass.Int64(my_k_base + w1_r1) * w1_v_row_stride + w1_g_col1
-                            ) * _cutlass.Int64(4)
-                            if _cutlass.const_expr(self.use_atomic):
-                                _lds128_red_add_f32x4(w1_sa1, w1_ga1)
-                            elif _cutlass.const_expr(self.has_tails):
-                                _lds128_add_stg128_f32x4(w1_sa1, w1_ga1)
-                            else:
-                                _lds128_stg128(w1_sa1, w1_ga1)
-                    wg1_bar.arrive_and_wait()
+                        for m2_rb_v in _cutlass.range_constexpr(8):
+                            m2_r_v = _cutlass.Int32(m2_rb_v * 16) + m2_r_loc
+                            if m2_r_v < m2_my_cnt:
+                                m2_sw_v = m2_c4_u32 ^ (_cutlass.Uint32(m2_r_v) & _cutlass.Uint32(7))
+                                m2_sa_v = (
+                                    m2_sE_base
+                                    + _cutlass.Uint32(m2_r_v) * _cutlass.Uint32(128)
+                                    + m2_sw_v * _cutlass.Uint32(16)
+                                )
+                                m2_ga_v = m2_mdV_base + (
+                                    m2_v_head_base + _cutlass.Int64(my_k_base + m2_r_v) * m2_v_row_stride + m2_gc_v
+                                ) * _cutlass.Int64(4)
+                                if _cutlass.const_expr(self.use_atomic):
+                                    _lds128_red_add_f32x4(m2_sa_v, m2_ga_v)
+                                elif _cutlass.const_expr(self.has_tails):
+                                    _lds128_add_stg128_f32x4(m2_sa_v, m2_ga_v)
+                                else:
+                                    _lds128_stg128(m2_sa_v, m2_ga_v)
+                        if m2_half_id == _cutlass.Int32(0):
+                            wg0_bar.arrive_and_wait()
+                        else:
+                            wg1_bar.arrive_and_wait()
                 else:
                     if _cutlass.const_expr((not self.use_atomic) and (not self.has_tails)):
-                        for w1_sub_z in _cutlass.range_constexpr(2):
-                            w1_g_col_z = _cutlass.Int64(w1_sub_z * 64) + _cutlass.Int64(w1_c4_col)
-                            for w1_rb_z in _cutlass.range_constexpr(16):
-                                w1_r_z = _cutlass.Int32(w1_rb_z * 8) + w1_r_loc_f
-                                if w1_r_z < w1_my_cnt:
+                        for m2_sp_vz in _cutlass.range_constexpr(2):
+                            m2_gc_vz = (
+                                _cutlass.Int64(128 + m2_sp_vz * 32)
+                                + _cutlass.Int64(m2_col_half_off)
+                                + _cutlass.Int64(m2_c4_col)
+                            )
+                            for m2_rb_vz in _cutlass.range_constexpr(8):
+                                m2_r_vz = _cutlass.Int32(m2_rb_vz * 16) + m2_r_loc
+                                if m2_r_vz < m2_my_cnt:
                                     _stg128_zero(
-                                        w1_mdV_base
+                                        m2_mdV_base
                                         + (
-                                            w1_v_head_base
-                                            + _cutlass.Int64(my_k_base + w1_r_z) * w1_v_row_stride
-                                            + w1_g_col_z
+                                            m2_v_head_base
+                                            + _cutlass.Int64(my_k_base + m2_r_vz) * m2_v_row_stride
+                                            + m2_gc_vz
                                         )
                                         * _cutlass.Int64(4)
                                     )
 
-                if w1_tidx == _cutlass.Int32(0):
+                # Signal WG2 (count=2: WG0 + WG1) that sP is free for dV0 epilogue, then wait for WG2!
+                if m2_tidx == _cutlass.Int32(0):
                     _mbar_arrive_local_release_cta(epi0_u32)
+                _mw_qsa_epi_dk(epi1_u32, _cutlass.Uint32(0))
+
+                # ---- Parallel Epilogue 2: WG0 dK[:, 0:64, 128:192] || WG1 dK[:, 64:128, 192:256] ----
+                m2_mdK_base = _cutlass.Int64(mdK_out.iterator.toint())
+                m2_k_head_base = (
+                    _cutlass.Int64(bz) * _cutlass.Int64(self.kv_len * self.num_kv_heads) + _cutlass.Int64(kv_head)
+                ) * _cutlass.Int64(self.dk)
+                m2_k_row_stride = _cutlass.Int64(self.num_kv_heads * self.dk)
+                m2_scale_f = _cutlass.Float32(self.scale_f)
+
+                if total_iters > _cutlass.Int32(0):
+                    pipe_dk.consumer_wait(m2_dk_cons)
+                    for m2_dh in _cutlass.range_constexpr(self.num_dk_halves):
+                        m2_tCt_dk_2d = tCt_acc_staged[None, None, None, _cutlass.Int32(2 + m2_dh)][(None, None), 0, 0]
+                        for m2_k32 in _cutlass.range_constexpr(2):
+                            if _cutlass.const_expr(self.use_fa4_x32):
+                                m2_tDt_dk = m2_thr_t2r.partition_S(
+                                    _cute.local_tile(
+                                        m2_tCt_dk_2d,
+                                        (self.bn_cta, 32),
+                                        (0, m2_col32_base + _cutlass.Int32(m2_k32)),
+                                    )
+                                )
+                                _cute.copy(m2_tiled_t2r, m2_tDt_dk, m2_tDr_tmp)
+                                _cute.arch.fence_view_async_tmem_load()
+                                for m2_kv8 in _cutlass.range_constexpr(8):
+                                    m2_ka8 = m2_sP_row + ((_cutlass.Uint32(m2_kv8) ^ m2_sP_sw) * _cutlass.Uint32(16))
+                                    m2_kb8 = m2_kv8 * 4
+                                    _st_shared_v4_f32(
+                                        m2_ka8,
+                                        m2_tDr_tmp[m2_kb8 + 0] * m2_scale_f,
+                                        m2_tDr_tmp[m2_kb8 + 1] * m2_scale_f,
+                                        m2_tDr_tmp[m2_kb8 + 2] * m2_scale_f,
+                                        m2_tDr_tmp[m2_kb8 + 3] * m2_scale_f,
+                                    )
+                            else:
+                                for m2_q16 in _cutlass.range_constexpr(2):
+                                    m2_tDt_dk = m2_thr_t2r.partition_S(
+                                        _cute.local_tile(
+                                            m2_tCt_dk_2d,
+                                            (self.bn_cta, 16),
+                                            (0, m2_col16_base + _cutlass.Int32(m2_k32 * 2 + m2_q16)),
+                                        )
+                                    )
+                                    _cute.copy(m2_tiled_t2r, m2_tDt_dk, m2_tDr_tmp)
+                                    _cute.arch.fence_view_async_tmem_load()
+                                    for m2_kv4 in _cutlass.range_constexpr(4):
+                                        m2_ka4 = m2_sP_row + (
+                                            (_cutlass.Uint32(m2_q16 * 4 + m2_kv4) ^ m2_sP_sw) * _cutlass.Uint32(16)
+                                        )
+                                        m2_kb4 = m2_kv4 * 4
+                                        _st_shared_v4_f32(
+                                            m2_ka4,
+                                            m2_tDr_tmp[m2_kb4 + 0] * m2_scale_f,
+                                            m2_tDr_tmp[m2_kb4 + 1] * m2_scale_f,
+                                            m2_tDr_tmp[m2_kb4 + 2] * m2_scale_f,
+                                            m2_tDr_tmp[m2_kb4 + 3] * m2_scale_f,
+                                        )
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
+                            else:
+                                wg1_bar.arrive_and_wait()
+                            m2_gc_k = (
+                                _cutlass.Int64(m2_dh * 128 + m2_k32 * 32)
+                                + _cutlass.Int64(m2_col_half_off)
+                                + _cutlass.Int64(m2_c4_col)
+                            )
+                            for m2_rb_k in _cutlass.range_constexpr(8):
+                                m2_r_k = _cutlass.Int32(m2_rb_k * 16) + m2_r_loc
+                                if m2_r_k < m2_my_cnt:
+                                    m2_sw_k = m2_c4_u32 ^ (_cutlass.Uint32(m2_r_k) & _cutlass.Uint32(7))
+                                    m2_sa_k = (
+                                        m2_sE_base
+                                        + _cutlass.Uint32(m2_r_k) * _cutlass.Uint32(128)
+                                        + m2_sw_k * _cutlass.Uint32(16)
+                                    )
+                                    m2_ga_k = m2_mdK_base + (
+                                        m2_k_head_base + _cutlass.Int64(my_k_base + m2_r_k) * m2_k_row_stride + m2_gc_k
+                                    ) * _cutlass.Int64(4)
+                                    if _cutlass.const_expr(self.use_atomic):
+                                        _lds128_red_add_f32x4(m2_sa_k, m2_ga_k)
+                                    elif _cutlass.const_expr(self.has_tails):
+                                        _lds128_add_stg128_f32x4(m2_sa_k, m2_ga_k)
+                                    else:
+                                        _lds128_stg128(m2_sa_k, m2_ga_k)
+                            if m2_half_id == _cutlass.Int32(0):
+                                wg0_bar.arrive_and_wait()
+                            else:
+                                wg1_bar.arrive_and_wait()
+                    pipe_dk.consumer_release(m2_dk_cons)
+                    m2_dk_cons.advance()
+                else:
+                    if _cutlass.const_expr((not self.use_atomic) and (not self.has_tails)):
+                        for m2_dh_z in _cutlass.range_constexpr(self.num_dk_halves):
+                            for m2_k32_z in _cutlass.range_constexpr(2):
+                                m2_gc_kz = (
+                                    _cutlass.Int64(m2_dh_z * 128 + m2_k32_z * 32)
+                                    + _cutlass.Int64(m2_col_half_off)
+                                    + _cutlass.Int64(m2_c4_col)
+                                )
+                                for m2_rb_kz in _cutlass.range_constexpr(8):
+                                    m2_r_kz = _cutlass.Int32(m2_rb_kz * 16) + m2_r_loc
+                                    if m2_r_kz < m2_my_cnt:
+                                        _stg128_zero(
+                                            m2_mdK_base
+                                            + (
+                                                m2_k_head_base
+                                                + _cutlass.Int64(my_k_base + m2_r_kz) * m2_k_row_stride
+                                                + m2_gc_kz
+                                            )
+                                            * _cutlass.Int64(4)
+                                        )
 
             else:
-                # ---- WG2: dV[:, 128:256] Zero-Spill Reg Accumulator + FP32 Epilogue ----
+                # ---- WG2: Dedicated dV[:, 0:128] (Stage 0, pipe_dv) Reg Accumulator + FP32 Epilogue ----
                 if _cutlass.const_expr(_REG_INC is not None):
                     _REG_INC(self.reg_wg2)
 
                 w2_tidx = tidx - _cutlass.Int32(256)
                 w2_dv_cons = _cu_pipe.make_pipeline_state(_cu_pipe.PipelineUserType.Consumer, 1)
-                w2_sample = tCt_acc_staged[None, None, None, 1][(None, None), 0, 0]
+                w2_sample = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
                 w2_sub16 = _cute.local_tile(w2_sample, (self.bn_cta, 16), (0, 0))
                 w2_atom_t2r = _cute.make_copy_atom(
                     _tcgen05.Ld32x32bOp(repeat=_tcgen05.Repetition.x16, pack=_tcgen05.Pack.NONE),
@@ -2592,65 +2091,43 @@ if _HAS_CUTLASS_SM100:
                 w2_acc6.fill(_cutlass.Float32(0.0))
                 w2_acc7.fill(_cutlass.Float32(0.0))
 
-                w2_tCt_dv1_2d = tCt_acc_staged[None, None, None, 1][(None, None), 0, 0]
-                w2_active_cnt = _cutlass.Int32(0)
+                w2_tCt_dv0_2d = tCt_acc_staged[None, None, None, 0][(None, None), 0, 0]
 
-                for w2_q_step in _cutlass.range(0, num_qp_run):
-                    w2_qp = _cutlass.Int32(self.num_qp_total - 1) - w2_q_step
-                    w2_qb0 = w2_qp << _cutlass.Int32(1)
-                    w2_qb1 = w2_qb0 + _cutlass.Int32(1)
-                    w2_act = _cutlass.Int32(0)
-                    if mBlockHasMask[bi, kx0, w2_qb0] != _cutlass.Int32(0):
-                        w2_act = _cutlass.Int32(1)
-                    if w2_qb1 < num_qb_i32:
-                        if mBlockHasMask[bi, kx0, w2_qb1] != _cutlass.Int32(0):
-                            w2_act = _cutlass.Int32(1)
-                    if kx1 < tiles_i32:
-                        if mBlockHasMask[bi, kx1, w2_qb0] != _cutlass.Int32(0):
-                            w2_act = _cutlass.Int32(1)
-                        if w2_qb1 < num_qb_i32:
-                            if mBlockHasMask[bi, kx1, w2_qb1] != _cutlass.Int32(0):
-                                w2_act = _cutlass.Int32(1)
-
-                    w2_g_run = _cutlass.Int32(0)
-                    if w2_act != _cutlass.Int32(0):
-                        w2_g_run = _cutlass.Int32(self.g_sub)
-
-                    for _w2_g in _cutlass.range(0, w2_g_run):
-                        pipe_dv.consumer_wait(w2_dv_cons)
-                        for w2_v16 in _cutlass.range_constexpr(8):
-                            w2_tDt_v = w2_thr_t2r.partition_S(
-                                _cute.local_tile(w2_tCt_dv1_2d, (self.bn_cta, 16), (0, w2_v16))
-                            )
-                            _cute.copy(w2_tiled_t2r, w2_tDt_v, w2_tDr_dv)
-                            _cute.arch.fence_view_async_tmem_load()
-                            if _cutlass.const_expr(w2_v16 == 0):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc0[w2_j] = w2_acc0[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 1):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc1[w2_j] = w2_acc1[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 2):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc2[w2_j] = w2_acc2[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 3):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc3[w2_j] = w2_acc3[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 4):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc4[w2_j] = w2_acc4[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 5):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc5[w2_j] = w2_acc5[w2_j] + w2_tDr_dv[w2_j]
-                            elif _cutlass.const_expr(w2_v16 == 6):
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc6[w2_j] = w2_acc6[w2_j] + w2_tDr_dv[w2_j]
-                            else:
-                                for w2_j in _cutlass.range_constexpr(16):
-                                    w2_acc7[w2_j] = w2_acc7[w2_j] + w2_tDr_dv[w2_j]
-                        pipe_dv.consumer_release(w2_dv_cons)
-                        w2_dv_cons.advance()
-                        w2_active_cnt = w2_active_cnt + _cutlass.Int32(1)
+                for _w2_idx in _cutlass.range(0, total_iters):
+                    pipe_dv.consumer_wait(w2_dv_cons)
+                    for w2_v16 in _cutlass.range_constexpr(8):
+                        w2_tDt_v = w2_thr_t2r.partition_S(
+                            _cute.local_tile(w2_tCt_dv0_2d, (self.bn_cta, 16), (0, w2_v16))
+                        )
+                        _cute.copy(w2_tiled_t2r, w2_tDt_v, w2_tDr_dv)
+                        _cute.arch.fence_view_async_tmem_load()
+                        if _cutlass.const_expr(w2_v16 == 7):
+                            pipe_dv.consumer_release(w2_dv_cons)
+                            w2_dv_cons.advance()
+                        if _cutlass.const_expr(w2_v16 == 0):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc0[w2_j] = w2_acc0[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 1):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc1[w2_j] = w2_acc1[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 2):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc2[w2_j] = w2_acc2[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 3):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc3[w2_j] = w2_acc3[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 4):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc4[w2_j] = w2_acc4[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 5):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc5[w2_j] = w2_acc5[w2_j] + w2_tDr_dv[w2_j]
+                        elif _cutlass.const_expr(w2_v16 == 6):
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc6[w2_j] = w2_acc6[w2_j] + w2_tDr_dv[w2_j]
+                        else:
+                            for w2_j in _cutlass.range_constexpr(16):
+                                w2_acc7[w2_j] = w2_acc7[w2_j] + w2_tDr_dv[w2_j]
 
                 _mw_qsa_epi_dv2(epi0_u32, _cutlass.Uint32(0))
 
@@ -2671,11 +2148,11 @@ if _HAS_CUTLASS_SM100:
                 ) * _cutlass.Int64(self.dv)
                 w2_v_row_stride = _cutlass.Int64(self.num_kv_heads * self.dv)
 
-                if w2_active_cnt > _cutlass.Int32(0):
+                if total_iters > _cutlass.Int32(0):
                     w2_sE_row = w2_sPT_base + _cutlass.Uint32(w2_row_loc) * _cutlass.Uint32(256)
                     w2_sE_sw = _cutlass.Uint32(w2_row_loc) & _cutlass.Uint32(15)
 
-                    # Sub-tile 2: cols 128..191 (w2_acc0..w2_acc3)
+                    # Sub-tile 0: cols 0..63 (w2_acc0..w2_acc3)
                     for w2_k4a in _cutlass.range_constexpr(4):
                         w2_ba = w2_k4a * 4
                         _st_shared_v4_f32(
@@ -2707,7 +2184,7 @@ if _HAS_CUTLASS_SM100:
                             w2_acc3[w2_ba + 3],
                         )
                     wg2_bar.arrive_and_wait()
-                    w2_g_col2 = _cutlass.Int64(128) + _cutlass.Int64(w2_c4_col)
+                    w2_g_col0 = _cutlass.Int64(w2_c4_col)
                     for w2_rb2 in _cutlass.range_constexpr(16):
                         w2_r2 = _cutlass.Int32(w2_rb2 * 8) + w2_r_loc_f
                         if w2_r2 < w2_my_cnt:
@@ -2718,7 +2195,7 @@ if _HAS_CUTLASS_SM100:
                                 + w2_sw2 * _cutlass.Uint32(16)
                             )
                             w2_ga2 = w2_mdV_base + (
-                                w2_v_head_base + _cutlass.Int64(my_k_base + w2_r2) * w2_v_row_stride + w2_g_col2
+                                w2_v_head_base + _cutlass.Int64(my_k_base + w2_r2) * w2_v_row_stride + w2_g_col0
                             ) * _cutlass.Int64(4)
                             if _cutlass.const_expr(self.use_atomic):
                                 _lds128_red_add_f32x4(w2_sa2, w2_ga2)
@@ -2728,7 +2205,7 @@ if _HAS_CUTLASS_SM100:
                                 _lds128_stg128(w2_sa2, w2_ga2)
                     wg2_bar.arrive_and_wait()
 
-                    # Sub-tile 3: cols 192..255 (w2_acc4..w2_acc7)
+                    # Sub-tile 1: cols 64..127 (w2_acc4..w2_acc7)
                     for w2_k4b in _cutlass.range_constexpr(4):
                         w2_bb = w2_k4b * 4
                         _st_shared_v4_f32(
@@ -2760,7 +2237,7 @@ if _HAS_CUTLASS_SM100:
                             w2_acc7[w2_bb + 3],
                         )
                     wg2_bar.arrive_and_wait()
-                    w2_g_col3 = _cutlass.Int64(192) + _cutlass.Int64(w2_c4_col)
+                    w2_g_col1 = _cutlass.Int64(64) + w2_g_col0
                     for w2_rb3 in _cutlass.range_constexpr(16):
                         w2_r3 = _cutlass.Int32(w2_rb3 * 8) + w2_r_loc_f
                         if w2_r3 < w2_my_cnt:
@@ -2771,7 +2248,7 @@ if _HAS_CUTLASS_SM100:
                                 + w2_sw3 * _cutlass.Uint32(16)
                             )
                             w2_ga3 = w2_mdV_base + (
-                                w2_v_head_base + _cutlass.Int64(my_k_base + w2_r3) * w2_v_row_stride + w2_g_col3
+                                w2_v_head_base + _cutlass.Int64(my_k_base + w2_r3) * w2_v_row_stride + w2_g_col1
                             ) * _cutlass.Int64(4)
                             if _cutlass.const_expr(self.use_atomic):
                                 _lds128_red_add_f32x4(w2_sa3, w2_ga3)
@@ -2783,7 +2260,7 @@ if _HAS_CUTLASS_SM100:
                 else:
                     if _cutlass.const_expr((not self.use_atomic) and (not self.has_tails)):
                         for w2_sub_z in _cutlass.range_constexpr(2):
-                            w2_g_col_z = _cutlass.Int64(128 + w2_sub_z * 64) + _cutlass.Int64(w2_c4_col)
+                            w2_g_col_z = _cutlass.Int64(w2_sub_z * 64) + _cutlass.Int64(w2_c4_col)
                             for w2_rb_z in _cutlass.range_constexpr(16):
                                 w2_r_z = _cutlass.Int32(w2_rb_z * 8) + w2_r_loc_f
                                 if w2_r_z < w2_my_cnt:
@@ -2886,7 +2363,6 @@ if _HAS_CUTLASS_SM100:
                 tiled_mma_mn_zero, mma_tiler_mnk, self.elem_dtype, self.num_qdo_bufs
             )
             sPT_layout = _sm100_utils.make_smem_layout_a(tiled_mma_mn_zero, mma_tiler_mnk, self.elem_dtype, 2)
-            sdST_layout = _sm100_utils.make_smem_layout_a(tiled_mma_mn_zero, mma_tiler_mnk, self.elem_dtype, 2)
 
             sK_s0 = _cute.slice_(sK_layout, (None, None, None, 0))
             sV_s0 = _cute.slice_(sV_layout, (None, None, None, 0))
@@ -2914,7 +2390,7 @@ if _HAS_CUTLASS_SM100:
                 g2s_op, mQmn_nkh, sQdOmn_s0, mma_tiler_mnk, tiled_mma_mn_zero, cluster_layout_vmnk.shape
             )
 
-            grid_x = self.num_k_tiles * self.h_grid * 2
+            grid_x = self.num_k_tiles * self.h_total * 2
             self.kernel(
                 tiled_mma_k_zero,
                 tiled_mma_k_acc,
@@ -2949,9 +2425,8 @@ if _HAS_CUTLASS_SM100:
                 sQdOk_layout,
                 sQdOmn_layout,
                 sPT_layout,
-                sdST_layout,
             ).launch(
-                grid=(grid_x, 1, self.batch),
+                grid=(grid_x, 1, 1),
                 block=(self.num_threads, 1, 1),
                 cluster=(self.cluster_m, 1, 1),
                 min_blocks_per_mp=1,
@@ -2980,6 +2455,7 @@ def get_cute_qsa_bwd_dkv_d256_ffi(
     softmax_scale,
     dtype,
     g_splits=1,
+    use_fa4_x32=False,
 ):
     """Build a cached drop-in CuTe SM100 FFI callable matching TileLang's 17-input QSA ``bwd_dkv`` contract.
 
@@ -3035,6 +2511,7 @@ def get_cute_qsa_bwd_dkv_d256_ffi(
         do_shape = (b * hq, ql, 256)
 
     dkv_shape = (b, kv, hkv, 256)
+    use_fa4_x32_b = bool(use_fa4_x32)
     kernel = CuteQsaBwdDKV256Kernel(
         batch=b,
         q_len=ql,
@@ -3053,14 +2530,15 @@ def get_cute_qsa_bwd_dkv_d256_ffi(
         is_fp16=is_fp16,
         is_bshd=is_bshd,
         g_splits=gs,
+        use_fa4_x32=use_fa4_x32_b,
     )
     tag = (
-        f"d256_{'f16' if is_fp16 else 'bf16'}_{'bshd' if is_bshd else 'bhtd'}"
+        f"dkv256v13_{'f16' if is_fp16 else 'bf16'}_{'bshd' if is_bshd else 'bhtd'}"
         f"_b{b}_q{ql}_k{kv}_h{hq}_{hkv}_{hidx}_gs{gs}"
         f"_t{int(bool(has_tails))}_c{int(bool(causal))}"
         f"_qp{int(has_q_pos_b)}_kp{int(has_kv_pos_b)}_ph{int(bool(has_q_phys))}"
         f"_kv{int(has_key_valid_b)}_sg{int(has_segments_b)}"
-        f"_s{round(float(softmax_scale), 8)}"
+        f"_s{round(float(softmax_scale), 8)}{'_x32' if use_fa4_x32_b else ''}"
     )
 
     raw_ffi = _build_cute_qsa_ffi_call(
@@ -3070,8 +2548,8 @@ def get_cute_qsa_bwd_dkv_d256_ffi(
             jax.ShapeDtypeStruct(k_shape, dt),
             jax.ShapeDtypeStruct(v_shape, dt),
             jax.ShapeDtypeStruct(do_shape, dt),
-            jax.ShapeDtypeStruct((r, hq), jnp.float32),
-            jax.ShapeDtypeStruct((r, hq), jnp.float32),
+            jax.ShapeDtypeStruct((b * hq, ql), jnp.float32),
+            jax.ShapeDtypeStruct((b * hq, ql), jnp.float32),
             jax.ShapeDtypeStruct((b_idx, tiles, ql), np.int64),
             jax.ShapeDtypeStruct((b_idx, tiles, ql), np.int64),
             jax.ShapeDtypeStruct((b_idx, tiles, num_qb), jnp.int32),
@@ -3121,13 +2599,15 @@ def get_cute_qsa_bwd_dkv_d256_ffi(
             k_3d = jnp.reshape(jnp.transpose(k, (0, 2, 1, 3)), k_shape)
             v_3d = jnp.reshape(jnp.transpose(v, (0, 2, 1, 3)), v_shape)
             do_3d = jnp.reshape(jnp.transpose(do, (0, 2, 1, 3)), do_shape)
+        lse_bht = jnp.reshape(jnp.transpose(jnp.reshape(lse, (b, ql, hq)), (0, 2, 1)), (b * hq, ql))
+        delta_bht = jnp.reshape(jnp.transpose(jnp.reshape(delta, (b, ql, hq)), (0, 2, 1)), (b * hq, ql))
         return raw_ffi(
             q_3d,
             k_3d,
             v_3d,
             do_3d,
-            lse,
-            delta,
+            lse_bht,
+            delta_bht,
             mask_lo,
             mask_hi,
             block_has_mask,
@@ -3166,6 +2646,7 @@ def sm100_cute_qsa_bwd_dkv_d256(
     q_seg: jax.Array | None = None,
     kv_seg: jax.Array | None = None,
     g_splits: int = 1,
+    use_fa4_x32: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Execute Blackwell SM100 2-CTA ``tcgen05`` QSA sparse ``bwd_dkv`` for ``D=256``."""
     b, ql, hq, d = map(int, query.shape)
@@ -3207,6 +2688,7 @@ def sm100_cute_qsa_bwd_dkv_d256(
         softmax_scale=float(softmax_scale),
         dtype=query.dtype,
         g_splits=int(g_splits),
+        use_fa4_x32=bool(use_fa4_x32),
     )
     return ffi(
         query,

@@ -230,6 +230,7 @@ def make_moe_group_topk_select_fwd_prim_func(
                 s_red_val = T.alloc_shared((WARPS, RED_STRIDE), accum)
                 s_red_sum = T.alloc_shared((WARPS, RED_STRIDE), accum)
                 s_red_p = T.alloc_shared((WARPS, 2, RED_STRIDE_64), "int64")
+                s_win_idx = T.alloc_shared((WARPS, 4), "int32")
                 s_out_w = T.alloc_shared((WARPS, K_PAD), accum)
                 s_out_idx = T.alloc_shared((WARPS, K_PAD), "int32")
                 s_denom = T.alloc_shared((WARPS_PAD,), accum)
@@ -254,6 +255,14 @@ def make_moe_group_topk_select_fwd_prim_func(
                 pack_masked_v = T.alloc_var("int64")
                 best_p = T.alloc_var("int64")
                 win_p = T.alloc_var("int64")
+                p0_v = T.alloc_var("int64")
+                p1_v = T.alloc_var("int64")
+                p2_v = T.alloc_var("int64")
+                p3_v = T.alloc_var("int64")
+                m0_v = T.alloc_var(accum)
+                m1_v = T.alloc_var(accum)
+                m2_v = T.alloc_var(accum)
+                m3_v = T.alloc_var(accum)
 
                 x_v = T.alloc_var(accum)
                 e_exp_v = T.alloc_var(accum)
@@ -304,10 +313,18 @@ def make_moe_group_topk_select_fwd_prim_func(
                     s_red_val[w, lane] = best_v
                     T.sync_threads()
 
-                    for shift in T.unroll(5):
-                        if lane < (16 >> shift):
-                            s_red_val[w, lane] = T.max(s_red_val[w, lane], s_red_val[w, lane + (16 >> shift)])
-                        T.sync_threads()
+                    if lane == 0:
+                        m0_v = s_red_val[w, 0]
+                        m1_v = s_red_val[w, 1]
+                        m2_v = s_red_val[w, 2]
+                        m3_v = s_red_val[w, 3]
+                        for r_k in T.unroll(7):
+                            m0_v = T.max(m0_v, s_red_val[w, (r_k + 1) * 4 + 0])
+                            m1_v = T.max(m1_v, s_red_val[w, (r_k + 1) * 4 + 1])
+                            m2_v = T.max(m2_v, s_red_val[w, (r_k + 1) * 4 + 2])
+                            m3_v = T.max(m3_v, s_red_val[w, (r_k + 1) * 4 + 3])
+                        s_red_val[w, 0] = T.max(T.max(m0_v, m1_v), T.max(m2_v, m3_v))
+                    T.sync_threads()
                     row_max_v = s_red_val[w, 0]
 
                     acc_v = zero_v
@@ -321,10 +338,18 @@ def make_moe_group_topk_select_fwd_prim_func(
                     s_red_sum[w, lane] = acc_v
                     T.sync_threads()
 
-                    for shift in T.unroll(5):
-                        if lane < (16 >> shift):
-                            s_red_sum[w, lane] = s_red_sum[w, lane] + s_red_sum[w, lane + (16 >> shift)]
-                        T.sync_threads()
+                    if lane == 0:
+                        m0_v = s_red_sum[w, 0]
+                        m1_v = s_red_sum[w, 1]
+                        m2_v = s_red_sum[w, 2]
+                        m3_v = s_red_sum[w, 3]
+                        for r_k in T.unroll(7):
+                            m0_v = m0_v + s_red_sum[w, (r_k + 1) * 4 + 0]
+                            m1_v = m1_v + s_red_sum[w, (r_k + 1) * 4 + 1]
+                            m2_v = m2_v + s_red_sum[w, (r_k + 1) * 4 + 2]
+                            m3_v = m3_v + s_red_sum[w, (r_k + 1) * 4 + 3]
+                        s_red_sum[w, 0] = (m0_v + m1_v) + (m2_v + m3_v)
+                    T.sync_threads()
                     row_inv_sum_v = one_v / s_red_sum[w, 0]
 
                     for vb in T.unroll(NUM_VBLKS):
@@ -465,31 +490,33 @@ def make_moe_group_topk_select_fwd_prim_func(
                     T.sync_threads()
 
                 # --------------------------------------------------------------
-                # Phase 3: Register-resident branchless int64 binary-tree top-k
+                # Phase 3: 2-barrier register-resident fused mask-and-next-max top-k
                 # --------------------------------------------------------------
+                best_p = pack_masked_v
+                for u in T.unroll(ELEMS_PER_LANE):
+                    best_p = T.max(best_p, r_pack[u])
+
                 mass_v = zero_v
                 elig_bits_v = 0
                 for step in T.serial(K_):
                     buf_slot = step & 1
-                    best_p = pack_masked_v
-                    for u in T.unroll(ELEMS_PER_LANE):
-                        best_p = T.max(best_p, r_pack[u])
                     s_red_p[w, buf_slot, lane] = best_p
                     T.sync_threads()
 
-                    for shift in T.unroll(5):
-                        if lane < (16 >> shift):
-                            s_red_p[w, buf_slot, lane] = T.max(
-                                s_red_p[w, buf_slot, lane],
-                                s_red_p[w, buf_slot, lane + (16 >> shift)],
-                            )
-                        T.sync_threads()
-
-                    win_p = s_red_p[w, buf_slot, 0]
-                    win_idx_v = (E - 1) - T.Cast("int32", T.Cast("uint64", win_p) & T.Cast("uint64", 1023))
-                    win_idx_v = T.min(T.max(win_idx_v, 0), E - 1)
-
                     if lane == 0:
+                        p0_v = s_red_p[w, buf_slot, 0]
+                        p1_v = s_red_p[w, buf_slot, 1]
+                        p2_v = s_red_p[w, buf_slot, 2]
+                        p3_v = s_red_p[w, buf_slot, 3]
+                        for r_k in T.unroll(7):
+                            p0_v = T.max(p0_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 0])
+                            p1_v = T.max(p1_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 1])
+                            p2_v = T.max(p2_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 2])
+                            p3_v = T.max(p3_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 3])
+                        win_p = T.max(T.max(p0_v, p1_v), T.max(p2_v, p3_v))
+                        win_idx_v = (E - 1) - T.Cast("int32", T.Cast("uint64", win_p) & T.Cast("uint64", 1023))
+                        win_idx_v = T.min(T.max(win_idx_v, 0), E - 1)
+                        s_win_idx[w, buf_slot] = win_idx_v
                         win_raw_v = s_score[w, win_idx_v]
                         s_out_idx[w, step] = win_idx_v
                         s_out_w[w, step] = win_raw_v
@@ -501,12 +528,16 @@ def make_moe_group_topk_select_fwd_prim_func(
                                     elig_bits_v = elig_bits_v | (1 << step)
                             else:
                                 elig_bits_v = elig_bits_v | (1 << step)
+                    T.sync_threads()
 
+                    win_idx_v = s_win_idx[w, buf_slot]
+                    best_p = pack_masked_v
                     for vb in T.unroll(NUM_VBLKS):
                         base_e = (vb * 32 + lane) * VEC
                         for vi in T.unroll(VEC):
                             if (base_e + vi) == win_idx_v:
                                 r_pack[vb * VEC + vi] = pack_masked_v
+                            best_p = T.max(best_p, r_pack[vb * VEC + vi])
 
                 # --------------------------------------------------------------
                 # Phase 4: Normalize, scale, and coalesced output store
@@ -556,6 +587,7 @@ def make_moe_group_topk_select_fwd_prim_func(
             s_red_val = T.alloc_shared((WARPS, RED_STRIDE), accum)
             s_red_sum = T.alloc_shared((WARPS, RED_STRIDE), accum)
             s_red_p = T.alloc_shared((WARPS, 2, RED_STRIDE_64), "int64")
+            s_win_idx = T.alloc_shared((WARPS, 4), "int32")
             s_out_w = T.alloc_shared((WARPS, K_PAD), accum)
             s_out_idx = T.alloc_shared((WARPS, K_PAD), "int32")
             s_denom = T.alloc_shared((WARPS_PAD,), accum)
@@ -579,6 +611,14 @@ def make_moe_group_topk_select_fwd_prim_func(
             pack_masked_v = T.alloc_var("int64")
             best_p = T.alloc_var("int64")
             win_p = T.alloc_var("int64")
+            p0_v = T.alloc_var("int64")
+            p1_v = T.alloc_var("int64")
+            p2_v = T.alloc_var("int64")
+            p3_v = T.alloc_var("int64")
+            m0_v = T.alloc_var(accum)
+            m1_v = T.alloc_var(accum)
+            m2_v = T.alloc_var(accum)
+            m3_v = T.alloc_var(accum)
 
             x_v = T.alloc_var(accum)
             e_exp_v = T.alloc_var(accum)
@@ -627,10 +667,18 @@ def make_moe_group_topk_select_fwd_prim_func(
                 s_red_val[w, lane] = best_v
                 T.sync_threads()
 
-                for shift in T.unroll(5):
-                    if lane < (16 >> shift):
-                        s_red_val[w, lane] = T.max(s_red_val[w, lane], s_red_val[w, lane + (16 >> shift)])
-                    T.sync_threads()
+                if lane == 0:
+                    m0_v = s_red_val[w, 0]
+                    m1_v = s_red_val[w, 1]
+                    m2_v = s_red_val[w, 2]
+                    m3_v = s_red_val[w, 3]
+                    for r_k in T.unroll(7):
+                        m0_v = T.max(m0_v, s_red_val[w, (r_k + 1) * 4 + 0])
+                        m1_v = T.max(m1_v, s_red_val[w, (r_k + 1) * 4 + 1])
+                        m2_v = T.max(m2_v, s_red_val[w, (r_k + 1) * 4 + 2])
+                        m3_v = T.max(m3_v, s_red_val[w, (r_k + 1) * 4 + 3])
+                    s_red_val[w, 0] = T.max(T.max(m0_v, m1_v), T.max(m2_v, m3_v))
+                T.sync_threads()
                 row_max_v = s_red_val[w, 0]
 
                 acc_v = zero_v
@@ -646,10 +694,18 @@ def make_moe_group_topk_select_fwd_prim_func(
                 s_red_sum[w, lane] = acc_v
                 T.sync_threads()
 
-                for shift in T.unroll(5):
-                    if lane < (16 >> shift):
-                        s_red_sum[w, lane] = s_red_sum[w, lane] + s_red_sum[w, lane + (16 >> shift)]
-                    T.sync_threads()
+                if lane == 0:
+                    m0_v = s_red_sum[w, 0]
+                    m1_v = s_red_sum[w, 1]
+                    m2_v = s_red_sum[w, 2]
+                    m3_v = s_red_sum[w, 3]
+                    for r_k in T.unroll(7):
+                        m0_v = m0_v + s_red_sum[w, (r_k + 1) * 4 + 0]
+                        m1_v = m1_v + s_red_sum[w, (r_k + 1) * 4 + 1]
+                        m2_v = m2_v + s_red_sum[w, (r_k + 1) * 4 + 2]
+                        m3_v = m3_v + s_red_sum[w, (r_k + 1) * 4 + 3]
+                    s_red_sum[w, 0] = (m0_v + m1_v) + (m2_v + m3_v)
+                T.sync_threads()
                 row_inv_sum_v = one_v / s_red_sum[w, 0]
 
                 for u in T.unroll(ELEMS_PER_LANE):
@@ -789,31 +845,33 @@ def make_moe_group_topk_select_fwd_prim_func(
                 T.sync_threads()
 
             # ------------------------------------------------------------------
-            # Phase 3: Register-resident branchless int64 binary-tree top-k
+            # Phase 3: 2-barrier register-resident fused mask-and-next-max top-k
             # ------------------------------------------------------------------
+            best_p = pack_masked_v
+            for u in T.unroll(ELEMS_PER_LANE):
+                best_p = T.max(best_p, r_pack[u])
+
             mass_v = zero_v
             elig_bits_v = 0
             for step in T.serial(K_):
                 buf_slot = step & 1
-                best_p = pack_masked_v
-                for u in T.unroll(ELEMS_PER_LANE):
-                    best_p = T.max(best_p, r_pack[u])
                 s_red_p[w, buf_slot, lane] = best_p
                 T.sync_threads()
 
-                for shift in T.unroll(5):
-                    if lane < (16 >> shift):
-                        s_red_p[w, buf_slot, lane] = T.max(
-                            s_red_p[w, buf_slot, lane],
-                            s_red_p[w, buf_slot, lane + (16 >> shift)],
-                        )
-                    T.sync_threads()
-
-                win_p = s_red_p[w, buf_slot, 0]
-                win_idx_v = (E - 1) - T.Cast("int32", T.Cast("uint64", win_p) & T.Cast("uint64", 1023))
-                win_idx_v = T.min(T.max(win_idx_v, 0), E - 1)
-
                 if lane == 0:
+                    p0_v = s_red_p[w, buf_slot, 0]
+                    p1_v = s_red_p[w, buf_slot, 1]
+                    p2_v = s_red_p[w, buf_slot, 2]
+                    p3_v = s_red_p[w, buf_slot, 3]
+                    for r_k in T.unroll(7):
+                        p0_v = T.max(p0_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 0])
+                        p1_v = T.max(p1_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 1])
+                        p2_v = T.max(p2_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 2])
+                        p3_v = T.max(p3_v, s_red_p[w, buf_slot, (r_k + 1) * 4 + 3])
+                    win_p = T.max(T.max(p0_v, p1_v), T.max(p2_v, p3_v))
+                    win_idx_v = (E - 1) - T.Cast("int32", T.Cast("uint64", win_p) & T.Cast("uint64", 1023))
+                    win_idx_v = T.min(T.max(win_idx_v, 0), E - 1)
+                    s_win_idx[w, buf_slot] = win_idx_v
                     win_raw_v = s_score[w, win_idx_v]
                     s_out_idx[w, step] = win_idx_v
                     s_out_w[w, step] = win_raw_v
@@ -825,10 +883,14 @@ def make_moe_group_topk_select_fwd_prim_func(
                                 elig_bits_v = elig_bits_v | (1 << step)
                         else:
                             elig_bits_v = elig_bits_v | (1 << step)
+                T.sync_threads()
 
+                win_idx_v = s_win_idx[w, buf_slot]
+                best_p = pack_masked_v
                 for u in T.unroll(ELEMS_PER_LANE):
                     if (u * 32 + lane) == win_idx_v:
                         r_pack[u] = pack_masked_v
+                    best_p = T.max(best_p, r_pack[u])
 
             # ------------------------------------------------------------------
             # Phase 4: Normalize, scale, and coalesced output store
@@ -980,6 +1042,10 @@ def make_moe_group_topk_select_bwd_prim_func(
                 acc_v = T.alloc_var(accum)
                 e_exp_v = T.alloc_var(accum)
                 row_inv_sum_v = T.alloc_var(accum)
+                m0_v = T.alloc_var(accum)
+                m1_v = T.alloc_var(accum)
+                m2_v = T.alloc_var(accum)
+                m3_v = T.alloc_var(accum)
 
                 zero_v = 0.0
                 one_v = 1.0
@@ -1053,10 +1119,18 @@ def make_moe_group_topk_select_bwd_prim_func(
                     s_red_max[w, lane] = best_v
                     T.sync_threads()
 
-                    for shift in T.unroll(5):
-                        if lane < (16 >> shift):
-                            s_red_max[w, lane] = T.max(s_red_max[w, lane], s_red_max[w, lane + (16 >> shift)])
-                        T.sync_threads()
+                    if lane == 0:
+                        m0_v = s_red_max[w, 0]
+                        m1_v = s_red_max[w, 1]
+                        m2_v = s_red_max[w, 2]
+                        m3_v = s_red_max[w, 3]
+                        for r_k in T.unroll(7):
+                            m0_v = T.max(m0_v, s_red_max[w, (r_k + 1) * 4 + 0])
+                            m1_v = T.max(m1_v, s_red_max[w, (r_k + 1) * 4 + 1])
+                            m2_v = T.max(m2_v, s_red_max[w, (r_k + 1) * 4 + 2])
+                            m3_v = T.max(m3_v, s_red_max[w, (r_k + 1) * 4 + 3])
+                        s_red_max[w, 0] = T.max(T.max(m0_v, m1_v), T.max(m2_v, m3_v))
+                    T.sync_threads()
                     row_max_v = s_red_max[w, 0]
 
                     acc_v = zero_v
@@ -1070,10 +1144,18 @@ def make_moe_group_topk_select_bwd_prim_func(
                     s_red_sum[w, lane] = acc_v
                     T.sync_threads()
 
-                    for shift in T.unroll(5):
-                        if lane < (16 >> shift):
-                            s_red_sum[w, lane] = s_red_sum[w, lane] + s_red_sum[w, lane + (16 >> shift)]
-                        T.sync_threads()
+                    if lane == 0:
+                        m0_v = s_red_sum[w, 0]
+                        m1_v = s_red_sum[w, 1]
+                        m2_v = s_red_sum[w, 2]
+                        m3_v = s_red_sum[w, 3]
+                        for r_k in T.unroll(7):
+                            m0_v = m0_v + s_red_sum[w, (r_k + 1) * 4 + 0]
+                            m1_v = m1_v + s_red_sum[w, (r_k + 1) * 4 + 1]
+                            m2_v = m2_v + s_red_sum[w, (r_k + 1) * 4 + 2]
+                            m3_v = m3_v + s_red_sum[w, (r_k + 1) * 4 + 3]
+                        s_red_sum[w, 0] = (m0_v + m1_v) + (m2_v + m3_v)
+                    T.sync_threads()
                     row_inv_sum_v = one_v / s_red_sum[w, 0]
                     dot_soft_v = s_dot[w]
 
@@ -1149,6 +1231,10 @@ def make_moe_group_topk_select_bwd_prim_func(
             acc_v = T.alloc_var(accum)
             e_exp_v = T.alloc_var(accum)
             row_inv_sum_v = T.alloc_var(accum)
+            m0_v = T.alloc_var(accum)
+            m1_v = T.alloc_var(accum)
+            m2_v = T.alloc_var(accum)
+            m3_v = T.alloc_var(accum)
 
             zero_v = 0.0
             one_v = 1.0
@@ -1222,10 +1308,18 @@ def make_moe_group_topk_select_bwd_prim_func(
                 s_red_max[w, lane] = best_v
                 T.sync_threads()
 
-                for shift in T.unroll(5):
-                    if lane < (16 >> shift):
-                        s_red_max[w, lane] = T.max(s_red_max[w, lane], s_red_max[w, lane + (16 >> shift)])
-                    T.sync_threads()
+                if lane == 0:
+                    m0_v = s_red_max[w, 0]
+                    m1_v = s_red_max[w, 1]
+                    m2_v = s_red_max[w, 2]
+                    m3_v = s_red_max[w, 3]
+                    for r_k in T.unroll(7):
+                        m0_v = T.max(m0_v, s_red_max[w, (r_k + 1) * 4 + 0])
+                        m1_v = T.max(m1_v, s_red_max[w, (r_k + 1) * 4 + 1])
+                        m2_v = T.max(m2_v, s_red_max[w, (r_k + 1) * 4 + 2])
+                        m3_v = T.max(m3_v, s_red_max[w, (r_k + 1) * 4 + 3])
+                    s_red_max[w, 0] = T.max(T.max(m0_v, m1_v), T.max(m2_v, m3_v))
+                T.sync_threads()
                 row_max_v = s_red_max[w, 0]
 
                 acc_v = zero_v
@@ -1241,10 +1335,18 @@ def make_moe_group_topk_select_bwd_prim_func(
                 s_red_sum[w, lane] = acc_v
                 T.sync_threads()
 
-                for shift in T.unroll(5):
-                    if lane < (16 >> shift):
-                        s_red_sum[w, lane] = s_red_sum[w, lane] + s_red_sum[w, lane + (16 >> shift)]
-                    T.sync_threads()
+                if lane == 0:
+                    m0_v = s_red_sum[w, 0]
+                    m1_v = s_red_sum[w, 1]
+                    m2_v = s_red_sum[w, 2]
+                    m3_v = s_red_sum[w, 3]
+                    for r_k in T.unroll(7):
+                        m0_v = m0_v + s_red_sum[w, (r_k + 1) * 4 + 0]
+                        m1_v = m1_v + s_red_sum[w, (r_k + 1) * 4 + 1]
+                        m2_v = m2_v + s_red_sum[w, (r_k + 1) * 4 + 2]
+                        m3_v = m3_v + s_red_sum[w, (r_k + 1) * 4 + 3]
+                    s_red_sum[w, 0] = (m0_v + m1_v) + (m2_v + m3_v)
+                T.sync_threads()
                 row_inv_sum_v = one_v / s_red_sum[w, 0]
                 dot_soft_v = s_dot[w]
 

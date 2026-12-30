@@ -156,7 +156,7 @@ def make_gated_residual_mix_mean_fwd_prim_func(
 
     if BV > 0:
         H_TILES = (WV + BV - 1) // BV
-        RPC = 2
+        RPC = 4
 
         if HC == 4:
 
@@ -171,13 +171,10 @@ def make_gated_residual_mix_mean_fwd_prim_func(
                     v_idx = bx * BV + tid
 
                     u0 = T.alloc_local((VEC,), u_ts)
-                    u1 = T.alloc_local((VEC,), u_ts)
-                    u2 = T.alloc_local((VEC,), u_ts)
-                    u3 = T.alloc_local((VEC,), u_ts)
                     n0 = T.alloc_local((VEC,), n_ts)
+                    u1 = T.alloc_local((VEC,), u_ts)
                     n1 = T.alloc_local((VEC,), n_ts)
-                    n2 = T.alloc_local((VEC,), n_ts)
-                    n3 = T.alloc_local((VEC,), n_ts)
+                    acc_loc = T.alloc_local((VEC,), accum)
                     out_loc = T.alloc_local((VEC,), o_ts)
                     t_v = T.alloc_var("int32")
                     acc_v = T.alloc_var(accum)
@@ -185,10 +182,10 @@ def make_gated_residual_mix_mean_fwd_prim_func(
                     sv = T.alloc_var(accum)
 
                     if v_idx < WV:
-                        for r_off in T.unroll(RPC):
+                        for r_off in T.serial(RPC):
                             t_v = bt * RPC + r_off
                             if t_v < N:
-                                # Issue all 8 128-bit LDG.E.128 loads back-to-back across the 4 streams.
+                                # Pair 0 (streams 0, 1): 4 back-to-back LDG.E.128, ~34 regs/thread.
                                 for e in T.vectorized(VEC):
                                     u0[e] = UpLogits[t_v, 0, v_idx, e]
                                 for e in T.vectorized(VEC):
@@ -197,14 +194,6 @@ def make_gated_residual_mix_mean_fwd_prim_func(
                                     u1[e] = UpLogits[t_v, 1, v_idx, e]
                                 for e in T.vectorized(VEC):
                                     n1[e] = Normed[t_v, 1, v_idx, e]
-                                for e in T.vectorized(VEC):
-                                    u2[e] = UpLogits[t_v, 2, v_idx, e]
-                                for e in T.vectorized(VEC):
-                                    n2[e] = Normed[t_v, 2, v_idx, e]
-                                for e in T.vectorized(VEC):
-                                    u3[e] = UpLogits[t_v, 3, v_idx, e]
-                                for e in T.vectorized(VEC):
-                                    n3[e] = Normed[t_v, 3, v_idx, e]
 
                                 for e in T.unroll(VEC):
                                     uv = T.Cast(accum, u0[e])
@@ -219,21 +208,32 @@ def make_gated_residual_mix_mean_fwd_prim_func(
                                         sv = 1.0 / (1.0 + T.exp2(uv * NEG_LOG2E_F))
                                     else:
                                         sv = 1.0 / (1.0 + T.exp(-uv))
+                                    acc_loc[e] = acc_v + sv * T.Cast(accum, n1[e])
+
+                                # Pair 1 (streams 2, 3): 4 back-to-back LDG.E.128 -> scale & store.
+                                for e in T.vectorized(VEC):
+                                    u0[e] = UpLogits[t_v, 2, v_idx, e]
+                                for e in T.vectorized(VEC):
+                                    n0[e] = Normed[t_v, 2, v_idx, e]
+                                for e in T.vectorized(VEC):
+                                    u1[e] = UpLogits[t_v, 3, v_idx, e]
+                                for e in T.vectorized(VEC):
+                                    n1[e] = Normed[t_v, 3, v_idx, e]
+
+                                for e in T.unroll(VEC):
+                                    uv = T.Cast(accum, u0[e])
+                                    if USE_FAST_EXP:
+                                        sv = 1.0 / (1.0 + T.exp2(uv * NEG_LOG2E_F))
+                                    else:
+                                        sv = 1.0 / (1.0 + T.exp(-uv))
+                                    acc_v = acc_loc[e] + sv * T.Cast(accum, n0[e])
+
+                                    uv = T.Cast(accum, u1[e])
+                                    if USE_FAST_EXP:
+                                        sv = 1.0 / (1.0 + T.exp2(uv * NEG_LOG2E_F))
+                                    else:
+                                        sv = 1.0 / (1.0 + T.exp(-uv))
                                     acc_v = acc_v + sv * T.Cast(accum, n1[e])
-
-                                    uv = T.Cast(accum, u2[e])
-                                    if USE_FAST_EXP:
-                                        sv = 1.0 / (1.0 + T.exp2(uv * NEG_LOG2E_F))
-                                    else:
-                                        sv = 1.0 / (1.0 + T.exp(-uv))
-                                    acc_v = acc_v + sv * T.Cast(accum, n2[e])
-
-                                    uv = T.Cast(accum, u3[e])
-                                    if USE_FAST_EXP:
-                                        sv = 1.0 / (1.0 + T.exp2(uv * NEG_LOG2E_F))
-                                    else:
-                                        sv = 1.0 / (1.0 + T.exp(-uv))
-                                    acc_v = acc_v + sv * T.Cast(accum, n3[e])
 
                                     out_loc[e] = T.Cast(o_ts, acc_v * 0.25)
 
@@ -547,7 +547,7 @@ def make_gated_residual_inject_fwd_prim_func(
 
     if BV > 0:
         H_TILES = (WV + BV - 1) // BV
-        RPC = 2
+        RPC = 4
 
         if HC == 4:
 
@@ -567,16 +567,12 @@ def make_gated_residual_inject_fwd_prim_func(
                     x1 = T.alloc_local((VEC,), x_ts)
                     x2 = T.alloc_local((VEC,), x_ts)
                     x3 = T.alloc_local((VEC,), x_ts)
-                    o0 = T.alloc_local((VEC,), o_ts)
-                    o1 = T.alloc_local((VEC,), o_ts)
-                    o2 = T.alloc_local((VEC,), o_ts)
-                    o3 = T.alloc_local((VEC,), o_ts)
+                    o_loc = T.alloc_local((VEC,), o_ts)
                     t_v = T.alloc_var("int32")
                     w0 = T.alloc_var(accum)
                     w1 = T.alloc_var(accum)
                     w2 = T.alloc_var(accum)
                     w3 = T.alloc_var(accum)
-                    yv = T.alloc_var(accum)
 
                     if v_idx < WV:
                         for r_off in T.unroll(RPC):
@@ -586,7 +582,7 @@ def make_gated_residual_inject_fwd_prim_func(
                                 w1 = T.Cast(accum, Weights[t_v, 1])
                                 w2 = T.Cast(accum, Weights[t_v, 2])
                                 w3 = T.Cast(accum, Weights[t_v, 3])
-                                # 5 back-to-back 128-bit LDG.E.128 loads in flight (~36 regs/thread).
+                                # 5 back-to-back 128-bit LDG.E.128 loads in flight (~26 regs/thread).
                                 for e in T.vectorized(VEC):
                                     y_loc[e] = Sublayer[t_v, v_idx, e]
                                 for e in T.vectorized(VEC):
@@ -599,20 +595,24 @@ def make_gated_residual_inject_fwd_prim_func(
                                     x3[e] = Hyper[t_v, 3, v_idx, e]
 
                                 for e in T.unroll(VEC):
-                                    yv = T.Cast(accum, y_loc[e])
-                                    o0[e] = T.Cast(o_ts, T.Cast(accum, x0[e]) + yv * w0)
-                                    o1[e] = T.Cast(o_ts, T.Cast(accum, x1[e]) + yv * w1)
-                                    o2[e] = T.Cast(o_ts, T.Cast(accum, x2[e]) + yv * w2)
-                                    o3[e] = T.Cast(o_ts, T.Cast(accum, x3[e]) + yv * w3)
+                                    o_loc[e] = T.Cast(o_ts, T.Cast(accum, x0[e]) + T.Cast(accum, y_loc[e]) * w0)
+                                for e in T.vectorized(VEC):
+                                    Out[t_v, 0, v_idx, e] = o_loc[e]
 
+                                for e in T.unroll(VEC):
+                                    o_loc[e] = T.Cast(o_ts, T.Cast(accum, x1[e]) + T.Cast(accum, y_loc[e]) * w1)
                                 for e in T.vectorized(VEC):
-                                    Out[t_v, 0, v_idx, e] = o0[e]
+                                    Out[t_v, 1, v_idx, e] = o_loc[e]
+
+                                for e in T.unroll(VEC):
+                                    o_loc[e] = T.Cast(o_ts, T.Cast(accum, x2[e]) + T.Cast(accum, y_loc[e]) * w2)
                                 for e in T.vectorized(VEC):
-                                    Out[t_v, 1, v_idx, e] = o1[e]
+                                    Out[t_v, 2, v_idx, e] = o_loc[e]
+
+                                for e in T.unroll(VEC):
+                                    o_loc[e] = T.Cast(o_ts, T.Cast(accum, x3[e]) + T.Cast(accum, y_loc[e]) * w3)
                                 for e in T.vectorized(VEC):
-                                    Out[t_v, 2, v_idx, e] = o2[e]
-                                for e in T.vectorized(VEC):
-                                    Out[t_v, 3, v_idx, e] = o3[e]
+                                    Out[t_v, 3, v_idx, e] = o_loc[e]
 
             return gated_residual_inject_fwd_hc4
 
@@ -711,6 +711,7 @@ def make_gated_residual_inject_bwd_prim_func(
 
         if HC == 4 and HT in (1, 2):
             RPC = 4
+            NUM_WARPS = BV // 32
             HAS_T1 = HT == 2
 
             @T.prim_func
@@ -721,13 +722,14 @@ def make_gated_residual_inject_bwd_prim_func(
                 dSublayer: T.Tensor((N, WV, VEC), y_ts),
                 dWeights: T.Tensor((N, 4), w_ts),
             ):
-                with T.Kernel(T.ceildiv(N, RPC), threads=BV) as (bt,):
+                with T.Kernel(T.ceildiv(N, RPC * 2), threads=BV) as (bt,):
                     tid = T.get_thread_binding(0)
                     v_col0 = tid
                     if HAS_T1:
                         v_col1 = BV + tid
 
-                    s_red = T.alloc_shared((RPC, 4, BV + 1), accum)
+                    s_red = T.alloc_shared((RPC, 4, BV), accum)
+                    s_w0 = T.alloc_shared((RPC, 4, 33), accum)
                     y_loc = T.alloc_local((VEC,), y_ts)
                     g0 = T.alloc_local((VEC,), g_ts)
                     g1 = T.alloc_local((VEC,), g_ts)
@@ -735,6 +737,7 @@ def make_gated_residual_inject_bwd_prim_func(
                     g3 = T.alloc_local((VEC,), g_ts)
                     dy_out = T.alloc_local((VEC,), y_ts)
 
+                    t_base = T.alloc_var("int32")
                     t_v = T.alloc_var("int32")
                     w0 = T.alloc_var(accum)
                     w1 = T.alloc_var(accum)
@@ -749,57 +752,36 @@ def make_gated_residual_inject_bwd_prim_func(
                     gv1 = T.alloc_var(accum)
                     gv2 = T.alloc_var(accum)
                     gv3 = T.alloc_var(accum)
+                    a0 = T.alloc_var(accum)
+                    a1 = T.alloc_var(accum)
+                    a2 = T.alloc_var(accum)
+                    a3 = T.alloc_var(accum)
 
-                    t_base = bt * RPC
-                    for r_off in T.unroll(RPC):
-                        t_v = t_base + r_off
-                        aw0 = 0.0
-                        aw1 = 0.0
-                        aw2 = 0.0
-                        aw3 = 0.0
-                        if t_v < N:
-                            w0 = T.Cast(accum, Weights[t_v, 0])
-                            w1 = T.Cast(accum, Weights[t_v, 1])
-                            w2 = T.Cast(accum, Weights[t_v, 2])
-                            w3 = T.Cast(accum, Weights[t_v, 3])
+                    for b_it in T.serial(2):
+                        t_base = bt * (RPC * 2) + b_it * RPC
+                        for r_off in T.unroll(RPC):
+                            t_v = t_base + r_off
+                            aw0 = 0.0
+                            aw1 = 0.0
+                            aw2 = 0.0
+                            aw3 = 0.0
+                            if t_v < N:
+                                w0 = T.Cast(accum, Weights[t_v, 0])
+                                w1 = T.Cast(accum, Weights[t_v, 1])
+                                w2 = T.Cast(accum, Weights[t_v, 2])
+                                w3 = T.Cast(accum, Weights[t_v, 3])
 
-                            if v_col0 < WV:
-                                for e in T.vectorized(VEC):
-                                    y_loc[e] = Sublayer[t_v, v_col0, e]
-                                for e in T.vectorized(VEC):
-                                    g0[e] = G[t_v, 0, v_col0, e]
-                                for e in T.vectorized(VEC):
-                                    g1[e] = G[t_v, 1, v_col0, e]
-                                for e in T.vectorized(VEC):
-                                    g2[e] = G[t_v, 2, v_col0, e]
-                                for e in T.vectorized(VEC):
-                                    g3[e] = G[t_v, 3, v_col0, e]
-                                for e in T.unroll(VEC):
-                                    yv = T.Cast(accum, y_loc[e])
-                                    gv0 = T.Cast(accum, g0[e])
-                                    gv1 = T.Cast(accum, g1[e])
-                                    gv2 = T.Cast(accum, g2[e])
-                                    gv3 = T.Cast(accum, g3[e])
-                                    aw0 = aw0 + gv0 * yv
-                                    aw1 = aw1 + gv1 * yv
-                                    aw2 = aw2 + gv2 * yv
-                                    aw3 = aw3 + gv3 * yv
-                                    dy_out[e] = T.Cast(y_ts, gv0 * w0 + gv1 * w1 + gv2 * w2 + gv3 * w3)
-                                for e in T.vectorized(VEC):
-                                    dSublayer[t_v, v_col0, e] = dy_out[e]
-
-                            if HAS_T1:
-                                if v_col1 < WV:
+                                if v_col0 < WV:
                                     for e in T.vectorized(VEC):
-                                        y_loc[e] = Sublayer[t_v, v_col1, e]
+                                        y_loc[e] = Sublayer[t_v, v_col0, e]
                                     for e in T.vectorized(VEC):
-                                        g0[e] = G[t_v, 0, v_col1, e]
+                                        g0[e] = G[t_v, 0, v_col0, e]
                                     for e in T.vectorized(VEC):
-                                        g1[e] = G[t_v, 1, v_col1, e]
+                                        g1[e] = G[t_v, 1, v_col0, e]
                                     for e in T.vectorized(VEC):
-                                        g2[e] = G[t_v, 2, v_col1, e]
+                                        g2[e] = G[t_v, 2, v_col0, e]
                                     for e in T.vectorized(VEC):
-                                        g3[e] = G[t_v, 3, v_col1, e]
+                                        g3[e] = G[t_v, 3, v_col0, e]
                                     for e in T.unroll(VEC):
                                         yv = T.Cast(accum, y_loc[e])
                                         gv0 = T.Cast(accum, g0[e])
@@ -812,29 +794,90 @@ def make_gated_residual_inject_bwd_prim_func(
                                         aw3 = aw3 + gv3 * yv
                                         dy_out[e] = T.Cast(y_ts, gv0 * w0 + gv1 * w1 + gv2 * w2 + gv3 * w3)
                                     for e in T.vectorized(VEC):
-                                        dSublayer[t_v, v_col1, e] = dy_out[e]
+                                        dSublayer[t_v, v_col0, e] = dy_out[e]
 
-                        s_red[r_off, 0, tid] = aw0
-                        s_red[r_off, 1, tid] = aw1
-                        s_red[r_off, 2, tid] = aw2
-                        s_red[r_off, 3, tid] = aw3
+                                if HAS_T1:
+                                    if v_col1 < WV:
+                                        for e in T.vectorized(VEC):
+                                            y_loc[e] = Sublayer[t_v, v_col1, e]
+                                        for e in T.vectorized(VEC):
+                                            g0[e] = G[t_v, 0, v_col1, e]
+                                        for e in T.vectorized(VEC):
+                                            g1[e] = G[t_v, 1, v_col1, e]
+                                        for e in T.vectorized(VEC):
+                                            g2[e] = G[t_v, 2, v_col1, e]
+                                        for e in T.vectorized(VEC):
+                                            g3[e] = G[t_v, 3, v_col1, e]
+                                        for e in T.unroll(VEC):
+                                            yv = T.Cast(accum, y_loc[e])
+                                            gv0 = T.Cast(accum, g0[e])
+                                            gv1 = T.Cast(accum, g1[e])
+                                            gv2 = T.Cast(accum, g2[e])
+                                            gv3 = T.Cast(accum, g3[e])
+                                            aw0 = aw0 + gv0 * yv
+                                            aw1 = aw1 + gv1 * yv
+                                            aw2 = aw2 + gv2 * yv
+                                            aw3 = aw3 + gv3 * yv
+                                            dy_out[e] = T.Cast(y_ts, gv0 * w0 + gv1 * w1 + gv2 * w2 + gv3 * w3)
+                                        for e in T.vectorized(VEC):
+                                            dSublayer[t_v, v_col1, e] = dy_out[e]
 
-                    T.sync_threads()
-                    for shift in T.unroll(RED_STEPS):
-                        stride = 1 << ((RED_STEPS - 1) - shift)
-                        if (tid < stride) & (tid + stride < BV):
-                            for r_off in T.unroll(RPC):
-                                s_red[r_off, 0, tid] = s_red[r_off, 0, tid] + s_red[r_off, 0, tid + stride]
-                                s_red[r_off, 1, tid] = s_red[r_off, 1, tid] + s_red[r_off, 1, tid + stride]
-                                s_red[r_off, 2, tid] = s_red[r_off, 2, tid] + s_red[r_off, 2, tid + stride]
-                                s_red[r_off, 3, tid] = s_red[r_off, 3, tid] + s_red[r_off, 3, tid + stride]
+                            s_red[r_off, 0, tid] = aw0
+                            s_red[r_off, 1, tid] = aw1
+                            s_red[r_off, 2, tid] = aw2
+                            s_red[r_off, 3, tid] = aw3
+
+                        # 2-barrier warp-strided parallel reduction (replaces 9-barrier binary tree).
+                        T.sync_threads()
+                        if BV >= 128:
+                            if tid < 128:
+                                rr = tid // 32
+                                ll = tid - rr * 32
+                                a0 = 0.0
+                                a1 = 0.0
+                                a2 = 0.0
+                                a3 = 0.0
+                                for w_i in T.unroll(NUM_WARPS):
+                                    a0 = a0 + s_red[rr, 0, w_i * 32 + ll]
+                                    a1 = a1 + s_red[rr, 1, w_i * 32 + ll]
+                                    a2 = a2 + s_red[rr, 2, w_i * 32 + ll]
+                                    a3 = a3 + s_red[rr, 3, w_i * 32 + ll]
+                                s_w0[rr, 0, ll] = a0
+                                s_w0[rr, 1, ll] = a1
+                                s_w0[rr, 2, ll] = a2
+                                s_w0[rr, 3, ll] = a3
+                        elif BV == 64:
+                            if tid < 64:
+                                half = tid // 32
+                                ll = tid - half * 32
+                                for r_k in T.unroll(2):
+                                    rr = half * 2 + r_k
+                                    s_w0[rr, 0, ll] = s_red[rr, 0, ll] + s_red[rr, 0, 32 + ll]
+                                    s_w0[rr, 1, ll] = s_red[rr, 1, ll] + s_red[rr, 1, 32 + ll]
+                                    s_w0[rr, 2, ll] = s_red[rr, 2, ll] + s_red[rr, 2, 32 + ll]
+                                    s_w0[rr, 3, ll] = s_red[rr, 3, ll] + s_red[rr, 3, 32 + ll]
+                        else:
+                            for rr in T.unroll(RPC):
+                                s_w0[rr, 0, tid] = s_red[rr, 0, tid]
+                                s_w0[rr, 1, tid] = s_red[rr, 1, tid]
+                                s_w0[rr, 2, tid] = s_red[rr, 2, tid]
+                                s_w0[rr, 3, tid] = s_red[rr, 3, tid]
                         T.sync_threads()
 
-                    if tid < (RPC * 4):
-                        out_r = tid >> 2
-                        out_c = tid & 3
-                        if (t_base + out_r) < N:
-                            dWeights[t_base + out_r, out_c] = T.Cast(w_ts, s_red[out_r, out_c, 0])
+                        if tid < (RPC * 4):
+                            out_r = tid >> 2
+                            out_c = tid & 3
+                            if (t_base + out_r) < N:
+                                a0 = 0.0
+                                a1 = 0.0
+                                a2 = 0.0
+                                a3 = 0.0
+                                for k in T.unroll(8):
+                                    a0 = a0 + s_w0[out_r, out_c, k * 4 + 0]
+                                    a1 = a1 + s_w0[out_r, out_c, k * 4 + 1]
+                                    a2 = a2 + s_w0[out_r, out_c, k * 4 + 2]
+                                    a3 = a3 + s_w0[out_r, out_c, k * 4 + 3]
+                                dWeights[t_base + out_r, out_c] = T.Cast(w_ts, (a0 + a1) + (a2 + a3))
 
             return gated_residual_inject_bwd_hc4_full
 

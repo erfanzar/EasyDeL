@@ -24,6 +24,7 @@ import jax.numpy as jnp
 
 from ._cute_kernels import (
     CuteGatedActFwdKernel,
+    CuteGatedActMaskedFwdKernel,
     CuteGmmFwdKernel,
     _build_cute_gmm_ffi_call,
     _get_persistent_num_sms,
@@ -109,19 +110,15 @@ def _select_fwd_tile(
       such as narrow ``N in {192, 384, 576}``): 2-CTA ``256x192`` (6 AB stages,
       2 TMEM stages).
     - Otherwise (including Nemotron 3.5 ``N=1856``/+6.7% pad and ``N=2688``/+4.8%
-      pad, plus ``N in {512, 768, 1024, 1536, 2048, 2304, 3072}``): 2-CTA
-      ``256x256`` (6 AB stages, 2 TMEM stages, ``MN_SW128``). For wide K-major
-      ``dlhs`` (``transpose_rhs=True``, ``m / num_groups >= 2048``, and
-      ``cdiv(n, 256) >= 9`` so a single ``panel_m=8`` stripe spans all persistent
-      clusters without atomic tile-counter contention), selects static lockstep
-      scheduling (``dynamic_sched=False``; measured +5.3% / 1,538 TF/s on B300
-      Nemotron 3.5 ``up_dlhs``).
+      pad, plus ``N in {512, 640, 768, 1024, 1280, 1536, 2048, 2304, 3072}``):
+      2-CTA ``256x256`` (6 AB stages, 2 TMEM stages, ``MN_SW128``, dynamic
+      work-stealing ``dynamic_sched=True``).
     """
+    _ = m
     _ = k
+    _ = num_groups
+    _ = transpose_rhs
     cn = int(cluster_n)
-    avg_rows = float(m) / float(max(1, num_groups))
-    num_n_tiles_256 = (n + 255) // 256
-    default_dyn_256 = not (bool(transpose_rhs) and avg_rows >= 2048.0 and num_n_tiles_256 >= 9)
     if tiling is not None:
         tm, _, tn = tiling
         if tn == 128:
@@ -220,13 +217,18 @@ def _select_fwd_tile(
         ab_stages=6,
         acc_stages=2,
         panel_m=8,
-        dynamic_sched=default_dyn_256,
+        dynamic_sched=True,
         cluster_n=cn,
     )
 
 
-def grouped_matmul_cute_gated_act_fwd(pre: jax.Array, fuse_act: str) -> jax.Array:
-    """Apply fused 128-bit Blackwell CuTe SwiGLU/GeGLU forward when eligible, else JAX."""
+def grouped_matmul_cute_gated_act_fwd(
+    pre: jax.Array,
+    fuse_act: str,
+    *,
+    group_sizes: jax.Array | None = None,
+) -> jax.Array:
+    """Apply persistent 128-bit Blackwell CuTe SwiGLU/GeGLU forward when eligible, else JAX."""
     if (
         CuteGatedActFwdKernel is not None
         and has_blackwell_cute_gmm_support()
@@ -238,13 +240,25 @@ def grouped_matmul_cute_gated_act_fwd(pre: jax.Array, fuse_act: str) -> jax.Arra
     ):
         m_rows = int(pre.shape[0])
         i_cols = int(pre.shape[1]) // 2
+        num_sms = _get_persistent_num_sms()
         pre_sd = jax.ShapeDtypeStruct((m_rows, 2 * i_cols), jnp.bfloat16)
         out_sd = jax.ShapeDtypeStruct((m_rows, i_cols), jnp.bfloat16)
+        if group_sizes is not None and CuteGatedActMaskedFwdKernel is not None:
+            gs = jnp.asarray(group_sizes, dtype=jnp.int32)
+            gs_sd = jax.ShapeDtypeStruct((int(gs.shape[0]),), jnp.int32)
+            ffi_call = _build_cute_gmm_ffi_call(
+                CuteGatedActMaskedFwdKernel(fuse_act=fuse_act, num_sms=num_sms),
+                in_specs=(pre_sd, gs_sd),
+                out_specs=(out_sd,),
+                tag=f"gated_mfwd_{fuse_act}_sm{num_sms}",
+            )
+            (out,) = ffi_call(pre, gs)
+            return out
         ffi_call = _build_cute_gmm_ffi_call(
-            CuteGatedActFwdKernel(fuse_act=fuse_act),
+            CuteGatedActFwdKernel(fuse_act=fuse_act, num_sms=num_sms),
             in_specs=(pre_sd,),
             out_specs=(out_sd,),
-            tag=f"gated_fwd_{fuse_act}",
+            tag=f"gated_fwd_{fuse_act}_sm{num_sms}",
         )
         (out,) = ffi_call(pre)
         return out
@@ -263,6 +277,7 @@ def grouped_matmul_cute_fwd(
     cluster_n: int = 1,
     dynamic_sched: bool | None = None,
     use_reg_reconfig: bool = False,
+    prepack_epi: bool = False,
     panel_m: int | None = None,
 ) -> jax.Array:
     """Execute the persistent Blackwell SM100+ CuTe grouped matmul forward/``dlhs`` kernel.
@@ -282,6 +297,8 @@ def grouped_matmul_cute_fwd(
             (``True`` = atomic work-stealing, ``False`` = static lockstep stride).
         use_reg_reconfig: Whether to emit ``setmaxnreg`` reconfiguration
             (default ``False``: 256 threads fit full 255 regs/thr on SM100).
+        prepack_epi: Whether to pre-pack FP32 accumulators into BF16x2 in registers
+            before waiting on TMA store drain (default ``False`` = fused ``STS.128``).
         panel_m: Optional override for M-panel swizzle height.
 
     Returns:
@@ -291,19 +308,22 @@ def grouped_matmul_cute_fwd(
     if act_mode < 0:
         raise ValueError(f"CuTe grouped matmul forward does not support fuse_act={fuse_act!r}.")
     if is_gated:
+        num_groups_g = int(rhs.shape[0])
+        gs_g = jnp.asarray(group_sizes, dtype=jnp.int32)[:num_groups_g]
         pre = grouped_matmul_cute_fwd(
             lhs,
             rhs,
-            group_sizes,
+            gs_g,
             transpose_rhs=transpose_rhs,
             fuse_act=None,
             tiling=tiling,
             cluster_n=cluster_n,
             dynamic_sched=dynamic_sched,
             use_reg_reconfig=use_reg_reconfig,
+            prepack_epi=prepack_epi,
             panel_m=panel_m,
         )
-        return grouped_matmul_cute_gated_act_fwd(pre, canonical_act)
+        return grouped_matmul_cute_gated_act_fwd(pre, canonical_act, group_sizes=gs_g)
 
     m, k = int(lhs.shape[0]), int(lhs.shape[1])
     num_groups = int(rhs.shape[0])
@@ -321,6 +341,7 @@ def grouped_matmul_cute_fwd(
     eff_dyn = spec.dynamic_sched if dynamic_sched is None else bool(dynamic_sched)
     eff_panel_m = spec.panel_m if panel_m is None else max(1, int(panel_m))
     eff_reg_cfg = bool(use_reg_reconfig)
+    eff_prepack = bool(prepack_epi)
     num_sms = _get_persistent_num_sms()
     kernel_obj = CuteGmmFwdKernel(
         transpose_rhs=bool(transpose_rhs),
@@ -335,6 +356,7 @@ def grouped_matmul_cute_fwd(
         panel_m=eff_panel_m,
         dynamic_sched=eff_dyn,
         use_reg_reconfig=eff_reg_cfg,
+        prepack_epi=eff_prepack,
         num_sms=num_sms,
     )
 
@@ -355,8 +377,8 @@ def grouped_matmul_cute_fwd(
     act_tag = canonical_act if canonical_act is not None else "none"
     tag = (
         f"fwd_c{kernel_obj.cluster_m}x{kernel_obj.cluster_n}_bm{spec.bm_tile}_bn{spec.bn_tile}"
-        f"_s{spec.ab_stages}_a{spec.acc_stages}_pm{eff_panel_m}_dyn{int(eff_dyn)}_rc{int(eff_reg_cfg)}"
-        f"_tr{int(transpose_rhs)}_{act_tag}_sm{kernel_obj.grid_ctas}"
+        f"_s{spec.ab_stages}_a{spec.acc_stages}_pm{eff_panel_m}_dyn{int(eff_dyn)}"
+        f"_rc{int(eff_reg_cfg)}_pp{int(eff_prepack)}_tr{int(transpose_rhs)}_{act_tag}_sm{kernel_obj.grid_ctas}"
     )
     ffi_call = _build_cute_gmm_ffi_call(
         kernel_obj,

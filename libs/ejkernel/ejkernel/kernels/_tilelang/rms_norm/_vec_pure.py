@@ -15,9 +15,11 @@
 """SMSP-balanced 128-bit pure-``T.vectorized`` ``@T.prim_func`` builders for TileLang ``rms_norm``.
 
 Uses ONLY power-of-two, 4-SMSP-balanced block widths ``BV in {128, 256}`` (4 or 8
-warps/CTA -> exactly 1 or 2 warps per SM sub-partition on Blackwell SM100/SM103)
-so every production width ``H in {1024, 2048, 2304, 2560, 2688, 3072, 4096, 5120,
-6144, 7168, 8192}`` avoids SMSP register-file imbalance and persistent tail waves:
+warps/CTA -> exactly 1 or 2 warps per SM sub-partition on Blackwell SM100/SM103),
+group-inner CUDA grid order ``(NG, row_blocks)`` (streaming all groups of each
+token contiguously through HBM3e DRAM pages instead of strided full-tensor
+sweeps), and 100% register-resident ``w`` / ``dw`` accumulators (eliminating
+``w_sh`` / ``dw_sh`` SMEM thrashing across ``HT in {1, 2, 3, 4}``):
 
 - ``HT = 1`` (``128 <= GV <= 256``, ``BV in {128, 256}``):
   ``H=1024/2048`` bf16. Forward processes 2x4 rows/CTA with branch-free 4x
@@ -25,16 +27,18 @@ so every production width ``H in {1024, 2048, 2304, 2560, 2688, 3072, 4096, 5120
   ``BV=256``, ``8/SM`` for ``BV=128`` -> exact 1.00 full GPU wave, zero tail).
 - ``HT = 2`` (``384 < GV <= 512``, ``BV = 256``):
   ``H=4096`` bf16 / ``H=2048`` fp32. Forward processes 2x2 rows/CTA (4x
-  ``LDG.E.128``); backward keeps ``w_sh`` & bank-conflict-free ``dw_sh[2, VEC, 257]``
-  in SMEM at ~40 regs/thread (``4/SM`` -> exact 1.00 wave).
+  ``LDG.E.128``) with register-resident ``w0, w1``; backward keeps ``w0, w1``
+  and ``dw0, dw1`` in registers (``3/SM`` -> exact 1.00 wave, zero SMEM ops).
 - ``HT = 3`` (``256 < GV <= 384 -> BV=128``, ``512 < GV <= 768 -> BV=256``):
   ``H=2304/2560/2688/3072/5120/6144`` bf16 & ``H=2560/2688/3072`` fp32. Forward
-  processes 2x2 rows/CTA (6x ``LDG.E.128``); backward keeps ``w_sh`` & ``dw_sh``
-  in bank-conflict-free SMEM (~44-48 regs/thread, ``8/SM`` for ``BV=128``, ``4/SM``
-  for ``BV=256`` -> 1024 threads/SM, exact 1.00 wave).
+  processes 2x2 rows/CTA (6x ``LDG.E.128``) with register-resident ``w0..w2``;
+  backward keeps ``w0..w2`` and ``dw0..dw2`` in registers (``4/SM`` for
+  ``BV=128``, ``2/SM`` for ``BV=256`` -> guaranteed 1.00 wave, zero SMEM ops,
+  L2-resident ``5-6 MB`` ``DWPartials``).
 - ``HT = 4`` (``768 < GV <= 1024``, ``BV = 256``):
   ``H=7168/8192`` bf16 / ``H=4096`` fp32. Forward processes 4 rows/CTA (4x
-  ``LDG.E.128``); backward uses ``w_sh`` & ``dw_sh`` in SMEM (``4/SM`` -> 1.00 wave).
+  ``LDG.E.128``) with register-resident ``w0..w3``; backward keeps ``w0..w3``
+  and ``dw0..dw3`` in registers (``2/SM`` -> exact 1.00 wave, zero SMEM ops).
 
 Note:
     Intentionally omits ``from __future__ import annotations`` so TileLang 0.1.9
@@ -80,17 +84,28 @@ def resolve_rms_pure_vec_tiling(
 
 
 def resolve_pure_vec_row_blocks(num_rows: int, n_groups: int, bv: int, ht: int) -> int:
-    """Choose tail-wave-free persistent ``PB`` across 148 B300 SMs for ``bv in {128, 256}``.
+    """Choose tail-wave-free persistent ``PB`` across 148 B300 SMs for register-resident bwd.
 
-    Launches exact power-of-two CTAs/SM matching SM100's 4-SMSP resident capacity:
-    ``8 CTAs/SM`` for ``BV=128`` (1 warp/SMSP) and ``4 CTAs/SM`` for ``BV=256``
-    (2 warps/SMSP), both yielding 1024 threads/SM in 1.00 exact wave with zero
-    persistent tail waves and L2-resident ``DWPartials`` (4.8-19.4 MB).
+    Matches resident CTA capacity per SM to each kernel's register footprint so
+    Stage-1 executes in an exact 1.00 GPU wave with zero tail waves and
+    L2-resident ``DWPartials`` (``4.8-9.7 MB``):
+    - ``ht == 1``: ``8 CTAs/SM`` (``BV=128``) or ``4 CTAs/SM`` (``BV=256``)
+    - ``ht == 2``: ``3 CTAs/SM`` (``BV=256``, ``<= 85 regs/thr``)
+    - ``ht == 3``: ``4 CTAs/SM`` (``BV=128``, ``<= 128 regs/thr``) or ``2 CTAs/SM`` (``BV=256``)
+    - ``ht >= 4``: ``2 CTAs/SM`` (``BV=256``, ``<= 128 regs/thr``)
     """
-    _ = ht
     nr = int(num_rows)
     ng = max(1, int(n_groups))
-    ctas_per_sm = 8 if int(bv) <= 128 else 4
+    ht_i = int(ht)
+    bv_i = int(bv)
+    if ht_i <= 1:
+        ctas_per_sm = 8 if bv_i <= 128 else 4
+    elif ht_i == 2:
+        ctas_per_sm = 3
+    elif ht_i == 3:
+        ctas_per_sm = 4 if bv_i <= 128 else 2
+    else:
+        ctas_per_sm = 2
     target_ctas = 148 * ctas_per_sm
     max_pb = max(1, min(target_ctas, (target_ctas + ng - 1) // ng))
     return max(1, min(max_pb, nr))
@@ -149,7 +164,7 @@ def build_rms_norm_fwd_vec_pure(
             Out: T.Tensor((N, NG, GV, VEC), out_ts),
             Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
         ):
-            with T.Kernel(T.ceildiv(N, 8), NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, T.ceildiv(N, 8), threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
 
                 s_red = T.alloc_shared((4, PURE_BV), accum)
@@ -163,7 +178,6 @@ def build_rms_norm_fwd_vec_pure(
                 out_loc = T.alloc_local((VEC,), out_ts)
                 if HAS_WEIGHT:
                     w_raw = T.alloc_local((VEC,), w_ts)
-                    w_eff_loc = T.alloc_local((VEC,), accum)
                 else:
                     _w_ref = T.alloc_local((1,), w_ts)
                     _w_ref[0] = Weight[0, 0, 0]
@@ -183,6 +197,7 @@ def build_rms_norm_fwd_vec_pure(
                 s2 = T.alloc_var(accum)
                 s3 = T.alloc_var(accum)
                 xv = T.alloc_var(accum)
+                wv = T.alloc_var(accum)
                 acc_w = T.alloc_var(accum)
                 acc0 = T.alloc_var(accum)
                 acc1 = T.alloc_var(accum)
@@ -215,18 +230,6 @@ def build_rms_norm_fwd_vec_pure(
                         else:
                             for e in T.vectorized(VEC):
                                 w_raw[e] = Weight[g_idx, tid, e]
-                        for e in T.unroll(VEC):
-                            if DIRECT_SCALE:
-                                if HAS_OFFSET:
-                                    w_eff_loc[e] = T.Cast(accum, w_raw[e]) + offset_f
-                                else:
-                                    w_eff_loc[e] = T.Cast(accum, w_raw[e])
-                            else:
-                                w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                                if HAS_OFFSET:
-                                    w_eff_loc[e] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                                else:
-                                    w_eff_loc[e] = w_bc
 
                 for b_it in T.serial(2):
                     r_base = bx * 8 + b_it * 4
@@ -239,7 +242,6 @@ def build_rms_norm_fwd_vec_pure(
                     sr2 = T.min(r2, N - 1)
                     sr3 = T.min(r3, N - 1)
 
-                    # Branch-free 4x LDG.E.128 loads in one basic block.
                     s0 = 0.0
                     s1 = 0.0
                     s2 = 0.0
@@ -301,20 +303,24 @@ def build_rms_norm_fwd_vec_pure(
                     inv3 = stat_sh[3]
 
                     if tid < GV:
-                        if r3 < N:
+                        if r0 < N:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x0[e]) * inv0
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_eff_loc[e] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w_raw[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -327,20 +333,24 @@ def build_rms_norm_fwd_vec_pure(
                             else:
                                 for e in T.vectorized(VEC):
                                     Out[r0, g_idx, tid, e] = out_loc[e]
-
+                        if r1 < N:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x1[e]) * inv1
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_eff_loc[e] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w_raw[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -353,20 +363,24 @@ def build_rms_norm_fwd_vec_pure(
                             else:
                                 for e in T.vectorized(VEC):
                                     Out[r1, g_idx, tid, e] = out_loc[e]
-
+                        if r2 < N:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x2[e]) * inv2
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_eff_loc[e] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w_raw[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -379,20 +393,24 @@ def build_rms_norm_fwd_vec_pure(
                             else:
                                 for e in T.vectorized(VEC):
                                     Out[r2, g_idx, tid, e] = out_loc[e]
-
+                        if r3 < N:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x3[e]) * inv3
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_eff_loc[e] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w_raw[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -405,85 +423,6 @@ def build_rms_norm_fwd_vec_pure(
                             else:
                                 for e in T.vectorized(VEC):
                                     Out[r3, g_idx, tid, e] = out_loc[e]
-                        else:
-                            if r0 < N:
-                                for e in T.unroll(VEC):
-                                    xv = T.Cast(accum, x0[e]) * inv0
-                                    if DIRECT_SCALE:
-                                        if HAS_WEIGHT:
-                                            val_out = w_eff_loc[e] * xv
-                                        else:
-                                            val_out = xv
-                                    else:
-                                        x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                        if HAS_WEIGHT:
-                                            val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                        else:
-                                            val_out = x_hat_c
-                                    if OUT_IS_F32:
-                                        out_loc[e] = val_out
-                                    else:
-                                        out_loc[e] = T.Cast(out_ts, val_out)
-                                if OUT_SPLIT4:
-                                    for e in T.vectorized(4):
-                                        Out[r0, g_idx, tid, e] = out_loc[e]
-                                    for e in T.vectorized(4):
-                                        Out[r0, g_idx, tid, 4 + e] = out_loc[4 + e]
-                                else:
-                                    for e in T.vectorized(VEC):
-                                        Out[r0, g_idx, tid, e] = out_loc[e]
-                            if r1 < N:
-                                for e in T.unroll(VEC):
-                                    xv = T.Cast(accum, x1[e]) * inv1
-                                    if DIRECT_SCALE:
-                                        if HAS_WEIGHT:
-                                            val_out = w_eff_loc[e] * xv
-                                        else:
-                                            val_out = xv
-                                    else:
-                                        x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                        if HAS_WEIGHT:
-                                            val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                        else:
-                                            val_out = x_hat_c
-                                    if OUT_IS_F32:
-                                        out_loc[e] = val_out
-                                    else:
-                                        out_loc[e] = T.Cast(out_ts, val_out)
-                                if OUT_SPLIT4:
-                                    for e in T.vectorized(4):
-                                        Out[r1, g_idx, tid, e] = out_loc[e]
-                                    for e in T.vectorized(4):
-                                        Out[r1, g_idx, tid, 4 + e] = out_loc[4 + e]
-                                else:
-                                    for e in T.vectorized(VEC):
-                                        Out[r1, g_idx, tid, e] = out_loc[e]
-                            if r2 < N:
-                                for e in T.unroll(VEC):
-                                    xv = T.Cast(accum, x2[e]) * inv2
-                                    if DIRECT_SCALE:
-                                        if HAS_WEIGHT:
-                                            val_out = w_eff_loc[e] * xv
-                                        else:
-                                            val_out = xv
-                                    else:
-                                        x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                        if HAS_WEIGHT:
-                                            val_out = T.Cast(accum, T.Cast(comp_ts, w_eff_loc[e] * x_hat_c))
-                                        else:
-                                            val_out = x_hat_c
-                                    if OUT_IS_F32:
-                                        out_loc[e] = val_out
-                                    else:
-                                        out_loc[e] = T.Cast(out_ts, val_out)
-                                if OUT_SPLIT4:
-                                    for e in T.vectorized(4):
-                                        Out[r2, g_idx, tid, e] = out_loc[e]
-                                    for e in T.vectorized(4):
-                                        Out[r2, g_idx, tid, 4 + e] = out_loc[4 + e]
-                                else:
-                                    for e in T.vectorized(VEC):
-                                        Out[r2, g_idx, tid, e] = out_loc[e]
 
         return rms_norm_fwd_vec_pure_ht1
 
@@ -496,7 +435,7 @@ def build_rms_norm_fwd_vec_pure(
             Out: T.Tensor((N, NG, GV, VEC), out_ts),
             Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
         ):
-            with T.Kernel(T.ceildiv(N, 4), NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, T.ceildiv(N, 4), threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
                 v0 = tid
                 v1 = PURE_BV + tid
@@ -504,9 +443,10 @@ def build_rms_norm_fwd_vec_pure(
                 s_red = T.alloc_shared((2, PURE_BV), accum)
                 s_w0 = T.alloc_shared((2, 33), accum)
                 stat_sh = T.alloc_shared((2,), accum)
+
                 if HAS_WEIGHT:
-                    w_sh = T.alloc_shared((2, VEC, PURE_BV + 1), accum)
-                    w_raw = T.alloc_local((VEC,), w_ts)
+                    w0 = T.alloc_local((VEC,), w_ts)
+                    w1 = T.alloc_local((VEC,), w_ts)
                 else:
                     _w_ref = T.alloc_local((1,), w_ts)
                     _w_ref[0] = Weight[0, 0, 0]
@@ -526,6 +466,7 @@ def build_rms_norm_fwd_vec_pure(
                 s0 = T.alloc_var(accum)
                 s1 = T.alloc_var(accum)
                 xv = T.alloc_var(accum)
+                wv = T.alloc_var(accum)
                 acc_w = T.alloc_var(accum)
                 acc0 = T.alloc_var(accum)
                 acc1 = T.alloc_var(accum)
@@ -549,45 +490,21 @@ def build_rms_norm_fwd_vec_pure(
                 if HAS_WEIGHT:
                     if W_SPLIT4:
                         for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, v0, e]
+                            w0[e] = Weight[g_idx, v0, e]
                         for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, v0, 4 + e]
+                            w0[4 + e] = Weight[g_idx, v0, 4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, v0, e]
-                    for e in T.unroll(VEC):
-                        if DIRECT_SCALE:
-                            if HAS_OFFSET:
-                                w_sh[0, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                            else:
-                                w_sh[0, e, tid] = T.Cast(accum, w_raw[e])
-                        else:
-                            w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                            if HAS_OFFSET:
-                                w_sh[0, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                            else:
-                                w_sh[0, e, tid] = w_bc
+                            w0[e] = Weight[g_idx, v0, e]
                     if v1 < GV:
                         if W_SPLIT4:
                             for e in T.vectorized(4):
-                                w_raw[e] = Weight[g_idx, v1, e]
+                                w1[e] = Weight[g_idx, v1, e]
                             for e in T.vectorized(4):
-                                w_raw[4 + e] = Weight[g_idx, v1, 4 + e]
+                                w1[4 + e] = Weight[g_idx, v1, 4 + e]
                         else:
                             for e in T.vectorized(VEC):
-                                w_raw[e] = Weight[g_idx, v1, e]
-                        for e in T.unroll(VEC):
-                            if DIRECT_SCALE:
-                                if HAS_OFFSET:
-                                    w_sh[1, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                                else:
-                                    w_sh[1, e, tid] = T.Cast(accum, w_raw[e])
-                            else:
-                                w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                                if HAS_OFFSET:
-                                    w_sh[1, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                                else:
-                                    w_sh[1, e, tid] = w_bc
+                                w1[e] = Weight[g_idx, v1, e]
 
                 for b_it in T.serial(2):
                     r_base = bx * 4 + b_it * 2
@@ -656,17 +573,21 @@ def build_rms_norm_fwd_vec_pure(
                     if r0 < N:
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x0_a[e]) * inv0
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[0, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w0[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w0[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[0, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -682,17 +603,21 @@ def build_rms_norm_fwd_vec_pure(
                         if v1 < GV:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x0_b[e]) * inv0
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_sh[1, e, tid] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w1[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w1[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[1, e, tid] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -709,17 +634,21 @@ def build_rms_norm_fwd_vec_pure(
                     if r1 < N:
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x1_a[e]) * inv1
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[0, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w0[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w0[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[0, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -735,17 +664,21 @@ def build_rms_norm_fwd_vec_pure(
                         if v1 < GV:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x1_b[e]) * inv1
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_sh[1, e, tid] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w1[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w1[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[1, e, tid] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -770,7 +703,7 @@ def build_rms_norm_fwd_vec_pure(
             Out: T.Tensor((N, NG, GV, VEC), out_ts),
             Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
         ):
-            with T.Kernel(T.ceildiv(N, 4), NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, T.ceildiv(N, 4), threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
                 v0 = tid
                 v1 = PURE_BV + tid
@@ -780,8 +713,9 @@ def build_rms_norm_fwd_vec_pure(
                 s_w0 = T.alloc_shared((2, 33), accum)
                 stat_sh = T.alloc_shared((2,), accum)
                 if HAS_WEIGHT:
-                    w_sh = T.alloc_shared((3, VEC, PURE_BV + 1), accum)
-                    w_raw = T.alloc_local((VEC,), w_ts)
+                    w0 = T.alloc_local((VEC,), w_ts)
+                    w1 = T.alloc_local((VEC,), w_ts)
+                    w2 = T.alloc_local((VEC,), w_ts)
                 else:
                     _w_ref = T.alloc_local((1,), w_ts)
                     _w_ref[0] = Weight[0, 0, 0]
@@ -803,6 +737,7 @@ def build_rms_norm_fwd_vec_pure(
                 s0 = T.alloc_var(accum)
                 s1 = T.alloc_var(accum)
                 xv = T.alloc_var(accum)
+                wv = T.alloc_var(accum)
                 acc_w = T.alloc_var(accum)
                 acc0 = T.alloc_var(accum)
                 acc1 = T.alloc_var(accum)
@@ -824,49 +759,29 @@ def build_rms_norm_fwd_vec_pure(
                     offset_c = offset_f
 
                 if HAS_WEIGHT:
-                    for ht_i in T.unroll(2):
-                        vt = ht_i * PURE_BV + tid
-                        if W_SPLIT4:
-                            for e in T.vectorized(4):
-                                w_raw[e] = Weight[g_idx, vt, e]
-                            for e in T.vectorized(4):
-                                w_raw[4 + e] = Weight[g_idx, vt, 4 + e]
-                        else:
-                            for e in T.vectorized(VEC):
-                                w_raw[e] = Weight[g_idx, vt, e]
-                        for e in T.unroll(VEC):
-                            if DIRECT_SCALE:
-                                if HAS_OFFSET:
-                                    w_sh[ht_i, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                                else:
-                                    w_sh[ht_i, e, tid] = T.Cast(accum, w_raw[e])
-                            else:
-                                w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                                if HAS_OFFSET:
-                                    w_sh[ht_i, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                                else:
-                                    w_sh[ht_i, e, tid] = w_bc
+                    if W_SPLIT4:
+                        for e in T.vectorized(4):
+                            w0[e] = Weight[g_idx, v0, e]
+                        for e in T.vectorized(4):
+                            w0[4 + e] = Weight[g_idx, v0, 4 + e]
+                        for e in T.vectorized(4):
+                            w1[e] = Weight[g_idx, v1, e]
+                        for e in T.vectorized(4):
+                            w1[4 + e] = Weight[g_idx, v1, 4 + e]
+                    else:
+                        for e in T.vectorized(VEC):
+                            w0[e] = Weight[g_idx, v0, e]
+                        for e in T.vectorized(VEC):
+                            w1[e] = Weight[g_idx, v1, e]
                     if v2 < GV:
                         if W_SPLIT4:
                             for e in T.vectorized(4):
-                                w_raw[e] = Weight[g_idx, v2, e]
+                                w2[e] = Weight[g_idx, v2, e]
                             for e in T.vectorized(4):
-                                w_raw[4 + e] = Weight[g_idx, v2, 4 + e]
+                                w2[4 + e] = Weight[g_idx, v2, 4 + e]
                         else:
                             for e in T.vectorized(VEC):
-                                w_raw[e] = Weight[g_idx, v2, e]
-                        for e in T.unroll(VEC):
-                            if DIRECT_SCALE:
-                                if HAS_OFFSET:
-                                    w_sh[2, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                                else:
-                                    w_sh[2, e, tid] = T.Cast(accum, w_raw[e])
-                            else:
-                                w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                                if HAS_OFFSET:
-                                    w_sh[2, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                                else:
-                                    w_sh[2, e, tid] = w_bc
+                                w2[e] = Weight[g_idx, v2, e]
 
                 for b_it in T.serial(2):
                     r_base = bx * 4 + b_it * 2
@@ -875,7 +790,6 @@ def build_rms_norm_fwd_vec_pure(
                     sr0 = T.min(r0, N - 1)
                     sr1 = T.min(r1, N - 1)
 
-                    # 6 back-to-back branch-free 128-bit LDG.E.128 loads in flight.
                     for e in T.vectorized(VEC):
                         x0_a[e] = X[sr0, g_idx, v0, e]
                     for e in T.vectorized(VEC):
@@ -944,17 +858,21 @@ def build_rms_norm_fwd_vec_pure(
                     if r0 < N:
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x0_a[e]) * inv0
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[0, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w0[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w0[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[0, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -970,17 +888,21 @@ def build_rms_norm_fwd_vec_pure(
 
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x0_b[e]) * inv0
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[1, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w1[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w1[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[1, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -997,17 +919,21 @@ def build_rms_norm_fwd_vec_pure(
                         if v2 < GV:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x0_c[e]) * inv0
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_sh[2, e, tid] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w2[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w2[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[2, e, tid] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -1024,17 +950,21 @@ def build_rms_norm_fwd_vec_pure(
                     if r1 < N:
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x1_a[e]) * inv1
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[0, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w0[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w0[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[0, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -1050,17 +980,21 @@ def build_rms_norm_fwd_vec_pure(
 
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, x1_b[e]) * inv1
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[1, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w1[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w1[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[1, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -1077,17 +1011,21 @@ def build_rms_norm_fwd_vec_pure(
                         if v2 < GV:
                             for e in T.unroll(VEC):
                                 xv = T.Cast(accum, x1_c[e]) * inv1
-                                if DIRECT_SCALE:
-                                    if HAS_WEIGHT:
-                                        val_out = w_sh[2, e, tid] * xv
+                                wv = 1.0
+                                if HAS_WEIGHT:
+                                    if DIRECT_SCALE:
+                                        wv = T.Cast(accum, w2[e])
+                                        if HAS_OFFSET:
+                                            wv = wv + offset_f
                                     else:
-                                        val_out = xv
+                                        wv = T.Cast(accum, T.Cast(comp_ts, w2[e]))
+                                        if HAS_OFFSET:
+                                            wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                                if DIRECT_SCALE:
+                                    val_out = wv * xv
                                 else:
                                     x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                    if HAS_WEIGHT:
-                                        val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[2, e, tid] * x_hat_c))
-                                    else:
-                                        val_out = x_hat_c
+                                    val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                                 if OUT_IS_F32:
                                     out_loc[e] = val_out
                                 else:
@@ -1110,7 +1048,7 @@ def build_rms_norm_fwd_vec_pure(
         Out: T.Tensor((N, NG, GV, VEC), out_ts),
         Rstd: T.Tensor((RSTD_N, RSTD_G), accum),
     ):
-        with T.Kernel(T.ceildiv(N, 4), NG, threads=PURE_BV) as (bx, g_idx):
+        with T.Kernel(NG, T.ceildiv(N, 4), threads=PURE_BV) as (g_idx, bx):
             tid = T.get_thread_binding(0)
             v0 = tid
             v1 = PURE_BV + tid
@@ -1121,8 +1059,10 @@ def build_rms_norm_fwd_vec_pure(
             s_w0 = T.alloc_shared((1, 33), accum)
             stat_sh = T.alloc_shared((1,), accum)
             if HAS_WEIGHT:
-                w_sh = T.alloc_shared((4, VEC, PURE_BV + 1), accum)
-                w_raw = T.alloc_local((VEC,), w_ts)
+                w0 = T.alloc_local((VEC,), w_ts)
+                w1 = T.alloc_local((VEC,), w_ts)
+                w2 = T.alloc_local((VEC,), w_ts)
+                w3 = T.alloc_local((VEC,), w_ts)
             else:
                 _w_ref = T.alloc_local((1,), w_ts)
                 _w_ref[0] = Weight[0, 0, 0]
@@ -1138,6 +1078,7 @@ def build_rms_norm_fwd_vec_pure(
             offset_c = T.alloc_var(accum)
             s0 = T.alloc_var(accum)
             xv = T.alloc_var(accum)
+            wv = T.alloc_var(accum)
             acc_w = T.alloc_var(accum)
             acc0 = T.alloc_var(accum)
             acc1 = T.alloc_var(accum)
@@ -1157,49 +1098,35 @@ def build_rms_norm_fwd_vec_pure(
                 offset_c = offset_f
 
             if HAS_WEIGHT:
-                for ht_i in T.unroll(3):
-                    vt = ht_i * PURE_BV + tid
-                    if W_SPLIT4:
-                        for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, vt, e]
-                        for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, vt, 4 + e]
-                    else:
-                        for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, vt, e]
-                    for e in T.unroll(VEC):
-                        if DIRECT_SCALE:
-                            if HAS_OFFSET:
-                                w_sh[ht_i, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                            else:
-                                w_sh[ht_i, e, tid] = T.Cast(accum, w_raw[e])
-                        else:
-                            w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                            if HAS_OFFSET:
-                                w_sh[ht_i, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                            else:
-                                w_sh[ht_i, e, tid] = w_bc
+                if W_SPLIT4:
+                    for e in T.vectorized(4):
+                        w0[e] = Weight[g_idx, v0, e]
+                    for e in T.vectorized(4):
+                        w0[4 + e] = Weight[g_idx, v0, 4 + e]
+                    for e in T.vectorized(4):
+                        w1[e] = Weight[g_idx, v1, e]
+                    for e in T.vectorized(4):
+                        w1[4 + e] = Weight[g_idx, v1, 4 + e]
+                    for e in T.vectorized(4):
+                        w2[e] = Weight[g_idx, v2, e]
+                    for e in T.vectorized(4):
+                        w2[4 + e] = Weight[g_idx, v2, 4 + e]
+                else:
+                    for e in T.vectorized(VEC):
+                        w0[e] = Weight[g_idx, v0, e]
+                    for e in T.vectorized(VEC):
+                        w1[e] = Weight[g_idx, v1, e]
+                    for e in T.vectorized(VEC):
+                        w2[e] = Weight[g_idx, v2, e]
                 if v3 < GV:
                     if W_SPLIT4:
                         for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, v3, e]
+                            w3[e] = Weight[g_idx, v3, e]
                         for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, v3, 4 + e]
+                            w3[4 + e] = Weight[g_idx, v3, 4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, v3, e]
-                    for e in T.unroll(VEC):
-                        if DIRECT_SCALE:
-                            if HAS_OFFSET:
-                                w_sh[3, e, tid] = T.Cast(accum, w_raw[e]) + offset_f
-                            else:
-                                w_sh[3, e, tid] = T.Cast(accum, w_raw[e])
-                        else:
-                            w_bc = T.Cast(accum, T.Cast(comp_ts, w_raw[e]))
-                            if HAS_OFFSET:
-                                w_sh[3, e, tid] = T.Cast(accum, T.Cast(comp_ts, w_bc + offset_c))
-                            else:
-                                w_sh[3, e, tid] = w_bc
+                            w3[e] = Weight[g_idx, v3, e]
 
             for r_off in T.serial(4):
                 r0 = bx * 4 + r_off
@@ -1259,17 +1186,21 @@ def build_rms_norm_fwd_vec_pure(
                 if r0 < N:
                     for e in T.unroll(VEC):
                         xv = T.Cast(accum, xa[e]) * inv0
-                        if DIRECT_SCALE:
-                            if HAS_WEIGHT:
-                                val_out = w_sh[0, e, tid] * xv
+                        wv = 1.0
+                        if HAS_WEIGHT:
+                            if DIRECT_SCALE:
+                                wv = T.Cast(accum, w0[e])
+                                if HAS_OFFSET:
+                                    wv = wv + offset_f
                             else:
-                                val_out = xv
+                                wv = T.Cast(accum, T.Cast(comp_ts, w0[e]))
+                                if HAS_OFFSET:
+                                    wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                        if DIRECT_SCALE:
+                            val_out = wv * xv
                         else:
                             x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                            if HAS_WEIGHT:
-                                val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[0, e, tid] * x_hat_c))
-                            else:
-                                val_out = x_hat_c
+                            val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                         if OUT_IS_F32:
                             out_loc[e] = val_out
                         else:
@@ -1285,17 +1216,21 @@ def build_rms_norm_fwd_vec_pure(
 
                     for e in T.unroll(VEC):
                         xv = T.Cast(accum, xb[e]) * inv0
-                        if DIRECT_SCALE:
-                            if HAS_WEIGHT:
-                                val_out = w_sh[1, e, tid] * xv
+                        wv = 1.0
+                        if HAS_WEIGHT:
+                            if DIRECT_SCALE:
+                                wv = T.Cast(accum, w1[e])
+                                if HAS_OFFSET:
+                                    wv = wv + offset_f
                             else:
-                                val_out = xv
+                                wv = T.Cast(accum, T.Cast(comp_ts, w1[e]))
+                                if HAS_OFFSET:
+                                    wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                        if DIRECT_SCALE:
+                            val_out = wv * xv
                         else:
                             x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                            if HAS_WEIGHT:
-                                val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[1, e, tid] * x_hat_c))
-                            else:
-                                val_out = x_hat_c
+                            val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                         if OUT_IS_F32:
                             out_loc[e] = val_out
                         else:
@@ -1311,17 +1246,21 @@ def build_rms_norm_fwd_vec_pure(
 
                     for e in T.unroll(VEC):
                         xv = T.Cast(accum, xc[e]) * inv0
-                        if DIRECT_SCALE:
-                            if HAS_WEIGHT:
-                                val_out = w_sh[2, e, tid] * xv
+                        wv = 1.0
+                        if HAS_WEIGHT:
+                            if DIRECT_SCALE:
+                                wv = T.Cast(accum, w2[e])
+                                if HAS_OFFSET:
+                                    wv = wv + offset_f
                             else:
-                                val_out = xv
+                                wv = T.Cast(accum, T.Cast(comp_ts, w2[e]))
+                                if HAS_OFFSET:
+                                    wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                        if DIRECT_SCALE:
+                            val_out = wv * xv
                         else:
                             x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                            if HAS_WEIGHT:
-                                val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[2, e, tid] * x_hat_c))
-                            else:
-                                val_out = x_hat_c
+                            val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                         if OUT_IS_F32:
                             out_loc[e] = val_out
                         else:
@@ -1338,17 +1277,21 @@ def build_rms_norm_fwd_vec_pure(
                     if v3 < GV:
                         for e in T.unroll(VEC):
                             xv = T.Cast(accum, xd[e]) * inv0
-                            if DIRECT_SCALE:
-                                if HAS_WEIGHT:
-                                    val_out = w_sh[3, e, tid] * xv
+                            wv = 1.0
+                            if HAS_WEIGHT:
+                                if DIRECT_SCALE:
+                                    wv = T.Cast(accum, w3[e])
+                                    if HAS_OFFSET:
+                                        wv = wv + offset_f
                                 else:
-                                    val_out = xv
+                                    wv = T.Cast(accum, T.Cast(comp_ts, w3[e]))
+                                    if HAS_OFFSET:
+                                        wv = T.Cast(accum, T.Cast(comp_ts, wv + offset_c))
+                            if DIRECT_SCALE:
+                                val_out = wv * xv
                             else:
                                 x_hat_c = T.Cast(accum, T.Cast(comp_ts, xv))
-                                if HAS_WEIGHT:
-                                    val_out = T.Cast(accum, T.Cast(comp_ts, w_sh[3, e, tid] * x_hat_c))
-                                else:
-                                    val_out = x_hat_c
+                                val_out = T.Cast(accum, T.Cast(comp_ts, wv * x_hat_c))
                             if OUT_IS_F32:
                                 out_loc[e] = val_out
                             else:
@@ -1410,7 +1353,7 @@ def build_rms_norm_bwd_vec_pure(
                 DX: T.Tensor((N, NG, GV, VEC), x_ts),
                 DWPartials: T.Tensor((1, 1, 1, 1), accum),
             ):
-                with T.Kernel(T.ceildiv(N, 2), NG, threads=PURE_BV) as (bx, g_idx):
+                with T.Kernel(NG, T.ceildiv(N, 2), threads=PURE_BV) as (g_idx, bx):
                     tid = T.get_thread_binding(0)
                     r0 = bx * 2
                     r1 = r0 + 1
@@ -1546,7 +1489,7 @@ def build_rms_norm_bwd_vec_pure(
             DX: T.Tensor((N, NG, GV, VEC), x_ts),
             DWPartials: T.Tensor((PB, NG, GV, VEC), accum),
         ):
-            with T.Kernel(PB, NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, PB, threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
 
                 s_red = T.alloc_shared((2, PURE_BV), accum)
@@ -1630,10 +1573,9 @@ def build_rms_norm_bwd_vec_pure(
                     dot1 = 0.0
                     if tid < GV:
                         for e in T.unroll(VEC):
+                            wv = T.Cast(accum, w_loc[e])
                             if HAS_OFFSET:
-                                wv = T.Cast(accum, w_loc[e]) + offset_f
-                            else:
-                                wv = T.Cast(accum, w_loc[e])
+                                wv = wv + offset_f
                             xh = T.Cast(accum, x0[e]) * rstd0
                             dyv = T.Cast(accum, dy0[e])
                             dw_loc[e] = dw_loc[e] + dyv * xh
@@ -1675,10 +1617,9 @@ def build_rms_norm_bwd_vec_pure(
 
                     if tid < GV:
                         for e in T.unroll(VEC):
+                            wv = T.Cast(accum, w_loc[e])
                             if HAS_OFFSET:
-                                wv = T.Cast(accum, w_loc[e]) + offset_f
-                            else:
-                                wv = T.Cast(accum, w_loc[e])
+                                wv = wv + offset_f
                             xh = T.Cast(accum, x0[e]) * rstd0
                             dx_v = rstd0 * (T.Cast(accum, dy0[e]) * wv - xh * c1_0)
                             if X_IS_F32:
@@ -1689,10 +1630,9 @@ def build_rms_norm_bwd_vec_pure(
                             DX[r0, g_idx, tid, e] = dx_loc[e]
 
                         for e in T.unroll(VEC):
+                            wv = T.Cast(accum, w_loc[e])
                             if HAS_OFFSET:
-                                wv = T.Cast(accum, w_loc[e]) + offset_f
-                            else:
-                                wv = T.Cast(accum, w_loc[e])
+                                wv = wv + offset_f
                             xh = T.Cast(accum, x1[e]) * rstd1
                             dx_v = rstd1 * (T.Cast(accum, dy1[e]) * wv - xh * c1_1)
                             if X_IS_F32:
@@ -1721,10 +1661,9 @@ def build_rms_norm_bwd_vec_pure(
                     dot0 = 0.0
                     if tid < GV:
                         for e in T.unroll(VEC):
+                            wv = T.Cast(accum, w_loc[e])
                             if HAS_OFFSET:
-                                wv = T.Cast(accum, w_loc[e]) + offset_f
-                            else:
-                                wv = T.Cast(accum, w_loc[e])
+                                wv = wv + offset_f
                             xh = T.Cast(accum, x0[e]) * rstd0
                             dyv = T.Cast(accum, dy0[e])
                             dw_loc[e] = dw_loc[e] + dyv * xh
@@ -1756,10 +1695,9 @@ def build_rms_norm_bwd_vec_pure(
                     c1_0 = stat_sh[0]
                     if tid < GV:
                         for e in T.unroll(VEC):
+                            wv = T.Cast(accum, w_loc[e])
                             if HAS_OFFSET:
-                                wv = T.Cast(accum, w_loc[e]) + offset_f
-                            else:
-                                wv = T.Cast(accum, w_loc[e])
+                                wv = wv + offset_f
                             xh = T.Cast(accum, x0[e]) * rstd0
                             dx_v = rstd0 * (T.Cast(accum, dy0[e]) * wv - xh * c1_0)
                             if X_IS_F32:
@@ -1793,7 +1731,7 @@ def build_rms_norm_bwd_vec_pure(
                 DX: T.Tensor((N, NG, GV, VEC), x_ts),
                 DWPartials: T.Tensor((1, 1, 1, 1), accum),
             ):
-                with T.Kernel(T.ceildiv(N, 2), NG, threads=PURE_BV) as (bx, g_idx):
+                with T.Kernel(NG, T.ceildiv(N, 2), threads=PURE_BV) as (g_idx, bx):
                     tid = T.get_thread_binding(0)
                     v0 = tid
                     v1 = PURE_BV + tid
@@ -1913,7 +1851,7 @@ def build_rms_norm_bwd_vec_pure(
             DX: T.Tensor((N, NG, GV, VEC), x_ts),
             DWPartials: T.Tensor((PB, NG, GV, VEC), accum),
         ):
-            with T.Kernel(PB, NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, PB, threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
                 v0 = tid
                 v1 = PURE_BV + tid
@@ -1921,16 +1859,16 @@ def build_rms_norm_bwd_vec_pure(
                 s_red = T.alloc_shared((1, PURE_BV), accum)
                 s_w0 = T.alloc_shared((1, 33), accum)
                 stat_sh = T.alloc_shared((1,), accum)
-                w_sh = T.alloc_shared((2, VEC, PURE_BV + 1), w_ts)
-                dw_sh = T.alloc_shared((2, VEC, PURE_BV + 1), accum)
 
-                w_raw = T.alloc_local((VEC,), w_ts)
+                w0 = T.alloc_local((VEC,), w_ts)
+                w1 = T.alloc_local((VEC,), w_ts)
+                dw0 = T.alloc_local((VEC,), accum)
+                dw1 = T.alloc_local((VEC,), accum)
                 xa = T.alloc_local((VEC,), x_ts)
                 dya = T.alloc_local((VEC,), dy_ts)
                 xb = T.alloc_local((VEC,), x_ts)
                 dyb = T.alloc_local((VEC,), dy_ts)
                 dx_loc = T.alloc_local((VEC,), x_ts)
-                dw_out = T.alloc_local((VEC,), accum)
 
                 r_v = T.alloc_var("int32")
                 rstd_v = T.alloc_var(accum)
@@ -1947,31 +1885,27 @@ def build_rms_norm_bwd_vec_pure(
                 dx_v = T.alloc_var(accum)
 
                 for e in T.unroll(VEC):
-                    dw_sh[0, e, tid] = 0.0
-                    dw_sh[1, e, tid] = 0.0
+                    dw0[e] = 0.0
+                    dw1[e] = 0.0
 
                 if W_SPLIT4:
                     for e in T.vectorized(4):
-                        w_raw[e] = Weight[g_idx, v0, e]
+                        w0[e] = Weight[g_idx, v0, e]
                     for e in T.vectorized(4):
-                        w_raw[4 + e] = Weight[g_idx, v0, 4 + e]
+                        w0[4 + e] = Weight[g_idx, v0, 4 + e]
                 else:
                     for e in T.vectorized(VEC):
-                        w_raw[e] = Weight[g_idx, v0, e]
-                for e in T.unroll(VEC):
-                    w_sh[0, e, tid] = w_raw[e]
+                        w0[e] = Weight[g_idx, v0, e]
 
                 if v1 < GV:
                     if W_SPLIT4:
                         for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, v1, e]
+                            w1[e] = Weight[g_idx, v1, e]
                         for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, v1, 4 + e]
+                            w1[4 + e] = Weight[g_idx, v1, 4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, v1, e]
-                    for e in T.unroll(VEC):
-                        w_sh[1, e, tid] = w_raw[e]
+                            w1[e] = Weight[g_idx, v1, e]
 
                 base_rows = N // PB
                 rem_rows = N % PB
@@ -2006,21 +1940,21 @@ def build_rms_norm_bwd_vec_pure(
 
                     dot_v = 0.0
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[0, e, tid])
+                        wv = T.Cast(accum, w0[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xa[e]) * rstd_v
                         dyv = T.Cast(accum, dya[e])
-                        dw_sh[0, e, tid] = dw_sh[0, e, tid] + dyv * xh
+                        dw0[e] = dw0[e] + dyv * xh
                         dot_v = dot_v + (dyv * wv) * xh
                     if v1 < GV:
                         for e in T.unroll(VEC):
-                            wv = T.Cast(accum, w_sh[1, e, tid])
+                            wv = T.Cast(accum, w1[e])
                             if HAS_OFFSET:
                                 wv = wv + offset_f
                             xh = T.Cast(accum, xb[e]) * rstd_v
                             dyv = T.Cast(accum, dyb[e])
-                            dw_sh[1, e, tid] = dw_sh[1, e, tid] + dyv * xh
+                            dw1[e] = dw1[e] + dyv * xh
                             dot_v = dot_v + (dyv * wv) * xh
 
                     s_red[0, tid] = dot_v
@@ -2048,7 +1982,7 @@ def build_rms_norm_bwd_vec_pure(
 
                     c1_v = stat_sh[0]
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[0, e, tid])
+                        wv = T.Cast(accum, w0[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xa[e]) * rstd_v
@@ -2062,7 +1996,7 @@ def build_rms_norm_bwd_vec_pure(
 
                     if v1 < GV:
                         for e in T.unroll(VEC):
-                            wv = T.Cast(accum, w_sh[1, e, tid])
+                            wv = T.Cast(accum, w1[e])
                             if HAS_OFFSET:
                                 wv = wv + offset_f
                             xh = T.Cast(accum, xb[e]) * rstd_v
@@ -2074,27 +2008,23 @@ def build_rms_norm_bwd_vec_pure(
                         for e in T.vectorized(VEC):
                             DX[r_v, g_idx, v1, e] = dx_loc[e]
 
-                for e in T.unroll(VEC):
-                    dw_out[e] = dw_sh[0, e, tid]
                 if DW_SPLIT4:
                     for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, v0, e] = dw_out[e]
+                        DWPartials[bx, g_idx, v0, e] = dw0[e]
                     for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, v0, 4 + e] = dw_out[4 + e]
+                        DWPartials[bx, g_idx, v0, 4 + e] = dw0[4 + e]
                 else:
                     for e in T.vectorized(VEC):
-                        DWPartials[bx, g_idx, v0, e] = dw_out[e]
+                        DWPartials[bx, g_idx, v0, e] = dw0[e]
                 if v1 < GV:
-                    for e in T.unroll(VEC):
-                        dw_out[e] = dw_sh[1, e, tid]
                     if DW_SPLIT4:
                         for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, v1, e] = dw_out[e]
+                            DWPartials[bx, g_idx, v1, e] = dw1[e]
                         for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, v1, 4 + e] = dw_out[4 + e]
+                            DWPartials[bx, g_idx, v1, 4 + e] = dw1[4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            DWPartials[bx, g_idx, v1, e] = dw_out[e]
+                            DWPartials[bx, g_idx, v1, e] = dw1[e]
 
         return rms_norm_bwd_dx_dw_vec_pure_ht2
 
@@ -2110,7 +2040,7 @@ def build_rms_norm_bwd_vec_pure(
                 DX: T.Tensor((N, NG, GV, VEC), x_ts),
                 DWPartials: T.Tensor((1, 1, 1, 1), accum),
             ):
-                with T.Kernel(T.ceildiv(N, 2), NG, threads=PURE_BV) as (bx, g_idx):
+                with T.Kernel(NG, T.ceildiv(N, 2), threads=PURE_BV) as (g_idx, bx):
                     tid = T.get_thread_binding(0)
                     v0 = tid
                     v1 = PURE_BV + tid
@@ -2250,7 +2180,7 @@ def build_rms_norm_bwd_vec_pure(
             DX: T.Tensor((N, NG, GV, VEC), x_ts),
             DWPartials: T.Tensor((PB, NG, GV, VEC), accum),
         ):
-            with T.Kernel(PB, NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, PB, threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
                 v0 = tid
                 v1 = PURE_BV + tid
@@ -2259,10 +2189,13 @@ def build_rms_norm_bwd_vec_pure(
                 s_red = T.alloc_shared((1, PURE_BV), accum)
                 s_w0 = T.alloc_shared((1, 33), accum)
                 stat_sh = T.alloc_shared((1,), accum)
-                w_sh = T.alloc_shared((3, VEC, PURE_BV + 1), w_ts)
-                dw_sh = T.alloc_shared((3, VEC, PURE_BV + 1), accum)
 
-                w_raw = T.alloc_local((VEC,), w_ts)
+                w0 = T.alloc_local((VEC,), w_ts)
+                w1 = T.alloc_local((VEC,), w_ts)
+                w2 = T.alloc_local((VEC,), w_ts)
+                dw0 = T.alloc_local((VEC,), accum)
+                dw1 = T.alloc_local((VEC,), accum)
+                dw2 = T.alloc_local((VEC,), accum)
                 xa = T.alloc_local((VEC,), x_ts)
                 dya = T.alloc_local((VEC,), dy_ts)
                 xb = T.alloc_local((VEC,), x_ts)
@@ -2270,7 +2203,6 @@ def build_rms_norm_bwd_vec_pure(
                 xc = T.alloc_local((VEC,), x_ts)
                 dyc = T.alloc_local((VEC,), dy_ts)
                 dx_loc = T.alloc_local((VEC,), x_ts)
-                dw_out = T.alloc_local((VEC,), accum)
 
                 r_v = T.alloc_var("int32")
                 rstd_v = T.alloc_var(accum)
@@ -2287,34 +2219,34 @@ def build_rms_norm_bwd_vec_pure(
                 dx_v = T.alloc_var(accum)
 
                 for e in T.unroll(VEC):
-                    dw_sh[0, e, tid] = 0.0
-                    dw_sh[1, e, tid] = 0.0
-                    dw_sh[2, e, tid] = 0.0
+                    dw0[e] = 0.0
+                    dw1[e] = 0.0
+                    dw2[e] = 0.0
 
-                for ht_i in T.unroll(2):
-                    vt = ht_i * PURE_BV + tid
-                    if W_SPLIT4:
-                        for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, vt, e]
-                        for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, vt, 4 + e]
-                    else:
-                        for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, vt, e]
-                    for e in T.unroll(VEC):
-                        w_sh[ht_i, e, tid] = w_raw[e]
+                if W_SPLIT4:
+                    for e in T.vectorized(4):
+                        w0[e] = Weight[g_idx, v0, e]
+                    for e in T.vectorized(4):
+                        w0[4 + e] = Weight[g_idx, v0, 4 + e]
+                    for e in T.vectorized(4):
+                        w1[e] = Weight[g_idx, v1, e]
+                    for e in T.vectorized(4):
+                        w1[4 + e] = Weight[g_idx, v1, 4 + e]
+                else:
+                    for e in T.vectorized(VEC):
+                        w0[e] = Weight[g_idx, v0, e]
+                    for e in T.vectorized(VEC):
+                        w1[e] = Weight[g_idx, v1, e]
 
                 if v2 < GV:
                     if W_SPLIT4:
                         for e in T.vectorized(4):
-                            w_raw[e] = Weight[g_idx, v2, e]
+                            w2[e] = Weight[g_idx, v2, e]
                         for e in T.vectorized(4):
-                            w_raw[4 + e] = Weight[g_idx, v2, 4 + e]
+                            w2[4 + e] = Weight[g_idx, v2, 4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            w_raw[e] = Weight[g_idx, v2, e]
-                    for e in T.unroll(VEC):
-                        w_sh[2, e, tid] = w_raw[e]
+                            w2[e] = Weight[g_idx, v2, e]
 
                 base_rows = N // PB
                 rem_rows = N % PB
@@ -2325,7 +2257,7 @@ def build_rms_norm_bwd_vec_pure(
                     r_v = r_start + step
                     rstd_v = Rstd[r_v, g_idx]
 
-                    # 6 back-to-back 128-bit LDG.E.128 loads in flight.
+                    # 6 back-to-back 128-bit LDG.E.128 loads in flight; zero SMEM ops.
                     for e in T.vectorized(VEC):
                         xa[e] = X[r_v, g_idx, v0, e]
                     for e in T.vectorized(VEC):
@@ -2358,30 +2290,30 @@ def build_rms_norm_bwd_vec_pure(
 
                     dot_v = 0.0
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[0, e, tid])
+                        wv = T.Cast(accum, w0[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xa[e]) * rstd_v
                         dyv = T.Cast(accum, dya[e])
-                        dw_sh[0, e, tid] = dw_sh[0, e, tid] + dyv * xh
+                        dw0[e] = dw0[e] + dyv * xh
                         dot_v = dot_v + (dyv * wv) * xh
 
-                        wv = T.Cast(accum, w_sh[1, e, tid])
+                        wv = T.Cast(accum, w1[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xb[e]) * rstd_v
                         dyv = T.Cast(accum, dyb[e])
-                        dw_sh[1, e, tid] = dw_sh[1, e, tid] + dyv * xh
+                        dw1[e] = dw1[e] + dyv * xh
                         dot_v = dot_v + (dyv * wv) * xh
 
                     if v2 < GV:
                         for e in T.unroll(VEC):
-                            wv = T.Cast(accum, w_sh[2, e, tid])
+                            wv = T.Cast(accum, w2[e])
                             if HAS_OFFSET:
                                 wv = wv + offset_f
                             xh = T.Cast(accum, xc[e]) * rstd_v
                             dyv = T.Cast(accum, dyc[e])
-                            dw_sh[2, e, tid] = dw_sh[2, e, tid] + dyv * xh
+                            dw2[e] = dw2[e] + dyv * xh
                             dot_v = dot_v + (dyv * wv) * xh
 
                     s_red[0, tid] = dot_v
@@ -2409,7 +2341,7 @@ def build_rms_norm_bwd_vec_pure(
 
                     c1_v = stat_sh[0]
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[0, e, tid])
+                        wv = T.Cast(accum, w0[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xa[e]) * rstd_v
@@ -2422,7 +2354,7 @@ def build_rms_norm_bwd_vec_pure(
                         DX[r_v, g_idx, v0, e] = dx_loc[e]
 
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[1, e, tid])
+                        wv = T.Cast(accum, w1[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xb[e]) * rstd_v
@@ -2436,7 +2368,7 @@ def build_rms_norm_bwd_vec_pure(
 
                     if v2 < GV:
                         for e in T.unroll(VEC):
-                            wv = T.Cast(accum, w_sh[2, e, tid])
+                            wv = T.Cast(accum, w2[e])
                             if HAS_OFFSET:
                                 wv = wv + offset_f
                             xh = T.Cast(accum, xc[e]) * rstd_v
@@ -2448,29 +2380,29 @@ def build_rms_norm_bwd_vec_pure(
                         for e in T.vectorized(VEC):
                             DX[r_v, g_idx, v2, e] = dx_loc[e]
 
-                for ht_i in T.unroll(2):
-                    vt = ht_i * PURE_BV + tid
-                    for e in T.unroll(VEC):
-                        dw_out[e] = dw_sh[ht_i, e, tid]
-                    if DW_SPLIT4:
-                        for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, vt, e] = dw_out[e]
-                        for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, vt, 4 + e] = dw_out[4 + e]
-                    else:
-                        for e in T.vectorized(VEC):
-                            DWPartials[bx, g_idx, vt, e] = dw_out[e]
+                if DW_SPLIT4:
+                    for e in T.vectorized(4):
+                        DWPartials[bx, g_idx, v0, e] = dw0[e]
+                    for e in T.vectorized(4):
+                        DWPartials[bx, g_idx, v0, 4 + e] = dw0[4 + e]
+                    for e in T.vectorized(4):
+                        DWPartials[bx, g_idx, v1, e] = dw1[e]
+                    for e in T.vectorized(4):
+                        DWPartials[bx, g_idx, v1, 4 + e] = dw1[4 + e]
+                else:
+                    for e in T.vectorized(VEC):
+                        DWPartials[bx, g_idx, v0, e] = dw0[e]
+                    for e in T.vectorized(VEC):
+                        DWPartials[bx, g_idx, v1, e] = dw1[e]
                 if v2 < GV:
-                    for e in T.unroll(VEC):
-                        dw_out[e] = dw_sh[2, e, tid]
                     if DW_SPLIT4:
                         for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, v2, e] = dw_out[e]
+                            DWPartials[bx, g_idx, v2, e] = dw2[e]
                         for e in T.vectorized(4):
-                            DWPartials[bx, g_idx, v2, 4 + e] = dw_out[4 + e]
+                            DWPartials[bx, g_idx, v2, 4 + e] = dw2[4 + e]
                     else:
                         for e in T.vectorized(VEC):
-                            DWPartials[bx, g_idx, v2, e] = dw_out[e]
+                            DWPartials[bx, g_idx, v2, e] = dw2[e]
 
         return rms_norm_bwd_dx_dw_vec_pure_ht3
 
@@ -2485,7 +2417,7 @@ def build_rms_norm_bwd_vec_pure(
             DX: T.Tensor((N, NG, GV, VEC), x_ts),
             DWPartials: T.Tensor((1, 1, 1, 1), accum),
         ):
-            with T.Kernel(T.ceildiv(N, 2), NG, threads=PURE_BV) as (bx, g_idx):
+            with T.Kernel(NG, T.ceildiv(N, 2), threads=PURE_BV) as (g_idx, bx):
                 tid = T.get_thread_binding(0)
                 v0 = tid
                 v1 = PURE_BV + tid
@@ -2645,7 +2577,7 @@ def build_rms_norm_bwd_vec_pure(
         DX: T.Tensor((N, NG, GV, VEC), x_ts),
         DWPartials: T.Tensor((PB, NG, GV, VEC), accum),
     ):
-        with T.Kernel(PB, NG, threads=PURE_BV) as (bx, g_idx):
+        with T.Kernel(NG, PB, threads=PURE_BV) as (g_idx, bx):
             tid = T.get_thread_binding(0)
             v0 = tid
             v1 = PURE_BV + tid
@@ -2655,10 +2587,15 @@ def build_rms_norm_bwd_vec_pure(
             s_red = T.alloc_shared((1, PURE_BV), accum)
             s_w0 = T.alloc_shared((1, 33), accum)
             stat_sh = T.alloc_shared((1,), accum)
-            w_sh = T.alloc_shared((4, VEC, PURE_BV + 1), w_ts)
-            dw_sh = T.alloc_shared((4, VEC, PURE_BV + 1), accum)
 
-            w_raw = T.alloc_local((VEC,), w_ts)
+            w0 = T.alloc_local((VEC,), w_ts)
+            w1 = T.alloc_local((VEC,), w_ts)
+            w2 = T.alloc_local((VEC,), w_ts)
+            w3 = T.alloc_local((VEC,), w_ts)
+            dw0 = T.alloc_local((VEC,), accum)
+            dw1 = T.alloc_local((VEC,), accum)
+            dw2 = T.alloc_local((VEC,), accum)
+            dw3 = T.alloc_local((VEC,), accum)
             xa = T.alloc_local((VEC,), x_ts)
             dya = T.alloc_local((VEC,), dy_ts)
             xb = T.alloc_local((VEC,), x_ts)
@@ -2668,7 +2605,6 @@ def build_rms_norm_bwd_vec_pure(
             xd = T.alloc_local((VEC,), x_ts)
             dyd = T.alloc_local((VEC,), dy_ts)
             dx_loc = T.alloc_local((VEC,), x_ts)
-            dw_out = T.alloc_local((VEC,), accum)
 
             r_v = T.alloc_var("int32")
             rstd_v = T.alloc_var(accum)
@@ -2685,35 +2621,41 @@ def build_rms_norm_bwd_vec_pure(
             dx_v = T.alloc_var(accum)
 
             for e in T.unroll(VEC):
-                dw_sh[0, e, tid] = 0.0
-                dw_sh[1, e, tid] = 0.0
-                dw_sh[2, e, tid] = 0.0
-                dw_sh[3, e, tid] = 0.0
+                dw0[e] = 0.0
+                dw1[e] = 0.0
+                dw2[e] = 0.0
+                dw3[e] = 0.0
 
-            for ht_i in T.unroll(3):
-                vt = ht_i * PURE_BV + tid
-                if W_SPLIT4:
-                    for e in T.vectorized(4):
-                        w_raw[e] = Weight[g_idx, vt, e]
-                    for e in T.vectorized(4):
-                        w_raw[4 + e] = Weight[g_idx, vt, 4 + e]
-                else:
-                    for e in T.vectorized(VEC):
-                        w_raw[e] = Weight[g_idx, vt, e]
-                for e in T.unroll(VEC):
-                    w_sh[ht_i, e, tid] = w_raw[e]
+            if W_SPLIT4:
+                for e in T.vectorized(4):
+                    w0[e] = Weight[g_idx, v0, e]
+                for e in T.vectorized(4):
+                    w0[4 + e] = Weight[g_idx, v0, 4 + e]
+                for e in T.vectorized(4):
+                    w1[e] = Weight[g_idx, v1, e]
+                for e in T.vectorized(4):
+                    w1[4 + e] = Weight[g_idx, v1, 4 + e]
+                for e in T.vectorized(4):
+                    w2[e] = Weight[g_idx, v2, e]
+                for e in T.vectorized(4):
+                    w2[4 + e] = Weight[g_idx, v2, 4 + e]
+            else:
+                for e in T.vectorized(VEC):
+                    w0[e] = Weight[g_idx, v0, e]
+                for e in T.vectorized(VEC):
+                    w1[e] = Weight[g_idx, v1, e]
+                for e in T.vectorized(VEC):
+                    w2[e] = Weight[g_idx, v2, e]
 
             if v3 < GV:
                 if W_SPLIT4:
                     for e in T.vectorized(4):
-                        w_raw[e] = Weight[g_idx, v3, e]
+                        w3[e] = Weight[g_idx, v3, e]
                     for e in T.vectorized(4):
-                        w_raw[4 + e] = Weight[g_idx, v3, 4 + e]
+                        w3[4 + e] = Weight[g_idx, v3, 4 + e]
                 else:
                     for e in T.vectorized(VEC):
-                        w_raw[e] = Weight[g_idx, v3, e]
-                for e in T.unroll(VEC):
-                    w_sh[3, e, tid] = w_raw[e]
+                        w3[e] = Weight[g_idx, v3, e]
 
             base_rows = N // PB
             rem_rows = N % PB
@@ -2764,38 +2706,38 @@ def build_rms_norm_bwd_vec_pure(
 
                 dot_v = 0.0
                 for e in T.unroll(VEC):
-                    wv = T.Cast(accum, w_sh[0, e, tid])
+                    wv = T.Cast(accum, w0[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xa[e]) * rstd_v
                     dyv = T.Cast(accum, dya[e])
-                    dw_sh[0, e, tid] = dw_sh[0, e, tid] + dyv * xh
+                    dw0[e] = dw0[e] + dyv * xh
                     dot_v = dot_v + (dyv * wv) * xh
 
-                    wv = T.Cast(accum, w_sh[1, e, tid])
+                    wv = T.Cast(accum, w1[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xb[e]) * rstd_v
                     dyv = T.Cast(accum, dyb[e])
-                    dw_sh[1, e, tid] = dw_sh[1, e, tid] + dyv * xh
+                    dw1[e] = dw1[e] + dyv * xh
                     dot_v = dot_v + (dyv * wv) * xh
 
-                    wv = T.Cast(accum, w_sh[2, e, tid])
+                    wv = T.Cast(accum, w2[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xc[e]) * rstd_v
                     dyv = T.Cast(accum, dyc[e])
-                    dw_sh[2, e, tid] = dw_sh[2, e, tid] + dyv * xh
+                    dw2[e] = dw2[e] + dyv * xh
                     dot_v = dot_v + (dyv * wv) * xh
 
                 if v3 < GV:
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[3, e, tid])
+                        wv = T.Cast(accum, w3[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xd[e]) * rstd_v
                         dyv = T.Cast(accum, dyd[e])
-                        dw_sh[3, e, tid] = dw_sh[3, e, tid] + dyv * xh
+                        dw3[e] = dw3[e] + dyv * xh
                         dot_v = dot_v + (dyv * wv) * xh
 
                 s_red[0, tid] = dot_v
@@ -2823,7 +2765,7 @@ def build_rms_norm_bwd_vec_pure(
 
                 c1_v = stat_sh[0]
                 for e in T.unroll(VEC):
-                    wv = T.Cast(accum, w_sh[0, e, tid])
+                    wv = T.Cast(accum, w0[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xa[e]) * rstd_v
@@ -2836,7 +2778,7 @@ def build_rms_norm_bwd_vec_pure(
                     DX[r_v, g_idx, v0, e] = dx_loc[e]
 
                 for e in T.unroll(VEC):
-                    wv = T.Cast(accum, w_sh[1, e, tid])
+                    wv = T.Cast(accum, w1[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xb[e]) * rstd_v
@@ -2849,7 +2791,7 @@ def build_rms_norm_bwd_vec_pure(
                     DX[r_v, g_idx, v1, e] = dx_loc[e]
 
                 for e in T.unroll(VEC):
-                    wv = T.Cast(accum, w_sh[2, e, tid])
+                    wv = T.Cast(accum, w2[e])
                     if HAS_OFFSET:
                         wv = wv + offset_f
                     xh = T.Cast(accum, xc[e]) * rstd_v
@@ -2863,7 +2805,7 @@ def build_rms_norm_bwd_vec_pure(
 
                 if v3 < GV:
                     for e in T.unroll(VEC):
-                        wv = T.Cast(accum, w_sh[3, e, tid])
+                        wv = T.Cast(accum, w3[e])
                         if HAS_OFFSET:
                             wv = wv + offset_f
                         xh = T.Cast(accum, xd[e]) * rstd_v
@@ -2875,29 +2817,35 @@ def build_rms_norm_bwd_vec_pure(
                     for e in T.vectorized(VEC):
                         DX[r_v, g_idx, v3, e] = dx_loc[e]
 
-            for ht_i in T.unroll(3):
-                vt = ht_i * PURE_BV + tid
-                for e in T.unroll(VEC):
-                    dw_out[e] = dw_sh[ht_i, e, tid]
-                if DW_SPLIT4:
-                    for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, vt, e] = dw_out[e]
-                    for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, vt, 4 + e] = dw_out[4 + e]
-                else:
-                    for e in T.vectorized(VEC):
-                        DWPartials[bx, g_idx, vt, e] = dw_out[e]
+            if DW_SPLIT4:
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v0, e] = dw0[e]
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v0, 4 + e] = dw0[4 + e]
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v1, e] = dw1[e]
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v1, 4 + e] = dw1[4 + e]
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v2, e] = dw2[e]
+                for e in T.vectorized(4):
+                    DWPartials[bx, g_idx, v2, 4 + e] = dw2[4 + e]
+            else:
+                for e in T.vectorized(VEC):
+                    DWPartials[bx, g_idx, v0, e] = dw0[e]
+                for e in T.vectorized(VEC):
+                    DWPartials[bx, g_idx, v1, e] = dw1[e]
+                for e in T.vectorized(VEC):
+                    DWPartials[bx, g_idx, v2, e] = dw2[e]
             if v3 < GV:
-                for e in T.unroll(VEC):
-                    dw_out[e] = dw_sh[3, e, tid]
                 if DW_SPLIT4:
                     for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, v3, e] = dw_out[e]
+                        DWPartials[bx, g_idx, v3, e] = dw3[e]
                     for e in T.vectorized(4):
-                        DWPartials[bx, g_idx, v3, 4 + e] = dw_out[4 + e]
+                        DWPartials[bx, g_idx, v3, 4 + e] = dw3[4 + e]
                 else:
                     for e in T.vectorized(VEC):
-                        DWPartials[bx, g_idx, v3, e] = dw_out[e]
+                        DWPartials[bx, g_idx, v3, e] = dw3[e]
 
     return rms_norm_bwd_dx_dw_vec_pure_ht4
 

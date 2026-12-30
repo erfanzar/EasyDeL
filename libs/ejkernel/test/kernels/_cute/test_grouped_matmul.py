@@ -527,3 +527,159 @@ def test_cute_gmm_non_16byte_aligned_group_sizes():
     out_cute = cute_gmm(lhs, rhs, gs_sliced, preferred_element_type=jnp.bfloat16)
     out_xla = xla_gmm(lhs, rhs, gs_sliced, preferred_element_type=jnp.bfloat16)
     _assert_bf16_parity(out_cute, out_xla, rel_l2_tol=2e-2, name="sliced_group_sizes_4b")
+
+
+@pytest.mark.parametrize("transpose_rhs", [True, False])
+@pytest.mark.parametrize("w_dtype", [jnp.float32, jnp.bfloat16])
+@pytest.mark.parametrize("n_cols", [192, 512, 640, 1856])
+def test_grouped_matmul_down_bwd_fused_parity(transpose_rhs: bool, w_dtype: jnp.dtype, n_cols: int):
+    """Verify fused MoE down-projection backward matches XLA FP32 reference across ragged + tail + all-empty cases."""
+    from ejkernel.modules.operations.grouped_matmul import grouped_matmul_down_bwd_fused
+
+    m_buf, k_dim, num_groups = 1536, 256, 8
+    # Unaligned group sizes + empty experts (1, 6) + 576 unassigned tail rows (sum=960 < 1536).
+    gs = jnp.asarray([37, 0, 293, 1, 128, 129, 0, 372], dtype=jnp.int32)
+    key = jax.random.PRNGKey(3100 + n_cols + int(transpose_rhs) * 17 + (1 if w_dtype == jnp.bfloat16 else 0))
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+
+    g_sorted = (jax.random.normal(k1, (m_buf, k_dim), dtype=jnp.float32) * (1.0 / np.sqrt(float(k_dim)))).astype(
+        jnp.bfloat16
+    )
+    wd_shape = (num_groups, n_cols, k_dim) if transpose_rhs else (num_groups, k_dim, n_cols)
+    wd_kernel = (jax.random.normal(k2, wd_shape, dtype=jnp.float32) * 0.5).astype(jnp.bfloat16)
+    h = (jax.random.normal(k3, (m_buf, n_cols), dtype=jnp.float32) * 0.5).astype(jnp.bfloat16)
+    w_sorted = (jax.random.uniform(k4, (m_buf,), dtype=jnp.float32, minval=0.05, maxval=1.5)).astype(w_dtype)
+
+    # Poison tail rows with non-zero values (and NaN in h) to verify strict tail isolation.
+    h = h.at[960:, :].set(jnp.bfloat16(np.nan))
+    w_sorted = w_sorted.at[960:].set(jnp.asarray(2.0, dtype=w_dtype))
+
+    dh_c, hs_c, dw_c = jax.jit(
+        lambda g_in, w_k, gsz, h_in, w_in: grouped_matmul_down_bwd_fused(
+            g_in,
+            w_k,
+            gsz,
+            h_in,
+            w_in,
+            transpose_rhs=transpose_rhs,
+            preferred_element_type=jnp.bfloat16,
+            platform="cute",
+        )
+    )(g_sorted, wd_kernel, gs, h, w_sorted)
+
+    # Exact FP32 reference over active rows [0, 960).
+    h_clean = jnp.where((jnp.arange(m_buf) < 960)[:, None], h, jnp.bfloat16(0.0))
+    u_ref = _xla_ref_with_act(g_sorted, wd_kernel, gs, transpose_rhs=transpose_rhs)
+    valid = jnp.arange(m_buf, dtype=jnp.int32) < 960
+    w_f32 = jnp.where(valid, w_sorted.astype(jnp.float32), jnp.float32(0.0))
+    h_f32 = h_clean.astype(jnp.float32)
+    dw_ref = jnp.where(valid, jnp.sum(u_ref * h_f32, axis=-1), jnp.float32(0.0))
+    dh_ref = jnp.where(valid[:, None], w_f32[:, None] * u_ref, jnp.float32(0.0))
+    hs_ref = jnp.where(valid[:, None], w_f32[:, None] * h_f32, jnp.float32(0.0))
+
+    assert dh_c.dtype == jnp.bfloat16 and hs_c.dtype == jnp.bfloat16 and dw_c.dtype == jnp.float32
+    _assert_bf16_parity(dh_c, dh_ref, rel_l2_tol=2e-2, name=f"down_bwd_dh(tr={transpose_rhs},n={n_cols})")
+    _assert_bf16_parity(hs_c, hs_ref, rel_l2_tol=1e-2, name=f"down_bwd_hs(tr={transpose_rhs},n={n_cols})")
+    _assert_bf16_parity(dw_c, dw_ref, rel_l2_tol=2e-2, name=f"down_bwd_dw(tr={transpose_rhs},n={n_cols})")
+    assert float(jnp.max(jnp.abs(dh_c[960:].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(hs_c[960:].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(dw_c[960:]))) == 0.0
+
+    # Mandatory XLA fallback parity check.
+    dh_x, hs_x, dw_x = jax.jit(
+        lambda g_in, w_k, gsz, h_in, w_in: grouped_matmul_down_bwd_fused(
+            g_in,
+            w_k,
+            gsz,
+            h_in,
+            w_in,
+            transpose_rhs=transpose_rhs,
+            preferred_element_type=jnp.bfloat16,
+            platform="xla",
+        )
+    )(g_sorted, wd_kernel, gs, h_clean, w_sorted)
+    _assert_bf16_parity(dh_c, dh_x, rel_l2_tol=2e-2, name=f"down_bwd_dh_vs_xla(tr={transpose_rhs},n={n_cols})")
+    _assert_bf16_parity(hs_c, hs_x, rel_l2_tol=1e-2, name=f"down_bwd_hs_vs_xla(tr={transpose_rhs},n={n_cols})")
+    _assert_bf16_parity(dw_c, dw_x, rel_l2_tol=2e-2, name=f"down_bwd_dw_vs_xla(tr={transpose_rhs},n={n_cols})")
+
+    # All-empty groups must produce exact zeros everywhere (even with NaN in h).
+    gs_zero = jnp.zeros((num_groups,), dtype=jnp.int32)
+    dh_z, hs_z, dw_z = jax.jit(
+        lambda g_in, w_k, gsz, h_in, w_in: grouped_matmul_down_bwd_fused(
+            g_in,
+            w_k,
+            gsz,
+            h_in,
+            w_in,
+            transpose_rhs=transpose_rhs,
+            preferred_element_type=jnp.bfloat16,
+            platform="cute",
+        )
+    )(g_sorted, wd_kernel, gs_zero, h, w_sorted)
+    assert float(jnp.max(jnp.abs(dh_z.astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(hs_z.astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(dw_z))) == 0.0
+
+
+@pytest.mark.parametrize("n_cols", [192, 640, 1856])
+def test_grouped_matmul_down_bwd_fused_relu2_parity(n_cols: int):
+    """Verify public ``ejkernel.modules.grouped_matmul_down_bwd_fused(..., dh_act_bwd='relu2')`` parity."""
+    from ejkernel.kernels._cute.grouped_matmul._cute_down_bwd_kernel import _select_down_bwd_fused_reg_reconfig
+    from ejkernel.modules import grouped_matmul_down_bwd_fused
+
+    assert _select_down_bwd_fused_reg_reconfig(2688, 1856) is True
+    assert _select_down_bwd_fused_reg_reconfig(2304, 1024) is False
+    assert _select_down_bwd_fused_reg_reconfig(2048, 512) is False
+
+    m_buf, k_dim, num_groups = 1536, 256, 8
+    gs = jnp.asarray([37, 0, 293, 1, 128, 129, 0, 372], dtype=jnp.int32)  # sum=960, tail=576
+    key = jax.random.PRNGKey(3400 + n_cols)
+    k1, k2, k3, k4 = jax.random.split(key, 4)
+
+    g_sorted = (jax.random.normal(k1, (m_buf, k_dim), dtype=jnp.float32) * (1.0 / np.sqrt(float(k_dim)))).astype(
+        jnp.bfloat16
+    )
+    wd_kernel = (jax.random.normal(k2, (num_groups, n_cols, k_dim), dtype=jnp.float32) * 0.5).astype(jnp.bfloat16)
+    # Realistic post-relu2 activation h >= 0 with ~50% exact zeros plus a few negative guard probes.
+    pre_h = jax.random.normal(k3, (m_buf, n_cols), dtype=jnp.float32)
+    h_relu2 = (jnp.maximum(pre_h, 0.0) ** 2).astype(jnp.bfloat16)
+    h_relu2 = h_relu2.at[0, :8].set(jnp.bfloat16(-1.0))  # clamp guard: must produce 0, never NaN
+    h_poison = h_relu2.at[960:, :].set(jnp.bfloat16(np.nan))
+    w_sorted = jax.random.uniform(k4, (m_buf,), dtype=jnp.float32, minval=0.05, maxval=1.5)
+    w_poison = w_sorted.at[960:].set(jnp.float32(3.0))
+
+    dh_c, hs_c, dw_c = jax.jit(
+        lambda g_in, w_k, gsz, h_in, w_in: grouped_matmul_down_bwd_fused(
+            g_in,
+            w_k,
+            gsz,
+            h_in,
+            w_in,
+            transpose_rhs=True,
+            dh_act_bwd="relu2",
+            preferred_element_type=jnp.bfloat16,
+            platform="cute",
+        )
+    )(g_sorted, wd_kernel, gs, h_poison, w_poison)
+
+    dh_x, hs_x, dw_x = jax.jit(
+        lambda g_in, w_k, gsz, h_in, w_in: grouped_matmul_down_bwd_fused(
+            g_in,
+            w_k,
+            gsz,
+            h_in,
+            w_in,
+            transpose_rhs=True,
+            dh_act_bwd="relu2",
+            preferred_element_type=jnp.bfloat16,
+            platform="xla",
+        )
+    )(g_sorted, wd_kernel, gs, h_relu2, w_sorted)
+
+    _assert_bf16_parity(dh_c, dh_x, rel_l2_tol=2e-2, name=f"relu2_bwd_dh_n{n_cols}")
+    _assert_bf16_parity(hs_c, hs_x, rel_l2_tol=1e-2, name=f"relu2_bwd_hs_n{n_cols}")
+    _assert_bf16_parity(dw_c, dw_x, rel_l2_tol=2e-2, name=f"relu2_bwd_dw_n{n_cols}")
+    assert float(jnp.max(jnp.abs(dh_c[0, :8].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(dh_c[960:].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(hs_c[960:].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(dw_c[960:]))) == 0.0

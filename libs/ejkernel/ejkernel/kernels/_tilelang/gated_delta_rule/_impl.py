@@ -92,12 +92,12 @@ def _pass_configs_for_dtype(dtype, *, use_sm100: bool = False, disable_tma: bool
 
 
 def _use_sm100_bv32_recurrence(B: int, Hv: int, Dv: int, use_sm100: bool) -> bool:
-    """Select 128-CTA BV=32 warp-MMA recurrence on SM100 when BV=64 underfills B300's 148 SMs."""
+    """Select BV=32 atomic-free 4-CTA/head recurrence on SM100 when BV=64 underfills B300's 148 SMs."""
     if (not use_sm100) or (Dv % 32) != 0:
         return False
     ctas_64 = B * Hv * (Dv // 64)
     ctas_32 = B * Hv * (Dv // 32)
-    return ctas_64 < 96 and 64 <= ctas_32 <= 148
+    return ctas_64 <= 128 and 64 <= ctas_32 <= 256
 
 
 def _state_store_dtype(dtype):
@@ -382,9 +382,13 @@ def _get_wy_prep(B, S, Hq, Hv, Dq, Dv, BT, scale, use_decay, use_qk_l2norm, dtyp
         return ffi
 
 
-def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
+def _get_state_rec(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None, force_bv32: bool | None = None):
     use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
-    use_bv32 = _use_sm100_bv32_recurrence(B, Hv, Dv, use_sm100)
+    use_bv32 = (
+        bool(force_bv32) and use_sm100 and ((Dv % 32) == 0)
+        if force_bv32 is not None
+        else _use_sm100_bv32_recurrence(B, Hv, Dv, use_sm100)
+    )
     state_dtype = _state_store_dtype(dtype)
     Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
     key = (
@@ -660,8 +664,11 @@ def _get_chunk_out(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
         return ffi
 
 
-def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
+def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None, force_bv32: bool | None = None):
     use_sm100 = _can_use_sm100_tmem(BT, Dq, Dv, dtype)
+    # B300 hardware benchmarks (`38629`) proved BV=64 tcgen05 beats BV=32 warp-MMA by 12-15 ms/30-36L on bwd_dh;
+    # keep BV=64 as default and allow explicit force_bv32=True only for A/B diagnostics.
+    use_bv32 = bool(force_bv32) and use_sm100 and ((Dv % 32) == 0) if force_bv32 is not None else False
     state_dtype = _state_store_dtype(dtype)
     Hq_eff = Hq if (Hq is not None and use_sm100) else Hv
     key = (
@@ -676,6 +683,7 @@ def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
         str(jnp.dtype(dtype)),
         str(jnp.dtype(state_dtype)),
         use_sm100,
+        use_bv32,
     )
     with _LOCK:
         cached = _CHUNK_BWD_DH_CACHE.get(key)
@@ -696,6 +704,7 @@ def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
                 dtype=dtype,
                 state_dtype=state_dtype,
                 num_qk_heads=Hq_eff,
+                use_bv32=use_bv32,
             )
         else:
             prim = make_chunk_bwd_dh_prim_func(
@@ -716,7 +725,7 @@ def _get_chunk_bwd_dh(B, S, Hv, Dq, Dv, BT, use_decay, dtype, *, Hq=None):
                 jax.ShapeDtypeStruct((B, Hv, S_pad, Dv), dtype),
                 jax.ShapeDtypeStruct((B, Hv, Dq, Dv), jnp.float32),
             ),
-            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100),
+            pass_configs=_pass_configs_for_dtype(dtype, use_sm100=use_sm100, disable_tma=use_bv32),
             compile_flags=_DEFAULT_COMPILE_FLAGS,
         )
         _CHUNK_BWD_DH_CACHE[key] = ffi
