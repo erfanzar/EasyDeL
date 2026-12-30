@@ -29,6 +29,7 @@ from easydel.infra.utils import (
     _save_attn_proj_fwd_policy,
     _save_attn_ssm_fwd_policy,
     _save_attn_ssm_inproj_moe_fwd_policy,
+    _save_attn_ssm_moe_dispatch_fwd_policy,
     _save_attn_ssm_moe_down_fwd_policy,
     _save_attn_ssm_moe_fwd_policy,
     _save_attn_ssm_moe_proj_fwd_policy,
@@ -74,8 +75,73 @@ def _collect_primitives(jaxpr) -> list[tuple[str, dict]]:
         (EasyDeLGradientCheckPointers.SAVE_ATTN_FWD, "save_attn_fwd", _save_attn_fwd_policy),
         (EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_FWD, "save_attn_ssm_fwd", _save_attn_ssm_fwd_policy),
         (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_QUARTER_MOE_FWD,
+            "save_attn_ssm_quarter_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_THIRD_MOE_FWD,
+            "save_attn_ssm_third_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_FIVE_TWELFTHS_MOE_FWD,
+            "save_attn_ssm_five_twelfths_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
             EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_HALF_MOE_FWD,
             "save_attn_ssm_half_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_HALF_MOE_HALF_WY_FWD,
+            "save_attn_ssm_half_moe_half_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_HALF_MOE_WY_FWD,
+            "save_attn_ssm_half_moe_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_60PCT_MOE_FWD,
+            "save_attn_ssm_60pct_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_60PCT_MOE_QUARTER_WY_FWD,
+            "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_60PCT_MOE_HALF_WY_FWD,
+            "save_attn_ssm_60pct_moe_half_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_60PCT_MOE_WY_FWD,
+            "save_attn_ssm_60pct_moe_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_65PCT_MOE_FWD,
+            "save_attn_ssm_65pct_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_TWO_THIRDS_MOE_FWD,
+            "save_attn_ssm_two_thirds_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_70PCT_MOE_FWD,
+            "save_attn_ssm_70pct_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_THREE_QUARTERS_MOE_FWD,
+            "save_attn_ssm_three_quarters_moe_fwd",
             _save_attn_ssm_moe_fwd_policy,
         ),
         (
@@ -83,10 +149,55 @@ def _collect_primitives(jaxpr) -> list[tuple[str, dict]]:
             "save_attn_ssm_most_moe_fwd",
             _save_attn_ssm_moe_fwd_policy,
         ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_90PCT_MOE_FWD,
+            "save_attn_ssm_90pct_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_NEAR_ALL_MOE_FWD,
+            "save_attn_ssm_near_all_moe_fwd",
+            _save_attn_ssm_moe_fwd_policy,
+        ),
         (EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_FWD, "save_attn_ssm_moe_fwd", _save_attn_ssm_moe_fwd_policy),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_HALF_DISPATCH_FWD,
+            "save_attn_ssm_moe_half_dispatch_fwd",
+            _save_attn_ssm_moe_dispatch_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_DISPATCH_FWD,
+            "save_attn_ssm_moe_dispatch_fwd",
+            _save_attn_ssm_moe_dispatch_fwd_policy,
+        ),
         (
             EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_HALF_WY_FWD,
             "save_attn_ssm_moe_half_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_TWO_THIRDS_WY_FWD,
+            "save_attn_ssm_moe_two_thirds_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_70PCT_WY_FWD,
+            "save_attn_ssm_moe_70pct_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_THREE_QUARTERS_WY_FWD,
+            "save_attn_ssm_moe_three_quarters_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_80PCT_WY_FWD,
+            "save_attn_ssm_moe_80pct_wy_fwd",
+            _save_attn_ssm_moe_wy_fwd_policy,
+        ),
+        (
+            EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_90PCT_WY_FWD,
+            "save_attn_ssm_moe_90pct_wy_fwd",
             _save_attn_ssm_moe_wy_fwd_policy,
         ),
         (
@@ -836,8 +947,18 @@ def test_nemotron_h_topk_router_avoids_bf16_to_fp32_activation_cast():
 @pytest.mark.parametrize(
     ("policy_name", "expected_nemotron_saved", "expected_hybrid_saved"),
     [
+        ("save_attn_ssm_quarter_moe_fwd", 6, 10),
+        ("save_attn_ssm_third_moe_fwd", 8, 14),
+        ("save_attn_ssm_five_twelfths_moe_fwd", 10, 16),
         ("save_attn_ssm_half_moe_fwd", 14, 20),
+        ("save_attn_ssm_60pct_moe_fwd", 14, 24),
+        ("save_attn_ssm_65pct_moe_fwd", 15, 26),
+        ("save_attn_ssm_two_thirds_moe_fwd", 15, 26),
+        ("save_attn_ssm_70pct_moe_fwd", 16, 28),
+        ("save_attn_ssm_three_quarters_moe_fwd", 17, 30),
         ("save_attn_ssm_most_moe_fwd", 19, 32),
+        ("save_attn_ssm_90pct_moe_fwd", 21, 36),
+        ("save_attn_ssm_near_all_moe_fwd", 22, 39),
     ],
 )
 def test_partial_moe_remat_policies_layer_selection(
@@ -1254,6 +1375,69 @@ def test_hybrid_models_wire_layer_idx_and_linear_idx_for_partial_moe_and_wy_rema
     assert sum("moe_up_fwd" in type(layer).__name__ for layer in q35_wy.model.layers) == 8
     assert sum("ssm_wy_moe_up_fwd" in type(layer).__name__ for layer in q35_wy.model.layers) == 3
 
+    # 3. Half-MoE + half/full WY policies on KimiLinear (1 dense + 8 MoE; 7 KDA + 2 MLA full).
+    kimi_half_moe_half_wy = KimiLinearForCausalLM.lazy_init(
+        config=KimiLinearConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=9,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=32,
+            kv_lora_rank=32,
+            qk_nope_head_dim=32,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+            mla_use_nope=True,
+            num_experts=8,
+            num_experts_per_token=2,
+            num_shared_experts=1,
+            moe_intermediate_size=64,
+            first_k_dense_replace=1,
+            moe_layer_freq=1,
+            linear_attn_config={"num_heads": 4, "head_dim": 32, "short_conv_kernel_size": 4, "full_attn_layers": [4, 8]},
+            gradient_checkpointing="save_attn_ssm_half_moe_half_wy_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    # 4/8 MoE layers saved (even layer_idx in {2,4,6,8}); 4/7 KDA layers saved with WY (even linear_idx in {0,2,4,6}).
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in kimi_half_moe_half_wy.model.layers) == 4
+    assert sum("ssm_wy_" in type(layer).__name__ for layer in kimi_half_moe_half_wy.model.layers) == 4
+
+    kimi_half_moe_full_wy = KimiLinearForCausalLM.lazy_init(
+        config=KimiLinearConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=9,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            head_dim=32,
+            kv_lora_rank=32,
+            qk_nope_head_dim=32,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+            mla_use_nope=True,
+            num_experts=8,
+            num_experts_per_token=2,
+            num_shared_experts=1,
+            moe_intermediate_size=64,
+            first_k_dense_replace=1,
+            moe_layer_freq=1,
+            linear_attn_config={"num_heads": 4, "head_dim": 32, "short_conv_kernel_size": 4, "full_attn_layers": [4, 8]},
+            gradient_checkpointing="save_attn_ssm_half_moe_wy_fwd",
+        ),
+        dtype=jnp.bfloat16,
+        param_dtype=jnp.bfloat16,
+        rngs=spx.Rngs(0),
+    )
+    # 4/8 MoE layers saved + all 7/7 KDA layers saved with WY.
+    assert sum("moe_up_fwd" in type(layer).__name__ for layer in kimi_half_moe_full_wy.model.layers) == 4
+    assert sum("ssm_wy_" in type(layer).__name__ for layer in kimi_half_moe_full_wy.model.layers) == 7
+
     # Verify _save_ssm_wy_fwd_policy saves pure WY names without bundling ssm_input_proj/conv/norm.
     name_prim = Primitive("name")
     assert _save_ssm_wy_fwd_policy(name_prim, name="gdr_fwd_wy")
@@ -1262,3 +1446,322 @@ def test_hybrid_models_wire_layer_idx_and_linear_idx_for_partial_moe_and_wy_rema
     assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_input_proj")
     assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_conv_out")
     assert not _save_ssm_wy_fwd_policy(name_prim, name="ssm_norm_out")
+
+
+@pytest.mark.cpu_ok
+def test_wave11_graph_fusions_symbolic_jaxpr_contracts(monkeypatch):
+    """Pure-host symbolic jaxpr verification of Wave-11 MLA, partial-RoPE, shared-expert, KDA, and router fusions."""
+    from easydel.layers.linears import (
+        ColumnParallelLinear,
+        can_fuse_parallel_linears,
+        fused_parallel_projections_and_split,
+    )
+    from easydel.layers.moe._moe_module import (
+        _default_passthrough_weights,
+        _default_topk_normalize_weights,
+        _resolve_gpu_fused_softmax_topk,
+        _try_eval_fused_gated_shared_expert,
+    )
+    from easydel.layers.moe._routing import normalize_selected_weights
+    from easydel.layers.rotary._modules import MultiModalRotaryEmbedding
+    from easydel.layers.rotary._utils import apply_rope_split_half
+    from easydel.modules.kimi_linear import KimiLinearConfig, KimiLinearForCausalLM
+    from easydel.modules.qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
+    from easydel.modules.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    # 1. Partial RoPE must NOT upcast the untouched pass-through tail to float32.
+    mrope = MultiModalRotaryEmbedding(
+        head_size=256,
+        rotary_dim=64,
+        max_position_embeddings=256,
+        base=10000,
+        is_neox_style=True,
+        dtype=jnp.bfloat16,
+        mrope_section=(11, 11, 10),
+    )
+    pos_sds = jax.ShapeDtypeStruct((2, 32), jnp.int32)
+    q_sds = jax.ShapeDtypeStruct((2, 32, 4, 256), jnp.bfloat16)
+    k_sds = jax.ShapeDtypeStruct((2, 32, 2, 256), jnp.bfloat16)
+    mrope_jaxpr = jax.make_jaxpr(lambda p, q, k: mrope(p, q, k))(pos_sds, q_sds, k_sds)
+    f32_full_converts = [
+        e
+        for e in mrope_jaxpr.jaxpr.eqns
+        if e.primitive.name == "convert_element_type"
+        and e.params.get("new_dtype") == jnp.float32
+        and e.outvars[0].aval.shape[-1] > 64
+    ]
+    assert not f32_full_converts, f"Unexpected full-width f32 cast in mRoPE: {f32_full_converts}"
+    f32_concats = [
+        e
+        for e in mrope_jaxpr.jaxpr.eqns
+        if e.primitive.name == "concatenate"
+        and e.outvars[0].aval.shape[-1] == 256
+        and e.outvars[0].aval.dtype == jnp.float32
+    ]
+    assert not f32_concats, f"Unexpected f32 full-width concatenate in mRoPE: {f32_concats}"
+
+    cos_sds = jax.ShapeDtypeStruct((2, 32, 64), jnp.bfloat16)
+    split_rope_jaxpr = jax.make_jaxpr(lambda x, c, s: apply_rope_split_half(x, c, s))(q_sds, cos_sds, cos_sds)
+    assert not [
+        e
+        for e in split_rope_jaxpr.jaxpr.eqns
+        if e.primitive.name == "concatenate"
+        and e.outvars[0].aval.shape[-1] == 256
+        and e.outvars[0].aval.dtype == jnp.float32
+    ]
+
+    # 2. KimiLinear MLA (mla_use_nope=True, frequencies=None): zero scatter & zero transpose in forward_mla!
+    kimi_cfg = KimiLinearConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=32,
+        kv_lora_rank=32,
+        qk_nope_head_dim=32,
+        qk_rope_head_dim=16,
+        v_head_dim=32,
+        mla_use_nope=True,
+        num_experts=8,
+        num_experts_per_token=2,
+        num_shared_experts=1,
+        moe_intermediate_size=64,
+        first_k_dense_replace=1,
+        moe_layer_freq=1,
+        linear_attn_config={"num_heads": 4, "head_dim": 32, "short_conv_kernel_size": 4, "full_attn_layers": [2]},
+    )
+    kimi_mod = KimiLinearForCausalLM.lazy_init(
+        config=kimi_cfg, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(0)
+    )
+    mla_attn = kimi_mod.model.layers[1].self_attn
+    from easydel.operations import AttentionOutput
+
+    def _stub_attn_forward(*, query_states, key_states, value_states, cache_view=None, **kwargs):
+        del kwargs
+        # Consume Q, K, V symmetrically without transposing so only forward_mla's own ops appear in jaxpr.
+        return AttentionOutput(
+            attention_outputs=value_states
+            + query_states[..., : value_states.shape[-1]] * key_states[..., : value_states.shape[-1]],
+            attention_weights=None,
+            cache_view=cache_view,
+        )
+
+    monkeypatch.setattr(mla_attn.attention_performer, "forward", _stub_attn_forward)
+    mla_gdef, mla_state = spx.export(mla_attn)
+    x_mla_sds = jax.ShapeDtypeStruct((2, 256, 128), jnp.bfloat16)
+    pos_mla_sds = jax.ShapeDtypeStruct((2, 256), jnp.int32)
+    mla_jaxpr = jax.make_jaxpr(
+        lambda st, x, p: jax.value_and_grad(
+            lambda x_: jnp.mean(
+                spx.bind(mla_gdef, st)
+                .forward_mla(
+                    hidden_states=x_,
+                    mask_info=None,
+                    position_ids=p,
+                    mode="train",
+                    cache_view=None,
+                    cache_metadata=None,
+                    output_attentions=False,
+                    frequencies=None,
+                )
+                .attention_output.astype(jnp.float32)
+            )
+        )(x)
+    )(mla_state, x_mla_sds, pos_mla_sds)
+    mla_prims = _collect_primitives(mla_jaxpr)
+    assert not any(name == "scatter" for name, _ in mla_prims), "forward_mla must not emit zeros().at[].set() scatters"
+    assert not any(name == "transpose" and params.get("permutation") == (0, 2, 1, 3) for name, params in mla_prims), (
+        "forward_mla with frequencies=None must not transpose [B, S, H, D] <-> [B, H, S, D]"
+    )
+
+    # 3. fused_parallel_projections_and_split group_counts=(3, 1) emits 1 fwd dot_general and concat-free group-0 bwd.
+    lins = jax.eval_shape(
+        lambda: spx.nn.ModuleList(
+            [
+                ColumnParallelLinear(
+                    64, d, use_bias=False, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(0)
+                )
+                for d in (32, 32, 32, 8)
+            ]
+        )
+    )
+    lins_gdef, lins_state = spx.export(lins)
+    x_f_sds = jax.ShapeDtypeStruct((2, 256, 64), jnp.bfloat16)
+
+    def _run_grp_fwd(st, x):
+        ms = tuple(spx.bind(lins_gdef, st))
+        assert can_fuse_parallel_linears(ms, x)
+        return fused_parallel_projections_and_split(ms, x, group_counts=(3, 1))
+
+    grp_fwd_jaxpr = jax.make_jaxpr(_run_grp_fwd)(lins_state, x_f_sds)
+    assert len(grp_fwd_jaxpr.out_avals) == 2
+    assert grp_fwd_jaxpr.out_avals[0].shape == (2, 256, 96)
+    assert grp_fwd_jaxpr.out_avals[1].shape == (2, 256, 8)
+    assert sum(1 for name, _ in _collect_primitives(grp_fwd_jaxpr) if name == "dot_general") == 1
+    grp_bwd_jaxpr = jax.make_jaxpr(
+        lambda st, x: jax.grad(
+            lambda x_: sum(
+                jnp.mean(part.astype(jnp.float32))
+                for part in fused_parallel_projections_and_split(tuple(spx.bind(lins_gdef, st)), x_, group_counts=(3, 1))
+            )
+        )(x)
+    )(lins_state, x_f_sds)
+    # 1 fwd dot_general + 2 bwd dot_generals for group 0 (96>64) + 2 bwd dot_generals for group 1 (8) = 5 total.
+    assert sum(1 for name, _ in _collect_primitives(grp_bwd_jaxpr) if name == "dot_general") == 5
+    # No activation-sized concatenate (leading dims (2, 256)) in forward or backward.
+    assert not any(
+        e.primitive.name == "concatenate" and e.outvars[0].aval.shape[:2] == (2, 256) for e in grp_bwd_jaxpr.jaxpr.eqns
+    )
+
+    # 4. Gated shared expert fusion on Qwen4-MoE (GatedMLP) & Qwen4-Exp (Qwen4ExpMLP) under mocked GPU backend.
+    q4m_cfg = Qwen4MoeTextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        full_attention_interval=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        hc_count=4,
+        hc_lowrank=64,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    q4e_cfg = Qwen4ExpTextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        full_attention_interval=2,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        hc_count=4,
+        hc_lowrank=64,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    q4m = Qwen4MoeForCausalLM.lazy_init(config=q4m_cfg, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(0))
+    q4e = Qwen4ExpForCausalLM.lazy_init(config=q4e_cfg, dtype=jnp.bfloat16, param_dtype=jnp.bfloat16, rngs=spx.Rngs(0))
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+
+    x_sh_sds = jax.ShapeDtypeStruct((2, 256, 128), jnp.bfloat16)
+    q4m_moe = q4m.model.layers[0].mlp
+    q4m_gdef, q4m_state = spx.export(q4m_moe)
+
+    def _run_q4m_shared(st, x):
+        m = spx.bind(q4m_gdef, st)
+        return _try_eval_fused_gated_shared_expert(
+            m.shared_expert, m.shared_expert_gate, x, config=q4m_cfg, fp32_combine=True
+        )
+
+    q4m_sh_jaxpr = jax.make_jaxpr(_run_q4m_shared)(q4m_state, x_sh_sds)
+    # 1 fused up+gate dot_general + 1 down_proj dot_general = 2 (instead of 3).
+    assert sum(1 for name, _ in _collect_primitives(q4m_sh_jaxpr) if name == "dot_general") == 2
+
+    q4e_moe = q4e.model.layers[0].mlp
+    q4e_gdef, q4e_state = spx.export(q4e_moe)
+
+    def _run_q4e_shared(st, x):
+        m = spx.bind(q4e_gdef, st)
+        return _try_eval_fused_gated_shared_expert(
+            m.shared_expert, m.shared_expert_gate, x, config=q4e_cfg, fp32_combine=True
+        )
+
+    q4e_sh_jaxpr = jax.make_jaxpr(_run_q4e_shared)(q4e_state, x_sh_sds)
+    # 1 fused (gate_proj + up_proj + shared_expert_gate) dot_general + 1 down_proj dot_general = 2 (instead of 4!).
+    assert sum(1 for name, _ in _collect_primitives(q4e_sh_jaxpr) if name == "dot_general") == 2
+
+    # 5. GPU TileLang softmax top-k dispatch predicate covers TOP_K / TOP_K_NDIV / normalize_selected_weights
+    #    and declines custom refine hooks or unsupported expert counts.
+    import importlib
+
+    mgt_mod = importlib.import_module("ejkernel.modules.operations.moe_group_topk_select")
+    monkeypatch.setattr(mgt_mod, "moe_group_topk_select_tilelang_available", lambda: True)
+    logits_sds = jax.ShapeDtypeStruct((2, 256, 512), jnp.bfloat16)
+    hook_norm = _resolve_gpu_fused_softmax_topk(
+        logits_sds,
+        n_routed_experts=512,
+        num_experts_per_tok=10,
+        hooks=None,
+        select_hook=None,
+        refine_weights_hook=normalize_selected_weights,
+    )
+    assert hook_norm is not None and hook_norm.keywords["norm_topk_prob"] is True
+    assert hook_norm.keywords["score_fn"] == "softmax"
+
+    hook_topk = _resolve_gpu_fused_softmax_topk(
+        logits_sds,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        hooks=None,
+        select_hook=None,
+        refine_weights_hook=_default_topk_normalize_weights,
+    )
+    assert hook_topk is not None and hook_topk.keywords["norm_topk_prob"] is True
+
+    hook_ndiv = _resolve_gpu_fused_softmax_topk(
+        logits_sds,
+        n_routed_experts=256,
+        num_experts_per_tok=8,
+        hooks=None,
+        select_hook=None,
+        refine_weights_hook=_default_passthrough_weights,
+    )
+    assert hook_ndiv is not None and hook_ndiv.keywords["norm_topk_prob"] is False
+
+    # Custom hook must be rejected so custom routers stay untouched.
+    assert (
+        _resolve_gpu_fused_softmax_topk(
+            logits_sds,
+            n_routed_experts=256,
+            num_experts_per_tok=8,
+            hooks=None,
+            select_hook=None,
+            refine_weights_hook=lambda w: w * 2.0,
+        )
+        is None
+    )
+    # Experts > 512 must be rejected cleanly.
+    assert (
+        _resolve_gpu_fused_softmax_topk(
+            jax.ShapeDtypeStruct((2, 256, 1024), jnp.bfloat16),
+            n_routed_experts=1024,
+            num_experts_per_tok=8,
+            hooks=None,
+            select_hook=None,
+            refine_weights_hook=normalize_selected_weights,
+        )
+        is None
+    )
+
+    # 6. KDA fused 3-in-1 QKV GPU conv1d eligibility check.
+    kda_layer = kimi_mod.model.layers[0].self_attn
+    assert kda_layer._can_fuse_qkv_gpu_conv1d(x_mla_sds, 256) is True

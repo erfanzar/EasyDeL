@@ -39,7 +39,7 @@ parameterization.
 """
 
 from ._attention import BlockAttentionResidual, LoopMessageAttentionResidual, LoopMessageGate
-from ._gated import GatedResidual, expand_streams, inject_streams
+from ._gated import GatedResidual, can_defer_gated_inject, expand_streams, inject_streams
 from ._manifold import (
     HyperStreamSharding,
     ManifoldHyperConnection,
@@ -63,6 +63,7 @@ __all__ = (
     "ManifoldHyperHead",
     "MeanHyperHead",
     "OrthogonalResidualGate",
+    "can_defer_gated_inject",
     "expand_streams",
     "inject_streams",
     "manifold_collapse",

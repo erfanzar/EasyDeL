@@ -49,7 +49,7 @@ import jax
 import spectrax as spx
 from jax import numpy as jnp
 from jax.sharding import AxisType, NamedSharding, PartitionSpec
-from jaxtyping import Array, Float
+from jaxtyping import Array, DTypeLike, Float
 
 from easydel.utils.helpers import check_bool_flag
 
@@ -61,7 +61,7 @@ from ..linears import (
 )
 from ..norms import RMSNorm
 
-__all__ = ("GatedResidual", "expand_streams", "inject_streams")
+__all__ = ("GatedResidual", "can_defer_gated_inject", "expand_streams", "inject_streams")
 
 _TILELANG_GATED_RESIDUAL_DTYPES = frozenset(
     {
@@ -71,6 +71,7 @@ _TILELANG_GATED_RESIDUAL_DTYPES = frozenset(
     }
 )
 _TILELANG_GATED_RESIDUAL_MIN_ROWS: int = 256
+_LOWFLOATS = (jnp.bfloat16, jnp.float16)
 
 
 @functools.lru_cache(maxsize=1)
@@ -80,6 +81,7 @@ def _ejkernel_gated_residual_ops():
         from ejkernel.modules.operations.gated_residual import (
             TILELANG_MAX_HC,
             gated_residual_inject,
+            gated_residual_inject_rms_norm,
             gated_residual_mix_mean,
             gated_residual_tilelang_available,
         )
@@ -87,6 +89,7 @@ def _ejkernel_gated_residual_ops():
         return (
             gated_residual_mix_mean,
             gated_residual_inject,
+            gated_residual_inject_rms_norm,
             gated_residual_tilelang_available,
             int(TILELANG_MAX_HC),
         )
@@ -208,7 +211,46 @@ def _pspec_divides_shape(mesh: tp.Any, spec: PartitionSpec, shape: tuple[int, ..
     return True
 
 
-def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, PartitionSpec | None]:
+def _flatten_axis_names(entry: tp.Any) -> tuple[str, ...]:
+    """Flatten a PartitionAxis or logical-axis entry into physical axis names."""
+    if entry is None:
+        return ()
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, (tuple, list)):
+        out: list[str] = []
+        for item in entry:
+            out.extend(_flatten_axis_names(item))
+        return tuple(out)
+    return ()
+
+
+def _ep_carries_batch_in_active_context() -> bool:
+    """Return whether ``"ep"`` is bound to the activation batch axis in the active scope."""
+    try:
+        from easydel.operations.runtime import _ACTIVE_OP_CONFIG
+
+        active_cfg = _ACTIVE_OP_CONFIG.get()
+    except Exception:
+        active_cfg = None
+    if active_cfg is not None:
+        paxis = getattr(active_cfg, "partition_axis", None)
+        if paxis is not None:
+            return "ep" in _flatten_axis_names(getattr(paxis, "batch_axis", None))
+
+    try:
+        rules = spx.sharding.current_axis_rules()
+    except Exception:
+        rules = None
+    if rules and "batch" in rules:
+        return "ep" in _flatten_axis_names(rules["batch"])
+    return False
+
+
+def _resolve_tilelang_gated_sharding(
+    *arrays: Array,
+    norm_weight: Array | None = None,
+) -> tuple[bool, tp.Any, PartitionSpec | None, PartitionSpec | None]:
     """Resolve safe single-device or ``shard_map`` placement for TileLang gated-residual kernels.
 
     Enforces multi-GPU FSDP/DP/SP/EP/TP safety:
@@ -218,32 +260,38 @@ def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, Part
     3. On a single device, runs TileLang directly.
     4. On a multi-device Explicit mesh (or concrete ``NamedSharding`` arrays),
        verifies every operand's trailing feature axis is unsharded
-       (``spec[-1] is None`` — rejecting TP-sharded streams cleanly to XLA)
-       and all operands share the same leading token-axis ``PartitionSpec``.
+       (``spec[-1] is None`` — rejecting TP-sharded streams cleanly to XLA),
+       optional ``norm_weight`` is replicated on ``D``, and all stream operands
+       share the same leading token-axis ``PartitionSpec``.
     5. On a multi-device Auto (GSPMD) mesh, wraps rank >= 3 tensors in
        ``shard_map`` only when active (>1) mesh axes are restricted to
-       ``("dp", "fsdp", "sp")`` and divide ``(B, S)`` cleanly.
+       ``("dp", "fsdp", "ep", "sp")`` (with ``"ep"`` allowed when bound to the
+       batch axis) and divide ``(B, S)`` cleanly.
     """
-    if _is_batch_or_jvp_tracer(*arrays):
-        return False, None, None
+    if _is_batch_or_jvp_tracer(*arrays, norm_weight):
+        return False, None, None, None
 
     ambient = jax.sharding.get_abstract_mesh()
     if not ambient.empty and ambient.manual_axes:
         has_live_auto = any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
         if has_live_auto:
-            return False, None, None
-        return True, None, None
+            return False, None, None, None
+        return True, None, None, None
 
     shardings = tuple(_get_array_sharding(arr) for arr in arrays)
+    nw_sharding = _get_array_sharding(norm_weight)
     incontext_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
     jax_mesh = getattr(incontext_mesh, "jax_mesh", incontext_mesh) if incontext_mesh is not None else None
 
-    max_arr_devs = max(_sharding_num_devices(sh) for sh in shardings)
+    max_arr_devs = max(
+        max(_sharding_num_devices(sh) for sh in shardings),
+        _sharding_num_devices(nw_sharding),
+    )
     incontext_size = int(getattr(jax_mesh, "size", 1)) if jax_mesh is not None else 1
     ambient_size = int(getattr(ambient, "size", 1)) if not ambient.empty else 1
 
     if max_arr_devs <= 1 and incontext_size <= 1 and ambient_size <= 1:
-        return True, None, None
+        return True, None, None, None
 
     active_mesh = jax_mesh if incontext_size > 1 else None
     if active_mesh is None:
@@ -256,8 +304,8 @@ def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, Part
         active_mesh = ambient
     if active_mesh is None or int(getattr(active_mesh, "size", 1)) <= 1:
         if max_arr_devs > 1:
-            return False, None, None
-        return True, None, None
+            return False, None, None, None
+        return True, None, None, None
 
     axis_types = getattr(active_mesh, "axis_types", None)
     axis_names = getattr(active_mesh, "axis_names", ())
@@ -282,15 +330,15 @@ def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, Part
         active_mesh_size = int(getattr(active_mesh, "size", 1))
         row_spec = _normalize_pspec(primary_sharding.spec, primary.ndim)
         if row_spec[-1] is not None or not _pspec_axes_in_mesh(active_mesh, row_spec):
-            return False, None, None
+            return False, None, None, None
         if not _pspec_divides_shape(active_mesh, row_spec, primary.shape):
-            return False, None, None
+            return False, None, None, None
 
         for arr, sh in zip(arrays[1:], shardings[1:], strict=True):
             if is_concrete_named and isinstance(arr, jax.Array) and _sharding_num_devices(sh) != active_mesh_size:
-                return False, None, None
+                return False, None, None, None
             if not isinstance(sh, NamedSharding):
-                return False, None, None
+                return False, None, None, None
             arr_spec = _normalize_pspec(sh.spec, arr.ndim)
             if (
                 arr_spec[-1] is not None
@@ -298,9 +346,23 @@ def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, Part
                 or not _pspec_axes_in_mesh(active_mesh, arr_spec)
                 or not _pspec_divides_shape(active_mesh, arr_spec, arr.shape)
             ):
-                return False, None, None
+                return False, None, None, None
 
-        return True, active_mesh, row_spec
+        w_spec = PartitionSpec(None) if norm_weight is not None else None
+        if norm_weight is not None:
+            if (
+                is_concrete_named
+                and isinstance(norm_weight, jax.Array)
+                and _sharding_num_devices(nw_sharding) != active_mesh_size
+            ):
+                return False, None, None, None
+            if isinstance(nw_sharding, NamedSharding):
+                w_norm = _normalize_pspec(nw_sharding.spec, norm_weight.ndim)
+                if w_norm[-1] is not None or not _pspec_axes_in_mesh(active_mesh, w_norm):
+                    return False, None, None, None
+                w_spec = w_norm
+
+        return True, active_mesh, row_spec, w_spec
 
     all_auto = bool(
         axis_types is None
@@ -309,26 +371,32 @@ def _resolve_tilelang_gated_sharding(*arrays: Array) -> tuple[bool, tp.Any, Part
         )
     )
     if not all_auto or primary.ndim < 3:
-        return False, None, None
+        return False, None, None, None
 
-    other_axes = [nm for nm, sz in mesh_shape.items() if int(sz) > 1 and nm not in ("dp", "fsdp", "sp")]
+    other_axes = [nm for nm, sz in mesh_shape.items() if int(sz) > 1 and nm not in ("dp", "fsdp", "ep", "sp")]
     if other_axes:
-        return False, None, None
+        return False, None, None, None
 
-    batch_axes = tuple(nm for nm in ("dp", "fsdp") if int(mesh_shape.get(nm, 1)) > 1)
+    has_ep = int(mesh_shape.get("ep", 1)) > 1
+    if has_ep and not _ep_carries_batch_in_active_context():
+        return False, None, None, None
+
+    batch_candidates = ("dp", "fsdp", "ep") if has_ep else ("dp", "fsdp")
+    batch_axes = tuple(nm for nm in batch_candidates if int(mesh_shape.get(nm, 1)) > 1)
     sp_axes = tuple(nm for nm in ("sp",) if int(mesh_shape.get(nm, 1)) > 1)
     b_prod = math.prod(int(mesh_shape[nm]) for nm in batch_axes) if batch_axes else 1
     s_prod = math.prod(int(mesh_shape[nm]) for nm in sp_axes) if sp_axes else 1
 
     if (b_prod == 1 and s_prod == 1) or int(primary.shape[0]) % b_prod != 0 or int(primary.shape[1]) % s_prod != 0:
-        return False, None, None
+        return False, None, None, None
 
     b_entry: str | tuple[str, ...] | None = (
         batch_axes[0] if len(batch_axes) == 1 else (batch_axes if batch_axes else None)
     )
     s_entry: str | None = sp_axes[0] if len(sp_axes) == 1 else None
     row_spec = PartitionSpec(b_entry, s_entry, *(None,) * (primary.ndim - 2))
-    return True, active_mesh, row_spec
+    w_spec = PartitionSpec(None) if norm_weight is not None else None
+    return True, active_mesh, row_spec, w_spec
 
 
 def _local_row_count(shape: tuple[int, ...], mesh: tp.Any, row_spec: PartitionSpec | None) -> int:
@@ -347,7 +415,7 @@ def _try_gpu_tilelang_mix_mean(up_logits: Array, normed: Array, *, hc_count: int
     ops = _ejkernel_gated_residual_ops()
     if ops is None:
         return None
-    ejkernel_mix_mean, _, tl_available, max_hc = ops
+    ejkernel_mix_mean, _, _, tl_available, max_hc = ops
     if not tl_available():
         return None
     hc = int(hc_count)
@@ -362,7 +430,7 @@ def _try_gpu_tilelang_mix_mean(up_logits: Array, normed: Array, *, hc_count: int
     ):
         return None
 
-    eligible, mesh, row_spec = _resolve_tilelang_gated_sharding(up_logits, normed)
+    eligible, mesh, row_spec, _ = _resolve_tilelang_gated_sharding(up_logits, normed)
     if not eligible:
         return None
     if _local_row_count(up_logits.shape, mesh, row_spec) < _TILELANG_GATED_RESIDUAL_MIN_ROWS:
@@ -386,7 +454,7 @@ def _try_gpu_tilelang_inject(hyper_input: Array, sublayer_output: Array, injecti
     ops = _ejkernel_gated_residual_ops()
     if ops is None:
         return None
-    _, ejkernel_inject, tl_available, max_hc = ops
+    _, ejkernel_inject, _, tl_available, max_hc = ops
     if not tl_available():
         return None
     if (
@@ -410,7 +478,7 @@ def _try_gpu_tilelang_inject(hyper_input: Array, sublayer_output: Array, injecti
     ):
         return None
 
-    eligible, mesh, row_spec = _resolve_tilelang_gated_sharding(hyper_input, sublayer_output, injection_weights)
+    eligible, mesh, row_spec, _ = _resolve_tilelang_gated_sharding(hyper_input, sublayer_output, injection_weights)
     if not eligible:
         return None
     if _local_row_count(hyper_input.shape, mesh, row_spec) < _TILELANG_GATED_RESIDUAL_MIN_ROWS:
@@ -425,6 +493,137 @@ def _try_gpu_tilelang_inject(hyper_input: Array, sublayer_output: Array, injecti
         in_specs=(row_spec, row_spec, row_spec) if mesh is not None else None,
         out_specs=row_spec if mesh is not None else None,
     )
+
+
+def _try_gpu_tilelang_inject_rms_norm(
+    hyper_input: Array,
+    sublayer_output: Array,
+    injection_weights: Array,
+    norm_weight: Array | None,
+    *,
+    eps: float,
+    scale_offset: float,
+    fp32_scale: bool,
+    compute_dtype: DTypeLike,
+    output_dtype: DTypeLike,
+) -> tuple[Array, Array] | None:
+    """Dispatch fused ``inject_streams + grouped RMSNorm`` to TileLang GPU when eligible, else ``None``."""
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if isinstance(eps, jax.Array) or isinstance(scale_offset, jax.Array):
+        return None
+    ops = _ejkernel_gated_residual_ops()
+    if ops is None:
+        return None
+    _, _, ejkernel_inject_rms_norm, tl_available, max_hc = ops
+    if not tl_available():
+        return None
+    if (
+        hyper_input.ndim < 1
+        or sublayer_output.ndim != hyper_input.ndim
+        or injection_weights.ndim != hyper_input.ndim
+        or int(hyper_input.size) == 0
+    ):
+        return None
+    hc = int(injection_weights.shape[-1])
+    hidden = int(sublayer_output.shape[-1])
+    hc_hidden = int(hyper_input.shape[-1])
+    if (
+        not (1 <= hc <= max_hc)
+        or hidden <= 0
+        or hc_hidden != hc * hidden
+        or tuple(int(s) for s in hyper_input.shape[:-1]) != tuple(int(s) for s in sublayer_output.shape[:-1])
+        or tuple(int(s) for s in hyper_input.shape[:-1]) != tuple(int(s) for s in injection_weights.shape[:-1])
+        or jnp.dtype(hyper_input.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+        or jnp.dtype(sublayer_output.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+        or jnp.dtype(injection_weights.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+    ):
+        return None
+    if norm_weight is not None and (
+        norm_weight.ndim != 1
+        or int(norm_weight.shape[0]) != hc_hidden
+        or jnp.dtype(norm_weight.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+    ):
+        return None
+    comp_dt = jnp.dtype(compute_dtype)
+    out_dt = jnp.dtype(output_dtype)
+    if comp_dt not in _TILELANG_GATED_RESIDUAL_DTYPES or out_dt not in _TILELANG_GATED_RESIDUAL_DTYPES:
+        return None
+
+    eligible, mesh, row_spec, w_spec = _resolve_tilelang_gated_sharding(
+        hyper_input,
+        sublayer_output,
+        injection_weights,
+        norm_weight=norm_weight,
+    )
+    if not eligible:
+        return None
+    if _local_row_count(hyper_input.shape, mesh, row_spec) < _TILELANG_GATED_RESIDUAL_MIN_ROWS:
+        return None
+
+    in_specs = (
+        ((row_spec, row_spec, row_spec, w_spec) if norm_weight is not None else (row_spec, row_spec, row_spec))
+        if mesh is not None
+        else None
+    )
+    return ejkernel_inject_rms_norm(
+        hyper_input,
+        sublayer_output,
+        injection_weights,
+        norm_weight,
+        eps=float(eps),
+        scale_offset=float(scale_offset),
+        fp32_scale=bool(fp32_scale),
+        compute_dtype=comp_dt,
+        output_dtype=out_dt,
+        platform="tilelang",
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=(row_spec, row_spec) if mesh is not None else None,
+    )
+
+
+def can_defer_gated_inject(
+    sample_streams: Array,
+    *,
+    hc_count: int | None = None,
+    next_has_ple: bool = False,
+    output_hidden_states: bool = False,
+    is_stage_boundary: bool = False,
+) -> bool:
+    """Return whether deferring ``inject_streams`` into the next ``GatedResidual`` can fuse on GPU.
+
+    When ``True``, a decoder layer can pass ``(hyper_input, mlp_output, injection)``
+    to the next layer's ``attn_hyper_connection.inject_and_forward`` (or the final
+    ``hyper_connection_mixer.inject_and_forward(..., return_updated=True)``) so
+    the inter-layer writeback and subsequent grouped ``RMSNorm`` execute in a
+    single fused TileLang kernel instead of separate ``inject`` + ``rms_norm``
+    launches. Disabled automatically for CPU/TPU, ``FORCE_NATIVE_RUNTIME``, PLE
+    boundaries, ``output_hidden_states=True``, MPMD stage crossings, TP-sharded
+    meshes, small decode/prefill batches (``local_rows < 256``), and ``vmap``/JVP.
+    """
+    if next_has_ple or output_hidden_states or is_stage_boundary:
+        return False
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    ops = _ejkernel_gated_residual_ops()
+    if ops is None:
+        return False
+    _, _, _, tl_available, max_hc = ops
+    if not tl_available():
+        return False
+    if hc_count is not None and not (1 <= int(hc_count) <= max_hc):
+        return False
+    if (
+        sample_streams.ndim < 1
+        or int(sample_streams.size) == 0
+        or jnp.dtype(sample_streams.dtype) not in _TILELANG_GATED_RESIDUAL_DTYPES
+    ):
+        return False
+    eligible, mesh, row_spec, _ = _resolve_tilelang_gated_sharding(sample_streams)
+    if not eligible:
+        return False
+    return _local_row_count(sample_streams.shape, mesh, row_spec) >= _TILELANG_GATED_RESIDUAL_MIN_ROWS
 
 
 def expand_streams(
@@ -571,32 +770,16 @@ class GatedResidual(spx.Module):
             else None
         )
 
-    def forward(
-        self, hyper_input: Float[Array, "batch seq hc*hidden"]
+    def _forward_from_normed(
+        self,
+        hyper_input: Float[Array, "batch seq hc*hidden"],
+        normed: Float[Array, "batch seq hc*hidden"],
     ) -> (
         Float[Array, "batch seq hidden"]
         | tuple[Float[Array, "batch seq hidden"], Float[Array, "batch seq hc*hidden"], Float[Array, "batch seq hc"]]
     ):
-        """Run the read (and optionally write-gate) side of the exchange.
-
-        Args:
-            hyper_input: Flattened residual streams
-                ``[batch, seq, hc_count * hidden]``.
-
-        Returns:
-            With ``use_combine=False``: just ``mixed_input``
-            ``[batch, seq, hidden]``. Otherwise the triple ``(mixed_input,
-            hyper_input, injection_weights)`` where ``hyper_input`` is the
-            unmodified input (the residual base) and ``injection_weights`` is
-            ``[batch, seq, hc_count]`` for :func:`inject_streams`.
-
-        Raises:
-            ValueError: If the trailing axis is not ``hc_count * hidden``.
-        """
-        if hyper_input.shape[-1] != self.hc_hidden_size:
-            raise ValueError(f"Expected {self.hc_hidden_size} hyper-connection features, got {hyper_input.shape[-1]}.")
+        """Run the low-rank gate projections, mix-mean collapse, and write-gate head from ``normed``."""
         hc, hidden = self.hc_count, self.hidden_size
-        normed = self.hc_norm(hyper_input)
         inject_logits: Array | None = None
         if self.block_inject_weight is not None and can_fuse_parallel_linears(
             (self.input_mix_weight_down, self.block_inject_weight),
@@ -622,6 +805,111 @@ class GatedResidual(spx.Module):
             inject_logits = self.block_inject_weight(normed)
         injection_weights = 2.0 * jax.nn.sigmoid(inject_logits / hc)
         return mixed_input, hyper_input, injection_weights
+
+    def forward(
+        self, hyper_input: Float[Array, "batch seq hc*hidden"]
+    ) -> (
+        Float[Array, "batch seq hidden"]
+        | tuple[Float[Array, "batch seq hidden"], Float[Array, "batch seq hc*hidden"], Float[Array, "batch seq hc"]]
+    ):
+        """Run the read (and optionally write-gate) side of the exchange.
+
+        Args:
+            hyper_input: Flattened residual streams
+                ``[batch, seq, hc_count * hidden]``.
+
+        Returns:
+            With ``use_combine=False``: just ``mixed_input``
+            ``[batch, seq, hidden]``. Otherwise the triple ``(mixed_input,
+            hyper_input, injection_weights)`` where ``hyper_input`` is the
+            unmodified input (the residual base) and ``injection_weights`` is
+            ``[batch, seq, hc_count]`` for :func:`inject_streams`.
+
+        Raises:
+            ValueError: If the trailing axis is not ``hc_count * hidden``.
+        """
+        if hyper_input.shape[-1] != self.hc_hidden_size:
+            raise ValueError(f"Expected {self.hc_hidden_size} hyper-connection features, got {hyper_input.shape[-1]}.")
+        normed = self.hc_norm(hyper_input)
+        return self._forward_from_normed(hyper_input, normed)
+
+    def inject_and_forward(
+        self,
+        prev_hyper_input: Float[Array, "batch seq hc*hidden"],
+        prev_sublayer_output: Float[Array, "batch seq hidden"] | Float[Array, "batch seq hc hidden"],
+        prev_injection_weights: Float[Array, "batch seq hc"],
+        *,
+        return_updated: bool = False,
+    ) -> (
+        Float[Array, "batch seq hidden"]
+        | tuple[Float[Array, "batch seq hidden"], Float[Array, "batch seq hc*hidden"]]
+        | tuple[Float[Array, "batch seq hidden"], Float[Array, "batch seq hc*hidden"], Float[Array, "batch seq hc"]]
+    ):
+        """Fuse ``inject_streams`` from the preceding sub-layer with ``self.hc_norm`` and run :meth:`forward`.
+
+        On NVIDIA GPUs with TileLang available (and non-expanded 3D
+        ``prev_sublayer_output``), executes ``updated = inject_streams(...)``
+        and ``normed = self.hc_norm(updated)`` in a single memory pass in both
+        forward and backward (also fusing the ``d_hyper_skip + d_hyper_norm``
+        gradient add). Falls back transparently to ``self(inject_streams(...))``
+        on TPU/CPU, TP-sharded meshes, or unsupported dtypes/shapes.
+
+        Args:
+            prev_hyper_input: Pre-injection streams ``[B, S, hc * hidden]``.
+            prev_sublayer_output: Preceding sub-layer output ``[B, S, hidden]``
+                (or already-expanded ``[B, S, hc, hidden]``).
+            prev_injection_weights: Per-branch scalar gates ``[B, S, hc]``.
+            return_updated: When ``True`` and ``self.use_combine`` is ``False``
+                (e.g., final ``hyper_connection_mixer``), returns
+                ``(mixed_input, updated_hyper_input)`` so the caller preserves
+                ``last_stream_state`` without a separate ``inject_streams`` call.
+        """
+        if prev_hyper_input.shape[-1] != self.hc_hidden_size:
+            raise ValueError(
+                f"Expected {self.hc_hidden_size} hyper-connection features, got {prev_hyper_input.shape[-1]}."
+            )
+        if (
+            prev_sublayer_output.ndim == prev_hyper_input.ndim
+            and isinstance(self.hc_norm, RMSNorm)
+            and self.hc_norm.group_size == self.hidden_size
+        ):
+            updated_dt = jnp.result_type(
+                prev_hyper_input.dtype,
+                prev_sublayer_output.dtype,
+                prev_injection_weights.dtype,
+            )
+            weight_arr = (
+                self.hc_norm.weight.value if (self.hc_norm.with_scale and self.hc_norm.weight is not None) else None
+            )
+            if self.hc_norm.fp32_scale:
+                target = updated_dt if self.hc_norm.output_dtype is None else self.hc_norm.output_dtype
+                tl_out_dt = jnp.bfloat16 if target in _LOWFLOATS else target
+                tl_comp_dt = jnp.float32
+            else:
+                tl_comp_dt = self.hc_norm.dtype
+                tl_out_dt = updated_dt
+            tl_pair = _try_gpu_tilelang_inject_rms_norm(
+                prev_hyper_input,
+                prev_sublayer_output,
+                prev_injection_weights,
+                weight_arr,
+                eps=self.hc_norm.eps,
+                scale_offset=self.hc_norm.scale_offset,
+                fp32_scale=self.hc_norm.fp32_scale,
+                compute_dtype=tl_comp_dt,
+                output_dtype=tl_out_dt,
+            )
+            if tl_pair is not None:
+                hyper_input, normed = tl_pair
+                out = self._forward_from_normed(hyper_input, normed)
+                if return_updated and not self.use_combine:
+                    return out, hyper_input
+                return out
+        hidden_states = inject_streams(prev_hyper_input, prev_sublayer_output, prev_injection_weights)
+        out = self(hidden_states)
+        if return_updated and not self.use_combine:
+            return out, hidden_states
+        return out
 
     def fused_post_write_gate(
         self,

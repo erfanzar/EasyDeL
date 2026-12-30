@@ -422,6 +422,7 @@ class KimiMoEGate(TopKRouter):
             param_dtype=param_dtype,
             precision=precision,
             compute_dtype=jnp.float32,
+            input_cast_mode="compute_dtype",
             use_score_correction_bias=True,
             init_method="kaiming_uniform",
             rngs=rngs,
@@ -1230,18 +1231,24 @@ class KimiLinearModel(EasyDeLBaseModule):
 
         self.layers = nn.ModuleList([])
         linear_ordinal = 0
+        moe_ordinal = 0
         for layer_idx in range(config.num_hidden_layers):
             is_full = not config.is_kda_layer(layer_idx)
+            is_moe = config.is_moe_layer(layer_idx)
             lin_idx = None if is_full else linear_ordinal
+            moe_idx = moe_ordinal if is_moe else None
             if not is_full:
                 linear_ordinal += 1
+            if is_moe:
+                moe_ordinal += 1
             remat_layer_block = resolve_hybrid_remat_layer_cls(
                 KimiDecoderLayer,
                 policy=config.gradient_checkpointing,
                 is_full_attention=is_full,
-                is_moe=config.is_moe_layer(layer_idx),
+                is_moe=is_moe,
                 layer_idx=layer_idx,
                 linear_idx=lin_idx,
+                moe_idx=moe_idx,
                 save_names=config.gradient_checkpointing_targets,
                 exclude_names=config.gradient_checkpointing_targets,
             )

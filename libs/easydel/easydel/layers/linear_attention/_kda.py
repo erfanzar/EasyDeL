@@ -44,7 +44,7 @@ from spectrax import apply_logical_sharding, common_types, nn, with_sharding_con
 from easydel.axis import resolve_attention_data_parallel_axis
 from easydel.caching import KDACacheView, KDAMetadata
 from easydel.infra.modeling_outputs import AttentionLayerOutput
-from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info
+from easydel.infra.sequence_packing import packed_segment_ids_from_mask_info, resolve_sp_halo_context
 from easydel.infra.sharding import inference_mode_forces_decode, mesh_axis_size
 from easydel.infra.utils import ArrayParam
 from easydel.layers.linears import (
@@ -66,6 +66,7 @@ from easydel.operations.kernels import (
     kda_verify_rows_forward,
 )
 from easydel.operations.kernels.ragged_kda_rank_major import kda_ragged_rows_rank_major_forward
+from easydel.utils.helpers import check_bool_flag
 
 from ._conv_state import apply_conv_with_state
 from ._masking import apply_mask_to_padding_states
@@ -511,85 +512,122 @@ class KernelDeltaAttention(spx.Module):
         rank_major = serving and getattr(query_start_loc, "ndim", 1) == 2
         # eSurge KDA cache views created under ``kda_serving_ep_split`` split the heads over (head axis, ep axis).
         split = self._serving_head_split(cache_view, rank_major) if serving else None
-        query, key, value, beta, decay, gate_low_rank = self._input_projections(
-            hidden_states,
-            split=split,
-            cache_view=cache_view,
-        )
-
-        if rank_major:
-            # eSurge rank-major SPMD data parallelism (data_parallel_size > 1): [dp, T / dp, D] with per-rank rows.
-            return self._forward_rank_major_rows(
-                hidden_states,
-                query,
-                key,
-                value,
-                beta,
-                decay,
-                cache_view,
-                query_start_loc,
-                gate_low_rank,
-                cache_metadata,
-                split=split,
-            )
-        if serving:
-            if batch_size != 1:
-                raise ValueError(
-                    f"Packed-row KDA serving expects one flattened token stream [1, T, D], got batch_size={batch_size}."
-                )
-            return self._forward_packed_rows(
-                hidden_states=hidden_states,
-                query=query,
-                key=key,
-                value=value,
-                beta=beta,
-                decay=decay,
-                cache_view=cache_view,
-                query_start_loc=query_start_loc,
-                gate_low_rank=gate_low_rank,
-                cache_metadata=cache_metadata,
-                split=split,
-            )
 
         conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
         resolver = self.config.runtime_sharding_resolver
-        conv_mesh = conv_b_ax = None
-        if jax.default_backend() == "gpu" and cache_view is None and segment_ids is None:
-            from easydel.infra.sharding import is_mpmd_mesh, resolve_stage_mesh
-
-            raw_mesh = getattr(self.config, "mesh", None)
-            if raw_mesh is not None and not is_mpmd_mesh(raw_mesh):
-                stage_mesh = resolve_stage_mesh(raw_mesh, arr=query)
-                jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
-                if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and resolver is not None:
-                    h_spec = resolver.with_mesh(stage_mesh).resolve(
-                        dynamic_axes=common_types.HiddenStateSharding,
-                        shape=query.shape,
-                    )
-                    cand_b_ax = h_spec[0] if len(h_spec) == 3 else None
-                    tp_ax = h_spec[2] if len(h_spec) == 3 else None
-                    b_size = int(mesh_axis_size(stage_mesh, cand_b_ax))
-                    tp_size = int(mesh_axis_size(stage_mesh, tp_ax))
-                    if b_size > 1 and tp_size <= 1 and batch_size % b_size == 0:
-                        conv_mesh = jax_mesh
-                        conv_b_ax = cand_b_ax
-        conv_states = {}
-        convolved = {}
-        for name, stream in (("q", query), ("k", key), ("v", value)):
-            conv_out, conv_states[name] = apply_conv_with_state(
-                stream,
-                getattr(self, f"{name}_conv1d"),
-                getattr(cache_view, f"{name}_conv_state") if cache_view is not None else None,
-                is_inference=is_inference,
-                d_conv=self.d_conv,
-                output_dtype=conv_output_dtype,
-                reuse_partial_state=True,
-                segment_ids=segment_ids,
-                fused_mesh=conv_mesh,
-                fused_batch_axis=conv_b_ax,
-                return_state=cache_view is not None,
+        input_projs = (self.q_proj, self.k_proj, self.v_proj, self.b_proj, self.g_a_proj, self.f_a_proj)
+        use_fused_qkv_conv = (
+            not serving
+            and not rank_major
+            and cache_view is None
+            and segment_ids is None
+            and jax.default_backend() == "gpu"
+            and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and can_fuse_column_linears(input_projs, hidden_states, config=self.config)
+            and self._can_fuse_qkv_gpu_conv1d(hidden_states, seq_len)
+        )
+        if use_fused_qkv_conv:
+            proj_in = (
+                gather_shared_input(hidden_states, self.config)
+                if resolve_gather_shared_projection_input(self.config, hidden_states)
+                else hidden_states
             )
-            convolved[name] = checkpoint_name(conv_out, name="ssm_conv_out") if cache_view is None else conv_out
+            # Split (q, k, v) directly during the single fused in_proj split and run
+            # 3 specialized streaming causal_conv1d launches instead of merging/splitting
+            # qkv_conv along axis -1 (eliminates 40x loop_slice_fusion + 20x backward
+            # dqkv_conv concat + conv weight concat on Kimi-K3 20 KDA layers).
+            q_in, k_in, v_in, b_logits, gate_low_rank, forget_low_rank = fused_column_projections_and_split(
+                input_projs,
+                proj_in,
+                checkpoint_tag="ssm_input_proj",
+            )
+            beta = jax.nn.sigmoid(b_logits)
+            decay_layout = "bhsd"
+            decay = fused_kda_gate_per_channel(
+                self.f_b_proj(forget_low_rank),
+                self.A_log.value,
+                self.dt_bias.value,
+                lower_bound=self.gate_lower_bound,
+                output_layout=decay_layout,
+            )
+            conv_mesh, conv_b_ax = self._resolve_gpu_conv_sharding(q_in, batch_size, resolver)
+            q_conv, k_conv, v_conv = self._run_split_qkv_gpu_conv1d(
+                q_in,
+                k_in,
+                v_in,
+                conv_output_dtype=conv_output_dtype,
+                conv_mesh=conv_mesh,
+                conv_b_ax=conv_b_ax,
+            )
+            q_conv = checkpoint_name(q_conv, name="ssm_conv_out")
+            k_conv = checkpoint_name(k_conv, name="ssm_conv_out")
+            v_conv = checkpoint_name(v_conv, name="ssm_conv_out")
+            convolved = {"q": q_conv, "k": k_conv, "v": v_conv}
+            conv_states = {"q": None, "k": None, "v": None}
+        else:
+            decay_layout = "bshd"
+            query, key, value, beta, decay, gate_low_rank = self._input_projections(
+                hidden_states,
+                split=split,
+                cache_view=cache_view,
+            )
+
+            if rank_major:
+                # eSurge rank-major SPMD data parallelism (data_parallel_size > 1): [dp, T / dp, D] with per-rank rows.
+                return self._forward_rank_major_rows(
+                    hidden_states,
+                    query,
+                    key,
+                    value,
+                    beta,
+                    decay,
+                    cache_view,
+                    query_start_loc,
+                    gate_low_rank,
+                    cache_metadata,
+                    split=split,
+                )
+            if serving:
+                if batch_size != 1:
+                    raise ValueError(
+                        f"Packed-row KDA serving expects one flattened token stream [1, T, D], got batch_size={batch_size}."
+                    )
+                return self._forward_packed_rows(
+                    hidden_states=hidden_states,
+                    query=query,
+                    key=key,
+                    value=value,
+                    beta=beta,
+                    decay=decay,
+                    cache_view=cache_view,
+                    query_start_loc=query_start_loc,
+                    gate_low_rank=gate_low_rank,
+                    cache_metadata=cache_metadata,
+                    split=split,
+                )
+
+            conv_mesh, conv_b_ax = (
+                self._resolve_gpu_conv_sharding(query, batch_size, resolver)
+                if (jax.default_backend() == "gpu" and cache_view is None and segment_ids is None)
+                else (None, None)
+            )
+            conv_states = {}
+            convolved = {}
+            for name, stream in (("q", query), ("k", key), ("v", value)):
+                conv_out, conv_states[name] = apply_conv_with_state(
+                    stream,
+                    getattr(self, f"{name}_conv1d"),
+                    getattr(cache_view, f"{name}_conv_state") if cache_view is not None else None,
+                    is_inference=is_inference,
+                    d_conv=self.d_conv,
+                    output_dtype=conv_output_dtype,
+                    reuse_partial_state=True,
+                    segment_ids=segment_ids,
+                    fused_mesh=conv_mesh,
+                    fused_batch_axis=conv_b_ax,
+                    return_state=cache_view is not None,
+                )
+                convolved[name] = checkpoint_name(conv_out, name="ssm_conv_out") if cache_view is None else conv_out
 
         query = apply_logical_sharding(
             convolved["q"].reshape(batch_size, seq_len, self.num_heads, self.head_k_dim),
@@ -639,6 +677,7 @@ class KernelDeltaAttention(spx.Module):
             # The safe gate keeps every log-decay in [lower_bound, 0), so the bound is a valid ``decay_lower_bound``
             # promise; the softplus gate passes None.
             decay_lower_bound=self.gate_lower_bound,
+            decay_layout=decay_layout,
         )
 
         output = self.o_norm(kda_output.attention_outputs, output_gate)
@@ -664,6 +703,123 @@ class KernelDeltaAttention(spx.Module):
                 new_recurrent_state=kda_output.recurrent_state,
             )
         return AttentionLayerOutput(attention_output=output, attention_weight=None, cache_view=new_cache_view)
+
+    def _resolve_gpu_conv_sharding(self, sample: Array, batch_size: int, resolver: tp.Any) -> tuple[tp.Any, tp.Any]:
+        """Resolve ``(jax_mesh, batch_axis)`` for sharded GPU ``causal_conv1d`` when TP is inactive."""
+        from easydel.infra.sharding import is_mpmd_mesh, resolve_stage_mesh
+
+        raw_mesh = getattr(self.config, "mesh", None)
+        if raw_mesh is None or is_mpmd_mesh(raw_mesh) or resolver is None:
+            return None, None
+        stage_mesh = resolve_stage_mesh(raw_mesh, arr=sample)
+        jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
+        if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
+            return None, None
+        h_spec = resolver.with_mesh(stage_mesh).resolve(
+            dynamic_axes=common_types.HiddenStateSharding,
+            shape=sample.shape,
+        )
+        cand_b_ax = h_spec[0] if len(h_spec) == 3 else None
+        tp_ax = h_spec[2] if len(h_spec) == 3 else None
+        b_size = int(mesh_axis_size(stage_mesh, cand_b_ax))
+        tp_size = int(mesh_axis_size(stage_mesh, tp_ax))
+        mesh_size = int(getattr(jax_mesh, "size", 1))
+        if b_size > 1 and tp_size <= 1 and batch_size % b_size == 0 and b_size == mesh_size:
+            return jax_mesh, cand_b_ax
+        return None, None
+
+    def _can_fuse_qkv_gpu_conv1d(self, hidden_states: Array, seq_len: int) -> bool:
+        """Return whether ``q_conv1d``, ``k_conv1d``, and ``v_conv1d`` can run as one fused GPU conv1d."""
+        if jnp.dtype(self.dtype) not in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32)):
+            return False
+        _, active_sp, _, _ = resolve_sp_halo_context(hidden_states, seq_len, self.d_conv - 1, seq_dim=1, sp_axis="sp")
+        if active_sp is not None:
+            return False
+        expected_dims = (self.key_dim, self.key_dim, self.value_dim)
+        convs = (self.q_conv1d, self.k_conv1d, self.v_conv1d)
+        ref_w_dtype: jnp.dtype | None = None
+        ref_has_bias: bool | None = None
+        for conv_layer, dim in zip(convs, expected_dims, strict=True):
+            weight = getattr(getattr(conv_layer, "weight", None), "value", None)
+            if (
+                weight is None
+                or weight.ndim != 3
+                or int(weight.shape[0]) != self.d_conv
+                or int(weight.shape[1]) != 1
+                or int(weight.shape[2]) != int(dim)
+                or getattr(conv_layer, "groups", 1) != int(dim)
+                or getattr(conv_layer, "stride", (1,)) not in (1, (1,))
+                or getattr(conv_layer, "dilation", (1,)) not in (1, (1,))
+                or getattr(conv_layer, "padding", None) not in (((self.d_conv - 1, 0),), [(self.d_conv - 1, 0)])
+            ):
+                return False
+            bias = getattr(conv_layer, "bias", None)
+            has_bias = bias is not None and getattr(bias, "value", None) is not None
+            w_dtype = jnp.dtype(weight.dtype)
+            if ref_w_dtype is None:
+                ref_w_dtype = w_dtype
+                ref_has_bias = has_bias
+            elif w_dtype != ref_w_dtype or has_bias != ref_has_bias:
+                return False
+        return True
+
+    def _run_split_qkv_gpu_conv1d(
+        self,
+        q_in: Array,
+        k_in: Array,
+        v_in: Array,
+        *,
+        conv_output_dtype: jnp.dtype,
+        conv_mesh: tp.Any,
+        conv_b_ax: tp.Any,
+    ) -> tuple[Array, Array, Array]:
+        """Run 3 streaming depthwise causal conv1d + SiLU launches directly on ``(q, k, v)`` without concat/split."""
+        from ejkernel.modules import causal_conv1d as _ejkernel_causal_conv1d
+
+        in_specs = out_specs = mesh_arg = None
+        conv_platform: str | None = None
+        ambient = jax.sharding.get_abstract_mesh()
+        if ambient.empty or not ambient.manual_axes:
+            if conv_mesh is not None and conv_b_ax is not None:
+                mesh_arg = conv_mesh
+                in_specs = (
+                    PartitionSpec(conv_b_ax, None, None),
+                    PartitionSpec(None, None),
+                    PartitionSpec(None),
+                    PartitionSpec(conv_b_ax, None, None),
+                    PartitionSpec(conv_b_ax, None),
+                )
+                out_specs = PartitionSpec(conv_b_ax, None, None)
+            else:
+                from easydel.infra.sharding import resolve_stage_mesh
+
+                raw_mesh = getattr(self.config, "mesh", None)
+                stage_mesh = resolve_stage_mesh(raw_mesh, arr=q_in) if raw_mesh is not None else None
+                jax_mesh = getattr(stage_mesh, "jax_mesh", stage_mesh)
+                if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1:
+                    conv_platform = "xla"
+
+        outputs: list[Array] = []
+        for stream, conv_layer in ((q_in, self.q_conv1d), (k_in, self.k_conv1d), (v_in, self.v_conv1d)):
+            w_val = conv_layer.weight.value
+            kernel_2d = w_val[:, 0, :].T
+            bias_param = getattr(conv_layer, "bias", None)
+            bias_val = (
+                bias_param.value if (bias_param is not None and getattr(bias_param, "value", None) is not None) else None
+            )
+            conv_dtype = getattr(conv_layer, "dtype", None) or jnp.promote_types(stream.dtype, w_val.dtype)
+            out = _ejkernel_causal_conv1d(
+                stream.astype(conv_dtype),
+                kernel_2d.astype(conv_dtype),
+                bias=None if bias_val is None else bias_val.astype(conv_dtype),
+                activation="silu",
+                platform=conv_platform,
+                mesh=mesh_arg,
+                in_specs=in_specs,
+                out_specs=out_specs,
+            )
+            outputs.append(out.astype(conv_output_dtype))
+        return outputs[0], outputs[1], outputs[2]
 
     def _chunk_impl(self) -> str:
         """``config.kda_chunk_impl`` with ``None`` resolved for this layer (see :func:`resolve_kda_chunk_impl`)."""

@@ -91,10 +91,12 @@ from ._communication_utils import (
     MoEMethods,
     MoeMetrics,
     MoeRoutingStrategy,
+    _inverse_permutation,
     _moe_row_gather_kernels,
     _moe_row_gather_quantized_kernel,
     _moe_row_gather_sum_entry,
     _moe_row_gather_sum_packed_kernel,
+    _moe_row_scatter_kernel,
     _try_gpu_moe_route_sort,
     build_ep_all_to_all_recv_expert_indices,
     build_ep_traffic_matrix,
@@ -102,6 +104,8 @@ from ._communication_utils import (
     clip_ep_group_sizes,
     ep_batch_all_to_all_peer_capacity,
     ep_batch_receive_buffer_rows,
+    ep_local_sort_masked,
+    ep_local_unsort_masked,
     ep_permute_and_pack,
     ep_unpack_and_unpermute,
     get_all_to_all_params,
@@ -114,7 +118,6 @@ from ._communication_utils import (
     resolve_eformer_axis,
     row_gather_valid_prefix_unsupported_reason,
     sort_activations,
-    sort_activations_kernel,
     sort_activations_valid_prefix,
     unpermute,
 )
@@ -945,7 +948,198 @@ def _try_gpu_dual_gated_gmm(
         return None
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14))
+def _resolve_grouped_matmul_down_bwd_fused():
+    """Return ``ejkernel``'s public ``grouped_matmul_down_bwd_fused`` helper when available."""
+    import importlib
+
+    import ejkernel.modules as _ejk_modules
+
+    fn = getattr(_ejk_modules, "grouped_matmul_down_bwd_fused", None)
+    if fn is not None:
+        return fn
+    gmm_mod = importlib.import_module("ejkernel.modules.operations.grouped_matmul")
+    return getattr(gmm_mod, "grouped_matmul_down_bwd_fused", None)
+
+
+def _callable_accepts_kwarg(fn: Callable[..., tp.Any] | None, name: str) -> bool:
+    """Return True when ``fn`` explicitly exposes keyword parameter ``name``."""
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params
+
+
+def _grouped_matmul_down_bwd_supports_dh_act_bwd() -> bool:
+    """Return True when ``grouped_matmul_down_bwd_fused`` supports ``dh_act_bwd``."""
+    return _callable_accepts_kwarg(_resolve_grouped_matmul_down_bwd_fused(), "dh_act_bwd")
+
+
+def _down_proj_bwd_fused_or_fallback(
+    g_sorted: jax.Array,
+    wd_kernel: jax.Array,
+    group_sizes: jax.Array,
+    h: jax.Array,
+    w_sorted: jax.Array,
+    *,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    valid_mask: jax.Array | None = None,
+    dh_act_bwd: str | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Compute ``(dh, h_scaled, dw_sorted)`` via fused CuTe epilogue when available, else fallback.
+
+    Eliminates HBM materialization of ``u = g_sorted @ W_d^T`` and the separate
+    ``input_convert_reduce_fusion`` pass (``45.8 ms`` on Nemotron 3.5, ``17.3 ms``
+    on Kimi-K3) by delegating to ``ejkernel``'s ``grouped_matmul_down_bwd_fused``
+    on Blackwell GPUs when present. When ``dh_act_bwd="relu2"``, also fuses the
+    preceding ``relu2`` backward ``2 * sqrt(max(h, 0))`` directly into ``dh`` in
+    registers, eliminating the standalone XLA ``relu2_bwd`` pass (``201.5 GB``
+    across 23 layers on Nemotron 3.5). Unassigned padding tail rows are
+    guaranteed exact zero in all three outputs on both paths.
+    """
+    fused_fn = _resolve_grouped_matmul_down_bwd_fused()
+    if fused_fn is not None and not check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        if dh_act_bwd is None or _callable_accepts_kwarg(fused_fn, "dh_act_bwd"):
+            call_kws: dict[str, tp.Any] = {
+                "transpose_rhs": True,
+                "preferred_element_type": h.dtype,
+                "precision": jax.lax.Precision.DEFAULT if gmm_precision is None else gmm_precision,
+                "platform": gmm_platform,
+            }
+            if dh_act_bwd is not None:
+                call_kws["dh_act_bwd"] = dh_act_bwd
+            return fused_fn(
+                g_sorted,
+                wd_kernel,
+                group_sizes,
+                h,
+                w_sorted,
+                **call_kws,
+            )
+
+    gmm_kws: dict[str, tp.Any] = {
+        "preferred_element_type": preferred_element_type,
+        "transpose_rhs": True,
+    }
+    if gmm_precision is not None:
+        gmm_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        gmm_kws["platform"] = gmm_platform
+
+    u = grouped_matmul(g_sorted, wd_kernel, group_sizes, **gmm_kws)
+    u_f32 = u.astype(jnp.float32)
+    h_f32 = h.astype(jnp.float32)
+    w_f32 = w_sorted.astype(jnp.float32)
+    dh_f32 = w_f32[:, None] * u_f32
+    if dh_act_bwd == "relu2":
+        dh_f32 = dh_f32 * (2.0 * jnp.sqrt(jnp.maximum(h_f32, jnp.float32(0.0))))
+    elif dh_act_bwd is not None:
+        raise ValueError(f"Unsupported dh_act_bwd={dh_act_bwd!r}; expected None or 'relu2'.")
+    if valid_mask is None:
+        dw_sorted = jnp.sum(u_f32 * h_f32, axis=-1)
+        dh = dh_f32.astype(h.dtype)
+        h_scaled = (w_f32[:, None] * h_f32).astype(h.dtype)
+    else:
+        dw_sorted = jnp.where(valid_mask, jnp.sum(u_f32 * h_f32, axis=-1), jnp.float32(0.0))
+        dh = jnp.where(valid_mask[:, None], dh_f32, jnp.float32(0.0)).astype(h.dtype)
+        h_scaled = jnp.where(valid_mask[:, None], w_f32[:, None] * h_f32, jnp.float32(0.0)).astype(h.dtype)
+    return dh, h_scaled, dw_sorted
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _grouped_matmul_relu2_prefused_bwd(
+    x_rows: jax.Array,
+    wi_kernel: jax.Array,
+    group_sizes: jax.Array,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+) -> jax.Array:
+    """Ungated ``relu2`` up-projection whose backward consumes pre-activation ``dz``.
+
+    Must ONLY be paired with :func:`_fused_down_gmm_unpermute` or
+    :func:`_fused_ep_down_gmm_combine_unpermute` using ``dh_act_bwd="relu2"`` so
+    the down-projection backward kernel computes
+    ``dz = (g_sorted @ W_d^T) * (2 * w_sorted * sqrt(max(h, 0)))`` in registers.
+    Keeping this as a separate primal from down-projection lets ``jax.remat``
+    save ``h = checkpoint_name(h, "moe_up_fwd")`` cleanly without replaying
+    either ``up_proj`` or ``down_proj`` forward.
+    """
+    gmm_kws: dict[str, tp.Any] = {
+        "preferred_element_type": preferred_element_type,
+        "fuse_act": "relu2",
+    }
+    if gmm_precision is not None:
+        gmm_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        gmm_kws["platform"] = gmm_platform
+    return grouped_matmul(x_rows, wi_kernel, group_sizes, **gmm_kws)
+
+
+def _grouped_matmul_relu2_prefused_bwd_fwd(
+    x_rows: jax.Array,
+    wi_kernel: jax.Array,
+    group_sizes: jax.Array,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+):
+    h = _grouped_matmul_relu2_prefused_bwd(
+        x_rows,
+        wi_kernel,
+        group_sizes,
+        preferred_element_type,
+        gmm_precision,
+        gmm_platform,
+    )
+    return h, (x_rows, wi_kernel, group_sizes)
+
+
+def _grouped_matmul_relu2_prefused_bwd_bwd(
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    res: tuple[jax.Array, jax.Array, jax.Array],
+    dz: jax.Array,
+):
+    from ejkernel.modules import grouped_matmul_drhs
+
+    del preferred_element_type
+    x_rows, wi_kernel, group_sizes = res
+    dz_cast = dz.astype(wi_kernel.dtype)
+    dlhs_kws: dict[str, tp.Any] = {
+        "preferred_element_type": x_rows.dtype,
+        "transpose_rhs": True,
+    }
+    if gmm_precision is not None:
+        dlhs_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        dlhs_kws["platform"] = gmm_platform
+    dx_rows = grouped_matmul(dz_cast, wi_kernel, group_sizes, **dlhs_kws)
+    dwi = grouped_matmul_drhs(
+        x_rows,
+        dz_cast,
+        group_sizes,
+        num_groups=int(wi_kernel.shape[0]),
+        transpose_rhs=False,
+        preferred_element_type=wi_kernel.dtype,
+        precision=jax.lax.Precision.DEFAULT if gmm_precision is None else gmm_precision,
+        platform=gmm_platform,
+    )
+    return dx_rows, dwi, None
+
+
+_grouped_matmul_relu2_prefused_bwd.defvjp(
+    _grouped_matmul_relu2_prefused_bwd_fwd,
+    _grouped_matmul_relu2_prefused_bwd_bwd,
+)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13, 14, 15))
 def _fused_down_gmm_unpermute(
     h: jax.Array,
     wd_kernel: jax.Array,
@@ -962,6 +1156,7 @@ def _fused_down_gmm_unpermute(
     gmm_platform: str | None,
     row_gather_kernel: bool | None,
     output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None = None,
 ) -> jax.Array:
     """Fuse MoE ``down_proj`` grouped matmul with weighted ``unpermute`` to eliminate remat recomputation.
 
@@ -971,6 +1166,7 @@ def _fused_down_gmm_unpermute(
     ``moe_up_fwd``), never reading ``y = h @ W_d`` in backward and eliminating 100% of
     ``down_proj`` forward recomputation under gradient checkpointing at 0.00 GiB extra HBM.
     """
+    del dh_act_bwd
     gmm_kws: dict[str, tp.Any] = {"preferred_element_type": preferred_element_type}
     if gmm_precision is not None:
         gmm_kws["precision"] = gmm_precision
@@ -1008,6 +1204,7 @@ def _fused_down_gmm_unpermute_fwd(
     gmm_platform: str | None,
     row_gather_kernel: bool | None,
     output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None = None,
 ):
     out = _fused_down_gmm_unpermute(
         h,
@@ -1025,6 +1222,7 @@ def _fused_down_gmm_unpermute_fwd(
         gmm_platform,
         row_gather_kernel,
         output_weights_hook,
+        dh_act_bwd,
     )
     return out, (h, wd_kernel, weights, group_sizes, sorted_selected_experts, inv_indices)
 
@@ -1039,10 +1237,11 @@ def _fused_down_gmm_unpermute_bwd(
     gmm_platform: str | None,
     row_gather_kernel: bool | None,
     output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None,
     res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
     dout: jax.Array,
 ):
-    from ejkernel.modules import grouped_matmul_drhs, moe_row_gather
+    from ejkernel.modules import grouped_matmul_drhs, row_scatter_unsupported_reason
 
     from ._communication_utils import row_gather_dispatch_unsupported_reason
 
@@ -1056,33 +1255,49 @@ def _fused_down_gmm_unpermute_bwd(
         w_eff, w_hook_vjp = w_in, None
 
     w_sorted = jnp.take(jnp.ravel(w_eff), sorted_selected_experts, axis=0)
-    tok_idx = (sorted_selected_experts // num_experts_per_tok).astype(jnp.int32)
     use_gather_kernel = (row_gather_kernel is None or row_gather_kernel) and row_gather_dispatch_unsupported_reason(
         dout_2d, num_experts_per_tok
     ) is None
     if use_gather_kernel:
-        g_sorted, _ = moe_row_gather(dout_2d.astype(dtype), tok_idx, out_dtype=dtype)
+        num_out_rows = tokens * num_experts_per_tok
+        if (
+            row_scatter_unsupported_reason(
+                dout_2d,
+                jax.ShapeDtypeStruct((tokens, num_experts_per_tok), jnp.int32),
+                num_out_rows,
+                out_dtype=dtype,
+            )
+            is None
+        ):
+            g_sorted, _ = _moe_row_scatter_kernel()(
+                dout_2d,
+                inv_indices.reshape(tokens, num_experts_per_tok),
+                num_out_rows,
+                out_dtype=dtype,
+            )
+        else:
+            tok_idx = (sorted_selected_experts // num_experts_per_tok).astype(jnp.int32)
+            gather, _ = _moe_row_gather_kernels()
+            g_sorted, _ = gather(dout_2d.astype(dtype), tok_idx, out_dtype=dtype)
     else:
+        tok_idx = (sorted_selected_experts // num_experts_per_tok).astype(jnp.int32)
         g_sorted = jnp.take(dout_2d, tok_idx, axis=0).astype(dtype)
 
-    gmm_kws: dict[str, tp.Any] = {
-        "preferred_element_type": preferred_element_type,
-        "transpose_rhs": True,
-    }
-    if gmm_precision is not None:
-        gmm_kws["precision"] = gmm_precision
-    if gmm_platform is not None:
-        gmm_kws["platform"] = gmm_platform
-
     # Unscaled dlhs u = g_sorted @ W_d^T yields both exact router-weight gradient
-    # <u, h> == <g_sorted, h @ W_d> and exact dh = w_sorted * u without recomputing y.
-    u = grouped_matmul(g_sorted, wd_kernel, group_sizes, **gmm_kws)
-    u_f32 = u.astype(jnp.float32)
-    h_f32 = h.astype(jnp.float32)
-    w_f32 = w_sorted.astype(jnp.float32)
-    dw_sorted = jnp.sum(u_f32 * h_f32, axis=-1)
-    dh = (w_f32[:, None] * u_f32).astype(h.dtype)
-    h_scaled = (w_f32[:, None] * h_f32).astype(h.dtype)
+    # <u, h> == <g_sorted, h @ W_d> and exact dh = w_sorted * u without recomputing y;
+    # fused CuTe epilogue avoids materializing u in HBM altogether and optionally
+    # folds preceding relu2 backward (dh_act_bwd="relu2") directly in registers.
+    dh, h_scaled, dw_sorted = _down_proj_bwd_fused_or_fallback(
+        g_sorted,
+        wd_kernel,
+        group_sizes,
+        h,
+        w_sorted,
+        preferred_element_type=preferred_element_type,
+        gmm_precision=gmm_precision,
+        gmm_platform=gmm_platform,
+        dh_act_bwd=dh_act_bwd,
+    )
 
     dwd = grouped_matmul_drhs(
         h_scaled,
@@ -1105,6 +1320,342 @@ def _fused_down_gmm_unpermute_bwd(
 
 
 _fused_down_gmm_unpermute.defvjp(_fused_down_gmm_unpermute_fwd, _fused_down_gmm_unpermute_bwd)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24))
+def _fused_ep_down_gmm_combine_unpermute(
+    h: jax.Array,
+    wd_kernel: jax.Array,
+    weights: jax.Array,
+    local_group_sizes: jax.Array,
+    valid_rows: jax.Array,
+    local_sorted_indices: jax.Array,
+    local_inv_indices: jax.Array,
+    recv_valid: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inverse_selected_experts: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    expert_axis_name: str,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None = None,
+) -> jax.Array:
+    """Fuse EP ``down_proj`` GMM + local unsort + combine ``all_to_all`` + unpack/unpermute.
+
+    Extends :func:`_fused_down_gmm_unpermute` to fixed-shape GPU ``ep_carries_batch``
+    execution. Because ``jax.lax.all_to_all(..., split_axis=0, concat_axis=0, tiled=True)``
+    is self-adjoint, the exact adjoint identity
+    ``<g_home, A(U(h @ W_d))> == <S(A(g_home)) @ W_d^T, h>``
+    computes ``dh``, ``dwd``, and ``d(weights)`` directly from ``h`` (saved as
+    ``moe_up_fwd``) while exchanging only 1-D ``[ep * cap]`` fp32 scalar weights/dots
+    alongside the mandatory backward ``all_to_all`` of ``g_home``. Eliminates 100% of
+    ``down_proj`` GMM, ``local_unsort``, and forward ``combine all_to_all`` recomputation
+    under gradient checkpointing at 0.00 GiB extra HBM.
+    """
+    del dh_act_bwd
+    gmm_kws: dict[str, tp.Any] = {"preferred_element_type": preferred_element_type}
+    if gmm_precision is not None:
+        gmm_kws["precision"] = gmm_precision
+    if gmm_platform is not None:
+        gmm_kws["platform"] = gmm_platform
+    down_out = grouped_matmul(h, wd_kernel, local_group_sizes, **gmm_kws)
+    local_output = ep_local_unsort_masked(
+        down_out,
+        local_inv_indices,
+        recv_valid,
+        local_sorted_indices,
+        valid_rows,
+        row_gather_kernel=row_gather_kernel,
+    )
+    combined = jax.lax.all_to_all(
+        local_output,
+        axis_name=expert_axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    combined = checkpoint_name(combined, "moe_combine")
+    return ep_unpack_and_unpermute(
+        combined,
+        sorted_selected_experts,
+        inverse_selected_experts,
+        weights,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        batch_size=batch_size,
+        sequence_length=sequence_length,
+        num_experts_per_tok=num_experts_per_tok,
+        dtype=dtype,
+        weight_modif_fn=output_weights_hook,
+        row_gather_kernel=row_gather_kernel,
+    )
+
+
+def _fused_ep_down_gmm_combine_unpermute_fwd(
+    h: jax.Array,
+    wd_kernel: jax.Array,
+    weights: jax.Array,
+    local_group_sizes: jax.Array,
+    valid_rows: jax.Array,
+    local_sorted_indices: jax.Array,
+    local_inv_indices: jax.Array,
+    recv_valid: jax.Array,
+    sorted_selected_experts: jax.Array,
+    inverse_selected_experts: jax.Array,
+    pack_src_idx: jax.Array,
+    pack_valid: jax.Array,
+    unpack_slot_idx: jax.Array,
+    unpack_valid: jax.Array,
+    expert_axis_name: str,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None = None,
+):
+    out = _fused_ep_down_gmm_combine_unpermute(
+        h,
+        wd_kernel,
+        weights,
+        local_group_sizes,
+        valid_rows,
+        local_sorted_indices,
+        local_inv_indices,
+        recv_valid,
+        sorted_selected_experts,
+        inverse_selected_experts,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+        expert_axis_name,
+        batch_size,
+        sequence_length,
+        num_experts_per_tok,
+        dtype,
+        preferred_element_type,
+        gmm_precision,
+        gmm_platform,
+        row_gather_kernel,
+        output_weights_hook,
+        dh_act_bwd,
+    )
+    return out, (
+        h,
+        wd_kernel,
+        weights,
+        local_group_sizes,
+        valid_rows,
+        local_sorted_indices,
+        local_inv_indices,
+        recv_valid,
+        sorted_selected_experts,
+        inverse_selected_experts,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+    )
+
+
+def _fused_ep_down_gmm_combine_unpermute_bwd(
+    expert_axis_name: str,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    preferred_element_type: jnp.dtype,
+    gmm_precision: jax.lax.PrecisionLike,
+    gmm_platform: str | None,
+    row_gather_kernel: bool | None,
+    output_weights_hook: Callable[[jax.Array], jax.Array] | None,
+    dh_act_bwd: str | None,
+    res: tuple[jax.Array, ...],
+    dout: jax.Array,
+):
+    from ejkernel.modules import grouped_matmul_drhs, row_gather_unsupported_reason
+
+    (
+        h,
+        wd_kernel,
+        weights,
+        local_group_sizes,
+        valid_rows,
+        local_sorted_indices,
+        local_inv_indices,
+        recv_valid,
+        sorted_selected_experts,
+        inverse_selected_experts,
+        pack_src_idx,
+        pack_valid,
+        unpack_slot_idx,
+        unpack_valid,
+    ) = res
+    tokens = batch_size * sequence_length
+    dout_2d = jnp.reshape(dout, (tokens, -1))
+    w_in = jnp.reshape(weights, (tokens, num_experts_per_tok))
+    if output_weights_hook is not None:
+        w_eff, w_hook_vjp = jax.vjp(output_weights_hook, w_in)
+    else:
+        w_eff, w_hook_vjp = w_in, None
+
+    routes = sorted_selected_experts[pack_src_idx]
+    w_flat = jnp.ravel(w_eff).astype(jnp.float32)
+    w_pack = jnp.where(pack_valid, w_flat[routes], jnp.float32(0.0))
+
+    n_slots = int(pack_src_idx.shape[0])
+    from ejkernel.modules import row_scatter_unsupported_reason
+
+    use_scatter_kernel = (
+        jax.default_backend() in ("gpu", "cuda")
+        and (row_gather_kernel is None or row_gather_kernel)
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and row_scatter_unsupported_reason(
+            dout_2d,
+            jax.ShapeDtypeStruct((tokens, num_experts_per_tok), jnp.int32),
+            n_slots,
+            out_dtype=dtype,
+            skip_negative=True,
+            valid_out_mask=pack_valid,
+        )
+        is None
+    )
+    if use_scatter_kernel:
+        inv_2d = inverse_selected_experts.reshape(tokens, num_experts_per_tok)
+        slot_2d = jnp.where(unpack_valid[inv_2d], unpack_slot_idx[inv_2d], jnp.asarray(-1, dtype=jnp.int32))
+        g_pack, _ = _moe_row_scatter_kernel()(
+            dout_2d,
+            slot_2d,
+            n_slots,
+            out_dtype=dtype,
+            skip_negative=True,
+            valid_out_mask=pack_valid,
+        )
+    else:
+        tok_of_slot = jax.lax.div(routes, jnp.asarray(num_experts_per_tok, dtype=jnp.int32))
+        signed_tok = jnp.where(pack_valid, tok_of_slot, jnp.asarray(-1, dtype=jnp.int32))
+        dout_cast = dout_2d.astype(dtype)
+        use_gather_kernel = (
+            jax.default_backend() in ("gpu", "cuda")
+            and (row_gather_kernel is None or row_gather_kernel)
+            and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and row_gather_unsupported_reason(
+                dout_cast,
+                signed_tok,
+                out_dtype=dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        if use_gather_kernel:
+            gather, _ = _moe_row_gather_kernels()
+            g_pack = gather(dout_cast, signed_tok, out_dtype=dtype, skip_negative=True)[0]
+        else:
+            g_pack = jnp.where(
+                pack_valid[:, None],
+                jnp.take(dout_cast, tok_of_slot, axis=0),
+                jnp.asarray(0, dtype=dtype),
+            )
+
+    g_recv = jax.lax.all_to_all(
+        g_pack,
+        axis_name=expert_axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    w_recv = jax.lax.all_to_all(
+        w_pack,
+        axis_name=expert_axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    g_sorted = ep_local_sort_masked(
+        g_recv,
+        local_sorted_indices,
+        valid_rows,
+        local_inv_indices,
+        recv_valid,
+        row_gather_kernel=row_gather_kernel,
+    )
+    valid_mask = jnp.arange(h.shape[0], dtype=jnp.int32) < jnp.asarray(valid_rows, dtype=jnp.int32)
+    w_sorted = jnp.where(valid_mask, jnp.take(w_recv, local_sorted_indices, axis=0), jnp.float32(0.0))
+
+    # Unscaled dlhs u = g_sorted @ W_d^T yields both exact router-weight gradient
+    # <u, h> == <g_sorted, h @ W_d> and exact dh = w_sorted * u without replaying
+    # down_proj GMM, local unsort, or forward combine all_to_all under remat;
+    # fused CuTe epilogue avoids materializing u in HBM and guarantees zero tails.
+    dh, h_scaled, dw_sorted = _down_proj_bwd_fused_or_fallback(
+        g_sorted,
+        wd_kernel,
+        local_group_sizes,
+        h,
+        w_sorted,
+        preferred_element_type=preferred_element_type,
+        gmm_precision=gmm_precision,
+        gmm_platform=gmm_platform,
+        valid_mask=valid_mask,
+        dh_act_bwd=dh_act_bwd,
+    )
+
+    dwd = grouped_matmul_drhs(
+        h_scaled,
+        g_sorted,
+        local_group_sizes,
+        num_groups=int(wd_kernel.shape[0]),
+        transpose_rhs=False,
+        preferred_element_type=wd_kernel.dtype,
+        precision=jax.lax.Precision.DEFAULT if gmm_precision is None else gmm_precision,
+        platform=gmm_platform,
+    )
+
+    dw_recv = jnp.where(recv_valid, jnp.take(dw_sorted, local_inv_indices, axis=0), jnp.float32(0.0))
+    dw_pack = jax.lax.all_to_all(
+        dw_recv,
+        axis_name=expert_axis_name,
+        split_axis=0,
+        concat_axis=0,
+        tiled=True,
+    )
+    dw_eff = (
+        jnp.where(
+            unpack_valid[inverse_selected_experts],
+            dw_pack[unpack_slot_idx[inverse_selected_experts]],
+            jnp.float32(0.0),
+        )
+        .reshape(tokens, num_experts_per_tok)
+        .astype(w_eff.dtype)
+    )
+    if w_hook_vjp is not None:
+        (dw_in,) = w_hook_vjp(dw_eff)
+    else:
+        dw_in = dw_eff
+    dw = dw_in.reshape(weights.shape).astype(weights.dtype)
+    return (dh, dwd, dw) + (None,) * 11
+
+
+_fused_ep_down_gmm_combine_unpermute.defvjp(
+    _fused_ep_down_gmm_combine_unpermute_fwd,
+    _fused_ep_down_gmm_combine_unpermute_bwd,
+)
 
 
 def _wrap_select_hook_with_scale(
@@ -1336,6 +1887,210 @@ def resolve_moe_defer_tp_reduce(
 
 SharedExpertKernels = tuple[jax.Array, jax.Array, jax.Array, jax.Array]
 """``(gate_up_codes [H, 2I], gate_up_scales [1, 2I], down_codes [I, H], down_scales [1, H])``: int8 codes, f32 scales."""
+
+
+def _default_topk_normalize_weights(weights: jax.Array) -> jax.Array:
+    """Normalize top-k expert weights by their sum (no-op for ``k <= 1``)."""
+    if weights.shape[-1] <= 1:
+        return weights
+    return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
+
+
+def _default_passthrough_weights(weights: jax.Array) -> jax.Array:
+    """Pass selected top-k weights through unchanged (``TOP_K_NDIV``)."""
+    return weights
+
+
+def _resolve_gpu_fused_softmax_topk(
+    raw_logits: jax.Array,
+    *,
+    n_routed_experts: int,
+    num_experts_per_tok: int,
+    hooks: MoeFusedHooks | None,
+    select_hook: Callable[..., tuple[jax.Array, jax.Array]] | None,
+    refine_weights_hook: Callable[[jax.Array], jax.Array] | None,
+) -> Callable[[jax.Array, jax.Array | None, int], tuple[jax.Array, jax.Array]] | None:
+    """Return a fused GPU TileLang softmax+top-k ``select_hook`` when default softmax routing qualifies.
+
+    Replaces separate XLA ``jax.nn.softmax([T, E] f32)`` + ``jax.lax.top_k([T, E], k)``
+    + ``normalize_selected_weights`` (and their remat + backward passes) with a single
+    TileLang ``moe_group_topk_select(..., score_fn="softmax", n_group=1)`` kernel on
+    NVIDIA GPUs for standard ``TOP_K`` / ``TOP_K_NDIV`` softmax routers (e.g. Qwen3.5,
+    Qwen4-MoE, Qwen4-Exp) while preserving exact TPU, CPU, decode, and custom-hook paths.
+    """
+    if (
+        select_hook is not None
+        or jax.default_backend() != "gpu"
+        or check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        or inference_mode_forces_decode()
+    ):
+        return None
+    if hooks is not None and (
+        hooks.after_gate is not None or hooks.normalize_gate_logits is not None or hooks.before_topk is not None
+    ):
+        return None
+
+    from ._routing import _is_batch_or_jvp_tracer, moe_group_topk_select, normalize_selected_weights
+
+    if refine_weights_hook is None or refine_weights_hook is _default_passthrough_weights:
+        norm_topk_prob = False
+    elif refine_weights_hook is _default_topk_normalize_weights:
+        norm_topk_prob = int(num_experts_per_tok) > 1
+    elif refine_weights_hook is normalize_selected_weights:
+        norm_topk_prob = True
+    else:
+        return None
+
+    if jnp.dtype(raw_logits.dtype) not in (
+        jnp.dtype(jnp.bfloat16),
+        jnp.dtype(jnp.float16),
+        jnp.dtype(jnp.float32),
+    ):
+        return None
+    if _is_batch_or_jvp_tracer(raw_logits):
+        return None
+
+    from ejkernel.modules.operations.moe_group_topk_select import (  # pyright: ignore[reportMissingTypeStubs]
+        TILELANG_MAX_EXPERTS,
+        TILELANG_MAX_K,
+        moe_group_topk_select_tilelang_available,
+    )
+
+    experts = int(n_routed_experts)
+    k = int(num_experts_per_tok)
+    if not (
+        1 <= experts <= TILELANG_MAX_EXPERTS
+        and 1 <= k <= TILELANG_MAX_K
+        and k <= experts
+        and moe_group_topk_select_tilelang_available()
+    ):
+        return None
+
+    return partial(
+        moe_group_topk_select,
+        n_routed_experts=experts,
+        score_fn="softmax",
+        e_score_correction_bias=None,
+        n_group=1,
+        topk_group=1,
+        group_topk_k=1,
+        group_score="topk_sum",
+        norm_topk_prob=norm_topk_prob,
+        routed_scaling_factor=1.0,
+        norm_eps=1e-8,
+    )
+
+
+def _try_eval_fused_gated_shared_expert(
+    shared_expert: spx.Module,
+    shared_expert_gate: spx.Module,
+    x: jax.Array,
+    *,
+    config: EasyDeLBaseConfig,
+    fp32_combine: bool,
+) -> jax.Array | None:
+    """Fuse shared-expert up projection(s) with ``shared_expert_gate`` into one GPU GEMM.
+
+    Eliminates starved ``N=1`` ``shared_expert_gate`` GEMMs (and duplicate ``x`` reads
+    plus separate ``gate_proj`` / ``up_proj`` GEMMs on unfused shared experts like
+    ``Qwen4ExpMLP``) during GPU training when ``tp_size <= 1`` and all projections are
+    plain, bias-free :class:`ColumnParallelLinear` modules without custom hooks,
+    quantization, dropout, or declared custom activations.
+    """
+    if jax.default_backend() != "gpu" or is_inference_mode() or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if getattr(shared_expert.forward, "_easydel_auto_remat_wrapped", False):
+        return None
+    if (
+        getattr(shared_expert, "_spx_pre_hooks", None)
+        or getattr(shared_expert, "_spx_fwd_hooks", None)
+        or getattr(shared_expert, "_spx_contexts", None)
+        or getattr(shared_expert, "_spx_policy", None) is not None
+    ):
+        return None
+    if (
+        getattr(shared_expert, "dropout", None) is not None
+        or getattr(shared_expert, "output_scale", None) is not None
+        or getattr(shared_expert, "down_multiplier", None) is not None
+        or getattr(shared_expert, "fused_act_name", None) is not None
+        or getattr(shared_expert, "fused_act_params", None) is not None
+        or getattr(shared_expert, "activations_in_float32", False)
+    ):
+        return None
+    act_fn = getattr(shared_expert, "act_fn", None)
+    down_proj = getattr(shared_expert, "down_proj", None)
+    if act_fn is None or down_proj is None:
+        return None
+
+    from easydel.layers.layouts import split_fused_gate_up_projection
+    from easydel.layers.linears import can_fuse_parallel_linears, fused_parallel_projections_and_split
+    from easydel.layers.mlp import GatedMLP
+
+    gate_up_proj = getattr(shared_expert, "gate_up_proj", None)
+    gate_proj = getattr(shared_expert, "gate_proj", None)
+    up_proj = getattr(shared_expert, "up_proj", None)
+
+    is_standard_gated_mlp = isinstance(shared_expert, GatedMLP) and type(shared_expert).forward is GatedMLP.forward
+    cls_name = type(shared_expert).__name__
+    is_qwen3_next_mlp = cls_name == "Qwen3NextMLP" and not getattr(config, "separate_mlp_gate_up_proj", False)
+    is_qwen4_exp_mlp = cls_name == "Qwen4ExpMLP"
+
+    if gate_up_proj is not None and (is_standard_gated_mlp or is_qwen3_next_mlp):
+        projs = (gate_up_proj, shared_expert_gate)
+        if not can_fuse_parallel_linears(projs, x, config=config, allow_fused_layout=True):
+            return None
+        x_sharded = spx.apply_logical_sharding(
+            x,
+            dynamic_axes=common_types.HiddenStateSharding,
+            partition_manager=config.runtime_sharding_resolver,
+        )
+        gate_up, gate_input = fused_parallel_projections_and_split(projs, x_sharded, checkpoint_tag=None)
+        gate_up = checkpoint_name(gate_up, "mlp_gate_up")
+        gate_raw, up = split_fused_gate_up_projection(gate_up, config=config)
+        gate = checkpoint_name(act_fn(gate_raw), "mlp_gate")
+        shared_out = checkpoint_name(down_proj(gate * up), "mlp_down")
+        shared_out = checkpoint_name(
+            spx.apply_logical_sharding(
+                shared_out,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=config.runtime_sharding_resolver,
+            ),
+            "mlp_output",
+        )
+    elif gate_proj is not None and up_proj is not None and (is_standard_gated_mlp or is_qwen4_exp_mlp):
+        projs = (gate_proj, up_proj, shared_expert_gate)
+        if not can_fuse_parallel_linears(projs, x, config=config):
+            return None
+        if is_standard_gated_mlp:
+            x_in = spx.apply_logical_sharding(
+                x,
+                dynamic_axes=common_types.HiddenStateSharding,
+                partition_manager=config.runtime_sharding_resolver,
+            )
+            gate_raw, up, gate_input = fused_parallel_projections_and_split(projs, x_in, checkpoint_tag=None)
+            gate_raw = checkpoint_name(gate_raw, "mlp_gate_raw")
+            up = checkpoint_name(up, "mlp_up")
+            gate = checkpoint_name(act_fn(gate_raw), "mlp_gate")
+            shared_out = checkpoint_name(down_proj(gate * up), "mlp_down")
+            shared_out = checkpoint_name(
+                spx.apply_logical_sharding(
+                    shared_out,
+                    dynamic_axes=common_types.HiddenStateSharding,
+                    partition_manager=config.runtime_sharding_resolver,
+                ),
+                "mlp_output",
+            )
+        else:
+            gate_raw, up, gate_input = fused_parallel_projections_and_split(projs, x, checkpoint_tag=None)
+            gate_raw = checkpoint_name(gate_raw, "moe_shared_up")
+            up = checkpoint_name(up, "moe_shared_up")
+            shared_out = down_proj(act_fn(gate_raw) * up)
+    else:
+        return None
+
+    if fp32_combine:
+        return shared_out.astype(jnp.float32) * jax.nn.sigmoid(gate_input.astype(jnp.float32))
+    return shared_out * jax.nn.sigmoid(gate_input)
 
 
 def _eval_shared_expert(shared_expert: tp.Any, hidden_state: jax.Array) -> jax.Array:
@@ -3039,7 +3794,22 @@ class BaseMoeModule(spx.Module, ABC):
         has_custom_logit_hooks = hooks is not None and (
             hooks.after_gate is not None or hooks.normalize_gate_logits is not None or hooks.before_topk is not None
         )
-        if prein_gate_logits_3d is not None and not inference_mode_forces_decode() and not has_custom_logit_hooks:
+        raw_logits_for_fused = prein_gate_logits_3d if prein_gate_logits_3d is not None else prein_gate_logits
+        fused_softmax_select_hook = _resolve_gpu_fused_softmax_topk(
+            raw_logits_for_fused,
+            n_routed_experts=self.n_routed_experts,
+            num_experts_per_tok=self.num_experts_per_tok,
+            hooks=hooks,
+            select_hook=select_hook,
+            refine_weights_hook=refine_weights_hook,
+        )
+        if fused_softmax_select_hook is not None:
+            gate_logits = raw_logits_for_fused
+            if prein_gate_logits_3d is not None:
+                prein_gate_logits = prein_gate_logits_3d.reshape(-1, prein_gate_logits_3d.shape[-1])
+            select_hook = fused_softmax_select_hook
+            refine_weights_hook = None
+        elif prein_gate_logits_3d is not None and not inference_mode_forces_decode() and not has_custom_logit_hooks:
             gate_logits = jax.nn.softmax(prein_gate_logits_3d.astype("f4"), axis=-1).astype(prein_gate_logits_3d.dtype)
             prein_gate_logits = prein_gate_logits_3d.reshape(-1, prein_gate_logits_3d.shape[-1])
         else:
@@ -5690,7 +6460,6 @@ class BaseMoeModule(spx.Module, ABC):
                         concat_axis=0,
                         tiled=True,
                     )
-                    x = checkpoint_name(x, "moe_dispatch")
 
                     expert_indices, local_group_sizes = build_ep_all_to_all_recv_expert_indices(
                         global_group_sizes,
@@ -5709,33 +6478,156 @@ class BaseMoeModule(spx.Module, ABC):
                         local_sorted_indices, local_inv_indices, _ = route_sorted
                     else:
                         local_sorted_indices = jnp.argsort(expert_indices).astype(jnp.int32)
-                        local_inv_indices = None
+                        local_inv_indices = _inverse_permutation(local_sorted_indices)
+                    recv_valid = expert_indices < jnp.asarray(local_expert_size, dtype=expert_indices.dtype)
 
-                    x = sort_activations_kernel(
+                    # Tag compact non-differentiable receive-side int32/bool routing maps
+                    # as ``moe_route_meta`` (send-side maps are already tagged inside
+                    # ``ep_permute_and_pack``) so selective remat policies never replay the
+                    # latency-bound ``all_gather(clipped_group_sizes)`` barrier, local
+                    # ``moe_route_sort``, or recv-index cumsums in backward.
+                    if not is_inference_mode():
+                        local_group_sizes = checkpoint_name(local_group_sizes, "moe_route_meta")
+                        valid_rows = checkpoint_name(valid_rows, "moe_route_meta")
+                        local_sorted_indices = checkpoint_name(local_sorted_indices, "moe_route_meta")
+                        local_inv_indices = checkpoint_name(local_inv_indices, "moe_route_meta")
+                        recv_valid = checkpoint_name(recv_valid, "moe_route_meta")
+
+                    x = ep_local_sort_masked(
                         x,
                         local_sorted_indices,
+                        valid_rows,
                         local_inv_indices,
+                        recv_valid,
                         row_gather_kernel=row_gather_kernel,
                     )
+                    # Tag AFTER ``ep_local_sort_masked`` so saving ``moe_dispatch`` eliminates
+                    # replay of BOTH ``dispatch all_to_all`` AND ``ep_local_sort_masked`` /
+                    # ``ep_permute_and_pack`` forward gathers at 0.00 GiB extra HBM.
+                    x = checkpoint_name(x, "moe_dispatch")
                     local_sorted_experts = expert_indices[local_sorted_indices]
+
+                    # ``ep_local_sort_masked`` and ``ep_local_unsort_masked`` hermetically seal
+                    # ``[0, valid_rows)`` in both forward and backward (skipping unwritten tail
+                    # rows via ``skip_negative=True`` / masked gather), so all five intermediate
+                    # ``_mask_dispatch_tail`` passes and the trailing ``_mask_row_tail`` pass
+                    # are redundant when no bias, post-expert norm, or quantized weight reads
+                    # tail rows.
+                    hermetic_prefix_seal = (
+                        wi_bias is None
+                        and wu_bias is None
+                        and gate_up_bias is None
+                        and wd_bias is None
+                        and post_expert_norm_weight is None
+                        and quant_rule is None
+                        and not use_quantized_ragged_dot
+                        and not isinstance(gate_up_kernel, tuple)
+                        and not isinstance(wi_kernel, tuple)
+                        and not isinstance(wu_kernel, tuple)
+                        and not isinstance(wd_kernel, tuple)
+                    )
+                    can_fuse_ep_down_combine = (
+                        not is_inference_mode()
+                        and moe_chunk_size is None
+                        and tp_size == 1
+                        and post_expert_norm_weight is None
+                        and wd_bias is None
+                        and quant_rule is None
+                        and not use_quantized_ragged_dot
+                        and not dense_gmm_tile_fallback
+                        and wd_grouped_platform is None
+                        and gmm_kws.get("cfg") is None
+                        and wd_kernel is not None
+                        and not isinstance(wd_kernel, tuple)
+                        and wd_kernel.ndim == 3
+                    )
+                    if can_fuse_ep_down_combine:
+                        can_fuse_ep_relu2_bwd = (
+                            jax.default_backend() == "gpu"
+                            and hermetic_prefix_seal
+                            and not gated
+                            and gate_up_kernel is None
+                            and wu_kernel is None
+                            and wi_kernel is not None
+                            and not isinstance(wi_kernel, tuple)
+                            and not isinstance(x, _QuantizedRows)
+                            and wi_kernel.ndim == 3
+                            and wi_bias is None
+                            and wi_grouped_platform is None
+                            and fused_gmm_act == "relu2"
+                            and not self.config.moe_force_xla_gmm
+                            and jnp.dtype(self.dtype) == jnp.bfloat16
+                            and jnp.dtype(x.dtype) == jnp.bfloat16
+                            and jnp.dtype(wi_kernel.dtype) == jnp.bfloat16
+                            and jnp.dtype(wd_kernel.dtype) == jnp.bfloat16
+                            and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+                            and _grouped_matmul_down_bwd_supports_dh_act_bwd()
+                        )
+                        if can_fuse_ep_relu2_bwd:
+                            intermediate_layer = _grouped_matmul_relu2_prefused_bwd(
+                                x,
+                                wi_kernel,
+                                local_group_sizes,
+                                gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                                gmm_kws.get("precision"),
+                                gmm_kws.get("platform"),
+                            )
+                            intermediate_layer = checkpoint_name(intermediate_layer, "mlp_gate")
+                            intermediate_layer = checkpoint_name(intermediate_layer, "moe_up_fwd")
+                            ep_down_dh_act_bwd: str | None = "relu2"
+                        else:
+                            intermediate_layer = _expert_ffn(
+                                x,
+                                local_group_sizes,
+                                local_sorted_experts,
+                                return_before_down=True,
+                                unread_tail=True,
+                                skip_tail_mask=hermetic_prefix_seal,
+                            )
+                            ep_down_dh_act_bwd = None
+                        return _fused_ep_down_gmm_combine_unpermute(
+                            intermediate_layer,
+                            wd_kernel,
+                            weights,
+                            local_group_sizes,
+                            valid_rows,
+                            local_sorted_indices.astype(jnp.int32),
+                            local_inv_indices.astype(jnp.int32),
+                            recv_valid,
+                            sorted_selected_experts.astype(jnp.int32),
+                            inverse_selected_experts.astype(jnp.int32),
+                            pack_src_idx.astype(jnp.int32),
+                            pack_valid,
+                            unpack_slot_idx.astype(jnp.int32),
+                            unpack_valid,
+                            expert_axis_name,
+                            batch_size,
+                            sequence_length,
+                            self.num_experts_per_tok,
+                            self.dtype,
+                            gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                            gmm_kws.get("precision"),
+                            gmm_kws.get("platform"),
+                            row_gather_kernel,
+                            output_weights_hook,
+                            ep_down_dh_act_bwd,
+                        )
 
                     intermediate = _run_ep_ffn(
                         x,
                         local_group_sizes,
                         local_sorted_experts,
                         recv_rows,
-                        skip_tail_mask=False,
+                        skip_tail_mask=hermetic_prefix_seal,
                     )
-                    intermediate = _mask_row_tail(intermediate, valid_rows)
-                    local_unsort_indices = (
-                        local_inv_indices
-                        if local_inv_indices is not None
-                        else jnp.argsort(local_sorted_indices).astype(jnp.int32)
-                    )
-                    local_output = sort_activations_kernel(
+                    if not hermetic_prefix_seal:
+                        intermediate = _mask_row_tail(intermediate, valid_rows)
+                    local_output = ep_local_unsort_masked(
                         intermediate,
-                        local_unsort_indices,
+                        local_inv_indices,
+                        recv_valid,
                         local_sorted_indices,
+                        valid_rows,
                         row_gather_kernel=row_gather_kernel,
                     )
 
@@ -6238,12 +7130,45 @@ class BaseMoeModule(spx.Module, ABC):
                 and wd_kernel.ndim == 3
             )
             if can_fuse_down_unpermute:
-                intermediate_layer = _expert_ffn(
-                    x,
-                    group_sizes,
-                    selected_experts,
-                    return_before_down=True,
+                can_fuse_relu2_bwd = (
+                    not gated
+                    and gate_up_kernel is None
+                    and wu_kernel is None
+                    and wi_kernel is not None
+                    and not isinstance(wi_kernel, tuple)
+                    and not isinstance(x, _QuantizedRows)
+                    and wi_kernel.ndim == 3
+                    and wi_bias is None
+                    and wi_grouped_platform is None
+                    and fused_gmm_act == "relu2"
+                    and not self.config.moe_force_xla_gmm
+                    and jnp.dtype(self.dtype) == jnp.bfloat16
+                    and jnp.dtype(x.dtype) == jnp.bfloat16
+                    and jnp.dtype(wi_kernel.dtype) == jnp.bfloat16
+                    and jnp.dtype(wd_kernel.dtype) == jnp.bfloat16
+                    and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+                    and _grouped_matmul_down_bwd_supports_dh_act_bwd()
                 )
+                if can_fuse_relu2_bwd:
+                    intermediate_layer = _grouped_matmul_relu2_prefused_bwd(
+                        x,
+                        wi_kernel,
+                        group_sizes,
+                        gmm_kws.get("preferred_element_type", jnp.bfloat16),
+                        gmm_kws.get("precision"),
+                        gmm_kws.get("platform"),
+                    )
+                    intermediate_layer = checkpoint_name(intermediate_layer, "mlp_gate")
+                    intermediate_layer = checkpoint_name(intermediate_layer, "moe_up_fwd")
+                    down_dh_act_bwd: str | None = "relu2"
+                else:
+                    intermediate_layer = _expert_ffn(
+                        x,
+                        group_sizes,
+                        selected_experts,
+                        return_before_down=True,
+                    )
+                    down_dh_act_bwd = None
                 inv_idx = (
                     inverse_selected_experts.astype(jnp.int32)
                     if inverse_selected_experts is not None
@@ -6265,6 +7190,7 @@ class BaseMoeModule(spx.Module, ABC):
                     gmm_kws.get("platform"),
                     row_gather_kernel,
                     output_weights_hook,
+                    down_dh_act_bwd,
                 )
 
             intermediate_output = _expert_ffn(x, group_sizes, selected_experts)
@@ -6471,9 +7397,27 @@ class BaseMoeModule(spx.Module, ABC):
             stage_mesh = resolve_stage_mesh(self.config.mesh, arr=x)
             if stage_mesh is not None:
                 with spx.use_mesh(stage_mesh):
+                    fused_out = _try_eval_fused_gated_shared_expert(
+                        shared_expert,
+                        shared_expert_gate,
+                        x,
+                        config=self.config,
+                        fp32_combine=fp32_combine,
+                    )
+                    if fused_out is not None:
+                        return fused_out
                     shared_out = _eval_shared_expert(shared_expert, x)
                     gate_input = shared_expert_gate(x)
             else:
+                fused_out = _try_eval_fused_gated_shared_expert(
+                    shared_expert,
+                    shared_expert_gate,
+                    x,
+                    config=self.config,
+                    fp32_combine=fp32_combine,
+                )
+                if fused_out is not None:
+                    return fused_out
                 shared_out = _eval_shared_expert(shared_expert, x)
                 gate_input = shared_expert_gate(x)
             if fp32_combine:
@@ -6980,34 +7924,12 @@ class BaseMoeModule(spx.Module, ABC):
         if self.routing_strategy == MoeRoutingStrategy.TOP_K:
             # TOP_K: Normalize weights by their sum (softmax-like)
             if self.moe_hooks.select_hook is None:
-
-                def normalize_selected_weights(weights: jax.Array) -> jax.Array:
-                    """Normalize top-k expert weights by their sum.
-
-                    Ensures weights for each token sum to 1.0, creating a proper
-                    probability distribution over selected experts.
-                    """
-                    # Match HF Mixtral-style behavior: for top-1 routing keep the selected
-                    # probability as-is; for top-k>1 normalize by the sum across selected experts.
-                    if weights.shape[-1] <= 1:
-                        return weights
-                    return weights / jnp.maximum(weights.sum(axis=-1, keepdims=True), 1e-8)
-
-                refine_weights_hook = normalize_selected_weights
+                refine_weights_hook = _default_topk_normalize_weights
 
         elif self.routing_strategy == MoeRoutingStrategy.TOP_K_NDIV:
             # TOP_K_NDIV: Use weights as-is (raw logits, no normalization)
             if self.moe_hooks.select_hook is None:
-
-                def passthrough_weights(weights: jax.Array) -> jax.Array:
-                    """Pass through weights unchanged.
-
-                    For TOP_K_NDIV routing, weights are used as raw logit values
-                    without normalization. This allows unnormalized combinations.
-                    """
-                    return weights
-
-                refine_weights_hook = passthrough_weights
+                refine_weights_hook = _default_passthrough_weights
 
         elif self.routing_strategy == MoeRoutingStrategy.SWITCH:
             # SWITCH: Hard assignment - single expert gets weight 1.0, others 0.0

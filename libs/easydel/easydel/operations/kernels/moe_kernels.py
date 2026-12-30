@@ -34,6 +34,9 @@ from ejkernel.modules import (
 from ejkernel.modules import (
     moe_row_gather_sum_packed as ejkernel_moe_row_gather_sum_packed,  # noqa: F401
 )
+from ejkernel.modules import (
+    moe_row_scatter as ejkernel_moe_row_scatter,  # noqa: F401
+)
 
 from ._common import make_ejkernel_op
 
@@ -44,6 +47,7 @@ __all__ = (
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",
     "MoeRowGatherSumPackedOp",
+    "MoeRowScatterOp",
 )
 
 MoeLocalFfnOp = make_ejkernel_op(
@@ -69,6 +73,13 @@ MoeRowGatherSumPackedOp = make_ejkernel_op(
     "MoeRowGatherSumPackedOp",
     "moe_row_gather_sum_packed",
     "ejkernel_moe_row_gather_sum_packed",
+    module=__name__,
+    pass_mesh_specs=True,
+)
+MoeRowScatterOp = make_ejkernel_op(
+    "MoeRowScatterOp",
+    "moe_row_scatter",
+    "ejkernel_moe_row_scatter",
     module=__name__,
     pass_mesh_specs=True,
 )

@@ -240,11 +240,91 @@ class EasyDeLGradientCheckPointers(StrEnum):
             outputs (``moe_up_fwd``) while recomputing linear-attention / SSM states and
             dense projections — an HBM-lean high-ROI tier for large hybrid MoEs (e.g.
             Qwen4-Exp 126B and microbatch 2-4 regimes).
+        SAVE_ATTN_SSM_FIVE_TWELFTHS_MOE_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, and ~5/12 (40-43%) of routed MoE
+            up-projection GMM outputs (``moe_ord % 5 in (0, 2)``, e.g. 20/48 on Qwen4-Exp
+            and 10/23 on Nemotron 3.5).
+        SAVE_ATTN_SSM_60PCT_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 /
+            GDN / KDA forward outputs/states, and ~60% of routed MoE up-projection GMM
+            outputs (``moe_ord % 5 in (0, 2, 4)``, e.g. 16/26 on Kimi-K3, 24/40 on
+            Qwen3.5/Qwen4-MoE, 29/48 on Qwen4-Exp, and 14/23 on Nemotron 3.5, always
+            keeping the final MoE layer saved to avoid turnaround peak spikes).
+        SAVE_ATTN_SSM_60PCT_MOE_QUARTER_WY_FWD: Save attention forward outputs/LSE,
+            chunked SSM-2 / GDN / KDA forward outputs/states, ~60% of routed MoE
+            up-projection GMM outputs (``moe_ord % 5 in (0, 2, 4)``), and 1/4 of
+            linear-attention Stage-1 WY-prep tensors (``linear_idx % 4 == 0``, e.g.
+            5/20 KDA WY on Kimi-K3) without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_60PCT_MOE_HALF_WY_FWD: Save attention forward outputs/LSE,
+            chunked SSM-2 / GDN / KDA forward outputs/states, ~60% of routed MoE
+            up-projection GMM outputs (``moe_ord % 5 in (0, 2, 4)``), and 1/2 of
+            linear-attention Stage-1 WY-prep tensors (``linear_idx % 2 == 0``, e.g.
+            10/20 KDA WY on Kimi-K3) without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_60PCT_MOE_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states plus all linear-attention Stage-1
+            WY-prep tensors (e.g. 20/20 KDA WY on Kimi-K3), and ~60% of routed MoE
+            up-projection GMM outputs (``moe_ord % 5 in (0, 2, 4)``).
+        SAVE_ATTN_SSM_65PCT_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 /
+            GDN / KDA forward outputs/states, and ~65% of routed MoE up-projection GMM
+            outputs (``moe_ord % 20 not in (0, 3, 6, 9, 12, 15, 18)``, e.g. 17/26 on
+            Kimi-K3 and 26/40 on Qwen4-MoE with the final MoE layer always saved).
+        SAVE_ATTN_SSM_TWO_THIRDS_MOE_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, and ~2/3 of routed MoE
+            up-projection GMM outputs (``moe_ord % 3 != 0``, e.g. 17/26 on Kimi-K3,
+            26/40 on Qwen4-MoE, and 15/23 on Nemotron 3.5).
+        SAVE_ATTN_SSM_70PCT_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 /
+            GDN / KDA forward outputs/states, and ~70% of routed MoE up-projection GMM
+            outputs (``moe_ord % 10 not in (0, 3, 7)``, e.g. 18/26 on Kimi-K3, 28/40 on
+            Qwen4-MoE, and 16/23 on Nemotron 3.5).
+        SAVE_ATTN_SSM_THREE_QUARTERS_MOE_FWD: Save attention forward outputs/LSE,
+            chunked SSM-2 / GDN / KDA forward outputs/states, and ~3/4 of routed MoE
+            up-projection GMM outputs (``moe_ord % 4 != 0``, e.g. 19/26 on Kimi-K3,
+            30/40 on Qwen4-MoE, 36/48 on Qwen4-Exp, and 17/23 on Nemotron 3.5).
+        SAVE_ATTN_SSM_90PCT_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 /
+            GDN / KDA forward outputs/states, and ~90% of routed MoE up-projection GMM
+            outputs (``moe_ord % 12 != 0``, e.g. 21/23 on Nemotron 3.5 and 36/40 on
+            Qwen3.5/Qwen4-MoE) for tight HBM ceilings just below 100% MoE saving.
+        SAVE_ATTN_SSM_NEAR_ALL_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 /
+            GDN / KDA forward outputs/states, and ``n - 1`` of ``n`` routed MoE
+            up-projection GMM outputs (``moe_ord >= 1``, e.g. 22/23 on Nemotron 3.5).
         SAVE_ATTN_SSM_MOE_FWD: Save attention forward outputs/LSE, chunked SSM-2 / GDN / KDA
             forward outputs/chunk boundary states, and routed MoE up-projection grouped-matmul
             outputs (while leaving MoE down-projection outputs DCE'd and dense projections
             recomputed) to maximize long-context hybrid MoE training throughput within HBM
             budget.
+        SAVE_ATTN_SSM_MOE_TWO_THIRDS_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, all routed MoE up-projection GMM
+            outputs, and 2/3 of linear-attention Stage-1 WY-prep tensors
+            (``linear_idx % 3 != 0``, e.g. 20/30 on Qwen3.5) without bundling
+            ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_MOE_70PCT_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, all routed MoE up-projection GMM
+            outputs, and 70% of linear-attention Stage-1 WY-prep tensors
+            (``linear_idx % 10 not in (0, 3, 7)``, e.g. 21/30 on Qwen3.5 and 14/20 on
+            Kimi-K3) without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_MOE_THREE_QUARTERS_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, all routed MoE up-projection GMM
+            outputs, and ~3/4 of linear-attention Stage-1 WY-prep tensors
+            (``linear_idx % 4 != 0``, e.g. 22/30 on Qwen3.5 and 27/36 on Qwen4-Exp)
+            without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_MOE_80PCT_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, all routed MoE up-projection GMM
+            outputs, and 80% of linear-attention Stage-1 WY-prep tensors
+            (``linear_idx % 5 != 0``, e.g. 24/30 on Qwen3.5 and 16/20 on Kimi-K3)
+            without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_MOE_90PCT_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, all routed MoE up-projection GMM
+            outputs, and 90% of linear-attention Stage-1 WY-prep tensors
+            (``linear_idx % 10 != 0``, e.g. 27/30 on Qwen3.5 and 18/20 on Kimi-K3)
+            without bundling ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_HALF_MOE_HALF_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states, half of routed MoE up-projection GMM
+            outputs (even ``layer_idx``), and half of linear-attention Stage-1 WY-prep
+            tensors (even ``linear_idx``, ``gdr_fwd_wy`` / ``kda_fwd_wy``) without bundling
+            ``in_proj``/conv/norm.
+        SAVE_ATTN_SSM_HALF_MOE_WY_FWD: Save attention forward outputs/LSE, chunked
+            SSM-2 / GDN / KDA forward outputs/states plus Stage-1 WY-prep tensors
+            (``gdr_fwd_wy`` / ``kda_fwd_wy``) on all linear-attention layers, and half of
+            routed MoE up-projection GMM outputs (even ``layer_idx``).
         SAVE_ATTN_SSM_MOE_PROJ_FWD: Save everything in ``SAVE_ATTN_SSM_MOE_FWD`` plus
             attention QKV projections (``attn_qkv`` / ``attn_{query,key,value}``) and
             shared-expert up projections (``moe_shared_up``).
@@ -301,10 +381,32 @@ class EasyDeLGradientCheckPointers(StrEnum):
     SAVE_ATTN_FWD = "save_attn_fwd"
     SAVE_ATTN_SSM_FWD = "save_attn_ssm_fwd"
     SAVE_ATTN_MOE_FWD = "save_attn_moe_fwd"
+    SAVE_ATTN_SSM_QUARTER_MOE_FWD = "save_attn_ssm_quarter_moe_fwd"
+    SAVE_ATTN_SSM_THIRD_MOE_FWD = "save_attn_ssm_third_moe_fwd"
+    SAVE_ATTN_SSM_FIVE_TWELFTHS_MOE_FWD = "save_attn_ssm_five_twelfths_moe_fwd"
     SAVE_ATTN_SSM_HALF_MOE_FWD = "save_attn_ssm_half_moe_fwd"
+    SAVE_ATTN_SSM_HALF_MOE_HALF_WY_FWD = "save_attn_ssm_half_moe_half_wy_fwd"
+    SAVE_ATTN_SSM_HALF_MOE_WY_FWD = "save_attn_ssm_half_moe_wy_fwd"
+    SAVE_ATTN_SSM_60PCT_MOE_FWD = "save_attn_ssm_60pct_moe_fwd"
+    SAVE_ATTN_SSM_60PCT_MOE_QUARTER_WY_FWD = "save_attn_ssm_60pct_moe_quarter_wy_fwd"
+    SAVE_ATTN_SSM_60PCT_MOE_HALF_WY_FWD = "save_attn_ssm_60pct_moe_half_wy_fwd"
+    SAVE_ATTN_SSM_60PCT_MOE_WY_FWD = "save_attn_ssm_60pct_moe_wy_fwd"
+    SAVE_ATTN_SSM_65PCT_MOE_FWD = "save_attn_ssm_65pct_moe_fwd"
+    SAVE_ATTN_SSM_TWO_THIRDS_MOE_FWD = "save_attn_ssm_two_thirds_moe_fwd"
+    SAVE_ATTN_SSM_70PCT_MOE_FWD = "save_attn_ssm_70pct_moe_fwd"
+    SAVE_ATTN_SSM_THREE_QUARTERS_MOE_FWD = "save_attn_ssm_three_quarters_moe_fwd"
     SAVE_ATTN_SSM_MOST_MOE_FWD = "save_attn_ssm_most_moe_fwd"
+    SAVE_ATTN_SSM_90PCT_MOE_FWD = "save_attn_ssm_90pct_moe_fwd"
+    SAVE_ATTN_SSM_NEAR_ALL_MOE_FWD = "save_attn_ssm_near_all_moe_fwd"
     SAVE_ATTN_SSM_MOE_FWD = "save_attn_ssm_moe_fwd"
+    SAVE_ATTN_SSM_MOE_HALF_DISPATCH_FWD = "save_attn_ssm_moe_half_dispatch_fwd"
+    SAVE_ATTN_SSM_MOE_DISPATCH_FWD = "save_attn_ssm_moe_dispatch_fwd"
     SAVE_ATTN_SSM_MOE_HALF_WY_FWD = "save_attn_ssm_moe_half_wy_fwd"
+    SAVE_ATTN_SSM_MOE_TWO_THIRDS_WY_FWD = "save_attn_ssm_moe_two_thirds_wy_fwd"
+    SAVE_ATTN_SSM_MOE_70PCT_WY_FWD = "save_attn_ssm_moe_70pct_wy_fwd"
+    SAVE_ATTN_SSM_MOE_THREE_QUARTERS_WY_FWD = "save_attn_ssm_moe_three_quarters_wy_fwd"
+    SAVE_ATTN_SSM_MOE_80PCT_WY_FWD = "save_attn_ssm_moe_80pct_wy_fwd"
+    SAVE_ATTN_SSM_MOE_90PCT_WY_FWD = "save_attn_ssm_moe_90pct_wy_fwd"
     SAVE_ATTN_SSM_MOE_WY_FWD = "save_attn_ssm_moe_wy_fwd"
     SAVE_ATTN_SSM_MOE_PROJ_FWD = "save_attn_ssm_moe_proj_fwd"
     SAVE_ATTN_SSM_INPROJ_MOE_FWD = "save_attn_ssm_inproj_moe_fwd"
@@ -403,10 +505,32 @@ AVAILABLE_GRADIENT_CHECKPOINTS = tp.Literal[
     "save_attn_fwd",
     "save_attn_ssm_fwd",
     "save_attn_moe_fwd",
+    "save_attn_ssm_quarter_moe_fwd",
+    "save_attn_ssm_third_moe_fwd",
+    "save_attn_ssm_five_twelfths_moe_fwd",
     "save_attn_ssm_half_moe_fwd",
+    "save_attn_ssm_half_moe_half_wy_fwd",
+    "save_attn_ssm_half_moe_wy_fwd",
+    "save_attn_ssm_60pct_moe_fwd",
+    "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+    "save_attn_ssm_60pct_moe_half_wy_fwd",
+    "save_attn_ssm_60pct_moe_wy_fwd",
+    "save_attn_ssm_65pct_moe_fwd",
+    "save_attn_ssm_two_thirds_moe_fwd",
+    "save_attn_ssm_70pct_moe_fwd",
+    "save_attn_ssm_three_quarters_moe_fwd",
     "save_attn_ssm_most_moe_fwd",
+    "save_attn_ssm_90pct_moe_fwd",
+    "save_attn_ssm_near_all_moe_fwd",
     "save_attn_ssm_moe_fwd",
+    "save_attn_ssm_moe_half_dispatch_fwd",
+    "save_attn_ssm_moe_dispatch_fwd",
     "save_attn_ssm_moe_half_wy_fwd",
+    "save_attn_ssm_moe_two_thirds_wy_fwd",
+    "save_attn_ssm_moe_70pct_wy_fwd",
+    "save_attn_ssm_moe_three_quarters_wy_fwd",
+    "save_attn_ssm_moe_80pct_wy_fwd",
+    "save_attn_ssm_moe_90pct_wy_fwd",
     "save_attn_ssm_moe_wy_fwd",
     "save_attn_ssm_moe_proj_fwd",
     "save_attn_ssm_inproj_moe_fwd",

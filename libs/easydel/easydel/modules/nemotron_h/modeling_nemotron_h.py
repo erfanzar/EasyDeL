@@ -73,6 +73,7 @@ from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
 from easydel.infra.utils import (
     _save_attn_proj_fwd_policy,
+    _save_moe_dispatch_fwd_policy,
     _save_moe_up_down_fwd_policy,
     _save_moe_up_fwd_policy,
     _save_moe_up_proj_fwd_policy,
@@ -970,6 +971,84 @@ class _NemotronHRematAttnProjFwdBlock(NemotronHBlock):
         )
 
 
+def _save_moe_up_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save routed MoE up-projection GMM outputs plus EP dispatch ``all_to_all`` activations."""
+    return _save_moe_up_fwd_policy(prim, *avals, **params) or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+
+
+def _save_moe_up_proj_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save routed + shared MoE up-projection outputs plus EP dispatch ``all_to_all`` activations."""
+    return _save_moe_up_proj_fwd_policy(prim, *avals, **params) or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+
+
+class _NemotronHRematMoeDispatchFwdBlock(NemotronHBlock):
+    """MoE :class:`NemotronHBlock` specialization saving routed up-proj GMM and EP dispatch outputs."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under routed MoE up + EP dispatch remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
+class _NemotronHRematMoeUpProjDispatchFwdBlock(NemotronHBlock):
+    """MoE :class:`NemotronHBlock` specialization saving routed + shared up-proj and EP dispatch outputs."""
+
+    def forward(
+        self,
+        hidden_states: Array,
+        mask_info: MaskInfo | None,
+        position_ids: Array,
+        mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
+        cache_view: (
+            TransformerCacheView
+            | RaggedPagesCacheView
+            | UnifiedAttentionCacheView
+            | RecurrentCacheView
+            | HybridCacheView
+            | None
+        ) = None,
+        cache_metadata: TransformerMetadata | RaggedPagesMetadata | OperationsMetadata | None = None,
+        output_attentions: bool = False,
+        output_router_logits: bool = False,
+    ) -> DecoderLayerOutput:
+        """Delegate to :meth:`NemotronHBlock._forward_impl` under full MoE up-proj + EP dispatch remat."""
+        return self._forward_impl(
+            hidden_states=hidden_states,
+            mask_info=mask_info,
+            position_ids=position_ids,
+            mode=mode,
+            cache_view=cache_view,
+            cache_metadata=cache_metadata,
+            output_attentions=output_attentions,
+            output_router_logits=output_router_logits,
+        )
+
+
 class _NemotronHRematMoeUpProjFwdBlock(NemotronHBlock):
     """MoE :class:`NemotronHBlock` specialization saving routed and shared-expert up projections."""
 
@@ -1221,17 +1300,50 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
         gc_policy = config.gradient_checkpointing
         gc_policy_name = gc_policy.value if hasattr(gc_policy, "value") else gc_policy
         remat_ssm_inproj_block = None
+        remat_moe_quarter_block = None
+        remat_moe_third_block = None
+        remat_moe_five_twelfths_block = None
         remat_moe_half_block = None
+        remat_moe_60pct_block = None
+        remat_moe_65pct_block = None
+        remat_moe_two_thirds_block = None
+        remat_moe_70pct_block = None
+        remat_moe_three_quarters_block = None
         remat_moe_most_block = None
+        remat_moe_90pct_block = None
+        remat_moe_near_all_block = None
         remat_moe_up_down_block = None
+        remat_moe_half_dispatch_block = None
         if gc_policy_name in (
             "save_attn_fwd",
             "save_attn_moe_fwd",
             "save_attn_ssm_fwd",
+            "save_attn_ssm_quarter_moe_fwd",
+            "save_attn_ssm_third_moe_fwd",
+            "save_attn_ssm_five_twelfths_moe_fwd",
             "save_attn_ssm_half_moe_fwd",
+            "save_attn_ssm_half_moe_half_wy_fwd",
+            "save_attn_ssm_half_moe_wy_fwd",
+            "save_attn_ssm_60pct_moe_fwd",
+            "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+            "save_attn_ssm_60pct_moe_half_wy_fwd",
+            "save_attn_ssm_60pct_moe_wy_fwd",
+            "save_attn_ssm_65pct_moe_fwd",
+            "save_attn_ssm_two_thirds_moe_fwd",
+            "save_attn_ssm_70pct_moe_fwd",
+            "save_attn_ssm_three_quarters_moe_fwd",
             "save_attn_ssm_most_moe_fwd",
+            "save_attn_ssm_90pct_moe_fwd",
+            "save_attn_ssm_near_all_moe_fwd",
             "save_attn_ssm_moe_fwd",
+            "save_attn_ssm_moe_half_dispatch_fwd",
+            "save_attn_ssm_moe_dispatch_fwd",
             "save_attn_ssm_moe_half_wy_fwd",
+            "save_attn_ssm_moe_two_thirds_wy_fwd",
+            "save_attn_ssm_moe_70pct_wy_fwd",
+            "save_attn_ssm_moe_three_quarters_wy_fwd",
+            "save_attn_ssm_moe_80pct_wy_fwd",
+            "save_attn_ssm_moe_90pct_wy_fwd",
             "save_attn_ssm_moe_wy_fwd",
             "save_attn_ssm_moe_proj_fwd",
             "save_attn_ssm_inproj_moe_fwd",
@@ -1261,10 +1373,32 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                 remat_ssm_block = auto_remat(_NemotronHRematSsmFullFwdBlock, policy=_save_ssm_full_fwd_policy)
             elif gc_policy_name in (
                 "save_attn_ssm_fwd",
+                "save_attn_ssm_quarter_moe_fwd",
+                "save_attn_ssm_third_moe_fwd",
+                "save_attn_ssm_five_twelfths_moe_fwd",
                 "save_attn_ssm_half_moe_fwd",
+                "save_attn_ssm_half_moe_half_wy_fwd",
+                "save_attn_ssm_half_moe_wy_fwd",
+                "save_attn_ssm_60pct_moe_fwd",
+                "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+                "save_attn_ssm_60pct_moe_half_wy_fwd",
+                "save_attn_ssm_60pct_moe_wy_fwd",
+                "save_attn_ssm_65pct_moe_fwd",
+                "save_attn_ssm_two_thirds_moe_fwd",
+                "save_attn_ssm_70pct_moe_fwd",
+                "save_attn_ssm_three_quarters_moe_fwd",
                 "save_attn_ssm_most_moe_fwd",
+                "save_attn_ssm_90pct_moe_fwd",
+                "save_attn_ssm_near_all_moe_fwd",
                 "save_attn_ssm_moe_fwd",
+                "save_attn_ssm_moe_half_dispatch_fwd",
+                "save_attn_ssm_moe_dispatch_fwd",
                 "save_attn_ssm_moe_half_wy_fwd",
+                "save_attn_ssm_moe_two_thirds_wy_fwd",
+                "save_attn_ssm_moe_70pct_wy_fwd",
+                "save_attn_ssm_moe_three_quarters_wy_fwd",
+                "save_attn_ssm_moe_80pct_wy_fwd",
+                "save_attn_ssm_moe_90pct_wy_fwd",
                 "save_attn_ssm_moe_wy_fwd",
                 "save_attn_ssm_moe_proj_fwd",
                 "save_attn_ssm_inproj_moe_fwd",
@@ -1278,35 +1412,114 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                     _NemotronHRematSsmInProjFwdBlock,
                     policy=_save_ssm_inproj_fwd_policy,
                 )
-            if gc_policy_name in (
+            if gc_policy_name == "save_attn_ssm_full_moe_fwd":
+                remat_moe_block = auto_remat(
+                    _NemotronHRematMoeUpProjDispatchFwdBlock,
+                    policy=_save_moe_up_proj_dispatch_fwd_policy,
+                )
+            elif gc_policy_name in (
                 "save_attn_ssm_moe_proj_fwd",
                 "save_attn_ssm_conv_moe_fwd",
-                "save_attn_ssm_full_moe_fwd",
             ):
                 remat_moe_block = auto_remat(_NemotronHRematMoeUpProjFwdBlock, policy=_save_moe_up_proj_fwd_policy)
+            elif gc_policy_name == "save_attn_ssm_moe_dispatch_fwd":
+                remat_moe_block = auto_remat(
+                    _NemotronHRematMoeDispatchFwdBlock,
+                    policy=_save_moe_up_dispatch_fwd_policy,
+                )
             elif gc_policy_name in (
                 "save_attn_moe_fwd",
                 "save_attn_ssm_moe_fwd",
+                "save_attn_ssm_moe_half_dispatch_fwd",
                 "save_attn_ssm_moe_half_wy_fwd",
+                "save_attn_ssm_moe_two_thirds_wy_fwd",
+                "save_attn_ssm_moe_70pct_wy_fwd",
+                "save_attn_ssm_moe_three_quarters_wy_fwd",
+                "save_attn_ssm_moe_80pct_wy_fwd",
+                "save_attn_ssm_moe_90pct_wy_fwd",
                 "save_attn_ssm_moe_wy_fwd",
                 "save_attn_ssm_inproj_moe_fwd",
                 "save_attn_ssm_moe_down_fwd",
             ):
                 remat_moe_block = auto_remat(_NemotronHRematMoeUpFwdBlock, policy=_save_moe_up_fwd_policy)
-                if gc_policy_name == "save_attn_ssm_moe_down_fwd":
+                if gc_policy_name == "save_attn_ssm_moe_half_dispatch_fwd":
+                    remat_moe_half_dispatch_block = auto_remat(
+                        _NemotronHRematMoeDispatchFwdBlock,
+                        policy=_save_moe_up_dispatch_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_moe_down_fwd":
                     remat_moe_up_down_block = auto_remat(
                         _NemotronHRematMoeUpDownFwdBlock,
                         policy=_save_moe_up_down_fwd_policy,
                     )
             else:
                 remat_moe_block = remat_nothing_block
-                if gc_policy_name == "save_attn_ssm_half_moe_fwd":
+                if gc_policy_name == "save_attn_ssm_quarter_moe_fwd":
+                    remat_moe_quarter_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_third_moe_fwd":
+                    remat_moe_third_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_five_twelfths_moe_fwd":
+                    remat_moe_five_twelfths_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name in (
+                    "save_attn_ssm_half_moe_fwd",
+                    "save_attn_ssm_half_moe_half_wy_fwd",
+                    "save_attn_ssm_half_moe_wy_fwd",
+                ):
                     remat_moe_half_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name in (
+                    "save_attn_ssm_60pct_moe_fwd",
+                    "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+                    "save_attn_ssm_60pct_moe_half_wy_fwd",
+                    "save_attn_ssm_60pct_moe_wy_fwd",
+                ):
+                    remat_moe_60pct_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_65pct_moe_fwd":
+                    remat_moe_65pct_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_two_thirds_moe_fwd":
+                    remat_moe_two_thirds_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_70pct_moe_fwd":
+                    remat_moe_70pct_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_three_quarters_moe_fwd":
+                    remat_moe_three_quarters_block = auto_remat(
                         _NemotronHRematMoeUpFwdBlock,
                         policy=_save_moe_up_fwd_policy,
                     )
                 elif gc_policy_name == "save_attn_ssm_most_moe_fwd":
                     remat_moe_most_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_90pct_moe_fwd":
+                    remat_moe_90pct_block = auto_remat(
+                        _NemotronHRematMoeUpFwdBlock,
+                        policy=_save_moe_up_fwd_policy,
+                    )
+                elif gc_policy_name == "save_attn_ssm_near_all_moe_fwd":
+                    remat_moe_near_all_block = auto_remat(
                         _NemotronHRematMoeUpFwdBlock,
                         policy=_save_moe_up_fwd_policy,
                     )
@@ -1343,15 +1556,49 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                     block_cls = remat_ssm_inproj_block
                 mamba_ordinal += 1
             elif block_type == "moe":
+                # 6 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 4 == 0).
+                if remat_moe_quarter_block is not None and (moe_ordinal % 4) == 0:
+                    block_cls = remat_moe_quarter_block
+                # 8 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 3 == 0).
+                elif remat_moe_third_block is not None and (moe_ordinal % 3) == 0:
+                    block_cls = remat_moe_third_block
+                # 10 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 2}).
+                elif remat_moe_five_twelfths_block is not None and (moe_ordinal % 5) in (0, 2):
+                    block_cls = remat_moe_five_twelfths_block
                 # 14 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 2, 3})
                 # = +40.9 GiB over save_attn_ssm_fwd -> ~231 / 251.6 GiB under streaming ZeRO-2.
-                if remat_moe_half_block is not None and (moe_ordinal % 5) in (0, 2, 3):
+                elif remat_moe_half_block is not None and (moe_ordinal % 5) in (0, 2, 3):
                     block_cls = remat_moe_half_block
+                # 14 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 2, 4}).
+                elif remat_moe_60pct_block is not None and (moe_ordinal % 5) in (0, 2, 4):
+                    block_cls = remat_moe_60pct_block
+                # 15 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 20 not in {0, 3, 6, 9, 12, 15, 18}).
+                elif remat_moe_65pct_block is not None and (moe_ordinal % 20) not in (0, 3, 6, 9, 12, 15, 18):
+                    block_cls = remat_moe_65pct_block
+                # 15 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 3 != 0).
+                elif remat_moe_two_thirds_block is not None and (moe_ordinal % 3) != 0:
+                    block_cls = remat_moe_two_thirds_block
+                # 16 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 10 not in {0, 3, 7}).
+                elif remat_moe_70pct_block is not None and (moe_ordinal % 10) not in (0, 3, 7):
+                    block_cls = remat_moe_70pct_block
+                # 17 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 4 != 0).
+                elif remat_moe_three_quarters_block is not None and (moe_ordinal % 4) != 0:
+                    block_cls = remat_moe_three_quarters_block
                 # 19 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 != 4; skips 4, 9, 14, 19)
                 # saves 5 more MoE layers (~60-75 ms/mb) while keeping ~5-8 GiB headroom for
                 # 1-layer-pipelined ZeRO-2 RS on 251.6 GiB B300.
                 elif remat_moe_most_block is not None and (moe_ordinal % 5) != 4:
                     block_cls = remat_moe_most_block
+                # 21 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 12 != 0; skips 0, 12)
+                # -> ~161.5 GiB temp vs 165.0 GiB free (+3.5 GiB margin on B300 ZeRO-2).
+                elif remat_moe_90pct_block is not None and (moe_ordinal % 12) != 0:
+                    block_cls = remat_moe_90pct_block
+                # 22 of 23 MoE layers on 52L Nemotron-3.5 (ordinals >= 1; skips 0)
+                # -> ~163.9 GiB temp vs 165.0 GiB free (+1.1 GiB margin on B300 ZeRO-2).
+                elif remat_moe_near_all_block is not None and moe_ordinal >= 1:
+                    block_cls = remat_moe_near_all_block
+                elif remat_moe_half_dispatch_block is not None and (moe_ordinal % 2) == 0:
+                    block_cls = remat_moe_half_dispatch_block
                 # 9 of 23 MoE layers on 52L Nemotron-3.5 (ordinals % 5 in {0, 3})
                 # = +35.44 GiB plus +6.75 GiB for 6x attn_qkv -> ~243.0 / 251.6 GiB on B300 @ 131K.
                 elif remat_moe_up_down_block is not None and (moe_ordinal % 5) in (0, 3):

@@ -127,6 +127,7 @@ from easydel.layers.linear_attention import (
     packed_depthwise_causal_conv,
 )
 from easydel.layers.norms import lowfloats
+from easydel.layers.residual import can_defer_gated_inject
 from easydel.layers.rotary import compute_basic_frequencies
 from easydel.modules._base import (
     BaseCausalLMModule,
@@ -299,6 +300,7 @@ class Qwen4ExpDecoderOutput(DecoderLayerOutput):
     """Decoder output carrying the main layer's unscaled indexer KL."""
 
     indexer_aux_loss: Array | None = None
+    pending_inject: tuple[Array, Array, Array] | None = None
 
 
 class Qwen4ExpAttention(Qwen3NextFullAttention):
@@ -988,7 +990,7 @@ class Qwen4ExpDecoderLayer(spx.Module):
 
     def forward(
         self,
-        hidden_states: Float[Array, "batch seq hc*hidden"],
+        hidden_states: Float[Array, "batch seq hc*hidden"] | None,
         mask_info: MaskInfo | None,
         position_ids: Int[Array, "batch seq"],
         mode: common_types.RUNTIME_MODE_TYPES,  # type: ignore
@@ -1002,10 +1004,15 @@ class Qwen4ExpDecoderLayer(spx.Module):
         segment_ids: Int[Array, "batch seq"] | None = None,
         packed_ple_token_map: tuple[Array, Array, Array] | None = None,
         single_token_slot_maps: tuple[Array, Array] | None = None,
+        pending_inject: tuple[Array, Array, Array] | None = None,
+        defer_inject: bool = False,
     ) -> DecoderLayerOutput:
         """Run the block over the residual streams."""
         new_cache_view = cache_view
         if self.ple is not None:
+            if hidden_states is None and pending_inject is not None:
+                hidden_states = inject_streams(*pending_inject)
+                pending_inject = None
             meta = getattr(cache_metadata, "ragged", None) or cache_metadata
             packed_qsl = (
                 getattr(meta, "query_start_loc", None) if isinstance(cache_view, Qwen4ExpOperationsLinearView) else None
@@ -1106,7 +1113,10 @@ class Qwen4ExpDecoderLayer(spx.Module):
                     ple_conv_state=new_ple_conv,
                 )
 
-        mixed, hyper_input, injection = self.attn_hyper_connection(hidden_states)
+        if pending_inject is not None:
+            mixed, hyper_input, injection = self.attn_hyper_connection.inject_and_forward(*pending_inject)
+        else:
+            mixed, hyper_input, injection = self.attn_hyper_connection(hidden_states)
         if self.is_full_attention:
             attn_outputs = self.self_attn(
                 mixed,
@@ -1127,23 +1137,35 @@ class Qwen4ExpDecoderLayer(spx.Module):
                 single_token_slot_maps=single_token_slot_maps,
             )
         new_cache_view = attn_outputs.cache_view
-        hidden_states = inject_streams(hyper_input, attn_outputs.attention_output, injection)
-
-        mixed, hyper_input, injection = self.mlp_hyper_connection(hidden_states)
+        mixed, hyper_input, injection = self.mlp_hyper_connection.inject_and_forward(
+            hyper_input, attn_outputs.attention_output, injection
+        )
         mlp_output, router_logits = self.mlp(
             mixed,
-            post_write_gate=self.mlp_hyper_connection.fused_post_write_gate(
-                hyper_input, injection, mesh=self.config.mesh
+            post_write_gate=(
+                None
+                if defer_inject
+                else self.mlp_hyper_connection.fused_post_write_gate(hyper_input, injection, mesh=self.config.mesh)
             ),
         )
-        hidden_states = inject_streams(hyper_input, mlp_output, injection)
+        if defer_inject:
+            hidden_states_out = None
+            pending_out = (
+                checkpoint_name(hyper_input, "layer_output"),
+                checkpoint_name(mlp_output, "layer_output"),
+                checkpoint_name(injection, "layer_output"),
+            )
+        else:
+            hidden_states_out = checkpoint_name(inject_streams(hyper_input, mlp_output, injection), "layer_output")
+            pending_out = None
 
         return Qwen4ExpDecoderOutput(
-            hidden_states=checkpoint_name(hidden_states, "layer_output"),
+            hidden_states=hidden_states_out,
             attention_weight=attn_outputs.attention_weight if output_attentions else None,
             router_logits=router_logits if output_router_logits else None,
             cache_view=new_cache_view,
             indexer_aux_loss=getattr(attn_outputs, "indexer_aux_loss", None),
+            pending_inject=pending_out,
         )
 
 
@@ -1220,8 +1242,9 @@ class Qwen4ExpMTPLayer(spx.Module):
         attn_outputs = self.self_attn(
             mixed, mask_info, position_ids, mode, cache_view, cache_metadata, False, frequencies
         )
-        hidden_states = inject_streams(hyper_input, attn_outputs.attention_output, injection)
-        mixed, hyper_input, injection = self.mlp_hyper_connection(hidden_states)
+        mixed, hyper_input, injection = self.mlp_hyper_connection.inject_and_forward(
+            hyper_input, attn_outputs.attention_output, injection
+        )
         mlp_output, _router = self.mlp(
             mixed,
             post_write_gate=self.mlp_hyper_connection.fused_post_write_gate(
@@ -1786,14 +1809,29 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
             seq_len=int(sequence_length),
         )
 
+        num_layers = len(self.layers)
+        pp_stages = self._pipeline_stage_count()
+        base_can_defer = can_defer_gated_inject(
+            hidden_states,
+            hc_count=self.config.hc_count,
+            output_hidden_states=output_hidden_states,
+        )
+        pending_inject: tuple[Array, Array, Array] | None = None
         new_views: list = []
         indexer_aux_loss = None
         for idx, layer in enumerate(self.layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
+            next_has_ple = (idx + 1 < num_layers) and (self.layers[idx + 1].ple is not None)
+            is_stage_boundary = (
+                pp_stages > 1
+                and (idx + 1 < num_layers)
+                and (self._pipeline_logical_stage(idx, num_layers) != self._pipeline_logical_stage(idx + 1, num_layers))
+            )
+            defer_inject = base_can_defer and (not next_has_ple) and (not is_stage_boundary)
             with self._layer_stage_context(idx, layers=self.layers):
                 layer_outputs = layer(
-                    hidden_states=hidden_states,
+                    hidden_states=None if pending_inject is not None else hidden_states,
                     mask_info=mask_info,
                     position_ids=mrope_rows,
                     mode=mode,
@@ -1807,8 +1845,12 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
                     segment_ids=ple_segment_ids,
                     packed_ple_token_map=packed_ple_token_map,
                     single_token_slot_maps=single_token_slot_maps,
+                    pending_inject=pending_inject,
+                    defer_inject=defer_inject,
                 )
-            hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
+            pending_inject = layer_outputs.pending_inject
+            if pending_inject is None:
+                hidden_states = self._mark_layer_stage_boundary(layer_outputs.hidden_states, idx, layers=self.layers)
             if output_attentions:
                 # Preserve one slot per decoder layer. Linear-attention layers
                 # do not materialize an O(S^2) matrix and therefore report None.
@@ -1824,7 +1866,13 @@ class Qwen4ExpTextModel(_Qwen4ExpOperationsCacheMixin, EasyDeLBaseModule):
         if views is not None and any(v is not None for v in views):
             past_key_values = past_key_values.replace(views=new_views)
 
-        collapsed = self.hyper_connection_mixer(hidden_states)
+        if pending_inject is not None:
+            collapsed, hidden_states = self.hyper_connection_mixer.inject_and_forward(
+                *pending_inject,
+                return_updated=True,
+            )
+        else:
+            collapsed = self.hyper_connection_mixer(hidden_states)
         collapsed = checkpoint_name(collapsed, "model_output")
         if output_hidden_states:
             all_hidden_states += (collapsed,)

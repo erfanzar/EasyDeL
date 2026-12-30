@@ -47,7 +47,12 @@ from easydel.operations.requirements import CacheType, ExecutionMode
 from easydel.utils import is_inference_mode
 
 from ..layouts import build_fused_qkv_projection
-from ..linears import ColumnParallelLinear, RowParallelLinear
+from ..linears import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
+)
 from ..norms._norms import RMSNorm
 from ..rotary import apply_mla_rope, yarn_get_mscale
 from ._flexible import AttentionMechanisms, AttentionModule, FlexibleAttentionModule, get_optimal_config
@@ -1354,8 +1359,22 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
         """Multi-head Latent Attention forward path (standard and weight-absorbed ragged)."""
         del alibi
         bsz, q_len, _ = hidden_states.shape
+        use_mla_ragged = isinstance(cache_view, MLARaggedPagesCacheView)
         if not self.use_mla_lora:
-            q = checkpoint_name(self.mla_q_proj(hidden_states), name="attn_query")
+            if cache_view is None and can_fuse_column_linears(
+                (self.mla_q_proj, self.mla_kv_a_proj_with_mqa),
+                hidden_states,
+                config=self.config,
+            ):
+                q_raw, compressed_kv_full = fused_column_projections_and_split(
+                    (self.mla_q_proj, self.mla_kv_a_proj_with_mqa),
+                    hidden_states,
+                    checkpoint_tag=None,
+                )
+                q = checkpoint_name(q_raw, name="attn_query")
+            else:
+                q = checkpoint_name(self.mla_q_proj(hidden_states), name="attn_query")
+                compressed_kv_full = self.mla_kv_a_proj_with_mqa(hidden_states)
         else:
             q = checkpoint_name(
                 self.mla_q_b_proj(
@@ -1363,38 +1382,31 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
                 ),
                 name="attn_query",
             )
-        q = q.reshape(bsz, q_len, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
-        q_nope, q_pe = q[..., : self.qk_nope_head_dim], q[..., self.qk_nope_head_dim :]
+            compressed_kv_full = self.mla_kv_a_proj_with_mqa(hidden_states)
 
-        compressed_kv = self.mla_kv_a_proj_with_mqa(hidden_states)
-        k_pe = (
-            compressed_kv[..., self.kv_lora_rank :].reshape(bsz, q_len, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
-        )
-        compressed_kv = compressed_kv[..., : self.kv_lora_rank]
-
-        use_mla_ragged = isinstance(cache_view, MLARaggedPagesCacheView)
-        if not use_mla_ragged:
-            kv = (
-                self.mla_kv_b_proj(self.mla_kv_a_layernorm(compressed_kv))
-                .reshape(bsz, q_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
-                .transpose(0, 2, 1, 3)
-            )
-            k_nope = kv[..., : self.qk_nope_head_dim]
-            value_states = kv[..., self.qk_nope_head_dim : self.qk_nope_head_dim + self.v_head_dim]
-        else:
-            compressed_kv = self.mla_kv_a_layernorm(compressed_kv)
-            k_nope = value_states = None
-
-        if frequencies is not None:
-            q_pe, k_pe = apply_mla_rope(
-                q_pe, k_pe, frequencies, position_ids, interleave=bool(getattr(self.config, "rope_interleave", False))
-            )
-        q_nope, q_pe = self._postprocess_mla_queries(q_nope, q_pe, position_ids)
         causal_for_kernel, sliding_window_for_kernel = _resolve_kernel_mask_flags(
             mask_info, self.causal, self.sliding_window
         )
 
         if use_mla_ragged:
+            q = q.reshape(bsz, q_len, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
+            q_nope, q_pe = q[..., : self.qk_nope_head_dim], q[..., self.qk_nope_head_dim :]
+            k_pe = (
+                compressed_kv_full[..., self.kv_lora_rank :]
+                .reshape(bsz, q_len, 1, self.qk_rope_head_dim)
+                .transpose(0, 2, 1, 3)
+            )
+            compressed_kv = self.mla_kv_a_layernorm(compressed_kv_full[..., : self.kv_lora_rank])
+            if frequencies is not None:
+                q_pe, k_pe = apply_mla_rope(
+                    q_pe,
+                    k_pe,
+                    frequencies,
+                    position_ids,
+                    interleave=bool(getattr(self.config, "rope_interleave", False)),
+                )
+            q_nope, q_pe = self._postprocess_mla_queries(q_nope, q_pe, position_ids)
+
             kv_b_weight = self.mla_kv_b_proj.weight.value.reshape(
                 self.kv_lora_rank, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
             )
@@ -1454,14 +1466,49 @@ class UnifiedAttention(AttentionModule, Generic[Cfg]):
             ).astype(attn_out.dtype)
             attn_output = attn_out.reshape(bsz, q_len, -1)
         else:
-            query_states = jnp.zeros((bsz, self.num_heads, q_len, self.q_head_dim), q_pe.dtype)
-            query_states = query_states.at[..., : self.qk_nope_head_dim].set(q_nope)
-            query_states = query_states.at[..., self.qk_nope_head_dim :].set(q_pe).transpose(0, 2, 1, 3)
+            # Stay in [B, S, H, D] layout end-to-end: avoid round-trip [B, H, S, D]
+            # transposes on q_nope / k_nope / value_states and eliminate the four
+            # zeros().at[...].set(...) scatters (and their backward gather/pad ops).
+            q_bshd = q.reshape(bsz, q_len, self.num_heads, self.q_head_dim)
+            k_pe_bshd = compressed_kv_full[..., self.kv_lora_rank :].reshape(bsz, q_len, 1, self.qk_rope_head_dim)
+            compressed_kv = compressed_kv_full[..., : self.kv_lora_rank]
+            kv_bshd = self.mla_kv_b_proj(self.mla_kv_a_layernorm(compressed_kv)).reshape(
+                bsz, q_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
+            )
+            k_nope_bshd = kv_bshd[..., : self.qk_nope_head_dim]
+            value_states = kv_bshd[..., self.qk_nope_head_dim : self.qk_nope_head_dim + self.v_head_dim]
 
-            key_states = jnp.zeros((bsz, self.num_heads, q_len, self.q_head_dim), k_pe.dtype)
-            key_states = key_states.at[..., : self.qk_nope_head_dim].set(k_nope)
-            key_states = key_states.at[..., self.qk_nope_head_dim :].set(k_pe).transpose(0, 2, 1, 3)
-            value_states = value_states.transpose(0, 2, 1, 3)
+            has_custom_q_post = type(self)._postprocess_mla_queries is not UnifiedAttention._postprocess_mla_queries
+            if frequencies is None and not has_custom_q_post:
+                query_states = q_bshd
+                k_pe_out = k_pe_bshd
+            else:
+                q_nope_bshd = q_bshd[..., : self.qk_nope_head_dim]
+                q_pe_bhsd = q_bshd[..., self.qk_nope_head_dim :].transpose(0, 2, 1, 3)
+                k_pe_bhsd = k_pe_bshd.transpose(0, 2, 1, 3)
+                if frequencies is not None:
+                    q_pe_bhsd, k_pe_bhsd = apply_mla_rope(
+                        q_pe_bhsd,
+                        k_pe_bhsd,
+                        frequencies,
+                        position_ids,
+                        interleave=bool(getattr(self.config, "rope_interleave", False)),
+                    )
+                if has_custom_q_post:
+                    q_nope_bhsd, q_pe_bhsd = self._postprocess_mla_queries(
+                        q_nope_bshd.transpose(0, 2, 1, 3), q_pe_bhsd, position_ids
+                    )
+                    q_nope_bshd = q_nope_bhsd.transpose(0, 2, 1, 3)
+                q_pe_out = q_pe_bhsd.transpose(0, 2, 1, 3)
+                k_pe_out = k_pe_bhsd.transpose(0, 2, 1, 3)
+                if q_nope_bshd.dtype != q_pe_out.dtype:
+                    q_nope_bshd = q_nope_bshd.astype(q_pe_out.dtype)
+                query_states = jnp.concatenate([q_nope_bshd, q_pe_out], axis=-1)
+
+            if k_nope_bshd.dtype != k_pe_out.dtype:
+                k_nope_bshd = k_nope_bshd.astype(k_pe_out.dtype)
+            k_pe_expanded = jnp.broadcast_to(k_pe_out, (bsz, q_len, self.num_heads, self.qk_rope_head_dim))
+            key_states = jnp.concatenate([k_nope_bshd, k_pe_expanded], axis=-1)
 
             key_states, value_states, mask_info, init_attention_bias, cache_view, cache_metadata = self.concatenate(
                 query=query_states,

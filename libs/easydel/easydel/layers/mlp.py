@@ -48,6 +48,7 @@ re-replicated and the output keeps the input's row sharding.
 
 from __future__ import annotations
 
+import functools
 import math
 import typing as tp
 
@@ -135,7 +136,7 @@ def moe_gated_expert_forward(
 #: ``custom_vjp`` that pins its own residuals, so these policies would
 #: silently lose effect on the MLP - training falls back to the unfused
 #: composition when one is active (inference is unaffected).
-_NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
+_LEGACY_NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
     str(policy)
     for policy in (
         EasyDeLGradientCheckPointers.SAVE_ANYTHING_EXCEPT_THESE_NAMES,
@@ -148,14 +149,16 @@ _NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
         EasyDeLGradientCheckPointers.ATTN_LMHEAD_NOTSAVEABLE,
         EasyDeLGradientCheckPointers.MLP_LMHEAD_NOTSAVEABLE,
         EasyDeLGradientCheckPointers.SAVE_FROM_BOTH_POLICIES,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_FWD,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_FWD,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_FWD,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_PROJ_FWD,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_INPROJ_MOE_FWD,
-        EasyDeLGradientCheckPointers.SAVE_ATTN_SSM_MOE_DOWN_FWD,
     )
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _name_based_remat_policies() -> frozenset[str]:
+    """Return all name-based remat policies, including every selective-fwd preset."""
+    from easydel.infra.utils import SELECTIVE_FWD_REMAT_POLICIES
+
+    return _LEGACY_NAME_BASED_REMAT_POLICIES | frozenset(str(policy) for policy in SELECTIVE_FWD_REMAT_POLICIES)
 
 
 def _uses_name_based_remat(config: EasyDeLBaseConfig) -> bool:
@@ -163,7 +166,7 @@ def _uses_name_based_remat(config: EasyDeLBaseConfig) -> bool:
     policy = getattr(config, "gradient_checkpointing", None)
     if policy is None:
         return False
-    return str(policy) in _NAME_BASED_REMAT_POLICIES
+    return str(policy) in _name_based_remat_policies()
 
 
 #: HF ``hidden_act`` names the ejkernel fused kernels support, mapped to the

@@ -34,11 +34,13 @@ import numpy as np
 from eformer.loggings import get_logger
 from jax import lax
 from jax import numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float, Int
 from spectrax import common_types
 
 from easydel.infra.sharding import MeshLike, RuntimeShardingResolver, coerce_runtime_sharding_resolver
 from easydel.utils.helpers import check_bool_flag
+from easydel.utils.inference_mode import is_inference_mode
 
 from ._expert_stats import maybe_record_group_sizes
 
@@ -426,6 +428,45 @@ def _moe_row_gather_kernels():
     )
 
 
+def _moe_row_scatter_kernel():
+    """The registered ``moe_row_scatter`` operation (Blackwell SM100 CuTe DSL / XLA)."""
+    from easydel.operations import resolve_operation
+
+    return resolve_operation("moe_row_scatter")
+
+
+def _can_use_row_scatter(
+    x: jax.Array,
+    k: int,
+    num_out_rows: int,
+    out_dtype: jnp.dtype,
+    *,
+    scale: jax.Array | None = None,
+    dot_with: jax.Array | None = None,
+    skip_negative: bool = False,
+    valid_out_mask: jax.Array | None = None,
+) -> bool:
+    """Return whether Blackwell SM100 ``moe_row_scatter`` can accelerate this dispatch/combine-bwd call."""
+    if jax.default_backend() not in ("gpu", "cuda"):
+        return False
+    from ejkernel.modules import row_scatter_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+    dst_spec = jax.ShapeDtypeStruct((int(x.shape[0]), int(k)), jnp.int32)
+    return (
+        row_scatter_unsupported_reason(
+            x,
+            dst_spec,
+            int(num_out_rows),
+            scale,
+            dot_with,
+            out_dtype,
+            skip_negative=skip_negative,
+            valid_out_mask=valid_out_mask,
+        )
+        is None
+    )
+
+
 def _moe_row_gather_quantized_kernel():
     """The registered ``moe_row_gather_quantized`` operation (int8 code rows + f32 row scales; XLA fallback)."""
     from easydel.operations import resolve_operation
@@ -766,6 +807,12 @@ def _kernel_repeat_sort(
     repeats: int,
     use_xla_gather: bool,
 ):
+    if not use_xla_gather:
+        tokens = int(inputs.shape[0])
+        num_out_rows = int(inverse_indices.shape[0])
+        if _can_use_row_scatter(inputs, repeats, num_out_rows, inputs.dtype):
+            scatter = _moe_row_scatter_kernel()
+            return scatter(inputs, inverse_indices.reshape(tokens, repeats), num_out_rows)[0]
     rows = jax.lax.div(sort_indices, jnp.asarray(repeats, dtype=sort_indices.dtype))
     if use_xla_gather:
         return jnp.take(inputs, rows, axis=0)
@@ -860,7 +907,30 @@ def _permute_by_key(key: jax.Array, values: jax.Array) -> jax.Array:
 def _kernel_unsort_combine_bwd(out_dtype, use_xla_gather, residuals, d_out):
     del out_dtype
     intermediate, weights, sort_indices, inverse_indices = residuals
-    k = weights.shape[1]
+    k = int(weights.shape[1])
+    if not use_xla_gather and _can_use_row_scatter(
+        d_out,
+        k,
+        int(intermediate.shape[0]),
+        intermediate.dtype,
+        scale=weights,
+        dot_with=intermediate,
+    ):
+        scatter = _moe_row_scatter_kernel()
+        d_intermediate, d_weights_f32 = scatter(
+            d_out,
+            inverse_indices.reshape(weights.shape),
+            int(intermediate.shape[0]),
+            scale=weights,
+            dot_with=intermediate,
+            out_dtype=intermediate.dtype,
+        )
+        return (
+            d_intermediate.astype(intermediate.dtype),
+            d_weights_f32.astype(weights.dtype),
+            _float0_zeros(sort_indices),
+            _float0_zeros(inverse_indices),
+        )
     rows = jax.lax.div(sort_indices, jnp.asarray(k, dtype=sort_indices.dtype))
     is_gpu = jax.default_backend() in ("gpu", "cuda")
     # weights.reshape(-1)[sort_indices], since sort_indices[inverse_indices[i]] == i.
@@ -1776,10 +1846,13 @@ def _bijective_masked_gather(
     """Gather rows along a masked partial bijection whose exact transpose is the inverse masked gather."""
     del bwd_idx, bwd_valid
     if use_kernel:
+        signed_idx_1d = jnp.where(fwd_valid, fwd_idx, jnp.asarray(-1, dtype=jnp.int32))
+        if jax.default_backend() in ("gpu", "cuda"):
+            gather, _ = _moe_row_gather_kernels()
+            return gather(src, signed_idx_1d, out_dtype=src.dtype, skip_negative=True)[0]
         _, gather_sum = _moe_row_gather_kernels()
-        signed_idx = jnp.where(fwd_valid, fwd_idx, jnp.asarray(-1, dtype=jnp.int32))[:, None]
         ones = jnp.ones((fwd_idx.shape[0], 1), dtype=jnp.float32)
-        return gather_sum(src, signed_idx, ones, src.dtype, skip_negative=True)
+        return gather_sum(src, signed_idx_1d[:, None], ones, src.dtype, skip_negative=True)
     gathered = jnp.take(src, fwd_idx, axis=0)
     return jnp.where(fwd_valid[:, None], gathered, jnp.zeros_like(gathered))
 
@@ -1804,6 +1877,68 @@ def _bijective_masked_gather_bwd(use_kernel, residuals, ct):
 _bijective_masked_gather.defvjp(_bijective_masked_gather_fwd, _bijective_masked_gather_bwd)
 
 
+def _can_use_masked_gather_kernel(
+    x: jax.Array,
+    fwd_rows: int,
+    bwd_rows: int,
+    row_gather_kernel: bool | None,
+) -> bool:
+    """Return whether ``_bijective_masked_gather`` can run the accelerator ``skip_negative`` kernel."""
+    if not (
+        (row_gather_kernel is None or row_gather_kernel)
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and x.ndim == 2
+    ):
+        return False
+    from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
+        row_gather_sum_unsupported_reason,
+        row_gather_unsupported_reason,
+    )
+
+    hidden = int(x.shape[1])
+    if jax.default_backend() in ("gpu", "cuda"):
+        fwd_ok = (
+            row_gather_unsupported_reason(
+                x,
+                jax.ShapeDtypeStruct((fwd_rows,), jnp.int32),
+                out_dtype=x.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        bwd_ok = (
+            row_gather_unsupported_reason(
+                jax.ShapeDtypeStruct((fwd_rows, hidden), x.dtype),
+                jax.ShapeDtypeStruct((bwd_rows,), jnp.int32),
+                out_dtype=x.dtype,
+                skip_negative=True,
+            )
+            is None
+        )
+        return fwd_ok and bwd_ok
+    fwd_ok = (
+        row_gather_sum_unsupported_reason(
+            x,
+            jax.ShapeDtypeStruct((fwd_rows, 1), jnp.int32),
+            jax.ShapeDtypeStruct((fwd_rows, 1), jnp.float32),
+            x.dtype,
+            skip_negative=True,
+        )
+        is None
+    )
+    bwd_ok = (
+        row_gather_sum_unsupported_reason(
+            jax.ShapeDtypeStruct((fwd_rows, hidden), x.dtype),
+            jax.ShapeDtypeStruct((bwd_rows, 1), jnp.int32),
+            jax.ShapeDtypeStruct((bwd_rows, 1), jnp.float32),
+            x.dtype,
+            skip_negative=True,
+        )
+        is None
+    )
+    return fwd_ok and bwd_ok
+
+
 def ep_all_to_all_pack(
     x: jax.Array,
     pack_src_idx: jax.Array,
@@ -1814,37 +1949,12 @@ def ep_all_to_all_pack(
     row_gather_kernel: bool | None = None,
 ) -> jax.Array:
     """Pack sorted local rows ``[local_rows, H]`` into fixed per-peer slots ``[ep * cap, H]`` with gather-only VJP."""
-    use_kernel = False
-    if (
-        (row_gather_kernel is None or row_gather_kernel)
-        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-        and x.ndim == 2
-    ):
-        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
-
-        n_slots = int(pack_src_idx.shape[0])
-        m_rows = int(x.shape[0])
-        fwd_ok = (
-            row_gather_sum_unsupported_reason(
-                x,
-                jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
-                jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
-                x.dtype,
-                skip_negative=True,
-            )
-            is None
-        )
-        bwd_ok = (
-            row_gather_sum_unsupported_reason(
-                jax.ShapeDtypeStruct((n_slots, x.shape[1]), x.dtype),
-                jax.ShapeDtypeStruct((m_rows, 1), jnp.int32),
-                jax.ShapeDtypeStruct((m_rows, 1), jnp.float32),
-                x.dtype,
-                skip_negative=True,
-            )
-            is None
-        )
-        use_kernel = fwd_ok and bwd_ok
+    use_kernel = _can_use_masked_gather_kernel(
+        x,
+        int(pack_src_idx.shape[0]),
+        int(x.shape[0]),
+        row_gather_kernel,
+    )
     return _bijective_masked_gather(
         x,
         pack_src_idx.astype(jnp.int32),
@@ -1865,43 +1975,77 @@ def ep_all_to_all_unpack(
     row_gather_kernel: bool | None = None,
 ) -> jax.Array:
     """Unpack fixed per-peer combine slots ``[ep * cap, H]`` back to ``[local_rows, H]`` with gather-only VJP."""
-    use_kernel = False
-    if (
-        (row_gather_kernel is None or row_gather_kernel)
-        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-        and recv_combine.ndim == 2
-    ):
-        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
-
-        n_slots = int(recv_combine.shape[0])
-        m_rows = int(unpack_slot_idx.shape[0])
-        fwd_ok = (
-            row_gather_sum_unsupported_reason(
-                recv_combine,
-                jax.ShapeDtypeStruct((m_rows, 1), jnp.int32),
-                jax.ShapeDtypeStruct((m_rows, 1), jnp.float32),
-                recv_combine.dtype,
-                skip_negative=True,
-            )
-            is None
-        )
-        bwd_ok = (
-            row_gather_sum_unsupported_reason(
-                jax.ShapeDtypeStruct((m_rows, recv_combine.shape[1]), recv_combine.dtype),
-                jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
-                jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
-                recv_combine.dtype,
-                skip_negative=True,
-            )
-            is None
-        )
-        use_kernel = fwd_ok and bwd_ok
+    use_kernel = _can_use_masked_gather_kernel(
+        recv_combine,
+        int(unpack_slot_idx.shape[0]),
+        int(recv_combine.shape[0]),
+        row_gather_kernel,
+    )
     return _bijective_masked_gather(
         recv_combine,
         unpack_slot_idx.astype(jnp.int32),
         unpack_valid,
         pack_src_idx.astype(jnp.int32),
         pack_valid,
+        use_kernel,
+    )
+
+
+def ep_local_sort_masked(
+    recv_buf: jax.Array,
+    local_sorted_indices: jax.Array,
+    valid_rows: jax.Array,
+    local_inv_indices: jax.Array,
+    recv_valid: jax.Array,
+    *,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Compact valid EP receive-buffer rows into ``[0, valid_rows)`` with hermetic tail zeroing in fwd and bwd.
+
+    Forward gathers ``out[i] = recv_buf[local_sorted_indices[i]]`` for
+    ``i < valid_rows`` and writes exact zeros for ``i >= valid_rows``. Backward
+    gathers ``d_recv[s] = ct[local_inv_indices[s]]`` for valid receive slots
+    ``recv_valid[s]`` and writes exact zeros for padding slots without reading
+    ``ct[valid_rows:]``.
+    """
+    n_rows = int(recv_buf.shape[0])
+    fwd_valid = jnp.arange(n_rows, dtype=jnp.int32) < jnp.asarray(valid_rows, dtype=jnp.int32)
+    use_kernel = _can_use_masked_gather_kernel(recv_buf, n_rows, n_rows, row_gather_kernel)
+    return _bijective_masked_gather(
+        recv_buf,
+        local_sorted_indices.astype(jnp.int32),
+        fwd_valid,
+        local_inv_indices.astype(jnp.int32),
+        recv_valid,
+        use_kernel,
+    )
+
+
+def ep_local_unsort_masked(
+    sorted_rows: jax.Array,
+    local_inv_indices: jax.Array,
+    recv_valid: jax.Array,
+    local_sorted_indices: jax.Array,
+    valid_rows: jax.Array,
+    *,
+    row_gather_kernel: bool | None = None,
+) -> jax.Array:
+    """Scatter valid expert-sorted rows ``[0, valid_rows)`` back to EP receive slots with hermetic tail sealing.
+
+    Exact transpose of :func:`ep_local_sort_masked`: forward reads only
+    ``sorted_rows[:valid_rows]`` for ``recv_valid[s]`` slots and zeros padding
+    slots; backward compacts ``ct`` into ``[0, valid_rows)`` and zeros
+    ``d_sorted[valid_rows:]``.
+    """
+    n_rows = int(sorted_rows.shape[0])
+    bwd_valid = jnp.arange(n_rows, dtype=jnp.int32) < jnp.asarray(valid_rows, dtype=jnp.int32)
+    use_kernel = _can_use_masked_gather_kernel(sorted_rows, n_rows, n_rows, row_gather_kernel)
+    return _bijective_masked_gather(
+        sorted_rows,
+        local_inv_indices.astype(jnp.int32),
+        recv_valid,
+        local_sorted_indices.astype(jnp.int32),
+        bwd_valid,
         use_kernel,
     )
 
@@ -1925,12 +2069,36 @@ def _kernel_ep_permute_and_pack(
     ``[ep * cap_per_peer, H]`` send buffer without materializing the intermediate
     ``[local_tokens * k, H]`` permuted copy in either forward or backward.
     """
-    del unpack_slot_idx, unpack_valid, inv_indices, in_dtype
-    _, gather_sum = _moe_row_gather_kernels()
+    del in_dtype
+    n_slots = int(pack_src_idx.shape[0])
+    if _can_use_row_scatter(
+        inputs_2d,
+        repeats,
+        n_slots,
+        out_dtype,
+        skip_negative=True,
+        valid_out_mask=pack_valid,
+    ):
+        local_tokens = int(inputs_2d.shape[0])
+        inv_2d = inv_indices.reshape(local_tokens, repeats)
+        slot_2d = jnp.where(unpack_valid[inv_2d], unpack_slot_idx[inv_2d], jnp.asarray(-1, dtype=jnp.int32))
+        scatter = _moe_row_scatter_kernel()
+        return scatter(
+            inputs_2d,
+            slot_2d,
+            n_slots,
+            out_dtype=out_dtype,
+            skip_negative=True,
+            valid_out_mask=pack_valid,
+        )[0]
     tok_of_slot = jax.lax.div(sorted_selected_experts[pack_src_idx], jnp.asarray(repeats, dtype=jnp.int32))
-    signed_idx = jnp.where(pack_valid, tok_of_slot, jnp.asarray(-1, dtype=jnp.int32))[:, None]
+    signed_idx_1d = jnp.where(pack_valid, tok_of_slot, jnp.asarray(-1, dtype=jnp.int32))
+    if jax.default_backend() in ("gpu", "cuda"):
+        gather, _ = _moe_row_gather_kernels()
+        return gather(inputs_2d, signed_idx_1d, out_dtype=out_dtype, skip_negative=True)[0]
+    _, gather_sum = _moe_row_gather_kernels()
     ones = jnp.ones((pack_src_idx.shape[0], 1), dtype=jnp.float32)
-    return gather_sum(inputs_2d, signed_idx, ones, out_dtype, skip_negative=True)
+    return gather_sum(inputs_2d, signed_idx_1d[:, None], ones, out_dtype, skip_negative=True)
 
 
 def _kernel_ep_permute_and_pack_fwd(
@@ -2032,11 +2200,22 @@ def ep_permute_and_pack(
 
     if scale_replicated_inputs is None and (row_gather_kernel is None or row_gather_kernel):
         inputs_2d = jnp.reshape(inputs, (local_tokens, inputs_shape[2]))
-        from ejkernel.modules import row_gather_sum_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+        from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
+            row_gather_sum_unsupported_reason,
+            row_gather_unsupported_reason,
+        )
 
-        can_fuse = (
-            not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-            and row_gather_sum_unsupported_reason(
+        is_gpu = jax.default_backend() in ("gpu", "cuda")
+        fwd_ok = (
+            row_gather_unsupported_reason(
+                inputs_2d,
+                jax.ShapeDtypeStruct((n_slots,), jnp.int32),
+                out_dtype=dtype,
+                skip_negative=True,
+            )
+            is None
+            if is_gpu
+            else row_gather_sum_unsupported_reason(
                 inputs_2d,
                 jax.ShapeDtypeStruct((n_slots, 1), jnp.int32),
                 jax.ShapeDtypeStruct((n_slots, 1), jnp.float32),
@@ -2044,6 +2223,10 @@ def ep_permute_and_pack(
                 skip_negative=True,
             )
             is None
+        )
+        can_fuse = (
+            not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+            and fwd_ok
             and row_gather_sum_unsupported_reason(
                 jax.ShapeDtypeStruct((n_slots, inputs_shape[2]), dtype),
                 jax.ShapeDtypeStruct((local_tokens, int(num_experts_per_tok)), jnp.int32),
@@ -2085,6 +2268,16 @@ def ep_permute_and_pack(
                 cap_per_peer,
                 local_rows,
             )
+            if not is_inference_mode():
+                # Tag compact non-differentiable int32/bool routing maps BEFORE the
+                # token gather so even policies that replay ``send_buf`` never replay
+                # ``moe_route_sort`` or ``build_ep_all_to_all_slot_maps`` in backward.
+                sorted_selected_experts = checkpoint_name(sorted_selected_experts, "moe_route_meta")
+                inverse_selected_experts = checkpoint_name(inverse_selected_experts, "moe_route_meta")
+                pack_src_idx = checkpoint_name(pack_src_idx, "moe_route_meta")
+                pack_valid = checkpoint_name(pack_valid, "moe_route_meta")
+                unpack_slot_idx = checkpoint_name(unpack_slot_idx, "moe_route_meta")
+                unpack_valid = checkpoint_name(unpack_valid, "moe_route_meta")
             send_buf = _kernel_ep_permute_and_pack(
                 inputs_2d,
                 pack_src_idx,
@@ -2136,6 +2329,13 @@ def ep_permute_and_pack(
         cap_per_peer,
         local_rows,
     )
+    if not is_inference_mode():
+        sorted_selected_experts = checkpoint_name(sorted_selected_experts, "moe_route_meta")
+        inverse_selected_experts = checkpoint_name(inverse_selected_experts, "moe_route_meta")
+        pack_src_idx = checkpoint_name(pack_src_idx, "moe_route_meta")
+        pack_valid = checkpoint_name(pack_valid, "moe_route_meta")
+        unpack_slot_idx = checkpoint_name(unpack_slot_idx, "moe_route_meta")
+        unpack_valid = checkpoint_name(unpack_valid, "moe_route_meta")
     send_buf = ep_all_to_all_pack(
         x_sorted,
         pack_src_idx,
@@ -2229,13 +2429,58 @@ def _kernel_ep_unpack_and_unpermute_bwd(out_dtype, residuals, d_out):
         inv_indices,
     ) = residuals
     k = int(weights.shape[1])
+    n_slots = int(recv_combine.shape[0])
+    if _can_use_row_scatter(
+        d_out,
+        k,
+        n_slots,
+        recv_combine.dtype,
+        scale=weights,
+        dot_with=recv_combine,
+        skip_negative=True,
+        valid_out_mask=pack_valid,
+    ):
+        inv_2d = inv_indices.reshape(weights.shape)
+        slot_2d = jnp.where(unpack_valid[inv_2d], unpack_slot_idx[inv_2d], jnp.asarray(-1, dtype=jnp.int32))
+        scatter = _moe_row_scatter_kernel()
+        d_recv, d_weights_f32 = scatter(
+            d_out,
+            slot_2d,
+            n_slots,
+            scale=weights,
+            dot_with=recv_combine,
+            out_dtype=recv_combine.dtype,
+            skip_negative=True,
+            valid_out_mask=pack_valid,
+        )
+        return (
+            d_recv.astype(recv_combine.dtype),
+            d_weights_f32.astype(weights.dtype),
+            _float0_zeros(pack_src_idx),
+            _float0_zeros(pack_valid),
+            _float0_zeros(unpack_slot_idx),
+            _float0_zeros(unpack_valid),
+            _float0_zeros(sorted_selected_experts),
+            _float0_zeros(inv_indices),
+        )
     routes = sorted_selected_experts[pack_src_idx]
     tok_of_slot = jax.lax.div(routes, jnp.asarray(k, dtype=jnp.int32))
     w_flat = weights.reshape(-1).astype(jnp.float32)
     scale_of_slot = jnp.where(pack_valid, w_flat[routes], jnp.float32(0.0))
     gather, _ = _moe_row_gather_kernels()
-    d_recv, d_dot = gather(d_out, tok_of_slot, scale_of_slot, recv_combine, out_dtype=recv_combine.dtype)
-    d_recv = jnp.where(pack_valid[:, None], d_recv, jnp.zeros_like(d_recv))
+    if jax.default_backend() in ("gpu", "cuda"):
+        signed_tok = jnp.where(pack_valid, tok_of_slot, jnp.asarray(-1, dtype=jnp.int32))
+        d_recv, d_dot = gather(
+            d_out,
+            signed_tok,
+            scale_of_slot,
+            recv_combine,
+            out_dtype=recv_combine.dtype,
+            skip_negative=True,
+        )
+    else:
+        d_recv, d_dot = gather(d_out, tok_of_slot, scale_of_slot, recv_combine, out_dtype=recv_combine.dtype)
+        d_recv = jnp.where(pack_valid[:, None], d_recv, jnp.zeros_like(d_recv))
     d_weights = (
         jnp.where(unpack_valid[inv_indices], d_dot[unpack_slot_idx[inv_indices]], jnp.float32(0.0))
         .reshape(weights.shape)
@@ -2307,6 +2552,7 @@ def ep_unpack_and_unpermute(
                 jax.ShapeDtypeStruct((n_slots,), jnp.float32),
                 recv_combine,
                 recv_combine.dtype,
+                skip_negative=jax.default_backend() in ("gpu", "cuda"),
             )
             is None
         )

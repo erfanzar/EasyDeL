@@ -72,6 +72,14 @@ _FUSED_MULTI_PROJ_MIN_TOKENS: tp.Final[int] = 512
 _FUSED_MULTI_PROJ_ALIGN_TO: tp.Final[int] = 8
 
 
+# Minimum trailing-width alignment (in elements) required to greedily coalesce
+# adjacent backward cotangent groups into one concatenated GEMM. Excluding odd /
+# sub-64-bit widths (e.g. ``shared_expert_gate`` with width=1 = 2 bytes in bf16)
+# prevents XLA:GPU's ``input_concatenate_fusion`` from losing 128-bit vectorization
+# across a wide companion tensor (1024-1280 cols -> 30-35 ms on 8x B300).
+_BWD_COALESCE_MIN_ALIGN: tp.Final[int] = 4
+
+
 def _normalize_precision(precision: lax.PrecisionLike) -> lax.PrecisionLike:
     """Convert list-form JAX precision specs into hashable tuples."""
     return tuple(precision) if isinstance(precision, list) else precision
@@ -145,6 +153,7 @@ def can_fuse_parallel_linears(
     config: tp.Any = None,
     tp_size: int | None = None,
     min_tokens: int = _FUSED_MULTI_PROJ_MIN_TOKENS,
+    allow_fused_layout: bool = False,
 ) -> bool:
     """Return whether ``linears`` can safely run through :func:`fused_parallel_projections_and_split`.
 
@@ -159,6 +168,10 @@ def can_fuse_parallel_linears(
         config: Optional model config used to check tensor-parallel mesh size.
         tp_size: Optional precomputed tensor-parallel axis size.
         min_tokens: Minimum leading token count required to fuse.
+        allow_fused_layout: When ``True``, allow :class:`ColumnParallelLinear`
+            modules that carry a :class:`FusedProjectionLayout` metadata object
+            (which ``ParallelLinear.forward`` does not read; callers remain
+            responsible for splitting that slice with the layout's splitter).
 
     Returns:
         ``True`` when runtime weight concatenation is exact, TP-safe, hook-free,
@@ -197,7 +210,7 @@ def can_fuse_parallel_linears(
             return False
         if (
             lin.distributed_matmul is not None
-            or lin.layout is not None
+            or (lin.layout is not None and not (allow_fused_layout and first_cls is ColumnParallelLinear))
             or lin.output_scale != 1.0
             or lin.output_dtype is not None
             or lin.input_cast_mode != "promote"
@@ -265,13 +278,15 @@ def _split_trailing_widths(arr: Array, widths: tuple[int, ...], *, axis: int, pa
     return tuple(parts[: len(widths)])
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4))
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2, 3, 4, 5, 6))
 def _fused_multi_column_dot(
     x: Array,
     weights: tuple[Array, ...],
     precision: lax.PrecisionLike,
     pad_align_to: int,
     replicate_weights: bool,
+    group_counts: tuple[int, ...],
+    leaf_splits: tuple[tuple[int, ...] | None, ...] | None,
 ) -> tuple[Array, ...]:
     """Concatenate weights along axis 1 (optionally zero-padded to ``pad_align_to``), run one GEMM, and split."""
     if replicate_weights:
@@ -281,8 +296,21 @@ def _fused_multi_column_dot(
         # turns cross-rank sharded-axis concat/split (which triggers XLA all-to-all +
         # collective-permute) into one clean AllGather + zero-comm local concat/split.
         weights = tuple(spx.sharding.with_sharding_constraint(w, PartitionSpec(None, None)) for w in weights)
-    widths = tuple(int(w.shape[1]) for w in weights)
-    total_out = sum(widths)
+    leaf_widths = tuple(int(w.shape[1]) for w in weights)
+    out_widths_list: list[int] = []
+    if leaf_splits is not None:
+        for w_width, sub in zip(leaf_widths, leaf_splits, strict=True):
+            if sub is None:
+                out_widths_list.append(w_width)
+            else:
+                out_widths_list.extend(sub)
+    else:
+        pos = 0
+        for count in group_counts:
+            out_widths_list.append(sum(leaf_widths[pos : pos + count]))
+            pos += count
+    out_widths = tuple(out_widths_list)
+    total_out = sum(out_widths)
     pad = (-total_out) % pad_align_to if pad_align_to > 1 else 0
     if pad > 0:
         zero_cols = jnp.zeros((int(weights[0].shape[0]), pad), dtype=weights[0].dtype)
@@ -295,7 +323,7 @@ def _fused_multi_column_dot(
         (((x.ndim - 1,), (0,)), ((), ())),
         precision=precision,
     )
-    return _split_trailing_widths(projected, widths, axis=-1, padded=pad > 0)
+    return _split_trailing_widths(projected, out_widths, axis=-1, padded=pad > 0)
 
 
 def _fused_multi_column_dot_fwd(
@@ -304,8 +332,10 @@ def _fused_multi_column_dot_fwd(
     precision: lax.PrecisionLike,
     pad_align_to: int,
     replicate_weights: bool,
+    group_counts: tuple[int, ...],
+    leaf_splits: tuple[tuple[int, ...] | None, ...] | None,
 ) -> tuple[tuple[Array, ...], tuple[Array, tuple[Array, ...]]]:
-    outputs = _fused_multi_column_dot(x, weights, precision, pad_align_to, replicate_weights)
+    outputs = _fused_multi_column_dot(x, weights, precision, pad_align_to, replicate_weights, group_counts, leaf_splits)
     # Keep individual parameter leaves in the residual (not ``merged_w``) so
     # remat saves zero extra weight-concat activation buffers.
     return outputs, (x, weights)
@@ -315,36 +345,77 @@ def _fused_multi_column_dot_bwd(
     precision: lax.PrecisionLike,
     pad_align_to: int,
     replicate_weights: bool,
+    group_counts: tuple[int, ...],
+    leaf_splits: tuple[tuple[int, ...] | None, ...] | None,
     res: tuple[Array, tuple[Array, ...]],
     cotangents: tuple[Array, ...],
 ) -> tuple[Array, tuple[Array, ...]]:
-    x, weights = res
+    x, orig_weights = res
     batch_axes = tuple(range(x.ndim - 1))
     hidden_size = int(x.shape[-1])
-    split_sizes = tuple(int(w.shape[1]) for w in weights)
-    n_parts = len(split_sizes)
+
+    # When ``leaf_splits`` sub-splits a fused linear (e.g. GDN ``in_proj_qkv``
+    # into ``(q, k, v)``), slice its compact weight matrix along axis 1 so each
+    # split cotangent contracts directly without an activation-sized concat, then
+    # concatenate only the compact weight gradients back to each original leaf.
+    if leaf_splits is not None:
+        expanded_weights: list[Array] = []
+        leaf_reassemble: list[int] = []
+        for w, sub in zip(orig_weights, leaf_splits, strict=True):
+            if sub is None or len(sub) == 1:
+                expanded_weights.append(w)
+                leaf_reassemble.append(1)
+            else:
+                if replicate_weights:
+                    w = spx.sharding.with_sharding_constraint(w, PartitionSpec(None, None))
+                off = 0
+                for sz in sub:
+                    expanded_weights.append(w[:, off : off + sz])
+                    off += sz
+                leaf_reassemble.append(len(sub))
+        weights = tuple(expanded_weights)
+        eff_group_counts = (1,) * len(weights)
+    else:
+        weights = orig_weights
+        leaf_reassemble = []
+        eff_group_counts = group_counts
+
+    leaf_widths = tuple(int(w.shape[1]) for w in weights)
+    group_ranges: list[tuple[int, int, int]] = []
+    pos = 0
+    for count in eff_group_counts:
+        end = pos + count
+        group_ranges.append((pos, end, sum(leaf_widths[pos:end])))
+        pos = end
+    n_groups = len(group_ranges)
 
     d_x: Array | None = None
     d_weights: list[Array] = []
 
-    # Greedily coalesce consecutive narrow cotangents whose combined width stays
-    # within ``hidden_size`` (e.g. KDA ``[d_b, d_g_a, d_f_a]`` = 288 <= 2304,
-    # GDN ``[d_b, d_a]`` = 64/96 <= 2048/4096, GatedResidual ``[d_down, d_inj]``
-    # = 324 -> padded 328 <= 8192) into one high-occupancy GEMM pair and one
-    # FSDP AllGather while keeping wide cotangents (``q``, ``k``, ``v``, ``qkv``,
-    # ``z``) strictly concat-free.
+    # Greedily coalesce consecutive aligned narrow cotangent groups whose
+    # combined width stays within ``hidden_size`` (e.g. KDA ``[d_b, d_g_a, d_f_a]``
+    # = 288 <= 2304, GDN ``[d_b, d_a]`` = 64/96, GatedResidual ``[d_down, d_inj]``
+    # = 324 -> padded 328 <= 8192) into one high-occupancy GEMM pair while keeping
+    # wide cotangents (``q``, ``k``, ``v``, ``qkv``, ``z``) and sub-64-bit unaligned
+    # slices (e.g. ``shared_expert_gate`` width=1) strictly concat-free.
     idx = 0
-    while idx < n_parts:
-        group_width = split_sizes[idx]
+    while idx < n_groups:
+        w_start, w_end, group_width = group_ranges[idx]
         group_end = idx + 1
-        while group_end < n_parts and group_width + split_sizes[group_end] <= hidden_size:
-            group_width += split_sizes[group_end]
-            group_end += 1
+        if group_width % _BWD_COALESCE_MIN_ALIGN == 0:
+            while (
+                group_end < n_groups
+                and group_ranges[group_end][2] % _BWD_COALESCE_MIN_ALIGN == 0
+                and group_width + group_ranges[group_end][2] <= hidden_size
+            ):
+                group_width += group_ranges[group_end][2]
+                w_end = group_ranges[group_end][1]
+                group_end += 1
 
-        if group_end == idx + 1:
+        if group_end == idx + 1 and (w_end - w_start) == 1:
             d_part = cotangents[idx]
             d_group_dot = d_part.astype(x.dtype) if d_part.dtype != x.dtype else d_part
-            w_part = weights[idx]
+            w_part = weights[w_start]
             if replicate_weights:
                 w_part = spx.sharding.with_sharding_constraint(w_part, PartitionSpec(None, None))
             dx_term = lax.dot_general(
@@ -362,17 +433,17 @@ def _fused_multi_column_dot_bwd(
             )
             d_weights.append(dw_part.astype(w_part.dtype) if dw_part.dtype != w_part.dtype else dw_part)
         else:
-            group_widths = split_sizes[idx:group_end]
+            group_leaf_widths = leaf_widths[w_start:w_end]
             group_parts = [(ct.astype(x.dtype) if ct.dtype != x.dtype else ct) for ct in cotangents[idx:group_end]]
-            w_parts = list(weights[idx:group_end])
+            w_parts = list(weights[w_start:w_end])
             if replicate_weights:
                 w_parts = [spx.sharding.with_sharding_constraint(w, PartitionSpec(None, None)) for w in w_parts]
             g_pad = (-group_width) % pad_align_to if pad_align_to > 1 else 0
             if g_pad > 0:
                 group_parts.append(jnp.zeros((*x.shape[:-1], g_pad), dtype=x.dtype))
                 w_parts.append(jnp.zeros((hidden_size, g_pad), dtype=w_parts[0].dtype))
-            d_group_dot = jnp.concatenate(group_parts, axis=-1)
-            w_group = jnp.concatenate(w_parts, axis=1)
+            d_group_dot = group_parts[0] if len(group_parts) == 1 else jnp.concatenate(group_parts, axis=-1)
+            w_group = w_parts[0] if len(w_parts) == 1 else jnp.concatenate(w_parts, axis=1)
             dx_term = lax.dot_general(
                 d_group_dot,
                 w_group,
@@ -392,8 +463,8 @@ def _fused_multi_column_dot_bwd(
                 # of cross-rank collective-permute / all-to-all resharding.
                 dw_group = spx.sharding.with_sharding_constraint(dw_group, PartitionSpec(None, None))
             for dw_part, w_orig in zip(
-                _split_trailing_widths(dw_group, group_widths, axis=1, padded=g_pad > 0),
-                weights[idx:group_end],
+                _split_trailing_widths(dw_group, group_leaf_widths, axis=1, padded=g_pad > 0),
+                weights[w_start:w_end],
                 strict=True,
             ):
                 d_weights.append(dw_part.astype(w_orig.dtype) if dw_part.dtype != w_orig.dtype else dw_part)
@@ -402,6 +473,19 @@ def _fused_multi_column_dot_bwd(
 
     assert d_x is not None
     d_x = d_x.astype(x.dtype) if d_x.dtype != x.dtype else d_x
+    if leaf_splits is not None:
+        merged_d_weights: list[Array] = []
+        d_pos = 0
+        for count, w_orig in zip(leaf_reassemble, orig_weights, strict=True):
+            if count == 1:
+                dw_leaf = d_weights[d_pos]
+            else:
+                dw_leaf = jnp.concatenate(d_weights[d_pos : d_pos + count], axis=1)
+                if dw_leaf.dtype != w_orig.dtype:
+                    dw_leaf = dw_leaf.astype(w_orig.dtype)
+            merged_d_weights.append(dw_leaf)
+            d_pos += count
+        return d_x, tuple(merged_d_weights)
     return d_x, tuple(d_weights)
 
 
@@ -430,6 +514,8 @@ def fused_parallel_projections_and_split(
     *,
     checkpoint_tag: str | None = None,
     pad_align_to: int = _FUSED_MULTI_PROJ_ALIGN_TO,
+    group_counts: tuple[int, ...] | None = None,
+    leaf_splits: tuple[tuple[int, ...] | None, ...] | None = None,
 ) -> tuple[Array, ...]:
     """Run multiple bias-free parallel linear modules as one fused GEMM.
 
@@ -444,12 +530,50 @@ def fused_parallel_projections_and_split(
         pad_align_to: Zero-pad total output width (and coalesced narrow backward
             groups) to a multiple of this alignment (default ``8`` for 128-bit
             BF16/FP16 GPU Tensor Core / TMA alignment). Pass ``1`` to disable.
+        group_counts: Optional tuple of positive integers summing to
+            ``len(linears)`` specifying contiguous runs of projections whose
+            outputs stay concatenated into a single slice (e.g. ``(3, 1, 1, 1)``
+            to keep ``(q, k, v)`` contiguous for a single fused depthwise conv1d
+            with zero activation concat in both forward and backward). Mutually
+            exclusive with ``leaf_splits``.
+        leaf_splits: Optional per-linear sub-split widths (length ``len(linears)``)
+            splitting a single wide projection directly during the fused forward
+            split (e.g. ``((key_dim, key_dim, value_dim), None, None, None)`` for
+            GDN ``in_proj_qkv``) while slicing only its compact weight matrix in
+            backward (zero activation concat). Mutually exclusive with
+            ``group_counts``.
 
     Returns:
-        Tuple of projection outputs in the same order as ``linears``.
+        Tuple of projection outputs (one per linear when both ``group_counts``
+        and ``leaf_splits`` are ``None``).
     """
     first = linears[0]
     raw_weights = tuple(lin.weight.value for lin in linears)
+    if group_counts is not None and leaf_splits is not None:
+        raise ValueError("`group_counts` and `leaf_splits` are mutually exclusive.")
+    eff_leaf_splits: tuple[tuple[int, ...] | None, ...] | None = None
+    if leaf_splits is not None:
+        if len(leaf_splits) != len(raw_weights):
+            raise ValueError(f"leaf_splits length ({len(leaf_splits)}) must match len(linears) ({len(raw_weights)}).")
+        norm_splits: list[tuple[int, ...] | None] = []
+        for w, sub in zip(raw_weights, leaf_splits, strict=True):
+            if sub is None:
+                norm_splits.append(None)
+            else:
+                sub_t = tuple(int(s) for s in sub)
+                if not sub_t or any(s <= 0 for s in sub_t) or sum(sub_t) != int(w.shape[1]):
+                    raise ValueError(f"leaf_splits entry {sub_t} must contain positive ints summing to {w.shape[1]}.")
+                norm_splits.append(sub_t)
+        eff_leaf_splits = tuple(norm_splits)
+        eff_group_counts = (1,) * len(raw_weights)
+    elif group_counts is None:
+        eff_group_counts = (1,) * len(raw_weights)
+    else:
+        eff_group_counts = tuple(int(c) for c in group_counts)
+        if any(c < 1 for c in eff_group_counts) or sum(eff_group_counts) != len(raw_weights):
+            raise ValueError(
+                f"group_counts {eff_group_counts} must contain positive integers summing to {len(raw_weights)}."
+            )
     promoted = promote_dtype((hidden_states, *raw_weights), dtype=first.dtype)
     inputs_p = promoted[0]
     weights_p = tuple(promoted[1:])
@@ -464,7 +588,9 @@ def fused_parallel_projections_and_split(
     align = max(1, int(pad_align_to))
     replicate_weights = _should_replicate_fused_row_weights(first)
     with jax.named_scope(f"easydel/linear/FusedMultiProj/in{first.in_features}/out{out_features}"):
-        parts = _fused_multi_column_dot(inputs_p, weights_p, precision, align, replicate_weights)
+        parts = _fused_multi_column_dot(
+            inputs_p, weights_p, precision, align, replicate_weights, eff_group_counts, eff_leaf_splits
+        )
     if checkpoint_tag is not None:
         return tuple(checkpoint_name(part, name=checkpoint_tag) for part in parts)
     return parts

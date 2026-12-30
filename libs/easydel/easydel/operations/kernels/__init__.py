@@ -78,6 +78,7 @@ from .moe_kernels import (
     MoeRowGatherQuantizedOp,
     MoeRowGatherSumOp,
     MoeRowGatherSumPackedOp,
+    MoeRowScatterOp,
 )
 from .multi_latent_ragged_page_attention import MultiLatentRaggedPageAttn, MultiLatentRaggedPageAttnV2
 from .packed_compressed_window_attention import PackedCompressedWindowAttn
@@ -157,6 +158,7 @@ __all__ = (
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",
     "MoeRowGatherSumPackedOp",
+    "MoeRowScatterOp",
     "MultiLatentRaggedPageAttn",
     "MultiLatentRaggedPageAttnV2",
     "PackedCompressedWindowAttn",

@@ -442,11 +442,10 @@ class AxialVisionRotaryEmbedding(spx.Module):
         cos_b, sin_b = jnp.expand_dims(cos_half, axis=-2), jnp.expand_dims(sin_half, axis=-2)
 
         def _rotate_interleaved(x: Array) -> Array:
-            x_f32 = x.astype(jnp.float32)
-            rot = apply_rope_interleaved(x_f32[..., : self.rotary_dim], cos_b, sin_b)
+            rot = apply_rope_interleaved(x[..., : self.rotary_dim].astype(jnp.float32), cos_b, sin_b).astype(x.dtype)
             if self.rotary_dim < x.shape[-1]:
-                rot = jnp.concatenate([rot, x_f32[..., self.rotary_dim :]], axis=-1)
-            return rot.astype(x.dtype)
+                return jnp.concatenate([rot, x[..., self.rotary_dim :]], axis=-1)
+            return rot
 
         return _rotate_interleaved(query), None if key is None else _rotate_interleaved(key)
 

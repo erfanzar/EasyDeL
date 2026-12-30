@@ -87,6 +87,8 @@ _SAVE_SSM_FWD_NAMES: frozenset[str] = frozenset(
     }
 )
 _SAVE_MOE_UP_FWD_NAMES: frozenset[str] = frozenset({"moe_up_fwd"})
+_SAVE_MOE_DISPATCH_FWD_NAMES: frozenset[str] = frozenset({"moe_dispatch"})
+_SAVE_MOE_ROUTE_META_NAMES: frozenset[str] = frozenset({"moe_route_meta"})
 _SAVE_ATTN_PROJ_FWD_NAMES: frozenset[str] = frozenset(
     {
         "attn_qkv",
@@ -149,10 +151,32 @@ SELECTIVE_FWD_REMAT_POLICIES: frozenset[str] = frozenset(
         "save_attn_fwd",
         "save_attn_ssm_fwd",
         "save_attn_moe_fwd",
+        "save_attn_ssm_quarter_moe_fwd",
+        "save_attn_ssm_third_moe_fwd",
+        "save_attn_ssm_five_twelfths_moe_fwd",
         "save_attn_ssm_half_moe_fwd",
+        "save_attn_ssm_half_moe_half_wy_fwd",
+        "save_attn_ssm_half_moe_wy_fwd",
+        "save_attn_ssm_60pct_moe_fwd",
+        "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+        "save_attn_ssm_60pct_moe_half_wy_fwd",
+        "save_attn_ssm_60pct_moe_wy_fwd",
+        "save_attn_ssm_65pct_moe_fwd",
+        "save_attn_ssm_two_thirds_moe_fwd",
+        "save_attn_ssm_70pct_moe_fwd",
+        "save_attn_ssm_three_quarters_moe_fwd",
         "save_attn_ssm_most_moe_fwd",
+        "save_attn_ssm_90pct_moe_fwd",
+        "save_attn_ssm_near_all_moe_fwd",
         "save_attn_ssm_moe_fwd",
+        "save_attn_ssm_moe_half_dispatch_fwd",
+        "save_attn_ssm_moe_dispatch_fwd",
         "save_attn_ssm_moe_half_wy_fwd",
+        "save_attn_ssm_moe_two_thirds_wy_fwd",
+        "save_attn_ssm_moe_70pct_wy_fwd",
+        "save_attn_ssm_moe_three_quarters_wy_fwd",
+        "save_attn_ssm_moe_80pct_wy_fwd",
+        "save_attn_ssm_moe_90pct_wy_fwd",
         "save_attn_ssm_moe_wy_fwd",
         "save_attn_ssm_moe_proj_fwd",
         "save_attn_ssm_inproj_moe_fwd",
@@ -190,7 +214,7 @@ def _save_attn_fwd_policy(prim, *avals, **params) -> bool:
     del avals
     prim_name = getattr(prim, "name", "")
     if prim_name == "name":
-        return params.get("name") in _SAVE_ATTN_FWD_NAMES
+        return params.get("name") in _SAVE_ATTN_FWD_NAMES or params.get("name") in _SAVE_MOE_ROUTE_META_NAMES
     if prim_name == "ejkernel_tilelang_kernel_call":
         return _tilelang_prim_func_name(params.get("prim_func")).startswith(_SAVE_ATTN_TILELANG_PREFIXES)
     return prim_name in _SAVE_ATTN_FWD_PRIMITIVES
@@ -208,7 +232,7 @@ def _save_ssm_fwd_policy(prim, *avals, **params) -> bool:
     """
     del avals
     if getattr(prim, "name", "") == "name":
-        return params.get("name") in _SAVE_SSM_FWD_NAMES
+        return params.get("name") in _SAVE_SSM_FWD_NAMES or params.get("name") in _SAVE_MOE_ROUTE_META_NAMES
     return False
 
 
@@ -217,20 +241,57 @@ def _save_moe_up_fwd_policy(prim, *avals, **params) -> bool:
 
     Matches the explicit ``checkpoint_name(..., "moe_up_fwd")`` tag emitted by
     both Triton and TileLang fused-activation ``grouped_matmul`` forward rules
-    (``fuse_act is not None``) so JAX saves only the narrow intermediate up-proj
-    output while leaving the wider down-projection output (even when read by
-    ``moe_row_gather_sum``'s weight-gradient backward) and token permute buffers
-    recomputed on demand.
+    (``fuse_act is not None``) as well as compact non-differentiable EP routing
+    index maps (``moe_route_meta``) so JAX saves only the narrow intermediate
+    up-proj output and skips replaying ``all_gather(clipped_group_sizes)`` and
+    ``moe_route_sort`` while leaving the wider down-projection output and token
+    permute buffers recomputed on demand.
     """
     del avals
     if getattr(prim, "name", "") == "name":
-        return params.get("name") in _SAVE_MOE_UP_FWD_NAMES
+        return params.get("name") in _SAVE_MOE_UP_FWD_NAMES or params.get("name") in _SAVE_MOE_ROUTE_META_NAMES
+    return False
+
+
+def _save_moe_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save expert-parallel dispatch ``all_to_all`` outputs (``moe_dispatch``) to avoid backward replay."""
+    del avals
+    if getattr(prim, "name", "") == "name":
+        return params.get("name") in _SAVE_MOE_DISPATCH_FWD_NAMES
     return False
 
 
 def _save_attn_ssm_fwd_policy(prim, *avals, **params) -> bool:
     """Save attention forward outputs/LSE plus chunked SSM-2 forward outputs/states."""
     return _save_attn_fwd_policy(prim, *avals, **params) or _save_ssm_fwd_policy(prim, *avals, **params)
+
+
+def _save_attn_moe_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention forward + routed MoE up_proj + sorted EP dispatch activations."""
+    return (
+        _save_attn_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_ssm_moe_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save SSM/GDN/KDA forward + routed MoE up_proj + sorted EP dispatch activations."""
+    return (
+        _save_ssm_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+    )
+
+
+def _save_attn_ssm_moe_dispatch_fwd_policy(prim, *avals, **params) -> bool:
+    """Save attention + SSM/GDN/KDA + MoE up_proj + sorted EP dispatch activations."""
+    return (
+        _save_attn_fwd_policy(prim, *avals, **params)
+        or _save_ssm_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+    )
 
 
 def _save_attn_ssm_moe_fwd_policy(prim, *avals, **params) -> bool:
@@ -355,11 +416,12 @@ def _save_attn_ssm_conv_moe_fwd_policy(prim, *avals, **params) -> bool:
 
 
 def _save_attn_ssm_full_moe_fwd_policy(prim, *avals, **params) -> bool:
-    """Save attention fwd + QKV, full SSM/GDN/KDA (incl. Stage-1 WY prep/conv/norm/mHC), and routed + shared MoE up."""
+    """Save attention fwd + QKV, full SSM/GDN/KDA (incl. Stage-1 WY prep/conv/norm/mHC), EP dispatch, and MoE up."""
     return (
         _save_attn_proj_fwd_policy(prim, *avals, **params)
         or _save_ssm_full_fwd_policy(prim, *avals, **params)
         or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
     )
 
 
@@ -414,8 +476,12 @@ def _save_attn_proj_mhc_fwd_policy(prim, *avals, **params) -> bool:
 
 
 def _save_attn_proj_mhc_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
-    """Save attention fwd + QKV + mHC plus routed and shared MoE up projections."""
-    return _save_attn_proj_mhc_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+    """Save attention fwd + QKV + mHC plus EP dispatch and routed/shared MoE up projections."""
+    return (
+        _save_attn_proj_mhc_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+    )
 
 
 def _save_ssm_wy_fwd_policy(prim, *avals, **params) -> bool:
@@ -445,8 +511,12 @@ def _save_ssm_wy_moe_up_fwd_policy(prim, *avals, **params) -> bool:
 
 
 def _save_ssm_full_moe_up_proj_fwd_policy(prim, *avals, **params) -> bool:
-    """Save full SSM / GDN / KDA (incl. Stage-1 WY prep/conv/norm/mHC) plus routed and shared MoE up projections."""
-    return _save_ssm_full_fwd_policy(prim, *avals, **params) or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+    """Save full SSM / GDN / KDA (incl. WY/conv/norm/mHC) plus EP dispatch and routed/shared MoE up projections."""
+    return (
+        _save_ssm_full_fwd_policy(prim, *avals, **params)
+        or _save_moe_up_proj_fwd_policy(prim, *avals, **params)
+        or _save_moe_dispatch_fwd_policy(prim, *avals, **params)
+    )
 
 
 _SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
@@ -456,6 +526,9 @@ _SELECTIVE_FWD_POLICIES: frozenset[tp.Callable] = frozenset(
         _save_ssm_wy_fwd_policy,
         _save_moe_up_fwd_policy,
         _save_attn_ssm_fwd_policy,
+        _save_attn_moe_dispatch_fwd_policy,
+        _save_ssm_moe_dispatch_fwd_policy,
+        _save_attn_ssm_moe_dispatch_fwd_policy,
         _save_attn_ssm_moe_fwd_policy,
         _save_attn_ssm_moe_wy_fwd_policy,
         _save_attn_proj_fwd_policy,
@@ -614,10 +687,43 @@ def get_gradient_checkpoint_policy(
     elif name == "save_attn_moe_fwd":
         return _save_attn_moe_up_fwd_policy
 
-    elif name in ("save_attn_ssm_half_moe_fwd", "save_attn_ssm_most_moe_fwd", "save_attn_ssm_moe_fwd"):
+    elif name in (
+        "save_attn_ssm_quarter_moe_fwd",
+        "save_attn_ssm_third_moe_fwd",
+        "save_attn_ssm_five_twelfths_moe_fwd",
+        "save_attn_ssm_half_moe_fwd",
+        "save_attn_ssm_60pct_moe_fwd",
+        "save_attn_ssm_65pct_moe_fwd",
+        "save_attn_ssm_two_thirds_moe_fwd",
+        "save_attn_ssm_70pct_moe_fwd",
+        "save_attn_ssm_three_quarters_moe_fwd",
+        "save_attn_ssm_most_moe_fwd",
+        "save_attn_ssm_90pct_moe_fwd",
+        "save_attn_ssm_near_all_moe_fwd",
+        "save_attn_ssm_moe_fwd",
+    ):
         return _save_attn_ssm_moe_fwd_policy
 
-    elif name in ("save_attn_ssm_moe_half_wy_fwd", "save_attn_ssm_moe_wy_fwd"):
+    elif name in (
+        "save_attn_ssm_moe_half_dispatch_fwd",
+        "save_attn_ssm_moe_dispatch_fwd",
+    ):
+        return _save_attn_ssm_moe_dispatch_fwd_policy
+
+    elif name in (
+        "save_attn_ssm_half_moe_half_wy_fwd",
+        "save_attn_ssm_half_moe_wy_fwd",
+        "save_attn_ssm_60pct_moe_quarter_wy_fwd",
+        "save_attn_ssm_60pct_moe_half_wy_fwd",
+        "save_attn_ssm_60pct_moe_wy_fwd",
+        "save_attn_ssm_moe_half_wy_fwd",
+        "save_attn_ssm_moe_two_thirds_wy_fwd",
+        "save_attn_ssm_moe_70pct_wy_fwd",
+        "save_attn_ssm_moe_three_quarters_wy_fwd",
+        "save_attn_ssm_moe_80pct_wy_fwd",
+        "save_attn_ssm_moe_90pct_wy_fwd",
+        "save_attn_ssm_moe_wy_fwd",
+    ):
         return _save_attn_ssm_moe_wy_fwd_policy
 
     elif name == "save_attn_ssm_moe_proj_fwd":
@@ -1059,6 +1165,7 @@ def resolve_hybrid_remat_layer_cls(
     is_moe: bool,
     layer_idx: int | None = None,
     linear_idx: int | None = None,
+    moe_idx: int | None = None,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
     prevent_cse: bool = True,
@@ -1088,6 +1195,8 @@ def resolve_hybrid_remat_layer_cls(
             exclude_names=exclude_names,
         )
 
+    moe_ord = moe_idx if moe_idx is not None else layer_idx
+
     if gc_name == "save_attn_fwd":
         key, fn = (
             ("attn_fwd", _save_attn_fwd_policy)
@@ -1107,8 +1216,192 @@ def resolve_hybrid_remat_layer_cls(
                 if is_moe
                 else ("nothing", jax.checkpoint_policies.nothing_saveable)
             )
+    elif gc_name == "save_attn_ssm_quarter_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 4 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_third_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 3 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_five_twelfths_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 5) in (0, 2)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
     elif gc_name == "save_attn_ssm_half_moe_fwd":
-        save_moe_here = is_moe and (layer_idx is None or (int(layer_idx) % 2 == 0))
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_half_moe_half_wy_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 2 == 0))
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if save_moe_here
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_half_moe_wy_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if save_moe_here
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_60pct_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 5) in (0, 2, 4)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_60pct_moe_quarter_wy_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 5) in (0, 2, 4)))
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 4 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if save_moe_here
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_60pct_moe_half_wy_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 5) in (0, 2, 4)))
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if save_moe_here
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_60pct_moe_wy_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 5) in (0, 2, 4)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if save_moe_here
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_65pct_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or ((int(moe_ord) % 20) not in (0, 3, 6, 9, 12, 15, 18)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_two_thirds_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 3 != 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_70pct_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 10 not in (0, 3, 7)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_three_quarters_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 4 != 0))
         if is_full_attention:
             key, fn = (
                 ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
@@ -1120,7 +1413,31 @@ def resolve_hybrid_remat_layer_cls(
                 ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
             )
     elif gc_name == "save_attn_ssm_most_moe_fwd":
-        save_moe_here = is_moe and (layer_idx is None or (int(layer_idx) % 5 != 4))
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 5 != 4))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_90pct_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) % 12 != 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
+                if save_moe_here
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if save_moe_here else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
+    elif gc_name == "save_attn_ssm_near_all_moe_fwd":
+        save_moe_here = is_moe and (moe_ord is None or (int(moe_ord) >= 1))
         if is_full_attention:
             key, fn = (
                 ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy)
@@ -1138,9 +1455,113 @@ def resolve_hybrid_remat_layer_cls(
             )
         else:
             key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_half_dispatch_fwd":
+        save_dispatch_here = is_moe and (moe_ord is None or (int(moe_ord) % 2 == 0))
+        if is_full_attention:
+            if save_dispatch_here:
+                key, fn = ("attn_moe_dispatch_fwd", _save_attn_moe_dispatch_fwd_policy)
+            else:
+                key, fn = (
+                    ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+                )
+        else:
+            if save_dispatch_here:
+                key, fn = ("ssm_moe_dispatch_fwd", _save_ssm_moe_dispatch_fwd_policy)
+            else:
+                key, fn = (
+                    ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+                )
+    elif gc_name == "save_attn_ssm_moe_dispatch_fwd":
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_dispatch_fwd", _save_attn_moe_dispatch_fwd_policy)
+                if is_moe
+                else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        else:
+            key, fn = (
+                ("ssm_moe_dispatch_fwd", _save_ssm_moe_dispatch_fwd_policy)
+                if is_moe
+                else ("ssm_fwd", _save_ssm_fwd_policy)
+            )
     elif gc_name == "save_attn_ssm_moe_half_wy_fwd":
         wy_ord = linear_idx if linear_idx is not None else layer_idx
         save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 2 == 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_two_thirds_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 3 != 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_70pct_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 10 not in (0, 3, 7)))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_three_quarters_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 4 != 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_80pct_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 5 != 0))
+        if is_full_attention:
+            key, fn = (
+                ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
+            )
+        elif save_wy_here:
+            key, fn = (
+                ("ssm_wy_moe_up_fwd", _save_ssm_wy_moe_up_fwd_policy)
+                if is_moe
+                else ("ssm_wy_fwd", _save_ssm_wy_fwd_policy)
+            )
+        else:
+            key, fn = ("ssm_moe_up_fwd", _save_ssm_moe_up_fwd_policy) if is_moe else ("ssm_fwd", _save_ssm_fwd_policy)
+    elif gc_name == "save_attn_ssm_moe_90pct_wy_fwd":
+        wy_ord = linear_idx if linear_idx is not None else layer_idx
+        save_wy_here = (not is_full_attention) and (wy_ord is None or (int(wy_ord) % 10 != 0))
         if is_full_attention:
             key, fn = (
                 ("attn_moe_up_fwd", _save_attn_moe_up_fwd_policy) if is_moe else ("attn_fwd", _save_attn_fwd_policy)
