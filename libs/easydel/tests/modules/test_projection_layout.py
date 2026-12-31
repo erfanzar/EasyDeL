@@ -676,15 +676,33 @@ def test_column_parallel_layout_api_does_not_shadow_module_reform_param():
     StateDictConverter.validate_reform_param_schema(rules)
 
 
-def test_lora_rejects_fused_projection_until_layout_aware_loading_exists():
+def test_lora_on_fused_projection_matches_one_adapter_per_projection():
+    """A fused adapter equals separate gate/up adapters that share ``lora_a`` and own their columns of ``lora_b``."""
     layout = dense_gate_up_layout(8)
-    layer = ColumnParallelLinear(
+    base = ColumnParallelLinear(
         4,
         layout.segment_sizes,
         use_bias=False,
+        dtype=jnp.float32,
+        param_dtype=jnp.float32,
         rngs=spx.Rngs(0),
         layout=layout,
     )
+    wrapped = eLoRA(4, 2, layout.segment_sizes, base_module=base, b_init=spx.init.normal(1.0), rngs=spx.Rngs(1))
+    x = np.random.default_rng(0).standard_normal((3, 4)).astype(np.float32)
 
-    with pytest.raises(NotImplementedError, match="fused projection layouts"):
-        eLoRA(4, rank=2, d_out=layout.out_features, base_module=layer, rngs=spx.Rngs(1))
+    with jax.default_matmul_precision("highest"):
+        gate, up = wrapped.split(wrapped(jnp.asarray(x)))
+
+    w, a, b = (np.asarray(p.value) for p in (base.weight, wrapped.lora_a, wrapped.lora_b))
+    assert b.shape == (2, 16)
+    np.testing.assert_allclose(np.asarray(gate), x @ w[:, :8] + x @ a @ b[:, :8], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(up), x @ w[:, 8:] + x @ a @ b[:, 8:], rtol=1e-4, atol=1e-5)
+
+
+def test_lora_split_requires_a_fused_layout():
+    wrapped = eLoRA(4, 2, 8, base_module=ColumnParallelLinear(4, 8, rngs=spx.Rngs(0)), rngs=spx.Rngs(1))
+
+    assert wrapped.layout is None
+    with pytest.raises(ValueError, match="fused projection layout"):
+        wrapped.split(jnp.ones((1, 8)))

@@ -1326,7 +1326,7 @@ def _rebuild_lora_modules_from_checkpoint(
             new_value=eLoRA(
                 int(in_features),
                 int(rank),
-                int(out_features),
+                out_features,
                 base_module=module,
                 rngs=spx.Rngs(0),
                 dtype=getattr(module, "dtype", None),
