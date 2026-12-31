@@ -31,6 +31,11 @@ linear-attention architectures (GatedDeltaNet, KDA, etc.):
         - ``unnest_legacy_kda_forget_gate``: Native-checkpoint hook for saves with a nested ``forget_gate``.
 """
 
+from easydel.layers.linears import (
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
+)
+
 from ._conv_state import (
     apply_conv_with_state,
     apply_manual_depthwise_conv,
@@ -64,9 +69,11 @@ __all__ = (
     "apply_conv_with_state",
     "apply_manual_depthwise_conv",
     "apply_mask_to_padding_states",
+    "can_fuse_column_linears",
     "compute_mamba2_mup_vector",
     "dilated_depthwise_causal_conv",
     "dynamic_update_rows",
+    "fused_column_projections_and_split",
     "kda_layer_spec",
     "packed_depthwise_causal_conv",
     "resolve_kda_chunk_impl",

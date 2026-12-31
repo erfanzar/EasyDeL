@@ -228,6 +228,7 @@ class EasyDeLGradientCheckPointers(StrEnum):
             Implemented via SAVE_ONLY_THESE_NAMES over the known checkpoint targets.
         SAVE_FROM_BOTH_POLICIES: Combines inclusion and exclusion policies.
             Uses both include and exclude lists for maximum flexibility.
+        SAVE_ATTN_*_FWD: Selective forward-save presets (also parameterizable via ``selective:...`` specs).
 
     Example:
         >>> from easydel.infra.etils import EasyDeLGradientCheckPointers
@@ -254,6 +255,10 @@ class EasyDeLGradientCheckPointers(StrEnum):
     ATTN_LMHEAD_NOTSAVEABLE = "attn_lmhead_notsaveable"
     MLP_LMHEAD_NOTSAVEABLE = "mlp_lmhead_notsaveable"
     SAVE_FROM_BOTH_POLICIES = "save_from_both_policies"
+    SAVE_ATTN_FWD = "save_attn_fwd"
+    SAVE_ATTN_SSM_FWD = "save_attn_ssm_fwd"
+    SAVE_ATTN_SSM_MOE_FWD = "save_attn_ssm_moe_fwd"
+    SAVE_ATTN_SSM_INPROJ_MOE_FWD = "save_attn_ssm_inproj_moe_fwd"
 
 
 class EasyDeLPlatforms(StrEnum):
@@ -343,6 +348,10 @@ AVAILABLE_GRADIENT_CHECKPOINTS = tp.Literal[
     "attn_lmhead_notsaveable",
     "mlp_lmhead_notsaveable",
     "save_from_both_policies",
+    "save_attn_fwd",
+    "save_attn_ssm_fwd",
+    "save_attn_ssm_moe_fwd",
+    "save_attn_ssm_inproj_moe_fwd",
 ]
 
 # Type alias for valid scheduler options.
@@ -423,6 +432,8 @@ AVAILABLE_SPARSE_MODULE_TYPES = tp.Literal["bcoo", "bcsr", "coo", "csr"]
 # checkpointing can be applied. Used with name-based checkpoint policies.
 AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "attn_dense",
+    "attn_fwd_lse",
+    "attn_fwd_out",
     "attn_gate",
     "attn_key",
     "attn_key_value",
@@ -433,8 +444,18 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "attn_receptance",
     "attn_value",
     "attn_weights",
+    "conv_fwd",
     "embeddings",
+    "gated_residual_down",
+    "gdr_fwd_out",
+    "gdr_fwd_prev_h",
+    "gdr_fwd_v_new",
+    "gdr_fwd_wy",
     "indexer_topk",
+    "kda_fwd_out",
+    "kda_fwd_prev_h",
+    "kda_fwd_v_new",
+    "kda_fwd_wy",
     "layer_output",
     "lm_head_output",
     "mhc_coefficients",
@@ -456,12 +477,16 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "moe_gate_up",
     "moe_gate_logits",
     "moe_output",
+    "moe_route_meta",
     "moe_router_logits",
+    "moe_shared_up",
     "moe_up",
+    "moe_up_fwd",
     "mtp_attn_residual",
     "mtp_fused",
     "mtp_mlp_residual",
     "mtp_output",
+    "norm_fwd",
     "normed_input",
     "projector_linear",
     "projector_linear1",
@@ -469,8 +494,14 @@ AVAILABLE_GRADIENT_CHECKPOINT_TARGETS = tp.Literal[
     "residual",
     "residual_attn",
     "residual_mlp",
+    "ssm_conv_out",
     "ssm_dt_proj",
+    "ssm_fwd_chunk_gates",
+    "ssm_fwd_dA_cumsum",
+    "ssm_fwd_out",
+    "ssm_fwd_prev_states",
     "ssm_input_proj",
+    "ssm_norm_out",
     "ssm_output_proj",
     "ssm_x_proj",
     "text_projection_output",

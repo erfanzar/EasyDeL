@@ -2158,12 +2158,20 @@ class RuntimeShardingResolver:
             jax.Array: ``x`` with a sharding constraint applied (using
             ``self.mesh``).
         """
+        # shard_map already placed these dimensions. Only apply constraints to
+        # the remaining axes, checking divisibility against the local shape.
+        ambient = jax.sharding.get_abstract_mesh()
+        manual = ambient.manual_axes
+        if manual and len(manual) == len(ambient.axis_names):
+            return x
         spec = self.resolve(
             axes=axes,
             mode=mode,
             dynamic_axes=dynamic_axes,
-            shape=tuple(x.shape),
+            shape=NOT_GIVEN if manual else tuple(x.shape),
         )
+        for axis in manual:
+            spec = strip_axis_from_spec(spec, axis)
         if auto_correct:
             spec = self._sanitize_spec(spec, shape=tuple(x.shape))
         return tp.cast(jax.Array, spx.with_sharding_constraint(x, spec, mesh=self.mesh))

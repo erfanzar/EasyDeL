@@ -52,6 +52,7 @@ from jaxtyping import Array, Bool, Float, Int
 from spectrax.common_types import Replicated
 
 from easydel.infra.sharding import inference_mode_forces_decode, sharding_for_layout
+from easydel.layers import _gpu_dispatch as gd
 
 ScoreFn = tp.Literal["sigmoid", "softmax", "none"]
 GroupScore = tp.Literal["topk_sum", "max"]
@@ -527,6 +528,44 @@ def moe_group_topk_select(
         the kept groups' capacity carry zero weight.
     """
     del pre_bias_logits
+    is_gpu = jax.default_backend() == "gpu"
+    ne, ng, ki = int(n_routed_experts), int(n_group), int(k)
+    bias = e_score_correction_bias
+    bias_ok = bias is None or (
+        jnp.dtype(bias.dtype) in gd.GPU_FLOAT_DTYPES
+        and tuple(int(d) for d in bias.shape) in ((ne,), (1, ne), (int(gate_logits.shape[0]), ne))
+    )
+    gpu_ok = (
+        is_gpu
+        and gd.has_gpu_ffi_support(cute=False, tilelang=True)
+        and gate_logits.ndim == 2
+        and int(gate_logits.shape[1]) == ne
+    )
+    gpu_ok = gpu_ok and score_fn in ("sigmoid", "softmax", "none") and (ng == 1 or group_score in ("topk_sum", "max"))
+    gpu_ok = gpu_ok and 1 <= ne <= 512 and 1 <= ki <= min(16, ne) and 1 <= ng <= 16 and ne % ng == 0
+    gpu_ok = (
+        gpu_ok
+        and int(topk_group) >= 1
+        and int(group_topk_k) >= 1
+        and jnp.dtype(gate_logits.dtype) in gd.GPU_FLOAT_DTYPES
+    )
+    if gpu_ok and bias_ok and not gd.is_batch_or_jvp_tracer(gate_logits, bias):
+        can_run, mesh = gd.resolve_gpu_mesh(gate_logits, bias)
+        if can_run and mesh is None:
+            from easydel.operations import resolve_operation
+
+            kw = dict(
+                k=k,
+                score_fn=score_fn,
+                n_group=n_group,
+                topk_group=topk_group,
+                group_topk_k=group_topk_k,
+                group_score=group_score,
+                norm_topk_prob=norm_topk_prob,
+                routed_scaling_factor=routed_scaling_factor,
+                norm_eps=norm_eps,
+            )
+            return resolve_operation("moe_group_topk_select")(gate_logits, bias, **kw)
 
     scores = _score(gate_logits, score_fn)
 
@@ -547,9 +586,14 @@ def moe_group_topk_select(
         )
         scores_for_choice = jnp.where(eligible, scores_for_choice, -jnp.inf)
 
-    topk_indices = _topk_indices(scores_for_choice, k)
     combine = scores if eligible is None else jnp.where(eligible, scores, jnp.zeros((), scores.dtype))
-    topk_weights = _take_topk(combine, topk_indices)
+    if is_gpu:
+        key = jnp.maximum(scores_for_choice, jnp.finfo(scores_for_choice.dtype).min)
+        topk_indices = jax.lax.top_k(key, k=k)[1].astype(jnp.int32)
+        topk_weights = jnp.take_along_axis(combine, topk_indices, axis=-1)
+    else:
+        topk_indices = _topk_indices(scores_for_choice, k)
+        topk_weights = _take_topk(combine, topk_indices)
 
     if norm_topk_prob:
         topk_weights = normalize_topk_weights(topk_weights, norm_eps)

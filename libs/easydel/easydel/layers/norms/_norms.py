@@ -29,6 +29,7 @@ from spectrax import common_types
 from spectrax.common_types import Replicated
 
 from easydel.infra.sharding import TensorLayout, moe_fsdp_shard_expert_weights_enabled, sharding_for_layout
+from easydel.layers._gpu_dispatch import dispatch_gpu_row_op, has_gpu_ffi_support, is_gpu_float
 
 Axes = int | tp.Sequence[int]
 Initializer = jax.nn.initializers.Initializer
@@ -45,6 +46,36 @@ lowfloats = [
     jnp.float8_e4m3,
     jnp.float8_e8m0fnu,
 ]
+
+
+def _try_gpu_norm(mod: spx.Module, x: Array, gate: Array | None = None) -> Array | None:
+    if not has_gpu_ffi_support() or isinstance(mod.eps, jax.Array) or x.ndim < 1 or not x.size:
+        return None
+    dim = int(x.shape[-1])
+    w = mod.weight.value if (getattr(mod, "with_scale", True) and mod.weight is not None) else None
+    if not (1 <= dim <= 16384) or not is_gpu_float(x, w) or (w is not None and (w.ndim != 1 or int(w.shape[0]) != dim)):
+        return None
+    if isinstance(mod, RMSNorm):
+        tgt = x.dtype if mod.output_dtype is None else mod.output_dtype
+        cdt = jnp.dtype(jnp.float32 if mod.fp32_scale else mod.dtype)
+        odt = jnp.dtype((jnp.bfloat16 if tgt in lowfloats else tgt) if mod.fp32_scale else x.dtype)
+        gs = mod.group_size
+        if isinstance(mod.scale_offset, jax.Array) or (gs is not None and (int(gs) <= 0 or dim % int(gs))):
+            return None
+        if not is_gpu_float(cdt, odt):
+            return None
+        op, ops = "rms_norm", (x,)
+        extra = dict(pass_none_weight=True, scale_offset=float(mod.scale_offset), group_size=gs)
+        extra.update(fp32_scale=mod.fp32_scale, compute_dtype=cdt, output_dtype=odt)
+    else:
+        if gate is not None and (gate.shape != x.shape or not is_gpu_float(gate)):
+            return None
+        if mod.activation not in ("silu", "sigmoid") or mod.n_groups <= 0 or dim % mod.n_groups:
+            return None
+        op, ops = "rms_norm_gated", ((x, gate) if gate is not None else (x,))
+        extra = dict(args_override=(x, gate, w), activation=mod.activation, n_groups=mod.n_groups)
+        extra.update(norm_before_gate=mod.norm_before_gate, rms_norm=mod.rms_norm)
+    return dispatch_gpu_row_op(op, ops, weight=w, min_rows=4096, eps=float(mod.eps), **extra)
 
 
 def promote_dtype(values, *, dtype=None, inexact=None):
@@ -216,6 +247,8 @@ class RMSNorm(spx.Module):
     def forward(self, x: Float[Array, "... dim"]) -> Float[Array, "... dim"]:
         """Apply RMS normalization and optional learned scale to ``x``."""
         org_dtype = x.dtype
+        if (gpu_out := _try_gpu_norm(self, x)) is not None:
+            return gpu_out
         if self.fp32_scale:
             output = self._norm(x.astype(jnp.float32))
             if self.with_scale:
@@ -293,6 +326,8 @@ class RMSNormGated(spx.Module):
         gate: Float[Array, "... hidden_size"] | None = None,
     ) -> Float[Array, "... hidden_size"]:
         """Apply (optionally grouped and gated) RMSNorm / LayerNorm in float32."""
+        if (gpu_out := _try_gpu_norm(self, hidden_states, gate)) is not None:
+            return gpu_out
         input_dtype = hidden_states.dtype
         hs = hidden_states.astype(jnp.float32)
         gate_fn = jax.nn.silu if self.activation == "silu" else jax.nn.sigmoid

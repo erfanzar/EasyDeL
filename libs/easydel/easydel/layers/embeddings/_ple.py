@@ -194,22 +194,36 @@ class PLELayer(spx.Module):
             ``[batch, seq, channels]`` and the trailing float32 state window
             ``[batch, channels, state_len]``.
         """
-        # Lazy import: easydel.layers.linear_attention imports easydel.operations -> easydel.caching.
-        from easydel.layers.linear_attention import dilated_depthwise_causal_conv, packed_depthwise_causal_conv
-
         batch, seq_len, channels = hidden_states.shape
         state_len = self.short_conv_state_len
-        kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
 
         if conv_state is None:
-            # Stateless training/prefill path: keep ``hidden_states`` in its
-            # native activation dtype, preserve sequence length across SP
-            # ranks via 1-hop ``ppermute`` left-halo exchange, and slice only
-            # the trailing ``state_len`` window for ``new_state``.
-            if segment_ids is not None:
-                out = packed_depthwise_causal_conv(hidden_states, kernel, segment_ids, self.conv_dilation)
-            else:
-                out = dilated_depthwise_causal_conv(hidden_states, kernel, dilation=self.conv_dilation)
+            from easydel.layers._gpu_dispatch import dispatch_gpu_conv1d
+
+            conv_activated = (
+                dispatch_gpu_conv1d(
+                    hidden_states,
+                    self.conv1d.value[:, 0, :].T,
+                    segment_ids=segment_ids,
+                    activation="silu",
+                    dilation=self.conv_dilation,
+                    config=self.config,
+                    raw_weight=self.conv1d.value,
+                    allow_channel_shard=True,
+                    require_ok=True,
+                )
+                if (self.conv_kernel_size >= 1 and self.conv_dilation >= 1)
+                else None
+            )
+            if conv_activated is None:
+                from easydel.layers.linear_attention import dilated_depthwise_causal_conv, packed_depthwise_causal_conv
+
+                kernel = self.conv1d.value.astype(jnp.float32)
+                conv_activated = jax.nn.silu(
+                    packed_depthwise_causal_conv(hidden_states, kernel, segment_ids, self.conv_dilation)
+                    if segment_ids is not None
+                    else dilated_depthwise_causal_conv(hidden_states, kernel, dilation=self.conv_dilation)
+                ).astype(hidden_states.dtype)
             if state_len == 0:
                 new_state = jnp.zeros((batch, channels, 0), dtype=jnp.float32)
             elif seq_len >= state_len:
@@ -236,7 +250,9 @@ class PLELayer(spx.Module):
                     new_state,
                     0.0,
                 )
-            return jax.nn.silu(out).astype(hidden_states.dtype), new_state
+            return conv_activated, new_state
+
+        kernel = self.conv1d.value.astype(jnp.float32)  # [K, 1, C]
 
         x = hidden_states.transpose(0, 2, 1).astype(jnp.float32)  # [B, C, S]
         x_full = jnp.concatenate([conv_state.astype(jnp.float32), x], axis=-1)

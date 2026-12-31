@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import easydel as ed
 import jax
 import jax.numpy as jnp
@@ -23,6 +26,7 @@ import pytest
 import spectrax as spx
 from easydel.infra.loss_utils import LossMetrics
 from easydel.infra.sharding import (
+    RuntimeShardingResolver,
     active_dp_spmd_axis,
     dp_spmd_vmap_scope,
     strip_axis_from_spec,
@@ -51,6 +55,55 @@ def test_dp_spmd_scope_and_spec_stripping():
         assert strip_axis_from_spec(Ps("dp", None), "dp") == Ps(None, None)
         assert strip_axis_from_spec(Ps(("dp", "fsdp"), None, "tp"), "dp") == Ps("fsdp", None, "tp")
     assert active_dp_spmd_axis() is None
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize(
+    ("manual", "expected"),
+    [
+        ((), Ps(("dp", "fsdp"), "sp", "tp")),
+        (("dp", "sp"), Ps("fsdp", None, "tp")),
+        (("dp", "fsdp", "sp", "tp"), None),
+    ],
+)
+def test_logical_constraints_exclude_shard_map_axes(monkeypatch, manual, expected):
+    ambient = SimpleNamespace(manual_axes=manual, axis_names=("dp", "fsdp", "sp", "tp"))
+    monkeypatch.setattr(jax.sharding, "get_abstract_mesh", lambda: ambient)
+    apply = MagicMock()
+    monkeypatch.setattr(spx, "with_sharding_constraint", apply)
+    resolver = MagicMock(mesh=object())
+    resolver.resolve.return_value = Ps(("dp", "fsdp"), "sp", "tp")
+    resolver._sanitize_spec.side_effect = lambda spec, **kwargs: spec
+    x = SimpleNamespace(shape=(8, 128, 64))
+    result = RuntimeShardingResolver.shard(resolver, x, axes=("batch", "length", "embed"), mode="train")
+    if expected is None:
+        apply.assert_not_called()
+        assert result is x
+    else:
+        apply.assert_called_once_with(x, expected, mesh=resolver.mesh)
+        assert result is apply.return_value
+
+
+@pytest.mark.cpu_ok
+@pytest.mark.parametrize(
+    ("manual", "expected"),
+    [
+        ((), Ps(("dp", "fsdp"), "sp", "tp", None)),
+        (("dp", "sp"), Ps("fsdp", None, "tp", None)),
+        (("dp", "fsdp", "sp", "tp"), Ps(None, None, None, None)),
+    ],
+)
+def test_attention_shardings_exclude_manual_axes(monkeypatch, manual, expected):
+    from easydel.operations._operation_meta import OperationMetadata
+
+    monkeypatch.setattr(jax.sharding, "get_abstract_mesh", lambda: SimpleNamespace(manual_axes=manual))
+    resolver = MagicMock()
+    layout = (("dp", "fsdp"), "sp", "tp", None)
+    resolver.with_mesh.return_value.resolve.side_effect = lambda axes, **kw: Ps(*layout[: len(axes)])
+    metadata = SimpleNamespace(mesh=None, runtime_sharding_resolver=resolver)
+    rules = OperationMetadata.get_shardings(metadata, "train", softmax_aux=SimpleNamespace(ndim=2, shape=(8, 1)))
+    for spec in rules:
+        assert spec == Ps(*expected[: len(spec)])
 
 
 def test_segment_pool_gather_custom_vjp():
@@ -150,7 +203,9 @@ def test_glm5_next_fused_post_write_remat_dce_and_grad_parity():
     class _Block(ed.EasyDeLBaseModule):
         def __init__(self, config, dtype=jnp.float32, param_dtype=jnp.float32, precision=None, *, rngs):
             super().__init__(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
-            self.moe = Glm5NextTextMoE(config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs)
+            self.moe = Glm5NextTextMoE(
+                config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
+            )
             self.hc = Glm5NextHyperConnection(
                 config=config, dtype=dtype, param_dtype=param_dtype, precision=precision, rngs=rngs
             )
@@ -539,9 +594,7 @@ def test_can_use_dp_spmd_vmap_rejects_pp_and_mpmd_meshes():
 
     # pp > 1 MPMD mesh (pp=2, dp=2) must never enter dp_spmd_vmap
     mpmd_pp2 = spx.create_mesh((2, 2, 1, 1, 1, 1), ("pp", "dp", "fsdp", "ep", "tp", "sp"), mpmd_axis="pp")
-    assert not can_use_dp_spmd_vmap(
-        state=_DummyState(mpmd_pp2), batch_size=4, minibatch_size=4, partition_spec=Ps("dp")
-    )
+    assert not can_use_dp_spmd_vmap(state=_DummyState(mpmd_pp2), batch_size=4, minibatch_size=4, partition_spec=Ps("dp"))
 
     # Degenerate pp == 1 with mpmd_axis="pp" is non-MPMD in SpectraX (is_mpmd=False), so pure SPMD applies
     mpmd_pp1 = spx.create_mesh((1, 2, 2, 1, 1, 1), ("pp", "dp", "fsdp", "ep", "tp", "sp"), mpmd_axis="pp")
@@ -588,5 +641,9 @@ def test_all_shared_expert_and_hyper_moe_models_follow_modular_contract():
             if "fused_post_write_gate(" not in src or "post_write_gate=" not in src:
                 missing_post_write.append(rel)
 
-    assert not missing_shared, f"BaseMoeModule classes with shared experts not passed via shared_expert=: {missing_shared}"
-    assert not missing_post_write, f"Hyper-connection MoE modules missing fused_post_write_gate wiring: {missing_post_write}"
+    assert not missing_shared, (
+        f"BaseMoeModule classes with shared experts not passed via shared_expert=: {missing_shared}"
+    )
+    assert not missing_post_write, (
+        f"Hyper-connection MoE modules missing fused_post_write_gate wiring: {missing_post_write}"
+    )

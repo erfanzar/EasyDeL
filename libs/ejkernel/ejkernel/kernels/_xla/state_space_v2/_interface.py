@@ -42,11 +42,11 @@ import jax.numpy as jnp
 import jaxtyping
 from beartype import beartype
 from jax import lax
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._xla_impl_bwd import _ssm2_bwd
-from ._xla_impl_fwd import _ssm2_fwd, _ssm2_single_step_fwd
+from ._xla_impl_fwd import _ssm2_fwd, _ssm2_packed_fwd, _ssm2_single_step_fwd
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(7, 8))
@@ -229,7 +229,17 @@ def _ssm2_bwd_rule(
         dfinal_state=dfinal_state,
     )
 
-    return (dx, dA, dB, dC, dD, ddt, d_initial_state)
+    # The scan accumulates in the state dtype. Return each tangent in the
+    # dtype of its own primal, including mixed BF16 projections and FP32 dt.
+    return (
+        dx.astype(x.dtype),
+        dA.astype(A.dtype),
+        dB.astype(B.dtype),
+        dC.astype(C.dtype),
+        dD.astype(D.dtype),
+        ddt.astype(dt.dtype),
+        d_initial_state.astype(initial_state.dtype),
+    )
 
 
 _ssm2_core.defvjp(_ssm2_fwd_rule, _ssm2_bwd_rule)
@@ -256,6 +266,8 @@ def state_space_v2(
     precision: lax.Precision | None = None,
     *,
     block_e: int = 128,
+    segment_ids: Int[Array, "batch seq_len"] | None = None,
+    chunk_size: int | None = None,
 ) -> tuple[
     Float[Array, "batch seq_len intermediate_size"],
     Float[Array, "batch num_heads head_dim ssm_state_size"],
@@ -307,6 +319,9 @@ def state_space_v2(
         use_gated_rmsnorm: If True, apply RMSNorm before gating
         rmsnorm_eps: Epsilon for RMSNorm stability
         precision: JAX precision for matmul operations
+        segment_ids: Packed IDs; negative tokens are padding. After the first
+            valid token, a new run starts from zero, including after padding.
+        chunk_size: Chunked backend hint; the XLA scan is independent of it.
 
     Returns:
         Tuple of:
@@ -341,6 +356,8 @@ def state_space_v2(
         ...     use_gated_rmsnorm=True, act_fn=jax.nn.silu,
         ... )
     """
+    if chunk_size is not None and chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     batch_size, seq_len, num_heads, head_dim = x.shape
     dtype = x.dtype
     intermediate_size = num_heads * head_dim
@@ -349,19 +366,21 @@ def state_space_v2(
     B_expanded = jnp.repeat(B, repeats=group_rep, axis=2)
     C_expanded = jnp.repeat(C, repeats=group_rep, axis=2)
 
-    use_single_step = seq_len == 1 and initial_state is not None
-
-    output, ssm_state = _ssm2_core(
-        x=x,
-        A=A,
-        B=B_expanded,
-        C=C_expanded,
-        D=D,
-        dt=dt,
-        initial_state=initial_state,
-        n_groups=n_groups,
-        use_single_step=use_single_step,
-    )
+    if segment_ids is not None:
+        output, ssm_state = _ssm2_packed_fwd(x, A, B_expanded, C_expanded, D, dt, initial_state, segment_ids)
+    else:
+        output, ssm_state = _ssm2_core(
+            x=x,
+            A=A,
+            B=B_expanded,
+            C=C_expanded,
+            D=D,
+            dt=dt,
+            initial_state=initial_state,
+            n_groups=n_groups,
+            use_single_step=seq_len == 1 and initial_state is not None,
+        )
+        ssm_state = ssm_state.astype(dtype)
 
     output = output.reshape(batch_size, seq_len, intermediate_size)
 
@@ -378,4 +397,4 @@ def state_space_v2(
             output = output * act_fn(gate)
 
     del block_e
-    return output.astype(dtype), ssm_state.astype(dtype), conv_state
+    return output.astype(dtype), ssm_state, conv_state

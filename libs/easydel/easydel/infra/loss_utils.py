@@ -1114,11 +1114,14 @@ def _ejkernel_cross_entropy(
     if paxis is not None:
         ce_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
         _eff_z_loss = config.z_loss if z_loss is None else z_loss
+
         # Vocab-parallel CE only engages with a real (>1) ``tp`` axis -- at ``tp == 1`` there is no vocab
         # dimension to shard, so it is a pure-overhead no-op. The vocab-parallel core also does not support
         # ``label_smoothing``/``z_loss``; those fall back to the dense (full-vocab) path here -- the
         # non-chunked CE is only used for small vocabularies, so the full softmax is cheap regardless.
-        if (
+        from easydel.layers._gpu_dispatch import pspec_entry_prod, resolve_gpu_ce_sharding
+
+        _use_tp_ce = (
             ce_mesh is not None
             and "tp" in ce_mesh.axis_names
             and int(ce_mesh.shape["tp"]) > 1
@@ -1126,20 +1129,12 @@ def _ejkernel_cross_entropy(
             and (_eff_z_loss or 0.0) == 0.0
             and config.chunk_block_size is None
             and config.chunk_vocab_size is None
-        ):
+        )
+        if _use_tp_ce:
             _pm = spx.PartitionManager(paxis=paxis)
             _logit_spec = _pm.resolve([BATCH, LENGTH, VOCAB], MODE_TRAIN)
             _token_spec = _pm.resolve([BATCH, LENGTH], MODE_TRAIN)
-
-            def _axis_prod(entry):
-                names = entry if isinstance(entry, tuple) else ((entry,) if entry is not None else ())
-                prod = 1
-                for nm in names:
-                    if nm in ce_mesh.shape:
-                        prod *= int(ce_mesh.shape[nm])
-                return prod
-
-            _vocab_div = _axis_prod(_logit_spec[-1]) if len(_logit_spec) > 0 else 1
+            _vocab_div = pspec_entry_prod(ce_mesh, _logit_spec[-1]) if len(_logit_spec) > 0 else 1
             if (
                 source.ndim != len(_logit_spec)
                 or target.ndim != len(_token_spec)
@@ -1150,9 +1145,8 @@ def _ejkernel_cross_entropy(
             else:
                 ce_in_specs = (_logit_spec, _token_spec, _token_spec)
                 ce_out_specs = _token_spec if reduction == "none" else PartitionSpec()
-
                 pads = [
-                    (-int(dim)) % max(_axis_prod(_token_spec[i]) if i < len(_token_spec) else 1, 1)
+                    (-int(dim)) % max(pspec_entry_prod(ce_mesh, _token_spec[i]) if i < len(_token_spec) else 1, 1)
                     for i, dim in enumerate(_orig_leading)
                 ]
                 if any(p > 0 for p in pads):
@@ -1160,6 +1154,14 @@ def _ejkernel_cross_entropy(
                     source = jnp.pad(source, [(0, p) for p in pads] + [(0, 0)])
                     target = jnp.pad(target, [(0, p) for p in pads], constant_values=config.ignore_index)
                     weights = jnp.pad(weights, [(0, p) for p in pads])
+        elif (
+            platform != "xla"
+            and jax.default_backend() == "gpu"
+            and config.chunk_block_size is None
+            and config.chunk_vocab_size is None
+        ):
+            ce_mesh, ce_in_specs, _tok_spec = resolve_gpu_ce_sharding(paxis, ce_mesh, source.ndim, _orig_leading)
+            ce_out_specs = (_tok_spec if reduction == "none" else PartitionSpec()) if ce_mesh is not None else None
         else:
             ce_mesh = None
 
@@ -1300,6 +1302,8 @@ def fixed_cross_entropy(
     if isinstance(loss_factor, str):
         loss_factor = convert_special_loss_normalizing_factor_to_enum(loss_factor)
 
+    default_ce_platform = config.cross_entropy_platform or ("auto" if jax.default_backend() == "gpu" else "xla")
+
     if config.reduction is not None:
         # PyTorch-style reduction through the fused ejkernel kernel (honors z_loss and
         # label_smoothing via config; runs in compute_dtype).
@@ -1309,7 +1313,7 @@ def fixed_cross_entropy(
             mask.astype(compute_dtype),
             config,
             compute_dtype,
-            config.cross_entropy_platform or "xla",
+            default_ce_platform,
             reduction=config.reduction,
             paxis=paxis,
         )
@@ -1336,7 +1340,7 @@ def fixed_cross_entropy(
             mask.astype(compute_dtype),
             config,
             compute_dtype,
-            config.cross_entropy_platform or "xla",
+            default_ce_platform,
             paxis=paxis,
         )
         denom = jnp.maximum(weight_sum, 1e-8)
@@ -1376,7 +1380,7 @@ def fixed_cross_entropy(
         # sizes the distinct LM-head chunking. The kernel returns a SUM-reduced loss, so divide by the
         # normalizing factor here.
         total_loss, total_z_loss, weight_sum, accuracy = _ejkernel_cross_entropy(
-            source, target, loss_weights, config, compute_dtype, config.cross_entropy_platform or "xla", paxis=paxis
+            source, target, loss_weights, config, compute_dtype, default_ce_platform, paxis=paxis
         )
         if loss_normalizing_factor is not None:
             # NUM_REAL_TARGET_TOKENS is zero when every target is ignored.
@@ -1502,6 +1506,7 @@ def causal_lm_loss_chunked_lm_head(
     logit_cap_fn: tp.Callable[[jax.Array], jax.Array] | None = None,
     token_chunk_size: int | None = None,
     checkpoint: bool = True,
+    paxis: PartitionAxis | None = None,
     **kwargs: tp.Any,
 ) -> LossMetrics:
     """Compute causal-LM cross-entropy by projecting hidden states through the
@@ -1649,6 +1654,16 @@ def causal_lm_loss_chunked_lm_head(
     # chunking is intentionally not applied - it cannot shrink the dominant
     # [B, chunk, V] allocation and only adds a redundant loop.
     loss_weights = jnp.asarray(global_loss_batch["decoder_loss_weights"], jnp.float32)
+    default_ce_platform = config.cross_entropy_platform or ("auto" if jax.default_backend() == "gpu" else None)
+
+    flce_mesh = flce_in_specs = None
+    if paxis is not None and default_ce_platform != "xla" and jax.default_backend() == "gpu":
+        from easydel.layers._gpu_dispatch import resolve_gpu_ce_sharding
+
+        ce_mesh = spx.get_current_stage_mesh(spx.get_incontext_mesh(raise_error=False), raise_error=False)
+        flce_mesh, flce_in_specs, _ = resolve_gpu_ce_sharding(
+            paxis, ce_mesh, 3, (int(shift_hidden_states.shape[0]), int(chunk_size))
+        )
 
     flce_out = _fused_ce(
         hidden=shift_hidden_states,
@@ -1662,8 +1677,10 @@ def causal_lm_loss_chunked_lm_head(
         chunk_size=int(chunk_size),
         compute_dtype=compute_dtype,
         checkpoint=checkpoint,
-        platform=config.cross_entropy_platform,
+        platform=default_ce_platform,
         sparse_skip=config.sparse_loss,
+        mesh=flce_mesh,
+        in_specs=flce_in_specs,
     )
     total_loss = flce_out.loss
     total_z_loss = flce_out.z_loss
@@ -1914,6 +1931,7 @@ class CausalLMLossStrategy(BaseLossStrategy):
             attention_mask=batch.get("attention_mask"),
             config=loss_config,
             batch=batch,
+            paxis=effective_paxis,
             **chunked_loss_kwargs,
         )
 

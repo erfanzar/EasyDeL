@@ -86,5 +86,52 @@ def test_importing_ejkernel_tree_does_not_trigger_jax_backend_init():
     assert proc.returncode == 0, f"stdout:\\n{proc.stdout}\\nstderr:\\n{proc.stderr}"
 
 
+def test_xla_grouped_matmul_can_register_before_pallas():
+    # CUDA with Triton installed imports XLA attention while kernels is still
+    # loading. Exercise that order without requiring any accelerator runtime.
+    script = textwrap.dedent("""
+        import sys
+
+        class LoadXlaFirst:
+            def find_spec(self, fullname, path, target=None):
+                if fullname == 'ejkernel.kernels._cuda':
+                    sys.meta_path.remove(self)
+                    from ejkernel.kernels._xla import grouped_matmul, grouped_matmulv3
+                    assert callable(grouped_matmul) and callable(grouped_matmulv3)
+                    assert 'ejkernel.kernels._pallas' not in sys.modules
+                return None
+
+        hook = LoadXlaFirst()
+        sys.meta_path.insert(0, hook)
+        import ejkernel
+        assert hook not in sys.meta_path
+        """)
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_qsa_can_resolve_both_xla_fallbacks_without_cutlass():
+    script = textwrap.dedent("""
+        import importlib.util
+        from unittest.mock import patch
+
+        find_spec = importlib.util.find_spec
+        def without_cutlass(name, *args, **kwargs):
+            return None if name == "cutlass" else find_spec(name, *args, **kwargs)
+
+        with patch.object(importlib.util, "find_spec", without_cutlass):
+            from ejkernel import kernels, modules
+            assert kernels.cute is None
+            for operation, config in (
+                (modules.QSABlockSparseAttention, modules.QSABlockSparseAttentionConfig),
+                (modules.QSABlockTopKSelect, modules.QSABlockTopKSelectConfig),
+            ):
+                op = operation()
+                fallback = kernels.kernel_registry.get(op.op_id, platform="xla", backend="any")
+                assert op.get_impl(config(platform="cute")) is fallback
+                assert op.get_impl(config(platform="xla")) is fallback
+        """)
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

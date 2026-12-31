@@ -52,6 +52,7 @@ from . import blocksparse_attention as blocksparse_attention
 from . import flash_attention as flash_attention
 from . import quantized_matmul as quantized_matmul
 from . import ragged_page_attention_v3 as ragged_page_attention_v3
+from . import scaled_dot_product_attention as scaled_dot_product_attention
 from . import unified_attention as unified_attention
 
 

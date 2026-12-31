@@ -351,17 +351,14 @@ def apply_phi3_rope(
     rotary_dim = cos.shape[-1]
     with jax.default_matmul_precision("float32"):
         if rotary_dim < query.shape[-1]:
-            query_rot = jnp.concatenate(
-                (query[..., :rotary_dim] * cos + _rotate_neox(query[..., :rotary_dim]) * sin, query[..., rotary_dim:]),
-                axis=-1,
+            q_rot = (query[..., :rotary_dim] * cos + _rotate_neox(query[..., :rotary_dim]) * sin).astype(dtype)
+            k_rot = (key[..., :rotary_dim] * cos + _rotate_neox(key[..., :rotary_dim]) * sin).astype(dtype)
+            return (
+                jnp.concatenate((q_rot, query[..., rotary_dim:].astype(dtype)), axis=-1),
+                jnp.concatenate((k_rot, key[..., rotary_dim:].astype(dtype)), axis=-1),
             )
-            key_rot = jnp.concatenate(
-                (key[..., :rotary_dim] * cos + _rotate_neox(key[..., :rotary_dim]) * sin, key[..., rotary_dim:]),
-                axis=-1,
-            )
-        else:
-            query_rot = query * cos + _rotate_neox(query) * sin
-            key_rot = key * cos + _rotate_neox(key) * sin
+        query_rot = query * cos + _rotate_neox(query) * sin
+        key_rot = key * cos + _rotate_neox(key) * sin
     return query_rot.astype(dtype), key_rot.astype(dtype)
 
 

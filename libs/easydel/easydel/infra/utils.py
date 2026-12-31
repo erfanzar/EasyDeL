@@ -17,15 +17,18 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
+import sys
 import types
 import typing as tp
 import warnings
 from collections.abc import Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import partial
+from functools import lru_cache, partial, wraps
 
 import jax
 import jax.extend
@@ -54,6 +57,167 @@ logger = get_logger(__name__)
 _ATTN_CHECKPOINT_NAME_PATTERN = re.compile(r"^attn_")
 _LMHEAD_CHECKPOINT_NAME_PATTERN = re.compile(r"^lm_head_")
 _MLP_CHECKPOINT_NAME_PATTERN = re.compile(r"^mlp_")
+
+_SAVE_ATTN_FWD_PRIMITIVES = frozenset(
+    "dot_product_attention_fwd dot_product_attention_fwd_wrapper "
+    "dot_product_attention_fp8_fwd dot_product_attention_fp8_fwd_wrapper flash_attention_fwd".split()
+)
+_SELECTIVE_FLAG_SPECS: dict[str, tuple[str, str, str, str]] = {
+    "attn": (
+        "save_attn",
+        "full",
+        "attn_fwd_out attn_fwd_lse moe_route_meta",
+        "flash_attn_fwd fa_fwd bs_fwd cwa_fwd cwa_sparse_ent_fwd dsa_sparse_fwd dsa_gather_fwd qsa_block_sparse_fwd qsa_block_topk_select_fwd",
+    ),
+    "attn_proj": ("save_attn_proj", "full", "attn_qkv attn_query attn_key attn_value", ""),
+    "ssm": (
+        "save_ssm",
+        "lin",
+        "ssm_fwd_out ssm_fwd_dA_cumsum ssm_fwd_prev_states ssm_fwd_chunk_gates gdr_fwd_out gdr_fwd_prev_h gdr_fwd_v_new kda_fwd_out kda_fwd_prev_h kda_fwd_v_new moe_route_meta",
+        "",
+    ),
+    "ssm_inproj": ("save_ssm_inproj", "lin", "ssm_input_proj", ""),
+    "conv": ("save_conv", "lin", "ssm_conv_out ssm_norm_out conv_fwd norm_fwd", "causal_conv1d_fwd rms_norm_gated_fwd"),
+    "wy": (
+        "wy_fraction",
+        "lin",
+        "gdr_fwd_wy kda_fwd_wy",
+        "chunk_wy_prep_sm100 ssm2_chunk_cumsum_and_states",
+    ),
+    "gated_down": ("save_gated_down", "all", "gated_residual_down", ""),
+    "mhc": (
+        "save_mhc",
+        "all",
+        "mhc_coefficients mhc_logits",
+        "mhc_coefficients_fwd mhc_expand_ mhc_collapse_ mhc_prefill_",
+    ),
+    "moe": ("moe_fraction", "moe", "moe_up_fwd moe_route_meta", ""),
+    "route": (
+        "save_moe_route",
+        "moe",
+        "moe_route_meta",
+        "moe_group_topk_select_fwd_ moe_route_sort_block_scan moe_route_sort_block_scatter",
+    ),
+    "moe_shared": ("save_moe_shared", "moe", "moe_shared_up", ""),
+    "moe_dispatch": ("save_moe_dispatch", "moe", "moe_dispatch", ""),
+    "moe_down": ("save_moe_down", "moe", "mlp_down", ""),
+}
+_ALIASES = dict(proj="attn_proj", shared="moe_shared", dispatch="moe_dispatch", inproj="ssm_inproj", down="moe_down")
+_FRAC_FIELDS = frozenset("moe_fraction wy_fraction save_ssm save_ssm_inproj save_moe_dispatch save_moe_down".split())
+_TRUE_VALS, _FALSE_VALS = frozenset(("", "true", "yes", "on", "1")), frozenset(("false", "no", "off", "0"))
+
+
+@dataclass(frozen=True)
+class SelectiveRematConfig:
+    """Parameterized selective-remat config (booleans or ``[0, 1]`` layer fractions)."""
+
+    save_attn: bool = False
+    save_ssm: bool | float = False
+    save_attn_proj: bool = False
+    save_conv: bool = False
+    save_mhc: bool = False
+    save_moe_shared: bool = False
+    save_ssm_inproj: bool | float = False
+    save_moe_dispatch: bool | float = False
+    save_moe_down: bool | float = False
+    moe_fraction: float = 0.0
+    wy_fraction: float = 0.0
+    save_moe_route: bool = False
+    save_gated_down: bool = False
+
+    def __post_init__(self) -> None:
+        for f in _FRAC_FIELDS:
+            v = float(getattr(self, f))
+            if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+                raise ValueError(f"SelectiveRematConfig.{f} must be in [0.0, 1.0], got {v!r}.")
+
+
+_SELECTIVE_BASE_PRESETS = {
+    "save_attn_fwd": SelectiveRematConfig(save_attn=True),
+    "save_attn_ssm_fwd": SelectiveRematConfig(save_attn=True, save_ssm=True),
+    "save_attn_ssm_moe_fwd": SelectiveRematConfig(save_attn=True, save_ssm=True, moe_fraction=1.0),
+    "save_attn_ssm_inproj_moe_fwd": SelectiveRematConfig(
+        save_attn=True, save_attn_proj=True, save_ssm=True, save_ssm_inproj=True, moe_fraction=1.0
+    ),
+}
+SELECTIVE_FWD_REMAT_POLICIES: frozenset[str] = frozenset(_SELECTIVE_BASE_PRESETS)
+
+
+def parse_selective_remat_spec(policy: tp.Any) -> SelectiveRematConfig | None:
+    """Parse a selective-remat preset, ``selective:...`` / ``<preset>:...`` spec, or config."""
+    if isinstance(policy, SelectiveRematConfig):
+        return policy
+    raw = policy.value if hasattr(policy, "value") else policy
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s in _SELECTIVE_BASE_PRESETS:
+        return _SELECTIVE_BASE_PRESETS[s]
+    prefix, sep, body = s.partition(":")
+    base = prefix.strip().lower()
+    cfg = (SelectiveRematConfig() if base == "selective" else _SELECTIVE_BASE_PRESETS.get(base)) if sep else None
+    if cfg is None:
+        return None
+    updates: dict[str, tp.Any] = {}
+    for tok in (t.strip() for t in body.split(",") if t.strip()):
+        key, eq, vs = tok.partition("=")
+        canon = _ALIASES.get(k := key.strip().lower(), k)
+        if canon not in _SELECTIVE_FLAG_SPECS:
+            raise ValueError(f"Unknown selective-remat option {key.strip()!r} in {policy!r}.")
+        fld, v = _SELECTIVE_FLAG_SPECS[canon][0], vs.strip().lower()
+        is_frac = fld in _FRAC_FIELDS
+        if not eq or v in _TRUE_VALS or v in _FALSE_VALS:
+            b = (not eq) or (v in _TRUE_VALS)
+            updates[fld] = float(b) if is_frac else b
+        elif is_frac:
+            updates[fld] = float(v)
+        else:
+            raise ValueError(f"Invalid boolean selective-remat value: {vs!r}.")
+    return replace(cfg, **updates)
+
+
+def is_selective_remat_policy(policy: tp.Any) -> bool:
+    try:
+        return parse_selective_remat_spec(policy) is not None
+    except ValueError:
+        return False
+
+
+def _select_by_fraction(index: int | None, fraction: bool | float, total: int | None = None) -> bool:
+    frac = float(fraction)
+    if frac <= 0.0 or frac >= 1.0 or index is None:
+        return frac > 0.0
+    idx = int(index)
+    if total is not None and int(total) > 0:
+        tot, tgt = int(total), min(int(total), max(0, round(frac * int(total))))
+        return ((idx + 1) * tgt) // tot > (idx * tgt) // tot
+    return math.floor((idx + 1) * frac + 1e-12) > math.floor(idx * frac + 1e-12)
+
+
+@lru_cache(maxsize=128)
+def _build_selective_policy(flags: tuple[str, ...]) -> tuple[str, tp.Callable]:
+    if not flags:
+        return "nothing", jax.checkpoint_policies.nothing_saveable
+    save_names = frozenset(n for f in flags for n in _SELECTIVE_FLAG_SPECS[f][2].split())
+    prefixes = tuple(p for f in flags for p in _SELECTIVE_FLAG_SPECS[f][3].split())
+    save_attn = "attn" in flags
+
+    def _policy(prim, *avals, **params) -> bool:
+        del avals
+        nm = getattr(prim, "name", "")
+        if nm == "name":
+            return params.get("name") in save_names
+        if save_attn and nm in _SAVE_ATTN_FWD_PRIMITIVES:
+            return True
+        if prefixes and nm in ("ejkernel_tilelang_kernel_call", "ejkernel_cute_kernel_call"):
+            pf = params.get("prim_func") if nm == "ejkernel_tilelang_kernel_call" else params.get("fn")
+            return str((getattr(pf, "attrs", None) or {}).get("global_symbol", getattr(pf, "__name__", ""))).startswith(
+                prefixes
+            )
+        return False
+
+    _policy._easydel_selective_fwd_policy = True  # type: ignore[attr-defined]
+    return "_".join(flags), _policy
 
 
 def _select_checkpoint_names_by_regex(
@@ -126,11 +290,15 @@ def canonicalize_dtype(
 
 
 def get_gradient_checkpoint_policy(
-    name: str | EasyDeLGradientCheckPointers,
+    name: str | EasyDeLGradientCheckPointers | SelectiveRematConfig,
     save_names: list[str] | None = None,
     exclude_names: list[str] | None = None,
 ) -> tp.Callable:
-    """Get a gradient checkpointing policy by name or create a custom one."""
+    """Get a gradient checkpointing policy by name, preset, or selective spec."""
+    if (cfg := parse_selective_remat_spec(name)) is not None:
+        flags = tuple(sorted(f for f, (fld, *_) in _SELECTIVE_FLAG_SPECS.items() if float(getattr(cfg, fld)) > 0.0))
+        return _build_selective_policy(flags)[1]
+
     if isinstance(name, EasyDeLGradientCheckPointers):
         name = name.value
 
@@ -422,6 +590,19 @@ def extract_static_parameters(module):
 
 M = tp.TypeVar("M", bound=spx.Module)
 
+_ACTIVE_REMAT_MODULE_REBINDER: ContextVar[tp.Callable[..., tp.Any] | None] = ContextVar(
+    "easydel_active_remat_module_rebinder", default=None
+)
+
+
+@contextmanager
+def active_remat_module_rebinder(rebinder: tp.Callable[..., tp.Any] | None):
+    tok = _ACTIVE_REMAT_MODULE_REBINDER.set(rebinder)
+    try:
+        yield rebinder
+    finally:
+        _ACTIVE_REMAT_MODULE_REBINDER.reset(tok)
+
 
 @tp.overload
 def auto_remat(  # pyright: ignore[reportOverlappingOverload]
@@ -476,14 +657,18 @@ def auto_remat(
         if len(modules) == 1:
             return modules[0]
         return modules
-    if isinstance(policy, (str, EasyDeLGradientCheckPointers)):
+    if isinstance(policy, (str, EasyDeLGradientCheckPointers, SelectiveRematConfig)):
         policy = get_gradient_checkpoint_policy(policy, save_names, exclude_names)
     elif not callable(policy):
         raise ValueError(f"Invalid policy type: {type(policy)}")
 
+    is_selective = bool(getattr(policy, "_easydel_selective_fwd_policy", False))
     outs = ()
     for module in modules:
         assert issubclass(module, spx.Module)
+        if is_selective and issubclass(module, ParallelLinear):
+            outs += (module,)
+            continue
         if getattr(module.forward, "_easydel_auto_remat_wrapped", False):
             outs += (module,)
             continue
@@ -492,20 +677,60 @@ def auto_remat(
         if static_argnums is None:
             static_argnums = ()
 
-        rematted_forward = spx.remat(
-            fn=module.forward,
-            prevent_cse=prevent_cse,
-            policy=policy,
-            mutable=["rng"],
-        )
-        setattr(rematted_forward, "_easydel_auto_remat_wrapped", True)  # noqa
-        module.forward = rematted_forward
+        raw_forward = module.forward
+        rematted_forward = spx.remat(fn=raw_forward, prevent_cse=prevent_cse, policy=policy, mutable=["rng"])
+
+        @wraps(raw_forward)
+        def _bound_remat(self, *args, _rf=rematted_forward, _raw=raw_forward, **kwargs):
+            rb = _ACTIVE_REMAT_MODULE_REBINDER.get()
+            if rb is None:
+                return _rf(self, *args, **kwargs)
+            # A sharded rebinder needs to put the parameter all-gathers inside
+            # this very checkpoint, not wrap a second checkpoint around it.
+            return rb(_rf, _raw, policy, prevent_cse, self, *args, **kwargs)
+
+        _bound_remat._easydel_auto_remat_wrapped, _bound_remat._easydel_auto_remat_raw_forward = True, raw_forward  # type: ignore[attr-defined]
+        module.forward = _bound_remat
 
         outs += (module,)
 
     if len(outs) == 1:
         return outs[0]
     return outs
+
+
+_REMAT_SUBCLASS_CACHE: dict[tuple[type[spx.Module], str, bool], type[spx.Module]] = {}
+
+
+def resolve_hybrid_remat_layer_cls(base_cls: type[M], *, policy, is_full_attention: bool, is_moe: bool, **kw) -> type[M]:
+    """Resolve a cached rematerialized layer class for a hybrid attention/SSM/MoE layer."""
+    cse = bool(kw.get("prevent_cse", True))
+    if (cfg := parse_selective_remat_spec(policy)) is None:
+        sn, ex = kw.get("save_names"), kw.get("exclude_names")
+        return auto_remat(base_cls, policy=policy, prevent_cse=cse, save_names=sn, exclude_names=ex)
+    is_lin = (not is_full_attention) if kw.get("is_linear_attention") is None else bool(kw["is_linear_attention"])
+    li, mi, lidx, nl = kw.get("linear_idx"), kw.get("moe_idx"), kw.get("layer_idx"), kw.get("num_layers")
+    kinds = {
+        "all": (True, None, None),
+        "full": (is_full_attention, None, None),
+        "lin": (is_lin, lidx if li is None else li, kw.get("num_linear_layers") if li is not None else nl),
+        "moe": (is_moe, lidx if mi is None else mi, kw.get("num_moe_layers") if mi is not None else nl),
+    }
+    sel = [
+        f
+        for f, (fld, k, *_) in _SELECTIVE_FLAG_SPECS.items()
+        if kinds[k][0] and _select_by_fraction(kinds[k][1], getattr(cfg, fld), kinds[k][2])
+    ]
+    key, fn = _build_selective_policy(tuple(sorted(sel)))
+    if (cached := _REMAT_SUBCLASS_CACHE.get((base_cls, key, cse))) is not None:
+        return tp.cast(type[M], cached)
+    raw = getattr(base_cls.forward, "_easydel_auto_remat_raw_forward", base_cls.forward)
+    nm = f"_{base_cls.__name__}Remat_{key}"
+    sub = type(nm, (base_cls,), {"__module__": base_cls.__module__, "__qualname__": nm, "forward": raw})
+    if (mod := sys.modules.get(base_cls.__module__)) is not None and not hasattr(mod, nm):
+        setattr(mod, nm, sub)
+    _REMAT_SUBCLASS_CACHE[(base_cls, key, cse)] = rem = auto_remat(sub, policy=fn, prevent_cse=cse)
+    return tp.cast(type[M], rem)
 
 
 # Main FLOP counting function

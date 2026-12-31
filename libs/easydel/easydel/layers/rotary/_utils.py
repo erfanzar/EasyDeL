@@ -78,15 +78,16 @@ def apply_rope_split_half(
         cos = jnp.expand_dims(cos, unsqueeze_dim)
         sin = jnp.expand_dims(sin, unsqueeze_dim)
     orig_dtype = x.dtype
-    if compute_dtype is not None:
-        x, cos, sin = x.astype(compute_dtype), cos.astype(compute_dtype), sin.astype(compute_dtype)
     rot_dim = cos.shape[-1]
+    if compute_dtype is not None:
+        cos, sin = cos.astype(compute_dtype), sin.astype(compute_dtype)
     if rot_dim == x.shape[-1]:
-        out = (x * cos) + (rotate_half(x) * sin)
-    else:
-        x_rot, x_pass = x[..., :rot_dim], x[..., rot_dim:]
-        out = jnp.concatenate([(x_rot * cos) + (rotate_half(x_rot) * sin), x_pass], axis=-1)
-    return out if compute_dtype is None else out.astype(orig_dtype)
+        x_rot = x.astype(compute_dtype) if compute_dtype is not None else x
+        out = (x_rot * cos) + (rotate_half(x_rot) * sin)
+        return out if compute_dtype is None else out.astype(orig_dtype)
+    x_rot = x[..., :rot_dim].astype(compute_dtype) if compute_dtype is not None else x[..., :rot_dim]
+    rot_out = (x_rot * cos) + (rotate_half(x_rot) * sin)
+    return jnp.concatenate([rot_out if compute_dtype is None else rot_out.astype(orig_dtype), x[..., rot_dim:]], axis=-1)
 
 
 @jax.named_scope("easydel-rotary-yarn-find-correction-dim")

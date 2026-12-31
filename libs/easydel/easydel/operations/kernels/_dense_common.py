@@ -291,6 +291,7 @@ class BaseDenseAttentionOp(OperationImpl):
             k_arr, v_arr, head_axis=head_axis, query_sharding=query_sharding, query_head_axis=head_axis
         )
 
+        sp_factor = 1
         if qkv_preserved == [0, 1, 2] and self.metadata.mesh is not None and query_sharding is not None:
             seq_entry = query_sharding[seq_axis] if len(query_sharding) > seq_axis else None
             sp_factor = axis_entry_shard_factor(self.metadata.mesh, seq_entry)
@@ -312,6 +313,7 @@ class BaseDenseAttentionOp(OperationImpl):
                 )
                 if not ok:
                     qkv_preserved = non_sp_preserved
+                    sp_factor = 1
                     query_sharding = self.create_stable_sharding(
                         shardings.query, tensor=q_arr, preserved_indices=qkv_preserved
                     )
@@ -350,7 +352,7 @@ class BaseDenseAttentionOp(OperationImpl):
             value_sharding=value_sharding,
             softmax_aux_sharding=softmax_aux_sharding,
             output_sharding=output_sharding,
-            sp_active=(qkv_preserved == [0, 1, 2]),
+            sp_active=(qkv_preserved == [0, 1, 2] and sp_factor > 1),
         )
 
     def constrain_bthd_output(self, outputs: Array, shardings: AttnShardingRules, *, from_bhtd: bool = False) -> Array:

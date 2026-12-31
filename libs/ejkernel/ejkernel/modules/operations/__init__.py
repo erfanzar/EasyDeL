@@ -182,7 +182,7 @@ from .all_reduce import AllReduce, all_reduce
 from .all_to_all import AllToAll, all_to_all
 from .attention import Attention, attention
 from .blocksparse_attention import BlockSparseAttention, blocksparse_attention
-from .causal_conv1d import CausalConv1D, causal_conv1d
+from .causal_conv1d import CausalConv1D, causal_conv1d, causal_conv1d_split3
 from .chunked_prefill_paged_decode import ChunkedPrefillPagedDecode, chunked_prefill_paged_decode
 from .compressed_window_attention import CompressedWindowAttention, compressed_window_attention
 from .compressed_window_decode import CompressedWindowDecode, compressed_window_decode
@@ -297,6 +297,18 @@ from .gated_delta_rule_grouped_decode import (
     gated_delta_rule_grouped_decode_op,
 )
 from .gated_linear_attention import GLAttention, gla_attention
+from .gated_residual import (
+    GatedResidualInjectConfig,
+    GatedResidualInjectOperation,
+    GatedResidualInjectRmsNormConfig,
+    GatedResidualInjectRmsNormOperation,
+    GatedResidualMixMeanConfig,
+    GatedResidualMixMeanOperation,
+    gated_residual_cute_available,
+    gated_residual_inject,
+    gated_residual_inject_rms_norm,
+    gated_residual_mix_mean,
+)
 from .gdn_compute_schedule_v2 import GDNComputeScheduleV2, compute_schedule_table_v2, gdn_compute_schedule_v2
 from .gdn_spec_window import (
     GdnSpecWindowStates,
@@ -312,6 +324,8 @@ from .grouped_matmul import (
     grouped_matmul_channelwise_pallas_tiles,
     grouped_matmul_channelwise_quantize_rows,
     grouped_matmul_channelwise_slab_tiles,
+    grouped_matmul_down_bwd_fused,
+    grouped_matmul_drhs,
     grouped_matmul_w8a8,
 )
 from .indexer_scores import IndexerScores, indexer_scores
@@ -347,20 +361,36 @@ from .moe_decode_fused_w8a8 import (
     moe_decode_fused_w8a8,
     moe_decode_fused_w8a8_unsupported_reason,
 )
+from .moe_group_topk_select import (
+    MoeGroupTopKSelect,
+    MoeGroupTopKSelectConfig,
+    moe_group_topk_select,
+    moe_group_topk_select_op,
+    moe_group_topk_select_tilelang_available,
+)
 from .moe_local_ffn import MoeLocalFfn, local_ffn_unsupported_reason, moe_local_ffn
+from .moe_route_sort import (
+    MoeRouteSort,
+    MoeRouteSortConfig,
+    moe_route_sort,
+    moe_route_sort_unsupported_reason,
+)
 from .moe_row_gather import (
     MoeRowGather,
     MoeRowGatherQuantized,
     MoeRowGatherSum,
     MoeRowGatherSumPacked,
+    MoeRowScatter,
     moe_row_gather,
     moe_row_gather_quantized,
     moe_row_gather_sum,
     moe_row_gather_sum_packed,
+    moe_row_scatter,
     packed_row_gather_sum_unsupported_reason,
     quantized_row_gather_unsupported_reason,
     row_gather_sum_unsupported_reason,
     row_gather_unsupported_reason,
+    row_scatter_unsupported_reason,
 )
 from .multi_head_latent_attention import FlashMLA, flash_mla
 from .multi_latent_ragged_page_attention import (
@@ -381,6 +411,16 @@ from .page_attention import PageAttention, page_attention
 from .paged_pool_topk import PagedPoolTopK, paged_pool_topk
 from .pooling import MeanPooling, mean_pooling
 from .prefill_page_attention import PrefillPageAttention, prefill_page_attention
+from .qsa_block_sparse_attention import (
+    QSABlockSparseAttention,
+    QSABlockSparseAttentionConfig,
+    qsa_block_sparse_attention,
+)
+from .qsa_block_topk_select import (
+    QSABlockTopKSelect,
+    QSABlockTopKSelectConfig,
+    qsa_block_topk_select,
+)
 from .quantized_matmul import QuantizedMatmul, quantized_matmul
 from .ragged_causal_conv1d import (
     RaggedCausalConv1D,
@@ -434,6 +474,15 @@ from .relative_bias_ragged_page_attention import (
     relative_bias_ragged_page_attention,
 )
 from .ring_attention import RingAttention, ring_attention
+from .rms_norm import (
+    RMSNormConfig,
+    RMSNormGatedConfig,
+    RMSNormGatedOperation,
+    RMSNormOperation,
+    rms_norm,
+    rms_norm_cute_available,
+    rms_norm_gated,
+)
 from .row_permute import RowPermute, row_permute
 from .rwkv4 import RWKV4, rwkv4
 from .rwkv6 import RWKV6, rwkv6
@@ -519,6 +568,12 @@ __all__ = (
     "GatedDeltaRuleConfig",
     "GatedDeltaRuleGroupedDecode",
     "GatedDeltaRuleGroupedDecodeConfig",
+    "GatedResidualInjectConfig",
+    "GatedResidualInjectOperation",
+    "GatedResidualInjectRmsNormConfig",
+    "GatedResidualInjectRmsNormOperation",
+    "GatedResidualMixMeanConfig",
+    "GatedResidualMixMeanOperation",
     "GdnSpecWindowStates",
     "GdnSpecWindowStatesConfig",
     "GroupedMatmul",
@@ -552,13 +607,18 @@ __all__ = (
     "MeanPoolingConfig",
     "MoeDecodeFusedW8A8",
     "MoeDecodeFusedW8A8Config",
+    "MoeGroupTopKSelect",
+    "MoeGroupTopKSelectConfig",
     "MoeLocalFfn",
     "MoeLocalFfnConfig",
+    "MoeRouteSort",
+    "MoeRouteSortConfig",
     "MoeRowGather",
     "MoeRowGatherConfig",
     "MoeRowGatherQuantized",
     "MoeRowGatherSum",
     "MoeRowGatherSumPacked",
+    "MoeRowScatter",
     "MultiLatentRaggedPageAttention",
     "MultiLatentRaggedPageAttentionConfig",
     "MultiLatentRaggedPageAttentionV2",
@@ -573,8 +633,16 @@ __all__ = (
     "PagedPoolTopKConfig",
     "PrefillPageAttention",
     "PrefillPageAttentionConfig",
+    "QSABlockSparseAttention",
+    "QSABlockSparseAttentionConfig",
+    "QSABlockTopKSelect",
+    "QSABlockTopKSelectConfig",
     "QuantizedMatmul",
     "QuantizedMatmulConfig",
+    "RMSNormConfig",
+    "RMSNormGatedConfig",
+    "RMSNormGatedOperation",
+    "RMSNormOperation",
     "RWKV4Config",
     "RWKV6Config",
     "RWKV7Config",
@@ -650,6 +718,7 @@ __all__ = (
     "attention",
     "blocksparse_attention",
     "causal_conv1d",
+    "causal_conv1d_split3",
     "channelwise_quantized_matmul",
     "chunked_prefill_paged_decode",
     "compressed_window_attention",
@@ -673,6 +742,10 @@ __all__ = (
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
     "gated_delta_rule_grouped_decode_op",
+    "gated_residual_cute_available",
+    "gated_residual_inject",
+    "gated_residual_inject_rms_norm",
+    "gated_residual_mix_mean",
     "gdn_compute_schedule_v2",
     "gdn_spec_window_states",
     "gdn_spec_window_states_op",
@@ -684,6 +757,8 @@ __all__ = (
     "grouped_matmul_channelwise_pallas_tiles",
     "grouped_matmul_channelwise_quantize_rows",
     "grouped_matmul_channelwise_slab_tiles",
+    "grouped_matmul_down_bwd_fused",
+    "grouped_matmul_drhs",
     "grouped_matmul_w8a8",
     "indexer_scores",
     "kda_attention",
@@ -708,11 +783,17 @@ __all__ = (
     "mhc_prefill_write",
     "moe_decode_fused_w8a8",
     "moe_decode_fused_w8a8_unsupported_reason",
+    "moe_group_topk_select",
+    "moe_group_topk_select_op",
+    "moe_group_topk_select_tilelang_available",
     "moe_local_ffn",
+    "moe_route_sort",
+    "moe_route_sort_unsupported_reason",
     "moe_row_gather",
     "moe_row_gather_quantized",
     "moe_row_gather_sum",
     "moe_row_gather_sum_packed",
+    "moe_row_scatter",
     "multi_latent_ragged_page_attention",
     "multi_latent_ragged_page_attention_v2",
     "native_sparse_attention",
@@ -724,6 +805,8 @@ __all__ = (
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_block_sparse_attention",
+    "qsa_block_topk_select",
     "quantized_matmul",
     "quantized_row_gather_unsupported_reason",
     "ragged_causal_conv1d",
@@ -760,9 +843,13 @@ __all__ = (
     "reorder_conv_features_for_sharding",
     "resolve_mlp_combine",
     "ring_attention",
+    "rms_norm",
+    "rms_norm_cute_available",
+    "rms_norm_gated",
     "row_gather_sum_unsupported_reason",
     "row_gather_unsupported_reason",
     "row_permute",
+    "row_scatter_unsupported_reason",
     "rwkv4",
     "rwkv6",
     "rwkv7",

@@ -28,6 +28,14 @@ __version__ = "0.4.0"
 
 import sys as _sys
 
+# Apply environment linkup (XLA_FLAGS, LIBTPU_INIT_ARGS, NCCL_*, etc.) BEFORE
+# importing `eformer.loggings` or `.utils`, both of which import `jax`/`jaxlib`.
+from ._linkup import _validate_dependency_versions
+from ._linkup import apply_linkup as _apply_linkup
+from ._linkup import initialize_distributed as _initialize_distributed
+
+_apply_linkup()
+
 try:
     from eformer.loggings import get_logger as _get_logger
 except ModuleNotFoundError:  # pragma: no cover
@@ -37,14 +45,10 @@ except ModuleNotFoundError:  # pragma: no cover
         return _getlogger(name or __name__)
 
 
-from ._linkup import _validate_dependency_versions
-from ._linkup import apply_linkup as _apply_linkup
-from ._linkup import initialize_distributed as _initialize_distributed
 from .utils import LazyModule as _LazyModule
 from .utils import is_package_available as _is_package_available
 
 _logger = _get_logger("EasyDeL")
-_apply_linkup()
 
 # If distributed initialization is explicitly enabled, do it before any
 # compatibility/version imports can pull JAX-heavy modules into the process.

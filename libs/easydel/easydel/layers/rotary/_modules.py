@@ -554,12 +554,12 @@ class MultiModalRotaryEmbedding(RotaryEmbedding):
             query[..., :rotary_dim], key[..., :rotary_dim], cos[..., :rotary_dim], sin[..., :rotary_dim]
         )
         rotate_fn = _rotate_neox if self.is_neox_style else _rotate_gptj
-        q_embed = (q_rot * cos) + (rotate_fn(q_rot) * sin)
-        k_embed = (k_rot * cos) + (rotate_fn(k_rot) * sin)
+        q_embed = ((q_rot * cos) + (rotate_fn(q_rot) * sin)).astype(self.dtype)
+        k_embed = ((k_rot * cos) + (rotate_fn(k_rot) * sin)).astype(self.dtype)
         if rotary_dim < query.shape[-1]:
-            q_embed = jnp.concatenate([q_embed, query[..., rotary_dim:].astype(q_embed.dtype)], axis=-1)
-            k_embed = jnp.concatenate([k_embed, key[..., rotary_dim:].astype(k_embed.dtype)], axis=-1)
-        return q_embed.astype(self.dtype), k_embed.astype(self.dtype)
+            q_embed = jnp.concatenate([q_embed, query[..., rotary_dim:].astype(self.dtype)], axis=-1)
+            k_embed = jnp.concatenate([k_embed, key[..., rotary_dim:].astype(self.dtype)], axis=-1)
+        return q_embed, k_embed
 
 
 @register_rope_strategy(

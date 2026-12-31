@@ -16,7 +16,7 @@
 
 from .alibi_blockwise_attention import AlibiBlockwiseAttn
 from .blocksparse_attention import BlockSparseAttn
-from .causal_conv1d import CausalConv1DOp
+from .causal_conv1d import CausalConv1DOp, CausalConv1DSplit3Op
 from .collectives import (
     AllGatherMatmulOp,
     AllGatherOp,
@@ -38,6 +38,16 @@ from .gated_delta_rule import GatedDeltaRuleOp, GatedDeltaRuleOutput
 from .gated_pool_compress import GatedPoolCompressOp, GatedPoolCompressOutput, gated_pool_compress_op
 from .gdn_compute_schedule_v2 import GDNComputeScheduleV2, GDNComputeScheduleV2Config, compute_schedule_table_v2
 from .glm_moe_dsa_indexer import GlmMoeDsaIndexerOp, GlmMoeDsaIndexerOutput
+from .gpu_training_ops import (
+    FusedCrossEntropyOp,
+    GatedResidualInjectOp,
+    GatedResidualInjectRmsNormOp,
+    GatedResidualMixMeanOp,
+    QsaBlockSparseAttentionOp,
+    QsaBlockTopKSelectOp,
+    RmsNormGatedOp,
+    RmsNormOp,
+)
 from .grouped_matmul import (
     GroupedMatmulChannelwiseOp,
     GroupedMatmulOp,
@@ -71,11 +81,14 @@ from .mhc import (
     SinkhornKnoppOp,
 )
 from .moe_kernels import (
+    MoeGroupTopKSelectOp,
     MoeLocalFfnOp,
+    MoeRouteSortOp,
     MoeRowGatherOp,
     MoeRowGatherQuantizedOp,
     MoeRowGatherSumOp,
     MoeRowGatherSumPackedOp,
+    MoeRowScatterOp,
 )
 from .multi_latent_ragged_page_attention import MultiLatentRaggedPageAttn, MultiLatentRaggedPageAttnV2
 from .packed_compressed_window_attention import PackedCompressedWindowAttn
@@ -109,6 +122,7 @@ __all__ = (
     "AutoRegressiveDecodeAttn",
     "BlockSparseAttn",
     "CausalConv1DOp",
+    "CausalConv1DSplit3Op",
     "ChannelwiseQuantizedMatmulOp",
     "CompressedWindowAttn",
     "CompressedWindowDecodeAttn",
@@ -117,6 +131,7 @@ __all__ = (
     "DualStreamAttn",
     "DualStreamRaggedPageAttn",
     "FlashAttn",
+    "FusedCrossEntropyOp",
     "FusedMlpOp",
     "GDNComputeScheduleV2",
     "GDNComputeScheduleV2Config",
@@ -124,6 +139,9 @@ __all__ = (
     "GatedDeltaRuleOutput",
     "GatedPoolCompressOp",
     "GatedPoolCompressOutput",
+    "GatedResidualInjectOp",
+    "GatedResidualInjectRmsNormOp",
+    "GatedResidualMixMeanOp",
     "GlmMoeDsaIndexerOp",
     "GlmMoeDsaIndexerOutput",
     "GroupedMatmulChannelwiseOp",
@@ -148,17 +166,22 @@ __all__ = (
     "MHCPrefillWriteOp",
     "MeanPoolingOp",
     "MoeDecodeFusedW8A8Op",
+    "MoeGroupTopKSelectOp",
     "MoeLocalFfnOp",
+    "MoeRouteSortOp",
     "MoeRowGatherOp",
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",
     "MoeRowGatherSumPackedOp",
+    "MoeRowScatterOp",
     "MultiLatentRaggedPageAttn",
     "MultiLatentRaggedPageAttnV2",
     "PackedCompressedWindowAttn",
     "PagedFlashAttn",
     "PagedPoolTopKOp",
     "PagedReferenceAttn",
+    "QsaBlockSparseAttentionOp",
+    "QsaBlockTopKSelectOp",
     "QuantizedMatmulOp",
     "RWKV4Op",
     "RWKV6Op",
@@ -177,6 +200,8 @@ __all__ = (
     "RelativeBiasRaggedPageAttn",
     "RingAttn",
     "RingPagedAttn",
+    "RmsNormGatedOp",
+    "RmsNormOp",
     "SSM1Op",
     "SSM1Output",
     "SSM2Op",

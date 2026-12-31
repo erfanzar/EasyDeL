@@ -155,16 +155,28 @@ def ep_carries_batch_inactive_reason(
 
 
 AUTO_CHUNK_BUFFER_BYTES = 2**31
-"""Largest per-core dispatch buffer the automatic ``moe_chunk_size`` keeps in one pass, and the most a chunk holds.
-
-Measured on GLM-5.3-Flash training on TPU v5p (hidden 4096, top-8, bf16 rows, 131072 tokens per core, 4-way tensor
-parallelism): a 12-layer grad step took 12.90 s with 32768-token chunks (a 2 GiB buffer) at a compiled peak of 66.7 GB
-per chip, against 13.02 s and 94.3 GB for the single pass. An earlier configuration of the same step took 24.07 s
-with 4096-token chunks, 22.06-22.51 s with 16384 and 21.32-21.60 s with 32768.
-"""
+"""Largest per-core dispatch buffer the automatic ``moe_chunk_size`` keeps in one pass on TPU/default."""
 
 AUTO_CHUNK_ALIGN = 1024
 """Automatic chunks hold a multiple of this many tokens, so ``tokens * top_k`` suits the row-gather kernels."""
+
+
+@lru_cache(maxsize=4)
+def _effective_auto_chunk_buffer_bytes() -> int:
+    """Return HBM-scaled auto-chunk cap (4 GiB for >=115 GiB GPUs, 8 GiB for >=200 GiB GPUs)."""
+    try:
+        import jax
+
+        if jax.default_backend() in ("gpu", "cuda"):
+            stats = jax.local_devices()[0].memory_stats() or {}
+            limit = int(stats.get("bytes_limit", 0))
+            if limit >= 200 * (1024**3):
+                return 8 * (1024**3)
+            if limit >= 115 * (1024**3):
+                return 4 * (1024**3)
+    except Exception:
+        pass
+    return AUTO_CHUNK_BUFFER_BYTES
 
 
 def auto_moe_chunk_size(
@@ -190,11 +202,12 @@ def auto_moe_chunk_size(
     Returns:
         Tokens per chunk, or ``None`` for the single pass.
     """
+    buffer_bytes = _effective_auto_chunk_buffer_bytes()
     row_bytes = int(num_experts_per_tok) * int(hidden_size) * int(dtype_bytes)
     tokens = int(dispatch_tokens)
-    if tokens * row_bytes <= AUTO_CHUNK_BUFFER_BYTES:
+    if tokens * row_bytes <= buffer_bytes:
         return None
-    max_tokens = max(AUTO_CHUNK_ALIGN, AUTO_CHUNK_BUFFER_BYTES // row_bytes // AUTO_CHUNK_ALIGN * AUTO_CHUNK_ALIGN)
+    max_tokens = max(AUTO_CHUNK_ALIGN, buffer_bytes // row_bytes // AUTO_CHUNK_ALIGN * AUTO_CHUNK_ALIGN)
     num_chunks = -(-tokens // max_tokens)
     chunk = -(-tokens // num_chunks)
     return -(-chunk // AUTO_CHUNK_ALIGN) * AUTO_CHUNK_ALIGN
@@ -282,6 +295,7 @@ def estimate_moe_layout(
     fsdp_shard_expert_weights: bool = False,
     ep_carries_batch: bool = False,
     sp_is_ep_bound: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Estimate the fused-MoE per-core memory and communication footprint.
 
@@ -380,7 +394,15 @@ def estimate_moe_layout(
         # the dispatch a2a happens before the chunk scan (the scan only
         # bounds grouped-matmul live buffers).
         local_expert_size = max(1, int(num_experts) // ep)
-        buffer_rows = ep * local_tokens * min(int(num_experts_per_tok), local_expert_size)
+        worst_case_rows = ep * local_tokens * min(int(num_experts_per_tok), local_expert_size)
+        if ep_capacity_factor is not None:
+            cf = float(ep_capacity_factor)
+            if not math.isfinite(cf) or cf <= 0.0:
+                raise ValueError(f"ep_capacity_factor must be a positive finite number, got {ep_capacity_factor!r}.")
+            bounded_rows = ((max(1, math.ceil(local_tokens * int(num_experts_per_tok) * cf)) + 255) // 256) * 256
+            buffer_rows = min(worst_case_rows, bounded_rows)
+        else:
+            buffer_rows = worst_case_rows
     else:
         buffer_rows = (chunk_tokens if chunk_tokens is not None else dispatch_tokens) * int(num_experts_per_tok)
     dispatch_buffer_bytes = buffer_rows * int(hidden_size) * int(dtype_bytes)
@@ -514,6 +536,7 @@ def _validate_moe_layout_cached(
     ep_carries_batch: bool,
     sp_is_ep_bound: bool,
     inference_mode: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Cached estimate + logging + hard failure for one hashable layout.
 
@@ -561,6 +584,7 @@ def _validate_moe_layout_cached(
         fsdp_shard_expert_weights=fsdp_shard_expert_weights,
         ep_carries_batch=ep_carries_batch,
         sp_is_ep_bound=sp_is_ep_bound,
+        ep_capacity_factor=ep_capacity_factor,
     )
     if inference_mode:
         logger.debug(estimate.summary)
@@ -607,6 +631,7 @@ def validate_moe_layout(
     fsdp_shard_expert_weights: bool = False,
     ep_carries_batch: bool = False,
     sp_is_ep_bound: bool = False,
+    ep_capacity_factor: float | None = None,
 ) -> MoeLayoutEstimate:
     """Estimate an MoE layout, log it at INFO, and hard-fail impossible ones.
 
@@ -639,4 +664,5 @@ def validate_moe_layout(
         bool(ep_carries_batch),
         bool(sp_is_ep_bound),
         bool(is_inference_mode()),
+        None if ep_capacity_factor is None else float(ep_capacity_factor),
     )

@@ -65,6 +65,28 @@ def test_flash_attention_bwd(causal):
         assert _max_abs(tl_g, xla_g) < _FP16_BWD_TOL, f"grad d{name} diff too large"
 
 
+def test_gqa_bf16_rotary_pullback():
+    """FP32 dK/dV accumulators must not leak into BF16 RoPE's mul transpose."""
+    keys = jax.random.split(jax.random.key(_SEED), 4)
+    q, k, v, dy = [
+        (jax.random.normal(key, (1, 128, heads, 256)) * 0.25).astype(jnp.bfloat16)
+        for key, heads in zip(keys, (16, 2, 2, 16), strict=True)
+    ]
+
+    def run(fn):
+        def loss(q, k, v):
+            rotated = k * jnp.asarray(0.75, k.dtype)
+            return (fn(q, rotated, v, causal=True).astype(jnp.float32) * dy).sum()
+
+        return jax.jit(jax.grad(loss, argnums=(0, 1, 2)))(q, k, v)
+
+    actual = run(_tl("flash_attention"))
+    expected = run(_xla("flash_attention"))
+    for grad, ref in zip(actual, expected, strict=True):
+        assert grad.dtype == ref.dtype == jnp.bfloat16
+        assert jnp.linalg.norm((grad - ref).astype(jnp.float32)) < 0.02 * jnp.linalg.norm(ref.astype(jnp.float32))
+
+
 @pytest.mark.parametrize("feat", _FA_FEATURES)
 def test_flash_attention_feature_fwd(feat):
     """Every FA score-space feature is applied natively (no silent drop)."""

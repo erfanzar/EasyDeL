@@ -46,6 +46,7 @@ from ejkernel.ops import BwdParams, FwdParams
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._cute_impl import flash_attention_cute_backward, flash_attention_cute_forward
+from ._sm100_fa4 import is_cute_fa4_eligible, sm100_fa4_attention
 
 PagedKV = Float[Array, "num_blocks block_size num_kv_heads head_dim"]
 DenseKV = Float[Array, "batch seq_len_k num_kv_heads head_dim"]
@@ -84,7 +85,7 @@ def _validate_qkv_shapes(
         - *query*, *key*, *value* must all be rank-4.
         - *key* and *value* must share the same batch and sequence dimensions.
         - GQA constraint: ``query_heads % kv_heads == 0``.
-        - Head dimension must match across Q, K, V.
+        - Q and K must have the same head dimension. FA4 permits a different V width.
 
     For **paged** mode (``block_tables`` provided):
         - *query* must be rank-4 ``(batch, seq_len_q, num_heads, head_dim)``.
@@ -125,10 +126,10 @@ def _validate_qkv_shapes(
 
     if hk != hv:
         raise ValueError(f"KV head mismatch between key and value: key={key.shape}, value={value.shape}")
-    if dk != q_dim or dv != q_dim:
+    if dk != q_dim or (block_tables is not None and dv != q_dim):
         raise ValueError(
             f"Head dimension mismatch: query={q_dim}, key={dk}, value={dv}. "
-            "CUTE flash attention requires matching head dimensions."
+            "Q/K widths must match; paged caches also require the same V width."
         )
     if q_heads % hk != 0:
         raise ValueError(f"query_heads ({q_heads}) must be divisible by kv_heads ({hk}) for GQA/MQA.")
@@ -453,7 +454,7 @@ _flash_attention_call.defvjp(_flash_attention_call_fwd, _flash_attention_call_bw
 def flash_attention(
     query: Float[Array, "batch seq_len_q num_heads head_dim"],
     key: DenseKV | PagedKV,
-    value: DenseKV | PagedKV,
+    value: Float[Array, "batch seq_len_k num_kv_heads value_dim"] | PagedKV,
     attention_mask: (
         Bool[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
         | Int[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
@@ -478,7 +479,7 @@ def flash_attention(
     q_segment_ids: Int[Array, "batch seq_len_q"] | None = None,
     kv_segment_ids: Int[Array, "batch seq_len_k"] | None = None,
     block_tables: BlockTables | None = None,
-) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
+) -> Float[Array, "batch seq_len_q num_heads value_dim"]:
     """Compute scaled dot-product attention using the CuTe DSL kernel.
 
     This is the top-level public entry point registered with the ejKernel
@@ -525,7 +526,7 @@ def flash_attention(
 
     Returns:
         Attention output tensor of shape
-        ``(batch, seq_len_q, num_heads, head_dim)``.
+        ``(batch, seq_len_q, num_heads, value_dim)``.
 
     Raises:
         EjkernelRuntimeError: If inputs have unsupported dtypes or
@@ -585,6 +586,34 @@ def flash_attention(
         if causal:
             effective_causal = False
 
+    if (
+        jnp.dtype(query.dtype) == jnp.dtype(key.dtype)
+        and jnp.dtype(query.dtype) == jnp.dtype(value.dtype)
+        and is_cute_fa4_eligible(
+            dtype=query.dtype,
+            head_dim_qk=int(query.shape[-1]),
+            head_dim_v=int(value.shape[-1]),
+            num_heads=int(query.shape[2]),
+            num_kv_heads=int(key.shape[2]),
+            attention_mask=merged_attention_mask,
+            bias=bias,
+            sliding_window=sliding_window,
+            logits_soft_cap=logits_soft_cap,
+            softmax_aux=softmax_aux,
+            block_tables=block_tables,
+        )
+    ):
+        return sm100_fa4_attention(
+            query,
+            key,
+            value,
+            softmax_scale=softmax_scale,
+            causal=effective_causal,
+            layout="bshd",
+        )
+
+    if value.shape[-1] != query.shape[-1]:
+        raise ValueError("Different Q/K and V widths require a supported dense Blackwell FA4 configuration.")
     return _flash_attention_call(
         query,
         key,

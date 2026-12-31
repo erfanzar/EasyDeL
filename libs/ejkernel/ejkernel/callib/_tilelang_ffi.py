@@ -70,11 +70,40 @@ class _CompiledTilelangKernel:
         kernel: The :class:`tilelang.JITKernel` produced by ``tilelang.compile``.
         adapter_func: The TVM-FFI callable extracted from
             ``kernel.adapter.func`` (this is what JAX will dispatch to).
+        prim_func: Strong reference to the source ``@T.prim_func`` so its
+            ``id()`` cannot be recycled while cached in ``_COMPILE_CACHE``.
     """
 
     target_name: str
     kernel: Any
     adapter_func: Any
+    prim_func: Any = None
+
+
+def tilelang_dynamic(name: str, dtype: str = "int32") -> Any:
+    """Create a dynamic symbolic dimension for TileLang ``@T.prim_func`` shapes.
+
+    Prefers ``tilelang.language.dynamic`` (TileLang >= 0.1.7) and falls back to
+    the legacy ``tilelang.language.symbolic`` alias when ``dynamic`` is absent.
+
+    Args:
+        name: Symbolic dimension name (for example ``"TQ"`` or ``"NS"``).
+        dtype: Integer dtype for the symbolic variable (default ``"int32"``).
+
+    Returns:
+        A TileLang/TVM TIR symbolic variable usable in ``T.Tensor`` buffer
+        shapes and ``T.Kernel`` grid dimensions.
+
+    Raises:
+        RuntimeError: If ``tilelang.language`` exposes neither ``dynamic`` nor
+            ``symbolic``.
+    """
+    import tilelang.language as T
+
+    factory = getattr(T, "dynamic", None) or getattr(T, "symbolic", None)
+    if factory is None:
+        raise RuntimeError("Installed `tilelang.language` exposes neither `dynamic` nor `symbolic`.")
+    return factory(name, dtype)
 
 
 _COMPILE_CACHE: dict[tuple[Any, ...], _CompiledTilelangKernel] = {}
@@ -96,20 +125,6 @@ def _to_shape_dtype_struct(out_shape: Any) -> Any:
     return tree_util.tree_map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), out_shape)
 
 
-def _shape_dtype_key(shaped: Any) -> tuple[tuple[int, ...], str]:
-    """Build a stable compile-cache key fragment from a shaped value.
-
-    Args:
-        shaped: An object with ``shape`` and ``dtype`` attributes.
-
-    Returns:
-        A tuple of ``(shape_tuple, dtype_str)`` suitable for use as a cache
-        key component.  Shape dimensions are coerced to ``int`` to avoid
-        symbolic-int hashability issues.
-    """
-    return (tuple(int(d) for d in shaped.shape), str(shaped.dtype))
-
-
 def _cache_key_hash(cache_key: tuple[Any, ...]) -> str:
     """Build a deterministic SHA-256 hex digest from a compile cache key.
 
@@ -125,8 +140,8 @@ def _cache_key_hash(cache_key: tuple[Any, ...]) -> str:
 def _compile_or_get_kernel(
     *,
     prim_func: Any,
-    in_shaped: tuple[Any, ...],
-    out_shaped: tuple[jax.ShapeDtypeStruct, ...],
+    in_shaped: tuple[Any, ...] = (),
+    out_shaped: tuple[jax.ShapeDtypeStruct, ...] = (),
     target: str | None,
     target_host: str | None,
     pass_configs: tuple[tuple[str, Any], ...] | None,
@@ -134,16 +149,21 @@ def _compile_or_get_kernel(
 ) -> _CompiledTilelangKernel:
     """Compile (or fetch cached) tile-lang prim_func and FFI target metadata.
 
-    Looks up the compile cache by a key derived from the prim_func identity,
-    input/output shapes + dtypes, target, and compile flags. On a cache miss
-    invokes ``tilelang.compile(..., execution_backend='tvm_ffi')`` and
-    records the resulting adapter function under a hashed target name.
+    Looks up the compile cache by a key derived strictly from the parameters
+    that ``tilelang.compile`` actually consumes: the ``prim_func`` identity,
+    target, target host, pass configs, and compile flags. Concrete runtime
+    input/output shapes are intentionally excluded so a single compiled cubin
+    and TVM-FFI target built with ``T.dynamic`` dimensions is reused across all
+    runtime shapes (for example every eSurge token/request bucket) with zero
+    recompilation.
 
     Args:
         prim_func: A ``@T.prim_func`` (or ``tilelang.engine.lower.IRModule``)
             whose parameter list represents ALL buffers (inputs + outputs).
-        in_shaped: Tuple of input shape/dtype descriptors.
-        out_shaped: Tuple of ``jax.ShapeDtypeStruct`` for outputs.
+        in_shaped: Optional tuple of input shape/dtype descriptors (unused by
+            ``tilelang.compile``; accepted for signature compatibility).
+        out_shaped: Optional tuple of ``jax.ShapeDtypeStruct`` for outputs
+            (unused by ``tilelang.compile``; accepted for compatibility).
         target: Optional explicit target string forwarded to ``tilelang.compile``.
         target_host: Optional host target forwarded to ``tilelang.compile``.
         pass_configs: Optional sorted tuple of ``(key, value)`` pass options.
@@ -156,13 +176,12 @@ def _compile_or_get_kernel(
     Raises:
         ValueError: If tile-lang is not installed.
     """
+    _ = in_shaped, out_shaped
     if not CAN_USE_TILELANG_PRIMITIVE:
         raise ValueError("tile-lang primitive path requires `tilelang` to be installed.")
 
     cache_key = (
         id(prim_func),
-        tuple(_shape_dtype_key(arg) for arg in in_shaped),
-        tuple(_shape_dtype_key(arg) for arg in out_shaped),
         target,
         target_host,
         pass_configs,
@@ -196,6 +215,7 @@ def _compile_or_get_kernel(
             target_name=target_name,
             kernel=compiled,
             adapter_func=adapter_func,
+            prim_func=prim_func,
         )
         _COMPILE_CACHE[cache_key] = result
         return result
@@ -222,15 +242,20 @@ def _register_target_once(kernel: _CompiledTilelangKernel) -> None:
             return
 
         error: Exception | None = None
-        register_fns = (
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func, platform="gpu"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func, platform="cuda"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func, platform="CUDA"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func),
-        )
-        for register_fn in register_fns:
+
+        def _try_register(platform: str | None) -> None:
+            kwargs: dict[str, Any] = {"allow_cuda_graph": True}
+            if platform is not None:
+                kwargs["platform"] = platform
             try:
-                register_fn()
+                jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func, **kwargs)
+            except TypeError:
+                kwargs.pop("allow_cuda_graph", None)
+                jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.adapter_func, **kwargs)
+
+        for platform in ("gpu", "cuda", "CUDA", None):
+            try:
+                _try_register(platform)
                 _REGISTERED_TARGETS.add(kernel.target_name)
                 return
             except Exception as exc:
@@ -435,14 +460,75 @@ def build_tilelang_ffi_call(
     return _call
 
 
+@functools.lru_cache(maxsize=1)
+def get_gpu_compute_capability() -> int | None:
+    """Return active NVIDIA GPU compute capability as ``major * 10 + minor`` (e.g. ``103`` for B300)."""
+    try:
+        if jax.default_backend() not in ("gpu", "cuda"):
+            return None
+        devices = jax.devices("gpu")
+        if devices:
+            cc = getattr(devices[0], "compute_capability", None)
+            if cc is not None:
+                if isinstance(cc, str) and "." in cc:
+                    major, minor = cc.split(".", 1)
+                    return int(major) * 10 + int(minor[:1] or 0)
+                if isinstance(cc, tuple) and len(cc) >= 2:
+                    return int(cc[0]) * 10 + int(cc[1])
+                cc_int = round(cc * 10) if isinstance(cc, float) else int(cc)
+                if cc_int < 20:
+                    cc_int *= 10
+                return cc_int
+    except Exception:
+        pass
+    return None
+
+
+def get_gpu_smem_budget_bytes(
+    *,
+    hopper_blackwell: int = 216 * 1024,
+    ampere: int = 156 * 1024,
+    small_gpu: int = 92 * 1024,
+) -> int:
+    """Return an architecture-safe per-CTA shared-memory budget in bytes.
+
+    Preserves Hopper/Blackwell (``sm_90+``, 227 KiB usable SMEM) budgets while
+    clamping Ampere A100 (``sm_80``, 164 KiB) and Ada/consumer GPUs (``sm_89``/
+    ``sm_86``/``sm_75``, 100 KiB or less) so TileLang tile selectors never
+    overflow static/dynamic shared memory.
+    """
+    cc_int = get_gpu_compute_capability()
+    if cc_int is None or cc_int >= 90:
+        return int(hopper_blackwell)
+    if cc_int == 80:
+        return min(int(hopper_blackwell), int(ampere))
+    return min(int(hopper_blackwell), int(small_gpu))
+
+
+def _is_non_nvidia_gpu_backend() -> bool:
+    """Return True when JAX's active GPU backend is non-NVIDIA (e.g. AMD ROCm)."""
+    try:
+        if jax.default_backend() not in ("gpu", "cuda"):
+            return False
+        devices = jax.local_devices()
+        if not devices:
+            return False
+        return not any(
+            isinstance(getattr(dev, "device_kind", None), str) and "NVIDIA" in dev.device_kind.upper() for dev in devices
+        )
+    except Exception:
+        return False
+
+
 def has_tilelang_ffi_support() -> bool:
     """Return whether the tile-lang TVM-FFI primitive path can be used.
 
     Returns:
-        ``True`` if both ``tilelang`` and ``jax_tvm_ffi`` are importable,
+        ``True`` if both ``tilelang`` and ``jax_tvm_ffi`` are importable and
+        the active GPU backend (when GPU is active) is NVIDIA CUDA,
         ``False`` otherwise.
     """
-    return CAN_USE_TILELANG_PRIMITIVE and _HAS_JAX_TVM_FFI
+    return CAN_USE_TILELANG_PRIMITIVE and _HAS_JAX_TVM_FFI and not _is_non_nvidia_gpu_backend()
 
 
 _AUTOTUNE_CACHE: dict[Any, Any] = {}
@@ -556,5 +642,8 @@ def autotune_tilelang_ffi(
 __all__ = [
     "autotune_tilelang_ffi",
     "build_tilelang_ffi_call",
+    "get_gpu_compute_capability",
+    "get_gpu_smem_budget_bytes",
     "has_tilelang_ffi_support",
+    "tilelang_dynamic",
 ]

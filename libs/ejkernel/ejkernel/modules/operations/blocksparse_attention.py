@@ -65,7 +65,10 @@ import functools
 import math
 import os
 import typing
+from importlib import import_module
+from importlib.util import find_spec
 
+import jax
 from jax import numpy as jnp
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
@@ -113,6 +116,85 @@ if typing.TYPE_CHECKING:
     from ejkernel.kernels._pallas.tpu.blocksparse_attention._masks import Mask
     from ejkernel.kernels._triton.blocksparse_attention._mask import SparseMask
 
+_CUTE_MODULE = "ejkernel.kernels._cute.blocksparse_attention"
+
+
+_CUTE_BLOCKED_KEYS = (
+    "softmax_aux",
+    "bias",
+    "attention_mask",
+    "logits_soft_cap",
+    "qkv_layouts",
+    "mask_builder",
+    "sliding_window",
+    "sequence_parallelism_mesh_axis_name",
+)
+_CUTE_SEG_KEYS = ("q_segment_ids", "kv_segment_ids", "q_positions", "kv_positions")
+
+
+def _cute_fa4_blocksparse_kwargs_eligible(
+    kw: dict[str, typing.Any],
+    *,
+    require_large_dim: bool = True,
+    ignore_segments: bool = False,
+) -> bool:
+    """Return True iff *kw* qualifies for Blackwell SM100 2-CTA CuTe FA4."""
+    q, k, v = kw.get("query"), kw.get("key"), kw.get("value")
+    if q is None or k is None or v is None:
+        return False
+    if getattr(q, "ndim", 0) != 4 or getattr(k, "ndim", 0) != 4 or getattr(v, "ndim", 0) != 4:
+        return False
+    if q.dtype != k.dtype or q.dtype != v.dtype:
+        return False
+    batch, num_heads, seq_q, dk = map(int, q.shape)
+    _, num_kv_heads, seq_k, k_dk = map(int, k.shape)
+    dv = int(v.shape[-1])
+    if batch <= 0 or seq_q <= 0 or seq_k <= 0 or k_dk != dk or (require_large_dim and max(dk, dv) <= 128):
+        return False
+    if not ignore_segments and any(kw.get(name) is not None for name in _CUTE_SEG_KEYS):
+        return False
+    if any(kw.get(name) is not None for name in _CUTE_BLOCKED_KEYS):
+        return False
+    try:
+        from ejkernel.kernels._cute.flash_attention._sm100_fa4 import is_cute_fa4_eligible
+    except Exception:
+        return False
+    return is_cute_fa4_eligible(
+        dtype=q.dtype, head_dim_qk=dk, head_dim_v=dv, num_heads=num_heads, num_kv_heads=num_kv_heads
+    )
+
+
+def _cute_fa4_blocksparse_eligible(
+    inv: Invocation[BlockSparseAttentionConfig, Array] | None,
+    *,
+    require_large_dim: bool = True,
+    ignore_segments: bool = False,
+) -> bool:
+    """Return True iff *inv* qualifies for Blackwell SM100 2-CTA CuTe FA4 blocksparse attention."""
+    if inv is None or not isinstance(inv.kwargs, dict):
+        return False
+    return _cute_fa4_blocksparse_kwargs_eligible(
+        inv.kwargs, require_large_dim=require_large_dim, ignore_segments=ignore_segments
+    )
+
+
+def _sp_blocks_native_gpu(inv: Invocation[BlockSparseAttentionConfig, Array] | None) -> bool:
+    """Return True iff *inv* requires native Triton sequence parallelism (non-Ulysses)."""
+    if inv is None or not isinstance(inv.kwargs, dict):
+        return False
+    sp_axis = inv.kwargs.get("sequence_parallelism_mesh_axis_name", None)
+    if sp_axis is None:
+        return False
+    mesh = getattr(inv, "mesh", None)
+    if mesh is None:
+        return True
+    mesh_shape = getattr(mesh, "shape", {}) or {}
+    sp_size = int(mesh_shape.get(sp_axis, 1)) if isinstance(sp_axis, str) else 1
+    if sp_size <= 1:
+        return False
+    override_cfg = getattr(inv, "override_cfg", None)
+    return str(getattr(override_cfg, "sequence_parallel_mode", "auto")) == "native"
+
 
 class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
     """Block-sparse attention kernel with custom optimization logic.
@@ -157,6 +239,9 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         ... )
     """
 
+    prefer_cuda_override: bool = False
+    version: str = "1"
+
     def __init__(self):
         """Initialize BlockSparseAttention module."""
         super().__init__(op_id="blocksparse_attention")
@@ -190,6 +275,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         out_specs: PartitionSpec | None = None,
         check_vma: bool = False,
         sequence_axis_name: str | None = None,
+        padding_only: bool = False,
     ):
         """Create a shard_map wrapper specifically for blocksparse attention.
 
@@ -427,6 +513,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                     chunk_size=chunk_size,
                     causal=causal,
                     fused_backward=fused_backward,
+                    padding_only=padding_only,
                     platform=platform,
                     cfg=active_cfg,
                 )
@@ -450,6 +537,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 chunk_size=chunk_size,
                 causal=causal,
                 fused_backward=fused_backward,
+                padding_only=padding_only,
                 platform=platform,
                 cfg=active_cfg,
             )
@@ -476,10 +564,32 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         Raises:
             ValueError: If no matching implementation is found for the configuration
         """
+        requested = cfg.platform
+        if requested in (Platform.CUTE, "cute") and cfg.backend in (Backend.ANY, Backend.GPU):
+            try:
+                from ejkernel.kernels._cute.flash_attention._sm100_fa4 import has_blackwell_cute_fa4_support
+
+                cute_fa4_ok = has_blackwell_cute_fa4_support()
+            except Exception:
+                cute_fa4_ok = False
+            if cute_fa4_ok and find_spec(_CUTE_MODULE) is not None:
+                if not any(
+                    s.platform == Platform.CUTE for s in kernel_registry.list_implementations("blocksparse_attention")
+                ):
+                    import_module(_CUTE_MODULE)
+                return kernel_registry.get(
+                    algorithm="blocksparse_attention",
+                    platform=Platform.CUTE,
+                    backend=Backend.GPU,
+                )
+            requested = "auto"
+
+        resolved = detect_platform("blocksparse_attention", requested)
+        backend = Backend.ANY if resolved == Platform.XLA else cfg.backend
         return kernel_registry.get(
             algorithm="blocksparse_attention",
-            platform=detect_platform("blocksparse_attention", cfg.platform),
-            backend=cfg.backend,
+            platform=resolved,
+            backend=backend,
         )
 
     def run(
@@ -509,6 +619,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         attention_mask: (
             Bool[Array, "batch num_heads_or_1 seq_len kv_len"] | Int[Array, "batch num_heads_or_1 seq_len kv_len"] | None
         ) = None,
+        padding_only: bool = False,
         cfg: BlockSparseAttentionConfig,
     ) -> Float[Array, "batch num_heads seq_len vhead_dim"]:
         """Execute block-sparse attention with the given configuration.
@@ -546,6 +657,120 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 platform=platform,
                 backend=Backend.ANY if platform == "xla" else cfg.backend,
             )
+
+        cute_check_kw = dict(
+            query=query,
+            key=key,
+            value=value,
+            q_segment_ids=q_segment_ids,
+            kv_segment_ids=kv_segment_ids,
+            q_positions=q_positions,
+            kv_positions=kv_positions,
+            softmax_aux=softmax_aux,
+            bias=bias,
+            attention_mask=attention_mask,
+            logits_soft_cap=logits_soft_cap,
+            qkv_layouts=qkv_layouts,
+            mask_builder=mask_builder,
+            sliding_window=sliding_window,
+            sequence_parallelism_mesh_axis_name=sequence_parallelism_mesh_axis_name,
+        )
+        sp_mode = getattr(cfg, "sequence_parallel_mode", "auto")
+
+        # Auto-upgrade Blackwell SM100 dense/causal MLA & D>128 calls even when an
+        # explicit BlockSparseAttentionConfig(platform="auto") bypassed heuristic_cfg_gpu.
+        if (
+            cfg.platform in (None, "auto")
+            and cfg.backend in (Backend.ANY, Backend.GPU)
+            and _cute_fa4_blocksparse_kwargs_eligible(cute_check_kw, require_large_dim=True)
+        ):
+            cfg = BlockSparseAttentionConfig(
+                fwd_params=cfg.fwd_params,
+                bwd_params=cfg.bwd_params,
+                sequence_parallel_mode=sp_mode,
+                platform="cute",
+                backend="gpu",
+            )
+
+        # Runtime all-valid fast path for padding-only 2-D attention masks: routes unpadded
+        # batches to SM100 CuTe-FA4 while preserving exact fallback segment masking if padded.
+        if (
+            padding_only
+            and q_segment_ids is not None
+            and kv_segment_ids is not None
+            and getattr(q_segment_ids, "ndim", 0) == 2
+            and getattr(kv_segment_ids, "ndim", 0) == 2
+            and int(query.shape[2]) == int(key.shape[2])
+            and cfg.platform in (None, "auto", Platform.CUTE, "cute")
+            and cfg.backend in (Backend.ANY, Backend.GPU)
+            and _cute_fa4_blocksparse_kwargs_eligible(
+                cute_check_kw, require_large_dim=(cfg.platform not in (Platform.CUTE, "cute")), ignore_segments=True
+            )
+        ):
+            cute_impl = self.get_impl(
+                BlockSparseAttentionConfig(
+                    fwd_params=cfg.fwd_params,
+                    bwd_params=cfg.bwd_params,
+                    sequence_parallel_mode=sp_mode,
+                    platform="cute",
+                    backend="gpu",
+                )
+            )
+            fallback_impl = self.get_impl(
+                BlockSparseAttentionConfig(
+                    fwd_params=cfg.fwd_params,
+                    bwd_params=cfg.bwd_params,
+                    sequence_parallel_mode=sp_mode,
+                    platform="auto",
+                    backend=cfg.backend,
+                )
+            )
+            is_all_valid_dyn = (
+                jnp.all(q_segment_ids >= 0)
+                & jnp.all(q_segment_ids == q_segment_ids[:, :1])
+                & jnp.all(q_segment_ids == kv_segment_ids)
+            )
+            shared_kw = dict(
+                softmax_scale=softmax_scale,
+                fwd_params=cfg.fwd_params,
+                bwd_params=cfg.bwd_params,
+                chunk_size=chunk_size,
+                causal=causal,
+                fused_backward=fused_backward,
+            )
+
+            def _dense_cute_branch(operands):
+                q_, k_, v_, _qs, _kvs, _qp, _kvp = operands
+                return cute_impl(query=q_, key=k_, value=v_, **shared_kw)
+
+            def _segmented_fallback_branch(operands):
+                q_, k_, v_, qs_, kvs_, qp_, kvp_ = operands
+                return fallback_impl(
+                    query=q_,
+                    key=k_,
+                    value=v_,
+                    q_segment_ids=qs_,
+                    kv_segment_ids=kvs_,
+                    q_positions=qp_,
+                    kv_positions=kvp_,
+                    softmax_aux=softmax_aux,
+                    logits_soft_cap=logits_soft_cap,
+                    bias=bias,
+                    attention_mask=attention_mask,
+                    sequence_parallelism_mesh_axis_name=sequence_parallelism_mesh_axis_name,
+                    qkv_layouts=qkv_layouts,
+                    mask_builder=mask_builder,
+                    sliding_window=sliding_window,
+                    **shared_kw,
+                )
+
+            return jax.lax.cond(
+                is_all_valid_dyn,
+                _dense_cute_branch,
+                _segmented_fallback_branch,
+                (query, key, value, q_segment_ids, kv_segment_ids, q_positions, kv_positions),
+            )
+
         impl = self.get_impl(cfg)
         return impl(
             query=query,
@@ -572,16 +797,53 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         )
 
     def heuristic_cfg_gpu(self, inv: Invocation[BlockSparseAttentionConfig, Array]) -> BlockSparseAttentionConfig:
-        """Provide default configuration based on invocation context.
+        """Provide default GPU configuration based on invocation context.
 
-        Selects optimal block sizes based on sequence length and head dimension.
+        Selects Blackwell SM100 CuTe FA4 for eligible dense/causal large-dim
+        workloads (or explicit ``platform="cute"``) and Triton otherwise.
 
         Args:
             inv: Invocation object with arguments and metadata
 
         Returns:
-            Default configuration with block sizes
+            Default GPU configuration with block sizes
         """
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested == "xla":
+            return BlockSparseAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=None, num_stages=None),
+                bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=None, num_stages=None),
+                platform="xla",
+                backend="any",
+            )
+
+        sp_blocks_native = _sp_blocks_native_gpu(inv)
+        if not sp_blocks_native and (
+            (requested in (None, "auto") and _cute_fa4_blocksparse_eligible(inv, require_large_dim=True))
+            or (requested == "cute" and _cute_fa4_blocksparse_eligible(inv, require_large_dim=False))
+        ):
+            return BlockSparseAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                platform="cute",
+                backend="gpu",
+            )
+
+        if (
+            not sp_blocks_native
+            and inv is not None
+            and bool(inv.kwargs.get("padding_only", False))
+            and inv.kwargs.get("q_segment_ids") is not None
+            and inv.kwargs.get("kv_segment_ids") is not None
+            and requested in (None, "auto", "cute")
+            and _cute_fa4_blocksparse_eligible(inv, require_large_dim=(requested != "cute"), ignore_segments=True)
+        ):
+            return BlockSparseAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                bwd_params=BwdParams(q_blocksize=64, kv_blocksize=128, num_warps=8, num_stages=2),
+                platform="auto" if requested in (None, "auto") else "cute",
+                backend="gpu",
+            )
 
         return BlockSparseAttentionConfig(
             fwd_params=FwdParams(
@@ -596,7 +858,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
                 num_warps=4,
                 num_stages=2,
             ),
-            platform="triton",
+            platform="triton" if requested in (None, "auto") else str(requested),
             backend="gpu",
         )
 
@@ -720,7 +982,30 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
         sliding_window = inv.kwargs.get("sliding_window", None)
         causal = bool(inv.kwargs.get("causal", True))
         requested = inv.kwargs.get("platform", None)
-        platforms = ("triton", "cuda", "tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+
+        if isinstance(q, jax.core.Tracer) and requested in (None, "auto", "cute", "tilelang", "triton"):
+            return [self.heuristic_cfg_gpu(inv)]
+
+        sp_blocks_native = _sp_blocks_native_gpu(inv)
+        cute_ok = (not sp_blocks_native) and _cute_fa4_blocksparse_eligible(
+            inv, require_large_dim=(requested in (None, "auto"))
+        )
+        cute_padding_ok = (
+            (not sp_blocks_native)
+            and (not cute_ok)
+            and bool(inv.kwargs.get("padding_only", False))
+            and inv.kwargs.get("q_segment_ids") is not None
+            and inv.kwargs.get("kv_segment_ids") is not None
+            and requested in (None, "auto", "cute")
+            and _cute_fa4_blocksparse_eligible(
+                inv, require_large_dim=(requested in (None, "auto")), ignore_segments=True
+            )
+        )
+        if requested in (None, "auto"):
+            base_plats = ("triton", "cuda", "tilelang", "xla")
+            platforms = ("cute", *base_plats) if cute_ok else base_plats
+        else:
+            platforms = (str(requested),)
 
         def window_total(sw):
             """Compute total window span from a sliding window specification."""
@@ -826,6 +1111,24 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             pairs = [(qb, kb, w, s)]
 
         configs: list[BlockSparseAttentionConfig] = []
+        if "cute" in platforms and cute_ok:
+            configs.append(
+                BlockSparseAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    platform="cute",
+                    backend="gpu",
+                )
+            )
+        elif cute_padding_ok:
+            configs.append(
+                BlockSparseAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    bwd_params=BwdParams(q_blocksize=64, kv_blocksize=128, num_warps=8, num_stages=2),
+                    platform="auto" if requested in (None, "auto") else "cute",
+                    backend="gpu",
+                )
+            )
         if "triton" in platforms:
             for qb, kb, w, s in pairs:
                 configs.append(
@@ -1067,6 +1370,7 @@ class BlockSparseAttention(Kernel[BlockSparseAttentionConfig, Array]):
             )
         return configs
 
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
     candidate_cfgs_shard_map_tpu = candidate_cfgs_tpu
     candidate_cfgs_shard_map_xla = candidate_cfgs_xla
@@ -1158,7 +1462,7 @@ _executor: Executor[BlockSparseAttentionConfig, Array] = Executor(
         cache=ConfigCache(),
         policy=AutotunePolicy(
             allow_autotune=True,
-            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "autotune"),
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
             validate_backward=True,
         ),
         tuner=Tuner(warmup=5, iters=100),
@@ -1330,7 +1634,20 @@ def blocksparse_attention(
         )
 
     local_mask_info = None
-    if mask_info is not None:
+    is_padding_only_dense_candidate = False
+    is_trivial_all_valid = (
+        mask_info is not None
+        and mask_info._attention_mask is None
+        and getattr(mask_info, "all_valid", False)
+        and not mask_info.causal_mask_baked_in
+        and not mask_info.sliding_window_baked_in
+        and not mask_info.chunked_mask_baked_in
+        and not mask_info.token_type_ids_baked_in
+        and mask_info.q_positions is None
+        and mask_info.kv_positions is None
+        and query.shape[2] == key.shape[2]
+    )
+    if mask_info is not None and not is_trivial_all_valid:
         # Operate on a shallow copy so lazy derivation of segment IDs, positions, or
         # masks never mutates the caller's MaskInfo in place (mutating ``_attention_mask``
         # or positions would flip ``uses_position_causality()`` on subsequent reuse).
@@ -1341,6 +1658,22 @@ def blocksparse_attention(
             q_ids_for_mask = q_ids_for_mask[:, 0, :]
         if q_ids_for_mask is not None:
             q_mask = q_ids_for_mask >= 0
+
+        is_padding_only_dense_candidate = bool(
+            getattr(mask_info, "padding_only", False)
+            and mask_info._attention_mask is None
+            and not mask_info.causal_mask_baked_in
+            and not mask_info.sliding_window_baked_in
+            and not mask_info.chunked_mask_baked_in
+            and not mask_info.token_type_ids_baked_in
+            and mask_info.q_positions is None
+            and mask_info.kv_positions is None
+            and q_segment_ids is not None
+            and kv_segment_ids is not None
+            and getattr(q_segment_ids, "ndim", 0) == 2
+            and getattr(kv_segment_ids, "ndim", 0) == 2
+            and query.shape[2] == key.shape[2]
+        )
 
         if q_positions is None or kv_positions is None:
             mask_q_pos, mask_kv_pos = local_mask_info.get_or_compute_positions()
@@ -1398,6 +1731,8 @@ def blocksparse_attention(
     )
     if method is None:
         run_kwargs["attention_mask"] = attention_mask
+    if is_padding_only_dense_candidate:
+        run_kwargs["padding_only"] = True
 
     out = _executor(
         BlockSparseAttention(),

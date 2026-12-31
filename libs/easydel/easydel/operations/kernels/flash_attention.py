@@ -116,7 +116,7 @@ class FlashAttn(BaseDenseAttentionOp):
                 )
             return fb_attn(**fb_kwargs)
 
-        if not (query.shape[-1] == key.shape[-1] == value.shape[-1]):
+        if query.shape[-1] != key.shape[-1] or (query.shape[-1] != value.shape[-1] and jax.default_backend() != "gpu"):
             return _fallback()
         if jax.default_backend() == "tpu" and jax.process_count() > 1:
             return _fallback(

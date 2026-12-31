@@ -106,7 +106,7 @@ from easydel.infra.sharding import (
     mesh_axis_size,
     resolve_stage_mesh,
 )
-from easydel.infra.utils import ACT2FN, ArrayParam, auto_remat, blockwise_ffn
+from easydel.infra.utils import ACT2FN, ArrayParam, blockwise_ffn, resolve_hybrid_remat_layer_cls
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -132,10 +132,13 @@ from easydel.layers import (
     torch_interleave_segments_for_tp,
     with_tp_last_axis_sharding,
 )
+from easydel.layers._gpu_dispatch import GPU_FLOAT_DTYPES, has_gpu_ffi_support, resolve_gpu_conv_sharding
 from easydel.layers.attention import UnifiedAttention
 from easydel.layers.linear_attention import (
     apply_conv_with_state,
     apply_mask_to_padding_states,
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
 )
 from easydel.layers.linears import tp_sharded_column_linear, tp_sharded_column_matmul
 from easydel.layers.norms import RMSNorm, lowfloats
@@ -2940,8 +2943,13 @@ class Qwen3NextLinearAttention(spx.Module):
             runtime_softmax_dtype=jnp.float32,
             base_config=self.config,
         )
-        self.gdr_op = GatedDeltaRuleOp(metadata)
-        self.ragged_gdr_op = RaggedGatedDeltaRule(metadata)
+        gpu_gdr_metadata = (
+            OperationMetadata(runtime_dtype=self.dtype, runtime_softmax_dtype=jnp.float32, base_config=self.config)
+            if jax.default_backend() in ("gpu", "cuda") and resolved_state_dtype != self.dtype
+            else metadata
+        )
+        self.gdr_op = GatedDeltaRuleOp(gpu_gdr_metadata)
+        self.ragged_gdr_op = RaggedGatedDeltaRule(gpu_gdr_metadata)
 
     @property
     def reform_param(self):
@@ -3140,31 +3148,86 @@ class Qwen3NextLinearAttention(spx.Module):
                 raise NotImplementedError("Prefix-shared linear attention requires at least two tokens per pass.")
             if cache_metadata is not None:
                 raise NotImplementedError("Prefix-shared linear attention does not take cache metadata.")
+        seg_ids = None
+        if mask_info is not None and seq_len > 1 and not getattr(mask_info, "all_valid", False):
+            seg_ids = getattr(mask_info, "_q_segment_ids", None)
+        if seg_ids is not None:
+            seg_ids = _normalize_packed_segment_ids(seg_ids, seq_len)
+
+        sp_axis = getattr(self.config, "sequence_axis_name", "sp")
         expand_ratio = self.num_v_heads // self.num_k_heads
-        pre_sharded_conv = self.uses_merged_split_proj and _qwen3_next_tp_size(self.config) > 1
+        active_tp_size = _qwen3_next_tp_size(self.config)
+        pre_sharded_conv = self.uses_merged_split_proj and active_tp_size > 1
+        split_qkv_raw: tuple[Array, Array, Array] | None = None
         if self.uses_merged_split_proj:
-            projected_qkvz = self.in_proj_qkvz(hidden_states)
-            if pre_sharded_conv:
-                conv_input, z_flat = self.linear_attention_layout.split_projected_qkvz_pre_sharded(projected_qkvz)
+            merged_projs = (self.in_proj_qkvz, self.in_proj_ba)
+            if (
+                not pre_sharded_conv
+                and cache_view is None
+                and can_fuse_column_linears(merged_projs, hidden_states, config=self.config, tp_size=active_tp_size)
+            ):
+                projected_qkvz, mixed_ba = fused_column_projections_and_split(
+                    merged_projs, hidden_states, checkpoint_tag="ssm_input_proj"
+                )
             else:
-                conv_input, z_flat = self.linear_attention_layout.split_projected_qkvz(projected_qkvz)
+                projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
+                mixed_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
+            conv_input, z_flat = (
+                self.linear_attention_layout.split_projected_qkvz_pre_sharded(projected_qkvz)
+                if pre_sharded_conv
+                else self.linear_attention_layout.split_projected_qkvz(projected_qkvz)
+            )
             z = z_flat.reshape(batch_size, seq_len, self.num_v_heads, self.head_v_dim)
-            mixed_ba = self.in_proj_ba(hidden_states)
             beta, alpha = self.linear_attention_layout.split_projected_ba(mixed_ba, self.num_v_heads)
         elif self.uses_split_proj:
-            projected_qkv = self.in_proj_qkv(hidden_states)
-            z = self.in_proj_z(hidden_states).reshape(batch_size, seq_len, self.num_v_heads, self.head_v_dim)
-            beta = self.in_proj_b(hidden_states)
-            alpha = self.in_proj_a(hidden_states)
-            conv_input = projected_qkv
+            split_projs = (self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a)
+            can_fuse_split = cache_view is None and can_fuse_column_linears(
+                split_projs, hidden_states, config=self.config, tp_size=active_tp_size
+            )
+            use_split_qkv_gpu_conv = (
+                can_fuse_split
+                and seg_ids is None
+                and has_gpu_ffi_support(cute=False, tilelang=True)
+                and not is_mpmd_mesh(self.config.mesh)
+                and active_tp_size <= 1
+                and jnp.dtype(hidden_states.dtype) in GPU_FLOAT_DTYPES
+                and resolve_sp_halo_context(
+                    hidden_states, int(seq_len), self.config.linear_conv_kernel_dim - 1, seq_dim=1, sp_axis=sp_axis
+                )[1]
+                is None
+            )
+            if can_fuse_split:
+                conv_input, z_flat, beta, alpha = fused_column_projections_and_split(
+                    split_projs, hidden_states, checkpoint_tag="ssm_input_proj"
+                )
+                if use_split_qkv_gpu_conv:
+                    split_qkv_raw = tuple(jnp.split(conv_input, [self.key_dim, 2 * self.key_dim], axis=-1))
+            else:
+                conv_input = checkpoint_name(self.in_proj_qkv(hidden_states), "ssm_input_proj")
+                z_flat = checkpoint_name(self.in_proj_z(hidden_states), "ssm_input_proj")
+                beta = checkpoint_name(self.in_proj_b(hidden_states), "ssm_input_proj")
+                alpha = checkpoint_name(self.in_proj_a(hidden_states), "ssm_input_proj")
+            z = z_flat.reshape(batch_size, seq_len, self.num_v_heads, self.head_v_dim)
         else:
-            projected_qkvz = self.in_proj_qkvz(hidden_states)
-            projected_ba = self.in_proj_ba(hidden_states)
+            packed_projs = (self.in_proj_qkvz, self.in_proj_ba)
+            if cache_view is None and can_fuse_column_linears(
+                packed_projs, hidden_states, config=self.config, tp_size=active_tp_size
+            ):
+                projected_qkvz, projected_ba = fused_column_projections_and_split(
+                    packed_projs, hidden_states, checkpoint_tag="ssm_input_proj"
+                )
+            else:
+                projected_qkvz = checkpoint_name(self.in_proj_qkvz(hidden_states), "ssm_input_proj")
+                projected_ba = checkpoint_name(self.in_proj_ba(hidden_states), "ssm_input_proj")
             query, key, value, z, beta, alpha = self.fix_query_key_value_ordering(projected_qkvz, projected_ba)
-            query_flat = query.reshape(batch_size, seq_len, -1)
-            key_flat = key.reshape(batch_size, seq_len, -1)
-            value_flat = value.reshape(batch_size, seq_len, -1)
-            conv_input = jnp.concatenate([query_flat, key_flat, value_flat], axis=-1)
+            conv_input = jnp.concatenate(
+                [
+                    query.reshape(batch_size, seq_len, -1),
+                    key.reshape(batch_size, seq_len, -1),
+                    value.reshape(batch_size, seq_len, -1),
+                ],
+                axis=-1,
+            )
 
         alpha_raw = alpha
         beta_raw = beta
@@ -3173,21 +3236,6 @@ class Qwen3NextLinearAttention(spx.Module):
         alpha_biased = alpha.astype(jnp.float32) + self.dt_bias.value.astype(jnp.float32)
         decay = A[None, None, :] * jax.nn.softplus(alpha_biased)
         beta = jax.nn.sigmoid(beta)
-
-        # Sequence packing: use stored segment ids when they are already present.
-        # Do not access ``mask_info.q_segment_ids`` here; that property can lazily
-        # materialize padding-style ids from an ordinary attention mask. Directly
-        # reading ``_q_segment_ids`` also survives earlier attention layers that may
-        # have materialized ``_attention_mask`` on the same MaskInfo object.
-        seg_ids = None
-        if mask_info is not None and seq_len > 1:
-            # seq_len == 1 is autoregressive decode: slicing packed ids to one
-            # position would keep position 0's id (-1 under left padding),
-            # mismarking the live token; the decode paths carry state via the
-            # cache and need no segment reset.
-            seg_ids = getattr(mask_info, "_q_segment_ids", None)
-        if seg_ids is not None:
-            seg_ids = _normalize_packed_segment_ids(seg_ids, seq_len)
 
         new_conv_state = None
 
@@ -3843,70 +3891,108 @@ class Qwen3NextLinearAttention(spx.Module):
 
             return AttentionLayerOutput(attention_output=output, attention_weight=None, cache_view=new_cache_view)
 
-        sp_axis = getattr(self.config, "sequence_axis_name", "sp")
-        if cache_view is not None:
-            conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
-            conv_output, new_conv_state = apply_conv_with_state(
-                conv_input,
-                self.conv1d,
-                cache_view.conv_state,
-                is_inference=is_inference,
-                d_conv=self.config.linear_conv_kernel_dim,
-                output_dtype=conv_output_dtype,
-                reuse_partial_state=False,
-                sp_axis=sp_axis,
-            )
-        elif seg_ids is not None:
-            # Sequence packing: the causal depthwise conv reaches back ``d_conv-1`` tokens,
-            # so the first tokens of a packed document would otherwise mix in the previous
-            # document's tail. Run a segment-aware conv that zeros any tap crossing a
-            # document boundary (exact; ``d_conv`` is small).
-            conv_output = jax.nn.silu(self._segment_aware_depthwise_conv(conv_input, seg_ids))
-        else:
-            # Training/prefill without cache: use explicit (K-1)-token ppermute halo under SP > 1
-            # so sequence-sharded training never gathers the full sequence; under SP == 1 preserve
-            # the existing direct / stage-replicated conv dispatch.
-            _, active_sp, _, _ = resolve_sp_halo_context(
-                conv_input,
-                int(seq_len),
-                self.config.linear_conv_kernel_dim - 1,
-                seq_dim=1,
-                sp_axis=sp_axis,
-            )
-            if active_sp is not None:
-                kernel = self.conv1d.weight.value
-                conv_dtype = getattr(self.conv1d, "dtype", None) or jnp.promote_types(conv_input.dtype, kernel.dtype)
-                conv_output = jax.nn.silu(
-                    causal_depthwise_conv1d_sp(
-                        conv_input,
-                        kernel,
-                        seq_dim=1,
-                        compute_dtype=conv_dtype,
-                        accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
-                        output_dtype=conv_input.dtype,
-                        sp_axis=sp_axis,
-                    )
-                )
-            elif (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
-                conv_output = jax.nn.silu(self.conv1d(conv_input))
-            else:
-                conv_output = jax.nn.silu(self._stage_replicated_depthwise_conv(conv_input))
+        if split_qkv_raw is not None:
+            from easydel.operations import resolve_operation
 
-        deinterleaved_conv = (
-            split_interleaved_segments_last_axis(
-                conv_output,
-                (self.key_dim, self.key_dim, self.value_dim),
-                config=self.config,
+            q_raw, k_raw, v_raw = split_qkv_raw
+            bias_param = getattr(self.conv1d, "bias", None)
+            _, conv_mesh, conv_in_specs, conv_out_specs, conv_platform = resolve_gpu_conv_sharding(
+                q_raw, batch_size=batch_size, config=self.config
             )
-            if pre_sharded_conv
-            else None
-        )
-        if deinterleaved_conv is not None:
-            conv_query, conv_key, conv_value = deinterleaved_conv
+            conv_query, conv_key, conv_value = resolve_operation("causal_conv1d_split3")(
+                q_raw,
+                k_raw,
+                v_raw,
+                self.conv1d.weight.value[:, 0, :].T,
+                bias_param.value if bias_param is not None else None,
+                None,
+                activation="silu",
+                platform=conv_platform,
+                mesh=conv_mesh,
+                in_specs=conv_in_specs,
+                out_specs=conv_out_specs,
+            )
+            conv_query = checkpoint_name(conv_query.astype(q_raw.dtype), "ssm_conv_out")
+            conv_key = checkpoint_name(conv_key.astype(k_raw.dtype), "ssm_conv_out")
+            conv_value = checkpoint_name(conv_value.astype(v_raw.dtype), "ssm_conv_out")
         else:
-            conv_query = conv_output[:, :, : self.key_dim]
-            conv_key = conv_output[:, :, self.key_dim : self.key_dim * 2]
-            conv_value = conv_output[:, :, self.key_dim * 2 :]
+            if cache_view is not None:
+                conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
+                conv_output, new_conv_state = apply_conv_with_state(
+                    conv_input,
+                    self.conv1d,
+                    cache_view.conv_state,
+                    is_inference=is_inference,
+                    d_conv=self.config.linear_conv_kernel_dim,
+                    output_dtype=conv_output_dtype,
+                    reuse_partial_state=False,
+                    sp_axis=sp_axis,
+                )
+            elif seg_ids is not None:
+                conv_output = jax.nn.silu(self._segment_aware_depthwise_conv(conv_input, seg_ids))
+            else:
+                _, active_sp, _, _ = resolve_sp_halo_context(
+                    conv_input, int(seq_len), self.config.linear_conv_kernel_dim - 1, seq_dim=1, sp_axis=sp_axis
+                )
+                if active_sp is not None:
+                    kernel = self.conv1d.weight.value
+                    conv_dtype = getattr(self.conv1d, "dtype", None) or jnp.promote_types(conv_input.dtype, kernel.dtype)
+                    conv_output = jax.nn.silu(
+                        causal_depthwise_conv1d_sp(
+                            conv_input,
+                            kernel,
+                            seq_dim=1,
+                            compute_dtype=conv_dtype,
+                            accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+                            output_dtype=conv_input.dtype,
+                            sp_axis=sp_axis,
+                        )
+                    )
+                elif (
+                    has_gpu_ffi_support(cute=False, tilelang=True)
+                    and not is_mpmd_mesh(self.config.mesh)
+                    and not pre_sharded_conv
+                    and active_tp_size <= 1
+                    and jnp.dtype(conv_input.dtype) in GPU_FLOAT_DTYPES
+                ):
+                    from easydel.operations import resolve_operation
+
+                    bias_param = getattr(self.conv1d, "bias", None)
+                    _, conv_mesh, conv_in_specs, conv_out_specs, conv_platform = resolve_gpu_conv_sharding(
+                        conv_input, batch_size=batch_size, config=self.config
+                    )
+                    conv_output = resolve_operation("causal_conv1d")(
+                        conv_input,
+                        self.conv1d.weight.value[:, 0, :].T,
+                        bias_param.value if bias_param is not None else None,
+                        None,
+                        None,
+                        activation="silu",
+                        return_conv_state=False,
+                        platform=conv_platform,
+                        mesh=conv_mesh,
+                        in_specs=conv_in_specs,
+                        out_specs=conv_out_specs,
+                    ).astype(conv_input.dtype)
+                elif (self.uses_split_proj or self.uses_merged_split_proj) and not is_mpmd_mesh(self.config.mesh):
+                    conv_output = jax.nn.silu(self.conv1d(conv_input))
+                else:
+                    conv_output = jax.nn.silu(self._stage_replicated_depthwise_conv(conv_input))
+                conv_output = checkpoint_name(conv_output, "ssm_conv_out")
+
+            deinterleaved_conv = (
+                split_interleaved_segments_last_axis(
+                    conv_output, (self.key_dim, self.key_dim, self.value_dim), config=self.config
+                )
+                if pre_sharded_conv
+                else None
+            )
+            if deinterleaved_conv is not None:
+                conv_query, conv_key, conv_value = deinterleaved_conv
+            else:
+                conv_query = conv_output[:, :, : self.key_dim]
+                conv_key = conv_output[:, :, self.key_dim : self.key_dim * 2]
+                conv_value = conv_output[:, :, self.key_dim * 2 :]
 
         query = conv_query.reshape(batch_size, seq_len, self.num_k_heads, self.head_k_dim)
         key = conv_key.reshape(batch_size, seq_len, self.num_k_heads, self.head_k_dim)
@@ -3997,6 +4083,8 @@ class Qwen3NextLinearAttention(spx.Module):
             partition_manager=self.config.runtime_sharding_resolver,
         )
         output = self.norm(output, z)
+        if cache_view is None:
+            output = checkpoint_name(output, "ssm_norm_out")
         output = output.reshape(batch_size, seq_len, -1)
         output = _apply_tp_last_axis_sharding(output, self.config)
         output = self.out_proj(output)
@@ -4294,14 +4382,32 @@ class Qwen3NextModel(EasyDeLBaseModule):
                 param_dtype=param_dtype,
                 rngs=rngs,
             )
-        remat_layer_block = auto_remat(
-            Qwen3NextDecoderLayer,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
+        linear_ordinals: dict[int, int] = {}
+        moe_ordinals: dict[int, int] = {}
+        _lin_ord = _moe_ord = 0
+        for _idx in range(config.num_hidden_layers):
+            if not config.is_full_attention_layer(_idx):
+                linear_ordinals[_idx] = _lin_ord
+                _lin_ord += 1
+            if config.is_moe_layer(_idx):
+                moe_ordinals[_idx] = _moe_ord
+                _moe_ord += 1
 
         def _build_layer(layer_idx: int) -> Qwen3NextDecoderLayer:
+            remat_layer_block = resolve_hybrid_remat_layer_cls(
+                Qwen3NextDecoderLayer,
+                policy=config.gradient_checkpointing,
+                is_full_attention=config.is_full_attention_layer(layer_idx),
+                is_moe=config.is_moe_layer(layer_idx),
+                layer_idx=layer_idx,
+                linear_idx=linear_ordinals.get(layer_idx),
+                moe_idx=moe_ordinals.get(layer_idx),
+                num_layers=config.num_hidden_layers,
+                num_linear_layers=_lin_ord,
+                num_moe_layers=_moe_ord,
+                save_names=config.gradient_checkpointing_targets,
+                exclude_names=config.gradient_checkpointing_targets,
+            )
             return remat_layer_block(
                 config=config,
                 layer_idx=layer_idx,
