@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import math
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -33,10 +34,14 @@ import numpy as np
 from eformer.loggings import get_logger
 from jax import lax
 from jax import numpy as jnp
+from jax.ad_checkpoint import checkpoint_name
 from jaxtyping import Array, Float, Int
 from spectrax import common_types
 
 from easydel.infra.sharding import MeshLike, RuntimeShardingResolver, coerce_runtime_sharding_resolver
+from easydel.layers import _gpu_dispatch as gd
+from easydel.utils.helpers import check_bool_flag
+from easydel.utils.inference_mode import is_inference_mode
 
 from ._expert_stats import maybe_record_group_sizes
 
@@ -303,7 +308,14 @@ def sort_activations(
 
 
 def _inverse_permutation(sort_indices: jax.Array) -> jax.Array:
-    """Invert a permutation via argsort (cheaper than an index scatter on TPU)."""
+    """Invert a permutation of ``range(N)`` (O(N) scatter on GPU, argsort on TPU)."""
+    if jax.default_backend() in ("gpu", "cuda"):
+        n = sort_indices.shape[0]
+        return (
+            jnp.zeros((n,), dtype=sort_indices.dtype)
+            .at[sort_indices]
+            .set(jnp.arange(n, dtype=sort_indices.dtype), unique_indices=True)
+        )
     return jnp.argsort(sort_indices).astype(sort_indices.dtype)
 
 
@@ -400,13 +412,49 @@ def repeat_sort_activations(
 
 
 def _moe_row_gather_kernels():
-    """The registered ``moe_row_gather`` / ``moe_row_gather_sum`` operations (Pallas TPU with XLA fallback)."""
+    """The registered ``moe_row_gather`` / ``moe_row_gather_sum`` operations (Pallas TPU / TileLang GPU / XLA)."""
     from easydel.operations import resolve_operation
 
     return (
         resolve_operation("moe_row_gather"),
         resolve_operation("moe_row_gather_sum"),
     )
+
+
+def _moe_row_scatter_kernel():
+    """The registered ``moe_row_scatter`` operation (CuTe GPU / XLA)."""
+    from easydel.operations import resolve_operation
+
+    return resolve_operation("moe_row_scatter")
+
+
+def _can_use_row_scatter(x, k: int, num_out_rows: int, out_dtype, **kw) -> bool:
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return False
+    from ejkernel.modules import row_scatter_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+    dst_spec = jax.ShapeDtypeStruct((int(x.shape[0]), int(k)), jnp.int32)
+    return row_scatter_unsupported_reason(x, dst_spec, int(num_out_rows), out_dtype=out_dtype, **kw) is None
+
+
+def _sort_routes(keys: jax.Array, num_experts: int, allow_gpu: bool = True):
+    if allow_gpu and (rs := _try_gpu_moe_route_sort(keys, num_experts)) is not None:
+        return rs
+    return jnp.argsort(keys), None, None
+
+
+def _try_gpu_moe_route_sort(sort_keys: jax.Array, num_experts: int) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    if jax.default_backend() not in ("gpu", "cuda") or check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return None
+    if gd.is_batch_or_jvp_tracer(sort_keys) or gd.resolve_gpu_mesh(sort_keys) != (True, None):
+        return None
+    from ejkernel.modules import moe_route_sort_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+    if moe_route_sort_unsupported_reason(sort_keys, num_experts) is not None:
+        return None
+    from easydel.operations import resolve_operation
+
+    return resolve_operation("moe_route_sort")(sort_keys, num_experts)
 
 
 def _moe_row_gather_quantized_kernel():
@@ -450,7 +498,9 @@ def row_gather_valid_prefix_unsupported_reason(
     inputs: jax.Array,
     out_hidden: int | None = None,
 ) -> str | None:
-    """Why :func:`sort_activations_valid_prefix` cannot run its Pallas TPU kernel here (``None``: it can)."""
+    """Why :func:`sort_activations_valid_prefix` cannot run its accelerator row-gather kernel here (``None``: it can)."""
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "FORCE_NATIVE_RUNTIME selects the native path"
     from ejkernel.modules import row_gather_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
 
     if inputs.ndim != 2:
@@ -527,10 +577,12 @@ def sort_activations_valid_prefix(
 
 
 def row_gather_dispatch_unsupported_reason(inputs: jax.Array, repeats: int) -> str | None:
-    """Why :func:`kernel_repeat_sort_activations` cannot run its Pallas kernels here (``None``: it can).
+    """Why :func:`kernel_repeat_sort_activations` cannot run its accelerator kernels here (``None``: it can).
 
-    Checks the forward gather and the backward gather-sum. Only shapes and dtypes are read.
+    Checks ``FORCE_NATIVE_RUNTIME``, the forward gather, and the backward gather-sum. Only shapes and dtypes are read.
     """
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "FORCE_NATIVE_RUNTIME selects the native path"
     from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
         row_gather_sum_unsupported_reason,
         row_gather_unsupported_reason,
@@ -555,10 +607,12 @@ def row_gather_dispatch_unsupported_reason(inputs: jax.Array, repeats: int) -> s
 def row_gather_combine_unsupported_reason(
     intermediate: jax.Array, weights: jax.Array, out_dtype: jnp.dtype
 ) -> str | None:
-    """Why :func:`kernel_unsort_combine` cannot run its Pallas kernels here (``None``: it can).
+    """Why :func:`kernel_unsort_combine` cannot run its accelerator kernels here (``None``: it can).
 
-    Checks the forward gather-sum and the backward scaled gather with its fused row dot.
+    Checks ``FORCE_NATIVE_RUNTIME``, the forward gather-sum, and the backward scaled gather with its fused row dot.
     """
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False):
+        return "FORCE_NATIVE_RUNTIME selects the native path"
     from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
         row_gather_sum_unsupported_reason,
         row_gather_unsupported_reason,
@@ -597,6 +651,8 @@ def _prefer_xla_row_gather(tokens: int, hidden: int, dtype: jnp.dtype) -> bool:
     source buffer, whereas at ``H >= 3072`` Pallas wins by 1.8x-2.4x. Fused
     gather-sum (combine forward and dispatch VJP) stays on Pallas at all widths.
     """
+    if jax.default_backend() in ("gpu", "cuda"):
+        return False
     return (
         int(hidden) <= _XLA_ROW_GATHER_MAX_HIDDEN
         and int(tokens) * int(hidden) * jnp.dtype(dtype).itemsize <= _XLA_ROW_GATHER_MAX_SOURCE_BYTES
@@ -611,6 +667,10 @@ def _kernel_repeat_sort(
     repeats: int,
     use_xla_gather: bool,
 ):
+    if not use_xla_gather and _can_use_row_scatter(inputs, repeats, int(inverse_indices.shape[0]), inputs.dtype):
+        return _moe_row_scatter_kernel()(
+            inputs, inverse_indices.reshape(int(inputs.shape[0]), repeats), int(inverse_indices.shape[0])
+        )[0]
     rows = jax.lax.div(sort_indices, jnp.asarray(repeats, dtype=sort_indices.dtype))
     if use_xla_gather:
         return jnp.take(inputs, rows, axis=0)
@@ -697,30 +757,34 @@ def _permute_by_key(key: jax.Array, values: jax.Array) -> jax.Array:
     TPU v5p at 131072 tokens per sequence, the combine backward's 1-D gathers (262,144 fp32 values per 32768-token
     chunk) took 1.32 s of one chip's op time and the sorts that replace them 0.05 s.
     """
+    if jax.default_backend() in ("gpu", "cuda"):
+        return jnp.zeros_like(values).at[key.astype(jnp.int32)].set(values, unique_indices=True)
     return jax.lax.sort((key.astype(jnp.int32), values), num_keys=1)[1]
 
 
 def _kernel_unsort_combine_bwd(out_dtype, use_xla_gather, residuals, d_out):
     del out_dtype
     intermediate, weights, sort_indices, inverse_indices = residuals
-    k = weights.shape[1]
+    k, n_rows, idt = int(weights.shape[1]), int(intermediate.shape[0]), intermediate.dtype
+    if not use_xla_gather and _can_use_row_scatter(d_out, k, n_rows, idt, scale=weights, dot_with=intermediate):
+        di, dw = _moe_row_scatter_kernel()(
+            d_out, inverse_indices.reshape(weights.shape), n_rows, scale=weights, dot_with=intermediate, out_dtype=idt
+        )
+        return di.astype(idt), dw.astype(weights.dtype), _float0_zeros(sort_indices), _float0_zeros(inverse_indices)
     rows = jax.lax.div(sort_indices, jnp.asarray(k, dtype=sort_indices.dtype))
-    # weights.reshape(-1)[sort_indices], since sort_indices[inverse_indices[i]] == i.
-    scale = _permute_by_key(inverse_indices, weights.reshape(-1).astype(jnp.float32))
-    # Expert row i belongs to route sort_indices[i]: d_intermediate[i] = w[route] * d_out[token], and the weight's
-    # gradient is the dot of that token's output cotangent with the (unscaled) expert row.
+    is_gpu, w_flat = jax.default_backend() in ("gpu", "cuda"), weights.reshape(-1).astype(jnp.float32)
+    scale = w_flat[sort_indices] if is_gpu else _permute_by_key(inverse_indices, w_flat)
     if use_xla_gather:
         gathered_f32 = jnp.take(d_out, rows, axis=0).astype(jnp.float32)
-        d_intermediate = (gathered_f32 * scale[:, None]).astype(intermediate.dtype)
+        d_intermediate = (gathered_f32 * scale[:, None]).astype(idt)
         d_sorted = jnp.sum(gathered_f32 * intermediate.astype(jnp.float32), axis=-1)
     else:
         gather, _ = _moe_row_gather_kernels()
         d_intermediate, d_sorted = gather(d_out, rows, scale, intermediate)
-    # d_sorted[inverse_indices], since inverse_indices[sort_indices[j]] == j.
-    d_weights = _permute_by_key(sort_indices, d_sorted).reshape(weights.shape).astype(weights.dtype)
+    dw_src = d_sorted[inverse_indices] if is_gpu else _permute_by_key(sort_indices, d_sorted)
     return (
-        d_intermediate.astype(intermediate.dtype),
-        d_weights,
+        d_intermediate.astype(idt),
+        dw_src.reshape(weights.shape).astype(weights.dtype),
         _float0_zeros(sort_indices),
         _float0_zeros(inverse_indices),
     )
@@ -736,33 +800,30 @@ def kernel_unsort_combine(
     out_dtype: jnp.dtype,
     *,
     use_xla_gather: bool = False,
+    inverse_indices: jax.Array | None = None,
 ) -> jax.Array:
-    """The :func:`unpermute` unsort + weighted top-k sum through the ejkernel Pallas TPU row-gather kernels.
-
-    Forward: ``out[t] = sum_j weights[t, j] * intermediate[inverse[t * k + j]]`` (``moe_row_gather_sum``, fp32
-    accumulation, one cast to ``out_dtype``) without materializing the unsorted ``[tokens * k, H]`` copy. Backward:
-    one scaled row gather of the output cotangent with a fused row dot against ``intermediate``
-    (``moe_row_gather`` or XLA ``jnp.take`` when ``use_xla_gather=True``), giving both input gradients. A
-    ``jax.custom_vjp``: first-order reverse mode only.
+    """The :func:`unpermute` unsort + weighted top-k sum through the ejkernel row-gather kernels.
 
     Args:
         intermediate: Expert outputs in expert-sorted order ``[tokens * k, H]``.
         sort_indices: The dispatch permutation (``permute``'s ``sorted_selected_experts``).
         weights: Combine weights ``[tokens, k]``.
         out_dtype: Output dtype.
-        use_xla_gather: Use XLA ``jnp.take`` + fused multiply/dot for the backward gather while keeping Pallas
-            ``moe_row_gather_sum`` for the forward combine (faster for narrow tables ``H <= 2560`` on TPU v5p).
+        use_xla_gather: Use XLA ``jnp.take`` + fused multiply/dot for the backward gather.
+        inverse_indices: Optional precomputed inverse permutation of ``sort_indices``.
 
     Returns:
         ``[tokens, H]`` in ``out_dtype``.
     """
     sort_indices = sort_indices.astype(jnp.int32)
-    inverse_indices = _inverse_permutation(sort_indices)
+    inv_indices = (
+        inverse_indices.astype(jnp.int32) if inverse_indices is not None else _inverse_permutation(sort_indices)
+    )
     return _kernel_unsort_combine(
         intermediate,
         weights,
         sort_indices,
-        inverse_indices,
+        inv_indices,
         jnp.dtype(out_dtype),
         bool(use_xla_gather),
     )
@@ -1090,43 +1151,9 @@ def replicated_expert_psum_unpermute(
     dtype: jnp.dtype,
     weight_modif_fn: typing.Callable[[jax.Array], jax.Array] | None = None,
     row_gather_kernel: bool | None = False,
+    inverse_selected_experts: jax.Array | None = None,
 ) -> jax.Array:
-    """Inference combine for replicated-batch expert parallelism: local unpermute + one ``psum``.
-
-    Same result as ``unpermute(replicated_expert_combine(local_rows, counts, ...), ...)`` without the
-    ``[tokens * k, H]`` ragged all-to-all. With a replicated batch every shard holds the same globally
-    sorted row order, and shard ``r`` owns the contiguous global rows ``[start_r, start_r + counts[r])``,
-    which ``local_permute(is_offset=True)`` leaves at local rows ``[0, counts[r])`` in that order.
-    ``unpermute`` is linear in its rows, so each shard places its rows at their global offset (zeros
-    elsewhere, which also drops the TPU grouped-matmul garbage tail), combines them into an fp32
-    ``[tokens, H]`` partial, and one ``psum`` over ``axis_name`` sums the disjoint partials. The
-    payload is ``[tokens, H]`` fp32 instead of ``[tokens * k, H]`` rows.
-
-    Differentiable as written: every shard's partial is a linear function of its own rows, so the
-    ``psum`` transpose returns each shard exactly its rows' cotangents (input, router and expert-weight
-    gradients match the ragged combine and a dense reference; see
-    ``tests/layers/moe/test_expert_tensor_inference_combine.py``). The MoE block still uses it only
-    under inference mode: measured on four TPU v5 chips, the ``[tokens, H]`` fp32 all-reduce is 5-8%
-    slower than the ragged all-to-all of :func:`replicated_expert_combine` per train step at top-4,
-    and only ~1.5% faster at top-6.
-
-    Args:
-        local_rows: Expert outputs in local sorted order ``[tokens * k, H]`` (static full length).
-        counts: Rows owned by each expert shard ``[ep]`` (replicated).
-        sorted_selected_experts: Global sort permutation from ``permute`` ``[tokens * k]``.
-        weights: Top-k combine weights ``[tokens, k]`` or ``[tokens * k]``.
-        axis_name: Expert mesh axis.
-        batch_size: Local batch size.
-        sequence_length: Local sequence length.
-        num_experts_per_tok: ``k``.
-        dtype: Output dtype.
-        weight_modif_fn: Optional weight post-processing, as in :func:`unpermute`.
-        row_gather_kernel: Forwarded to :func:`unpermute` (``moe_row_gather_kernel``); the fp32 partial combine is
-            outside the kernels' bfloat16 contract, so :func:`unpermute` warns once and keeps the XLA combine.
-
-    Returns:
-        Combined outputs ``[batch_size, sequence_length, H]`` in ``dtype``, identical on every shard.
-    """
+    """Combine for replicated-batch expert parallelism: local unpermute + one ``psum``."""
     total = int(sorted_selected_experts.shape[0])
     rank = jax.lax.axis_index(axis_name)
     start = jnp.sum(jnp.where(jnp.arange(counts.shape[0]) < rank, counts, 0))
@@ -1145,6 +1172,7 @@ def replicated_expert_psum_unpermute(
         weight_modif_fn=weight_modif_fn,
         num_experts_per_tok=num_experts_per_tok,
         dtype=jnp.float32,
+        inverse_selected_experts=inverse_selected_experts,
     )
     return jax.lax.psum(partial, axis_name).astype(dtype)
 
@@ -1204,6 +1232,234 @@ def ep_batch_receive_buffer_rows(
     """
     per_source_rows = int(local_tokens) * min(int(num_experts_per_tok), int(local_expert_size))
     return int(ep_size) * per_source_rows
+
+
+def ep_batch_all_to_all_peer_capacity(
+    local_tokens: int, num_experts_per_tok: int, ep_size: int, local_expert_size: int, *, capacity_factor=None, align=128
+) -> int:
+    """Static per-peer row capacity for fixed-shape GPU ``jax.lax.all_to_all``."""
+    worst = int(local_tokens) * min(int(num_experts_per_tok), int(local_expert_size))
+    if capacity_factor is None:
+        return worst
+    if not math.isfinite(cf := float(capacity_factor)) or cf <= 0.0:
+        raise ValueError(f"capacity_factor must be positive and finite, got {capacity_factor!r}.")
+    bounded = max(1, math.ceil((int(local_tokens) * int(num_experts_per_tok) / max(1, int(ep_size))) * cf))
+    a = int(align)
+    return min(worst, ((bounded + a - 1) // a) * a if a > 1 else bounded)
+
+
+def build_ep_all_to_all_recv_expert_indices(
+    global_group_sizes, ep_size: int, local_expert_size: int, shard_index, cap: int
+):
+    """Assign local expert IDs (or sentinel ``local_expert_size``) to ``all_to_all`` receive slots."""
+    ep, les = int(ep_size), int(local_expert_size)
+    loc_2d = jax.lax.dynamic_slice_in_dim(global_group_sizes.astype(jnp.int32), shard_index * les, les, axis=1)
+    run_ends = jnp.cumsum(loc_2d, axis=1, dtype=jnp.int32)
+    run_idx = jnp.zeros((ep, int(cap)), jnp.int32)
+    if les > 1:
+        src = jnp.broadcast_to(jnp.arange(ep, dtype=jnp.int32)[:, None], (ep, les - 1))
+        run_idx = jnp.cumsum(run_idx.at[src, run_ends[:, :-1]].add(1, mode="drop"), axis=1, dtype=jnp.int32)
+    exp_idx = jnp.where(jnp.arange(int(cap), dtype=jnp.int32)[None, :] < run_ends[:, -1:], run_idx, jnp.int32(les))
+    return exp_idx.reshape(-1), jnp.sum(loc_2d, axis=0, dtype=jnp.int32)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _bijective_masked_gather(src, idx_pack, use_kernel: bool) -> jax.Array:
+    fi, fv, _, _ = idx_pack
+    if use_kernel:
+        return _moe_row_gather_kernels()[0](
+            src, jnp.where(fv, fi, jnp.int32(-1)), out_dtype=src.dtype, skip_negative=True
+        )[0]
+    g = jnp.take(src, fi, axis=0)
+    return jnp.where(fv[:, None], g, jnp.zeros_like(g))
+
+
+def _bijective_masked_gather_bwd(uk, idx_pack, ct):
+    fi, fv, bi, bv = idx_pack
+    return _bijective_masked_gather(ct, (bi, bv, fi, fv), uk), jax.tree_util.tree_map(_float0_zeros, idx_pack)
+
+
+_bijective_masked_gather.defvjp(
+    lambda s, ip, uk: (_bijective_masked_gather(s, ip, uk), ip), _bijective_masked_gather_bwd
+)
+
+
+def _ep_slot_2d(inv_idx, u_slot, u_v, shape) -> jax.Array:
+    inv_2d = inv_idx.reshape(shape)
+    return jnp.where(u_v[inv_2d], u_slot[inv_2d], jnp.int32(-1))
+
+
+def ep_local_masked_permute(buf, loc_route, *, unsort: bool = False, row_gather_kernel=None) -> jax.Array:
+    """Compact (``unsort=False``) or scatter (``unsort=True``) EP receive-buffer rows with hermetic tail zeroing."""
+    from ejkernel.modules import row_gather_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+    valid_rows, loc_s, loc_i, recv_v = loc_route
+    n = int(buf.shape[0])
+    pref_v = jnp.arange(n, dtype=jnp.int32) < jnp.asarray(valid_rows, jnp.int32)
+    fi, fv, bi, bv = (loc_i, recv_v, loc_s, pref_v) if unsort else (loc_s, pref_v, loc_i, recv_v)
+    probe = jax.ShapeDtypeStruct((n,), jnp.int32)
+    use_k = (
+        jax.default_backend() in ("gpu", "cuda")
+        and row_gather_kernel is not False
+        and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        and buf.ndim == 2
+        and row_gather_unsupported_reason(buf, probe, out_dtype=buf.dtype, skip_negative=True) is None
+    )
+    return _bijective_masked_gather(buf, (fi.astype(jnp.int32), fv, bi.astype(jnp.int32), bv), use_k)
+
+
+def scatter_or_gather_ep_rows(
+    src_2d, ep_pack, *, n_rows: int, k: int, dtype, row_gather_kernel=None, scale=None, dot_with=None
+):
+    """Route ``[tokens, H]`` rows into sorted or EP-packed slots via CuTe scatter, TileLang gather, or XLA take."""
+    from ejkernel.modules import row_gather_unsupported_reason  # pyright: ignore[reportMissingTypeStubs]
+
+    is_ep, s_sel, i_sel = len(ep_pack) == 6, ep_pack[0], ep_pack[1]
+    allow = row_gather_kernel is not False and not check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+    if is_ep:
+        p_src, p_v, u_slot, u_v = ep_pack[2:]
+        allow = allow and jax.default_backend() in ("gpu", "cuda")
+        sc_kw = {"skip_negative": True, "valid_out_mask": p_v}
+        dst, routes = _ep_slot_2d(i_sel, u_slot, u_v, (int(src_2d.shape[0]), k)), s_sel[p_src]
+    else:
+        p_v = u_slot = u_v = None
+        sc_kw, dst, routes = {"skip_negative": False}, i_sel.reshape(-1, k), s_sel
+    if scale is not None:
+        sc_kw["scale"] = scale
+    if dot_with is not None:
+        sc_kw["dot_with"] = dot_with
+    if allow and _can_use_row_scatter(src_2d, k, n_rows, dtype, **sc_kw):
+        return _moe_row_scatter_kernel()(src_2d, dst, n_rows, out_dtype=dtype, **sc_kw)
+    tok = jax.lax.div(routes, jnp.int32(k))
+    idx = jnp.where(p_v, tok, jnp.int32(-1)) if is_ep else tok.astype(jnp.int32)
+    src_c = src_2d.astype(dtype)
+    r_sc = None if scale is None else scale.reshape(-1).astype(jnp.float32)[routes]
+    if is_ep and r_sc is not None:
+        r_sc = jnp.where(p_v, r_sc, jnp.float32(0.0))
+    if allow and row_gather_unsupported_reason(src_c, idx, r_sc, dot_with, out_dtype=dtype, skip_negative=is_ep) is None:
+        out, d_dot = _moe_row_gather_kernels()[0](src_c, idx, r_sc, dot_with, out_dtype=dtype, skip_negative=is_ep)
+    else:
+        raw = jnp.take(src_c, tok, axis=0)
+        out = raw if r_sc is None else (raw.astype(jnp.float32) * r_sc[:, None]).astype(dtype)
+        out = jnp.where(p_v[:, None], out, jnp.asarray(0, dtype=dtype)) if is_ep else out
+        d_dot = (
+            jnp.sum(raw.astype(jnp.float32) * dot_with.astype(jnp.float32), axis=-1) if dot_with is not None else None
+        )
+    if dot_with is None:
+        return out, None
+    dw = jnp.where(u_v[i_sel], d_dot[u_slot[i_sel]], jnp.float32(0.0)) if is_ep else d_dot[i_sel]
+    return out, dw.reshape(scale.shape)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _kernel_ep_permute_and_pack(inputs_2d, ep_pack, meta):
+    k, _in_dt, out_dt, rgk = meta
+    return scatter_or_gather_ep_rows(
+        inputs_2d, ep_pack, n_rows=int(ep_pack[2].shape[0]), k=k, dtype=out_dt, row_gather_kernel=rgk
+    )[0]
+
+
+def _kernel_ep_permute_and_pack_bwd(meta, ep_pack, ct):
+    k, in_dt = meta[0], meta[1]
+    _, i_sel, _, _, u_slot, u_v = ep_pack
+    t = i_sel.shape[0] // k
+    d_in = _moe_row_gather_kernels()[1](
+        ct, _ep_slot_2d(i_sel, u_slot, u_v, (t, k)), jnp.ones((t, k), jnp.float32), in_dt, skip_negative=True
+    )
+    return d_in, jax.tree_util.tree_map(_float0_zeros, ep_pack)
+
+
+_kernel_ep_permute_and_pack.defvjp(
+    lambda x, ep, m: (_kernel_ep_permute_and_pack(x, ep, m), ep), _kernel_ep_permute_and_pack_bwd
+)
+
+
+def ep_permute_and_pack(
+    inputs, gate_logits, ep_size, local_expert_size, cap_per_peer, num_experts_per_tok, num_experts, dtype, **kw
+):
+    """Route local tokens and pack directly into ``[ep_size * cap_per_peer, H]`` for ``jax.lax.all_to_all``."""
+    t, k = int(inputs.shape[0]) * int(inputs.shape[1]), int(num_experts_per_tok)
+    ep, les, cap = int(ep_size), int(local_expert_size), int(cap_per_peer)
+    inputs_2d = jnp.reshape(inputs, (t, inputs.shape[2]))
+    weights, selected = get_experts_location(
+        gate_logits, None, kw.get("select_hook"), kw.get("refine_weights_hook"), num_experts_per_tok=k
+    )
+    if (rih := kw.get("refine_inputs_hook")) is not None:
+        inputs_2d = rih(inputs_2d, weights, inputs.shape)
+    flat_sel, rgk = jnp.ravel(selected), kw.get("row_gather_kernel")
+    s_sel, i_sel, group_size = _sort_routes(flat_sel, num_experts, rgk is not False)
+    if i_sel is None:
+        i_sel, group_size = _inverse_permutation(s_sel), jnp.bincount(flat_sel, length=num_experts)
+    maybe_record_group_sizes(
+        group_size, num_experts=num_experts, layer_idx=kw.get("layer_idx"), replica_id=kw.get("record_replica_id")
+    )
+    raw_2d = group_size.astype(jnp.int32).reshape(ep, les)
+    raw_sz = jnp.sum(raw_2d, axis=1, dtype=jnp.int32)
+    raw_ends = jnp.cumsum(raw_sz, dtype=jnp.int32)
+    raw_off = raw_ends - raw_sz
+    clip_cum = jnp.minimum(jnp.cumsum(raw_2d, axis=1, dtype=jnp.int32), jnp.int32(cap))
+    clipped_gs = jnp.diff(clip_cum, axis=1, prepend=jnp.zeros((ep, 1), jnp.int32)).reshape(-1)
+    slot_j = jnp.arange(cap, dtype=jnp.int32)[None, :]
+    p_v = (slot_j < clip_cum[:, -1:]).reshape(-1)
+    p_src = jnp.where(p_v.reshape(ep, cap), raw_off[:, None] + slot_j, jnp.int32(0)).reshape(-1)
+    peer_of = jnp.cumsum(jnp.zeros((t * k,), jnp.int32).at[raw_ends[:-1]].add(1, mode="drop"), dtype=jnp.int32)
+    pos_in = jnp.arange(t * k, dtype=jnp.int32) - raw_off[peer_of]
+    u_v = pos_in < jnp.int32(cap)
+    u_slot = jnp.where(u_v, peer_of * jnp.int32(cap) + pos_in, jnp.int32(0))
+    ep_pack = (s_sel.astype(jnp.int32), i_sel.astype(jnp.int32), p_src, p_v, u_slot, u_v)
+    if not is_inference_mode():
+        ep_pack = tuple(checkpoint_name(a, "moe_route_meta") for a in ep_pack)
+    if (sri := kw.get("scale_replicated_inputs")) is None:
+        send_buf = _kernel_ep_permute_and_pack(
+            inputs_2d, ep_pack, (k, jnp.dtype(inputs_2d.dtype), jnp.dtype(dtype), rgk)
+        )
+    else:
+        rep_x = sri(jnp.repeat(inputs_2d, k, axis=0), jnp.ravel(weights))
+        x_s = sort_activations(rep_x, ep_pack[0], True, inverse_indices=ep_pack[1]).astype(dtype)
+        send_buf = _bijective_masked_gather(x_s, ep_pack[2:], False)
+    return send_buf, weights, clipped_gs, ep_pack
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _kernel_ep_unpack_and_unpermute(recv_combine, weights, ep_pack, meta):
+    _, i_sel, _, _, u_slot, u_v = ep_pack
+    return _moe_row_gather_kernels()[1](
+        recv_combine, _ep_slot_2d(i_sel, u_slot, u_v, weights.shape), weights, meta[0], skip_negative=True
+    )
+
+
+def _kernel_ep_unpack_and_unpermute_bwd(meta, res, d_out):
+    recv, weights, ep_pack = res
+    n_r, k = int(recv.shape[0]), int(weights.shape[1])
+    d_r, d_w = scatter_or_gather_ep_rows(
+        d_out, ep_pack, n_rows=n_r, k=k, dtype=recv.dtype, row_gather_kernel=meta[1], scale=weights, dot_with=recv
+    )
+    return d_r.astype(recv.dtype), d_w.astype(weights.dtype), jax.tree_util.tree_map(_float0_zeros, ep_pack)
+
+
+_kernel_ep_unpack_and_unpermute.defvjp(
+    lambda r, w, ep, m: (_kernel_ep_unpack_and_unpermute(r, w, ep, m), (r, w, ep)), _kernel_ep_unpack_and_unpermute_bwd
+)
+
+
+def ep_unpack_and_unpermute(
+    recv_combine,
+    weights,
+    ep_pack,
+    batch_size: int,
+    sequence_length: int,
+    num_experts_per_tok: int,
+    dtype: jnp.dtype,
+    *,
+    weight_modif_fn=None,
+    row_gather_kernel=None,
+) -> jax.Array:
+    """Unpack ``[ep * cap_per_peer, H_out]`` combine slots and weighted-sum into ``[B, S, H_out]``."""
+    kw = jnp.reshape(weights, (-1, num_experts_per_tok))
+    kw = weight_modif_fn(kw) if weight_modif_fn is not None else kw
+    return _kernel_ep_unpack_and_unpermute(recv_combine, kw, ep_pack, (jnp.dtype(dtype), row_gather_kernel)).reshape(
+        batch_size, sequence_length, -1
+    )
 
 
 def chunk_group_sizes(
@@ -1297,7 +1553,8 @@ def permute(
     preselected_routing: tuple[jax.Array, jax.Array] | None = None,
     record_replica_id: jax.Array | int | None = None,
     row_gather_kernel: bool | None = False,
-) -> tuple[Array, Array, Array, Array, Array]:
+    return_inverse: bool = False,
+) -> tuple[Array, Array, Array, Array, Array] | tuple[Array, Array, Array, Array, Array, Array | None]:
     """Permute tokens by expert assignment for grouped matmul.
 
     This routine selects top-k experts per token, optionally refines the input or
@@ -1407,7 +1664,9 @@ def permute(
     if roll_to_expert_id is not None:
         flatten_selected_experts = (flatten_selected_experts - roll_to_expert_id) % num_experts
 
-    sorted_selected_experts = jnp.argsort(flatten_selected_experts)
+    sorted_selected_experts, inverse_selected_experts, group_size = _sort_routes(
+        flatten_selected_experts, num_experts, row_gather_kernel is None or row_gather_kernel
+    )
     use_kernel = False
     if row_gather_kernel is None or row_gather_kernel:
         blockers = []
@@ -1427,6 +1686,7 @@ def permute(
             inputs_2d,
             sorted_selected_experts,
             num_experts_per_tok,
+            inverse_indices=inverse_selected_experts,
             use_xla_gather=(
                 row_gather_kernel is None
                 and _prefer_xla_row_gather(inputs_2d.shape[0], inputs_2d.shape[1], inputs_2d.dtype)
@@ -1434,7 +1694,9 @@ def permute(
         ).astype(dtype)
     elif scale_replicated_inputs is None and use_custom_sort_vjp:
         # Gather the sorted copies straight from the token rows: no [tokens*k, H] repeat buffer.
-        sorted_inputs = repeat_sort_activations(inputs_2d, sorted_selected_experts, num_experts_per_tok).astype(dtype)
+        sorted_inputs = repeat_sort_activations(
+            inputs_2d, sorted_selected_experts, num_experts_per_tok, inverse_indices=inverse_selected_experts
+        ).astype(dtype)
     else:
         replicated_inputs_2d = jnp.repeat(inputs_2d, num_experts_per_tok, axis=0)
 
@@ -1443,10 +1705,11 @@ def permute(
             flattened_weights = jnp.ravel(weights)  # (tokens*k,)
             replicated_inputs_2d = scale_replicated_inputs(replicated_inputs_2d, flattened_weights)
 
-        sorted_inputs = sort_activations(replicated_inputs_2d, sorted_selected_experts, use_custom_sort_vjp).astype(
-            dtype
-        )
-    group_size = jnp.bincount(flatten_selected_experts, length=num_experts)
+        sorted_inputs = sort_activations(
+            replicated_inputs_2d, sorted_selected_experts, use_custom_sort_vjp, inverse_indices=inverse_selected_experts
+        ).astype(dtype)
+    if group_size is None:
+        group_size = jnp.bincount(flatten_selected_experts, length=num_experts)
     maybe_record_group_sizes(
         group_size,
         num_experts=num_experts,
@@ -1461,6 +1724,8 @@ def permute(
         repeats=group_size,
         total_repeat_length=flatten_selected_experts.shape[0],
     )
+    if return_inverse:
+        return sorted_inputs, sorted_selected_experts, weights, group_size, sorted_experts, inverse_selected_experts
     return (
         sorted_inputs,
         sorted_selected_experts,
@@ -1482,6 +1747,7 @@ def unpermute(
     num_experts_per_tok: int,
     dtype: jnp.dtype,
     row_gather_kernel: bool | None = False,
+    inverse_selected_experts: jax.Array | None = None,
 ):
     """Invert expert permutation and combine expert outputs per token.
 
@@ -1562,14 +1828,20 @@ def unpermute(
                     row_gather_kernel is None
                     and _prefer_xla_row_gather(kernel_weights.shape[0], intermediate.shape[1], dtype)
                 ),
+                inverse_indices=inverse_selected_experts,
             )
             return output.reshape(batch_size, sequence_length, -1)
         if row_gather_kernel:
             logger.warn_once(f"moe_row_gather_kernel: combine uses the XLA path here ({'; '.join(blockers)}).")
 
+    inv_indices = (
+        inverse_selected_experts.astype(jnp.int32)
+        if inverse_selected_experts is not None
+        else _inverse_permutation(sorted_selected_experts)
+    )
     unsort_intermediate = sort_activations(
         intermediate,
-        jnp.argsort(sorted_selected_experts),
+        inv_indices,
         use_custom_sort_vjp,
         inverse_indices=sorted_selected_experts,
     )
@@ -1593,7 +1865,11 @@ def local_permute(
     global_sorted_experts: jax.Array | None = None,
     use_custom_sort_vjp: bool = True,
     use_valid_prefix_kernel: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    return_inverse: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array | None]
+):
     """Reorder tokens on a single shard so tokens for the same local expert are contiguous.
 
     Used after an expert-parallel all-to-all has delivered tokens to the
@@ -1653,12 +1929,14 @@ def local_permute(
             jnp.asarray(local_expert_size, dtype=jnp.int32),
         )
 
-    sorted_indices = jnp.argsort(expert_indices)
+    sorted_indices, inv_indices, _ = _sort_routes(expert_indices, local_expert_size)
     if use_valid_prefix_kernel and use_custom_sort_vjp and not is_offset:
-        sorted_inputs = sort_activations_valid_prefix(inputs, sorted_indices, valid_rows)
+        sorted_inputs = sort_activations_valid_prefix(inputs, sorted_indices, valid_rows, inverse_indices=inv_indices)
     else:
-        sorted_inputs = sort_activations(inputs, sorted_indices, use_custom_sort_vjp)
+        sorted_inputs = sort_activations(inputs, sorted_indices, use_custom_sort_vjp, inverse_indices=inv_indices)
     sorted_experts_ids = expert_indices[sorted_indices]
+    if return_inverse:
+        return sorted_inputs, sorted_indices, local_group_size, sorted_experts_ids, inv_indices
     return sorted_inputs, sorted_indices, local_group_size, sorted_experts_ids
 
 

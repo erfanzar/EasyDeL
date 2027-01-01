@@ -76,9 +76,41 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
         cum_seqlens_q: Int[Array, "batch"] | None = None,  # noqa: F821
         cum_seqlens_k: Int[Array, "batch"] | None = None,  # noqa: F821
         compute_dtype: jnp.dtype | None = None,
+        logits_soft_cap: float | None = None,
+        softmax_aux: Float[Array, "..."] | None = None,
         **ignore,
     ) -> AttentionOutput:
         """Run scaled dot-product attention via ``ejkernel.modules.scaled_dot_product_attention``."""
+        has_custom_bias = bias is not None or (
+            mask_info is None and init_bias is not None and not getattr(init_bias, "_is_trivial_zero_bias", False)
+        )
+        if (
+            jax.default_backend() == "gpu"
+            and ((logits_soft_cap or 0.0) != 0.0 or softmax_aux is not None or query.shape[-1] != value.shape[-1])
+            and not has_custom_bias
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+        ):
+            result = OperationRegistry.create("blocksparse", self.metadata)(
+                query=query,
+                key=key,
+                value=value,
+                mask_info=mask_info,
+                softmax_aux=softmax_aux,
+                logits_soft_cap=logits_soft_cap,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                sliding_window=sliding_window,
+                compute_dtype=compute_dtype,
+                **ignore,
+            )
+            if compute_dtype is not None and result.attention_outputs.dtype != compute_dtype:
+                return AttentionOutput(
+                    attention_weights=result.attention_weights,
+                    attention_outputs=result.attention_outputs.astype(compute_dtype),
+                    cache_view=result.cache_view,
+                )
+            return result
         del ignore
         scale = softmax_scale if softmax_scale is not None else query.shape[-1] ** -0.5
         dtype = compute_dtype or self.metadata.runtime_dtype or query.dtype
@@ -90,36 +122,81 @@ class ScaledDotProductAttn(BaseDenseAttentionOp):
             sliding_window = None
 
         shardings = self.metadata.get_shardings(model_mode, layout="bthd")
-        bias_computed = init_bias() if (mask_info is None and bias is None and init_bias is not None) else bias
+        bias_computed = (
+            init_bias()
+            if (
+                mask_info is None
+                and bias is None
+                and init_bias is not None
+                and not getattr(init_bias, "_is_trivial_zero_bias", False)
+            )
+            else bias
+        )
         q_cast, k_cast, v_cast = query.astype(dtype), key.astype(dtype), value.astype(dtype)
         bias_cast = bias_computed.astype(dtype) if bias_computed is not None else None
 
-        query_sharding = self.create_stable_sharding(shardings.query, [0, 2], dep=q_cast)
-        key_sharding = self.create_stable_sharding(shardings.key, [0, 2], dep=k_cast)
-        value_sharding = self.create_stable_sharding(shardings.value, [0, 2], dep=v_cast)
-        bias_sharding = self.create_stable_sharding(shardings.bias, dep=bias_computed)
-        cum_q_sharding = self.create_stable_sharding(PartitionSpec(shardings.query[0]), dep=cum_seqlens_q)
-        cum_k_sharding = self.create_stable_sharding(PartitionSpec(shardings.query[0]), dep=cum_seqlens_k)
-        output_sharding = self.create_stable_sharding(shardings.output, [0, 2])
+        query_sharding = self.create_stable_sharding(shardings.query, [0, 2], dep=q_cast, tensor=q_cast)
+        key_sharding = self.create_stable_sharding(shardings.key, [0, 2], dep=k_cast, tensor=k_cast)
+        value_sharding = self.create_stable_sharding(shardings.value, [0, 2], dep=v_cast, tensor=v_cast)
+        bias_sharding = self.create_stable_sharding(shardings.bias, dep=bias_computed, tensor=bias_cast)
+        cum_q_sharding = self.create_stable_sharding(
+            PartitionSpec(shardings.query[0]), dep=cum_seqlens_q, tensor=cum_seqlens_q
+        )
+        cum_k_sharding = self.create_stable_sharding(
+            PartitionSpec(shardings.query[0]), dep=cum_seqlens_k, tensor=cum_seqlens_k
+        )
+        output_sharding = self.create_stable_sharding(shardings.output, [0, 2], tensor=q_cast)
         mask_info = align_mask_info_to_qkv_specs(
             mask_info, query_spec=query_sharding, key_spec=key_sharding, layout="bthd"
         )
 
+        head_dim = int(q_cast.shape[-1])
+        force_native = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
+        use_native_cudnn = (
+            jax.default_backend() == "gpu"
+            and not force_native
+            and jnp.dtype(q_cast.dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+            and 0 < head_dim <= 128
+            and head_dim % 8 == 0
+            and int(k_cast.shape[-1]) == head_dim == int(v_cast.shape[-1])
+            and bias_cast is None
+            and cum_seqlens_q is None
+            and cum_seqlens_k is None
+            and all(s is not None and s[1] is None for s in (query_sharding, key_sharding, value_sharding))
+            and (
+                mask_info is None
+                or (
+                    mask_info._attention_mask is None
+                    and getattr(mask_info, "all_valid", False)
+                    and not any(
+                        getattr(mask_info, a, False)
+                        for a in (
+                            "causal_mask_baked_in",
+                            "sliding_window_baked_in",
+                            "chunked_mask_baked_in",
+                            "token_type_ids_baked_in",
+                        )
+                    )
+                )
+            )
+        )
+        if use_native_cudnn:
+            q_cast = with_sharding_constraint(arr=q_cast, sharding=query_sharding, mesh=self.metadata.mesh)
+            k_cast = with_sharding_constraint(arr=k_cast, sharding=key_sharding, mesh=self.metadata.mesh)
+            v_cast = with_sharding_constraint(arr=v_cast, sharding=value_sharding, mesh=self.metadata.mesh)
+            sdpa_kw: dict[str, tp.Any] = dict(mask_info=None, platform=None)
+            sdpa_args = (q_cast, k_cast, v_cast, None, None, None)
+        else:
+            sdpa_kw = dict(
+                mask_info=mask_info,
+                platform="xla" if force_native else None,
+                mesh=self.metadata.mesh,
+                in_specs=(query_sharding, key_sharding, value_sharding, bias_sharding, cum_q_sharding, cum_k_sharding),
+                out_specs=output_sharding,
+            )
+            sdpa_args = (q_cast, k_cast, v_cast, bias_cast, cum_seqlens_q, cum_seqlens_k)
         attn = scaled_dot_product_attention(
-            q_cast,
-            k_cast,
-            v_cast,
-            bias_cast,
-            cum_seqlens_q,
-            cum_seqlens_k,
-            mask_info=mask_info,
-            softmax_scale=scale,
-            causal=causal_computed,
-            sliding_window=sliding_window,
-            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
-            mesh=self.metadata.mesh,
-            in_specs=(query_sharding, key_sharding, value_sharding, bias_sharding, cum_q_sharding, cum_k_sharding),
-            out_specs=output_sharding,
+            *sdpa_args, softmax_scale=scale, causal=causal_computed, sliding_window=sliding_window, **sdpa_kw
         )
         return AttentionOutput(
             attention_weights=None,

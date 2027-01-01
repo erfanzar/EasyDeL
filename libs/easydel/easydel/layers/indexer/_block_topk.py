@@ -51,6 +51,7 @@ import spectrax as spx
 from jax import numpy as jnp
 from jaxtyping import Array, Bool, Float, Int
 
+from .. import _gpu_dispatch as gd
 from ..linears import ColumnParallelLinear
 from ..norms import RMSNorm
 from ..rotary import apply_rope_split_half
@@ -596,6 +597,29 @@ class BlockTopKIndexer(BaseIndexer):
                 kv_segment_ids=info["kv_seg"],
             )
 
+        tail_offsets, start_pos = jnp.arange(max(ratio - 1, 0), dtype=jnp.int32), info["start_pos"]
+        keys = ("q_roped", "block_keys", "complete", "block_end", "q_idx", "q_valid", "block_seg", "q_seg")
+        arrs = tuple(info[k] for k in keys)
+        q_r, b_k = arrs[0], arrs[1]
+        nh, hd = int(q_r.shape[2]), int(q_r.shape[3])
+        ok = gd.has_gpu_ffi_support(cute=False, tilelang=True) and min(batch, q_len, int(b_k.shape[1])) > 0
+        ok = ok and 0 < k_pick <= 1024 and 0 < nh <= 32 and 0 < hd <= 256 and gd.is_gpu_float(q_r, b_k)
+        if ok and not gd.is_batch_or_jvp_tracer(*arrs) and (skw := gd.gpu_qsa_sharding(q_r, b_k)[0]) is not None:
+            from easydel.operations import resolve_operation
+
+            op = resolve_operation("qsa_block_topk_select")
+            raw = op(
+                *arrs, k_pick=k_pick, sm_scale=1.0 / math.sqrt(hd), precision=getattr(self, "precision", None), **skw
+            )
+            p_idx, blk_s = (jax.ad_checkpoint.checkpoint_name(t, "attn_fwd_out") for t in raw)
+            safe_p = jnp.clip(p_idx, 0, max_blocks - 1)
+            blk_st = jnp.where(p_idx >= 0, jnp.take_along_axis(start_pos[:, None, :], safe_p, axis=2), -1)
+            qi, qss, qlv = info["q_idx"], info["q_seg_start"], info["q_live"] & info["q_valid"]
+            tl = (qss + jnp.where(qlv, (qi - qss + 1) // ratio, 0) * ratio)[..., None] + tail_offsets
+            tl = jnp.where((tl <= qi[..., None]) & qlv[..., None], tl, -1)
+            s_out = (blk_st[:, :q_len, :][:, None], blk_s[:, :q_len, :][:, None], tl[:, :q_len, :][:, None])
+            return BlockTopKSelection(*s_out, lazy_scores, qi, info["visible"], info["q_seg"], info["kv_seg"])
+
         bq = min(max(1, int(q_chunk_size)), q_len)
         q_pad = (-q_len) % bq
         num_q_chunks = (q_len + q_pad) // bq
@@ -608,8 +632,6 @@ class BlockTopKIndexer(BaseIndexer):
             if q_pad > 0
             else (info["q_live"] & info["q_valid"])
         )
-        tail_offsets = jnp.arange(max(ratio - 1, 0), dtype=jnp.int32)
-        start_pos = info["start_pos"]
 
         @jax.checkpoint
         def _pick_chunk(chunk_idx: Array) -> tuple[Array, Array, Array]:

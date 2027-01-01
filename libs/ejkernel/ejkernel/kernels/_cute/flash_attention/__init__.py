@@ -23,5 +23,11 @@ and attention-sink auxiliary logits.
 """
 
 from ._interface import flash_attention
+from ._sm100_fa4 import has_blackwell_cute_fa4_support, is_cute_fa4_eligible, sm100_fa4_attention
 
-__all__ = ["flash_attention"]
+__all__ = [
+    "flash_attention",
+    "has_blackwell_cute_fa4_support",
+    "is_cute_fa4_eligible",
+    "sm100_fa4_attention",
+]

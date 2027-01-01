@@ -31,7 +31,7 @@ from ._helpers import (
 
 
 def test_state_space_v2_parity():
-    B, S, H, P, N = 1, 8, 4, 32, 16
+    B, S, H, P, N = 1, 129, 4, 64, 128
     key = jax.random.PRNGKey(_SEED)
     ks = jax.random.split(key, 6)
     x = _randn(ks[0], (B, S, H, P))
@@ -46,7 +46,7 @@ def test_state_space_v2_parity():
 
 
 def test_state_space_v2_grouped_parity_bwd():
-    B, S, H, P, N = 1, 8, 4, 16, 8
+    B, S, H, P, N = 1, 32, 4, 64, 128
     G = 2
     key = jax.random.PRNGKey(_SEED + 23)
     ks = jax.random.split(key, 6)
@@ -74,7 +74,7 @@ def test_state_space_v2_grouped_parity_bwd():
 
 @pytest.mark.parametrize("use_gated_rmsnorm", [False, True])
 def test_state_space_v2_gate_parity_bwd(use_gated_rmsnorm):
-    B, S, H, P, N = 1, 4, 2, 8, 8
+    B, S, H, P, N = 1, 32, 2, 64, 128
     key = jax.random.PRNGKey(_SEED + 25 + int(use_gated_rmsnorm))
     ks = jax.random.split(key, 7)
     x = _randn(ks[0], (B, S, H, P))
@@ -102,7 +102,7 @@ def test_state_space_v2_gate_parity_bwd(use_gated_rmsnorm):
 
 
 def test_state_space_v2_bwd():
-    B, S, H, P, N = 1, 12, 2, 32, 16
+    B, S, H, P, N = 1, 129, 2, 64, 128
     key = jax.random.PRNGKey(_SEED)
     ks = jax.random.split(key, 6)
     x = _randn(ks[0], (B, S, H, P))

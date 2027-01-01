@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
 
 from ._helpers import _FP16_BWD_TOL, _FP16_FWD_TOL, _SEED, _max_abs, _randn, _tl, _xla
 
 
-def test_kda_fwd_bwd():
+@pytest.mark.parametrize("algorithm", ["kda", "kernel_delta_attention"])
+def test_kda_fwd_bwd(algorithm):
     B, S, H, Dq, Dv = 1, 6, 2, 16, 16
     key = jax.random.PRNGKey(_SEED + 55)
     ks = jax.random.split(key, 5)
@@ -32,7 +34,7 @@ def test_kda_fwd_bwd():
     beta = (jax.random.uniform(ks[3], (B, S, H)) * 0.8 + 0.1).astype(jnp.float16)
     decay = (jax.random.normal(ks[4], (B, S, H)) * 0.1 - 0.5).astype(jnp.float16)
     kwargs = {"softmax_scale": 0.3, "use_chunked": False, "use_qk_l2norm": True}
-    tl, xla = _tl("kda"), _xla("kda")
+    tl, xla = _tl(algorithm), _xla(algorithm)
     out_tl, state_tl = tl(q, k, v, beta, decay, **kwargs)
     out_x, state_x = xla(q, k, v, beta, decay, **kwargs)
     assert _max_abs(out_tl, out_x) < _FP16_FWD_TOL

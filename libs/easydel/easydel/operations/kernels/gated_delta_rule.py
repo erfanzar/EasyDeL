@@ -85,7 +85,7 @@ class GatedDeltaRuleOp(OperationImpl):
             beta.astype(runtime_dtype),
             decay.astype(runtime_dtype) if decay is not None else None,
             recurrent_state,
-            platform="xla",
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
         )
 
     @staticmethod
@@ -166,7 +166,13 @@ class GatedDeltaRuleOp(OperationImpl):
         Float[Array, "num_slots conv_dim"],
     ]:
         """Fused conv-state shift, depthwise convolution, and SiLU activation via eJKernel."""
-        return _ejkernel_fused_conv_decode(conv_state, new_tokens, kernel, output_dtype=output_dtype, platform="xla")
+        return _ejkernel_fused_conv_decode(
+            conv_state,
+            new_tokens,
+            kernel,
+            output_dtype=output_dtype,
+            platform="xla" if check_bool_flag("FORCE_NATIVE_RUNTIME", False) else None,
+        )
 
     @staticmethod
     def fused_conv_decode_jax(
@@ -210,7 +216,8 @@ class GatedDeltaRuleOp(OperationImpl):
         kernel_cfg = self.metadata.get_operation_config("gated_delta_rule")
         seg_ids = kwargs.get("seg_ids", None)
         if kernel_cfg is None and seq_len != 1:
-            if not force_xla and jax.default_backend() == "tpu":
+            backend = jax.default_backend()
+            if not force_xla and backend == "tpu":
                 kernel_cfg = GatedDeltaRuleConfig(
                     platform="pallas",
                     backend="tpu",
@@ -218,6 +225,14 @@ class GatedDeltaRuleOp(OperationImpl):
                     use_chunked=True,
                     use_input_dtype_phase1_outputs=False,
                     use_input_dtype_state=False,
+                )
+            elif not force_xla and backend == "gpu":
+                adaptive = min(max(16, seq_len), 64)
+                kernel_cfg = GatedDeltaRuleConfig(
+                    platform="auto",
+                    backend="gpu",
+                    chunk_size=1 << (adaptive.bit_length() - 1),
+                    use_chunked=True,
                 )
             else:
                 adaptive = min(max(16, seq_len), 64)

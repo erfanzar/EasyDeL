@@ -108,6 +108,20 @@ def _make_key(kernel: Kernel, x) -> tuple[str, str, str]:
     return (device_fingerprint(), f"{kernel.op_id}@v{getattr(kernel, 'version', '0')}", inv.make_key(kernel.key_builder))
 
 
+@pytest.mark.parametrize("platform", ["auto", "triton"])
+def test_blocksparse_preserves_eligibility_based_selection(monkeypatch, platform):
+    """An opt-in FA4 registration must not override a packed/padded fallback."""
+    from ejkernel.modules.operations.blocksparse_attention import BlockSparseAttention
+
+    executor = Executor(ConfigSelectorChain(cache=ConfigCache(), persistent=None))
+    _simulate_nvidia_gpu(monkeypatch, executor, has_cute=True, has_cuda=True)
+    kernel = BlockSparseAttention()
+    inv = Invocation(op_id=kernel.op_id, args=(), kwargs={"platform": "auto"})
+    cfg = DummyGpuConfig(platform=platform)
+    selected = executor._prefer_cuda_cfg(cfg, kernel, inv)
+    assert selected.platform == platform
+
+
 @pytest.mark.parametrize("heuristic_platform", ["triton", "auto"])
 @pytest.mark.parametrize(
     ("has_cute", "has_cuda", "expected_platform"),

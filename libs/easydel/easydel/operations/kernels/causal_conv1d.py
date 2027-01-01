@@ -19,11 +19,21 @@ from __future__ import annotations
 from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
     causal_conv1d as ejkernel_causal_conv1d,  # noqa: F401
 )
+from ejkernel.modules import (
+    causal_conv1d_split3 as ejkernel_causal_conv1d_split3,  # noqa: F401
+)
 
 from ._common import make_ejkernel_op
 
-__all__ = ("CausalConv1DOp",)
+__all__ = ("CausalConv1DOp", "CausalConv1DSplit3Op")
 
 CausalConv1DOp = make_ejkernel_op(
     "CausalConv1DOp", "causal_conv1d", "ejkernel_causal_conv1d", module=__name__, pass_mesh_specs=True
+)
+CausalConv1DSplit3Op = make_ejkernel_op(
+    "CausalConv1DSplit3Op",
+    "causal_conv1d_split3",
+    "ejkernel_causal_conv1d_split3",
+    module=__name__,
+    pass_mesh_specs=True,
 )

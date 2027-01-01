@@ -1,31 +1,6 @@
 # Copyright 2026 The EasyDeL/ejKernel Author @erfanzar (Erfan Zare Chavoshi).
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     https://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-"""JAX glue around the tile-lang fused cross-entropy prim_funcs.
-
-The kernel set is exposed through ``fused_cross_entropy_tilelang``:
-
-* ``vocab_parallel_axis is None``: single-stage fused kernel that returns
-  per-row loss + dlogits in one sweep. Backward is a broadcast multiply.
-* ``vocab_parallel_axis="<name>"``: two-stage kernel pair driven by
-  ``pmax`` / ``psum`` collectives over the TP mesh axis. Must be called
-  inside ``shard_map``.
-
-In both cases the forward writes ``dlogits`` already scaled by the
-per-row weight, so the backward is purely a broadcast multiply against
-the upstream cotangent.
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""JAX glue around TileLang fused cross-entropy prim_funcs (single-shard, Split-V, dense, vocab-parallel)."""
 
 from __future__ import annotations
 
@@ -44,388 +19,220 @@ from ._kernel import (
     make_ce_dlogits_prim_func,
     make_ce_fwd_dense_prim_func,
     make_ce_fwd_only_prim_func,
+    make_ce_fwd_splitv_part_prim_func,
+    make_ce_fwd_splitv_reduce_prim_func,
     make_ce_partial_stats_prim_func,
     make_fused_ce_prim_func,
 )
 
-_DEFAULT_COMPILE_FLAGS: tuple[str, ...] = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
-
-_FWD_CACHE: dict[tuple, callable] = {}
-_FWD_ONLY_CACHE: dict[tuple, callable] = {}
-_BWD_CACHE: dict[tuple, callable] = {}
-_STATS_CACHE: dict[tuple, callable] = {}
-_DLOGITS_CACHE: dict[tuple, callable] = {}
-_FWD_DENSE_CACHE: dict[tuple, callable] = {}
-_BWD_DENSE_CACHE: dict[tuple, callable] = {}
+_DEFAULT_COMPILE_FLAGS = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",)
+_FAST_MATH_COMPILE_FLAGS = ("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK", "--use_fast_math")
+_SM100_SAFE_PASS_CONFIGS = {"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True}
+_FAST_MATH_PASS_CONFIGS = {"tl.enable_fast_math": True, **_SM100_SAFE_PASS_CONFIGS}
+_CACHE: dict[tuple, callable] = {}
 _LOCK = threading.Lock()
+_DEFAULT_BLOCK_V, _DEFAULT_BLOCK_M, _DEFAULT_THREADS = 2048, 1, 256
 
 
-_DEFAULT_BLOCK_V: int = 1024
-_DEFAULT_BLOCK_M: int = 1
-_DEFAULT_THREADS: int = 128
+def _is_low_prec(dtype) -> bool:
+    return jnp.dtype(dtype) in (jnp.dtype(jnp.float16), jnp.dtype(jnp.bfloat16))
 
 
-def _get_fwd(num_rows: int, vocab_size: int, dtype, ignore_index: int):
-    """Retrieve (compiling on first call) the legacy fused-CE forward FFI callable.
+def _pass_configs_for_dtype(dtype) -> dict[str, bool]:
+    return _FAST_MATH_PASS_CONFIGS if _is_low_prec(dtype) else _SM100_SAFE_PASS_CONFIGS
 
-    Kept for completeness but no longer used by the default custom-VJP path,
-    which calls the split ``fwd_only`` + ``bwd`` pair below.
-    """
-    bv = _DEFAULT_BLOCK_V
-    key = (num_rows, vocab_size, bv, str(jnp.dtype(dtype)), int(ignore_index))
+
+def _compile_flags_for_dtype(dtype) -> tuple[str, ...]:
+    return _FAST_MATH_COMPILE_FLAGS if _is_low_prec(dtype) else _DEFAULT_COMPILE_FLAGS
+
+
+def _vec_width_for_dtype(dtype) -> int:
+    return 8 if int(jnp.dtype(dtype).itemsize) == 2 else 4
+
+
+def _default_block_v(vocab_size: int) -> int:
+    return 256 if vocab_size <= 1024 else (1024 if vocab_size <= 8192 else 2048)
+
+
+def _threads_for_ce(block_v: int) -> int:
+    return 256 if block_v >= 2048 else 128
+
+
+def _split_v_for_ce_fwd(num_rows: int, vocab_size: int, threads: int, vec: int, use_vec_3d: bool) -> int:
+    """Choose Split-V factor for small ``N`` and wide ``V`` to saturate all GPU SMs."""
+    if not use_vec_3d or num_rows <= 0 or num_rows > 1024 or vocab_size < 32768:
+        return 1
+    chunks_total = (vocab_size // vec + threads - 1) // threads
+    if chunks_total < 16:
+        return 1
+    split_v = 4 if num_rows > 512 else (8 if num_rows >= 256 else 16)
+    while split_v > 1 and chunks_total < split_v * 4:
+        split_v //= 2
+    if split_v <= 1:
+        return 1
+    cps = (chunks_total + split_v - 1) // split_v
+    return (chunks_total + cps - 1) // cps
+
+
+def _cached_ffi(tag: str, key: tuple, make_prim, kw: dict, out_sd, pass_cfg=None, flags=_DEFAULT_COMPILE_FLAGS):
+    ck = (tag, *key)
     with _LOCK:
-        cached = _FWD_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_fused_ce_prim_func(
-            num_rows=num_rows,
-            vocab_size=vocab_size,
-            block_v=bv,
-            dtype=dtype,
-            ignore_index=int(ignore_index),
+        if (ffi := _CACHE.get(ck)) is not None:
+            return ffi
+        prim = make_prim(**kw)
+        _CACHE[ck] = ffi = build_tilelang_call(
+            prim, output_shape_dtype=out_sd, pass_configs=pass_cfg, compile_flags=flags
         )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=(
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows, vocab_size), dtype),
-            ),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _FWD_CACHE[key] = ffi
         return ffi
 
 
-def _get_fwd_only(
-    num_rows: int,
-    vocab_size: int,
-    dtype,
-    ignore_index: int,
-    label_smoothing: float = 0.0,
-    z_loss: float = 0.0,
-    *,
-    block_v: int,
-    block_m: int,
-    threads: int = _DEFAULT_THREADS,
-):
-    """Lean forward kernel: returns ``(loss[N], lse[N], correct[N])``.
-
-    ``block_v`` / ``block_m`` are **required** - the operation layer
-    (``FusedCrossEntropyConfig.block_v`` / ``.block_m``) supplies them
-    via ``heuristic_cfg`` or the autotuner. The kernel does not pick
-    from shape. The kernel cache key includes both so the autotuner
-    can sweep multiple block sizes independently.
-    """
-    bv = int(block_v)
-    bm = int(block_m)
-    if num_rows % bm != 0:
-        bm = 1
-    threads = int(threads)
-    key = (
-        num_rows,
-        vocab_size,
-        bv,
-        bm,
-        threads,
-        str(jnp.dtype(dtype)),
-        int(ignore_index),
-        float(label_smoothing),
-        float(z_loss),
-    )
-    with _LOCK:
-        cached = _FWD_ONLY_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_fwd_only_prim_func(
-            num_rows=num_rows,
-            vocab_size=vocab_size,
-            block_v=bv,
-            dtype=dtype,
-            ignore_index=int(ignore_index),
-            label_smoothing=float(label_smoothing),
-            z_loss=float(z_loss),
-            block_m=bm,
-            threads=threads,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=(
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-            ),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _FWD_ONLY_CACHE[key] = ffi
-        return ffi
+def _ce_tile_params(n: int, v: int, block_v: int, block_m: int, threads: int):
+    bv = int(block_v) if int(block_v) > 0 else _default_block_v(v)
+    bm0 = int(block_m) if int(block_m) > 0 else _DEFAULT_BLOCK_M
+    return bv, (1 if n % bm0 != 0 else bm0), (int(threads) if int(threads) > 0 else _threads_for_ce(bv))
 
 
-def _get_bwd(
-    num_rows: int,
-    vocab_size: int,
-    dtype,
-    ignore_index: int,
-    label_smoothing: float = 0.0,
-    z_loss: float = 0.0,
-    *,
-    block_v: int,
-    block_m: int,
-    threads: int = _DEFAULT_THREADS,
-):
-    """Backward kernel: reads ``(logits, lse, targets, weights, dy)``; writes ``dlogits``.
-
-    ``block_v`` / ``block_m`` are caller-supplied (the operation layer's
-    autotune); same ``label_smoothing`` / ``z_loss`` build-time
-    constants as the forward kernel so the smoothed-target / z-loss
-    gradient term collapses to the canonical ``softmax - onehot`` when
-    both are 0.
-    """
-    bv = int(block_v)
-    bm = int(block_m)
-    if num_rows % bm != 0:
-        bm = 1
-    threads = int(threads)
-    key = (
-        num_rows,
-        vocab_size,
-        bv,
-        bm,
-        threads,
-        str(jnp.dtype(dtype)),
-        int(ignore_index),
-        float(label_smoothing),
-        float(z_loss),
-    )
-    with _LOCK:
-        cached = _BWD_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_bwd_prim_func(
-            num_rows=num_rows,
-            vocab_size=vocab_size,
-            block_v=bv,
-            dtype=dtype,
-            ignore_index=int(ignore_index),
-            label_smoothing=float(label_smoothing),
-            z_loss=float(z_loss),
-            block_m=bm,
-            threads=threads,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=jax.ShapeDtypeStruct((num_rows, vocab_size), dtype),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _BWD_CACHE[key] = ffi
-        return ffi
+def _get_fwd_3d(n: int, v: int, sv: int, dt, ign: int, ls: float, zl: float, *, threads: int):
+    pc, fl, s, f32 = _pass_configs_for_dtype(dt), _compile_flags_for_dtype(dt), jax.ShapeDtypeStruct, jnp.float32
+    nsl = float(ls) > 0.0
+    sl_sh = (n, sv) if (sv > 1 and nsl) else (1, 1)
+    s1 = (s((n,), f32), s((n,), f32), s((n,), f32), s((1, 1), f32))
+    sm = (s((n, sv), f32), s((n, sv), f32), s((n, sv), jnp.int32), s(sl_sh, f32))
+    ign_k, ls_k, zl_k = (int(ign), float(ls), float(zl)) if sv == 1 else (0, nsl, 0.0)
+    key = (n, v, sv, threads, str(jnp.dtype(dt)), ign_k, ls_k, zl_k, bool(pc), fl)
+    kw = dict(num_rows=n, vocab_size=v, split_v=sv, dtype=dt, ignore_index=int(ign))
+    kw.update(label_smoothing=float(ls), z_loss=float(zl), threads=threads)
+    return _cached_ffi("f3d", key, make_ce_fwd_splitv_part_prim_func, kw, s1 if sv == 1 else sm, pc, fl)
 
 
-def _get_fwd_dense(num_rows: int, vocab_size: int, dtype, z_loss: float = 0.0):
-    """Dense-target forward kernel: reads ``(logits, soft_targets, weights)`` → ``(loss, lse)``."""
-    bv = _DEFAULT_BLOCK_V
-    bm = _DEFAULT_BLOCK_M
-    if num_rows % bm != 0:
-        bm = 1
-    threads = _DEFAULT_THREADS
-    key = (num_rows, vocab_size, bv, bm, threads, str(jnp.dtype(dtype)), float(z_loss))
-    with _LOCK:
-        cached = _FWD_DENSE_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_fwd_dense_prim_func(
-            num_rows=num_rows,
-            vocab_size=vocab_size,
-            block_v=bv,
-            dtype=dtype,
-            z_loss=float(z_loss),
-            block_m=bm,
-            threads=threads,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=(
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-            ),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _FWD_DENSE_CACHE[key] = ffi
-        return ffi
+def _get_fwd_splitv_reduce(n: int, v: int, sv: int, dt, ign: int, ls: float, zl: float):
+    pc, fl, s, f32 = _pass_configs_for_dtype(dt), _compile_flags_for_dtype(dt), jax.ShapeDtypeStruct, jnp.float32
+    key = (n, v, sv, str(jnp.dtype(dt)), int(ign), float(ls), float(zl), bool(pc), fl)
+    kw = dict(num_rows=n, vocab_size=v, split_v=sv, dtype=dt, ignore_index=int(ign))
+    kw.update(label_smoothing=float(ls), z_loss=float(zl))
+    return _cached_ffi("fred", key, make_ce_fwd_splitv_reduce_prim_func, kw, (s((n,), f32),) * 3, pc, fl)
 
 
-def _get_bwd_dense(num_rows: int, vocab_size: int, dtype, z_loss: float = 0.0):
-    """Dense-target backward kernel: ``(logits, soft_targets, lse, weights, dy)`` → ``dlogits``."""
-    bv = _DEFAULT_BLOCK_V
-    bm = _DEFAULT_BLOCK_M
-    if num_rows % bm != 0:
-        bm = 1
-    threads = _DEFAULT_THREADS
-    key = (num_rows, vocab_size, bv, bm, threads, str(jnp.dtype(dtype)), float(z_loss))
-    with _LOCK:
-        cached = _BWD_DENSE_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_bwd_dense_prim_func(
-            num_rows=num_rows,
-            vocab_size=vocab_size,
-            block_v=bv,
-            dtype=dtype,
-            z_loss=float(z_loss),
-            block_m=bm,
-            threads=threads,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=jax.ShapeDtypeStruct((num_rows, vocab_size), dtype),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _BWD_DENSE_CACHE[key] = ffi
-        return ffi
+def _run_ce_fwd_only(logits_2d, targets_1d, weights_1d, *, ignore_index, label_smoothing, z_loss, block_v, block_m):
+    """Dispatch single-launch or 2-stage Split-V TileLang CE forward."""
+    n, v, dt = *logits_2d.shape, logits_2d.dtype
+    vec, bv = _vec_width_for_dtype(dt), int(block_v) if int(block_v) > 0 else _default_block_v(v)
+    th, t_i32 = _threads_for_ce(bv), targets_1d.astype(jnp.int32)
+    if (v % vec) == 0:
+        l_in, sv = logits_2d.reshape(n, v // vec, vec), _split_v_for_ce_fwd(n, v, th, vec, True)
+        ffi = _get_fwd_3d(n, v, sv, dt, ignore_index, label_smoothing, z_loss, threads=th)
+        if sv == 1:
+            return ffi(l_in, t_i32, weights_1d)[:3]
+        parts = ffi(l_in, jnp.empty((1,), jnp.int32), weights_1d)
+        rfn = _get_fwd_splitv_reduce(n, v, sv, dt, ignore_index, label_smoothing, z_loss)
+        return rfn(l_in, t_i32, weights_1d, *parts)
+    fn = _get_fwd_only(n, v, dt, ignore_index, label_smoothing, z_loss, block_v=int(block_v), block_m=int(block_m))
+    return fn(logits_2d, t_i32, weights_1d)
 
 
-def _get_partial_stats(num_rows: int, vocab_local: int, dtype):
-    """Compile/cache the per-shard CE stats kernel (vocab-parallel mode)."""
-    bv = _DEFAULT_BLOCK_V
-    key = (num_rows, vocab_local, bv, str(jnp.dtype(dtype)))
-    with _LOCK:
-        cached = _STATS_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_partial_stats_prim_func(
-            num_rows=num_rows,
-            vocab_local=vocab_local,
-            block_v=bv,
-            dtype=dtype,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=(
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-                jax.ShapeDtypeStruct((num_rows,), jnp.float32),
-            ),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _STATS_CACHE[key] = ffi
-        return ffi
+def _get_fwd(n: int, v: int, dt, ign: int):
+    bv, pc, s = _default_block_v(v), _pass_configs_for_dtype(dt), jax.ShapeDtypeStruct
+    key = (n, v, bv, str(jnp.dtype(dt)), int(ign), bool(pc))
+    kw = dict(num_rows=n, vocab_size=v, block_v=bv, dtype=dt, ignore_index=int(ign))
+    return _cached_ffi("fwd", key, make_fused_ce_prim_func, kw, (s((n,), jnp.float32), s((n, v), dt)), pc)
 
 
-def _get_dlogits(num_rows: int, vocab_local: int, dtype):
-    """Compile/cache the per-shard CE dlogits writer (vocab-parallel mode)."""
-    bv = _DEFAULT_BLOCK_V
-    key = (num_rows, vocab_local, bv, str(jnp.dtype(dtype)))
-    with _LOCK:
-        cached = _DLOGITS_CACHE.get(key)
-        if cached is not None:
-            return cached
-        prim = make_ce_dlogits_prim_func(
-            num_rows=num_rows,
-            vocab_local=vocab_local,
-            block_v=bv,
-            dtype=dtype,
-        )
-        ffi = build_tilelang_call(
-            prim,
-            output_shape_dtype=jax.ShapeDtypeStruct((num_rows, vocab_local), dtype),
-            compile_flags=_DEFAULT_COMPILE_FLAGS,
-        )
-        _DLOGITS_CACHE[key] = ffi
-        return ffi
+def _get_fwd_only(n, v, dt, ign, ls=0.0, zl=0.0, *, block_v, block_m, threads=0, use_vec_3d=False):
+    bv, bm, th = _ce_tile_params(n, v, block_v, block_m, threads)
+    if bool(use_vec_3d) and ((v % _vec_width_for_dtype(dt)) == 0):
+        ffi = _get_fwd_3d(n, v, 1, dt, ign, ls, zl, threads=th)
+        return lambda l_in, t_in, w_in: ffi(l_in, t_in, w_in)[:3]
+    pc, fl, s, f32 = _pass_configs_for_dtype(dt), _compile_flags_for_dtype(dt), jax.ShapeDtypeStruct, jnp.float32
+    key = (n, v, bv, bm, th, str(jnp.dtype(dt)), int(ign), float(ls), float(zl), bool(pc), fl)
+    kw = dict(num_rows=n, vocab_size=v, block_v=bv, dtype=dt, ignore_index=int(ign))
+    kw.update(label_smoothing=float(ls), z_loss=float(zl), block_m=bm, threads=th, use_vec_3d=False)
+    return _cached_ffi("fonly", key, make_ce_fwd_only_prim_func, kw, (s((n,), f32),) * 3, pc, fl)
+
+
+def _get_bwd(n, v, dt, ign, ls=0.0, zl=0.0, *, block_v, block_m, threads=0, use_vec_3d=False):
+    bv, bm, th = _ce_tile_params(n, v, block_v, block_m, threads)
+    pc, fl, vec = _pass_configs_for_dtype(dt), _compile_flags_for_dtype(dt), _vec_width_for_dtype(dt)
+    v3 = bool(use_vec_3d) and ((v % vec) == 0)
+    key = (n, v, bv, bm, th, str(jnp.dtype(dt)), int(ign), float(ls), float(zl), bool(pc), fl, v3)
+    out_sd = jax.ShapeDtypeStruct((n, v // vec, vec) if v3 else (n, v), dt)
+    kw = dict(num_rows=n, vocab_size=v, block_v=bv, dtype=dt, ignore_index=int(ign))
+    kw.update(label_smoothing=float(ls), z_loss=float(zl), block_m=bm, threads=th, use_vec_3d=v3)
+    return _cached_ffi("bwd", key, make_ce_bwd_prim_func, kw, out_sd, pc, fl)
+
+
+def _get_fwd_dense(n: int, v: int, dt, zl: float = 0.0):
+    bv, bm, th, pc = _default_block_v(v), _DEFAULT_BLOCK_M, _DEFAULT_THREADS, _pass_configs_for_dtype(dt)
+    key = (n, v, bv, bm, th, str(jnp.dtype(dt)), float(zl), bool(pc))
+    kw = dict(num_rows=n, vocab_size=v, block_v=bv, dtype=dt, z_loss=float(zl), block_m=bm, threads=th)
+    return _cached_ffi("fd", key, make_ce_fwd_dense_prim_func, kw, (jax.ShapeDtypeStruct((n,), jnp.float32),) * 2, pc)
+
+
+def _get_bwd_dense(n: int, v: int, dt, zl: float = 0.0):
+    bv, bm, th, pc = _default_block_v(v), _DEFAULT_BLOCK_M, _DEFAULT_THREADS, _pass_configs_for_dtype(dt)
+    key = (n, v, bv, bm, th, str(jnp.dtype(dt)), float(zl), bool(pc))
+    kw = dict(num_rows=n, vocab_size=v, block_v=bv, dtype=dt, z_loss=float(zl), block_m=bm, threads=th)
+    return _cached_ffi("bd", key, make_ce_bwd_dense_prim_func, kw, jax.ShapeDtypeStruct((n, v), dt), pc)
+
+
+def _get_partial_stats(n: int, vl: int, dt):
+    bv, pc, s, f32 = _default_block_v(vl), _pass_configs_for_dtype(dt), jax.ShapeDtypeStruct, jnp.float32
+    key = (n, vl, bv, str(jnp.dtype(dt)), bool(pc))
+    kw = dict(num_rows=n, vocab_local=vl, block_v=bv, dtype=dt)
+    return _cached_ffi("ps", key, make_ce_partial_stats_prim_func, kw, (s((n,), f32),) * 3, pc)
+
+
+def _get_dlogits(n: int, vl: int, dt):
+    bv, pc = _default_block_v(vl), _pass_configs_for_dtype(dt)
+    key = (n, vl, bv, str(jnp.dtype(dt)), bool(pc))
+    kw = dict(num_rows=n, vocab_local=vl, block_v=bv, dtype=dt)
+    return _cached_ffi("dl", key, make_ce_dlogits_prim_func, kw, jax.ShapeDtypeStruct((n, vl), dt), pc)
 
 
 def _flatten_logits(logits: jax.Array) -> tuple[jax.Array, tuple[int, ...]]:
-    """Flatten ``logits`` to ``(N, V)`` and remember the original leading shape."""
     if logits.ndim < 2:
         raise ValueError(f"fused_cross_entropy expects rank>=2 logits; got shape {logits.shape}")
-    leading = logits.shape[:-1]
-    return logits.reshape(-1, logits.shape[-1]), leading
+    return logits.reshape(-1, logits.shape[-1]), logits.shape[:-1]
 
 
-def _per_token_weights(
-    targets: jax.Array,
-    weights: jax.Array | None,
-    ignore_index: int,
-) -> jax.Array:
-    """Build the per-token float32 weight vector consumed by the kernel."""
-    if weights is None:
-        mask = (targets != ignore_index).astype(jnp.float32)
-        return mask
-    return weights.astype(jnp.float32)
+def _per_token_weights(targets: jax.Array, weights: jax.Array | None, ignore_index: int) -> jax.Array:
+    mask = (targets != ignore_index).astype(jnp.float32)
+    return mask if weights is None else weights.astype(jnp.float32) * mask
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
-def _fused_ce_core(
-    logits_2d: jax.Array,
-    targets_1d: jax.Array,
-    weights_1d: jax.Array,
-    ignore_index: int,
-    label_smoothing: float,
-    z_loss: float,
-    block_v: int,
-    block_m: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Per-row fused cross-entropy on a flattened ``(N, V)`` logits matrix.
-
-    Returns ``(per_row_loss, correct)`` from one kernel launch. All
-    static args (``label_smoothing``, ``z_loss``, ``block_v``,
-    ``block_m``) are folded into the prim_func at build time; the
-    kernel cache keys on them so flipping ``block_v`` between calls
-    triggers a recompile (intentional - that's how the autotuner
-    sweeps).
-    """
-    n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_only(
-        n,
-        v,
-        logits_2d.dtype,
-        ignore_index,
-        label_smoothing,
-        z_loss,
+def _fused_ce_core(logits_2d, targets_1d, weights_1d, ignore_index, label_smoothing, z_loss, block_v, block_m):
+    kw = dict(
+        ignore_index=ignore_index,
+        label_smoothing=label_smoothing,
+        z_loss=z_loss,
         block_v=int(block_v),
         block_m=int(block_m),
     )
-    loss, _lse, correct = fwd_ffi(logits_2d, targets_1d.astype(jnp.int32), weights_1d)
+    loss, _lse, correct = _run_ce_fwd_only(logits_2d, targets_1d, weights_1d, **kw)
     return loss, correct
 
 
 def _ce_fwd(logits_2d, targets_1d, weights_1d, ignore_index, label_smoothing, z_loss, block_v, block_m):
-    n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_only(
-        n,
-        v,
-        logits_2d.dtype,
-        ignore_index,
-        label_smoothing,
-        z_loss,
+    kw = dict(
+        ignore_index=ignore_index,
+        label_smoothing=label_smoothing,
+        z_loss=z_loss,
         block_v=int(block_v),
         block_m=int(block_m),
     )
-    loss, lse, correct = fwd_ffi(logits_2d, targets_1d.astype(jnp.int32), weights_1d)
-    return (loss, correct), (logits_2d, lse, targets_1d, weights_1d)
+    loss, lse, correct = _run_ce_fwd_only(logits_2d, targets_1d, weights_1d, **kw)
+    return (loss, correct), (logits_2d, jax.ad_checkpoint.checkpoint_name(lse, "ce_lse"), targets_1d, weights_1d)
 
 
 def _ce_bwd(ignore_index, label_smoothing, z_loss, block_v, block_m, residual, dy):
     logits_2d, lse, targets_1d, weights_1d = residual
-    dy_loss, _dy_correct = dy
-    n, v = logits_2d.shape
-    bwd_ffi = _get_bwd(
-        n,
-        v,
-        logits_2d.dtype,
-        ignore_index,
-        label_smoothing,
-        z_loss,
-        block_v=int(block_v),
-        block_m=int(block_m),
-    )
-    dlogits = bwd_ffi(
-        logits_2d,
-        lse.astype(jnp.float32),
-        targets_1d.astype(jnp.int32),
-        weights_1d,
-        dy_loss.astype(jnp.float32),
-    )
-    return (dlogits, None, None)
+    n, v, vec = *logits_2d.shape, _vec_width_for_dtype(logits_2d.dtype)
+    v3 = (v % vec) == 0
+    bkw = dict(block_v=int(block_v), block_m=int(block_m), use_vec_3d=v3)
+    bwd_ffi = _get_bwd(n, v, logits_2d.dtype, ignore_index, label_smoothing, z_loss, **bkw)
+    l_in = logits_2d.reshape(n, v // vec, vec) if v3 else logits_2d
+    dlogits = bwd_ffi(l_in, lse.astype(jnp.float32), targets_1d.astype(jnp.int32), weights_1d, dy[0].astype(jnp.float32))
+    return (dlogits.reshape(n, v) if v3 else dlogits, None, None)
 
 
 _fused_ce_core.defvjp(_ce_fwd, _ce_bwd)
@@ -433,106 +240,71 @@ _fused_ce_core.defvjp(_ce_fwd, _ce_bwd)
 
 @partial(jax.custom_vjp, nondiff_argnums=(3,))
 def _fused_ce_core_dense(
-    logits_2d: jax.Array,
-    soft_targets_2d: jax.Array,
-    weights_1d: jax.Array,
-    z_loss: float,
+    logits_2d: jax.Array, soft_targets_2d: jax.Array, weights_1d: jax.Array, z_loss: float
 ) -> jax.Array:
-    """Per-row fused cross-entropy with **dense** soft targets.
-
-    SoftTargets are cast to the logits dtype before the kernel call -
-    the kernel uses a homogeneous SMEM dtype to dodge a TileLang
-    ThreadSync planner crash on mixed-dtype SMEM tiles.
-
-    ``z_loss`` is a static Python float (folded into the kernel at
-    build time).
-    """
     n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_dense(n, v, logits_2d.dtype, z_loss)
-    loss, _lse = fwd_ffi(logits_2d, soft_targets_2d.astype(logits_2d.dtype), weights_1d)
-    return loss
+    return _get_fwd_dense(n, v, logits_2d.dtype, z_loss)(logits_2d, soft_targets_2d.astype(logits_2d.dtype), weights_1d)[
+        0
+    ]
 
 
 def _ce_dense_fwd(logits_2d, soft_targets_2d, weights_1d, z_loss):
-    n, v = logits_2d.shape
-    fwd_ffi = _get_fwd_dense(n, v, logits_2d.dtype, z_loss)
-    soft_cast = soft_targets_2d.astype(logits_2d.dtype)
-    loss, lse = fwd_ffi(logits_2d, soft_cast, weights_1d)
-    return loss, (logits_2d, soft_cast, lse, weights_1d)
+    n, v, soft_cast = *logits_2d.shape, soft_targets_2d.astype(logits_2d.dtype)
+    loss, lse = _get_fwd_dense(n, v, logits_2d.dtype, z_loss)(logits_2d, soft_cast, weights_1d)
+    return loss, (logits_2d, soft_cast, jax.ad_checkpoint.checkpoint_name(lse, "ce_lse"), weights_1d)
 
 
 def _ce_dense_bwd(z_loss, residual, dy):
     logits_2d, soft_targets_2d, lse, weights_1d = residual
     n, v = logits_2d.shape
     bwd_ffi = _get_bwd_dense(n, v, logits_2d.dtype, z_loss)
-    dlogits = bwd_ffi(
-        logits_2d,
-        soft_targets_2d,
-        lse.astype(jnp.float32),
-        weights_1d,
-        dy.astype(jnp.float32),
+    dlogits = bwd_ffi(logits_2d, soft_targets_2d, lse.astype(jnp.float32), weights_1d, dy.astype(jnp.float32))
+    dsoft = (-(weights_1d * dy).astype(jnp.float32)[:, None] * (logits_2d.astype(jnp.float32) - lse[:, None])).astype(
+        soft_targets_2d.dtype
     )
-    log_softmax = logits_2d.astype(jnp.float32) - lse[:, None]
-    factor = (weights_1d * dy).astype(jnp.float32)
-    dsoft = (-factor[:, None] * log_softmax).astype(soft_targets_2d.dtype)
     return (dlogits, dsoft, None)
 
 
 _fused_ce_core_dense.defvjp(_ce_dense_fwd, _ce_dense_bwd)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(4,))
-def _fused_ce_core_tp(
-    logits_2d: jax.Array,
-    targets_1d: jax.Array,
-    weights_1d: jax.Array,
-    vocab_start_arr: jax.Array,
-    vocab_axis: str,
-) -> jax.Array:
-    """Vocab-parallel CE on a per-shard ``(N, V_local)`` matrix."""
+def _tp_stats(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis):
     n, v_local = logits_2d.shape
-    stats_ffi = _get_partial_stats(n, v_local, logits_2d.dtype)
-    local_max, local_se, local_tl = stats_ffi(logits_2d, targets_1d.astype(jnp.int32), vocab_start_arr)
+    local_max, local_se, local_tl = _get_partial_stats(n, v_local, logits_2d.dtype)(
+        logits_2d, targets_1d.astype(jnp.int32), vocab_start_arr
+    )
     global_max = jax.lax.pmax(local_max, vocab_axis)
-    scaled_local_se = local_se * jnp.exp(local_max - global_max)
-    global_se = jax.lax.psum(scaled_local_se, vocab_axis)
-    global_target_logit = jax.lax.psum(local_tl, vocab_axis)
-    lse = jnp.log(global_se) + global_max
-    per_row = (lse - global_target_logit) * weights_1d
-    return per_row.astype(jnp.float32)
+    global_se = jax.lax.psum(local_se * jnp.exp(local_max - global_max), vocab_axis)
+    global_tl = jax.lax.psum(local_tl, vocab_axis)
+    per_row = ((jnp.log(global_se) + global_max) - global_tl) * weights_1d
+    return per_row.astype(jnp.float32), global_max, global_se
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(4,))
+def _fused_ce_core_tp(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis) -> jax.Array:
+    return _tp_stats(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis)[0]
 
 
 def _ce_tp_fwd(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis):
-    """VJP primal for vocab-parallel CE. Returns (per_row, residual)."""
-    n, v_local = logits_2d.shape
-    stats_ffi = _get_partial_stats(n, v_local, logits_2d.dtype)
-    local_max, local_se, local_tl = stats_ffi(logits_2d, targets_1d.astype(jnp.int32), vocab_start_arr)
-    global_max = jax.lax.pmax(local_max, vocab_axis)
-    scaled_local_se = local_se * jnp.exp(local_max - global_max)
-    global_se = jax.lax.psum(scaled_local_se, vocab_axis)
-    global_target_logit = jax.lax.psum(local_tl, vocab_axis)
-    lse = jnp.log(global_se) + global_max
-    per_row = (lse - global_target_logit) * weights_1d
-    residual = (logits_2d, global_max, global_se, targets_1d, vocab_start_arr, weights_1d)
-    return per_row.astype(jnp.float32), residual
+    per_row, global_max, global_se = _tp_stats(logits_2d, targets_1d, weights_1d, vocab_start_arr, vocab_axis)
+    return per_row, (logits_2d, global_max, global_se, targets_1d, vocab_start_arr, weights_1d)
 
 
 def _ce_tp_bwd(vocab_axis, residual, dy):
-    """Backward for vocab-parallel CE. Local kernel only - no collectives."""
-    del vocab_axis
+    _ = vocab_axis
     logits_2d, global_max, global_se, targets_1d, vocab_start_arr, weights_1d = residual
     n, v_local = logits_2d.shape
-    dlogits_ffi = _get_dlogits(n, v_local, logits_2d.dtype)
-    scaled_weights = (weights_1d * dy).astype(jnp.float32)
-    dlogits = dlogits_ffi(
+    fn = _get_dlogits(n, v_local, logits_2d.dtype)
+    sw = (weights_1d * dy).astype(jnp.float32)
+    dl = fn(
         logits_2d,
         global_max.astype(jnp.float32),
         global_se.astype(jnp.float32),
         targets_1d.astype(jnp.int32),
         vocab_start_arr,
-        scaled_weights,
+        sw,
     )
-    return (dlogits, None, None, None)
+    return (dl, None, None, None)
 
 
 _fused_ce_core_tp.defvjp(_ce_tp_fwd, _ce_tp_bwd)
@@ -552,46 +324,7 @@ def fused_cross_entropy_tilelang(
     block_v: int = 0,
     block_m: int = 0,
 ) -> jax.Array:
-    """Tile-lang fused cross-entropy with analytic backward.
-
-    Two target modes:
-      * **Sparse** (default): ``targets`` are integer token ids of shape
-        ``logits.shape[:-1]``. Supports ``label_smoothing`` and ``z_loss``
-        regularisation, both folded into the kernel at build time so the
-        no-op path stays free.
-      * **Dense**: pass ``soft_targets`` of shape ``logits.shape`` (full
-        per-row probability distribution). ``targets`` is ignored in this
-        mode. Use this for distillation, mixup, or arbitrary soft labels.
-        ``label_smoothing`` cannot also be supplied (it would double-apply).
-
-    Args:
-        logits: ``(..., V)`` predicted logits.
-        targets: ``(...,)`` int token ids (sparse mode). Ignored if
-            ``soft_targets`` is provided.
-        weights: Optional ``(...,)`` per-token weights (e.g. a loss mask).
-            When ``None`` in sparse mode a 0/1 mask is built from
-            ``targets != ignore_index``. Required to be non-None in dense
-            mode (pass ``jnp.ones(...)`` if you have no mask).
-        ignore_index: Target value that disables a position (sparse only).
-        label_smoothing: Smoothing coefficient ``α ∈ [0, 1)``. The target
-            distribution is ``p[target] = 1 - α``, ``p[v ≠ target] =
-            α / (V - 1)``. Static (kernel rebuilds when changed).
-        z_loss: Coefficient for ``z_loss · lse²`` regularisation
-            (Mesh-TF / PaLM-style auxiliary loss). Static.
-        soft_targets: Optional ``(..., V)`` dense probability targets.
-            Switches to the dense kernel pair.
-        reduction: ``"none"``, ``"sum"``, or ``"mean"``. ``"mean"`` divides
-            by ``sum(weights)`` (the number of active tokens).
-        vocab_parallel_axis: Mesh axis along which ``V`` is sharded
-            (sparse mode only - dense doesn't have a TP variant yet).
-
-    Returns:
-        Scalar for ``"mean"`` / ``"sum"``; otherwise ``logits.shape[:-1]``.
-
-    Raises:
-        RuntimeError: If tilelang / jax_tvm_ffi are unavailable.
-        ValueError: For invalid argument combinations.
-    """
+    """Tile-lang fused cross-entropy with analytic backward (sparse, dense soft-target, and vocab-parallel)."""
     if not has_tilelang_ffi_support():
         raise RuntimeError("tile-lang fused_cross_entropy requires both `tilelang` and `jax_tvm_ffi`.")
     if reduction not in ("none", "sum", "mean"):
@@ -602,43 +335,30 @@ def fused_cross_entropy_tilelang(
         raise ValueError(f"z_loss must be non-negative; got {z_loss}")
 
     flat_logits, leading = _flatten_logits(logits)
-
     if soft_targets is not None:
         if label_smoothing > 0.0:
-            raise ValueError(
-                "`label_smoothing` cannot combine with `soft_targets` - apply smoothing to the target "
-                "distribution before passing it in."
-            )
+            raise ValueError("`label_smoothing` cannot combine with `soft_targets`.")
         if vocab_parallel_axis is not None:
             raise ValueError("Dense (soft-target) CE does not support vocab-parallel mode yet.")
         if soft_targets.shape != logits.shape:
             raise ValueError(f"soft_targets.shape={soft_targets.shape} must equal logits.shape={logits.shape}")
         flat_soft = soft_targets.reshape(-1, soft_targets.shape[-1])
-        if weights is None:
-            flat_weights = jnp.ones(flat_logits.shape[0], dtype=jnp.float32)
-        else:
-            flat_weights = weights.reshape(-1).astype(jnp.float32)
+        flat_weights = (
+            jnp.ones(flat_logits.shape[0], dtype=jnp.float32)
+            if weights is None
+            else weights.reshape(-1).astype(jnp.float32)
+        )
         per_row_loss = _fused_ce_core_dense(flat_logits, flat_soft, flat_weights, float(z_loss))
         per_row_correct = jnp.full(flat_logits.shape[0], -1.0, dtype=jnp.float32)
     else:
         flat_targets = targets.reshape(-1)
         flat_weights = _per_token_weights(flat_targets, None if weights is None else weights.reshape(-1), ignore_index)
         if vocab_parallel_axis is None:
-            per_row_loss, per_row_correct = _fused_ce_core(
-                flat_logits,
-                flat_targets,
-                flat_weights,
-                ignore_index,
-                float(label_smoothing),
-                float(z_loss),
-                int(block_v),
-                int(block_m),
-            )
+            ce_a = (ignore_index, float(label_smoothing), float(z_loss), int(block_v), int(block_m))
+            per_row_loss, per_row_correct = _fused_ce_core(flat_logits, flat_targets, flat_weights, *ce_a)
         else:
             if label_smoothing > 0.0 or z_loss > 0.0:
-                raise NotImplementedError(
-                    "label_smoothing / z_loss are not yet wired through the vocab-parallel CE kernels."
-                )
+                raise NotImplementedError("label_smoothing / z_loss are not yet wired through vocab-parallel CE.")
             v_local = flat_logits.shape[-1]
             tp_idx = jax.lax.axis_index(vocab_parallel_axis).astype(jnp.int32)
             vocab_start_arr = (tp_idx * jnp.asarray(v_local, dtype=jnp.int32))[None]
@@ -650,9 +370,5 @@ def fused_cross_entropy_tilelang(
     if reduction == "none":
         return per_row_loss.reshape(leading), per_row_correct.reshape(leading)
     total = jnp.sum(per_row_loss)
-    if reduction == "sum":
-        loss_out = total
-    else:
-        denom = jnp.maximum(jnp.sum(flat_weights), 1e-8)
-        loss_out = total / denom
+    loss_out = total if reduction == "sum" else total / jnp.maximum(jnp.sum(flat_weights), 1e-8)
     return loss_out, per_row_correct.reshape(leading)

@@ -1076,6 +1076,8 @@ class MaskInfo:
             is_attn_mask=True)``) and kept by the transforms that preserve that meaning (:meth:`replace` documents
             when it is cleared). Consumers that only handle unpacked rows check it at trace time, because packed and
             padded segment ids look alike as values.
+        all_valid: Stronger static promise of one unpadded sequence per row. Inferred only when
+            ``dynamic_init`` synthesizes the mask, never by inspecting user-provided arrays.
     """
 
     _attention_mask: Bool[Array, "batch nheads_or_1 q k"] | Int[Array, "batch nheads_or_1 q k"] | None = None
@@ -1097,6 +1099,7 @@ class MaskInfo:
     kvheads_axis_name: tuple[str, ...] | str | None = field(default="tp")
     sequence_axis_name: tuple[str, ...] | str | None = field(default="sp")
     padding_only: bool = field(default=False)
+    all_valid: bool = field(default=False)
 
     @property
     def attention_mask(self) -> Array | None:
@@ -3104,9 +3107,9 @@ class MaskInfo:
             Tuple of (children, aux_data) where:
             - children: 7-tuple ``(attention_mask, q_segment_ids, kv_segment_ids, cu_seqlens_q,
               cu_seqlens_kv, q_positions, kv_positions)`` - the array leaves.
-            - aux_data: 9-tuple ``(batch_axis_name, qheads_axis_name, kvheads_axis_name,
+            - aux_data: 10-tuple ``(batch_axis_name, qheads_axis_name, kvheads_axis_name,
               sequence_axis_name, causal_mask_baked_in, sliding_window_baked_in,
-              chunked_mask_baked_in, token_type_ids_baked_in, padding_only)`` - static metadata.
+              chunked_mask_baked_in, token_type_ids_baked_in, padding_only, all_valid)`` - static metadata.
 
         Notes:
             - This method is automatically called by JAX during pytree operations
@@ -3134,6 +3137,7 @@ class MaskInfo:
             self.chunked_mask_baked_in,
             self.token_type_ids_baked_in,
             self.padding_only,
+            self.all_valid,
         )
         return children, aux_data
 
@@ -3147,10 +3151,10 @@ class MaskInfo:
         transformations have been applied.
 
         Args:
-            aux_data: Static metadata tuple of 9 elements:
+            aux_data: Static metadata tuple of 10 elements:
                 ``(batch_axis_name, qheads_axis_name, kvheads_axis_name, sequence_axis_name,
                 causal_mask_baked_in, sliding_window_baked_in, chunked_mask_baked_in,
-                token_type_ids_baked_in, padding_only)``.
+                token_type_ids_baked_in, padding_only, all_valid)``. Older tuples lack ``all_valid``.
             children: Traced array tuple of 7 elements:
                 ``(attention_mask, q_segment_ids, kv_segment_ids, cu_seqlens_q, cu_seqlens_kv,
                 q_positions, kv_positions)``.
@@ -3164,6 +3168,8 @@ class MaskInfo:
             - The method signature must match the output format of tree_flatten()
         """
         attention_mask, q_segment_ids, kv_segment_ids, cu_seqlens_q, cu_seqlens_kv, q_positions, kv_positions = children
+        if len(aux_data) == 9:
+            aux_data = (*aux_data, False)
         (
             batch_axis_name,
             qheads_axis_name,
@@ -3174,6 +3180,7 @@ class MaskInfo:
             chunked_mask_baked_in,
             token_type_ids_baked_in,
             padding_only,
+            all_valid,
         ) = aux_data
         return cls(
             _attention_mask=attention_mask,
@@ -3192,6 +3199,7 @@ class MaskInfo:
             kvheads_axis_name=kvheads_axis_name,
             sequence_axis_name=sequence_axis_name,
             padding_only=padding_only,
+            all_valid=all_valid,
         )
 
     @_debug_trace
@@ -3225,6 +3233,8 @@ class MaskInfo:
                 - qheads_axis_name: New query heads axis name(s)
                 - kvheads_axis_name: New key-value heads axis name(s)
                 - sequence_axis_name: New sequence axis name(s)
+                - all_valid: Reassert only when replacing an equivalent mask representation. A new
+                  mask, segment IDs or cumulative lengths otherwise clear the unpadded promise.
                 - padding_only: New ``padding_only`` promise. When omitted it is kept, except that a new
                   ``attention_mask`` or new segment ids clear it (the replacement may encode documents or a
                   custom pairwise mask).
@@ -3258,6 +3268,8 @@ class MaskInfo:
             replace_kwargs["_cu_seqlens_kv"] = None
         if mask_rep_changed and "padding_only" not in kw:
             replace_kwargs["padding_only"] = False
+        if mask_rep_changed or cu_seqlens_q is not None or cu_seqlens_kv is not None:
+            replace_kwargs["all_valid"] = False
 
         replace_kwargs.update(kw)
 
@@ -3312,7 +3324,8 @@ class MaskInfo:
         if mask_info is not None:
             return mask_info
 
-        if attention_mask is None:
+        synthesized = attention_mask is None
+        if synthesized:
             if input_ids is not None:
                 batch_size, sequence_length = input_ids.shape
             elif inputs_embeds is not None:
@@ -3330,6 +3343,8 @@ class MaskInfo:
                 attention_mask = (attention_mask == 1).astype(jnp.bool_)
         if attention_mask.ndim == 2:
             mask_info = MaskInfo.from_segments(attention_mask, is_attn_mask=True)
+            if synthesized:
+                mask_info = mask_info.replace(all_valid=True)
         else:
             mask_info = MaskInfo.from_attention_mask(attention_mask)
         return mask_info

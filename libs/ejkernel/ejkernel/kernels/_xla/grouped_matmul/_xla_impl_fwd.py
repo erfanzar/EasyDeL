@@ -27,7 +27,7 @@ numerical behaviour.
 from __future__ import annotations
 
 import contextlib
-import typing
+from collections.abc import Callable
 from functools import partial
 
 import jax
@@ -35,8 +35,8 @@ import jax.numpy as jnp
 from jax.experimental import xla_metadata
 from jaxtyping import Array, DTypeLike, Float, Int
 
-if typing.TYPE_CHECKING:
-    from ejkernel.kernels._pallas.tpu.grouped_matmul._interface import LutFn
+# Runtime annotation checks must not load Pallas while XLA is registering.
+LutFn = Callable[[int, int, int], tuple[int, int, int] | None]
 
 set_xla_metadata = xla_metadata.set_xla_metadata
 

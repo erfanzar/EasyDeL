@@ -73,6 +73,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from dataclasses import replace
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -81,7 +83,8 @@ from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, DTypeLike, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._cute_ffi import has_cute_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.ops import (
     AutotunePolicy,
     ConfigCache,
@@ -93,8 +96,73 @@ from ejkernel.ops import (
 )
 from ejkernel.ops.config.persistent import PersistentCache
 
-from ..base import detect_platform
+from ..base import detect_platform, mesh_to_jax_mesh
 from .configs import GroupedMatmulConfig
+
+_GATED_FUSE_ACTS = frozenset({"swiglu", "geglu"})
+_CUTE_CFG = GroupedMatmulConfig(block_m=0, block_n=0, block_k=0, platform="cute", backend="gpu")
+_XLA_CFG = GroupedMatmulConfig(block_m=128, block_n=128, block_k=128, platform="xla", backend="any")
+
+
+def _apply_fuse_act_f32(x: Array, act: str) -> Array:
+    xf = x.astype(jnp.float32)
+    if act == "relu2":
+        return jnp.square(jnp.maximum(xf, 0.0))
+    if act in ("silu", "gelu"):
+        return jax.nn.silu(xf) if act == "silu" else jax.nn.gelu(xf, approximate=True)
+    if act in _GATED_FUSE_ACTS:
+        g, u = jnp.split(xf, 2, axis=-1)
+        return (jax.nn.silu(g) if act == "swiglu" else jax.nn.gelu(g, approximate=True)) * u
+    raise ValueError(f"Unsupported fuse_act: {act!r}")
+
+
+def _is_nvidia_gpu() -> bool:
+    try:
+        return jax.default_backend() == "gpu" and any(
+            "NVIDIA" in str(getattr(d, "device_kind", "")).upper() for d in jax.local_devices()
+        )
+    except Exception:
+        return False
+
+
+def _shard_divisor(spec, ms: dict[str, int]) -> int:
+    if isinstance(spec, str):
+        return max(1, int(ms.get(spec, 1)))
+    if isinstance(spec, (tuple, list)):
+        div = 1
+        for a in spec:
+            div *= max(1, int(ms.get(a, 1))) if isinstance(a, str) else 1
+        return div
+    return 1
+
+
+def _local_problem_dims(inv: Invocation[GroupedMatmulConfig, Array] | None):
+    if inv is None:
+        return None
+    a = getattr(inv, "args", ()) or ()
+    lhs = a[0] if len(a) >= 1 else inv.kwargs.get("lhs")
+    rhs = a[1] if len(a) >= 2 else inv.kwargs.get("rhs")
+    gs = a[2] if len(a) >= 3 else inv.kwargs.get("group_sizes")
+    if lhs is None or rhs is None or not all(hasattr(x, k) for x in (lhs, rhs) for k in ("shape", "dtype")):
+        return None
+    if len(lhs.shape) != 2 or len(rhs.shape) != 3:
+        return None
+    tr = bool(inv.kwargs.get("transpose_rhs", False))
+    m_v, k_v, g_v, n_v = int(lhs.shape[0]), int(lhs.shape[1]), int(rhs.shape[0]), int(rhs.shape[1 if tr else 2])
+    gs_len = int(gs.shape[0]) if (gs is not None and hasattr(gs, "shape") and len(gs.shape) >= 1) else g_v
+    mesh, specs = inv.kwargs.get("mesh"), inv.kwargs.get("in_specs")
+    if mesh is not None and specs is not None and len(specs) >= 2:
+        ms = dict(getattr(mesh_to_jax_mesh(mesh), "shape", {}) or {})
+        if ms:
+
+            def _div(v, s, i):
+                return max(1, v // _shard_divisor(s[i], ms)) if (s is not None and len(s) > i) else v
+
+            m_v, k_v = _div(m_v, specs[0], 0), _div(k_v, specs[0], 1)
+            g_v, n_v = _div(g_v, specs[1], 0), _div(n_v, specs[1], 1 if tr else 2)
+            if len(specs) >= 3:
+                gs_len = _div(gs_len, specs[2], 0)
+    return m_v, k_v, n_v, g_v, gs_len, jnp.dtype(lhs.dtype), jnp.dtype(rhs.dtype)
 
 
 def pad_rows_and_tile(
@@ -132,7 +200,7 @@ def pad_rows_and_tile(
     """
     m_size = lhs.shape[0]
     padded_size = 0
-    if do_padding and m_size % cfg.block_m:
+    if do_padding and cfg.block_m > 0 and m_size % cfg.block_m:
         padded_size = cfg.block_m - m_size % cfg.block_m
         lhs = jax.lax.pad(lhs, jnp.array(0.0, dtype=lhs.dtype), [(0, padded_size, 0), (0, 0, 0)])
         if existing_out is not None:
@@ -142,7 +210,7 @@ def pad_rows_and_tile(
                 [(0, padded_size, 0), (0, 0, 0)],
             )
     tiling = None
-    if cfg.block_k > 0 and cfg.block_n > 0:
+    if cfg.block_m > 0 and cfg.block_k > 0 and cfg.block_n > 0:
         tiling = (min(cfg.block_m, lhs.shape[0]), min(cfg.block_k, k_size), min(cfg.block_n, n_size))
     return lhs, existing_out, padded_size, tiling
 
@@ -189,20 +257,22 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
                 raise ValueError(f"Unsupported grouped matmul version: {version}")
         super().__init__(op_id=op_id)
 
+    def _resolve_platform(self, cfg: GroupedMatmulConfig):
+        plat = detect_platform(self.op_id, cfg.platform)
+        if self.op_id == "grouped_matmul" and (cfg.platform == Platform.CUTE or plat == Platform.CUTE):
+            ok = cfg.backend in (Backend.ANY, Backend.GPU) and has_cute_ffi_support() and jax.default_backend() == "gpu"
+            return Platform.CUTE if ok else Platform.XLA
+        return plat
+
     def get_impl(self, cfg: GroupedMatmulConfig):
-        """Get kernel implementation from registry.
-
-        Args:
-            cfg: Configuration specifying platform and backend
-
-        Returns:
-            Callable kernel implementation for grouped matmul
-
-        Raises:
-            ValueError: If no matching implementation is found
-        """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        """Get kernel implementation from registry."""
+        platform = self._resolve_platform(cfg)
+        if platform == Platform.CUTE:
+            import_module("ejkernel.kernels._cute.grouped_matmul")
+            return kernel_registry.get(self.op_id, platform=Platform.CUTE, backend=Backend.GPU)
+        return kernel_registry.get(
+            self.op_id, platform=platform, backend=Backend.ANY if platform == Platform.XLA else cfg.backend
+        )
 
     def create_shard_map_wrapper(
         self,
@@ -399,30 +469,24 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             preferred_element_type = jnp.float32
 
         normalized_fuse_act_params = tuple(float(p) for p in (fuse_act_params or ()))
-        if self.op_id != "grouped_matmulv3" and (
-            rhs_scale is not None
-            or rhs_bias is not None
-            or fuse_act is not None
-            or bool(normalized_fuse_act_params)
-            or not zero_initialize
-        ):
-            raise ValueError(
-                "rhs_scale, rhs_bias, fuse_act, fuse_act_params, and zero_initialize=False require grouped_matmulv3."
+        canonical_act = None if fuse_act is None else str(fuse_act).strip().lower()
+        if (self.op_id not in ("grouped_matmul", "grouped_matmulv3") and fuse_act is not None) or (
+            self.op_id != "grouped_matmulv3"
+            and (
+                rhs_scale is not None or rhs_bias is not None or bool(normalized_fuse_act_params) or not zero_initialize
             )
+        ):
+            raise ValueError("rhs_scale, rhs_bias, fuse_act_params, and zero_initialize=False require grouped_matmulv3.")
 
         if platform is not None:
-            cfg = GroupedMatmulConfig(
-                block_m=cfg.block_m,
-                block_n=cfg.block_n,
-                block_k=cfg.block_k,
-                num_warps=cfg.num_warps,
-                num_stages=cfg.num_stages,
-                platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
-                bypass_xla_tiling=cfg.bypass_xla_tiling,
+            is_cute = platform == "cute" and self.op_id == "grouped_matmul"
+            be = Backend.ANY if platform == "xla" else (Backend.GPU if is_cute else cfg.backend)
+            cute_ov = (
+                {"block_m": 0, "block_n": 0, "block_k": 0, "num_warps": None, "num_stages": None} if is_cute else {}
             )
+            cfg = replace(cfg, platform=platform, backend=be, **cute_ov)
 
-        resolved_platform = detect_platform(self.op_id, cfg.platform)
+        resolved_platform = self._resolve_platform(cfg)
         impl = self.get_impl(cfg)
         tiling = None
         # ``rhs`` is [num_groups, k, n] normally but [num_groups, n, k] when
@@ -432,11 +496,11 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
         # for small-n transposed grouped matmuls.
         mSize, kSize = lhs.shape[0], lhs.shape[1]
         nSize = rhs.shape[1] if transpose_rhs else rhs.shape[2]
-        if fuse_act is not None:
+        if fuse_act is not None and (self.op_id == "grouped_matmulv3" or canonical_act in _GATED_FUSE_ACTS):
             nSize //= 2
         padded_size = 0
 
-        if cfg.bypass_xla_tiling and resolved_platform == "xla":
+        if (cfg.bypass_xla_tiling and resolved_platform == "xla") or resolved_platform == Platform.CUTE:
             ...
         else:
             # Padding and the row tile come from the same (padded) shape; block_k/block_n <= 0 is the
@@ -470,7 +534,21 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             impl_kwargs["fuse_act"] = fuse_act
             impl_kwargs["fuse_act_params"] = normalized_fuse_act_params
             impl_kwargs["zero_initialize"] = zero_initialize
-        out = impl(**impl_kwargs)
+            out = impl(**impl_kwargs)
+        elif self.op_id == "grouped_matmul" and canonical_act is not None:
+            if resolved_platform == Platform.CUTE:
+                impl_kwargs["fuse_act"] = canonical_act
+                out = impl(**impl_kwargs)
+            else:
+                out_dtype = jnp.dtype(preferred_element_type)
+                impl_kwargs["preferred_element_type"], impl_kwargs["existing_out"] = jnp.float32, None
+                out = _apply_fuse_act_f32(impl(**impl_kwargs), canonical_act).astype(out_dtype)
+                if existing_out is not None:
+                    out = (out.astype(jnp.float32) + existing_out.astype(out_dtype).astype(jnp.float32)).astype(
+                        out_dtype
+                    )
+        else:
+            out = impl(**impl_kwargs)
         if do_padding and padded_size > 0:
             out = out[:mSize]
         return out
@@ -540,23 +618,46 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
 
         return candidates
 
+    def _should_use_cute_gpu(self, inv: Invocation[GroupedMatmulConfig, Array] | None) -> bool:
+        """Return True when Blackwell SM100+ ``platform='auto'`` should default to CuTe."""
+        if self.op_id != "grouped_matmul" or not _is_nvidia_gpu():
+            return False
+        dims = _local_problem_dims(inv)
+        if dims is None:
+            return False
+        m_v, k_v, n_v, g_v, gs_len, lhs_dt, rhs_dt = dims
+        kw = inv.kwargs if inv is not None else {}
+        pref = kw.get("preferred_element_type", jnp.float32)
+        out_dt = jnp.dtype(pref) if pref is not None else lhs_dt
+        opts = {k: kw.get(k) for k in ("fuse_act", "existing_out", "group_offset")}
+        opts.update(precision=kw.get("precision", jax.lax.Precision.DEFAULT), interpret=bool(kw.get("interpret", False)))
+        return _cute_gmm_mod("auto", m_v, k_v, n_v, g_v, gs_len, lhs_dt, rhs_dt, out_dt, **opts) is not None
+
+    def heuristic_cfg_gpu(self, inv: Invocation[GroupedMatmulConfig, Array]) -> GroupedMatmulConfig:
+        """Route eligible Blackwell SM100+ workloads to CuTe and fall back cleanly to XLA/TileLang."""
+        req = inv.kwargs.get("platform") if inv is not None else None
+        if req == "xla":
+            return _XLA_CFG
+        if req == "cute" and self.op_id == "grouped_matmul":
+            return _CUTE_CFG
+        if req == "tilelang":
+            return GroupedMatmulConfig(
+                block_m=128, block_n=128, block_k=64, num_warps=4, num_stages=2, platform="tilelang", backend="gpu"
+            )
+        if req in (None, "auto") and self.op_id == "grouped_matmul":
+            return _CUTE_CFG if self._should_use_cute_gpu(inv) else _XLA_CFG
+        return self.heuristic_cfg(inv)
+
     def candidate_cfgs_gpu(self, inv: Invocation[GroupedMatmulConfig, Array]):
-        """Generate GPU candidates for grouped matmul across TileLang and XLA.
-
-        Grouped matmul (MoE) tile selection on H100:
-
-        * ``block_m`` ∈ {64, 128, 256} - driven by avg group size.
-        * ``block_n`` ∈ {64, 128, 256} - N is usually fixed (intermediate
-          dim or model dim); the sweep finds the best within the budget.
-        * ``block_k`` ∈ {32, 64, 128} - K must divide cleanly; 128 prefers
-          a deep pipeline.
-        * ``num_warps`` ∈ {4, 8}; ``num_stages`` ∈ {2, 3, 4}.
-
-        XLA path also gets a wider sweep since XLA's tiling hint is
-        passed through to its grouped-matmul implementation.
-        """
+        """Generate GPU candidates for grouped matmul across CuTe, TileLang, and XLA."""
+        inv_args = getattr(inv, "args", ()) or ()
+        gs_arg = inv_args[2] if len(inv_args) >= 3 else inv.kwargs.get("group_sizes")
+        if isinstance(gs_arg, jax.core.Tracer):
+            return [self.heuristic_cfg_gpu(inv)]
         requested = inv.kwargs.get("platform", None)
-        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        if requested == "cute" and self.op_id == "grouped_matmul":
+            return [_CUTE_CFG]
+        platforms = ("cute", "tilelang", "xla") if requested in (None, "auto") else (str(requested),)
         tilelang_configs = [
             (64, 128, 64, 4, 2),
             (128, 64, 64, 4, 2),
@@ -579,6 +680,8 @@ class GroupedMatmul(Kernel[GroupedMatmulConfig, Array]):
             (1024, 1024, 256),
         ]
         candidates: list[GroupedMatmulConfig] = []
+        if "cute" in platforms and self._should_use_cute_gpu(inv):
+            candidates.append(_CUTE_CFG)
         if "tilelang" in platforms:
             for block_m, block_n, block_k, num_warps, num_stages in tilelang_configs:
                 candidates.append(
@@ -789,6 +892,11 @@ def grouped_matmul(
         raise ValueError("use_v2 and use_v3 are mutually exclusive.")
 
     version = 3 if use_v3 else 2 if use_v2 else 1
+    if version == 1 and cfg is not None:
+        cfg_p = cfg.get("platform") if isinstance(cfg, dict) else cfg.platform
+        if cfg_p == Platform.CUTE:
+            platform = "cute" if platform is None else platform
+            cfg = {**cfg, "platform": "auto"} if isinstance(cfg, dict) else replace(cfg, platform="auto")
 
     method = None
     if mesh is not None and in_specs is not None and out_specs is not None:
@@ -1099,3 +1207,120 @@ def grouped_matmul_w8a8(
         preferred_element_type=preferred_element_type,
         tiling=tiling,
     )
+
+
+def _cute_gmm_mod(plat: str | None, m: int, k: int, n: int, g: int, gs_len: int, dt_a, dt_b, out_dt, **opts):
+    if plat not in (None, "auto", "cute") or not (has_cute_ffi_support() and jax.default_backend() == "gpu"):
+        return None
+    try:
+        mod = import_module("ejkernel.kernels._cute.grouped_matmul")
+        if mod.is_cute_grouped_matmul_eligible(
+            m, k, n, g, gs_len, dt_a, dt_b, out_dt, require_large_m=(plat in (None, "auto")), **opts
+        ):
+            return mod
+    except Exception:
+        if plat == "cute":
+            raise
+    return None
+
+
+def grouped_matmul_drhs(
+    lhs: Float[Array, "m k"],
+    dout: Float[Array, "m n"],
+    group_sizes: Int[Array, "num_groups_or_shards"],
+    *,
+    num_groups: int,
+    transpose_rhs: bool = False,
+    preferred_element_type: DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    platform: Literal["cute", "triton", "tilelang", "pallas", "xla", "auto"] | None = None,
+) -> Array:
+    """Compute grouped weight gradient ``dRHS[g] = LHS[g]^T @ dY[g]`` via Blackwell CuTe or XLA."""
+    out_dtype = jnp.dtype(lhs.dtype if preferred_element_type is None else preferred_element_type)
+    eff_prec = jax.lax.Precision.DEFAULT if precision is None else precision
+    m, k, n, g = int(lhs.shape[0]), int(lhs.shape[1]), int(dout.shape[1]), int(num_groups)
+    plat = None if platform is None else str(platform).strip().lower()
+    if (
+        mod := _cute_gmm_mod(
+            plat, m, k, n, g, int(group_sizes.shape[0]), lhs.dtype, dout.dtype, jnp.bfloat16, precision=eff_prec
+        )
+    ) is not None:
+        try:
+            res = mod.grouped_matmul_cute_drhs(lhs, dout, group_sizes, num_groups=g, transpose_rhs=bool(transpose_rhs))
+            return res if jnp.dtype(res.dtype) == out_dtype else res.astype(out_dtype)
+        except Exception:
+            if plat == "cute":
+                raise
+    gs, (x_in, y_in) = jnp.asarray(group_sizes, dtype=jnp.int32)[:g], ((dout, lhs) if transpose_rhs else (lhs, dout))
+    dnums = jax.lax.RaggedDotDimensionNumbers((((0,), (0,)), ((), ())), (0,), ())
+    return jax.lax.ragged_dot_general(x_in, y_in, gs, dnums, precision=eff_prec, preferred_element_type=out_dtype)
+
+
+def grouped_matmul_down_bwd_fused(
+    g_sorted: Float[Array, "m k"],
+    wd_kernel: Float[Array, "num_groups k n"] | Float[Array, "num_groups n k"],
+    group_sizes: Int[Array, "num_groups_or_shards"],
+    h: Float[Array, "m n"],
+    w_sorted: Float[Array, "m"],
+    *,
+    transpose_rhs: bool = True,
+    dh_act_bwd: Literal["relu2"] | None = None,
+    preferred_element_type: DTypeLike | None = None,
+    precision: jax.lax.PrecisionLike = jax.lax.Precision.DEFAULT,
+    platform: Literal["cute", "triton", "tilelang", "pallas", "xla", "auto"] | None = None,
+) -> tuple[Array, Array, Array]:
+    """Compute fused MoE down-projection backward ``(dh, h_scaled, dw_sorted)`` via Blackwell CuTe or XLA."""
+    dh_act = None if dh_act_bwd is None else str(dh_act_bwd).strip().lower()
+    if dh_act not in (None, "relu2"):
+        raise ValueError(f"Unsupported dh_act_bwd={dh_act_bwd!r}; expected None or 'relu2'.")
+    out_dtype = jnp.dtype(h.dtype if preferred_element_type is None else preferred_element_type)
+    eff_prec = jax.lax.Precision.DEFAULT if precision is None else precision
+    m, k, g = int(g_sorted.shape[0]), int(g_sorted.shape[1]), int(wd_kernel.shape[0])
+    n = int(wd_kernel.shape[1] if transpose_rhs else wd_kernel.shape[2])
+    plat = None if platform is None else str(platform).strip().lower()
+    ok_h = jnp.dtype(h.dtype) == jnp.bfloat16 and tuple(h.shape) == (m, n) and tuple(w_sorted.shape) == (m,)
+    mod = (
+        _cute_gmm_mod(
+            plat,
+            m,
+            k,
+            n,
+            g,
+            int(group_sizes.shape[0]),
+            g_sorted.dtype,
+            wd_kernel.dtype,
+            jnp.bfloat16,
+            precision=eff_prec,
+        )
+        if ok_h
+        else None
+    )
+    if mod is not None:
+        try:
+            dh, hs, dw = mod.grouped_matmul_cute_down_bwd_fused(
+                g_sorted, wd_kernel, group_sizes, h, w_sorted, transpose_rhs=bool(transpose_rhs), dh_act_bwd=dh_act
+            )
+            return dh.astype(out_dtype), hs.astype(out_dtype), dw
+        except Exception:
+            if plat == "cute":
+                raise
+    u = grouped_matmul(
+        g_sorted,
+        wd_kernel,
+        group_sizes,
+        preferred_element_type=out_dtype,
+        transpose_rhs=bool(transpose_rhs),
+        precision=eff_prec,
+        platform=("xla" if plat in ("xla", "cute") else plat),
+    )
+    assigned = jnp.minimum(jnp.int32(m), jnp.sum(jnp.asarray(group_sizes, dtype=jnp.int32)[:g]))
+    valid = jnp.arange(m, dtype=jnp.int32) < assigned
+    u_f32, h_f32 = u.astype(jnp.float32), h.astype(jnp.float32)
+    w_f32 = jnp.where(valid, w_sorted.astype(jnp.float32), jnp.float32(0.0))
+    dw = jnp.where(valid, jnp.sum(u_f32 * h_f32, axis=-1), jnp.float32(0.0))
+    dh_f32 = (
+        w_f32[:, None] * u_f32 * (2.0 * jnp.sqrt(jnp.maximum(h_f32, jnp.float32(0.0))) if dh_act == "relu2" else 1.0)
+    )
+    dh = jnp.where(valid[:, None], dh_f32, jnp.float32(0.0)).astype(out_dtype)
+    hs = jnp.where(valid[:, None], w_f32[:, None] * h_f32, jnp.float32(0.0)).astype(out_dtype)
+    return dh, hs, dw

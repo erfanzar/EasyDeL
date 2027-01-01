@@ -48,6 +48,7 @@ re-replicated and the output keeps the input's row sharding.
 
 from __future__ import annotations
 
+import functools
 import typing as tp
 
 import jax
@@ -134,7 +135,7 @@ def moe_gated_expert_forward(
 #: ``custom_vjp`` that pins its own residuals, so these policies would
 #: silently lose effect on the MLP - training falls back to the unfused
 #: composition when one is active (inference is unaffected).
-_NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
+_LEGACY_NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
     str(policy)
     for policy in (
         EasyDeLGradientCheckPointers.SAVE_ANYTHING_EXCEPT_THESE_NAMES,
@@ -151,12 +152,24 @@ _NAME_BASED_REMAT_POLICIES: frozenset[str] = frozenset(
 )
 
 
+@functools.lru_cache(maxsize=1)
+def _name_based_remat_policies() -> frozenset[str]:
+    """Return all name-based remat policies, including base selective-fwd presets."""
+    from easydel.infra.utils import SELECTIVE_FWD_REMAT_POLICIES
+
+    return _LEGACY_NAME_BASED_REMAT_POLICIES | frozenset(str(policy) for policy in SELECTIVE_FWD_REMAT_POLICIES)
+
+
 def _uses_name_based_remat(config: EasyDeLBaseConfig) -> bool:
     """Whether the config's gradient-checkpointing policy is name-based."""
     policy = getattr(config, "gradient_checkpointing", None)
     if policy is None:
         return False
-    return str(policy) in _NAME_BASED_REMAT_POLICIES
+    if str(policy) in _name_based_remat_policies():
+        return True
+    from easydel.infra.utils import is_selective_remat_policy
+
+    return is_selective_remat_policy(policy)
 
 
 #: HF ``hidden_act`` names the ejkernel fused kernels support, mapped to the

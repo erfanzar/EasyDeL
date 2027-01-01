@@ -41,10 +41,8 @@ from functools import partial
 import jaxtyping
 from beartype import beartype
 
-from ejkernel.kernels._pallas.tpu.grouped_matmul._interface import LutFn
-
 from ..._registry import Backend, Platform, kernel_registry
-from ..grouped_matmul._xla_impl_fwd import Array, DTypeLike, Float, Int, jax, jnp
+from ..grouped_matmul._xla_impl_fwd import Array, DTypeLike, Float, Int, LutFn, jax, jnp
 from ..grouped_matmul._xla_impl_fwd import grouped_matmul as _grouped_matmul_impl
 
 

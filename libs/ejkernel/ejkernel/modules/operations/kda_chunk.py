@@ -26,13 +26,16 @@ is independent per row and per head, so no collectives are needed).
 
 from __future__ import annotations
 
+import importlib
 from typing import Literal
 
+import jax
 from jax import shard_map
 from jax.sharding import Mesh, PartitionSpec
 from jaxtyping import Array, Float, Int
 
-from ejkernel.kernels._registry import Backend, kernel_registry
+from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+from ejkernel.kernels._registry import Backend, Platform, kernel_registry
 from ejkernel.kernels._xla.kda_chunk._xla_impl import pairwise_sub_block
 from ejkernel.ops import AutotunePolicy, ConfigCache, ConfigSelectorChain, Executor, Invocation, Kernel, Tuner
 from ejkernel.ops.config.persistent import PersistentCache
@@ -119,8 +122,20 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         Returns:
             The registered ``kda_chunk`` callable.
         """
-        platform = detect_platform(self.op_id, cfg.platform)
-        return kernel_registry.get(self.op_id, platform=platform, backend=cfg.backend)
+        tl_supported = has_tilelang_ffi_support()
+        if cfg.platform in (Platform.TILELANG, "tilelang"):
+            importlib.import_module("ejkernel.kernels._tilelang.kda_chunk")
+        elif cfg.platform in (None, "auto") and tl_supported:
+            try:
+                if jax.default_backend() in ("gpu", "cuda"):
+                    importlib.import_module("ejkernel.kernels._tilelang.kda_chunk")
+            except Exception:
+                pass
+        platform = detect_platform(self.op_id, cfg.platform, prefer_tilelang=tl_supported)
+        backend = (
+            Backend.ANY if platform == Platform.XLA else (Backend.GPU if platform == Platform.TILELANG else cfg.backend)
+        )
+        return kernel_registry.get(self.op_id, platform=platform, backend=backend)
 
     def run(
         self,
@@ -138,7 +153,7 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         return_chunk_states: bool = False,
         precision: str = "highest",
         decay_lower_bound: float | None = None,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: KdaChunkConfig,
         **_,
     ) -> tuple[Array, ...]:
@@ -167,13 +182,16 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         """
         cfg = _normalize_cfg(cfg)
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY if platform == "xla" else (Backend.GPU if platform == "tilelang" else cfg.backend)
+            )
             cfg = KdaChunkConfig(
                 block_h=cfg.block_h,
                 backward=cfg.backward,
                 bwd_reduce=cfg.bwd_reduce,
                 pairwise=cfg.pairwise,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
         impl = self.get_impl(cfg)
         block_h = cfg.block_h
@@ -218,7 +236,7 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         return_chunk_states: bool = False,
         precision: str = "highest",
         decay_lower_bound: float | None = None,
-        platform: Literal["pallas", "xla", "auto"] | None = None,
+        platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
         cfg: KdaChunkConfig | None = None,
         mesh: Mesh | None = None,
         in_specs: tuple[PartitionSpec | None, ...] | None = None,
@@ -407,6 +425,43 @@ class KdaChunk(Kernel[KdaChunkConfig, tuple[Array, ...]]):
         """Return the candidate configs (the heuristic only; nothing is autotuned)."""
         return [self.heuristic_cfg(inv)]
 
+    def heuristic_cfg_gpu(self, inv: Invocation[KdaChunkConfig, tuple[Array, ...]]) -> KdaChunkConfig:
+        """Return GPU heuristic config: TileLang SM100 TMEM on NVIDIA GPUs, XLA otherwise."""
+        requested = inv.kwargs.get("platform", None) if inv is not None else None
+        if requested == "xla":
+            return KdaChunkConfig(
+                block_h=1, backward="xla", bwd_reduce="vpu", pairwise="auto", platform="xla", backend="any"
+            )
+        if requested in (None, "auto", "tilelang") and has_tilelang_ffi_support():
+            return KdaChunkConfig(
+                block_h=1, backward="pallas", bwd_reduce="vpu", pairwise="auto", platform="tilelang", backend="gpu"
+            )
+        return self.heuristic_cfg(inv)
+
+    def candidate_cfgs_gpu(self, inv: Invocation[KdaChunkConfig, tuple[Array, ...]]):
+        """Return GPU candidate configs spanning TileLang SM100 and XLA."""
+        requested = inv.kwargs.get("platform", None)
+        platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
+        candidates: list[KdaChunkConfig] = []
+        if "tilelang" in platforms:
+            candidates.append(
+                KdaChunkConfig(
+                    block_h=1, backward="pallas", bwd_reduce="vpu", pairwise="auto", platform="tilelang", backend="gpu"
+                )
+            )
+        if "xla" in platforms:
+            candidates.append(
+                KdaChunkConfig(
+                    block_h=1, backward="xla", bwd_reduce="vpu", pairwise="auto", platform="xla", backend="any"
+                )
+            )
+        return candidates or self.candidate_cfgs(inv)
+
+    heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
+    candidate_cfgs_shard_map = candidate_cfgs
+    candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
+
 
 _kda_chunk_executor: Executor[KdaChunkConfig, tuple[Array, ...]] = Executor(
     ConfigSelectorChain(
@@ -438,7 +493,7 @@ def kda_chunk(
     return_chunk_states: bool = False,
     precision: str = "highest",
     decay_lower_bound: float | None = None,
-    platform: Literal["pallas", "xla", "auto"] | None = None,
+    platform: Literal["pallas", "tilelang", "xla", "auto"] | None = None,
     cfg: KdaChunkConfig | None = None,
     mesh: Mesh | None = None,
     in_specs: tuple[PartitionSpec | None, ...] | None = None,

@@ -121,6 +121,7 @@ from .fused_mlp import fused_mlp_bf16_xla, fused_mlp_w4a4_xla, fused_mlp_xla
 from .fused_renyi_entropy import fused_renyi_entropy
 from .gated_delta_rule import gated_delta_rule
 from .gated_delta_rule_grouped_decode import gated_delta_rule_grouped_decode
+from .gated_residual import gated_residual_inject, gated_residual_inject_rms_norm, gated_residual_mix_mean
 from .gdn_compute_schedule_v2 import compute_schedule_table_v2
 from .gdn_spec_window import gdn_spec_window_states
 from .gla import recurrent_gla
@@ -138,8 +139,16 @@ from .mhc_decode_fused import mhc_decode_read, mhc_decode_write
 from .mhc_fused import mhc_collapse, mhc_expand
 from .mhc_prefill_fused import mhc_prefill_project, mhc_prefill_read, mhc_prefill_write
 from .moe_decode_fused_w8a8 import moe_decode_fused_w8a8
+from .moe_group_topk_select import moe_group_topk_select
 from .moe_local_ffn import moe_local_ffn
-from .moe_row_gather import moe_row_gather, moe_row_gather_quantized, moe_row_gather_sum, moe_row_gather_sum_packed
+from .moe_route_sort import moe_route_sort
+from .moe_row_gather import (
+    moe_row_gather,
+    moe_row_gather_quantized,
+    moe_row_gather_sum,
+    moe_row_gather_sum_packed,
+    moe_row_scatter,
+)
 from .multi_latent_ragged_page_attention import multi_latent_ragged_page_attention
 from .multi_latent_ragged_page_attention_v2 import multi_latent_ragged_page_attention_v2
 from .native_sparse_attention import apply_native_sparse_attention
@@ -147,6 +156,8 @@ from .packed_compressed_window_attention import attach_selected_entry_ste, packe
 from .page_attention import page_attention
 from .paged_pool_topk import paged_pool_topk
 from .prefill_page_attention import prefill_page_attention
+from .qsa_block_sparse_attention import qsa_block_sparse_attention
+from .qsa_block_topk_select import qsa_block_topk_select
 from .quantized_matmul import quantized_matmul
 from .ragged_causal_conv1d import ragged_causal_conv1d
 from .ragged_decode_attention import ragged_decode_attention
@@ -169,6 +180,7 @@ from .reduce_scatter_matmul import reduce_scatter_matmul
 from .relative_bias_attention import relative_bias_attention
 from .relative_bias_ragged_page_attention import relative_bias_ragged_page_attention
 from .ring_attention import ring_attention
+from .rms_norm import rms_norm, rms_norm_gated
 from .row_permute import row_permute
 from .rwkv4 import rwkv4
 from .rwkv6 import rwkv6
@@ -216,6 +228,9 @@ __all__ = [
     "fused_renyi_entropy",
     "gated_delta_rule",
     "gated_delta_rule_grouped_decode",
+    "gated_residual_inject",
+    "gated_residual_inject_rms_norm",
+    "gated_residual_mix_mean",
     "gdn_spec_window_states",
     "grouped_matmul",
     "grouped_matmul_quant",
@@ -238,17 +253,22 @@ __all__ = [
     "mhc_prefill_read",
     "mhc_prefill_write",
     "moe_decode_fused_w8a8",
+    "moe_group_topk_select",
     "moe_local_ffn",
+    "moe_route_sort",
     "moe_row_gather",
     "moe_row_gather_quantized",
     "moe_row_gather_sum",
     "moe_row_gather_sum_packed",
+    "moe_row_scatter",
     "multi_latent_ragged_page_attention",
     "multi_latent_ragged_page_attention_v2",
     "packed_compressed_window_attention",
     "page_attention",
     "paged_pool_topk",
     "prefill_page_attention",
+    "qsa_block_sparse_attention",
+    "qsa_block_topk_select",
     "quantized_matmul",
     "ragged_causal_conv1d",
     "ragged_decode_attention",
@@ -273,6 +293,8 @@ __all__ = [
     "relative_bias_attention",
     "relative_bias_ragged_page_attention",
     "ring_attention",
+    "rms_norm",
+    "rms_norm_gated",
     "row_permute",
     "rwkv4",
     "rwkv6",

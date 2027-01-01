@@ -15,6 +15,12 @@
 """Parallel, quantized, grouped, MoE, and LoRA linear layers for EasyDeL."""
 
 from ._distributed_matmul import tp_sharded_column_linear, tp_sharded_column_matmul
+from ._fused_proj import (
+    can_fuse_column_linears,
+    can_fuse_parallel_linears,
+    fused_column_projections_and_split,
+    fused_parallel_projections_and_split,
+)
 from ._grouped import GroupedLinear
 from ._init import rescaled_residual_init
 from ._linear import ColumnParallelLinear, ParallelLinear, RowParallelLinear
@@ -40,7 +46,11 @@ __all__ = (
     "RowParallelLinear",
     "RowParallelLinearQuantized",
     "RowParallelMoELinear",
+    "can_fuse_column_linears",
+    "can_fuse_parallel_linears",
     "eLoRA",
+    "fused_column_projections_and_split",
+    "fused_parallel_projections_and_split",
     "gather_shared_input",
     "rescaled_residual_init",
     "resolve_gather_shared_projection_input",

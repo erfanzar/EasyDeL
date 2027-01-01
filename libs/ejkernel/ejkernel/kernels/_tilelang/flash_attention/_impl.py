@@ -1148,7 +1148,10 @@ def _fa_full_bwd(
         dropout_seed_buf,
     )
 
-    return _to_bnhd(dq), _to_bnhd(dk), _to_bnhd(dv), None, None, None, None, None, None
+    # GQA reduces heads into FP32 buffers. Return cotangents in the primal
+    # dtypes so the transpose of a preceding BF16 rotation sees BF16 inputs.
+    grads = _to_bnhd(dq), _to_bnhd(dk).astype(k.dtype), _to_bnhd(dv).astype(v.dtype)
+    return (*grads, None, None, None, None, None, None)
 
 
 _fa_full_core.defvjp(_fa_full_fwd, _fa_full_bwd)

@@ -1208,6 +1208,28 @@ def test_maskinfo_cu_seqlens_fields_and_pytree_roundtrip():
     print("  ✓ MaskInfo cu_seqlens fields + pytree: OK")
 
 
+@pytest.mark.cpu_ok
+def test_all_valid_metadata_roundtrip_and_invalidation():
+    info = MaskInfo(padding_only=True).replace(all_valid=True)
+    children, aux = info.tree_flatten()
+    assert MaskInfo.tree_unflatten(aux, children).all_valid
+    assert not MaskInfo.tree_unflatten(aux[:-1], children).all_valid
+    assert info.replace(sequence_axis_name=None).all_valid
+    for name in ("q_segment_ids", "kv_segment_ids", "attention_mask", "cu_seqlens_q", "cu_seqlens_kv"):
+        assert not info.replace(**{name: object()}).all_valid
+
+
+def test_all_valid_only_when_padding_was_synthesized():
+    ids = jnp.ones((2, 8), dtype=jnp.int32)
+    info = MaskInfo.dynamic_init(input_ids=ids)
+    assert info.all_valid and info.padding_only
+    assert jax.jit(lambda m: m)(info).all_valid
+    assert MaskInfo.dynamic_init(inputs_embeds=ids[..., None]).all_valid
+    assert not MaskInfo.dynamic_init(input_ids=ids, attention_mask=ids).all_valid
+    assert not info.replace(q_segment_ids=ids.at[0, 2:].set(2)).all_valid
+    assert not info.apply_sliding_window(2).all_valid
+
+
 def test_padding_only_marks_pure_padding_masks():
     """``padding_only`` is set by the constructors that can only express per-row padding, and nowhere else."""
     valid = jnp.array([[1, 1, 1, 0], [0, 1, 1, 1]], dtype=jnp.int32)

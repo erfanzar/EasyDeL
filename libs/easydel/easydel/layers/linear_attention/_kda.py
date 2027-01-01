@@ -50,6 +50,8 @@ from easydel.infra.utils import ArrayParam
 from easydel.layers.linears import (
     ColumnParallelLinear,
     RowParallelLinear,
+    can_fuse_column_linears,
+    fused_column_projections_and_split,
     gather_shared_input,
     resolve_gather_shared_projection_input,
 )
@@ -104,7 +106,8 @@ def resolve_kda_chunk_impl(
         return setting
     cs = int(chunk_size)
     tileable = int(head_k_dim) % 128 == 0 and int(head_v_dim) % 128 == 0 and 8 <= cs <= 128 and cs & (cs - 1) == 0
-    if decay_lower_bound is not None and tileable and jax.default_backend() == "tpu":
+    backend = jax.default_backend()
+    if tileable and ((backend == "tpu" and decay_lower_bound is not None) or backend == "gpu"):
         return "kda_chunk"
     return "scan"
 
@@ -508,10 +511,15 @@ class KernelDeltaAttention(spx.Module):
         rank_major = serving and getattr(query_start_loc, "ndim", 1) == 2
         # eSurge KDA cache views created under ``kda_serving_ep_split`` split the heads over (head axis, ep axis).
         split = self._serving_head_split(cache_view, rank_major) if serving else None
-        query, key, value, beta, decay, gate_low_rank = self._input_projections(hidden_states, split=split)
+
+        conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
+        resolver, is_gpu = self.config.runtime_sharding_resolver, jax.default_backend() == "gpu"
+        decay_layout = "bhsd" if (not serving and cache_view is None and segment_ids is None and is_gpu) else "bshd"
+        query, key, value, beta, decay, gate_low_rank = self._input_projections(
+            hidden_states, split=split, cache_view=cache_view, decay_layout=decay_layout
+        )
 
         if rank_major:
-            # eSurge rank-major SPMD data parallelism (data_parallel_size > 1): [dp, T / dp, D] with per-rank rows.
             return self._forward_rank_major_rows(
                 hidden_states,
                 query,
@@ -544,11 +552,9 @@ class KernelDeltaAttention(spx.Module):
                 split=split,
             )
 
-        conv_output_dtype = jnp.bfloat16 if self.dtype in lowfloats else self.dtype
-        conv_states = {}
-        convolved = {}
+        conv_states, convolved = {}, {}
         for name, stream in (("q", query), ("k", key), ("v", value)):
-            convolved[name], conv_states[name] = apply_conv_with_state(
+            conv_out, conv_states[name] = apply_conv_with_state(
                 stream,
                 getattr(self, f"{name}_conv1d"),
                 getattr(cache_view, f"{name}_conv_state") if cache_view is not None else None,
@@ -557,9 +563,10 @@ class KernelDeltaAttention(spx.Module):
                 output_dtype=conv_output_dtype,
                 reuse_partial_state=True,
                 segment_ids=segment_ids,
+                config=self.config,
+                return_state=cache_view is not None,
             )
-
-        resolver = self.config.runtime_sharding_resolver
+            convolved[name] = checkpoint_name(conv_out, name="ssm_conv_out") if cache_view is None else conv_out
         query = apply_logical_sharding(
             convolved["q"].reshape(batch_size, seq_len, self.num_heads, self.head_k_dim),
             dynamic_axes=common_types.AttnQSharding,
@@ -578,6 +585,7 @@ class KernelDeltaAttention(spx.Module):
 
         output_gate = self.g_b_proj(gate_low_rank).reshape(batch_size, seq_len, self.num_heads, self.head_v_dim)
 
+        gpu_f16 = is_gpu and self.config.kda_chunk_impl is None and jnp.dtype(self.dtype).itemsize == 2
         kda_output: KDAOutput = self.kda_op(
             query=query,
             key=key,
@@ -595,14 +603,15 @@ class KernelDeltaAttention(spx.Module):
             # training still resets at every boundary.
             continue_initial_state=cache_view is not None,
             chunk_impl=self._chunk_impl(),
-            chunk_precision=self.config.kda_chunk_precision,
+            chunk_precision=self._serving_chunk_precision() if gpu_f16 else self.config.kda_chunk_precision,
             fallback_to_scan=self.config.kda_chunk_impl is None,
-            # The safe gate keeps every log-decay in [lower_bound, 0), so the bound is a valid ``decay_lower_bound``
-            # promise; the softplus gate passes None.
             decay_lower_bound=self.gate_lower_bound,
+            decay_layout=decay_layout,
         )
 
         output = self.o_norm(kda_output.attention_outputs, output_gate)
+        if cache_view is None:
+            output = checkpoint_name(output, name="ssm_norm_out")
         output = apply_logical_sharding(
             output.reshape(batch_size, seq_len, -1),
             dynamic_axes=common_types.HiddenStateSharding,
@@ -1082,7 +1091,11 @@ class KernelDeltaAttention(spx.Module):
         return linear(x, w=with_sharding_constraint(weight, spec, mesh=self.config.mesh))
 
     def _input_projections(
-        self, hidden_states: Float[Array, "batch seq_len hidden_dim"], split: _ServingHeadSplit | None = None
+        self,
+        hidden_states: Float[Array, "batch seq_len hidden_dim"],
+        split: _ServingHeadSplit | None = None,
+        cache_view: KDACacheView | None = None,
+        decay_layout: str = "bshd",
     ) -> tuple[Array, Array, Array, Array, Array, Array]:
         """The six projections of the layer input: ``q/k/v``, beta, the log-decay and the output-gate low rank.
 
@@ -1113,12 +1126,25 @@ class KernelDeltaAttention(spx.Module):
                 return linear(x)
             return self._constrain_heads(self._split_projection(linear, x, split, dim=1), split)
 
-        query = project(self.q_proj, hidden_states)
-        key = project(self.k_proj, hidden_states)
-        value = project(self.v_proj, hidden_states)
-        b_logits = project(self.b_proj, hidden_states)
-        gate_low_rank = self.g_a_proj(hidden_states)
-        forget_low_rank = self.f_a_proj(hidden_states)
+        input_projs = (self.q_proj, self.k_proj, self.v_proj, self.b_proj, self.g_a_proj, self.f_a_proj)
+        if (
+            split is None
+            and cache_view is None
+            and can_fuse_column_linears(input_projs, hidden_states, config=self.config)
+        ):
+            outs = fused_column_projections_and_split(input_projs, hidden_states, checkpoint_tag="ssm_input_proj")
+        else:
+            outs = (
+                project(self.q_proj, hidden_states),
+                project(self.k_proj, hidden_states),
+                project(self.v_proj, hidden_states),
+                project(self.b_proj, hidden_states),
+                self.g_a_proj(hidden_states),
+                self.f_a_proj(hidden_states),
+            )
+            if split is None and cache_view is None:
+                outs = tuple(checkpoint_name(t, name="ssm_input_proj") for t in outs)
+        query, key, value, b_logits, gate_low_rank, forget_low_rank = outs
         if split is not None:
             # f_b / g_b read both low-rank inputs whole: one all-gather for the pair instead of one each.
             forget_low_rank, gate_low_rank = self._gather_low_rank_pair(forget_low_rank, gate_low_rank, split)
@@ -1127,6 +1153,7 @@ class KernelDeltaAttention(spx.Module):
             self.A_log.value,
             self.dt_bias.value,
             lower_bound=self.gate_lower_bound,
+            output_layout=decay_layout,
         )
         if split is not None:
             decay = self._constrain_heads(decay, split, trailing=1)

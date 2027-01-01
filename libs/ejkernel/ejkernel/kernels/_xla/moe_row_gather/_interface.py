@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""XLA registry entries (priority 0 fallbacks) for the MoE row gathers."""
+"""XLA registry entries (priority 0 fallbacks) for the MoE row gathers and scatter."""
 
 from __future__ import annotations
 
 import jax
-from jaxtyping import Array, Float, Int
+from jaxtyping import Array, Bool, Float, Int
 
 from ..._registry import Backend, Platform, kernel_registry
 from ._xla_impl import (
@@ -25,6 +25,7 @@ from ._xla_impl import (
     moe_row_gather_sum_packed_xla,
     moe_row_gather_sum_xla,
     moe_row_gather_xla,
+    moe_row_scatter_xla,
 )
 
 
@@ -36,23 +37,10 @@ def moe_row_gather(
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
     valid_rows: Int[Array, ""] | None = None,
+    skip_negative: bool = False,
 ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
-    """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>``, as a gather.
-
-    ``out_dtype`` (default ``x.dtype``) casts the gathered rows, e.g. int8 for int8 codes carried as bfloat16.
-
-    Args:
-        x: ``[src_rows, hidden]`` source rows.
-        indices: ``[rows]`` row ids (clamped to range).
-        scale: Optional ``[rows]`` fp32 factor applied before the cast back to ``x.dtype``.
-        dot_with: Optional ``[rows, hidden]``; returns the fp32 dot of each gathered (unscaled) row with it.
-        out_dtype: Optional output dtype override.
-        valid_rows: Optional scalar int32 prefix bound.
-
-    Returns:
-        ``(out [rows, hidden] in x.dtype, dot [rows] fp32 or None)``.
-    """
-    return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows)
+    """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>``."""
+    return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows, skip_negative)
 
 
 @kernel_registry.register("moe_row_gather_quantized", Platform.XLA, Backend.ANY)
@@ -61,16 +49,7 @@ def moe_row_gather_quantized(
     scale: Float[Array, "src_rows"],
     indices: Int[Array, "rows"],
 ) -> tuple[Int[Array, "rows hidden"], Float[Array, "rows"]]:
-    """``(codes[indices], scale[indices])``: int8 code rows with their fp32 row scales, as two gathers.
-
-    Args:
-        codes: ``[src_rows, hidden]`` int8 codes.
-        scale: ``[src_rows]`` fp32 row scales.
-        indices: ``[rows]`` row ids (clamped to range).
-
-    Returns:
-        ``(codes [rows, hidden] int8, scale [rows] fp32)``.
-    """
+    """``(codes[indices], scale[indices])``: int8 code rows with their fp32 row scales."""
     return moe_row_gather_quantized_xla(codes, scale, indices)
 
 
@@ -82,19 +61,7 @@ def moe_row_gather_sum(
     out_dtype: jax.typing.DTypeLike | None = None,
     skip_negative: bool = False,
 ) -> Float[Array, "tokens hidden"]:
-    """``out[t] = sum_j weights[t, j] * y[indices[t, j]]`` (fp32 accumulation), as a gather plus a reduction.
-
-    Args:
-        y: ``[src_rows, hidden]`` source rows.
-        indices: ``[tokens, k]`` row ids (clamped to range; negative = inactive slot under ``skip_negative``).
-        weights: ``[tokens, k]`` combine weights.
-        out_dtype: Output dtype (default ``y.dtype``).
-        skip_negative: A negative index contributes exactly zero (selected away before the multiply, never
-            multiplied, so non-finite rows that only inactive slots point at cannot leak into the sum).
-
-    Returns:
-        ``[tokens, hidden]`` in ``out_dtype``.
-    """
+    """``out[t] = sum_j weights[t, j] * y[indices[t, j]]`` (fp32 accumulation)."""
     return moe_row_gather_sum_xla(y, indices, weights, out_dtype, skip_negative)
 
 
@@ -108,21 +75,29 @@ def moe_row_gather_sum_packed(
     out_dtype: jax.typing.DTypeLike | None = None,
     skip_negative: bool = False,
 ) -> Float[Array, "tokens hidden"]:
-    """``moe_row_gather_sum`` of bfloat16 rows given in the int32 ``pack_rows_paired`` layout.
-
-    Args:
-        packed: int32 ``[src_rows * hidden / 256, 128]`` (``pack_rows_paired(y, pair_width)``).
-        indices: ``[tokens, k]`` row ids (clamped; negative = inactive slot under ``skip_negative``).
-        weights: ``[tokens, k]`` combine weights.
-        hidden: Row width of the packed bfloat16 rows.
-        pair_width: Column-pairing block width of the layout.
-        out_dtype: Output dtype (default bfloat16).
-        skip_negative: As in ``moe_row_gather_sum``.
-
-    Returns:
-        ``[tokens, hidden]`` in ``out_dtype``.
-    """
+    """``moe_row_gather_sum`` of bfloat16 rows given in the int32 ``pack_rows_paired`` layout."""
     return moe_row_gather_sum_packed_xla(packed, indices, weights, hidden, pair_width, out_dtype, skip_negative)
 
 
-__all__ = ("moe_row_gather", "moe_row_gather_quantized", "moe_row_gather_sum", "moe_row_gather_sum_packed")
+@kernel_registry.register("moe_row_scatter", Platform.XLA, Backend.ANY)
+def moe_row_scatter(
+    x: Float[Array, "tokens hidden"],
+    dst_indices: Int[Array, "tokens k"],
+    num_out_rows: int,
+    scale: Float[Array, "tokens k"] | None = None,
+    dot_with: Float[Array, "out_rows hidden"] | None = None,
+    out_dtype: jax.typing.DTypeLike | None = None,
+    skip_negative: bool = False,
+    valid_out_mask: Bool[Array, "out_rows"] | None = None,
+) -> tuple[Float[Array, "out_rows hidden"], Float[Array, "tokens k"] | None]:
+    """Token-stationary MoE scatter ``out[dst[t, j]] = scale[t, j] * x[t]`` and optional ``dot[t, j]``."""
+    return moe_row_scatter_xla(x, dst_indices, num_out_rows, scale, dot_with, out_dtype, skip_negative, valid_out_mask)
+
+
+__all__ = (
+    "moe_row_gather",
+    "moe_row_gather_quantized",
+    "moe_row_gather_sum",
+    "moe_row_gather_sum_packed",
+    "moe_row_scatter",
+)

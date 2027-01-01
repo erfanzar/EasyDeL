@@ -190,4 +190,5 @@ def constrain_mask_info_to_qkv_specs(
     replace_kwargs.setdefault("cu_seqlens_q", getattr(mask_info, "_cu_seqlens_q", None))
     replace_kwargs.setdefault("cu_seqlens_kv", getattr(mask_info, "_cu_seqlens_kv", None))
     replace_kwargs.setdefault("padding_only", getattr(mask_info, "padding_only", False))
+    replace_kwargs.setdefault("all_valid", getattr(mask_info, "all_valid", False))
     return replace(**replace_kwargs)
