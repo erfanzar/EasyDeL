@@ -38,6 +38,8 @@ from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as Ps
 from jaxtyping import Array, Float
 
+from .. import _gpu_dispatch as gd
+
 
 class HyperStreamSharding(common_types.DynamicShardingAxes):
     """Logical layout of ``[batch, sequence, stream, hidden]`` residuals.
@@ -59,6 +61,13 @@ def _mhc_op(name: str, mesh_source: object | None = None):
     return resolve_operation(name, config)
 
 
+def _needs_shard_map(jax_mesh) -> tuple[bool, bool]:
+    if jax_mesh is None or getattr(jax_mesh, "size", 1) <= 1:
+        return False, True
+    is_man, all_man = gd.ambient_manual_mesh_state()
+    return (False, all_man) if is_man else (True, True)
+
+
 def _stream_layout(mesh_source: object | None, shape: tuple[int, ...], *, arr: Array | None = None):
     """Resolve the current stage-local mesh and optional logical stream layout dynamically."""
     raw_mesh = getattr(mesh_source, "mesh", mesh_source)
@@ -71,6 +80,8 @@ def _stream_layout(mesh_source: object | None, shape: tuple[int, ...], *, arr: A
     if mesh is None or resolver is None:
         return mesh, None
     spec = resolver.with_mesh(mesh).resolve(dynamic_axes=HyperStreamSharding, shape=shape)
+    if spec is not None and len(spec) < len(shape):
+        spec = Ps(*(tuple(spec) + (None,) * (len(shape) - len(spec))))
     return mesh, spec
 
 
@@ -126,6 +137,7 @@ class ManifoldHyperConnectionConfig:
         91.3 GB per chip; the gradient norm moved by 0.03%.
         """
         fused = config.hc_use_fused_coefficients
+        gpu_fused = gd.has_gpu_ffi_support(cute=False, tilelang=True)
         return cls(
             hidden_size=config.hidden_size,
             hc_mult=config.hc_mult,
@@ -133,7 +145,7 @@ class ManifoldHyperConnectionConfig:
             norm_eps=config.rms_norm_eps,
             iters=config.hc_sinkhorn_iters,
             initializer=config.initializer_range,
-            use_fused_coefficients=jax.default_backend() == "tpu" if fused is None else bool(fused),
+            use_fused_coefficients=(jax.default_backend() == "tpu" or gpu_fused) if fused is None else bool(fused),
             # Opt-in APPROXIMATE decode kernels; an absent ``hc_decode_fused_kernels`` attribute means off.
             decode_fused_kernels=bool(getattr(config, "hc_decode_fused_kernels", False)),
             # Opt-in APPROXIMATE prefill kernels; an absent ``hc_prefill_fused_kernels`` attribute means off.
@@ -643,23 +655,43 @@ class ManifoldHyperConnection(spx.Module):
         if comb is None:
             # ``post`` is the gate table of the APPROXIMATE decode read (see :meth:`_decode_read`).
             return self._decode_write(hidden_streams, sublayer_output, post)
-        if self.fused_kernel != "pallas" or sublayer_output.ndim == hidden_streams.ndim:
+        if sublayer_output.ndim == hidden_streams.ndim:
             return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
-        jax_mesh, spec = self._fused_specs(hidden_streams)
-        expand_op = _mhc_op("mhc_expand", self.mesh_source)
-        if jax_mesh is None:
-            return expand_op(hidden_streams, sublayer_output, post, comb, cfg=self._fused_cfg())
-        token, matrix = Ps(spec[0], spec[1], None), Ps(spec[0], spec[1], None, None)
-        return expand_op(
-            hidden_streams,
-            sublayer_output,
-            post,
-            comb,
-            cfg=self._fused_cfg(),
-            mesh=jax_mesh,
-            in_specs=(spec, Ps(spec[0], spec[1], spec[3]), token, matrix),
-            out_specs=spec,
-        )
+        is_pallas = self.fused_kernel == "pallas"
+        if is_pallas or (
+            gd.has_gpu_ffi_support(cute=False, tilelang=True)
+            and hidden_streams.ndim == 4
+            and not gd.is_batch_or_jvp_tracer(hidden_streams, sublayer_output, post, comb)
+            and jnp.dtype(hidden_streams.dtype) in gd.GPU_FLOAT_DTYPES
+            and 1 <= hidden_streams.shape[2] <= 8
+            and min(hidden_streams.shape[0], hidden_streams.shape[1], hidden_streams.shape[3]) > 0
+        ):
+            jax_mesh, spec = self._fused_specs(hidden_streams)
+            use_smap, can_run = (jax_mesh is not None, True) if is_pallas else _needs_shard_map(jax_mesh)
+            b, s, _, w = hidden_streams.shape
+            div_ok = (
+                not use_smap
+                or is_pallas
+                or (
+                    gd.pspec_entry_prod(jax_mesh, spec[2]) <= 1
+                    and all(d % gd.pspec_entry_prod(jax_mesh, spec[i]) == 0 for d, i in ((b, 0), (s, 1), (w, 3)))
+                )
+            )
+            if can_run and div_ok:
+                extra = {"cfg": self._fused_cfg()} if is_pallas else {}
+                if use_smap:
+                    extra.update(
+                        mesh=jax_mesh,
+                        in_specs=(
+                            spec,
+                            Ps(spec[0], spec[1], spec[3]),
+                            Ps(spec[0], spec[1], None),
+                            Ps(spec[0], spec[1], None, None),
+                        ),
+                        out_specs=spec,
+                    )
+                return _mhc_op("mhc_expand", self.mesh_source)(hidden_streams, sublayer_output, post, comb, **extra)
+        return manifold_residual_write(hidden_streams, sublayer_output, post, comb, precision=self.precision)
 
     def coefficients(self, hidden_streams: Float[Array, "batch seq hc hidden"]) -> tuple[Array, Array, Array]:
         """Return ``(pre, post, comb)`` in fp32 without collapsing the streams.
@@ -688,50 +720,42 @@ class ManifoldHyperConnection(spx.Module):
         scale = self.scale.value.astype(jnp.float32)
         if self.use_fused_coefficients:
             coeff_op = _mhc_op("mhc_coefficients", self.mesh_source)
-
-            def coefficients(logits, b, s):
-                return coeff_op(logits, b, s, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps)
-
-            if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
-                # Same token-local coefficient layout as the unfused Sinkhorn.
-                token_spec = Ps(stream_spec[0], stream_spec[1], None) if stream_spec is not None else Ps()
-                matrix_spec = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
+            backend, (use_smap, can_run) = jax.default_backend(), _needs_shard_map(jax_mesh)
+            if use_smap and backend in ("tpu", "gpu", "cuda"):
+                tok_ps = Ps(stream_spec[0], stream_spec[1], None) if stream_spec is not None else Ps()
+                mat_ps = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
                 pre, post, comb = jax.shard_map(
-                    coefficients,
+                    lambda lg, b, s: coeff_op(lg, b, s, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps),
                     mesh=jax_mesh,
-                    in_specs=(token_spec, Ps(), Ps()),
-                    out_specs=(token_spec, token_spec, matrix_spec),
+                    in_specs=(tok_ps, Ps(), Ps()),
+                    out_specs=(tok_ps, tok_ps, mat_ps),
                     check_vma=False,
                 )(mix_logits, base, scale)
             else:
-                pre, post, comb = coefficients(mix_logits, base, scale)
+                plat = "xla" if (not can_run and backend in ("gpu", "cuda")) else None
+                pre, post, comb = coeff_op(
+                    mix_logits, base, scale, hc_mult=hc, n_iters=self.hc_sinkhorn_iters, eps=eps, platform=plat
+                )
         else:
-            # Apply the three scales in one vector operation. This also avoids the
-            # three scalar-pad cotangents whose combined bf16 conversion mislowers
-            # for small token-sharded shapes on JAX 0.11.2 / TPU.
             scale_indices = jnp.asarray([0] * hc + [1] * hc + [2] * (hc * hc))
             gated_logits = mix_logits * scale[scale_indices] + base
             pre = jax.nn.sigmoid(gated_logits[..., :hc]) + eps
             post = 2.0 * jax.nn.sigmoid(gated_logits[..., hc : 2 * hc])
-            comb_logits = gated_logits[..., 2 * hc :].reshape(batch, seq, hc, hc)
-            comb = jax.nn.softmax(comb_logits, axis=-1) + eps
+            comb = jax.nn.softmax(gated_logits[..., 2 * hc :].reshape(batch, seq, hc, hc), axis=-1) + eps
             sinkhorn_op = _mhc_op("sinkhorn_knopp", self.mesh_source)
-
-            if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1 and jax.default_backend() == "tpu":
-                # Mosaic needs a manual partition boundary. Each token's full small
-                # matrix stays local, but token partitions must not be all-gathered
-                # across batch/sequence axes merely to run Sinkhorn.
-                coeff_spec = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
-                comb = jax.lax.with_sharding_constraint(comb, NamedSharding(jax_mesh, coeff_spec))
+            backend, (use_smap, can_run) = jax.default_backend(), _needs_shard_map(jax_mesh)
+            if use_smap and backend in ("tpu", "gpu", "cuda"):
+                c_ps = Ps(stream_spec[0], stream_spec[1], None, None) if stream_spec is not None else Ps()
                 comb = jax.shard_map(
                     lambda c: sinkhorn_op(c, self.hc_sinkhorn_iters, eps),
                     mesh=jax_mesh,
-                    in_specs=(coeff_spec,),
-                    out_specs=coeff_spec,
+                    in_specs=(c_ps,),
+                    out_specs=c_ps,
                     check_vma=False,
-                )(comb)
+                )(jax.lax.with_sharding_constraint(comb, NamedSharding(jax_mesh, c_ps)))
             else:
-                comb = sinkhorn_op(comb, self.hc_sinkhorn_iters, eps)
+                plat = "xla" if (not can_run and backend in ("gpu", "cuda")) else None
+                comb = sinkhorn_op(comb, self.hc_sinkhorn_iters, eps, platform=plat)
 
         return checkpoint_name((pre, post, comb), "mhc_coefficients")
 

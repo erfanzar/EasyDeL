@@ -26,6 +26,7 @@ import spectrax as spx
 from jax import numpy as jnp
 from jaxtyping import Array, Bool, Float, Int
 
+from easydel.layers import _gpu_dispatch as gd
 from easydel.layers.linears import ColumnParallelLinear
 
 from ._selection import BaseIndexer, IndexerSelection, SelectionSpec
@@ -115,6 +116,24 @@ def block_sparse_attention(
     if q_len == 0 or kv_len == 0:
         return jnp.zeros((batch, q_len, num_heads, value_dim), dtype=query_states.dtype)
 
+    eff_kv_seg = q_segment_ids if (q_segment_ids is not None and kv_segment_ids is None) else kv_segment_ids
+    q_args = (query_states, key_states, value_states, block_starts, selected_block_scores, tail_indices)
+    m_args = (q_positions, kv_positions, q_phys_indices, key_valid, q_segment_ids, eff_kv_seg)
+    ok_d = gd.has_gpu_ffi_support() and 0 < head_dim <= 256 and 0 < value_dim <= 256 and gd.is_gpu_float(query_states)
+    same_dt = key_states.dtype == value_states.dtype == query_states.dtype
+    if ok_d and same_dt and not gd.is_batch_or_jvp_tracer(*q_args, *m_args):
+        skw, q_ax = gd.gpu_qsa_sharding(query_states, key_states, allow_heads=True, idx_heads=idx_heads)
+        if skw is not None:
+            from easydel.operations import resolve_operation
+
+            need_qp = q_ax is not None and causal and q_phys_indices is None and q_positions is None
+            q_iota = jnp.broadcast_to(jnp.arange(q_len, dtype=jnp.int32)[None, :], (batch, q_len))
+            eff_qp = q_iota if need_qp else q_phys_indices
+            m_call = (q_positions, kv_positions, eff_qp, key_valid, q_segment_ids, eff_kv_seg)
+            kw = dict(block_size=int(block_size), softmax_scale=float(softmax_scale), causal=bool(causal))
+            op = resolve_operation("qsa_block_sparse_attention")
+            return op(*q_args, *m_call, softmax_dtype=softmax_dtype, precision=precision, **kw, **skw)
+
     acc_dtype = jnp.promote_types(softmax_dtype, jnp.float32)
     eff_precision = jax.lax.Precision.HIGHEST if (precision is None and query_states.dtype == jnp.float32) else precision
     num_groups = math.lcm(idx_heads, num_kv_heads)
@@ -130,7 +149,6 @@ def block_sparse_attention(
         s_f32 = selected_block_scores.astype(acc_dtype)
         ste_scores = s_f32 - jax.lax.stop_gradient(s_f32)
 
-    eff_kv_seg = q_segment_ids if (q_segment_ids is not None and kv_segment_ids is None) else kv_segment_ids
     bq = min(max(1, int(q_chunk_size)), q_len)
     q_pad = (-q_len) % bq
     num_q_chunks = (q_len + q_pad) // bq

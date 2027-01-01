@@ -308,6 +308,7 @@ class Executor(Generic[Cfg, Out]):
           'triton' config (concrete 'triton' winners from autotuning, the
           persistent autotune cache, or an active cache overlay are preserved)
         - No explicit override configuration was provided
+        - The operation has not opted out to perform its own eligibility checks
         - No explicit platform was specified in invocation kwargs
         - The current device is a GPU
         - The GPU is an NVIDIA GPU (not AMD ROCm)
@@ -334,7 +335,7 @@ class Executor(Generic[Cfg, Out]):
             return cfg
         if platform_val not in ("auto", "triton"):
             return cfg
-        if inv.override_cfg is not None:
+        if inv.override_cfg is not None or not getattr(kernel, "prefer_cuda_override", True):
             return cfg
         explicit_platform = None
         if isinstance(inv.kwargs, dict):

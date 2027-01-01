@@ -24,6 +24,7 @@ from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules.operations import KdaChunkConfig  # pyright: ignore[reportMissingTypeStubs]
 from ejkernel.modules.operations import kda_chunk as ejkernel_kda_chunk  # pyright: ignore[reportMissingTypeStubs]
 from jax import lax
+from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec
 from jaxtyping import Array, Float
 from spectrax import sanitize_partition_spec_for_mesh_and_shape, with_sharding_constraint
@@ -293,17 +294,25 @@ def fused_kda_gate_per_channel(
     dt_bias: Float[Array, "qkv_dim"],  # noqa: F821
     *,
     lower_bound: float | None,
-) -> Float[Array, "batch seq num_heads head_dim"]:
+    output_layout: str = "bshd",
+) -> Float[Array, "batch seq num_heads head_dim"] | Float[Array, "batch num_heads seq head_dim"]:
     """Materialise per-channel KDA log-decay (GLM-5-Next safe gate or Kimi Linear softplus gate)."""
     qkv_dim = dt_bias.shape[-1]
     num_heads = A_log.shape[-1]
     head_dim = qkv_dim // num_heads
-    gate = gate.astype(jnp.float32) + dt_bias.astype(jnp.float32).reshape(1, 1, qkv_dim)
-    gate = gate.reshape(gate.shape[0], gate.shape[1], num_heads, head_dim)
-    decay_rate = jnp.exp(A_log.astype(jnp.float32)).reshape(1, 1, num_heads, 1)
+    if output_layout == "bhsd":
+        gate_4d = gate.reshape(gate.shape[0], gate.shape[1], num_heads, head_dim).transpose(0, 2, 1, 3)
+        gate_f32 = gate_4d.astype(jnp.float32) + dt_bias.astype(jnp.float32).reshape(1, num_heads, 1, head_dim)
+        decay_rate = jnp.exp(A_log.astype(jnp.float32)).reshape(1, num_heads, 1, 1)
+    elif output_layout == "bshd":
+        gate_f32 = gate.astype(jnp.float32) + dt_bias.astype(jnp.float32).reshape(1, 1, qkv_dim)
+        gate_f32 = gate_f32.reshape(gate.shape[0], gate.shape[1], num_heads, head_dim)
+        decay_rate = jnp.exp(A_log.astype(jnp.float32)).reshape(1, 1, num_heads, 1)
+    else:
+        raise ValueError(f"output_layout must be 'bshd' or 'bhsd', got {output_layout!r}")
     if lower_bound is not None:
-        return jnp.asarray(lower_bound, jnp.float32) * jax.nn.sigmoid(decay_rate * gate)
-    return -decay_rate * jax.nn.softplus(gate)
+        return jnp.asarray(lower_bound, jnp.float32) * jax.nn.sigmoid(decay_rate * gate_f32)
+    return -decay_rate * jax.nn.softplus(gate_f32)
 
 
 def _recurrent_kda_per_channel_fwd(
@@ -562,7 +571,8 @@ def _chunk_kda_per_channel_fused(
                 if int(dim) % size:
                     return fallback(f"dimension {int(dim)} is not divisible by mesh axes {axes} (size {size})")
         force_xla = check_bool_flag("FORCE_NATIVE_RUNTIME", False)
-        if (force_xla or jax.default_backend() != "tpu") and fallback_to_scan:
+        backend = jax.default_backend()
+        if (force_xla or backend not in ("tpu", "gpu")) and fallback_to_scan:
             return scan()
         return ejkernel_kda_chunk(
             *arrays,
@@ -571,7 +581,7 @@ def _chunk_kda_per_channel_fused(
             continue_initial_state=continue_initial_state,
             precision=precision,
             decay_lower_bound=decay_lower_bound,
-            platform="xla" if (force_xla or jax.default_backend() != "tpu") else None,
+            platform="xla" if (force_xla or backend not in ("tpu", "gpu")) else None,
             cfg=cfg,
             mesh=jax_mesh,
             in_specs=in_specs,
@@ -579,8 +589,34 @@ def _chunk_kda_per_channel_fused(
             sequence_axis_name=sequence_axis_name,
         )
 
-    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or jax.default_backend() != "tpu":
+    backend = jax.default_backend()
+    if check_bool_flag("FORCE_NATIVE_RUNTIME", False) or backend not in ("tpu", "gpu"):
         return scan() if fallback_to_scan else call(*args, platform="xla")
+    if backend == "gpu":
+        if jax_mesh is not None and getattr(jax_mesh, "size", 1) > 1:
+            ambient = jax.sharding.get_abstract_mesh()
+            if not ambient.empty and ambient.manual_axes:
+                if any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes):
+                    return fallback(f"ambient manual axes {tuple(ambient.manual_axes)} prevent GPU kda_chunk shard_map")
+                return call(*args, platform=None)
+            if kernel_lead_specs is None:
+                return fallback("multi-device GPU kda_chunk requires kernel_lead_specs")
+            b_axes, h_axes = kernel_lead_specs
+            bhld = PartitionSpec(b_axes, h_axes, None, None)
+            full = (bhld, bhld, bhld, PartitionSpec(b_axes, h_axes, None), bhld, bhld, PartitionSpec(b_axes, None))
+            in_specs = tuple(full[i] for i in present)
+            for arg, spec in zip(args, in_specs, strict=True):
+                for dim, axes in zip(arg.shape, spec, strict=False):
+                    if int(dim) % (size := mesh_axis_size(jax_mesh, axes)):
+                        return fallback(f"dimension {int(dim)} is not divisible by mesh axes {axes} (size {size})")
+            return jax.shard_map(
+                lambda *a: call(*a, platform=None),
+                mesh=jax_mesh,
+                in_specs=in_specs,
+                out_specs=(bhld, bhld),
+                check_vma=False,
+            )(*args)
+        return call(*args, platform=None)
 
     def specs():
         if kernel_lead_specs is None:
@@ -740,6 +776,7 @@ class KernelDeltaAttnOp(OperationImpl):
         chunk_precision: str = "highest",
         decay_lower_bound: float | None = None,
         fallback_to_scan: bool = False,
+        decay_layout: str = "bshd",
         **kwargs,
     ) -> KDAOutput:
         """Forward pass for KDA attention (auto-dispatches decode vs chunked/recurrent)."""
@@ -747,6 +784,8 @@ class KernelDeltaAttnOp(OperationImpl):
             raise ValueError(f"chunk_impl must be one of {KDA_CHUNK_IMPLS}, got {chunk_impl!r}")
         if chunk_precision not in KDA_CHUNK_PRECISIONS:
             raise ValueError(f"chunk_precision must be one of {KDA_CHUNK_PRECISIONS}, got {chunk_precision!r}")
+        if decay_layout not in ("bshd", "bhsd"):
+            raise ValueError(f"decay_layout must be 'bshd' or 'bhsd', got {decay_layout!r}")
         per_channel = per_channel_decay or (decay is not None and decay.ndim == 4)
         if per_channel and decay is None:
             raise ValueError(
@@ -777,6 +816,8 @@ class KernelDeltaAttnOp(OperationImpl):
             decay = decay.astype(jnp.float32)
 
         if seq_len == 1 and recurrent_state is not None:
+            if decay is not None and decay_layout == "bhsd" and decay.ndim == 4:
+                decay = decay.transpose(0, 2, 1, 3)
             step_fn = _single_step_kda_per_channel_fwd_bthd if per_channel else _single_step_kda_fwd_bthd
             outputs, new_recurrent_state = step_fn(
                 query=query,
@@ -800,7 +841,10 @@ class KernelDeltaAttnOp(OperationImpl):
             if beta.ndim == 3:
                 beta = beta.transpose(0, 2, 1)
             if decay is not None:
-                decay = decay.transpose(0, 2, 1) if decay.ndim == 3 else decay.transpose(0, 2, 1, 3)
+                if decay.ndim == 3:
+                    decay = decay.transpose(0, 2, 1)
+                elif decay_layout != "bhsd":
+                    decay = decay.transpose(0, 2, 1, 3)
 
             if segment_ids is None or per_channel:
                 chunk_fwd = _chunk_kda_per_channel_fwd if per_channel else _chunk_kda_fwd
@@ -853,7 +897,9 @@ class KernelDeltaAttnOp(OperationImpl):
                     segment_ids=segment_ids,
                     continue_initial_state=continue_initial_state,
                 )
-            outputs = outputs.transpose(0, 2, 1, 3)
+            outputs = outputs.astype(runtime_dtype).transpose(0, 2, 1, 3)
+            if chunk_impl == "kda_chunk":
+                outputs = checkpoint_name(outputs, name="kda_fwd_out")
 
         if mesh is not None and shardings is not None:
             with mesh:

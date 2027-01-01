@@ -18,12 +18,21 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import pytest
+from ejkernel.errors import EjkernelRuntimeError
 
 from ._helpers import _SEED, _max_abs, _state_space_v2_inputs, _tl, _xla
 
 
+@pytest.mark.parametrize(("dim", "state"), [(8, 8), (16, 8), (32, 16)])
+def test_ssm2_direct_call_rejects_unsupported_tiles(dim, state):
+    args = _state_space_v2_inputs(_SEED + 54, dim=dim, state=state)
+    with pytest.raises(EjkernelRuntimeError, match="head_dim/ssm_state_size divisible by 64"):
+        _tl("ssm2")(*args)
+
+
 def test_ssm2_fwd_bwd():
-    args = _state_space_v2_inputs(_SEED + 54)
+    args = _state_space_v2_inputs(_SEED + 54, seq=128, dim=64, state=128)
     tl, xla = _tl("ssm2"), _xla("ssm2")
     out_tl, state_tl, _ = tl(*args)
     out_x, state_x, _ = xla(*args)

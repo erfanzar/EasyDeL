@@ -93,7 +93,116 @@ class _CompiledKernel:
 _COMPILE_CACHE: dict[tuple[Any, ...], _CompiledKernel] = {}
 _COMPILE_LOCK = threading.Lock()
 _REGISTERED_TARGETS: set[str] = set()
+_REGISTERED_TARGET_OBJECTS: dict[str, Any] = {}
 _REGISTERED_TARGETS_LOCK = threading.Lock()
+_PREINIT_LOCK = threading.Lock()
+
+
+def preinit_cute_tvm_ffi_cuda_library(compiled: Any) -> Any:
+    """Pre-initialize CUTLASS's per-module CUDA library single-threadedly.
+
+    Works around a double-checked spinlock leak in CUTLASS 4.5.x
+    ``libcute_dsl_runtime.so::cuda_dialect_init_library_once`` when multiple
+    host threads (e.g. single-process multi-GPU ``jax.shard_map``) concurrently
+    invoke a newly compiled CuTe TVM-FFI kernel for the first time.
+
+    Args:
+        compiled: Compiled CuTe TVM-FFI callable returned by ``cute.compile``.
+
+    Returns:
+        A ``tvm_ffi.Function`` backed by a pre-initialized
+        ``BinaryExecutionEngine`` (kept alive via ``keep_alive_object``), or
+        ``compiled`` unchanged if the module does not expose CUTLASS 4.5.x
+        ``cuda_dialect_init_library_once`` symbols.
+    """
+    ir_module = getattr(compiled, "ir_module", None)
+    fn_name = getattr(compiled, "function_name", None)
+    if ir_module is None or not fn_name:
+        return compiled
+
+    try:
+        import ctypes
+
+        import tvm_ffi
+        from cutlass._mlir import ir as mlir_ir
+        from cutlass._mlir._mlir_libs._cutlass_ir import _aot_support
+        from cutlass._mlir._mlir_libs._cutlass_ir._execution_engine import BinaryExecutionEngine
+        from cutlass._mlir.dialects import llvm as mlir_llvm
+        from cutlass.base_dsl.env_manager import get_prefix_dsl_libs
+    except Exception:
+        return compiled
+
+    with _PREINIT_LOCK:
+        state_sym = None
+        has_cuda_init = False
+        has_cuda_load = False
+        has_init_once = False
+        has_set_err = False
+        for op in ir_module.body.operations:
+            op_name = op.name
+            if op_name == "llvm.mlir.global":
+                sym = op.attributes["sym_name"].value
+                if sym.endswith("_cuda_state"):
+                    state_sym = sym
+            elif op_name == "llvm.func":
+                sym = op.attributes["sym_name"].value
+                if sym == "cuda_init":
+                    has_cuda_init = True
+                elif sym == "cuda_load_to_device":
+                    has_cuda_load = True
+                elif sym == "cuda_dialect_init_library_once":
+                    has_init_once = True
+                elif sym == "TVMFFIErrorSetRaisedFromCStr":
+                    has_set_err = True
+
+        if not (state_sym and has_cuda_init and has_cuda_load and has_init_once and has_set_err):
+            return compiled
+
+        preinit_sym = "__ejk_preinit_cuda_lib"
+        already_defined = any(
+            op.name == "llvm.func" and op.attributes["sym_name"].value == preinit_sym for op in ir_module.body.operations
+        )
+        if not already_defined:
+            with ir_module.context, mlir_ir.Location.unknown():
+                i32_ty = mlir_ir.IntegerType.get_signless(32)
+                ptr_ty = mlir_ir.Type.parse("!llvm.ptr")
+                fn_ty = mlir_ir.TypeAttr.get(mlir_ir.Type.parse("!llvm.func<i32 ()>"))
+                with mlir_ir.InsertionPoint(ir_module.body):
+                    fn_op = mlir_llvm.LLVMFuncOp(preinit_sym, fn_ty)
+                    entry = fn_op.body.blocks.append()
+                    with mlir_ir.InsertionPoint(entry):
+                        p_state = mlir_llvm.AddressOfOp(ptr_ty, mlir_ir.FlatSymbolRefAttr.get(state_sym)).result
+                        p_init = mlir_llvm.AddressOfOp(ptr_ty, mlir_ir.FlatSymbolRefAttr.get("cuda_init")).result
+                        p_load = mlir_llvm.AddressOfOp(
+                            ptr_ty, mlir_ir.FlatSymbolRefAttr.get("cuda_load_to_device")
+                        ).result
+                        p_err = mlir_llvm.AddressOfOp(
+                            ptr_ty, mlir_ir.FlatSymbolRefAttr.get("TVMFFIErrorSetRaisedFromCStr")
+                        ).result
+                        rc = mlir_llvm.call(
+                            result=i32_ty,
+                            callee="cuda_dialect_init_library_once",
+                            callee_operands=[p_state, p_init, p_load, p_err],
+                            op_bundle_sizes=[],
+                            op_bundle_operands=[],
+                        )
+                        mlir_llvm.return_(arg=rc)
+
+        obj = _aot_support.export_module_to_bytes(ir_module, format="o", opt_level=3, enable_pic=True)
+        libs_str = get_prefix_dsl_libs("CUTE_DSL")
+        shared_libs = libs_str.split(":") if libs_str else []
+        new_engine = BinaryExecutionEngine(obj, shared_libs, True)
+        preinit_ptr = new_engine.lookup(preinit_sym)
+        if not preinit_ptr:
+            return compiled
+        rc = ctypes.CFUNCTYPE(ctypes.c_int32)(preinit_ptr)()
+        if rc != 0:
+            raise RuntimeError(f"CuTe TVM-FFI CUDA library pre-initialization failed with rc={rc} for {state_sym}.")
+
+        tvm_ptr = new_engine.lookup("__tvm_ffi_" + fn_name)
+        if not tvm_ptr:
+            return compiled
+        return tvm_ffi.Function.__from_extern_c__(tvm_ptr, keep_alive_object=new_engine)
 
 
 def _to_shape_dtype_struct(out_shape: Any) -> Any:
@@ -126,10 +235,11 @@ def _fake_tensor_from_shaped(shaped: Any):
 
     Builds a symbolic fake tensor via ``cute.runtime.make_fake_compact_tensor``
     suitable for passing to ``cute.compile`` at kernel-compilation time.  Uses
-    ``assumed_align=16`` (16 bytes = 128 bits) so that CuTe DSL kernels using
-    ``CopyG2SOp`` with 128-bit cp.async copies can pass MLIR alignment
-    verification.  JAX/XLA guarantees at least 128-byte alignment for device
-    buffers, so this is always safe in practice.
+    ``assumed_align=16`` (16 bytes = 128 bits) for rank >= 2 floating-point data
+    tensors so CuTe DSL kernels using ``CopyG2SOp`` with 128-bit cp.async copies
+    pass MLIR alignment verification, while using natural element alignment
+    (``dtype.itemsize``) for 1D and integer metadata tensors that XLA may slice
+    from packed buffers at sub-16-byte offsets (e.g. ``packed_qsl_seqlens[1]``).
 
     Args:
         shaped: An object with ``shape`` and ``dtype`` attributes.
@@ -149,11 +259,13 @@ def _fake_tensor_from_shaped(shaped: Any):
     rank = len(tuple(shaped.shape))
     sym_shape = tuple(cute.sym_int() for _ in range(rank))
     stride_order = tuple(range(rank - 1, -1, -1))
+    use_vec_align = rank >= 2 and jnp.issubdtype(dtype, jnp.floating)
+    assumed_align = 16 if use_vec_align else max(1, int(dtype.itemsize))
     return cute.runtime.make_fake_compact_tensor(
         cutlass_dtype,
         sym_shape,
         stride_order=stride_order,
-        assumed_align=16,
+        assumed_align=assumed_align,
     )
 
 
@@ -314,16 +426,23 @@ def _register_target_once(kernel: _CompiledKernel) -> None:
         if kernel.target_name in _REGISTERED_TARGETS:
             return
 
+        preinited = preinit_cute_tvm_ffi_cuda_library(kernel.compiled)
         error: Exception | None = None
-        register_fns = (
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.compiled, platform="gpu"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.compiled, platform="cuda"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.compiled, platform="CUDA"),
-            lambda: jax_tvm_ffi.register_ffi_target(kernel.target_name, kernel.compiled),
-        )
-        for register_fn in register_fns:
+
+        def _try_register(platform: str | None) -> None:
+            kwargs: dict[str, Any] = {"allow_cuda_graph": True}
+            if platform is not None:
+                kwargs["platform"] = platform
             try:
-                register_fn()
+                jax_tvm_ffi.register_ffi_target(kernel.target_name, preinited, **kwargs)
+            except TypeError:
+                kwargs.pop("allow_cuda_graph", None)
+                jax_tvm_ffi.register_ffi_target(kernel.target_name, preinited, **kwargs)
+
+        for platform in ("gpu", "cuda", "CUDA", None):
+            try:
+                _try_register(platform)
+                _REGISTERED_TARGET_OBJECTS[kernel.target_name] = preinited
                 _REGISTERED_TARGETS.add(kernel.target_name)
                 return
             except Exception as exc:  # pragma: no cover - exercised only in incompatible runtime envs
@@ -527,4 +646,4 @@ def has_cute_ffi_support() -> bool:
     return True
 
 
-__all__ = ["build_cute_ffi_call", "has_cute_ffi_support"]
+__all__ = ["build_cute_ffi_call", "has_cute_ffi_support", "preinit_cute_tvm_ffi_cuda_library"]

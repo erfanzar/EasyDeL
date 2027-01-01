@@ -42,13 +42,15 @@ from ._pallas_impl import (
 )
 
 
-def row_gather_unsupported_reason(x, indices, scale=None, dot_with=None) -> str | None:
+def row_gather_unsupported_reason(x, indices, scale=None, dot_with=None, *, skip_negative: bool = False) -> str | None:
     """Why ``moe_row_gather`` would use the XLA fallback for these arguments (``None``: the Pallas kernel runs).
 
     Only ``.shape`` / ``.dtype`` are read, so ``jax.ShapeDtypeStruct`` arguments work.
     """
     if jax.default_backend() != "tpu":
         return f"backend is {jax.default_backend()}, not tpu"
+    if skip_negative:
+        return "skip_negative is not supported by TPU Pallas moe_row_gather"
     if len(indices.shape) != 1:
         return f"indices must be 1-D, got shape {tuple(indices.shape)}"
     rows = indices.shape[0]
@@ -111,6 +113,7 @@ def moe_row_gather(
     dot_with: Float[Array, "rows hidden"] | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
     valid_rows: Int[Array, ""] | None = None,
+    skip_negative: bool = False,
 ) -> tuple[Float[Array, "rows hidden"], Float[Array, "rows"] | None]:
     """``out[i] = scale[i] * x[indices[i]]`` and optionally ``dot[i] = <x[indices[i]], dot_with[i]>`` by row DMA.
 
@@ -130,8 +133,8 @@ def moe_row_gather(
         ``(out [rows, hidden] in x.dtype, dot [rows] fp32 or None)``; bit-identical to the XLA entry for ``out``
         (on ``[:valid_rows]`` when ``valid_rows`` is given).
     """
-    if row_gather_unsupported_reason(x, indices, scale, dot_with) is not None:
-        return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows)
+    if row_gather_unsupported_reason(x, indices, scale, dot_with, skip_negative=skip_negative) is not None:
+        return moe_row_gather_xla(x, indices, scale, dot_with, out_dtype, valid_rows, skip_negative)
     return gather_rows(x, indices, scale, dot_with, out_dtype=out_dtype, valid_rows=valid_rows)
 
 

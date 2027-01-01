@@ -67,7 +67,10 @@ References:
 from __future__ import annotations
 
 import dataclasses
+import functools
+import os
 import typing
+from importlib import import_module
 from typing import Literal
 
 import jax
@@ -105,6 +108,31 @@ from ._sequence_parallel import (
 from .configs import GatedDeltaRuleConfig
 
 _GDR_CONFIG_FIELDS = frozenset(getattr(GatedDeltaRuleConfig, "__dataclass_fields__", ()))
+_TILELANG_SUPPORTED_DTYPES = frozenset({jnp.dtype(jnp.bfloat16)})
+
+
+@functools.lru_cache(maxsize=1)
+def _tilelang_runtime_available() -> bool:
+    """Return whether TileLang TVM-FFI can execute in the active environment."""
+    try:
+        from ejkernel.callib._tilelang_ffi import has_tilelang_ffi_support
+
+        return bool(has_tilelang_ffi_support())
+    except Exception:
+        return False
+
+
+def _normalize_backend_for_platform(platform: Platform, backend: Backend | str) -> Backend:
+    """Resolve ``Backend.ANY`` to the concrete hardware backend expected by the registry."""
+    resolved = Backend(backend) if isinstance(backend, str) else backend
+    if platform == Platform.XLA:
+        return Backend.ANY
+    if resolved == Backend.ANY:
+        if platform in (Platform.TILELANG, Platform.TRITON, Platform.CUDA, Platform.CUTE):
+            return Backend.GPU
+        if platform == Platform.PALLAS:
+            return Backend.TPU
+    return resolved
 
 
 def _normalize_gdr_config(cfg: GatedDeltaRuleConfig | dict | None) -> GatedDeltaRuleConfig:
@@ -647,6 +675,29 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
         )
         return shard_map_fn, call_args
 
+    @classmethod
+    def _tilelang_compatible(cls, inv: Invocation[GatedDeltaRuleConfig, Array]) -> bool:
+        """Return whether the SM100 TileLang GPU backend supports this invocation."""
+        if not _tilelang_runtime_available():
+            return False
+        args = getattr(inv, "args", ()) or ()
+        kwargs = getattr(inv, "kwargs", {}) or {}
+        seg_ids = kwargs.get("seg_ids")
+        if seg_ids is None and len(args) > 5:
+            seg_ids = args[5]
+        if seg_ids is not None:
+            return False
+        for idx, name in ((0, "query"), (1, "key"), (2, "value"), (3, "beta"), (4, "decay")):
+            arr = kwargs.get(name)
+            if arr is None and len(args) > idx:
+                arr = args[idx]
+            if arr is None:
+                continue
+            raw_dtype = getattr(arr, "dtype", None)
+            if raw_dtype is not None and jnp.dtype(raw_dtype) not in _TILELANG_SUPPORTED_DTYPES:
+                return False
+        return True
+
     def get_impl(self, cfg: GatedDeltaRuleConfig):
         """Get kernel implementation from registry.
 
@@ -660,13 +711,24 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             ValueError: If no matching implementation is found.
         """
         cfg = _normalize_gdr_config(cfg)
-        platform = detect_platform("gated_delta_rule", cfg.platform)
-        return kernel_registry.get("gated_delta_rule", platform=platform, backend=cfg.backend)
+        platform = self.resolve_platform(cfg)
+        backend = _normalize_backend_for_platform(platform, cfg.backend)
+        return kernel_registry.get("gated_delta_rule", platform=platform, backend=backend)
 
     def resolve_platform(self, cfg: GatedDeltaRuleConfig):
         """Resolve ``auto`` to the concrete registered GDR platform."""
         cfg = _normalize_gdr_config(cfg)
-        return detect_platform("gated_delta_rule", cfg.platform)
+        tilelang_ok = (
+            cfg.backend in (Backend.ANY, Backend.GPU)
+            and _tilelang_runtime_available()
+            and jax.default_backend() == "gpu"
+        )
+        if cfg.platform in ("auto", None, "tilelang", Platform.TILELANG) and tilelang_ok:
+            import_module("ejkernel.kernels._tilelang.gated_delta_rule")
+        resolved = detect_platform("gated_delta_rule", cfg.platform, prefer_tilelang=tilelang_ok)
+        if resolved == Platform.TILELANG and cfg.platform in ("auto", None) and not tilelang_ok:
+            resolved = Platform.XLA
+        return resolved
 
     def run(
         self,
@@ -734,6 +796,15 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
         sequence_parallel_mode = str(getattr(cfg, "sequence_parallel_mode", "auto"))
         use_chunked = bool(use_chunked) and cfg_use_chunked
         if platform is not None:
+            resolved_backend = (
+                Backend.ANY
+                if platform == "xla"
+                else (
+                    Backend.GPU
+                    if platform in ("tilelang", "triton", "cuda", "cute")
+                    else (Backend.TPU if platform == "pallas" else cfg.backend)
+                )
+            )
             cfg = GatedDeltaRuleConfig(
                 chunk_size=cfg.chunk_size,
                 use_chunked=cfg_use_chunked,
@@ -743,9 +814,9 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 sequence_parallel_forward_only=sequence_parallel_forward_only,
                 sequence_parallel_mode=sequence_parallel_mode,
                 platform=platform,
-                backend=Backend.ANY if platform == "xla" else cfg.backend,
+                backend=resolved_backend,
             )
-        if not use_chunked:
+        if not use_chunked and cfg.platform not in ("tilelang", Platform.TILELANG):
             cfg = GatedDeltaRuleConfig(
                 chunk_size=cfg.chunk_size,
                 use_chunked=False,
@@ -764,7 +835,19 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             raise ValueError(
                 f"grouped GDR requires value heads ({value.shape[2]}) to be a multiple of query heads ({query.shape[2]})"
             )
-        if grouped_heads and resolved_platform not in (Platform.PALLAS, Platform.XLA):
+        auto_tilelang_unsupported = (
+            resolved_platform == Platform.TILELANG
+            and platform not in ("tilelang", Platform.TILELANG)
+            and (
+                seg_ids is not None
+                or use_input_dtype_phase1_outputs
+                or jnp.dtype(query.dtype) not in _TILELANG_SUPPORTED_DTYPES
+                or jnp.dtype(value.dtype) not in _TILELANG_SUPPORTED_DTYPES
+            )
+        )
+        if auto_tilelang_unsupported or (
+            grouped_heads and resolved_platform not in (Platform.PALLAS, Platform.TILELANG, Platform.XLA)
+        ):
             cfg = GatedDeltaRuleConfig(
                 chunk_size=cfg.chunk_size,
                 use_chunked=cfg_use_chunked,
@@ -777,7 +860,8 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
                 backend=Backend.ANY,
             )
             resolved_platform = Platform.XLA
-        impl = kernel_registry.get("gated_delta_rule", platform=resolved_platform, backend=cfg.backend)
+        resolved_backend = _normalize_backend_for_platform(resolved_platform, cfg.backend)
+        impl = kernel_registry.get("gated_delta_rule", platform=resolved_platform, backend=resolved_backend)
         impl_kwargs = dict(
             query=query,
             key=key,
@@ -790,7 +874,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             use_qk_l2norm=bool(use_qk_l2norm),
             use_chunked=use_chunked,
         )
-        if resolved_platform in (Platform.XLA, Platform.PALLAS):
+        if resolved_platform in (Platform.XLA, Platform.PALLAS, Platform.TILELANG):
             impl_kwargs["use_input_dtype_state"] = use_input_dtype_state
         if resolved_platform == Platform.PALLAS:
             impl_kwargs["use_input_dtype_phase1_outputs"] = use_input_dtype_phase1_outputs
@@ -816,6 +900,18 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             A ``GatedDeltaRuleConfig`` with ``chunk_size=256``.
         """
         return GatedDeltaRuleConfig(chunk_size=256, platform="auto", backend="any")
+
+    def heuristic_cfg_gpu(self, inv: Invocation[GatedDeltaRuleConfig, Array]) -> GatedDeltaRuleConfig:
+        """Return the GPU heuristic config (TileLang SM100 on NVIDIA GPUs, XLA fallback otherwise)."""
+        kwargs = getattr(inv, "kwargs", {}) or {}
+        requested = kwargs.get("platform", None)
+        if requested == "xla":
+            return GatedDeltaRuleConfig(chunk_size=64, platform="xla", backend="any")
+        if requested == "triton":
+            return GatedDeltaRuleConfig(chunk_size=64, platform="triton", backend="gpu")
+        if requested == "tilelang" or (requested in (None, "auto") and self._tilelang_compatible(inv)):
+            return GatedDeltaRuleConfig(chunk_size=64, platform="tilelang", backend="gpu")
+        return GatedDeltaRuleConfig(chunk_size=64, platform="xla", backend="any")
 
     def candidate_cfgs(self, inv: Invocation[GatedDeltaRuleConfig, Array]):
         """Generate the platform-agnostic candidate configurations for chunk-size autotuning.
@@ -859,14 +955,17 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
             ``self.candidate_cfgs(inv)`` if no GPU-specific candidate matches the
             requested platform.
         """
-        requested = inv.kwargs.get("platform", None)
-        use_chunked = bool(inv.kwargs.get("use_chunked", True))
+        kwargs = getattr(inv, "kwargs", {}) or {}
+        requested = kwargs.get("platform", None)
+        use_chunked = bool(kwargs.get("use_chunked", True))
         chunk_choices = (32, 64, 128, 256, 512)
         platforms = ("tilelang", "xla") if requested in (None, "auto") else (str(requested),)
         candidates: list[GatedDeltaRuleConfig] = []
-        if "tilelang" in platforms and use_chunked:
-            for c in (64, 128, 256, 512):
-                candidates.append(GatedDeltaRuleConfig(chunk_size=c, platform="tilelang", backend="gpu"))
+        if "tilelang" in platforms:
+            candidates.append(GatedDeltaRuleConfig(chunk_size=64, platform="tilelang", backend="gpu"))
+        if "triton" in platforms and use_chunked:
+            for c in (32, 64):
+                candidates.append(GatedDeltaRuleConfig(chunk_size=c, platform="triton", backend="gpu"))
         if "xla" in platforms:
             candidates.extend(GatedDeltaRuleConfig(chunk_size=c, platform="xla", backend="any") for c in chunk_choices)
         return candidates or self.candidate_cfgs(inv)
@@ -899,6 +998,7 @@ class GatedDeltaRule(Kernel[GatedDeltaRuleConfig, Array]):
         ]
 
     heuristic_cfg_shard_map = heuristic_cfg
+    heuristic_cfg_shard_map_gpu = heuristic_cfg_gpu
     candidate_cfgs_shard_map = candidate_cfgs
     candidate_cfgs_shard_map_xla = candidate_cfgs
     candidate_cfgs_shard_map_gpu = candidate_cfgs_gpu
@@ -927,8 +1027,8 @@ _executor: Executor[GatedDeltaRuleConfig, Array] = Executor(
         cache=ConfigCache(),
         policy=AutotunePolicy(
             allow_autotune=True,
-            cache_miss_fallback="autotune",
-            validate_backward=True,
+            cache_miss_fallback=os.getenv("EJKERNEL_AUTOTUNE_POLICY", "heuristics"),
+            validate_backward=False,
         ),
         tuner=Tuner(warmup=10, iters=40),
         persistent=PersistentCache(

@@ -53,6 +53,7 @@ from easydel.infra.sequence_packing import (
     normalize_packed_segment_ids,
     segmented_depthwise_causal_conv1d,
 )
+from easydel.layers._gpu_dispatch import dispatch_gpu_conv1d
 from easydel.layers.norms import lowfloats
 
 
@@ -135,6 +136,8 @@ def apply_conv_with_state(
     reuse_partial_state: bool = False,
     segment_ids: Array | None = None,
     sp_axis: str = "sp",
+    config: tp.Any = None,
+    return_state: bool = True,
 ) -> tuple[
     Float[Array, "batch seq_len dim"],
     Float[Array, "batch dim d_conv"] | None,
@@ -244,19 +247,30 @@ def apply_conv_with_state(
         bias_value = None if bias is None else bias.value
         conv_dtype = getattr(conv_layer, "dtype", None) or jnp.promote_types(x.dtype, weight.dtype)
         prefix = conv_state[:, :, 1:].transpose(0, 2, 1) if has_prefix and conv_state is not None else None
-        output = causal_depthwise_conv1d_sp(
-            x,
-            weight,
-            seq_dim=1,
-            bias=bias_value,
-            prefix=prefix,
-            compute_dtype=conv_dtype,
-            accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
-            output_dtype=output_dtype,
-            sp_axis=sp_axis,
+        act_name = "silu" if activation is jax.nn.silu else (None if activation is None else "unsupported")
+        gpu_out = (
+            dispatch_gpu_conv1d(
+                x, weight[:, 0, :].T, bias=bias_value, activation=act_name, config=config, sp_axis=sp_axis
+            )
+            if (prefix is None and act_name != "unsupported")
+            else None
         )
-        if activation is not None:
-            output = activation(output).astype(output_dtype)
+        if gpu_out is not None:
+            output = gpu_out.astype(output_dtype)
+        else:
+            output = causal_depthwise_conv1d_sp(
+                x,
+                weight,
+                seq_dim=1,
+                bias=bias_value,
+                prefix=prefix,
+                compute_dtype=conv_dtype,
+                accum_dtype=jnp.promote_types(conv_dtype, jnp.float32),
+                output_dtype=output_dtype,
+                sp_axis=sp_axis,
+            )
+            if activation is not None:
+                output = activation(output).astype(output_dtype)
     else:
         conv_input = (
             jnp.concatenate((conv_state[:, :, 1:].transpose(0, 2, 1).astype(x.dtype), x), axis=1) if has_prefix else x
@@ -267,6 +281,9 @@ def apply_conv_with_state(
             output = activation(output).astype(output_dtype)
         if has_prefix:
             output = output[:, -seq_len:, :]
+
+    if not return_state:
+        return output, None
 
     if seq_len >= d_conv:
         new_state = x[:, -d_conv:, :].transpose(0, 2, 1)

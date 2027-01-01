@@ -3912,6 +3912,10 @@ class EasyDeLBaseModule(
         except Exception:
             return w
         fsdp_axes = set(normalize_axis_names(fsdp_resolved))
+        # A manual FSDP caller (e.g. streaming ZeRO-2) already supplies full
+        # weights. An outer Auto constraint would leak into the FLCE scan VJP.
+        if fsdp_axes.intersection(jax.sharding.get_abstract_mesh().manual_axes):
+            return w
         mesh_shape = dict(getattr(mesh, "shape", {}) or {})
         fsdp_size = 1
         for ax in fsdp_axes:

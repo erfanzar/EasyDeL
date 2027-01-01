@@ -1161,7 +1161,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
         self.platform = getattr(
             self,
             "platform",
-            platform if platform is not None else ("triton" if resolved_backend == "gpu" else "jax"),
+            platform if platform is not None else "jax",
         )
         self._sync_axis_policy_and_partition_axis(provided["axis_policy"], provided["partition_axis"], smart=False)
 
@@ -2274,6 +2274,7 @@ class EasyDeLBaseConfig(PretrainedConfig):
     ) -> ModuleCaches:
         """Compute replicated float32 RoPE cos/sin tables wrapped in :class:`ModuleCaches`."""
         from easydel.layers import get_frequencies
+        from easydel.layers._gpu_dispatch import ambient_manual_mesh_state
 
         from .utils import ModuleCaches
 
@@ -2288,7 +2289,12 @@ class EasyDeLBaseConfig(PretrainedConfig):
             rope_scaling=self._get_rope_config().to_dict(),
             partial_rotary_factor=partial_rotary_factor,
         ).astype(jnp.float32)
-        return ModuleCaches(spx.with_sharding_constraint(frequencies, Ps(), mesh=self.mesh, ignore_mpmd=True))
+        # Inside a fully manual shard_map this table is already local to each rank.
+        # Constraining it to the outer Auto mesh makes indexing by local positions invalid.
+        manual, local = ambient_manual_mesh_state()
+        if not (manual and local):
+            frequencies = spx.with_sharding_constraint(frequencies, Ps(), mesh=self.mesh, ignore_mpmd=True)
+        return ModuleCaches(frequencies)
 
     @staticmethod
     def _create_causal_mask(target_length):

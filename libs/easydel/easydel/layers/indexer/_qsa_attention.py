@@ -171,6 +171,13 @@ def _has_custom_paged_constraints(mask_info: MaskInfo | None, bias: Array | None
     mask = getattr(mask_info, "_attention_mask", None)
     if mask is not None and not getattr(mask_info, "padding_only", False):
         return True
+    if any(
+        bool(getattr(mask_info, attr, False))
+        for attr in ("sliding_window_baked_in", "chunked_mask_baked_in", "token_type_ids_baked_in")
+    ):
+        return True
+    if getattr(mask_info, "all_valid", False):
+        return False
     if (
         getattr(mask_info, "_q_segment_ids", None) is not None
         and getattr(mask_info, "_kv_segment_ids", None) is not None
@@ -410,6 +417,7 @@ def qsa_indexer_select(
     # would incorrectly route normal training into packed-QSA paths.
     explicit_packed_segments = (
         mask_info is not None
+        and not getattr(mask_info, "all_valid", False)
         and not getattr(mask_info, "padding_only", False)
         and getattr(mask_info, "_q_segment_ids", None) is not None
     )
@@ -561,6 +569,7 @@ def qsa_indexer_select_block_sparse(
     batch, seq_len = hidden_states.shape[:2]
     explicit_packed_segments = (
         mask_info is not None
+        and not getattr(mask_info, "all_valid", False)
         and not getattr(mask_info, "padding_only", False)
         and getattr(mask_info, "_q_segment_ids", None) is not None
     )
@@ -904,10 +913,15 @@ def qsa_gather_attention_constraints(
         kv_segments = getattr(mask_info, "_kv_segment_ids", None)
         if q_segments is not None and kv_segments is not None:
             indices, history = columns(kv_segments.shape[-1])
-            kv = jnp.take_along_axis(kv_segments[:, None, :], jnp.clip(indices, 0, kv_segments.shape[-1] - 1), axis=-1)
-            q = q_segments[:, :queries, None]
             within = history | ((indices >= 0) & (indices < kv_segments.shape[-1]))
-            valid = valid & (within & (q >= 0) & (history | (q == kv)))[:, None]
+            if getattr(mask_info, "all_valid", False):
+                valid = valid & within[:, None]
+            else:
+                kv = jnp.take_along_axis(
+                    kv_segments[:, None, :], jnp.clip(indices, 0, kv_segments.shape[-1] - 1), axis=-1
+                )
+                q = q_segments[:, :queries, None]
+                valid = valid & (within & (q >= 0) & (history | (q == kv)))[:, None]
     gathered_bias = None if bias is None else gather(bias, 0.0)[0].astype(jnp.float32)
     if gathered_bias is not None:
         # Bias-only callers can exclude entire rows. Such a row must yield zero

@@ -33,7 +33,7 @@ from jaxtyping import Array, Float
 from ejkernel.errors import EjkernelRuntimeError
 
 from ..._registry import Backend, Platform, kernel_registry
-from ..gated_delta_rule._impl import delta_rule_tilelang
+from ..gated_delta_rule._impl import _can_use_sm100_gdr, delta_rule_tilelang
 
 
 def _impl_kda(
@@ -59,12 +59,11 @@ def _impl_kda(
         softmax_scale: Optional scalar scale; defaults to
             ``1 / sqrt(qk_head_dim)`` inside
             :func:`~ejkernel.kernels._tilelang.gated_delta_rule._impl.delta_rule_tilelang`.
-        chunk_size: Accepted for API compatibility; has no effect on the
-            TileLang kernel.
+        chunk_size: Chunk length for chunked execution.
         initial_state: Optional float32 ``[batch, num_heads, qk_head_dim,
             v_head_dim]`` initial state.
         use_qk_l2norm: Whether to L2-normalise queries and keys.
-        use_chunked: Accepted for API compatibility; has no effect.
+        use_chunked: Select chunked execution instead of recurrent XLA.
 
     Returns:
         ``(output, final_state)`` - same contract as
@@ -78,12 +77,19 @@ def _impl_kda(
         raise EjkernelRuntimeError("tile-lang kernel_delta_attention requires chunk_size > 0.")
     if not isinstance(use_chunked, bool):
         raise EjkernelRuntimeError("tile-lang kernel_delta_attention requires use_chunked to be a bool.")
-    return delta_rule_tilelang(
+    # GDR's generic XLA fallback has no softmax_scale. Keep KDA semantics on fallback.
+    supported = _can_use_sm100_gdr(
+        query, key, value, chunk_size=chunk_size, use_chunked=use_chunked, seg_ids=None, use_phase1_dtype=False
+    )
+    impl = delta_rule_tilelang if supported else kernel_registry.get("kda", platform=Platform.XLA, backend=Backend.ANY)
+    return impl(
         query,
         key,
         value,
         beta,
         decay,
+        chunk_size=chunk_size,
+        use_chunked=use_chunked,
         initial_state=initial_state,
         softmax_scale=softmax_scale,
         use_qk_l2norm=use_qk_l2norm,
@@ -111,9 +117,8 @@ def kernel_delta_attention(
     """Run Kernel Delta Attention (KDA) on GPU via TileLang.
 
     KDA is functionally equivalent to the Gated Delta Rule with an explicit
-    ``softmax_scale`` argument.  Both ``chunk_size`` and ``use_chunked`` are
-    accepted for API compatibility with the XLA backend but have no effect
-    on the TileLang kernel.
+    ``softmax_scale`` argument. Recurrent and unsupported chunked inputs
+    use XLA KDA with the same scale and normalization settings.
 
     Args:
         query: ``[batch, seq_len, num_heads, qk_head_dim]`` float tensor.
@@ -124,12 +129,12 @@ def kernel_delta_attention(
             ``None`` to disable forgetting.
         softmax_scale: Optional scale applied to query vectors.  Defaults to
             ``1 / sqrt(qk_head_dim)``.
-        chunk_size: Accepted for API compatibility; ignored by this backend.
+        chunk_size: Chunk length for chunked execution.
         initial_state: Optional float32
             ``[batch, num_heads, qk_head_dim, v_head_dim]`` initial state.
         use_qk_l2norm: Whether to L2-normalise queries and keys inside the
             kernel.
-        use_chunked: Accepted for API compatibility; ignored by this backend.
+        use_chunked: Select chunked execution instead of recurrent XLA.
 
     Returns:
         ``(output, final_state)`` - shapes
@@ -184,10 +189,10 @@ def kda(
         beta: ``[batch, seq_len, num_heads]`` per-timestep update gate.
         decay: Optional ``[batch, seq_len, num_heads]`` log-decay.
         softmax_scale: Optional scale for query vectors.
-        chunk_size: Accepted for API compatibility; ignored.
+        chunk_size: Chunk length for chunked execution.
         initial_state: Optional float32 initial hidden state.
         use_qk_l2norm: Whether to L2-normalise queries and keys.
-        use_chunked: Accepted for API compatibility; ignored.
+        use_chunked: Select chunked execution instead of recurrent XLA.
 
     Returns:
         ``(output, final_state)`` - same shapes as

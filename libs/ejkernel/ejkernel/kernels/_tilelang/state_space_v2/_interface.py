@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tile-lang SSM-2 (Mamba2) forward.
+"""TileLang Blackwell SM100 SSM-2 (Mamba-2 SSD) forward and backward interface.
 
-Stacked registration covers ``state_space_v2``, ``mamba2`` and ``ssm2``
-on ``Platform.TILELANG`` - all three route through the same native kernel.
+Stacked registration covers ``state_space_v2``, ``mamba2``, and ``ssm2``
+on ``Platform.TILELANG`` using the SM100/SM103 TMEM + ``tcgen05`` chunked SSD
+pipeline (with optional native packed ``segment_ids`` isolation). Non-SM100
+GPUs and single-step decode fall back to ``Platform.XLA`` via
+:class:`ejkernel.modules.operations.state_space_v2.StateSpaceV2`.
 """
 
 from collections.abc import Callable
@@ -24,7 +27,7 @@ import jax
 import jaxtyping
 from beartype import beartype
 from jax import lax
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 
 from ejkernel.errors import EjkernelRuntimeError
 
@@ -60,48 +63,46 @@ def state_space_v2(
     precision: lax.Precision | None = None,
     *,
     block_e: int = 128,
+    segment_ids: Int[Array, "batch seq_len"] | None = None,
+    chunk_size: int | None = None,
 ) -> tuple[
     Float[Array, "batch seq_len intermediate_size"],
     Float[Array, "batch num_heads head_dim ssm_state_size"],
     Float[Array, "batch conv_dim d_conv"] | None,
 ]:
-    """Tile-lang SSM-2 (Mamba2) forward (and differentiable backward).
+    """TileLang Blackwell SM100 SSM-2 (Mamba-2 SSD) forward and backward.
 
     Registered as ``"state_space_v2"``, ``"ssm2"``, and ``"mamba2"`` on
-    ``Platform.TILELANG / Backend.GPU``.
+    ``Platform.TILELANG / Backend.GPU``. Executes the SM100/SM103 TMEM +
+    ``tcgen05`` chunked SSD pipeline (``chunk_size=128``, ``float16``/
+    ``bfloat16``, ``head_dim % 64 == 0``, ``ssm_state_size % 64 == 0`` for
+    forward and ``head_dim == 64, ssm_state_size == 128`` for fused backward)
+    with optional native packed ``segment_ids`` isolation.
 
-    ``conv_state`` is passed through unchanged (the convolutional state is
-    not updated here; update it upstream before calling this function).
-
-    Optional output gating modes:
-
-    * ``gate`` + ``act_fn=silu`` + ``use_gated_rmsnorm=False``:
-      applies ``y = silu_gate(y, gate)``.
-    * ``gate`` + ``act_fn=silu`` + ``use_gated_rmsnorm=True``:
-      applies ``y = rmsnorm_silu_gate(y, gate, rmsnorm_eps)``.
-    * ``gate=None``: no gating applied.
-
-    Only ``jax.nn.silu`` / ``jax.nn.swish`` are accepted as ``act_fn`` when
-    ``gate`` is not ``None``.
+    ``conv_state`` is passed through unchanged.
 
     Args:
-        x: input ``(batch, seq_len, num_heads, head_dim)``.
-        A: per-head state-transition log-eigenvalue, ``(num_heads,)``.
-        B: projected B input, ``(batch, seq_len, n_groups, ssm_state_size)``.
-        C: projected C input, same shape as ``B``.
-        D: per-head skip-connection scale, ``(num_heads,)``.
-        dt: per-head time-delta, ``(batch, seq_len, num_heads)``.
-        gate: optional silu-gate tensor ``(batch, seq_len, intermediate_size)``.
-        initial_state: optional fp32 initial hidden state
+        x: Input ``(batch, seq_len, num_heads, head_dim)``.
+        A: Per-head state-transition log-eigenvalue, ``(num_heads,)``.
+        B: Projected B input, ``(batch, seq_len, n_groups, ssm_state_size)``.
+        C: Projected C input, same shape as ``B``.
+        D: Per-head skip-connection scale, ``(num_heads,)``.
+        dt: Per-head time-delta, ``(batch, seq_len, num_heads)``.
+        gate: Optional silu-gate tensor ``(batch, seq_len, intermediate_size)``.
+        initial_state: Optional fp32 initial hidden state
             ``(batch, num_heads, head_dim, ssm_state_size)``; defaults to zeros.
-        conv_state: optional convolutional state (pass-through, not modified).
-        n_groups: number of B/C groups ``G``; must equal ``B.shape[-2]``.
-        act_fn: activation for the output gate; only silu/swish accepted.
-        use_gated_rmsnorm: if ``True`` apply RMSNorm before gating
+        conv_state: Optional convolutional state (pass-through, not modified).
+        n_groups: Number of B/C groups ``G``; must equal ``B.shape[-2]``.
+        act_fn: Activation for the output gate; only silu/swish accepted.
+        use_gated_rmsnorm: If ``True`` apply RMSNorm before gating
             (requires ``gate`` to be provided).
-        rmsnorm_eps: epsilon for RMSNorm when ``use_gated_rmsnorm=True``
+        rmsnorm_eps: Epsilon for RMSNorm when ``use_gated_rmsnorm=True``
             (default 1e-5).
-        precision: not supported - raises ``EjkernelRuntimeError`` if given.
+        precision: Not supported - raises ``EjkernelRuntimeError`` if given.
+        block_e: Feature-width tile size for the output ``silu_gate`` kernel.
+        segment_ids: Optional packed segment IDs ``(batch, seq_len)`` int32
+            where negative IDs mark padding and ID changes reset SSM state.
+        chunk_size: Optional chunk length (must be ``None`` or ``128``).
 
     Returns:
         ``(y, hf, conv_state)`` - ``y`` is ``(batch, seq_len, num_heads * head_dim)``
@@ -110,20 +111,31 @@ def state_space_v2(
         returned unchanged.
 
     Raises:
-        EjkernelRuntimeError: if ``n_groups`` mismatches ``B.shape[-2]``,
+        EjkernelRuntimeError: If ``n_groups`` mismatches ``B.shape[-2]``,
             ``num_heads`` is not divisible by ``n_groups``, ``precision`` is
-            provided, or ``act_fn`` is not silu/swish.
+            provided, ``act_fn`` is not silu/swish, or hardware/shape
+            preconditions for SM100 TMEM chunked SSD are not met.
     """
     if n_groups != B.shape[-2]:
         raise EjkernelRuntimeError("tile-lang state_space_v2 requires n_groups to match B/C shape.")
     if precision is not None:
-        raise EjkernelRuntimeError("tile-lang state_space_v2 v0 does not yet support custom precision.")
+        raise EjkernelRuntimeError("tile-lang state_space_v2 does not support custom precision.")
 
     num_heads = x.shape[2]
     if num_heads % n_groups != 0:
         raise EjkernelRuntimeError(f"num_heads={num_heads} must be divisible by n_groups={n_groups}.")
 
-    y, hf = ssm2_tilelang(x, A, B, C, D, dt, initial_state=initial_state)
+    y, hf = ssm2_tilelang(
+        x,
+        A,
+        B,
+        C,
+        D,
+        dt,
+        initial_state=initial_state,
+        segment_ids=segment_ids,
+        chunk_size=chunk_size,
+    )
     B_, S_, H_, P_ = y.shape
     y_flat = y.reshape(B_, S_, H_ * P_)
     if gate is not None:

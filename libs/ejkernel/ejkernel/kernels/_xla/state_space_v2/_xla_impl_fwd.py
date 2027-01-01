@@ -34,7 +34,7 @@ Key characteristics:
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 
 
 def _ssm2_step(
@@ -74,6 +74,39 @@ def _ssm2_step(
     y_t = y_t + x_t * D[:, None]
 
     return (new_h,), y_t
+
+
+def _ssm2_packed_fwd(
+    x: Array,
+    A: Array,
+    B: Array,
+    C: Array,
+    D: Array,
+    dt: Array,
+    initial_state: Array | None,
+    segment_ids: Int[Array, "batch seq_len"],
+) -> tuple[Array, Array]:
+    """Scan expanded heads in FP32; padding keeps the state but breaks a run."""
+    batch, _, heads, width = x.shape
+    if initial_state is None:
+        initial_state = jnp.zeros((batch, heads, width, B.shape[-1]), dtype=jnp.float32)
+    a32, d32 = A.astype(jnp.float32), D.astype(jnp.float32)
+
+    def scan_one(x_b, b_b, c_b, dt_b, state, ids):
+        def step(carry, inputs):
+            h, previous, seen = carry
+            *values, segment = inputs
+            valid = segment >= 0
+            reset = valid & seen & (segment != previous)
+            h_in = jnp.where(reset, 0.0, h)
+            (next_h,), y = _ssm2_step((h_in,), tuple(v.astype(jnp.float32) for v in values), a32, d32)
+            return (jnp.where(valid, next_h, h), segment, seen | valid), jnp.where(valid, y, 0.0)
+
+        init = (state.astype(jnp.float32), jnp.int32(-1), False)
+        (final, _, _), outputs = lax.scan(step, init, (x_b, b_b, c_b, dt_b, ids))
+        return outputs, final
+
+    return jax.vmap(scan_one)(x, B, C, dt, initial_state, segment_ids.astype(jnp.int32))
 
 
 def _ssm2_fwd(
@@ -141,18 +174,8 @@ def _ssm2_fwd(
             Returns:
                 Updated carry and outputs (hidden_state, output).
             """
-            x_t, B_t, C_t, dt_t = inputs
-            (h,) = carry
-
-            dA = jnp.exp(dt_t[:, None, None] * A[:, None, None])
-
-            dBx = (dt_t[:, None, None] * B_t[:, None, :]) * x_t[:, :, None]
-
-            new_h = h * dA + dBx
-
-            y_t = jnp.einsum("hdn,hn->hd", new_h, C_t) + x_t * D[:, None]
-
-            return (new_h,), (new_h, y_t)
+            next_state, y_t = _ssm2_step(carry, inputs, A, D)
+            return next_state, (next_state[0], y_t)
 
         scan_inputs = (x_b, B_b, C_b, dt_b)
         (h_final,), (hidden_states_all, outputs) = lax.scan(scan_fn, (h0,), scan_inputs)

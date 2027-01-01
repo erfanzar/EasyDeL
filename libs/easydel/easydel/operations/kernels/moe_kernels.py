@@ -20,6 +20,9 @@ from ejkernel.modules import (  # pyright: ignore[reportMissingTypeStubs]
     moe_local_ffn as ejkernel_moe_local_ffn,  # noqa: F401
 )
 from ejkernel.modules import (
+    moe_route_sort as ejkernel_moe_route_sort,  # noqa: F401
+)
+from ejkernel.modules import (
     moe_row_gather as ejkernel_moe_row_gather,  # noqa: F401
 )
 from ejkernel.modules import (
@@ -31,19 +34,38 @@ from ejkernel.modules import (
 from ejkernel.modules import (
     moe_row_gather_sum_packed as ejkernel_moe_row_gather_sum_packed,  # noqa: F401
 )
+from ejkernel.modules import (
+    moe_row_scatter as ejkernel_moe_row_scatter,  # noqa: F401
+)
+from ejkernel.modules.operations.moe_group_topk_select import (
+    moe_group_topk_select as ejkernel_moe_group_topk_select,  # noqa: F401
+)
 
 from ._common import make_ejkernel_op
 
 __all__ = (
+    "MoeGroupTopKSelectOp",
     "MoeLocalFfnOp",
+    "MoeRouteSortOp",
     "MoeRowGatherOp",
     "MoeRowGatherQuantizedOp",
     "MoeRowGatherSumOp",
     "MoeRowGatherSumPackedOp",
+    "MoeRowScatterOp",
 )
 
+MoeGroupTopKSelectOp = make_ejkernel_op(
+    "MoeGroupTopKSelectOp",
+    "moe_group_topk_select",
+    "ejkernel_moe_group_topk_select",
+    module=__name__,
+    pass_mesh_specs=True,
+)
 MoeLocalFfnOp = make_ejkernel_op(
     "MoeLocalFfnOp", "moe_local_ffn", "ejkernel_moe_local_ffn", module=__name__, pass_mesh_specs=True
+)
+MoeRouteSortOp = make_ejkernel_op(
+    "MoeRouteSortOp", "moe_route_sort", "ejkernel_moe_route_sort", module=__name__, pass_mesh_specs=True
 )
 MoeRowGatherOp = make_ejkernel_op(
     "MoeRowGatherOp", "moe_row_gather", "ejkernel_moe_row_gather", module=__name__, pass_mesh_specs=True
@@ -64,4 +86,7 @@ MoeRowGatherSumPackedOp = make_ejkernel_op(
     "ejkernel_moe_row_gather_sum_packed",
     module=__name__,
     pass_mesh_specs=True,
+)
+MoeRowScatterOp = make_ejkernel_op(
+    "MoeRowScatterOp", "moe_row_scatter", "ejkernel_moe_row_scatter", module=__name__, pass_mesh_specs=True
 )

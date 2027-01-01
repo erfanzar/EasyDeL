@@ -19,14 +19,31 @@ custom calls. Implementations are registered with the kernel registry
 under the "cute" platform.
 """
 
+from .blocksparse_attention import blocksparse_attention
 from .chunked_prefill_paged_decode import chunked_prefill_paged_decode
 from .flash_attention import flash_attention
+from .gated_residual import gated_residual_inject, gated_residual_inject_rms_norm, gated_residual_mix_mean
+from .grouped_matmul import grouped_matmul
+from .moe_row_scatter import moe_row_scatter
+from .qsa_block_sparse_attention import qsa_block_sparse_attention
+from .qsa_block_topk_select import qsa_block_topk_select
 from .quantized_matmul import quantized_matmul
+from .rms_norm import rms_norm, rms_norm_gated
 from .unified_attention import unified_attention
 
 __all__ = [
+    "blocksparse_attention",
     "chunked_prefill_paged_decode",
     "flash_attention",
+    "gated_residual_inject",
+    "gated_residual_inject_rms_norm",
+    "gated_residual_mix_mean",
+    "grouped_matmul",
+    "moe_row_scatter",
+    "qsa_block_sparse_attention",
+    "qsa_block_topk_select",
     "quantized_matmul",
+    "rms_norm",
+    "rms_norm_gated",
     "unified_attention",
 ]

@@ -37,6 +37,7 @@ from easydel.infra.sharding import (
     coerce_runtime_sharding_resolver,
     mesh_axis_size,
     resolve_stage_mesh,
+    strip_axis_from_spec,
 )
 
 if tp.TYPE_CHECKING:
@@ -265,6 +266,13 @@ class OperationMetadata:
     @property
     def mesh(self) -> StageMesh:
         """Resolved stage mesh associated with this metadata."""
+        ambient = jax.sharding.get_abstract_mesh()
+        if (
+            not ambient.empty
+            and ambient.manual_axes
+            and not any(int(ambient.shape[nm]) > 1 for nm in ambient.axis_names if nm not in ambient.manual_axes)
+        ):
+            return None
         mesh: MeshLike | None = None
         if self.base_config is not None:
             if not self.require_mesh and isinstance(getattr(type(self.base_config), "mesh", None), property):
@@ -341,7 +349,7 @@ class OperationMetadata:
                 first_axis = HEAD if num_q_heads is not None and softmax_aux.shape[0] == num_q_heads else EMPTY
                 softmax_aux_sharding = resolver.resolve(axes=[first_axis], mode=mode, shape=softmax_aux.shape)
 
-        return AttnShardingRules(
+        rules = AttnShardingRules(
             query3d=resolver.resolve(axes=[BATCH, HEAD, HEAD_DIM], mode=mode),
             query=q_sharding,
             key=k_sharding,
@@ -353,6 +361,11 @@ class OperationMetadata:
             kv_segment_ids=kv_segment_ids_sharding,
             softmax_aux=softmax_aux_sharding,
         )
+        # A local shard_map can still resolve global policy names even when
+        # metadata.mesh is None. Only automatic axes may constrain its tensors.
+        for axis in jax.sharding.get_abstract_mesh().manual_axes:
+            rules = AttnShardingRules(*(strip_axis_from_spec(spec, axis) for spec in rules))
+        return rules
 
     def set_attrs_carefully(
         self,

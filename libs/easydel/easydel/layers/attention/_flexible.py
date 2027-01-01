@@ -440,6 +440,7 @@ class FlexibleAttentionModule(spx.Module):
                 runtime_softmax_dtype=getattr(self.metadata, "runtime_softmax_dtype", None),
                 requires_cache=self._requires_cache,
             )
+
         if extra_op_kwargs.get("chunk_size") is not None:
             if extra_op_kwargs["chunk_size"] <= 0:
                 raise ValueError("chunk_size must be positive.")
@@ -460,6 +461,13 @@ class FlexibleAttentionModule(spx.Module):
 
         precision_computed = lax.Precision.DEFAULT if precision is None else precision
         policy_computed = jax.checkpoint_policies.nothing_saveable if policy is None else policy
+
+        def _retarget_op(mech: str) -> tp.Any:
+            md = self.metadata
+            rd, rsd = getattr(md, "runtime_dtype", None), getattr(md, "runtime_softmax_dtype", None)
+            return resolve_operation(
+                mech, self.config, runtime_dtype=rd, runtime_softmax_dtype=rsd, requires_cache=self._requires_cache
+            )
 
         def _maybe_route_varlen_multihost_tpu_attention(callable_attn: tp.Any) -> tp.Any:
             if dropout_prob_final > 0.0:
@@ -490,13 +498,23 @@ class FlexibleAttentionModule(spx.Module):
                 "Routing cumulative-sequence attention through SDPA on multi-host TPU "
                 "because VANILLA attention does not support cum_seqlens_*."
             )
-            return resolve_operation(
-                AttentionMechanisms.SDPA.value,
-                self.config,
-                runtime_dtype=getattr(self.metadata, "runtime_dtype", None),
-                runtime_softmax_dtype=getattr(self.metadata, "runtime_softmax_dtype", None),
-                requires_cache=self._requires_cache,
+            return _retarget_op(AttentionMechanisms.SDPA.value)
+
+        def _maybe_route_gpu_sdpa_attention(callable_attn: tp.Any) -> tp.Any:
+            if dropout_prob_final > 0.0 or is_paged or jax.default_backend() != "gpu":
+                return callable_attn
+            if query_states is None or value_states is None:
+                return callable_attn
+            if AttentionMechanisms.SDPA.value not in _impl_names(callable_attn):
+                return callable_attn
+            needs_bs = (
+                bool(logits_soft_cap) or softmax_aux is not None or query_states.shape[-1] != value_states.shape[-1]
             )
+            triv = getattr(init_bias, "_is_trivial_zero_bias", False)
+            custom_bias = bias is not None or (mask_info is None and init_bias is not None and not triv)
+            if not needs_bs or custom_bias or cum_seqlens_q is not None or cum_seqlens_k is not None:
+                return callable_attn
+            return _retarget_op(AttentionMechanisms.BLOCKSPARSE.value)
 
         def _call_attention(callable_attn: tp.Any, input_kwargs: dict[str, tp.Any]) -> AttentionOutput:
             call_kwargs = dict(input_kwargs)
@@ -578,7 +596,8 @@ class FlexibleAttentionModule(spx.Module):
                 callable_attn = self.impl_decode if self.impl_decode is not None else self.impl
             else:
                 callable_attn = self.impl
-            output = _call_attention(_maybe_route_varlen_multihost_tpu_attention(callable_attn), input_dict)
+            callable_attn = _maybe_route_gpu_sdpa_attention(_maybe_route_varlen_multihost_tpu_attention(callable_attn))
+            output = _call_attention(callable_attn, input_dict)
 
         target_dtype: jnp.dtype = compute_dtype if compute_dtype is not None else self.impl.metadata.runtime_dtype
 
@@ -938,6 +957,7 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
             def init_attention_bias() -> Float[JArray, "batch 1 query_length initial_key_length"]:
                 return jnp.zeros((batch_size, 1, query_length, initial_key_length), dtype=dtype_for_bias)
 
+            init_attention_bias._is_trivial_zero_bias = True  # type: ignore[attr-defined]
             return key, value, mask_info, init_attention_bias, cache_view, cache_metadata  # pyright: ignore[reportReturnType]
 
         if is_shared_prefix_view(cache_view):
@@ -1041,6 +1061,8 @@ class AttentionModule(spx.Module, tp.Generic[Cfg]):
                 return jnp.zeros((query.shape[0], 1, query_length, key.shape[1]), dtype=dtype_self)
             return mask_info.create_bias(dtype_self)
 
+        if mask_info is None:
+            init_attention_bias._is_trivial_zero_bias = True  # type: ignore[attr-defined]
         return key, value, mask_info, init_attention_bias, cache_view, cache_metadata  # pyright: ignore[reportReturnType]
 
     def shard_attention_prod(

@@ -43,6 +43,7 @@ Building blocks:
 
 from __future__ import annotations
 
+import math
 import typing as tp
 from typing import ClassVar
 
@@ -70,7 +71,7 @@ from easydel.caching import (
 from easydel.infra.base_module import EasyDeLBaseModule
 from easydel.infra.factory import TaskType, register_module
 from easydel.infra.modeling_outputs import DecoderLayerOutput, MoeCausalLMOutput, MoeModelOutput
-from easydel.infra.utils import auto_remat, blockwise_ffn
+from easydel.infra.utils import blockwise_ffn, resolve_hybrid_remat_layer_cls
 from easydel.layers import (
     BaseMoeModule,
     ColumnParallelLinear,
@@ -143,10 +144,13 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
             precision: JAX matmul precision setting.
             rngs: Random number generator state.
         """
-        time_step_limit = (
+        raw_limit = (
             (float(config.time_step_limit[0]), float(config.time_step_limit[1]))
             if config.time_step_limit is not None
             else (0.0, float("inf"))
+        )
+        time_step_limit = (
+            None if (raw_limit[0] <= 0.0 and math.isinf(raw_limit[1]) and raw_limit[1] > 0.0) else raw_limit
         )
         super().__init__(
             config=config,
@@ -175,6 +179,7 @@ class NemotronHMamba2Mixer(Mamba2Mixer):
             time_step_max=float(config.time_step_max),
             time_step_floor=float(config.time_step_floor),
             time_step_limit=time_step_limit,
+            use_config_time_step_limit=False,
             rescale_prenorm_residual=bool(config.rescale_prenorm_residual),
             rngs=rngs,
         )
@@ -245,6 +250,7 @@ class NemotronHMLP(UngatedMLP):
         dtype: jnp.dtype = jnp.bfloat16,
         param_dtype: jnp.dtype = jnp.bfloat16,
         precision: jax.lax.PrecisionLike = None,
+        checkpoint_names: tuple[str | None, str | None, str | None, str | None] | None = None,
         *,
         rngs: spx.Rngs,
     ):
@@ -268,6 +274,7 @@ class NemotronHMLP(UngatedMLP):
             intermediate_size=intermediate_size,
             use_bias=config.mlp_bias,
             hidden_act=config.mlp_hidden_act,
+            checkpoint_names=checkpoint_names,
             rngs=rngs,
         )
 
@@ -300,6 +307,12 @@ class NemotronHTopkRouter(TopKRouter):
         self.config = config
         self.n_routed_experts = int(config.n_routed_experts)
         self.gating_dim = int(config.hidden_size)
+        router_cast_mode: tp.Literal["compute_dtype", "weight_to_input"] = (
+            "weight_to_input"
+            if jnp.dtype(param_dtype) == jnp.dtype(dtype)
+            and jnp.dtype(param_dtype) in (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
+            else "compute_dtype"
+        )
         super().__init__(
             hidden_size=config.hidden_size,
             num_experts=config.n_routed_experts,
@@ -307,6 +320,7 @@ class NemotronHTopkRouter(TopKRouter):
             param_dtype=param_dtype,
             precision=precision,
             compute_dtype=jnp.float32,
+            input_cast_mode=router_cast_mode,
             use_score_correction_bias=True,
             init_method="normal",
             init_kwargs={"stddev": config.initializer_range},
@@ -434,6 +448,7 @@ class NemotronHMoE(BaseMoeModule):
                 dtype=dtype,
                 param_dtype=param_dtype,
                 precision=precision,
+                checkpoint_names=("moe_shared_up", "mlp_act", "mlp_down", "mlp_output"),
                 rngs=rngs,
             )
         else:
@@ -809,17 +824,40 @@ class NemotronHModel(_NemotronHCacheMixin, EasyDeLBaseModule):
                 rngs=rngs,
             )
 
-        remat_block = auto_remat(
-            NemotronHBlock,
-            policy=config.gradient_checkpointing,
-            save_names=config.gradient_checkpointing_targets,
-            exclude_names=config.gradient_checkpointing_targets,
-        )
+        num_linear_layers = sum(1 for bt in config.layers_block_type if bt == "linear_attention")
+        num_moe_layers = sum(1 for bt in config.layers_block_type if bt == "moe")
         self.layers = nn.ModuleList([])
+        linear_ordinal = 0
+        moe_ordinal = 0
         for layer_idx in range(config.num_hidden_layers):
+            block_type = config.layers_block_type[layer_idx]
+            is_full = block_type == "full_attention"
+            is_linear = block_type == "linear_attention"
+            is_moe = block_type == "moe"
+            lin_idx = linear_ordinal if is_linear else None
+            moe_idx = moe_ordinal if is_moe else None
+            if is_linear:
+                linear_ordinal += 1
+            if is_moe:
+                moe_ordinal += 1
+            block_cls = resolve_hybrid_remat_layer_cls(
+                NemotronHBlock,
+                policy=config.gradient_checkpointing,
+                is_full_attention=is_full,
+                is_linear_attention=is_linear,
+                is_moe=is_moe,
+                layer_idx=layer_idx,
+                linear_idx=lin_idx,
+                moe_idx=moe_idx,
+                num_layers=config.num_hidden_layers,
+                num_linear_layers=num_linear_layers,
+                num_moe_layers=num_moe_layers,
+                save_names=config.gradient_checkpointing_targets,
+                exclude_names=config.gradient_checkpointing_targets,
+            )
             with self.assign_layer_stage(layer_idx, total_layers=config.num_hidden_layers):
                 self.layers.append(
-                    remat_block(
+                    block_cls(
                         config=config,
                         layer_idx=layer_idx,
                         dtype=dtype,

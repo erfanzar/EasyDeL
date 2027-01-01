@@ -50,6 +50,7 @@ from easydel.infra.sequence_packing import (
     segmented_depthwise_causal_conv1d,
 )
 from easydel.infra.sharding import sharding_for_layout
+from easydel.layers import _gpu_dispatch as gd
 from easydel.layers.linears import ColumnParallelLinear, RowParallelLinear, rescaled_residual_init
 from easydel.layers.norms import RMSNormGated, rms_norm
 
@@ -66,6 +67,8 @@ __all__ = (
     "Mamba2Mixer",
     "compute_mamba2_mup_vector",
 )
+
+_CONV_SPLIT_MIN_TOKENS: tp.Final[int] = 4096
 
 
 def compute_mamba2_mup_vector(
@@ -1046,9 +1049,10 @@ class Mamba2Mixer(spx.Module):
 
         q_mask: Array | None = None
         if mask_info is not None:
-            q_mask = tp.cast("Array | None", mask_info.q_attention_mask)
-            if q_mask is not None and q_mask.shape[1] != seq_len:
-                q_mask = q_mask[:, :seq_len]
+            if not getattr(mask_info, "all_valid", False):
+                q_mask = tp.cast("Array | None", mask_info.q_attention_mask)
+                if q_mask is not None and q_mask.shape[1] != seq_len:
+                    q_mask = q_mask[:, :seq_len]
             if segment_ids is None:
                 segment_ids = packed_segment_ids_from_mask_info(mask_info, seq_len)
         elif (
@@ -1065,14 +1069,13 @@ class Mamba2Mixer(spx.Module):
 
         projected_states = checkpoint_name(self.in_proj(hidden_states), name="ssm_input_proj")
         if self.ssm_multipliers is not None:
-            mup_vector = compute_mamba2_mup_vector(
+            projected_states = projected_states * compute_mamba2_mup_vector(
                 intermediate_size=self.intermediate_size,
                 n_groups=self.n_groups,
                 ssm_state_size=self.ssm_state_size,
                 num_heads=self.num_heads,
                 ssm_multipliers=self.ssm_multipliers,
             ).astype(projected_states.dtype)
-            projected_states = projected_states * mup_vector
 
         extra = projected_states.shape[-1] - self.intermediate_size - self.conv_dim - self.num_heads
         if extra > 0:
@@ -1214,51 +1217,79 @@ class Mamba2Mixer(spx.Module):
             )
             return tp.cast(Array, contextualized_states), updated_cache_view
 
-        updated_cache_view = cache_view
-        initial_conv_state = cache_view.conv_state if cache_view is not None else None
-        if segment_ids is None:
-            conv_input = hidden_states_b_c.transpose(0, 2, 1)
-            if initial_conv_state is None:
-                conv_window = conv_input
-                offset = 0
-            else:
-                conv_window = jnp.concatenate((initial_conv_state.astype(conv_input.dtype), conv_input), axis=-1)
-                offset = initial_conv_state.shape[-1]
-            conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
-            conv_out = self.act(conv_out.swapaxes(1, 2)).astype(dtype)
-            new_conv_state = jnp.pad(
-                conv_window,
-                ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0)),
-            )[:, :, -self.conv_kernel_size :]
-        else:
-            kernel = jnp.asarray(self.conv1d.weight.value).squeeze(1).T
-            conv_bias = self.conv1d.bias.value if self.use_conv_bias else None
-            conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
-                hidden_states_b_c,
-                kernel,
-                segment_ids,
-                bias=conv_bias,
-                initial_state=initial_conv_state,
-                activation=self.act,
-                output_dtype=dtype,
-            )
-        if updated_cache_view is not None:
-            conv_target_dtype = initial_conv_state.dtype if initial_conv_state is not None else dtype
-            updated_cache_view = updated_cache_view.replace(conv_state=new_conv_state.astype(conv_target_dtype))
-
-        if q_mask is not None:
-            conv_out = apply_mask_to_padding_states(conv_out, q_mask)
-
         groups_state = self.n_groups * self.ssm_state_size
-        x, ssm_b, ssm_c = jnp.split(
-            conv_out,
-            [self.intermediate_size, self.intermediate_size + groups_state],
-            axis=-1,
+        updated_cache_view, is_gpu = cache_view, jax.default_backend() == "gpu"
+        initial_conv_state = cache_view.conv_state if cache_view is not None else None
+        w_conv = jnp.asarray(self.conv1d.weight.value)[:, 0, :].T
+        b_conv = self.conv1d.bias.value if self.use_conv_bias else None
+        gpu_conv = is_gpu and self.activation in ("silu", "swish") and gd.is_gpu_float(dtype)
+        use_split3 = (
+            gpu_conv
+            and extra == 0
+            and cache_view is None
+            and self.ssm_multipliers is None
+            and batch_size * seq_len >= _CONV_SPLIT_MIN_TOKENS
+            and type(self.conv1d) is ChannelMajorConv1D
         )
+        split3_pts = [self.intermediate_size, self.intermediate_size + groups_state] if use_split3 else None
+        want_state = updated_cache_view is not None
+        cs_in = (
+            None if (use_split3 or initial_conv_state is None) else initial_conv_state.astype(hidden_states_b_c.dtype)
+        )
+        gpu_kw = dict(config=self.config, sp_axis=self.conv1d.sequence_axis_name, split3=split3_pts)
+        gpu_kw.update(activation=self.activation, return_conv_state=(False if use_split3 else want_state))
+        gpu_res = (
+            gd.dispatch_gpu_conv1d(hidden_states_b_c, w_conv, b_conv, cs_in, segment_ids, **gpu_kw) if gpu_conv else None
+        )
+        if gpu_res is not None and use_split3:
+            x, ssm_b, ssm_c = (
+                checkpoint_name(
+                    apply_mask_to_padding_states(t.astype(dtype), q_mask) if q_mask is not None else t.astype(dtype),
+                    "ssm_conv_out",
+                )
+                for t in gpu_res
+            )
+        else:
+            if gpu_res is not None:
+                conv_out, new_conv_state = (
+                    (gpu_res[0].astype(dtype), gpu_res[1]) if want_state else (gpu_res.astype(dtype), None)
+                )
+            elif segment_ids is None:
+                conv_input = hidden_states_b_c.transpose(0, 2, 1)
+                if initial_conv_state is None:
+                    conv_window = conv_input
+                    offset = 0
+                else:
+                    conv_window = jnp.concatenate((initial_conv_state.astype(conv_input.dtype), conv_input), axis=-1)
+                    offset = initial_conv_state.shape[-1]
+                conv_out = self.conv1d(conv_window)[..., offset : offset + seq_len]
+                conv_out = self.act(conv_out.swapaxes(1, 2)).astype(dtype)
+                new_conv_state = jnp.pad(
+                    conv_window,
+                    ((0, 0), (0, 0), (max(0, self.conv_kernel_size - conv_window.shape[-1]), 0)),
+                )[:, :, -self.conv_kernel_size :]
+            else:
+                conv_out, new_conv_state = segmented_depthwise_causal_conv1d(
+                    hidden_states_b_c,
+                    w_conv,
+                    segment_ids,
+                    bias=b_conv,
+                    initial_state=initial_conv_state,
+                    activation=self.act,
+                    output_dtype=dtype,
+                )
+            if updated_cache_view is not None and new_conv_state is not None:
+                cs_dt = initial_conv_state.dtype if initial_conv_state is not None else dtype
+                updated_cache_view = updated_cache_view.replace(conv_state=new_conv_state.astype(cs_dt))
+            if q_mask is not None:
+                conv_out = apply_mask_to_padding_states(conv_out, q_mask)
+            conv_out = checkpoint_name(conv_out, name="ssm_conv_out")
+            x, ssm_b, ssm_c = jnp.split(conv_out, [self.intermediate_size, self.intermediate_size + groups_state], -1)
 
-        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).astype(jnp.float32)
-        ssm_b = ssm_b.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
-        ssm_c = ssm_c.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(jnp.float32)
+        ssm_input_dtype = dtype if (is_gpu and dtype in (jnp.bfloat16, jnp.float16)) else jnp.float32
+        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).astype(ssm_input_dtype)
+        ssm_b = ssm_b.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(ssm_input_dtype)
+        ssm_c = ssm_c.reshape(batch_size, seq_len, self.n_groups, self.ssm_state_size).astype(ssm_input_dtype)
 
         x = apply_logical_sharding(
             x,
@@ -1289,6 +1320,7 @@ class Mamba2Mixer(spx.Module):
             gate=None,
             ssm_state=ssm_state0,
             segment_ids=segment_ids,
+            chunk_size=self.chunk_size,
             n_groups=self.n_groups,
             use_gated_rmsnorm=False,
             precision=self.precision,
@@ -1300,7 +1332,7 @@ class Mamba2Mixer(spx.Module):
                 recurrent_state=ssm_output.ssm_state.astype(ssm_target_dtype)
             )
 
-        scan_output = self._apply_output_norm(y, gate)
+        scan_output = checkpoint_name(self._apply_output_norm(y, gate), name="ssm_norm_out")
         scan_output = apply_logical_sharding(
             scan_output,
             dynamic_axes=common_types.HiddenStateSharding,

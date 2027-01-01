@@ -506,7 +506,7 @@ def _flash_attention_core(
 def flash_attention(
     query: Float[Array, "batch seq_len_q num_heads head_dim"],
     key: DenseKV | PagedKV,
-    value: DenseKV | PagedKV,
+    value: Float[Array, "batch seq_len_k num_kv_heads value_dim"] | PagedKV,
     attention_mask: (
         Bool[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
         | Int[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
@@ -531,7 +531,7 @@ def flash_attention(
     q_segment_ids: Int[Array, "batch seq_len_q"] | None = None,
     kv_segment_ids: Int[Array, "batch seq_len_k"] | None = None,
     block_tables: BlockTables | None = None,
-) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
+) -> Float[Array, "batch seq_len_q num_heads value_dim"]:
     """Compute flash attention with memory-efficient chunked computation.
 
     This implementation uses online softmax to compute attention in chunks,

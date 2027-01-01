@@ -100,6 +100,7 @@ from .configs import FlashAttentionConfig
 
 PagedKV = Float[Array, "num_blocks block_size num_kv_heads head_dim"]
 DenseKV = Float[Array, "batch seq_len_k num_kv_heads head_dim"]
+DenseValue = Float[Array, "batch seq_len_k num_kv_heads value_dim"]
 BlockTables = Int[Array, "batch max_blocks"]
 
 # Additive logit for keys hidden by a position-aware mask folded into the bias. Finite (so a fully
@@ -144,6 +145,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
     """
 
     version = "2"
+    prefer_cute_override: bool = False
 
     def __init__(self):
         """Initialize Flash Attention module."""
@@ -153,7 +155,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         self,
         query: Float[Array, "batch seq_len_q num_heads head_dim"],
         key: DenseKV | PagedKV,
-        value: DenseKV | PagedKV,
+        value: DenseValue | PagedKV,
         attention_mask: (
             Bool[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
             | Int[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
@@ -300,7 +302,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             block_tables: BlockTables | None = None,
             q_segment_ids: Int[Array, "batch seq_len_q"] | None = None,
             kv_segment_ids: Int[Array, "batch seq_len_k"] | None = None,
-        ) -> Float[Array, "batch seq_len num_heads head_dim"]:
+        ) -> Float[Array, "batch seq_len num_heads vhead_dim"]:
             """Shard-local flash attention forwarding to self.run (with Ulysses / Hybrid Splash SP when active)."""
             if use_hybrid:
                 assert sequence_axis_name is not None and hybrid_plan is not None and hybrid_q_sequences is not None
@@ -542,7 +544,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         self,
         query: Float[Array, "batch seq_len_q num_heads head_dim"],
         key: DenseKV | PagedKV,
-        value: DenseKV | PagedKV,
+        value: DenseValue | PagedKV,
         attention_mask: (
             Bool[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
             | Int[Array, "batch num_heads_or_1 seq_len_q seq_len_k"]
@@ -567,13 +569,13 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         q_segment_ids: Int[Array, "batch seq_len_q"] | None = None,
         kv_segment_ids: Int[Array, "batch seq_len_k"] | None = None,
         cfg: FlashAttentionConfig,
-    ) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
+    ) -> Float[Array, "batch seq_len_q num_heads value_dim"]:
         """Execute flash attention with the given configuration.
 
         Args:
             query: Query tensor [batch, seq_len_q, num_heads, head_dim]
             key: Key tensor [batch, seq_len_k, num_heads, head_dim]
-            value: Value tensor [batch, seq_len_k, num_heads, head_dim]
+            value: Value tensor [batch, seq_len_k, num_kv_heads, value_dim]
             attention_mask: Optional attention mask (legacy, prefer bias)
             bias: Optional attention bias tensor
             softmax_scale: Scaling factor for attention scores
@@ -593,7 +595,7 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             block_sizes: Block sizes for kernel execution (TPU-specific)
 
         Returns:
-            Attention output [batch, seq_len_q, num_heads, head_dim]
+            Attention output [batch, seq_len_q, num_heads, value_dim]
         """
 
         has_additive_bias = bias is not None and getattr(bias, "ndim", 0) > 2
@@ -653,6 +655,58 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             out = jnp.where(q_valid[:, :, None, None], out, 0)
         return out
 
+    @staticmethod
+    def _cute_fa4_flash_eligible(inv: Invocation[FlashAttentionConfig, Array]) -> bool:
+        """Return True iff *inv* qualifies for Blackwell SM100 2-CTA CuTe FA4 with head_dim > 128."""
+        q, k, v = inv.kwargs.get("query"), inv.kwargs.get("key"), inv.kwargs.get("value")
+        if q is None or k is None or v is None:
+            return False
+        if getattr(q, "ndim", 0) != 4 or getattr(k, "ndim", 0) != 4 or getattr(v, "ndim", 0) != 4:
+            return False
+        if q.dtype != k.dtype or q.dtype != v.dtype:
+            return False
+        batch, seq_q, num_heads, dk = map(int, q.shape)
+        _, seq_k, num_kv_heads, k_dk = map(int, k.shape)
+        dv = int(v.shape[-1])
+        if batch <= 0 or seq_q <= 0 or seq_k <= 0 or k_dk != dk or dk <= 128:
+            return False
+        if (
+            any(
+                inv.kwargs.get(name) is not None
+                for name in (
+                    "attention_mask",
+                    "bias",
+                    "sliding_window",
+                    "logits_soft_cap",
+                    "softmax_aux",
+                    "block_tables",
+                    "q_segment_ids",
+                    "kv_segment_ids",
+                    "cum_seqlens_q",
+                    "cum_seqlens_k",
+                )
+            )
+            or float(inv.kwargs.get("dropout_prob", 0.0)) != 0.0
+            or not bool(inv.kwargs.get("normalize_output", True))
+        ):
+            return False
+        precision = inv.kwargs.get("precision", lax.Precision.DEFAULT)
+        if not ((isinstance(precision, int) and int(precision) == 0) or precision == lax.Precision.DEFAULT):
+            return False
+        if jnp.dtype(inv.kwargs.get("logits_dtype", jnp.float32)) != jnp.float32:
+            return False
+        try:
+            from ejkernel.kernels._cute.flash_attention._sm100_fa4 import is_cute_fa4_eligible
+        except Exception:
+            return False
+        return is_cute_fa4_eligible(
+            dtype=q.dtype,
+            head_dim_qk=dk,
+            head_dim_v=dv,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+        )
+
     def heuristic_cfg_gpu(self, inv: Invocation[FlashAttentionConfig, Array]) -> FlashAttentionConfig:
         """Provide default configuration based on invocation context.
 
@@ -668,6 +722,15 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
         q = inv.kwargs["query"]
         head_dim = int(q.shape[-1])
         use_segments = (inv.kwargs.get("q_segment_ids") is not None) or (inv.kwargs.get("kv_segment_ids") is not None)
+        requested = inv.kwargs.get("platform", None)
+
+        if requested in (None, "auto") and self._cute_fa4_flash_eligible(inv):
+            return FlashAttentionConfig(
+                fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                platform="cute",
+                backend="gpu",
+            )
 
         kv_block = 32 if (use_segments or head_dim >= 128) else 128
 
@@ -806,11 +869,14 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             tuple(getattr(bias, "shape", ())) != (int(q.shape[0]), int(q.shape[2]), q_len, k_len)
             or getattr(bias, "dtype", None) == jnp.bool_
         )
+        cute_fa4_large = self._cute_fa4_flash_eligible(inv)
         if requested in (None, "auto"):
             if cute_bias_unsupported:
                 platforms = ("triton", "tilelang", "xla")
             elif has_additive_bias:
                 platforms = ("triton", "cute", "tilelang", "xla")
+            elif cute_fa4_large:
+                platforms = ("cute", "tilelang", "triton", "cuda", "xla")
             else:
                 platforms = (
                     "triton",
@@ -923,6 +989,15 @@ class FlashAttention(Kernel[FlashAttentionConfig, Array]):
             pairs = [(qb, kb, w, s)]
 
         configs: list[FlashAttentionConfig] = []
+        if "cute" in platforms and cute_fa4_large:
+            configs.append(
+                FlashAttentionConfig(
+                    fwd_params=FwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    bwd_params=BwdParams(q_blocksize=128, kv_blocksize=128, num_warps=8, num_stages=2),
+                    platform="cute",
+                    backend="gpu",
+                )
+            )
         if "triton" in platforms:
             for qb, kb, w, s in pairs:
                 configs.append(
@@ -1149,7 +1224,7 @@ _flash_executor: Executor[FlashAttentionConfig, Array] = Executor(
 def flash_attention(
     query: Float[Array, "batch seq_len_q num_heads head_dim"],
     key: DenseKV | PagedKV,
-    value: DenseKV | PagedKV,
+    value: DenseValue | PagedKV,
     bias: Float[Array, "batch num_heads seq_len_q seq_len_k"] | None = None,
     cum_seqlens_q: Int[Array, "batch_plus_one"] | None = None,
     cum_seqlens_k: Int[Array, "batch_plus_one"] | None = None,
@@ -1173,7 +1248,7 @@ def flash_attention(
     in_specs: tuple[PartitionSpec | None, ...] | None = None,
     out_specs: PartitionSpec | None = None,
     sequence_axis_name: str | None = None,
-) -> Float[Array, "batch seq_len_q num_heads head_dim"]:
+) -> Float[Array, "batch seq_len_q num_heads value_dim"]:
     """Execute flash attention with automatic optimization.
 
     Convenience function that uses a default executor and flash attention module.
@@ -1181,7 +1256,7 @@ def flash_attention(
     Args:
         query: Query tensor [batch, seq_len, num_heads, head_dim]
         key: Key tensor [batch, seq_len_k, num_heads, head_dim]
-        value: Value tensor [batch, seq_len_k, num_heads, head_dim]
+        value: Value tensor [batch, seq_len_k, num_kv_heads, value_dim]
         mask_info: Optional MaskInfo containing attention mask and/or segment IDs
         bias: Optional attention bias tensor
         softmax_scale: Scaling factor for attention scores (default: 1/sqrt(head_dim))
@@ -1203,7 +1278,7 @@ def flash_attention(
         out_specs: Output partition spec for shard_map (optional)
 
     Returns:
-        Attention output with same shape as query
+        Attention output with the query's leading dimensions and the value's last dimension
 
     Example:
         >>>
@@ -1259,7 +1334,16 @@ def flash_attention(
                 padded_query_rows = q_ids < 0
     elif mask_info is not None:
         attention_mask = mask_info._attention_mask
-        if mask_info._q_segment_ids is not None or mask_info._kv_segment_ids is not None:
+        if (
+            attention_mask is None
+            and getattr(mask_info, "all_valid", False)
+            and not mask_info.causal_mask_baked_in
+            and not mask_info.sliding_window_baked_in
+            and not mask_info.chunked_mask_baked_in
+            and not mask_info.token_type_ids_baked_in
+        ):
+            pass
+        elif mask_info._q_segment_ids is not None or mask_info._kv_segment_ids is not None:
             q_segment_ids, kv_segment_ids = mask_info.get_or_compute_segment_ids(per_head=False)
         elif attention_mask is None:
             attention_mask = mask_info.get_or_compute_attention_mask()

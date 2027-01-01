@@ -58,6 +58,7 @@ from jax import numpy as jnp
 from spectrax.common_types import ColumnWise, RowWise
 
 from easydel.infra.sharding import TensorLayout, mesh_axis_size, sharding_for_layout
+from easydel.layers._gpu_dispatch import is_batch_or_jvp_tracer
 from easydel.layers.norms import promote_dtype as _promote_dtype
 
 Dtype = jnp.dtype | type
@@ -66,6 +67,33 @@ PromoteDtypeFn = tp.Callable[..., tuple]
 
 
 default_embed_init = jax.nn.initializers.variance_scaling(1.0, "fan_in", "normal", out_axis=0)
+
+
+def _gpu_lookup(table: Array, indices: Array) -> Array:
+    """Keep the gather, but combine repeated rows in a fixed order in reverse mode."""
+    vocab, width = table.shape
+
+    def transpose(ids, grad):
+        # A BF16 scatter-add can round in a different order on every launch.
+        # Group equal IDs without sorting the wide embedding vectors themselves.
+        ids = ids.reshape(-1)
+        ids = jnp.where(ids < 0, ids + vocab, ids)
+        ids, perm = jax.lax.sort_key_val(ids, jnp.arange(ids.size, dtype=jnp.int32), is_stable=True)
+        rows = grad.reshape(-1, width)[perm].astype(jnp.float32)
+
+        def combine(left, right):
+            a, x = left
+            b, y = right
+            return b, jnp.where((a == b)[:, None], x + y, y)
+
+        _, sums = jax.lax.associative_scan(combine, (ids, rows))
+        # Only the end of each run writes a row. Invalid IDs and the other
+        # prefixes are dropped, matching the transpose of take's fill mode.
+        last = jnp.concatenate((ids[:-1] != ids[1:], jnp.ones(1, dtype=jnp.bool_)))
+        dest = jnp.where(last & (ids >= 0), ids, vocab)
+        return jnp.zeros((vocab, width), grad.dtype).at[dest].set(sums.astype(grad.dtype), mode="drop")
+
+    return jax.custom_derivatives.linear_call(lambda i, w: jnp.take(w, i, axis=0), transpose, indices, table)
 
 
 def resolve_tied_embedding_sharding_layout(config: tp.Any) -> tp.Any:
@@ -236,6 +264,14 @@ class Embed(spx.Module):
         (embedding,) = self.promote_dtype((self.weight.value,), dtype=self.dtype, inexact=False)
         if self.num_embeddings == 1:
             return jnp.broadcast_to(embedding, (*inputs.shape, self.features))
+        if (
+            inputs.size > 1
+            and inputs.dtype == jnp.int32
+            and embedding.dtype in (jnp.bfloat16, jnp.float16)
+            and jax.default_backend() in ("gpu", "cuda")
+            and not is_batch_or_jvp_tracer(embedding, inputs)
+        ):
+            return _gpu_lookup(embedding, inputs)
         return jnp.take(embedding, inputs, axis=0)
 
     def attend(self, query: Array, precision: jax.lax.PrecisionLike = None) -> Array:
